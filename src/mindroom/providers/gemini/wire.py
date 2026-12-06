@@ -121,7 +121,6 @@ async def format_contents(
     *,
     server_tool_parts: bool,
     fallback_model: str | None = None,
-    strip_encrypted_replay: bool = False,
 ) -> tuple[list[dict[str, Any]], str | None]:
     """Return the request contents and the system instruction for ``messages``, their system prompt as one text.
 
@@ -151,12 +150,7 @@ async def format_contents(
         if message.role == "tool" and message.tool_name is None and message.tool_call_id in call_names:
             message = replace(message, tool_name=call_names[message.tool_call_id])  # noqa: PLW2901
         role = _ROLE_MAP.get(message.role, message.role)
-        keep_signatures = _replays_signatures(
-            message,
-            fallback_model=fallback_model,
-            strip_encrypted_replay=strip_encrypted_replay,
-        )
-        parts = _message_parts(message, role, server_tool_parts=server_tool_parts, keep_signatures=keep_signatures)
+        parts = _message_parts(message, role, server_tool_parts=server_tool_parts, fallback_model=fallback_model)
         if role == "user" and message.tool_calls is None and not _is_tool_result(message):
             parts = await _with_media(message, parts, route)
         # Gemini rejects consecutive contents with the same role.
@@ -174,16 +168,6 @@ async def format_contents(
     return contents, system_text(messages) or None
 
 
-def _replays_signatures(
-    message: Message,
-    *,
-    fallback_model: str | None,
-    strip_encrypted_replay: bool = False,
-) -> bool:
-    """Keep signatures from this route unless the primary explicitly resets encrypted replay."""
-    return message.meta.fallback_model == fallback_model and (not strip_encrypted_replay or fallback_model is not None)
-
-
 def gemini_request_parts(
     messages: Sequence[Message],
     parts: RequestParts,
@@ -192,7 +176,6 @@ def gemini_request_parts(
     server_tool_parts: bool,
     static: bool,
     fallback_model: str | None = None,
-    strip_encrypted_replay: bool = False,
 ) -> None:
     """Add what the contents a request sends for ``messages`` give the model, and with ``static`` its system and tools.
 
@@ -207,16 +190,11 @@ def gemini_request_parts(
         if message.role == "system":
             continue
         role = _ROLE_MAP.get(message.role, message.role)
-        keep_signatures = _replays_signatures(
-            message,
-            fallback_model=fallback_model,
-            strip_encrypted_replay=strip_encrypted_replay,
-        )
         message_parts = _message_parts(
             message,
             role,
             server_tool_parts=server_tool_parts,
-            keep_signatures=keep_signatures,
+            fallback_model=fallback_model,
         )
         if any("thought_signature" in part for part in message_parts):
             parts.cost(message.metrics.tokens.reasoning_tokens)
@@ -248,7 +226,7 @@ def _message_parts(
     role: str,
     *,
     server_tool_parts: bool,
-    keep_signatures: bool,
+    fallback_model: str | None,
 ) -> list[dict[str, Any]]:
     """Return the text, function call, and function response parts of one message.
 
@@ -256,6 +234,7 @@ def _message_parts(
     its own signature, and its server-side tool parts when ``server_tool_parts`` is set, if replaying on its own route.
     """
     content = message.content
+    keep_signatures = message.meta.fallback_model == fallback_model
     stored = (message.provider_data or {}).get(_GEMINI_PARTS_KEY) if role == "model" else None
     if isinstance(stored, list):
         return _stored_parts(

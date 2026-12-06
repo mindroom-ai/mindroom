@@ -1425,14 +1425,14 @@ _STORED_SEARCH_RESULT = {"id": "search-1", "tool_type": "GOOGLE_SEARCH_WEB", "re
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("route", "strip", "keep"),
-    [(None, False, True), ("gemini-backup", True, False), (None, True, False)],
-    ids=["primary-after-openrouter", "gemini-fallback", "explicit-reset"],
+    ("signed_route", "request_route", "keep"),
+    [(None, None, True), ("gemini-backup", "other-gemini-backup", False), (None, "gemini-backup", False)],
+    ids=["same-route", "other-fallback", "primary-on-fallback"],
 )
-async def test_gemini_only_replays_and_counts_real_signatures_on_their_route(
-    route: str | None,
+async def test_gemini_replays_signatures_only_for_their_own_route(
+    signed_route: str | None,
+    request_route: str | None,
     *,
-    strip: bool,
     keep: bool,
     tmp_path: Path,
 ) -> None:
@@ -1448,6 +1448,7 @@ async def test_gemini_only_replays_and_counts_real_signatures_on_their_route(
                 {"function_call_id": "native"},
             ],
         },
+        meta=MessageMeta(fallback_model=signed_route),
         metrics=MessageMetrics(tokens=TokenCounts(reasoning_tokens=100)),
     )
     foreign = Message(
@@ -1464,8 +1465,7 @@ async def test_gemini_only_replays_and_counts_real_signatures_on_their_route(
         foreign,
         _weather_result("foreign"),
         tools=(WEATHER,),
-        fallback_model=route,
-        strip_encrypted_replay=strip,
+        fallback_model=request_route,
     )
     wire = Wire(gemini_sse(_gemini_chunk({"text": "ok"})))
     adapter = build_adapter(_config(GEMINI, search=True), tmp_path, wire.respond)

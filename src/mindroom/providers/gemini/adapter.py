@@ -208,7 +208,6 @@ class GeminiProvider:
             server_tool_parts=self._sends_server_tool_parts(request),
             static=not start,
             fallback_model=request.fallback_model,
-            strip_encrypted_replay=request.strip_encrypted_replay,
         )
 
     async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
@@ -236,7 +235,6 @@ class GeminiProvider:
                 # A decision request asks for no server-side tool parts (``without_tool_selection``).
                 server_tool_parts=self._sends_server_tool_parts(request),
                 fallback_model=request.fallback_model,
-                strip_encrypted_replay=request.strip_encrypted_replay,
             )
             _, injected = apply_request_headers({})
             routing = (
