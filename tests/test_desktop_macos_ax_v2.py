@@ -1169,6 +1169,41 @@ def test_scroll_element_clips_nested_viewports(
     assert not services.performed_actions
 
 
+@pytest.mark.parametrize(("name", "inner_width"), [("Inner", 75), ("Document", 100)])
+def test_scroll_element_clips_to_overhanging_sheet(
+    nested_scroll_backend: tuple[_MacAccessibilityBackend, _BatchedMacServices],
+    name: str,
+    inner_width: int,
+) -> None:
+    """Keep the portion of a nested viewport visible in the sheet beyond its host window."""
+    backend, services = nested_scroll_backend
+    services.attributes["window-1"].update(
+        position=SimpleNamespace(x=200, y=20),
+        size=SimpleNamespace(width=400, height=600),
+        children=["sheet"],
+    )
+    services.attributes["sheet"] = {
+        "role": "AXSheet",
+        "position": SimpleNamespace(x=100, y=40),
+        "size": SimpleNamespace(width=600, height=385),
+        "children": ["outer"],
+    }
+    services.attributes["outer"].update(
+        position=SimpleNamespace(x=110, y=100),
+        size=SimpleNamespace(width=580, height=350),
+    )
+    for reference, width in (("inner", inner_width), ("document", 75)):
+        services.attributes[reference].update(
+            position=SimpleNamespace(x=115, y=400),
+            size=SimpleNamespace(width=width, height=200),
+        )
+    state = backend.get_app_state(APP_ID)
+    assert state.has_attached_sheet
+    element = next(el for el in state.elements if el.name == name)
+    target = backend.scroll_element(APP_ID, state.state_id, element.index, "down", 1)
+    assert target.element.bounds == DesktopRect(115, 400, 75, 25)
+
+
 def test_scroll_element_reclips_after_ax_scroll_to_visible(
     nested_scroll_backend: tuple[_MacAccessibilityBackend, _BatchedMacServices],
 ) -> None:

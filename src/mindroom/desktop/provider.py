@@ -306,7 +306,7 @@ class DesktopProvider(Protocol):
         allow_window_fallback: bool = False,
         is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
-        """Scroll natively on an AX element or at normalized app coordinates after revalidating state."""
+        """Wheel-scroll at an element or app coordinates; use AXScrollToVisible for an element without a direction."""
         ...
 
     def select_text(
@@ -880,7 +880,7 @@ class PyAutoGuiDesktopProvider:
         allow_window_fallback: bool = False,
         is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
-        """Scroll natively on an AX element or a bounded amount at normalized app coordinates."""
+        """Wheel-scroll at an element or app coordinates; use AXScrollToVisible for an element without a direction."""
         if element_index is not None:
             if x is not None or y is not None:
                 msg = "scroll cannot combine element_index with x or y coordinates."

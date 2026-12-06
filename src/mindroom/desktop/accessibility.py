@@ -1458,7 +1458,7 @@ class _MacAccessibilityBackend:
         current_index: int,
         element: AccessibilityElement,
     ) -> DesktopRect | None:
-        window, sheets = current.public.window, current.attached_sheets
+        container = _scroll_container_rect(current, current_index)
         bounds = element.bounds
         is_scroll_area = element.role == "AXScrollArea"
         scroll_rects = [
@@ -1469,14 +1469,14 @@ class _MacAccessibilityBackend:
         ]
         if not scroll_rects:
             if is_scroll_area and bounds is not None:
-                return _clip_to_target_bounds(bounds, window, sheets) or bounds
+                return _intersect_rects(bounds, container) or bounds
             return bounds
 
         viewport = scroll_rects[0]
         for rect in scroll_rects[1:]:
             if (viewport := _intersect_rects(viewport, rect)) is None:
                 return None
-        if (viewport := _clip_to_target_bounds(viewport, window, sheets)) is None:
+        if (viewport := _intersect_rects(viewport, container)) is None:
             return None
         if bounds is not None and (clipped := _intersect_rects(bounds, viewport)) is not None:
             return clipped
@@ -4071,17 +4071,12 @@ def _intersect_rects(a: DesktopRect, b: DesktopRect) -> DesktopRect | None:
     return DesktopRect(x, y, width, height) if width > 0 and height > 0 else None
 
 
-def _clip_to_target_bounds(
-    rect: DesktopRect,
-    window: DesktopRect,
-    attached_sheets: tuple[_AttachedSheet, ...],
-) -> DesktopRect | None:
-    if (clipped := _intersect_rects(rect, window)) is not None:
-        return clipped
-    for sheet in attached_sheets:
-        if sheet.rect is not None and (clipped := _intersect_rects(rect, sheet.rect)) is not None:
-            return clipped
-    return None
+def _scroll_container_rect(current: _StoredMacState, current_index: int) -> DesktopRect:
+    for ancestor in reversed(current.identities[current_index].ancestors):
+        for sheet in current.attached_sheets:
+            if sheet.rect is not None and ancestor == sheet.element:
+                return sheet.rect
+    return current.public.window
 
 
 def _rect_center_inside(rect: DesktopRect, container: DesktopRect) -> bool:
