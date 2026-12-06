@@ -431,7 +431,8 @@ Installing also installs that version as a uv tool, which puts a `mindroom` exec
 From a source checkout with commits past a release, this replaces an installed `mindroom` uv tool, including an editable one, with that release.
 On a headless Linux machine, run `loginctl enable-linger` so the service keeps running after you log out.
 
-The service does not see your shell's environment, so `mindroom service install` and `mindroom run --service` first save `MINDROOM_API_KEY` and any provider API keys exported in your shell (such as `OPENAI_API_KEY` or `OPENAI_API_KEY_FILE`) to `.env`.
+The service does not see your shell's environment, so `mindroom service install` and `mindroom run --service` save non-empty `MINDROOM_API_KEY` and provider API keys exported in your shell (such as `OPENAI_API_KEY` or `OPENAI_API_KEY_FILE`) to `.env`.
+An explicitly empty `MINDROOM_API_KEY=` from the shell is saved in the service settings without writing `.env`.
 Installation stops with `Refusing to write <KEY> to the env file` when an exported value cannot be stored in `.env` unchanged, for example because it contains `${`.
 When the installed service would serve the dashboard without a credential, installing prints the open-dashboard warning in the terminal.
 After editing `.env`, run `mindroom service restart`.

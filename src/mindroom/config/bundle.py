@@ -29,6 +29,7 @@ __all__ = [
     "BundleInstallResult",
     "classify_bundle_change",
     "install_config_bundle",
+    "is_in_installed_bundle",
 ]
 
 _METADATA = ".mindroom-bundle.json"
@@ -118,6 +119,11 @@ def _tree_digest(root: Path) -> str:
 
 def _directory_digest(path: Path) -> str | None:
     return _tree_digest(path) if path.exists() else None
+
+
+def is_in_installed_bundle(directory: Path) -> bool:
+    """Return whether this directory is in a tree with an installer receipt."""
+    return any((parent / _METADATA).is_file() for parent in (directory, *directory.parents))
 
 
 def _read_transaction(journal: Path) -> _Transaction:

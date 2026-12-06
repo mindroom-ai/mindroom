@@ -257,6 +257,41 @@ def test_run_revision_replaces_changed_bundle_before_runtime(tmp_path: Path, mon
     assert json.loads((target / ".mindroom-bundle.json").read_text())["revision"] == "two"
 
 
+def test_run_keeps_bundle_digest_intact_when_dashboard_needs_auth(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A keyless bundle refuses exposure without mutating the installed tree, so the next revision works."""
+    for name in ("MINDROOM_API_KEY", "SUPABASE_URL", "SUPABASE_ANON_KEY", "MINDROOM_TRUSTED_UPSTREAM_AUTH_ENABLED"):
+        monkeypatch.delenv(name, raising=False)
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "config.yaml").write_text("agents: {}\n")
+    (source / ".env").write_text("BUNDLE_VALUE=one\n")
+    target = tmp_path / "active"
+    seen_keys: list[str | None] = []
+
+    async def start_runtime(*, runtime_paths: RuntimePaths, **_kwargs: object) -> None:
+        seen_keys.append(runtime_paths.env_value("MINDROOM_API_KEY"))
+
+    monkeypatch.setattr("mindroom.orchestrator.main", start_runtime)
+    args = ["run", "--config", str(target / "config.yaml"), "--storage-path", str(tmp_path / "state")]
+    bootstrap = ["--bootstrap-config-bundle", str(source), "--bootstrap-config-bundle-revision"]
+    first = runner.invoke(app, [*args, *bootstrap, "one"])
+    assert first.exit_code == 1, first.output
+    assert "belongs to an installed config bundle" in first.output
+    assert (target / ".env").read_text() == "BUNDLE_VALUE=one\n"
+    # A plain run also honors the installer receipt, not just flags supplied on this run.
+    assert runner.invoke(app, args).exit_code == 1
+
+    (source / ".env").write_text("BUNDLE_VALUE=two\nMINDROOM_API_KEY=operator-key\n")
+    second = runner.invoke(app, [*args, *bootstrap, "two"])
+    assert second.exit_code == 0, second.output
+    assert seen_keys == ["operator-key"]
+    assert (target / ".env").read_text() == (source / ".env").read_text()
+    assert json.loads((target / ".mindroom-bundle.json").read_text())["revision"] == "two"
+
+
 def test_install_bundle_cli_revision_is_stored(tmp_path: Path) -> None:
     """The native CLI passes an explicit revision to the installer."""
     source = tmp_path / "source"

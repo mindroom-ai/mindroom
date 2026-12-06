@@ -19,7 +19,6 @@ from mindroom.services.config import (
     install_service_runtime,
     install_uv,
 )
-from mindroom.services.runtime import ServiceConfigMissingError, resolve_service_environment
 
 __all__ = ["manager"]
 
@@ -155,17 +154,13 @@ def _systemd_running() -> bool:
     return Path("/run/systemd/system").is_dir()
 
 
-def _install_service() -> InstallResult:
+def _install_service(uv_path: Path, service_environment: dict[str, str]) -> InstallResult:
     """Install and start the systemd user service."""
-    uv_path = find_uv(extra_paths=_LINUX_UV_PATHS)
-    if uv_path is None:
-        return InstallResult(success=False, message="uv not found. Install it from https://docs.astral.sh/uv/")
-
     unit_path = _get_unit_path()
     unit_name = _get_unit_name()
     try:
-        unit_content = _generate_unit_file(uv_path, resolve_service_environment(uv_path))
-    except (ServiceConfigMissingError, ValueError) as exc:
+        unit_content = _generate_unit_file(uv_path, service_environment)
+    except ValueError as exc:
         return InstallResult(success=False, message=str(exc))
 
     unit_path.parent.mkdir(parents=True, exist_ok=True)

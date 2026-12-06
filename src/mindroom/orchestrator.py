@@ -1822,7 +1822,7 @@ async def _run_api_server(  # noqa: PLR0915
     try:
         if api_socket_holder is not None:
             try:
-                borrowed = stack.enter_context(borrow_listening_sockets(api_socket_holder))
+                borrowed = stack.enter_context(borrow_listening_sockets(api_socket_holder, api_host=host))
             except OSError as exc:
                 _raise_embedded_api_server_exit(
                     api_server,

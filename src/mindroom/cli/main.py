@@ -15,9 +15,8 @@ import typer
 
 from mindroom.cli.setup_wizard import PROVIDER_CHOICES
 from mindroom.constants import RuntimeEnvFileError, ensure_writable_config_path, runtime_matrix_homeserver
-from mindroom.origins import with_api_port
+from mindroom.origins import is_loopback_host, with_api_port
 
-from .api import is_loopback_host
 from .banner import make_banner
 from .config import (
     DEFAULT_API_HOST,

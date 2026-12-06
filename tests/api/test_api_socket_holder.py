@@ -24,6 +24,7 @@ from mindroom.config.main import Config
 from mindroom.constants import resolve_primary_runtime_paths
 from mindroom.orchestrator import _MultiAgentOrchestrator, _run_api_server, _SignalAwareUvicornServer
 from mindroom.runtime_state import clear_api_server_address, get_api_server_address
+from mindroom.startup_errors import PermanentStartupError
 
 _HOST = "127.0.0.1"
 _COMMAND = (sys.executable, "-P", "-s", "-m", "mindroom.api.api_socket_holder")
@@ -289,3 +290,38 @@ async def test_embedded_api_releases_listener_when_holder_dies(
         if not api.done():
             shutdown.set()
             await asyncio.wait_for(api, timeout=5)
+
+
+async def test_loopback_startup_rejects_a_wildcard_holder(
+    control_socket: Path,
+    unused_tcp_port: int,
+    tmp_path: Path,
+) -> None:
+    """Neither the health probes nor the dashboard may borrow an external listener for a loopback bind."""
+    host = "0.0.0.0"  # noqa: S104
+    process = await _start_holder(control_socket, unused_tcp_port, host)
+    try:
+        await _wait_for_control_socket(process, control_socket)
+        mismatch = r"--api-host 127\.0\.0\.1 is loopback, but the API socket holder"
+        with (
+            pytest.raises(PermanentStartupError, match=mismatch),
+            serve_startup_probes(_HOST, unused_tcp_port, detail="Waiting for pairing", socket_holder=control_socket),
+        ):
+            pytest.fail("Started probes on the wildcard listener")
+
+        paths = resolve_primary_runtime_paths(config_path=tmp_path / "config.yaml", process_env={})
+        api_main.initialize_api_app(api_main.app, paths)
+        runtime = _MultiAgentOrchestrator(runtime_paths=paths, config=Config())
+        with pytest.raises(PermanentStartupError, match=mismatch):
+            await _run_api_server(
+                _HOST,
+                unused_tcp_port,
+                "ERROR",
+                runtime,
+                asyncio.Event(),
+                api_socket_holder=control_socket,
+            )
+        with borrow_listening_sockets(control_socket, api_host=host) as borrowed:
+            assert borrowed.sockets[0].getsockname() == (host, unused_tcp_port)
+    finally:
+        await _terminate(process)

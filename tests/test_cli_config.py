@@ -3232,7 +3232,7 @@ class TestRunFirstRunSetup:
         assert f"After editing {env_path}, run mindroom service restart." in result.output.splitlines()
         assert len(paired) == 1
         assert started == []
-        manager.install_service.assert_called_once_with()
+        manager.install_service.assert_called_once()
 
     @pytest.mark.parametrize("exported", ["", "your-openai-key-here"])
     def test_first_run_service_keeps_a_typed_key_over_an_unset_shell_value(
@@ -3310,7 +3310,7 @@ class TestRunFirstRunSetup:
         assert f"\n{name}={value}\n" in env_content
         if name.endswith("_FILE"):
             assert credential not in env_content
-        manager.install_service.assert_called_once_with()
+        manager.install_service.assert_called_once()
         assert started == []
 
     @pytest.mark.parametrize("name", ["COPILOT_GITHUB_TOKEN", "COPILOT_GITHUB_TOKEN_FILE"])
@@ -3345,7 +3345,7 @@ class TestRunFirstRunSetup:
 
         result = cast("Result", raw)
         assert result.exit_code == 0, result.output
-        manager.install_service.assert_called_once_with()
+        manager.install_service.assert_called_once()
         assert started == []
         service_paths = resolve_runtime_paths(config_path=config_path, process_env={})
         if expected is None:
@@ -3409,7 +3409,7 @@ class TestRunFirstRunSetup:
         assert "OPENAI_API_KEY=sk-agent\n" in env_path.read_text(encoding="utf-8")
         assert len(paired) == 1
         assert started == []
-        manager.install_service.assert_called_once_with()
+        manager.install_service.assert_called_once()
 
     @pytest.mark.parametrize("preset", ["codex", "openai"])
     def test_provider_flag_sets_up_without_a_terminal_and_runs_here(
@@ -3480,7 +3480,7 @@ class TestRunFirstRunSetup:
         assert result.exit_code == 0, result.output
         assert "[Y/n]" not in result.output
         assert "OPENAI_API_KEY=sk-agent\n" in (tmp_path / ".env").read_text(encoding="utf-8")
-        manager.install_service.assert_called_once_with()
+        manager.install_service.assert_called_once()
         assert started == []
 
     def test_service_flag_fails_before_setup_where_the_service_cannot_run(
@@ -4310,6 +4310,23 @@ class TestRunApiFlags:
         assert f"could not write MINDROOM_API_KEY to {cfg.with_name('.env').resolve()} ({error})" in result.output
         assert "Make .env and its directory writable, set MINDROOM_API_KEY" in result.output
         assert "bind with --api-host 127.0.0.1, or set 'MINDROOM_API_KEY=' to explicitly opt out" in result.output
+        bot_main.assert_not_called()
+
+    def test_run_does_not_replace_read_only_dotenv_in_writable_directory(self, tmp_path: Path) -> None:
+        """Directory writability must not allow the automatic key to replace a read-only .env."""
+        cfg = tmp_path / "config.yaml"
+        _write_minimal_runtime_config(cfg)
+        env_path = tmp_path / ".env"
+        env_path.write_text("# leave alone\n", encoding="utf-8")
+        env_path.chmod(0o444)
+
+        with patch("mindroom.orchestrator.main", AsyncMock()) as bot_main:
+            result = _invoke_with_runtime(["run"], cfg)
+
+        assert result.exit_code == 1, result.output
+        assert "Existing env file is not writable" in result.output
+        assert env_path.read_text(encoding="utf-8") == "# leave alone\n"
+        assert stat.S_IMODE(env_path.stat().st_mode) == 0o444
         bot_main.assert_not_called()
 
     def test_run_no_api_flag(self, tmp_path: Path) -> None:

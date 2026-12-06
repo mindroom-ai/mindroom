@@ -104,7 +104,6 @@ __all__ = [
     "config_validate",
     "console",
     "create_first_run_config",
-    "dashboard_api_key_is_set",
     "ensure_dashboard_api_key",
     "find_missing_env_variables",
     "format_validation_errors",
@@ -360,7 +359,7 @@ def _append_missing_env_defaults(
         current_content = env_path.read_text(encoding="utf-8")
     except FileNotFoundError:
         current_content = ""
-    existing_values = dotenv_values(stream=io.StringIO(current_content.removeprefix("\ufeff")))
+    existing_values = dotenv_values(stream=io.StringIO(current_content.removeprefix("\ufeff")), interpolate=False)
     missing_defaults = [(key, value) for key, value in defaults if existing_values.get(key) is None]
     if not missing_defaults:
         return False
@@ -1701,11 +1700,6 @@ def warn_dashboard_without_key(address: str, env_path: Path, remedy_tail: str) -
     print_literal("  Set MINDROOM_API_KEY in ", env_path, remedy_tail)
 
 
-def dashboard_api_key_is_set(runtime_paths: constants.RuntimePaths) -> bool:
-    """Return whether either layer assigns the key, including an explicit empty opt-out."""
-    return "MINDROOM_API_KEY" in runtime_paths.process_env or "MINDROOM_API_KEY" in runtime_paths.env_file_values
-
-
 def ensure_dashboard_api_key(
     runtime_paths: constants.RuntimePaths,
     *,
@@ -1715,11 +1709,32 @@ def ensure_dashboard_api_key(
     """Generate a key for an exposed dashboard or dedicated workers; return whether to reload `.env`."""
     from mindroom.workers.backend_kinds import worker_backend_kind  # noqa: PLC0415
 
-    if dashboard_has_credential or dashboard_api_key_is_set(runtime_paths):
+    if dashboard_has_credential or "MINDROOM_API_KEY" in runtime_paths.process_env:
         return False
     if not non_loopback and not worker_backend_kind(runtime_paths).dedicated:
         return False
     env_path = runtime_paths.env_path
+    if "MINDROOM_API_KEY" in runtime_paths.env_file_values:
+        from dotenv import dotenv_values  # noqa: PLC0415
+
+        # A reference to a missing secret is not the same as an explicit opt-out.
+        raw_key = dotenv_values(env_path, interpolate=False, encoding="utf-8-sig").get("MINDROOM_API_KEY")
+        if raw_key and raw_key.strip():
+            msg = (
+                f"MINDROOM_API_KEY in {env_path} resolves to an empty key. "
+                "Provide the key in the runtime environment or set 'MINDROOM_API_KEY=' to explicitly opt out."
+            )
+            raise ValueError(msg)
+        return False
+    from mindroom.config.bundle import is_in_installed_bundle  # noqa: PLC0415
+
+    if is_in_installed_bundle(env_path.parent):
+        msg = (
+            f"Cannot generate MINDROOM_API_KEY in {env_path}: it belongs to an installed config bundle. "
+            "Set MINDROOM_API_KEY in the process environment, or configure authentication "
+            "(or set 'MINDROOM_API_KEY=' to opt out) in the bundle source and install it."
+        )
+        raise ValueError(msg)
     try:
         written = _append_missing_env_defaults(
             env_path,

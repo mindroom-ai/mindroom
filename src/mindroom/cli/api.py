@@ -4,25 +4,17 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from ipaddress import ip_address
 from typing import TYPE_CHECKING
 
 from mindroom.constants import DEFAULT_MINDROOM_URL
+from mindroom.origins import is_loopback_host
 
 if TYPE_CHECKING:
     import httpx
 
     from mindroom.constants import RuntimePaths
 
-__all__ = ["get_api_response", "is_loopback_host", "resolve_api_target"]
-
-
-def is_loopback_host(host: str) -> bool:
-    """Return whether a host name or address only reaches this machine."""
-    try:
-        return ip_address(host).is_loopback
-    except ValueError:
-        return host.lower().removesuffix(".") == "localhost"
+__all__ = ["get_api_response", "resolve_api_target"]
 
 
 @dataclass(frozen=True)
