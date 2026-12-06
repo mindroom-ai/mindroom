@@ -1064,16 +1064,23 @@ def test_scroll_element_refuses_sheet_appearing_during_traversal(monkeypatch: py
 
 
 @pytest.mark.parametrize(
-    ("name", "child_y", "child_height", "wheel_bounds"),
+    ("name", "scroll_x", "child_y", "child_height", "wheel_bounds"),
     [
-        pytest.param("Feed", 80, 40, DesktopRect(20, 40, 600, 400), id="scroll-area"),
-        pytest.param("Notes", 80, 40, DesktopRect(40, 80, 500, 40), id="visible-child"),
-        pytest.param("Notes", 80, 900, DesktopRect(40, 80, 500, 360), id="center-in-window"),
-        pytest.param("Notes", 80, 1600, DesktopRect(40, 80, 500, 360), id="center-outside-window"),
-        pytest.param("Notes", 900, 40, DesktopRect(20, 40, 600, 400), id="offscreen-child"),
+        pytest.param("Feed", 20, 80, 40, DesktopRect(20, 40, 600, 400), id="scroll-area"),
+        pytest.param("Feed", -400, 80, 40, DesktopRect(10, 40, 190, 400), id="scroll-area-overhang"),
+        pytest.param("Notes", 20, 80, 40, DesktopRect(40, 80, 500, 40), id="visible-child"),
+        pytest.param("Notes", 20, 80, 900, DesktopRect(40, 80, 500, 360), id="center-in-window"),
+        pytest.param("Notes", 20, 80, 1600, DesktopRect(40, 80, 500, 360), id="center-outside-window"),
+        pytest.param("Notes", 20, 900, 40, DesktopRect(20, 40, 600, 400), id="offscreen-child"),
     ],
 )
-def test_scroll_element_wheel_bounds(name: str, child_y: int, child_height: int, wheel_bounds: DesktopRect) -> None:
+def test_scroll_element_wheel_bounds(
+    name: str,
+    scroll_x: int,
+    child_y: int,
+    child_height: int,
+    wheel_bounds: DesktopRect,
+) -> None:
     """Target the visible scroll viewport, regardless of advertised AX page actions."""
     backend, services, _ = _batched_backend()
     services.attributes["window-1"]["children"] = UserList(["scroller"])
@@ -1081,7 +1088,7 @@ def test_scroll_element_wheel_bounds(name: str, child_y: int, child_height: int,
         "role": "AXScrollArea",
         "title": "Feed",
         "enabled": True,
-        "position": SimpleNamespace(x=20, y=40),
+        "position": SimpleNamespace(x=scroll_x, y=40),
         "size": SimpleNamespace(width=600, height=400),
         "children": UserList(["child-item"]),
     }
@@ -1103,6 +1110,86 @@ def test_scroll_element_wheel_bounds(name: str, child_y: int, child_height: int,
         assert target.window == state.window
         assert not target.ax_scroll_sent
     assert not services.performed_actions
+
+
+@pytest.fixture
+def nested_scroll_backend() -> tuple[_MacAccessibilityBackend, _BatchedMacServices]:
+    """Build an inner viewport extending below its enclosing viewport."""
+    backend, services, _ = _batched_backend()
+    services.attributes["window-1"]["children"] = ["outer"]
+    services.attributes.update(
+        outer={
+            "role": "AXScrollArea",
+            "position": SimpleNamespace(x=20, y=100),
+            "size": SimpleNamespace(width=600, height=350),
+            "children": ["inner"],
+        },
+        inner={
+            "role": "AXScrollArea",
+            "title": "Inner",
+            "position": SimpleNamespace(x=40, y=400),
+            "size": SimpleNamespace(width=200, height=200),
+            "children": ["document"],
+        },
+        document={"role": "AXTextArea", "title": "Document"},
+    )
+    return backend, services
+
+
+@pytest.mark.parametrize(
+    ("name", "inner_y", "document_y", "document_height", "wheel_bounds"),
+    [
+        pytest.param("Inner", 400, 400, 50, DesktopRect(40, 400, 200, 50), id="inner"),
+        pytest.param("Document", 400, 400, 50, DesktopRect(40, 400, 200, 50), id="visible-child"),
+        pytest.param("Document", 400, 400, 1600, DesktopRect(40, 400, 200, 50), id="tall-child"),
+        pytest.param("Document", 400, 475, 40, DesktopRect(40, 400, 200, 50), id="offscreen-child"),
+        pytest.param("Inner", 450, 450, 50, None, id="hidden-inner"),
+        pytest.param("Document", 450, 450, 50, None, id="hidden-inner-child"),
+    ],
+)
+def test_scroll_element_clips_nested_viewports(
+    nested_scroll_backend: tuple[_MacAccessibilityBackend, _BatchedMacServices],
+    name: str,
+    inner_y: int,
+    document_y: int,
+    document_height: int,
+    wheel_bounds: DesktopRect | None,
+) -> None:
+    """Keep the wheel point inside every ancestor viewport or leave it unset."""
+    backend, services = nested_scroll_backend
+    services.attributes["inner"]["position"] = SimpleNamespace(x=40, y=inner_y)
+    services.attributes["document"].update(
+        position=SimpleNamespace(x=40, y=document_y),
+        size=SimpleNamespace(width=200, height=document_height),
+    )
+    state = backend.get_app_state(APP_ID)
+    element = next(el for el in state.elements if el.name == name)
+    target = backend.scroll_element(APP_ID, state.state_id, element.index, "down", 1)
+    assert target.element.bounds == wheel_bounds
+    assert not services.performed_actions
+
+
+def test_scroll_element_reclips_after_ax_scroll_to_visible(
+    nested_scroll_backend: tuple[_MacAccessibilityBackend, _BatchedMacServices],
+) -> None:
+    """Re-read the viewport and the document after AX reveals a nested scroll area."""
+    backend, services = nested_scroll_backend
+    inner, document = services.attributes["inner"], services.attributes["document"]
+    inner["position"] = SimpleNamespace(x=40, y=500)
+    document.update(position=SimpleNamespace(x=40, y=500), size=SimpleNamespace(width=200, height=200))
+    services.actions["document"] = UserList(["AXScrollToVisible"])
+
+    def reveal() -> None:
+        inner["position"] = SimpleNamespace(x=40, y=420)
+        document["position"] = SimpleNamespace(x=40, y=430)
+
+    services.action_hooks["document", "AXScrollToVisible"] = reveal
+    state = backend.get_app_state(APP_ID)
+    element = next(el for el in state.elements if el.name == "Document")
+    target = backend.scroll_element(APP_ID, state.state_id, element.index, "down", 1)
+    assert target.ax_scroll_sent
+    assert target.element.bounds == DesktopRect(40, 430, 200, 20)
+    assert services.performed_actions == [("document", "AXScrollToVisible")]
 
 
 @pytest.mark.parametrize("advertised", [True, False])

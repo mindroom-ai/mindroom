@@ -1458,21 +1458,30 @@ class _MacAccessibilityBackend:
         current_index: int,
         element: AccessibilityElement,
     ) -> DesktopRect | None:
-        if element.role == "AXScrollArea":
-            return element.bounds
         window, sheets = current.public.window, current.attached_sheets
-        for ancestor in reversed(current.identities[current_index].ancestors):
-            if self._copy_attribute(ancestor, self._services.kAXRoleAttribute) != "AXScrollArea":
-                continue
-            ancestor_rect = self._element_rect(ancestor)
-            if ancestor_rect is None or not _element_inside_target_bounds(ancestor_rect, window, sheets):
-                continue
-            # AppKit may report the document's full bounds instead of its visible portion.
-            clipped = _intersect_rects(element.bounds, ancestor_rect) if element.bounds is not None else None
-            if clipped is not None and _element_inside_target_bounds(clipped, window, sheets):
-                return clipped
-            return ancestor_rect
-        return element.bounds
+        bounds = element.bounds
+        is_scroll_area = element.role == "AXScrollArea"
+        scroll_rects = [
+            rect
+            for ancestor in current.identities[current_index].ancestors
+            if self._copy_attribute(ancestor, self._services.kAXRoleAttribute) == "AXScrollArea"
+            and (rect := self._element_rect(ancestor)) is not None
+        ]
+        if not scroll_rects:
+            if is_scroll_area and bounds is not None:
+                return _clip_to_target_bounds(bounds, window, sheets) or bounds
+            return bounds
+
+        viewport = scroll_rects[0]
+        for rect in scroll_rects[1:]:
+            if (viewport := _intersect_rects(viewport, rect)) is None:
+                return None
+        if (viewport := _clip_to_target_bounds(viewport, window, sheets)) is None:
+            return None
+        if bounds is not None and (clipped := _intersect_rects(bounds, viewport)) is not None:
+            return clipped
+        # An offscreen document can use its viewport, but a hidden scroll area cannot use its parent's.
+        return None if is_scroll_area else viewport
 
     def scroll_element(
         self,
@@ -1502,7 +1511,8 @@ class _MacAccessibilityBackend:
             scroll_bounds is None or not _element_inside_target_bounds(scroll_bounds, window, sheets)
         ):
             element, ax_scroll_sent = self._try_scroll_to_visible(current, reference, element, is_interrupted)
-            scroll_bounds = element.bounds
+            if ax_scroll_sent:
+                scroll_bounds = self._scroll_bounds(current, current_index, element)
         self._check_ax_dispatch(current, input_sent=ax_scroll_sent, is_interrupted=is_interrupted)
         if scroll_bounds is not None and not _element_inside_target_bounds(scroll_bounds, window, sheets):
             msg = f"Accessibility element {element_index} is outside the allowed app window."
@@ -4059,6 +4069,19 @@ def _intersect_rects(a: DesktopRect, b: DesktopRect) -> DesktopRect | None:
     width = min(a.x + a.width, b.x + b.width) - x
     height = min(a.y + a.height, b.y + b.height) - y
     return DesktopRect(x, y, width, height) if width > 0 and height > 0 else None
+
+
+def _clip_to_target_bounds(
+    rect: DesktopRect,
+    window: DesktopRect,
+    attached_sheets: tuple[_AttachedSheet, ...],
+) -> DesktopRect | None:
+    if (clipped := _intersect_rects(rect, window)) is not None:
+        return clipped
+    for sheet in attached_sheets:
+        if sheet.rect is not None and (clipped := _intersect_rects(rect, sheet.rect)) is not None:
+            return clipped
+    return None
 
 
 def _rect_center_inside(rect: DesktopRect, container: DesktopRect) -> bool:
