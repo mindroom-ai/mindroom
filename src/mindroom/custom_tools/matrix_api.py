@@ -12,6 +12,11 @@ import nio
 
 from mindroom.custom_tools.attachment_helpers import room_access_allowed
 from mindroom.custom_tools.matrix_helpers import check_rate_limit
+from mindroom.custom_tools.room_read_history import (
+    HISTORY_SCOPED_STATE_TYPES,
+    read_history_scoped_state_content,
+    read_room_history_window,
+)
 from mindroom.custom_tools.tool_payloads import custom_tool_payload, tool_context_or_error
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import send_room_event_result
@@ -37,6 +42,7 @@ from mindroom.tools.native_helpers import validate_action_params
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from mindroom.custom_tools.room_read_history import RoomReadHistoryWindow
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
 __all__ = ["MatrixApiTools"]
@@ -369,49 +375,52 @@ class MatrixApiTools(Toolkit):
         if has_agent_username(sender):
             # The homeserver chose this hit from the text it holds; the marker lines go back for what is shown.
             normalized_content = tool_markers_in_text(normalized_content)
-        origin_server_ts = raw_event_dict.get("origin_server_ts")
         return {
             "event_id": event_id if isinstance(event_id, str) else "",
             "room_id": event_room_id if isinstance(event_room_id, str) else "",
             "sender": sender if isinstance(sender, str) else "",
-            "origin_server_ts": origin_server_ts if isinstance(origin_server_ts, int) else 0,
+            "origin_server_ts": raw_event_dict.get("origin_server_ts"),
             "type": event_type if isinstance(event_type, str) else "",
             "snippet": cls._search_snippet_text(normalized_content),
         }
 
     @classmethod
-    def _normalize_search_context_payload(
+    async def _normalize_search_context_payload(
         cls,
         raw_context: object,
+        window: RoomReadHistoryWindow,
+        result_sender: object,
     ) -> dict[str, object] | None:
         context_dict = cls._copy_string_keyed_dict(raw_context)
         if context_dict is None:
             return None
 
-        events_before = context_dict.get("events_before")
-        events_after = context_dict.get("events_after")
-        normalized_context: dict[str, object] = {
-            "events_before": (
-                [cls._normalize_search_event_payload(event) for event in events_before]
-                if isinstance(events_before, list)
+        normalized_context: dict[str, object] = {}
+        senders = {result_sender}
+        for key in ("events_before", "events_after"):
+            raw_events = context_dict.get(key)
+            events = (
+                [
+                    event
+                    for raw in raw_events
+                    if await window.allows_timestamp(
+                        (event := cls._normalize_search_event_payload(raw))["origin_server_ts"],
+                    )
+                ]
+                if isinstance(raw_events, list)
                 else []
-            ),
-            "events_after": (
-                [cls._normalize_search_event_payload(event) for event in events_after]
-                if isinstance(events_after, list)
-                else []
-            ),
-        }
-        if isinstance(context_dict.get("start"), str):
-            normalized_context["start"] = context_dict["start"]
-        if isinstance(context_dict.get("end"), str):
-            normalized_context["end"] = context_dict["end"]
+            )
+            normalized_context[key] = events
+            senders.update(event["sender"] for event in events)
+        for key in ("start", "end"):
+            if isinstance(context_dict.get(key), str):
+                normalized_context[key] = context_dict[key]
         profile_info = cls._copy_string_keyed_dict(context_dict.get("profile_info"))
         if profile_info is not None:
             normalized_context["profile_info"] = {
                 user_id: normalized_profile
                 for user_id, raw_profile in profile_info.items()
-                if (normalized_profile := cls._copy_string_keyed_dict(raw_profile)) is not None
+                if user_id in senders and (normalized_profile := cls._copy_string_keyed_dict(raw_profile)) is not None
             }
         return normalized_context
 
@@ -824,6 +833,22 @@ class MatrixApiTools(Toolkit):
         resolved_state_key = state_key or ""
 
         assert normalized_event_type is not None
+        if normalized_event_type in HISTORY_SCOPED_STATE_TYPES:
+            content = await read_history_scoped_state_content(
+                context,
+                room_id,
+                normalized_event_type,
+                resolved_state_key,
+            )
+            return self._payload(
+                "ok",
+                action="get_state",
+                room_id=room_id,
+                event_type=normalized_event_type,
+                state_key=resolved_state_key,
+                found=content is not None,
+                **({"content": content} if content is not None else {}),
+            )
 
         try:
             response = await context.client.room_get_state_event(
@@ -1026,6 +1051,14 @@ class MatrixApiTools(Toolkit):
                 False,
             )
         target = response.event.source
+        window = await read_room_history_window(context, room_id)
+        if not await window.allows_timestamp(target.get("origin_server_ts")):
+            return self._error_payload(
+                action="redact",
+                room_id=room_id,
+                target_event_id=event_id,
+                message="Failed to fetch the redaction target.",
+            ), False
         if "state_key" not in target:
             return None, False
         return await self._state_write_policy_error(
@@ -1176,24 +1209,14 @@ class MatrixApiTools(Toolkit):
         except Exception as exc:
             response = exc
 
-        if isinstance(response, nio.RoomGetEventError) and response.status_code == "M_NOT_FOUND":
-            return self._payload(
-                "ok",
-                action="get_event",
-                room_id=room_id,
-                event_id=normalized_event_id,
-                found=False,
-            )
+        missing = self._payload("ok", action="get_event", room_id=room_id, event_id=normalized_event_id, found=False)
+        if isinstance(response, nio.RoomGetEventError) and response.status_code in {"M_NOT_FOUND", "M_FORBIDDEN"}:
+            return missing
         if isinstance(response, nio.RoomGetEventResponse):
             raw_event = response.event.source
-            if not isinstance(raw_event, dict):
-                return self._error_payload(
-                    action="get_event",
-                    room_id=room_id,
-                    event_id=normalized_event_id,
-                    message="Matrix returned malformed event data.",
-                    response=response,
-                )
+            window = await read_room_history_window(context, room_id)
+            if not isinstance(raw_event, dict) or not await window.allows_timestamp(raw_event.get("origin_server_ts")):
+                return missing
             event_data = (
                 {**raw_event, "content": stripped}
                 if isinstance(raw_content := raw_event.get("content"), dict)
@@ -1264,17 +1287,24 @@ class MatrixApiTools(Toolkit):
             response = exc
 
         if isinstance(response, _MatrixSearchResponse):
+            window = await read_room_history_window(context, room_id)
             normalized_results: list[dict[str, object]] = []
             include_context = event_context is not None
             for raw_result in response.results:
                 event_payload = self._normalize_search_event_payload(raw_result.get("result"))
+                if not await window.allows_timestamp(event_payload["origin_server_ts"]):
+                    continue
                 rank = raw_result.get("rank")
                 normalized_result: dict[str, object] = {
                     "rank": float(rank) if isinstance(rank, (int, float)) else 0.0,
                     **event_payload,
                 }
                 if include_context:
-                    context_payload = self._normalize_search_context_payload(raw_result.get("context"))
+                    context_payload = await self._normalize_search_context_payload(
+                        raw_result.get("context"),
+                        window,
+                        event_payload["sender"],
+                    )
                     if context_payload is not None:
                         normalized_result["context"] = context_payload
                 normalized_results.append(normalized_result)
@@ -1283,7 +1313,7 @@ class MatrixApiTools(Toolkit):
                 "ok",
                 action="search",
                 room_id=room_id,
-                count=response.count,
+                count=len(normalized_results),
                 next_batch=response.next_batch,
                 results=normalized_results,
             )

@@ -93,6 +93,7 @@ def _encrypted_client(room_id: str, *, encrypted: bool = True, has_olm: bool = T
     client.olm = MagicMock() if has_olm else None
     client.user_id = "@mindroom_agent:localhost"
     client.room_send = AsyncMock(return_value=nio.RoomSendResponse(event_id="$sent", room_id=room_id))
+    client.room_get_state = AsyncMock(return_value=nio.RoomGetStateResponse([], room_id))
     return client
 
 

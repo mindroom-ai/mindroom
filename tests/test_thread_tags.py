@@ -1661,9 +1661,9 @@ async def test_enumerate_room_thread_root_ids_fetches_all_pages() -> None:
         _ROOT_IDS_PAGE,
         new=AsyncMock(
             side_effect=[
-                ([("$thread-one:localhost", 0)], "A"),
-                ([("$thread-two:localhost", 0)], "B"),
-                ([("$thread-three:localhost", 0)], None),
+                ([("$thread-one:localhost", 0, 0)], "A"),
+                ([("$thread-two:localhost", 0, 0)], "B"),
+                ([("$thread-three:localhost", 0, 0)], None),
             ],
         ),
     ) as mock_get_page:
@@ -1685,7 +1685,7 @@ async def test_enumerate_room_thread_root_ids_skips_blank_event_ids() -> None:
         _ROOT_IDS_PAGE,
         new=AsyncMock(
             return_value=(
-                [("", 0), ("$root:localhost", 0)],
+                [("", 0, 0), ("$root:localhost", 0, 0)],
                 None,
             ),
         ),
@@ -1706,7 +1706,7 @@ async def test_enumerate_room_thread_root_ids_truncates_empty_page_with_next_tok
         new=AsyncMock(
             side_effect=[
                 ([], "next_token_1"),
-                ([("$root_A", 0), ("$root_B", 0)], None),
+                ([("$root_A", 0, 0), ("$root_B", 0, 0)], None),
             ],
         ),
     ) as mock_get_page:
@@ -1727,8 +1727,8 @@ async def test_enumerate_room_thread_root_ids_exact_cap_on_final_page_is_not_tru
         _ROOT_IDS_PAGE,
         new=AsyncMock(
             side_effect=[
-                ([("$thread-one:localhost", 0), ("$thread-two:localhost", 0)], "A"),
-                ([("$thread-three:localhost", 0), ("$thread-four:localhost", 0)], None),
+                ([("$thread-one:localhost", 0, 0), ("$thread-two:localhost", 0, 0)], "A"),
+                ([("$thread-three:localhost", 0, 0), ("$thread-four:localhost", 0, 0)], None),
             ],
         ),
     ):
@@ -1754,7 +1754,7 @@ async def test_enumerate_room_thread_root_ids_truncates_at_cap() -> None:
     client = AsyncMock()
     pages = []
     for page_index in range(25):
-        roots = [(f"$thread-{page_index * 100 + root_index}:localhost", 0) for root_index in range(100)]
+        roots = [(f"$thread-{page_index * 100 + root_index}:localhost", 0, 0) for root_index in range(100)]
         pages.append((roots, f"token-{page_index}"))
 
     with patch(
@@ -1779,8 +1779,8 @@ async def test_enumerate_room_thread_root_ids_repeated_token_guard_truncates() -
         _ROOT_IDS_PAGE,
         new=AsyncMock(
             side_effect=[
-                ([("$thread-one:localhost", 0)], "A"),
-                ([("$thread-two:localhost", 0)], "A"),
+                ([("$thread-one:localhost", 0, 0)], "A"),
+                ([("$thread-two:localhost", 0, 0)], "A"),
             ],
         ),
     ):
@@ -1799,8 +1799,8 @@ async def test_enumerate_room_thread_root_ids_zero_new_roots_guard_truncates() -
         _ROOT_IDS_PAGE,
         new=AsyncMock(
             side_effect=[
-                ([("$thread-one:localhost", 0)], "A"),
-                ([("$thread-one:localhost", 0)], "B"),
+                ([("$thread-one:localhost", 0, 0)], "A"),
+                ([("$thread-one:localhost", 0, 0)], "B"),
             ],
         ),
     ):
@@ -1819,8 +1819,8 @@ async def test_enumerate_room_thread_root_ids_duplicate_final_page_completes() -
         _ROOT_IDS_PAGE,
         new=AsyncMock(
             side_effect=[
-                ([("$thread-one:localhost", 0), ("$thread-two:localhost", 0)], "A"),
-                ([("$thread-one:localhost", 0), ("$thread-two:localhost", 0)], None),
+                ([("$thread-one:localhost", 0, 0), ("$thread-two:localhost", 0, 0)], "A"),
+                ([("$thread-one:localhost", 0, 0), ("$thread-two:localhost", 0, 0)], None),
             ],
         ),
     ):
@@ -1848,7 +1848,7 @@ async def test_enumerate_room_thread_root_ids_truncates_at_page_cap() -> None:
     """Room thread enumeration should stop at the page cap while more pages remain."""
     client = AsyncMock()
     pages = [
-        ([(f"$thread-{index}:localhost", 0)], f"token-{index}") for index in range(_MAX_THREAD_ENUMERATION_PAGES + 1)
+        ([(f"$thread-{index}:localhost", 0, 0)], f"token-{index}") for index in range(_MAX_THREAD_ENUMERATION_PAGES + 1)
     ]
 
     with patch(
@@ -2256,7 +2256,7 @@ async def test_enumerate_room_thread_root_ids_roots_past_the_cap_on_the_final_pa
     with patch(
         _ROOT_IDS_PAGE,
         new=AsyncMock(
-            return_value=([(f"$thread-{index}:localhost", 0) for index in range(3)], None),
+            return_value=([(f"$thread-{index}:localhost", 0, 0) for index in range(3)], None),
         ),
     ):
         thread_root_ids, truncated = await enumerate_room_thread_root_ids(

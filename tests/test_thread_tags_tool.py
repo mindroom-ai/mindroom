@@ -7,7 +7,7 @@ import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
-from unittest.mock import AsyncMock, patch
+from unittest.mock import ANY, AsyncMock, patch
 
 import pytest
 from pydantic import ValidationError
@@ -32,6 +32,7 @@ from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.conftest import (
     bind_runtime_paths,
     make_conversation_reader_mock,
+    make_matrix_client_mock,
     make_relation_lookup,
     runtime_paths_for,
     test_runtime_paths,
@@ -61,7 +62,7 @@ def _make_context(
             reply_to_event_id=reply_to_event_id,
         ),
         requester_id=requester_id,
-        client=AsyncMock(),
+        client=make_matrix_client_mock(),
         config=config,
         runtime_paths=runtime_paths_for(config),
         relations=make_relation_lookup(),
@@ -439,6 +440,9 @@ async def test_list_thread_tags_defaults_to_context_thread_id() -> None:
         tag=None,
         include_tag=None,
         exclude_tag=None,
+        include_untagged=False,
+        state_events=ANY,
+        allows_timestamp=ANY,
     )
 
 
@@ -481,6 +485,9 @@ async def test_list_thread_tags_explicit_thread_id_overrides_same_room_context()
         tag=None,
         include_tag=None,
         exclude_tag=None,
+        include_untagged=False,
+        state_events=ANY,
+        allows_timestamp=ANY,
     )
 
 
@@ -689,6 +696,8 @@ async def test_list_thread_tags_uses_room_wide_listing_without_thread_context() 
         include_tag=None,
         exclude_tag=None,
         include_untagged=False,
+        state_events=ANY,
+        allows_timestamp=ANY,
     )
 
 
@@ -732,6 +741,8 @@ async def test_list_thread_tags_lists_room_wide_when_no_thread_is_available() ->
         include_tag=None,
         exclude_tag=None,
         include_untagged=False,
+        state_events=ANY,
+        allows_timestamp=ANY,
     )
 
 
@@ -778,6 +789,8 @@ async def test_list_thread_tags_room_wide_filters_by_include_tag_only() -> None:
         include_tag="blocked",
         exclude_tag=None,
         include_untagged=False,
+        state_events=ANY,
+        allows_timestamp=ANY,
     )
 
 
@@ -819,6 +832,8 @@ async def test_list_thread_tags_room_wide_requires_tag_and_include_tag_together(
         include_tag="waiting",
         exclude_tag=None,
         include_untagged=False,
+        state_events=ANY,
+        allows_timestamp=ANY,
     )
 
 
@@ -859,6 +874,8 @@ async def test_list_thread_tags_room_wide_requires_tag_without_excluded_tag() ->
         include_tag=None,
         exclude_tag="resolved",
         include_untagged=False,
+        state_events=ANY,
+        allows_timestamp=ANY,
     )
 
 
@@ -890,6 +907,8 @@ async def test_list_thread_tags_room_wide_returns_empty_when_include_tag_matches
         include_tag="nonexistent",
         exclude_tag=None,
         include_untagged=False,
+        state_events=ANY,
+        allows_timestamp=ANY,
     )
 
 
@@ -921,6 +940,8 @@ async def test_list_thread_tags_room_wide_returns_empty_when_exclude_tag_filters
         include_tag=None,
         exclude_tag="resolved",
         include_untagged=False,
+        state_events=ANY,
+        allows_timestamp=ANY,
     )
 
 
@@ -960,6 +981,8 @@ async def test_list_thread_tags_room_wide_normalizes_mixed_case_include_and_excl
         include_tag="blocked",
         exclude_tag="resolved",
         include_untagged=False,
+        state_events=ANY,
+        allows_timestamp=ANY,
     )
 
 
@@ -996,6 +1019,8 @@ async def test_list_thread_tags_coerces_all_free_form_tag_filters() -> None:
         include_tag="needs-review",
         exclude_tag="already-resolved",
         include_untagged=False,
+        state_events=ANY,
+        allows_timestamp=ANY,
     )
 
 
@@ -1033,6 +1058,8 @@ async def test_list_thread_tags_preserves_long_canonical_filter_beside_prefix_si
         include_tag=long_tag,
         exclude_tag=short_sibling,
         include_untagged=False,
+        state_events=ANY,
+        allows_timestamp=ANY,
     )
 
 
@@ -1076,6 +1103,8 @@ async def test_list_thread_tags_explicit_same_room_target_can_list_room_wide_fro
         include_tag=None,
         exclude_tag=None,
         include_untagged=False,
+        state_events=ANY,
+        allows_timestamp=ANY,
     )
     mock_normalize.assert_not_awaited()
 
@@ -1147,6 +1176,8 @@ async def test_list_thread_tags_include_untagged_headline_query_from_runtime_con
         include_tag=None,
         exclude_tag="resolved",
         include_untagged=True,
+        state_events=ANY,
+        allows_timestamp=ANY,
     )
 
 
@@ -1226,6 +1257,8 @@ async def test_list_thread_tags_include_untagged_suppresses_in_thread_context_fa
         include_tag=None,
         exclude_tag=None,
         include_untagged=True,
+        state_events=ANY,
+        allows_timestamp=ANY,
     )
     mock_normalize.assert_not_awaited()
 
@@ -1260,6 +1293,8 @@ async def test_list_thread_tags_include_untagged_tag_filter_excludes_untagged_th
         include_tag=None,
         exclude_tag=None,
         include_untagged=True,
+        state_events=ANY,
+        allows_timestamp=ANY,
     )
 
 
@@ -1404,6 +1439,8 @@ async def test_list_thread_tags_tag_filters_query_room_wide_inside_thread(
         include_tag=include_tag,
         exclude_tag=exclude_tag,
         include_untagged=False,
+        state_events=ANY,
+        allows_timestamp=ANY,
     )
 
 
@@ -1448,6 +1485,9 @@ async def test_list_thread_tags_filters_thread_specific_payload() -> None:
         tag="blocked",
         include_tag=None,
         exclude_tag=None,
+        include_untagged=False,
+        state_events=ANY,
+        allows_timestamp=ANY,
     )
 
 

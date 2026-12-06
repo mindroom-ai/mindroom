@@ -28,6 +28,8 @@ from mindroom.matrix.visible_body import bundled_visible_body_preview, visible_b
 from mindroom.tool_system.events import body_without_tool_markers
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
     from nio.events import BadEventType
 
     from mindroom.config.main import Config
@@ -317,10 +319,13 @@ async def _bundled_replacement_body(
     config: Config,
     runtime_paths: RuntimePaths,
     trusted_sender_ids: Collection[str] | None = None,
+    allows_timestamp: Callable[[object], Awaitable[bool]] | None = None,
 ) -> str | None:
     """Return one canonical bundled replacement body using runtime-derived sender trust."""
     trusted_sender_ids = _resolved_trusted_sender_ids(config, runtime_paths, trusted_sender_ids)
     for candidate in bundled_replacement_candidates(event_source):
+        if allows_timestamp is not None and not await allows_timestamp(candidate.get("origin_server_ts")):
+            continue
         resolved_candidate = await resolve_event_source_content(candidate, client)
         body = bundled_visible_body_preview(
             resolved_candidate,
@@ -438,6 +443,7 @@ async def thread_root_body_preview(
     runtime_paths: RuntimePaths,
     trusted_sender_ids: Collection[str] | None = None,
     room_id: str | None = None,
+    allows_timestamp: Callable[[object], Awaitable[bool]] | None = None,
 ) -> str:
     """Return the canonical preview body for one thread root event."""
     trusted_sender_ids = _resolved_trusted_sender_ids(config, runtime_paths, trusted_sender_ids)
@@ -463,6 +469,7 @@ async def thread_root_body_preview(
         config=config,
         runtime_paths=runtime_paths,
         trusted_sender_ids=trusted_sender_ids,
+        allows_timestamp=allows_timestamp,
     )
     if replacement_body is not None:
         return message_preview(replacement_body)

@@ -5,12 +5,15 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import TYPE_CHECKING, Literal
 
+import nio
+
 from mindroom.custom_tools.attachment_helpers import (
     resolve_canonical_tool_thread_target,
     resolve_context_thread_id,
     resolve_requested_room_id,
     room_access_allowed,
 )
+from mindroom.custom_tools.room_read_history import read_room_history_window
 from mindroom.custom_tools.tool_payloads import custom_tool_payload, tool_context_or_error
 from mindroom.matrix.room_thread_pages import RoomThreadsPageError
 from mindroom.thread_tag_vocabulary import (
@@ -56,6 +59,32 @@ def _serialized_tags_for_output(
     if tag is None:
         return serialized
     return {tag: serialized[tag]} if tag in serialized else {}
+
+
+async def _visible_tag_listing(
+    context: ToolRuntimeContext,
+    room_id: str,
+    *,
+    tag: str | None,
+    include_tag: str | None,
+    exclude_tag: str | None,
+    include_untagged: bool = False,
+) -> ThreadTagsListing:
+    response = await context.client.room_get_state(room_id)
+    if not isinstance(response, nio.RoomGetStateResponse):
+        msg = "Failed to fetch room state for thread tags."
+        raise ThreadTagsError(msg)
+    window = await read_room_history_window(context, room_id, state_events=response.events)
+    return await list_tagged_threads(
+        context.client,
+        room_id,
+        tag=tag,
+        include_tag=include_tag,
+        exclude_tag=exclude_tag,
+        include_untagged=include_untagged,
+        state_events=response.events,
+        allows_timestamp=window.allows_timestamp,
+    )
 
 
 def _normalize_tool_tag(tag: str) -> str:
@@ -244,6 +273,14 @@ class ThreadTagsTools(Toolkit):
         assert thread_target.canonical_thread_id is not None
         normalized_thread_id = thread_target.canonical_thread_id
 
+        window = await read_room_history_window(context, resolved_room_id)
+        if not await window.allows_event(normalized_thread_id):
+            return self._payload(
+                "error",
+                action="tag",
+                room_id=resolved_room_id,
+                message="Target thread is unavailable.",
+            )
         try:
             state = await set_thread_tag(
                 context.client,
@@ -270,7 +307,7 @@ class ThreadTagsTools(Toolkit):
             room_id=resolved_room_id,
             thread_id=state.thread_root_id,
             tag=normalized_tag,
-            tags=_serialized_tags(state.tags),
+            tags=_serialized_tags(await state.visible_tags(window.allows_timestamp)),
         )
 
     async def _untag_thread(
@@ -319,6 +356,14 @@ class ThreadTagsTools(Toolkit):
             assert thread_target.canonical_thread_id is not None
             target_thread_id = thread_target.canonical_thread_id
 
+        window = await read_room_history_window(context, resolved_room_id)
+        if not await window.allows_event(target_thread_id):
+            return self._payload(
+                "error",
+                action="untag",
+                room_id=resolved_room_id,
+                message="Target thread is unavailable.",
+            )
         try:
             state = await remove_thread_tag(
                 context.client,
@@ -343,7 +388,7 @@ class ThreadTagsTools(Toolkit):
             room_id=resolved_room_id,
             thread_id=state.thread_root_id,
             tag=normalized_tag,
-            tags=_serialized_tags(state.tags),
+            tags=_serialized_tags(await state.visible_tags(window.allows_timestamp)),
         )
 
     async def _list_thread_tags(  # noqa: C901, PLR0911
@@ -390,8 +435,8 @@ class ThreadTagsTools(Toolkit):
         )
         if effective_thread_id is None:
             try:
-                listing: ThreadTagsListing = await list_tagged_threads(
-                    context.client,
+                listing = await _visible_tag_listing(
+                    context,
                     resolved_room_id,
                     tag=normalized_tag,
                     include_tag=normalized_include_tag,
@@ -441,8 +486,8 @@ class ThreadTagsTools(Toolkit):
         normalized_thread_id = thread_target.canonical_thread_id
 
         try:
-            listing = await list_tagged_threads(
-                context.client,
+            listing = await _visible_tag_listing(
+                context,
                 resolved_room_id,
                 tag=normalized_tag,
                 include_tag=normalized_include_tag,

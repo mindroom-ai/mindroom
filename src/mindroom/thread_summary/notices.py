@@ -21,11 +21,14 @@ from mindroom.thread_summary.state import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable, Sequence
+
     import nio
 
     from mindroom.agent_reply_membership import AgentReplyMembershipIndex
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.matrix.conversation_reads import ConversationReader
     from mindroom.matrix.provenance import OutboundProvenance
 
@@ -325,6 +328,7 @@ async def set_manual_thread_summary(
     entity_name: str,
     membership_index: AgentReplyMembershipIndex,
     pin: bool = True,
+    allows_history: Callable[[str, Sequence[ResolvedVisibleMessage]], Awaitable[bool]] | None = None,
 ) -> _ThreadSummaryWriteResult:
     """Write one validated manual summary for a canonical thread root.
 
@@ -344,6 +348,9 @@ async def set_manual_thread_summary(
             msg = "Failed to fetch thread history for the target thread."
             raise ThreadSummaryWriteError(msg) from exc
 
+        if allows_history is not None and not await allows_history(thread_id, thread_history):
+            msg = "Thread history is not fully visible to the requester."
+            raise ThreadSummaryWriteError(msg)
         state = current_thread_summary_from_history(
             client,
             room_id,

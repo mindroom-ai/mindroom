@@ -595,6 +595,7 @@ async def test_standalone_room_message_resolves_for_resolution_and_tags_not_thre
     events = {
         standalone_id: {
             "event_id": standalone_id,
+            "origin_server_ts": 1,
             "type": "m.room.message",
             "content": {"msgtype": "m.text", "body": "hi"},
         },
@@ -611,6 +612,7 @@ async def test_standalone_room_message_resolves_for_resolution_and_tags_not_thre
 
     context = _context(tmp_path, thread_id=None)
     context.client.room_get_event = AsyncMock(side_effect=get_event)
+    context.client.room_get_state = AsyncMock(return_value=RoomGetStateResponse([], context.room_id))
     context = replace(context, relations=make_relation_lookup(client=context.client))
 
     with (

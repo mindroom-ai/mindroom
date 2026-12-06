@@ -52,6 +52,9 @@ def _make_room_get_event_response(
     event.transaction_id = None
     event.source = {
         "type": "m.room.message",
+        "event_id": event_id,
+        "sender": sender,
+        "origin_server_ts": event.server_timestamp,
         "content": {
             "msgtype": "m.text",
             "body": event_id,
@@ -165,6 +168,7 @@ def make_matrix_client_mock(*, user_id: str = "@mindroom_test:example.com") -> A
     )
     client.room_get_event_relations = MagicMock(return_value=_empty_async_iterator())
     client.room_messages = AsyncMock(return_value=room_messages_response)
+    client.room_get_state = AsyncMock(return_value=nio.RoomGetStateResponse([], "!test:localhost"))
     client.joined_rooms = AsyncMock(return_value=nio.JoinedRoomsResponse(rooms=[]))
     client.list_direct_rooms = AsyncMock(return_value=nio.DirectRoomsErrorResponse("No direct rooms", "M_NOT_FOUND"))
     serve_media_from_download(client)

@@ -295,7 +295,7 @@ def is_standalone_thread_root(client: nio.AsyncClient, room_id: str, event: nio.
 class _RoomThreadRootIds(Response):
     """One /threads page without parsing its roots into events."""
 
-    entries: list[tuple[str, int]]
+    entries: list[tuple[str, int, int | None]]
     next_batch: str | None
 
     @classmethod
@@ -304,7 +304,12 @@ class _RoomThreadRootIds(Response):
         """Return IDs and activity times, or nio's error for a page that fails its schema."""
         del room_id
         entries = [
-            (root["event_id"], _activity_ts(root, root.get("origin_server_ts"))) for root in parsed_dict["chunk"]
+            (
+                root["event_id"],
+                _activity_ts(root, root.get("origin_server_ts")),
+                _matrix_int(root.get("origin_server_ts")),
+            )
+            for root in parsed_dict["chunk"]
         ]
         return cls(entries, parsed_dict.get("next_batch"))
 
@@ -315,8 +320,8 @@ async def thread_root_ids_page(
     *,
     limit: int,
     page_token: str | None = None,
-) -> tuple[list[tuple[str, int]], str | None]:
-    """Fetch root IDs and activity times without building any events."""
+) -> tuple[list[tuple[str, int, int | None]], str | None]:
+    """Fetch root IDs, activity times, and origin timestamps without building events."""
     response = await room_threads_page(client, room_id, _RoomThreadRootIds, limit=limit, page_token=page_token)
     return response.entries, response.next_batch
 

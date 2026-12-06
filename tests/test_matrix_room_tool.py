@@ -29,6 +29,7 @@ from mindroom.custom_tools.attachment_helpers import resolve_requested_room_id, 
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
 from mindroom.custom_tools.matrix_room import MatrixRoomTools
 from mindroom.custom_tools.matrix_room_threads import _check_questions, _extra_page_budgets, _RoomWorkflow
+from mindroom.custom_tools.room_read_history import read_room_history_window
 from mindroom.event_journal import approval_signals
 from mindroom.event_journal.approval_signals import PausedReply
 from mindroom.event_sources import EventSourceAccessDenial, EventSourceRegistry
@@ -785,7 +786,7 @@ async def test_threads_happy_path() -> None:
     assert "summary" not in payload["threads"][0]
     assert "workflow" not in payload["threads"][0]
     ctx.conversation_reader.read_strict.assert_not_awaited()
-    ctx.client.room_get_state.assert_not_awaited()
+    ctx.client.room_get_state.assert_awaited_once_with(ctx.room_id)
 
 
 @pytest.mark.asyncio
@@ -807,12 +808,14 @@ async def test_threads_precompute_trusted_sender_ids_once_for_previews() -> None
         runtime_paths: object,
         trusted_sender_ids: frozenset[str],
         room_id: str | None = None,
+        allows_timestamp: object = None,
     ) -> str:
         assert client is ctx.client
         assert config is ctx.config
         assert runtime_paths == ctx.runtime_paths
         assert trusted_sender_ids is trusted_sender_ids_for_assertion
         assert room_id == ctx.room_id
+        assert callable(allows_timestamp)
         return event.body
 
     trusted_sender_ids_for_assertion = trusted_sender_ids
@@ -1034,7 +1037,7 @@ async def test_threads_respects_limit() -> None:
         "!room:localhost",
         limit=3,
         page_token=None,
-        include_standalone_roots=None,
+        include_standalone_roots=True,
         workflow=None,
     )
     assert payload["status"] == "ok"
@@ -1114,7 +1117,7 @@ async def test_threads_page_token_is_forwarded_stripped(
         "!room:localhost",
         limit=20,
         page_token=expected_page_token,
-        include_standalone_roots=None,
+        include_standalone_roots=True,
         workflow=None,
     )
     assert payload["status"] == "ok"
@@ -1190,7 +1193,7 @@ async def test_threads_limit_clamping_end_to_end(limit: int | None, expected_lim
         "!room:localhost",
         limit=expected_limit,
         page_token=None,
-        include_standalone_roots=None,
+        include_standalone_roots=True,
         workflow=None,
     )
 
@@ -1660,6 +1663,7 @@ async def test_threads_skips_malformed_roots() -> None:
         runtime_paths=ctx.runtime_paths,
         trusted_sender_ids=ANY,
         room_id=ctx.room_id,
+        allows_timestamp=ANY,
     )
     mock_warning.assert_called_once()
 
@@ -2222,10 +2226,15 @@ async def test_workflow_question_probe_does_not_repeat_during_row_hydration() ->
         False,
         lambda _tid, ts: {"workflow": "needs_you", "why": "question"} if ts else {"workflow": "later"},
     )
-    root = _thread_event("$asking", sender=ctx.requester_id, latest_reply={"content": _question_prompt()})
+    root = _thread_event(
+        "$asking",
+        sender=ctx.requester_id,
+        latest_reply={"content": _question_prompt(), "origin_server_ts": 999},
+    )
+    window = await read_room_history_window(ctx, ctx.room_id)
     with patch("mindroom.custom_tools.matrix_room_threads.latest_reply_question_ts", return_value=999) as probe:
-        await _check_questions(ctx.client, [root], snapshot)
-        await _check_questions(ctx.client, [root], snapshot, include_idle=True)
+        await _check_questions(ctx.client, [root], snapshot, window)
+        await _check_questions(ctx.client, [root], snapshot, window, include_idle=True)
 
     assert snapshot.label("$asking") == {"workflow": "needs_you", "why": "question"}
     probe.assert_called_once()
@@ -3062,7 +3071,7 @@ async def test_threads_without_workflow_lets_a_preview_transport_error_through()
         pytest.raises(ClientError),
     ):
         await MatrixRoomTools().matrix_room(action="threads")
-    ctx.client.room_get_state.assert_not_awaited()
+    ctx.client.room_get_state.assert_awaited_once_with(ctx.room_id)
 
 
 @pytest.mark.asyncio

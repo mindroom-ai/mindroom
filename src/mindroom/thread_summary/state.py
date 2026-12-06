@@ -17,7 +17,7 @@ from mindroom.matrix.conversation_reads import complete_thread_history
 from mindroom.requester_identity import is_human_requester_id
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Sequence
+    from collections.abc import Awaitable, Callable, Collection, Sequence
 
     import nio
 
@@ -323,6 +323,7 @@ async def current_thread_summary(
     entity_name: str,
     membership_index: AgentReplyMembershipIndex,
     trusted_sender_ids: Collection[str],
+    allows_history: Callable[[str, Sequence[ResolvedVisibleMessage]], Awaitable[bool]] | None = None,
 ) -> SummaryState | None:
     """Return a thread's summary state under the trust and pin rules summary writers use.
 
@@ -342,6 +343,8 @@ async def current_thread_summary(
             thread_id=thread_id,
             error=str(exc),
         )
+        return None
+    if allows_history is not None and not await allows_history(thread_id, thread_history):
         return None
     return current_thread_summary_from_history(
         client,

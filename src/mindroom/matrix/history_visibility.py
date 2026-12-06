@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import nio
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Iterable
 
-__all__ = ["RoomHistory", "read_room_history"]
+__all__ = ["RoomHistory", "RoomHistoryState", "read_room_history"]
 
 # Matrix's history visibilities from the least strict; a value Matrix does not define counts as `joined`.
 _STRICTNESS = {"world_readable": 0, "shared": 1, "invited": 2, "joined": 3}
@@ -49,6 +50,43 @@ def _strictness(visibility: str) -> int:
     return _STRICTNESS.get(visibility, _STRICTNESS["joined"])
 
 
+@dataclass(frozen=True)
+class RoomHistoryState:
+    """History visibility and current joined members from an authoritative room-state snapshot."""
+
+    visibility: str
+    visibility_event: Mapping[str, Any] | None
+    joined_members: Mapping[str, Mapping[str, Any]]
+
+    @classmethod
+    def from_events(cls, state_events: Iterable[Mapping[str, Any]]) -> RoomHistoryState:
+        """Index the state once for any number of membership walks."""
+        visibility_event = None
+        joined: dict[str, Mapping[str, Any]] = {}
+        for event in state_events:
+            if not isinstance(event, Mapping):
+                continue
+            state_key = event.get("state_key")
+            match event.get("type"):
+                case "m.room.history_visibility" if state_key == "":
+                    visibility_event = event
+                case "m.room.member" if isinstance(state_key, str):
+                    if event["content"].get("membership") == "join":
+                        joined[state_key] = event
+                    else:
+                        joined.pop(state_key, None)
+        visibility = "shared" if visibility_event is None else visibility_event["content"].get("history_visibility")
+        return cls(visibility if isinstance(visibility, str) else "joined", visibility_event, joined)
+
+    async def history_for(self, client: nio.AsyncClient, room_id: str, user_id: str) -> RoomHistory | None:
+        """Read where the member's current view starts; None unless they are joined."""
+        member = self.joined_members.get(user_id)
+        if member is None:
+            return None
+        joined_at, invited_at = await _membership_start(client, room_id, member)
+        return RoomHistory(self.visibility, joined_at, invited_at)
+
+
 async def read_room_history(client: nio.AsyncClient, room_id: str, user_id: str) -> RoomHistory | None:
     """Read the room's history visibility and where ``user_id``'s view of it begins; None unless they are joined.
 
@@ -60,14 +98,15 @@ async def read_room_history(client: nio.AsyncClient, room_id: str, user_id: str)
     if not isinstance(response, nio.RoomGetStateResponse):
         msg = f"Room state read failed: {response}"
         raise RuntimeError(msg)  # noqa: TRY004
-    state = {(event["type"], event["state_key"]): event for event in response.events}
-    member = state.get(("m.room.member", user_id))
-    if member is None or member["content"].get("membership") != "join":
-        return None
-    visibility = state.get(("m.room.history_visibility", ""), {}).get("content", {}).get("history_visibility", "shared")
-    joined_at, invited_at = await _membership_start(client, room_id, member)
-    # A value that is not a string counts as `joined`.
-    return RoomHistory(visibility if isinstance(visibility, str) else "joined", joined_at, invited_at)
+    return await RoomHistoryState.from_events(response.events).history_for(client, room_id, user_id)
+
+
+def _member_timestamp(event: Mapping[str, Any]) -> int:
+    timestamp = event.get("origin_server_ts")
+    if not isinstance(timestamp, int) or isinstance(timestamp, bool):
+        msg = "Membership event has no valid origin_server_ts."
+        raise TypeError(msg)
+    return timestamp
 
 
 async def _membership_start(client: nio.AsyncClient, room_id: str, member: Mapping[str, Any]) -> tuple[int, int]:
@@ -77,7 +116,7 @@ async def _membership_start(client: nio.AsyncClient, room_id: str, member: Mappi
     """
     # The homeserver that sends an event sets its time, so only times the member's own homeserver set count.
     home = member["state_key"].partition(":")[2]
-    joined_at = invited_at = member["origin_server_ts"]
+    joined_at = invited_at = _member_timestamp(member)
     event = member
     for _ in range(_WALK_STEPS):
         replaced = event.get("unsigned", {}).get("replaces_state")
@@ -94,7 +133,7 @@ async def _membership_start(client: nio.AsyncClient, room_id: str, member: Mappi
         # Matrix lets no one be invited while joined, so the joins come first and the invites before them.
         if membership not in {"join", "invite"} or event["sender"].partition(":")[2] != home:
             break
+        invited_at = _member_timestamp(event)
         if membership == "join":
-            joined_at = event["origin_server_ts"]
-        invited_at = event["origin_server_ts"]
+            joined_at = invited_at
     return joined_at, invited_at

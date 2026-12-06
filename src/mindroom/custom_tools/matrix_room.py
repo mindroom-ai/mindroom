@@ -15,6 +15,11 @@ from mindroom.custom_tools.attachment_helpers import resolve_requested_room_id, 
 from mindroom.custom_tools.matrix_agent_discovery import CONTACT_STATUS_UNAVAILABLE, available_room_agents
 from mindroom.custom_tools.matrix_helpers import check_rate_limit
 from mindroom.custom_tools.matrix_room_threads import list_all_rooms_threads, list_room_threads
+from mindroom.custom_tools.room_read_history import (
+    HISTORY_SCOPED_STATE_TYPES,
+    read_history_scoped_state_content,
+    read_room_history_window,
+)
 from mindroom.custom_tools.tool_payloads import custom_tool_payload, tool_context_or_error
 from mindroom.matrix.client_visible_messages import message_preview
 from mindroom.matrix.joined_members import read_joined_members
@@ -186,6 +191,16 @@ class MatrixRoomTools(Toolkit):
         event_type: str,
         state_key: str,
     ) -> str:
+        if event_type in HISTORY_SCOPED_STATE_TYPES:
+            content = await read_history_scoped_state_content(context, room_id, event_type, state_key)
+            return self._payload(
+                "ok" if content is not None else "error",
+                action="state",
+                room_id=room_id,
+                event_type=event_type,
+                state_key=state_key,
+                **({"content": content} if content is not None else {"message": "Failed to fetch state event."}),
+            )
         try:
             response = await context.client.room_get_state_event(
                 room_id,
@@ -255,13 +270,15 @@ class MatrixRoomTools(Toolkit):
                 message=f"Failed to fetch room state: {response}",
             )
 
+        window = await read_room_history_window(context, room_id, state_events=response.events)
+        visible_events = [event for event in response.events if await window.allows_state_event(event)]
         if event_type is not None:
             matching_events = [
                 {
                     "state_key": event_dict.get("state_key", ""),
                     "content": event_dict.get("content", {}),
                 }
-                for event_dict in response.events
+                for event_dict in visible_events
                 if event_dict.get("type") == event_type
             ]
             return self._payload(
@@ -275,7 +292,7 @@ class MatrixRoomTools(Toolkit):
 
         state_events: list[dict[str, Any]] = []
         type_counts: dict[str, int] = defaultdict(int)
-        for event_dict in response.events:
+        for event_dict in visible_events:
             etype = event_dict.get("type", "")
             type_counts[etype] += 1
             if etype == "m.room.member":
