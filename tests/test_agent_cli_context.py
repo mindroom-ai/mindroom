@@ -16,6 +16,7 @@ from mindroom.agent_cli.minimal_agent import minimal_context_documents, minimal_
 from mindroom.agent_cli.protocol import ContextListOperation, ContextReadOperation
 from mindroom.agent_cli.response_owner import tool_catalog
 from mindroom.agent_cli.session import CliTurnOwner
+from mindroom.agent_loop.build import prompt_for_turn
 from mindroom.agent_loop.spec import RunContext
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
@@ -29,6 +30,7 @@ from mindroom.tool_system.agent_tool_calls import PreparedAgentToolCatalog
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.worker_routing import agent_workspace_root_path
+from tests.agent_tool_helpers import call_entrypoint, offered_function
 from tests.conftest import live_turn_tools_for_test
 from tests.test_agent_cli_authority import _runtime_context
 from tests.turn_model_helpers import turn_model
@@ -239,6 +241,55 @@ def _assert_skill_file_hint(document: str) -> None:
     argv = shlex.split(hint.removeprefix("Read with `").removesuffix("`."))
     assert argv[:-1] == ["mindroom-agent", "tools", "call", "agent.skill", "--json"]
     assert json.loads(argv[-1]) == {"name": "code-review", "path": "<file>"}
+
+
+@pytest.mark.asyncio
+async def test_skills_use_worker_filesystem_paths_without_shell(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When the agent only has a worker filesystem, skill output must not name primary paths."""
+    runtime = _runtime_context(tmp_path)
+    paths = replace(runtime.runtime_paths, process_env={"MINDROOM_SANDBOX_PROXY_URL": "http://runner.invalid"})
+    runtime.config.agents["helper"] = AgentConfig(
+        display_name="Helper",
+        tools=["filesystem"],
+        worker_tools=["filesystem"],
+        skills=["tdd"],
+    )
+    workspace = agent_workspace_root_path(paths.storage_root, "helper")
+    tdd = tmp_path / "primary-only-skills/tdd"
+    review = workspace / "skills/code-review"
+    for folder in (tdd, review):
+        folder.mkdir(parents=True)
+        (folder / "SKILL.md").write_text("Read the checklist.\n")
+        (folder / "checklist.bin").write_bytes(b"\x00")
+    monkeypatch.setattr(skills_module, "default_skill_roots", lambda _roots: [tdd])
+    build = agents.create_agent(
+        "helper",
+        runtime.config,
+        paths,
+        runtime.execution_identity,
+        knowledge=None,
+        model=turn_model(runtime.config, paths, "helper"),
+        plugins=config_plugins(runtime.config, paths),
+    )
+    assert "Worker-routed tools: `filesystem`." in system_text(prompt_for_turn(build))
+    assert not build.surface.cli_shell
+    skill = offered_function(build, "skill")
+    instructions = await call_entrypoint(skill, name="tdd")
+    assert isinstance(instructions, str)
+    assert "directory" not in json.loads(instructions)
+    binary = await call_entrypoint(skill, name="tdd", path="checklist.bin")
+    assert isinstance(binary, str)
+    assert "runnable_path" not in json.loads(binary)
+
+    instructions = await call_entrypoint(skill, name="code-review")
+    assert isinstance(instructions, str)
+    assert json.loads(instructions)["directory"] == "skills/code-review"
+    binary = await call_entrypoint(skill, name="code-review", path="checklist.bin")
+    assert isinstance(binary, str)
+    assert json.loads(binary)["runnable_path"] == "skills/code-review/checklist.bin"
 
 
 def test_minimal_mode_does_not_offer_approval_hidden_skills(tmp_path: Path) -> None:
