@@ -8,6 +8,7 @@ import copy
 import hashlib
 import json
 from dataclasses import dataclass, field, replace
+from functools import partial
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, Mock
 
@@ -33,7 +34,8 @@ from mindroom.llm.errors import (
     WarmCacheUnavailableError,
 )
 from mindroom.llm.media import Audio, File, Image, Video
-from mindroom.llm.messages import Message
+from mindroom.llm.message_meta import MessageMeta
+from mindroom.llm.messages import Message, stored_tool_call
 from mindroom.llm.provider import (
     ModelRequest,
     ReasoningDelta,
@@ -46,12 +48,15 @@ from mindroom.llm.provider import (
 )
 from mindroom.llm.request_context import bind_request_headers
 from mindroom.llm.request_identity import is_v2_stamp, request_prefixes
+from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.providers import credentials as provider_credentials
 from mindroom.providers import google_adc
 from mindroom.providers.gemini import adapter as gemini_adapter
 from mindroom.providers.gemini import files as gemini_files
 from mindroom.providers.gemini import wire as gemini_wire
 from mindroom.providers.ollama.adapter import build_provider as build_ollama_provider
+from mindroom.providers.pipeline import fallback as fallback_stage
+from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.synthetic_adapter import build_provider as build_synthetic_provider
 from tests.providers.bare_adapter import patch_turn_clock
 from tests.providers.gemini_ollama_support import (
@@ -1074,6 +1079,94 @@ async def test_gemini_replays_undecodable_tool_arguments_as_empty(tmp_path: Path
     ]
 
 
+def _weather_result(call_id: str) -> Message:
+    return Message(role="tool", tool_call_id=call_id, tool_name="get_weather", content="Rain.")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("signature", [None, "", "c2lnMQ=="], ids=["null", "empty", "real"])
+async def test_gemini_signs_only_the_first_call_in_each_model_content(signature: str | None, tmp_path: Path) -> None:
+    """The first call needs its own signature even when a later merged call is signed."""
+    first_call = {**stored_tool_call("first", "get_weather", "{}"), "thought_signature": signature}
+    signed_call = {**stored_tool_call("parallel", "get_weather", "{}"), "thought_signature": "c2lnMg=="}
+    sequential = Message(role="assistant", tool_calls=[stored_tool_call("next", "get_weather", "{}")])
+    messages = (
+        Message(role="user", content="Weather?"),
+        Message(role="assistant", content="Checking."),
+        Message(role="assistant", tool_calls=[first_call]),
+        Message(role="assistant", tool_calls=[signed_call]),
+        _weather_result("first"),
+        _weather_result("parallel"),
+        sequential,
+        _weather_result("next"),
+        Message(role="assistant", content="Bring a raincoat."),
+        Message(role="user", content="Thanks."),
+    )
+
+    sent, _ = await run_adapter(GEMINI, _request(*messages), tmp_path, gemini_sse(_gemini_chunk({"text": "ok"})))
+
+    parallel_parts, sequential_parts, _ = [
+        content["parts"] for content in sent["body"]["contents"] if content["role"] == "model"
+    ]
+    text, first, second = parallel_parts
+    assert text == {"text": "Checking."}
+    assert (first["functionCall"]["id"], first["thoughtSignature"]) == ("first", signature or _FOREIGN_CALL_SIGNATURE)
+    assert (second["functionCall"]["id"], second["thoughtSignature"]) == ("parallel", "c2lnMg==")
+    (single,) = sequential_parts
+    assert (single["functionCall"]["id"], single["thoughtSignature"]) == ("next", _FOREIGN_CALL_SIGNATURE)
+
+
+@pytest.mark.asyncio
+async def test_gemini_resumes_its_own_signed_history_after_a_gemini_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real adapters keep their own signatures, not signatures from the other endpoint or project."""
+    monkeypatch.setattr(fallback_stage, "_COOLDOWN_UNTIL", {})
+
+    def tool_reply(call_id: str, signature: str) -> httpx.Response:
+        call = {"id": call_id, "name": "get_weather", "args": {}}
+        return gemini_sse(_gemini_chunk({"functionCall": call, "thoughtSignature": signature}))
+
+    primary_wire = Wire(
+        tool_reply("primary", "c2lnMQ=="),
+        httpx.Response(503, json={"error": {"code": 503, "message": "The model is overloaded"}}),
+        gemini_sse(_gemini_chunk({"text": "Bring a raincoat."})),
+    )
+    backup_wire = Wire(tool_reply("backup-1", "c2lnMg=="), tool_reply("backup-2", "c2lnMw=="))
+    primary = build_adapter(GEMINI_VERTEX, tmp_path, primary_wire.respond)
+    backup = build_adapter(GEMINI, tmp_path, backup_wire.respond)
+    chain = [ChainModel("backup", None, lambda: backup, "backup")]
+    stream = partial(fallback_stream, model_name="primary", chain=chain, cooldown_key="primary")
+    messages = [Message(role="user", content="Weather?")]
+
+    async def step() -> Message:
+        events = [event async for event in stream(primary, _request(*messages, tools=(WEATHER,)))]
+        return _completed(events).message
+
+    for call_id, route in [("primary", None), ("backup-1", "backup"), ("backup-2", "backup")]:
+        reply = await step()
+        assert reply.meta.fallback_model == route
+        messages.extend((reply, _weather_result(call_id)))
+
+    # Expire the cooldown before the next step, replaying the last fallback reply from storage.
+    monkeypatch.delitem(fallback_stage._COOLDOWN_UNTIL, "primary")
+    messages[-2] = Message.from_dict(messages[-2].to_dict())
+    assert (await step()).content == "Bring a raincoat."
+
+    def signatures(wire: Wire, index: int = -1) -> list[str]:
+        return [
+            part["thoughtSignature"]
+            for content in wire.body(index)["contents"]
+            for part in content["parts"]
+            if "functionCall" in part
+        ]
+
+    assert signatures(backup_wire, 0) == [_FOREIGN_CALL_SIGNATURE]
+    assert signatures(backup_wire) == [_FOREIGN_CALL_SIGNATURE, "c2lnMg=="]
+    assert signatures(primary_wire) == ["c2lnMQ==", _FOREIGN_CALL_SIGNATURE, _FOREIGN_CALL_SIGNATURE]
+
+
 @pytest.mark.asyncio
 async def test_gemini_default_sampling_models_omit_sampling_controls(tmp_path: Path) -> None:
     """Models that require their provider's sampling defaults never receive temperature, top_p, or top_k."""
@@ -1328,6 +1421,70 @@ _SEARCH_CALL = {"id": "search-1", "toolType": "GOOGLE_SEARCH_WEB", "args": {"que
 _SEARCH_RESULT = {"id": "search-1", "toolType": "GOOGLE_SEARCH_WEB", "response": {"results": ["Rain."]}}
 _STORED_SEARCH_CALL = {"id": "search-1", "tool_type": "GOOGLE_SEARCH_WEB", "args": {"queries": ["Paris weather"]}}
 _STORED_SEARCH_RESULT = {"id": "search-1", "tool_type": "GOOGLE_SEARCH_WEB", "response": {"results": ["Rain."]}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("signed_route", "request_route", "keep"),
+    [(None, None, True), ("gemini-backup", "other-gemini-backup", False), (None, "gemini-backup", False)],
+    ids=["same-route", "other-fallback", "primary-on-fallback"],
+)
+async def test_gemini_replays_signatures_only_for_their_own_route(
+    signed_route: str | None,
+    request_route: str | None,
+    *,
+    keep: bool,
+    tmp_path: Path,
+) -> None:
+    """Foreign calls still replay, but their reasoning and server-side parts belong to their original route."""
+    signed = Message(
+        role="assistant",
+        tool_calls=[{**stored_tool_call("native", "get_weather", "{}"), "thought_signature": "c2lnMQ=="}],
+        provider_data={
+            "gemini_parts": [
+                {"text": "", "thought_signature": "c2lnMQ=="},
+                {"text": "Checking.", "thought_signature": "c2lnMg=="},
+                {"tool_call": _STORED_SEARCH_CALL, "thought_signature": "c2lnMQ=="},
+                {"function_call_id": "native"},
+            ],
+        },
+        meta=MessageMeta(fallback_model=signed_route),
+        metrics=MessageMetrics(tokens=TokenCounts(reasoning_tokens=100)),
+    )
+    foreign = Message(
+        role="assistant",
+        tool_calls=[stored_tool_call("foreign", "get_weather", "{}")],
+        provider_data={"reasoning_details": [{"type": "reasoning.encrypted", "data": "sealed"}]},
+        meta=MessageMeta(fallback_model="openrouter-backup"),
+        metrics=MessageMetrics(tokens=TokenCounts(reasoning_tokens=200)),
+    )
+    request = _request(
+        Message(role="user", content="Weather?"),
+        signed,
+        _weather_result("native"),
+        foreign,
+        _weather_result("foreign"),
+        tools=(WEATHER,),
+        fallback_model=request_route,
+    )
+    wire = Wire(gemini_sse(_gemini_chunk({"text": "ok"})))
+    adapter = build_adapter(_config(GEMINI, search=True), tmp_path, wire.respond)
+
+    _completed([event async for event in adapter.stream(request)])
+
+    native, other = (wire.body()["contents"][index]["parts"] for index in (1, 3))
+    expected_prefix = [{"text": "Checking."}]
+    if keep:
+        expected_prefix = [
+            {"text": "", "thoughtSignature": "c2lnMQ=="},
+            {"text": "Checking.", "thoughtSignature": "c2lnMg=="},
+            {"toolCall": _STORED_SEARCH_CALL, "thoughtSignature": "c2lnMQ=="},
+        ]
+    assert native[:-1] == expected_prefix
+    assert native[-1]["thoughtSignature"] == ("c2lnMQ==" if keep else _FOREIGN_CALL_SIGNATURE)
+    assert other[0]["thoughtSignature"] == _FOREIGN_CALL_SIGNATURE
+    unmetered = replace(request, messages=tuple(replace(msg, metrics=MessageMetrics()) for msg in request.messages))
+    assert adapter.request_tokens(request) - adapter.request_tokens(unmetered) == (100 if keep else 0)
 
 
 @pytest.mark.asyncio
