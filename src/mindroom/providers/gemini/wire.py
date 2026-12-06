@@ -156,6 +156,9 @@ async def format_contents(
         elif parts:
             contents.append({"role": role, "parts": parts})
     for content in contents:
+        if content["role"] == "model":
+            # Only add this on the wire; it doesn't carry reasoning for gemini_request_parts to count.
+            _sign_unsigned_function_calls(content["parts"])
         # Gemini 4 rejects a last user turn that ends with anything but its function responses, as a request ending
         # with a model turn, so the text and media that follow tool results go before them.
         content["parts"].sort(key=lambda part: "function_response" in part)
@@ -198,6 +201,13 @@ def gemini_request_parts(
 
 def _is_tool_result(message: Message) -> bool:
     return message.role == "tool" and message.tool_name is not None
+
+
+def _sign_unsigned_function_calls(parts: Sequence[dict[str, Any]]) -> None:
+    """Add Google's documented dummy signature to the first call of an otherwise unsigned model step."""
+    calls = [part for part in parts if "function_call" in part]
+    if calls and not any(part.get("thought_signature") for part in calls):
+        calls[0]["thought_signature"] = b"skip_thought_signature_validator"
 
 
 def _message_parts(message: Message, role: str, *, server_tool_parts: bool) -> list[dict[str, Any]]:

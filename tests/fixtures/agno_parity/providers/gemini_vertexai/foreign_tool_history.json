@@ -175,7 +175,8 @@
                   "unit": "celsius"
                 },
                 "name": "get_weather"
-              }
+              },
+              "thoughtSignature": "c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I="
             }
           ],
           "role": "model"
