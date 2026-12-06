@@ -15,6 +15,7 @@ import pytest
 
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.config.approval import ApprovalRuleConfig
+from mindroom.config.models import ModelConfig
 from mindroom.config.participation import ParticipationConfig
 from mindroom.constants import MATRIX_RESPONSE_EVENT_ID_METADATA_KEY, resolve_runtime_paths
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
@@ -28,6 +29,7 @@ from mindroom.participation import ParticipationDecision
 from mindroom.providers.login_notices import (
     FallbackLoginNotice,
     disconnected_notice_sent,
+    format_fallback_login_notice,
     mark_disconnected_notice_sent,
     reset_disconnected_notice,
 )
@@ -116,6 +118,27 @@ def test_disconnected_episode_and_terminal_copy(tmp_path: Path) -> None:
     assert "https://example.org/connections/#model-accounts" in describe_reply_error(error, runtime_paths=paths).summary
 
 
+@pytest.mark.parametrize(
+    ("label", "provider", "expected_label"),
+    [
+        ("Astra", "openai", "Astra (OpenAI)"),
+        ("Sonnet", "anthropic", "Sonnet (Anthropic)"),
+        ("Astra (OpenRouter)", "openrouter", "Astra (OpenRouter)"),
+        ("Astra (openrouter)", "openrouter", "Astra (openrouter)"),
+        ("Astra", None, "Astra"),
+        ("Astra", "  ", "Astra"),
+    ],
+)
+def test_fallback_login_notice_names_provider(label: str, provider: str | None, expected_label: str) -> None:
+    notice = format_fallback_login_notice(
+        FallbackLoginNotice("codex", "backup"),
+        fallback_label=label,
+        fallback_provider=provider,
+        connections_url=None,
+    )
+    assert f"I used {expected_label} for this reply." in notice
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("empty", [False, True], ids=["model-switch", "empty-retry"])
 async def test_same_turn_retry_preserves_login_fallback(*, empty: bool) -> None:
@@ -138,12 +161,17 @@ async def test_same_turn_retry_preserves_login_fallback(*, empty: bool) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("configured_fallback", [False, True], ids=["unconfigured-fallback", "configured-fallback"])
 async def test_visible_human_reply_posts_notice_once_until_reset(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     streaming: bool,
+    *,
+    configured_fallback: bool,
 ) -> None:
     bot = _bot(tmp_path)
+    if configured_fallback:
+        bot.config.models["backup"] = ModelConfig(provider="openai", id="gpt-6.2-astra", display_name="Astra")
     runner = unwrap_extracted_collaborator(bot._response_runner)
     paths = runner.deps.runtime_paths
     assert bot.client is not None
@@ -199,7 +227,59 @@ async def test_visible_human_reply_posts_notice_once_until_reset(
             notices = _notices(bot.client)
             assert len(notices) == (0, 0, 0, 0, 1, 1, 2)[index]
             assert disconnected_notice_sent(paths.storage_root, "@user:localhost", "codex") == (index >= 4)
-    assert all("I used backup for this reply" in notice for notice in notices)
+    fallback_label = "Astra (OpenAI)" if configured_fallback else "backup"
+    for notice in notices:
+        assert f"I used {fallback_label} for this reply." in notice
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "openai_base_url", "expected_label"),
+    [
+        pytest.param(
+            ModelConfig(
+                provider="openai",
+                id="orcarouter/auto",
+                extra_kwargs={"base_url": "https://api.orcarouter.ai/v1"},
+            ),
+            None,
+            "orcarouter/auto",
+            id="authored-base-url",
+        ),
+        pytest.param(
+            ModelConfig(provider="openai", id="gpt-6.2-astra", display_name="Astra"),
+            "http://localhost:8080/v1",
+            "Astra",
+            id="env-base-url",
+        ),
+        pytest.param(
+            ModelConfig(provider="ollama", id="qwen3.8:27b", host="http://localhost:11434", display_name="Qwen"),
+            None,
+            "Qwen (Ollama)",
+            id="ollama-host",
+        ),
+    ],
+)
+async def test_notice_attributes_fallback_provider_by_endpoint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    model: ModelConfig,
+    openai_base_url: str | None,
+    expected_label: str,
+) -> None:
+    if openai_base_url is not None:
+        (tmp_path / ".env").write_text(f"OPENAI_BASE_URL={openai_base_url}\n", encoding="utf-8")
+    bot = _bot(tmp_path)
+    bot.config.models["backup"] = model
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    assert bot.client is not None
+    unique_room_send_responses(bot.client)
+    install_model_providers(monkeypatch, {"default": _model(login_required_error())})
+    with patch_response_runner_module(typing_indicator=_noop_typing_indicator):
+        await runner.generate_response(_plain_request(_target()))
+        assert await wait_for_background_tasks(2)
+    [notice] = _notices(bot.client)
+    assert f"I used {expected_label} for this reply." in notice
 
 
 def _notices(client: MagicMock) -> list[str]:

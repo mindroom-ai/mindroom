@@ -26,7 +26,7 @@ from mindroom.llm.errors import (
 from mindroom.logging_config import get_logger
 from mindroom.origins import configured_public_url
 from mindroom.providers.login_notices import connections_model_accounts_url
-from mindroom.providers.names import ROUTE_PROVIDERS, provider_route
+from mindroom.providers.names import display_provider_name
 from mindroom.redaction import REDACTED, redact_sensitive_text
 from mindroom.tool_system.runtime_context import current_execution_identity
 
@@ -164,13 +164,6 @@ def model_error_labels(model: Mapping[str, str] | None) -> tuple[str | None, str
     return model.get("display_name") or model.get("id") or None, model.get("provider") or None
 
 
-def _display_provider_name(provider: str | None) -> str | None:
-    if not provider or not provider.strip():
-        return None
-    stripped = provider.strip()
-    return ROUTE_PROVIDERS.get(provider_route(stripped), stripped)
-
-
 def _stall_duration_label(safe_error: str) -> str | None:
     match = _STALL_DURATION_RE.search(safe_error)
     if match is None:
@@ -220,7 +213,7 @@ def empty_response_error_info(
 ) -> dict[str, Any]:
     """Return structured ``io.mindroom.ai_run["error"]`` metadata for an exhausted empty model response."""
     resolved_model = model_label.strip() if model_label and model_label.strip() else None
-    resolved_provider = _display_provider_name(provider)
+    resolved_provider = display_provider_name(provider)
     return _ReplyErrorInfo(
         kind="provider_unavailable",
         title=f"{resolved_model} returned an empty response" if resolved_model else "Empty response",
@@ -357,7 +350,7 @@ def describe_reply_error(
     resolved_model = model_label.strip() if model_label and model_label.strip() else None
     model_text = resolved_model or "The model"
     raw_provider = (provider_error.provider or provider) if provider_error is not None else None
-    resolved_provider = _display_provider_name(raw_provider)
+    resolved_provider = display_provider_name(raw_provider)
     status_code = provider_error.status_code if provider_error is not None else None
     code = (
         _redact_user_error_text(provider_error.code, max_length=_MAX_ERROR_CODE_CHARS)
