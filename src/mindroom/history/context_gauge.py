@@ -129,6 +129,8 @@ def _can_append(request: ModelRequest, model: ModelProvider, *, staged_input: bo
                 break
             if message.role == "tool" or is_media_follow_up(message):
                 return False
+            if message.role == "user" and not message.is_turn_context:
+                break
     return True
 
 
@@ -219,7 +221,7 @@ def _cache_part(request: ModelRequest, size: RequestSize) -> str:
         cache.status in (PromptCacheStatus.WARM, PromptCacheStatus.EXPIRING)
         and anchor is not None
         and anchor.tokens > 0
-        and (anchor.cache_read_tokens is not None or anchor.cache_write_tokens is not None)
+        and anchor.cache_read_tokens is not None
         and size.anchor_index is not None
         and not any(message.role == "assistant" for message in request.messages[size.anchor_index + 1 :])
     ):

@@ -514,6 +514,7 @@ def _measure_mindroom_loop(result: RunResult, cli_log: Path | None) -> Iterator[
         request_template: ModelRequest,
         resumed: Sequence[RunRequirement] | None = None,
         nested_host: NestedToolHost | None = None,
+        started_monotonic: float | None = None,
     ) -> AsyncIterator[LoopEvent]:
         if result.arm in ("mindroom_monty", "mindroom_monty_only") and "code_mode" not in tools.functions:
             msg = "Code Mode tool was not built; install mindroom[code_mode]"
@@ -531,6 +532,7 @@ def _measure_mindroom_loop(result: RunResult, cli_log: Path | None) -> Iterator[
                 request_template=request_template,
                 resumed=resumed,
                 nested_host=nested_host,
+                started_monotonic=started_monotonic,
             )
             async with closing_async_stream(stream):
                 async for event in stream:

@@ -182,7 +182,7 @@ def agent_loop_hooks(
         history_settings=build.history_settings,
         deferred_tools=build.request_template.deferred_tools,
         compact_context_hint=hint,
-        # Inner CLI calls count toward the cap but not the run's provider-facing tool counter.
+        # PreparedAgentToolCatalog counts Bash and inner CLI calls, unlike record.counted_tool_calls.
         show_tool_limit=build.surface.mode != "minimal",
         tool_middleware=agent_tool_middleware(build),
         tool_hook_registry=build.tool_hook_registry,

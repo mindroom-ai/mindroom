@@ -44,7 +44,7 @@ from mindroom.hooks.enrichment import render_transient_context
 from mindroom.llm.events import RunFinished
 from mindroom.llm.media import Audio, File, Image, Video
 from mindroom.llm.message_meta import MessageMeta
-from mindroom.llm.messages import Message, stable_serialize, system_text
+from mindroom.llm.messages import Message, is_context_gauge_message, stable_serialize, system_text
 from mindroom.llm.provider import TokenCounter, TurnCompleted
 from mindroom.llm.runs import RunStatus
 from mindroom.media_inputs import MediaInputs
@@ -682,7 +682,9 @@ async def _reply_with(
         session_id=session_id,
         thread=thread,
     )
-    assert request.messages[-1].files == (attachment,)
+    prompt_message = next(message for message in reversed(request.messages) if not is_context_gauge_message(message))
+    assert prompt_message.role == "user"
+    assert prompt_message.files == (attachment,)
     return text, request
 
 
