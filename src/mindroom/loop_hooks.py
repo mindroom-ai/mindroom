@@ -182,6 +182,8 @@ def agent_loop_hooks(
         history_settings=build.history_settings,
         deferred_tools=build.request_template.deferred_tools,
         compact_context_hint=hint,
+        # Inner CLI calls count toward the cap but not the run's provider-facing tool counter.
+        show_tool_limit=build.surface.mode != "minimal",
         tool_middleware=agent_tool_middleware(build),
         tool_hook_registry=build.tool_hook_registry,
         participation=participation,
@@ -268,6 +270,7 @@ def _loop_hooks(
     history_settings: ResolvedHistorySettings,
     deferred_tools: DeferredTools,
     compact_context_hint: CompactContextHint = "none",
+    show_tool_limit: bool = True,
     tool_middleware: tuple[ToolMiddleware, ...],
     participation: ParticipationGate | None,
     job_definitions: JobActor | None,
@@ -342,6 +345,7 @@ def _loop_hooks(
             pruned_tool_output_version=turn.pruned_tool_output_version,
             on_handoff_folded=clear_turn_start_job_notes,
             compact_context_hint=compact_context_hint,
+            show_tool_limit=show_tool_limit,
         ),
     )
     checkpoint = checkpoint_hooks(turn.storage, on_saved=acknowledge_saved_run) if turn.checkpoints else None

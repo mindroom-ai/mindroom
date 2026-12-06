@@ -133,6 +133,7 @@ class _MidTurnCompaction:
     pruned_tool_output_version: int
     on_handoff_folded: Callable[[], None] | None = None
     compact_context_hint: CompactContextHint = "none"
+    show_tool_limit: bool = True
     # Don't retry failed or ineffective automatic folds until a reload or a new hook on approval resume.
     stopped_config: Config | None = None
     _live: tuple[Config, HistoryPreparationInputs, _Policy | None] = field(init=False)
@@ -211,7 +212,7 @@ class _MidTurnCompaction:
             step=(record.model_calls or 0) + 1,
             max_steps=state.model_call_budget.limit if state.model_call_budget is not None else None,
             tool_calls=record.counted_tool_calls,
-            max_tool_calls=state.max_tool_calls_per_turn,
+            max_tool_calls=state.max_tool_calls_per_turn if self.show_tool_limit else None,
             elapsed_seconds=usage.elapsed_seconds,
             cost_usd=usage.cost_usd,
             cost_partial=usage.cost_unknown,
@@ -304,6 +305,7 @@ def mid_turn_compaction_hook(
     pruned_tool_output_version: int = PRUNED_TOOL_OUTPUT_VERSION,
     on_handoff_folded: Callable[[], None] | None = None,
     compact_context_hint: CompactContextHint = "none",
+    show_tool_limit: bool = True,
 ) -> BeforeRequestHook:
     """Return the pre-request hook that compacts one run's long turn before a request that would exceed its window.
 
@@ -332,6 +334,7 @@ def mid_turn_compaction_hook(
         pruned_tool_output_version=pruned_tool_output_version,
         on_handoff_folded=on_handoff_folded,
         compact_context_hint=compact_context_hint,
+        show_tool_limit=show_tool_limit,
     )
 
     async def hook(state: LoopState) -> RequestDecision:

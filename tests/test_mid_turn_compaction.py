@@ -157,6 +157,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.agent_loop.model_loop import BeforeRequestHook, RequestDecision, TextContinuation
+    from mindroom.agent_modes import AgentMode
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.history.types import CompactionLifecycle
@@ -3230,12 +3231,19 @@ def _assert_gauges_after_fold(
 
 
 @pytest.mark.asyncio
-async def test_minimal_meter_points_to_the_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("mode", ["minimal", "standard"])
+async def test_meter_matches_the_tool_surface_and_its_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: AgentMode,
+) -> None:
     config, paths = _config(tmp_path, context_window=48_000)
     assert config.defaults.compaction is not None
     config.defaults.compaction.threshold_tokens = 20_000
     config.memory.backend = "none"
-    config.agents["test_agent"].tools = [ToolConfigEntry(name=name) for name in ("shell", "compact_context")]
+    agent = config.agents["test_agent"]
+    agent.tools = [ToolConfigEntry(name=name) for name in ("shell", "compact_context", "calculator")]
+    agent.max_tool_calls_per_turn = 6
 
     async def skip_cli_binding(
         _build: object,
@@ -3246,15 +3254,23 @@ async def test_minimal_meter_points_to_the_cli(tmp_path: Path, monkeypatch: pyte
         return spec, hooks
 
     monkeypatch.setattr("mindroom.ai.minimal_attempt", skip_cli_binding)
-    model = ScriptedModel([answer("Done.")])
+    model = ScriptedModel([calls(tool_call("calculate", "sum", action="add", a=1, b=2)), answer("Done.")])
     install_model_providers(monkeypatch, {"default": model})
-    monkeypatch.setattr(RequestSizer, "size", lambda *_args, **_kwargs: RequestSize(12_000, reported=False))
 
-    await ai_response(replace(make_turn_context("test_agent"), agent_mode="minimal"), paths, config)
+    def size(_self: RequestSizer, request: ModelRequest, **_kwargs: object) -> RequestSize:
+        return RequestSize(12_000 if request.messages[-1].role == "tool" else 9_999, reported=False)
 
-    assert model.requests
-    text = model.requests[0].messages[-1].get_content_string()
-    assert "Threshold 50%: run `mindroom-agent tools call compact_context.compact_context" in text
+    monkeypatch.setattr(RequestSizer, "size", size)
+    await ai_response(replace(make_turn_context("test_agent"), agent_mode=mode), paths, config)
+
+    _, metered = model.requests
+    text = metered.messages[-1].get_content_string()
+    if mode == "minimal":
+        assert "step 2, 1 tool\n" in text
+        assert "Threshold 50%: run `mindroom-agent tools call compact_context.compact_context" in text
+    else:
+        assert "step 2, 1/6 tools\n" in text
+        assert "Threshold 50%: call compact_context(focus=...)" in text
 
 
 @pytest.mark.asyncio
