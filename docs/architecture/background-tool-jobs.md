@@ -5,8 +5,8 @@ What the feature does and how to configure it is on [Agent Orchestration](../too
 
 ## Decisions
 
-- A reply never waits for background work: it ends with its answer while its jobs run on, so the reply lifecycle, reply tables, and delivery stay as they are without jobs.
-- Only a newer human message releases a tool's wait; scheduled turns, other agents' messages, and follow-ups queue behind the reply instead of detaching its work.
+- To avoid delaying answers for independent work, a reply ends with its answer while its jobs run on, unless it accepts its one offer to wait for jobs still running.
+- A newer human message can release a tool's wait; scheduled turns, other agents' messages, and follow-ups queue behind the reply instead of detaching its work.
   No time limit stands in for that message in scheduled, hook, or follow-up replies, because where a turn came from does not tell whether a person can release it: router relays, follow-ups, and silent schedules each broke that guess; a reply that waits on a call that never ends shows its job for cancelling.
   A run whose request carried the pause notice for that message runs no further call: calls its model makes anyway end the run unrun, because each gated call would otherwise become a job with a new card at once, for as long as the model kept calling; a subagent the paused batch runs keeps working until its own request carries the notice.
 - With `mid_turn`, a wait and the post-batch check share one judgment per queued snapshot, so each queue gets one decision and at most one defer reaction, and a message the judge lets wait never moves a call to the background.
@@ -124,7 +124,7 @@ Nested tools stay within their outer execution owner.
 Subagent follow-ups use reusable sessions after the previous child turn finishes; injecting instructions into a running child is outside scope.
 Subagent calls of one model step that run as jobs run at the same time, as other managed calls do; of two follow-ups to one subagent in that step, the one that finds the other's turn running fails as busy.
 An earlier subagent job whose outcome save failed, or that waited while background jobs were turned off, can report the attempt its saved child names, or an interruption, instead of its final answer, when a follow-up advanced its handle before a crash or a later start recovered it; its child never runs twice.
-A notice reaches only a model step after a tool batch; a reply that ends without another tool call leaves the job to its follow-up.
+An ended-job notice during a reply reaches the model only after a tool batch; a reply that ends without another tool call leaves the job to its follow-up.
 A follow-up in a session switched to minimal mode runs and reports results it cannot acknowledge, so a later standard reply may report them again.
 A follow-up whose turn ends without collecting its jobs is not admitted again in the same process; they wait for the next reply's note.
 A follow-up also gives way to a waiting message the agent then leaves unanswered, such as one addressed to another agent, and its jobs wait for the next reply's note.

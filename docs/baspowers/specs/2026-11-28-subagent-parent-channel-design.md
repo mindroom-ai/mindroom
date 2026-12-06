@@ -90,8 +90,8 @@ Mirrors `WorkflowPeerTools`:
 
 ### 4. Delivery Across All Parent States
 - **Foreground blocking wait (`tool_jobs/runtime.py`):**
-  - `ToolJobRuntime.wait` records `start_blocker_seq = latest_blocker_seq(parse_parent_channel(entry.job.adapter.get(PARENT_CHANNEL_KEY)))` for delegation jobs.
-  - Inside the wait loop, if `entry.job.status not in TERMINAL_STATUSES` and `has_unseen_blocker(state, after_seq=max(state.delivered_seq, start_blocker_seq))`, marks updates up to `latest_blocker_seq(state)` delivered (persisting via `_publish` without consuming the job!) and returns `_JobWait(await self._snapshot(entry))`.
+  - An unread blocker from the target job releases the wait, even if it arrived before the wait began. `delivered_seq`, not `woke_seq`, determines whether it was read: queuing a follow-up is not delivery.
+  - The wait returns a running job handle with its unread updates and marks those updates delivered without consuming the job.
   - `format_job_handle(job)` includes any latest blocker/update text and `attachment_ids` when present; `job_summary(job)` includes `parent_updates` / `attachment_ids` for `job(action="list"|"wait")`.
   - Wait callers (`tool_jobs/execution.py` and `custom_tools/job.py`) call `grant_parent_attachments(context, state.attachment_ids)` when receiving a running handle or terminal outcome of a delegation job.
 - **Active parent (`tool_jobs/notices.py`):**
