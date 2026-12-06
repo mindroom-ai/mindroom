@@ -371,7 +371,11 @@ async def test_screenshot_response_becomes_model_visible_image(monkeypatch: pyte
 
 
 @pytest.mark.asyncio
-async def test_screenshot_can_return_turn_scoped_sendable_attachment(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("state_omitted", [False, True])
+async def test_screenshot_can_return_turn_scoped_sendable_attachment(
+    monkeypatch: pytest.MonkeyPatch,
+    state_omitted: bool,
+) -> None:
     """Opt-in screenshots reuse encrypted MXC media without creating a plaintext file."""
     context = SimpleNamespace(
         session_id="session-1",
@@ -382,11 +386,17 @@ async def test_screenshot_can_return_turn_scoped_sendable_attachment(monkeypatch
         runtime_attachment_ids=[],
         runtime_media_attachments={},
     )
+    observation = "both" if state_omitted else None
+    body: dict[str, object] = {"action": "screenshot", "observation": {"mode": observation or "screenshot"}}
+    if state_omitted:
+        body["warning"] = "Desktop state exceeded the inline reply size limit and was omitted."
+    else:
+        body.update(state={"state_id": "state-1"}, capture={"width": 800, "height": 600})
     response = DesktopResponse(
         request_id="request-1",
         session_id="session-1",
         ok=True,
-        result={"capture": {"width": 800, "height": 600}},
+        result=body,
         screenshot=MEDIA,
     )
     monkeypatch.setattr("mindroom.custom_tools.desktop.get_tool_runtime_context", lambda: context)
@@ -402,10 +412,15 @@ async def test_screenshot_can_return_turn_scoped_sendable_attachment(monkeypatch
     result = await _configured_tool(monkeypatch).desktop_read(
         "screenshot",
         app="com.example.Editor",
+        observation=observation,
         return_attachment=True,
     )
 
     payload = json.loads(result.content)
+    assert payload["status"] == ("partial" if state_omitted else "ok")
+    assert payload.get("message") == body.get("warning")
+    assert payload["result"] == body
+    assert len(result.images) == 1
     attachment_id = payload["attachment_id"]
     assert attachment_id.startswith("att_")
     assert payload["attachment_lifetime"] == "current_turn"
@@ -1512,6 +1527,49 @@ async def test_request_status_decrypts_recorded_screenshot_and_strips_media_keys
     assert result.images[0].content == b"\xff\xd8\xffrecovered"
     assert result.images[0].mime_type == "image/jpeg"
     download.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("action", "observation"),
+    [("get_app_state", "both"), ("wait_for", "both"), ("click", "both"), ("screenshot", "both"), ("screenshot", None)],
+)
+async def test_omitted_app_state_with_screenshot_is_partial(
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+    observation: str | None,
+) -> None:
+    """Rendered pixels do not make an omitted state or wait result complete, even in a recovered receipt."""
+    warning = "Desktop state exceeded the inline reply size limit and was omitted."
+    body: dict[str, object] = {
+        "action": action,
+        "observation": {"mode": observation or "screenshot"},
+        "warning": warning,
+    }
+    if action == "click":
+        body["action_completed"] = True
+    recorded = DesktopResponse("original", "s", True, result=body, screenshot=MEDIA)
+    _route_desktop_requests(
+        monkeypatch,
+        recorded,
+        DesktopResponse("query", "s", True, result={"state": "completed", "response": recorded.to_content()}),
+    )
+    monkeypatch.setattr("mindroom.custom_tools.desktop.download_encrypted_screenshot", AsyncMock(return_value=b"jpeg"))
+    tool = _configured_tool(monkeypatch)
+    if action == "click":
+        direct = await tool.desktop_control(action, app="com.example.Editor", state_id="s1", x=10, y=10)
+    else:
+        args = {"text": "Save"} if action == "wait_for" else {}
+        direct = await tool.desktop_read(action, app="com.example.Editor", observation=observation, **args)
+    recovered = await tool.desktop_read("request_status", request_id="original")
+
+    for reply in (direct, recovered):
+        payload = json.loads(reply.content)
+        assert (payload["status"], payload.get("message")) == ("partial", warning)
+        assert len(reply.images) == 1
+        assert reply.images[0].content == b"jpeg"
+    assert json.loads(direct.content)["result"] == body
+    assert json.loads(recovered.content)["result"]["response"]["result"] == body
 
 
 @pytest.mark.asyncio

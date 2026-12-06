@@ -156,6 +156,7 @@ _READ_STATE_PARAMETERS: dict[str, frozenset[str]] = {
 }
 _OBSERVATION_ACCESS_ENDED = "Access to this application ended before the observation could be returned."
 _OMITTED_STATE_WARNING = "Desktop state exceeded the inline reply size limit and was omitted."
+_JOURNAL_SCREENSHOT_APP_ID = "screenshot_app_id"
 _BATCH_FOLLOW_UP_ADVICE = "inspect the fresh app state before deciding the next step."
 _CHROMIUM_BROWSER_HINT = (
     "Stable-targeted desktop browser control is enabled on this bridge; prefer "
@@ -314,8 +315,6 @@ class _PreparedCommand:
 class _Execution:
     result: dict[str, object]
     observed_state: AccessibilityState | None = None
-    capture_app: str | None = None
-    capture_state_id: str | None = None
     follow_up_app: str | None = None
     pinned_window_id: int | None = None
     previous_fingerprint: str | None = None
@@ -705,13 +704,14 @@ class DesktopBridge:
             response = await self._process(command, entry.command_fingerprint, controller_key)
             if response is None:
                 return
+            wire_result = _without_screenshot_scope(response.result)
             response = replace(
                 response,
                 result={
                     **response.result,
                     "metrics": response_metrics(
                         elapsed_ms=max(0, round((self.monotonic_clock() - started_at) * 1000)),
-                        structured_bytes=len(json.dumps(response.result, ensure_ascii=False).encode()),
+                        structured_bytes=len(json.dumps(wire_result, ensure_ascii=False).encode()),
                         screenshot_bytes=response.screenshot.size if response.screenshot is not None else 0,
                     ),
                 },
@@ -1249,21 +1249,20 @@ class DesktopBridge:
                 )
         if execution.browser_image is not None:
             return await self._browser_image_response(command, execution, controller_key=controller_key)
-        if execution.capture_app is None or execution.capture_state_id is None:
+        observed_state = execution.observed_state
+        if observed_state is None:
             return success_response(command, result=execution.result)
         return self._observation_refused(
             command,
             execution.result,
-            execution.capture_app,
+            observed_state.app_id,
             controller_key,
         ) or await self._capture_response(
             command,
             result=execution.result,
-            observed_state=execution.observed_state,
+            observed_state=observed_state,
             mode=effective_mode,
             controller_key=controller_key,
-            app_id=execution.capture_app,
-            state_id=execution.capture_state_id,
             is_follow_up=is_follow_up,
             pinned_window_id=execution.pinned_window_id,
             include_bounds=execution.include_bounds,
@@ -1462,8 +1461,6 @@ class DesktopBridge:
         return _Execution(
             result=follow_up_result,
             observed_state=obs.state,
-            capture_app=obs.state.app_id,
-            capture_state_id=obs.state.state_id,
             pinned_window_id=obs.pinned_window_id,
             include_bounds=execution.include_bounds,
             allow_diff=execution.allow_diff and obs.warning is None,
@@ -1584,8 +1581,6 @@ class DesktopBridge:
             observed_state=obs.state,
             mode=mode,
             controller_key=controller_key,
-            app_id=obs.state.app_id,
-            state_id=obs.state.state_id,
             is_follow_up=False,
             pinned_window_id=obs.pinned_window_id,
             include_bounds=include_bounds,
@@ -1597,16 +1592,15 @@ class DesktopBridge:
         command: DesktopCommand,
         *,
         result: dict[str, object],
-        observed_state: AccessibilityState | None,
+        observed_state: AccessibilityState,
         mode: DesktopObservationMode,
         controller_key: str,
-        app_id: str,
-        state_id: str,
         is_follow_up: bool = False,
         pinned_window_id: int | None = None,
         include_bounds: bool = False,
         allow_diff: bool = True,
     ) -> DesktopResponse:
+        app_id, state_id = observed_state.app_id, observed_state.state_id
         try:
             try:
                 self._require_safe_observation(app_id)
@@ -2119,8 +2113,6 @@ class DesktopBridge:
         return _Execution(
             result,
             observed_state=state,
-            capture_app=state.app_id,
-            capture_state_id=state.state_id,
             pinned_window_id=prepared.pinned_window_id,
             include_bounds=options.include_bounds,
         )
@@ -2574,8 +2566,6 @@ class DesktopBridge:
         return _Execution(
             self._with_chromium_browser_hint(result, last_state.app_id),
             observed_state=last_state,
-            capture_app=last_state.app_id,
-            capture_state_id=last_state.state_id,
             pinned_window_id=pinned_window_id,
         )
 
@@ -2851,15 +2841,22 @@ class DesktopBridge:
         result = response.result
         receipt = result.get("response")
         recorded = receipt.get("result") if isinstance(receipt, dict) else None
+        nested = receipt if isinstance(receipt, dict) and isinstance(recorded, dict) else None
         payload = recorded if isinstance(recorded, dict) else result
         state = payload.get("state")
         app = state.get("app") if isinstance(state, dict) else None
-        if isinstance(state, dict) and isinstance(app, dict) and isinstance(app_id := app.get("id"), str) and app_id:
+        keep_screenshot = False
+        if _JOURNAL_SCREENSHOT_APP_ID in payload:
+            # The journal retains the actual capture target even after the state is omitted.
+            app_id = payload[_JOURNAL_SCREENSHOT_APP_ID]
+            keep_screenshot = (
+                isinstance(app_id, str) and bool(app_id) and self._observation_allowed(app_id, controller_key)
+            )
+        elif isinstance(state, dict) and isinstance(app, dict) and isinstance(app_id := app.get("id"), str) and app_id:
             if self._observation_allowed(app_id, controller_key):
                 state_id = state.get("state_id")
                 return response, state_id if isinstance(state_id, str) else None
         else:
-            nested = receipt if isinstance(receipt, dict) and payload is not result else None
             if (nested.get("screenshot") if nested is not None else response.screenshot) is None:
                 return response, None
             request_id = nested.get("request_id") if nested is not None else response.request_id
@@ -2867,12 +2864,12 @@ class DesktopBridge:
             # Browser images intentionally have no app state.
             if entry is not None and entry.command is not None and entry.command.action in DESKTOP_BROWSER_ACTIONS:
                 return response, None
-        withheld = _without_app_observation(payload)
-        if payload is result:
-            return replace(response, result=withheld, screenshot=None), None
-        assert isinstance(receipt, dict)
-        safe_receipt = {key: value for key, value in receipt.items() if key != "screenshot"}
-        safe_receipt["result"] = withheld
+        scoped = _without_screenshot_scope(payload) if keep_screenshot else _without_app_observation(payload)
+        if nested is None:
+            return replace(response, result=scoped, screenshot=response.screenshot if keep_screenshot else None), None
+        safe_receipt = {**nested, "result": scoped}
+        if not keep_screenshot:
+            safe_receipt.pop("screenshot", None)
         return replace(response, result={**result, "response": safe_receipt}), None
 
     def _finalize_app_response(
@@ -2890,6 +2887,7 @@ class DesktopBridge:
     ) -> DesktopResponse:
         """Fit an app reply and retain only the state selected for delivery."""
         if observed_state is None:
+            assert screenshot is None
             if fits_inline(command, result):
                 return success_response(command, result=result)
             return self._bounded_fallback_response(command, result)
@@ -2930,7 +2928,12 @@ class DesktopBridge:
             if not self._observation_allowed(observed_state.app_id, controller_key):
                 return success_response(command, result=_without_app_observation(result))
             if fitted is None:
-                return self._bounded_fallback_response(command, result)
+                return self._bounded_fallback_response(
+                    command,
+                    result,
+                    screenshot=screenshot,
+                    app_id=observed_state.app_id,
+                )
             fitted_state, candidate, rendered_full = fitted
             self._observations.remember(
                 fitted_state,
@@ -3008,7 +3011,13 @@ class DesktopBridge:
         return (fitted_state, candidate, True) if fits_inline(command, candidate, screenshot=screenshot) else None
 
     @staticmethod
-    def _bounded_fallback_response(command: DesktopCommand, result: dict[str, object]) -> DesktopResponse:
+    def _bounded_fallback_response(
+        command: DesktopCommand,
+        result: dict[str, object],
+        *,
+        screenshot: EncryptedDesktopMedia | None = None,
+        app_id: str | None = None,
+    ) -> DesktopResponse:
         preserved: dict[str, object] = {
             key: result[key]
             for key in (
@@ -3031,6 +3040,13 @@ class DesktopBridge:
             before, advice, after = warning.rpartition(_BATCH_FOLLOW_UP_ADVICE)
             if advice:
                 warning = f"{before}request get_app_state before deciding the next step.{after}"
+        if screenshot is not None:
+            assert app_id is not None
+            for candidate_warning in (warning, _OMITTED_STATE_WARNING):
+                preserved["warning"] = candidate_warning
+                if fits_inline(command, preserved, screenshot=screenshot):
+                    preserved[_JOURNAL_SCREENSHOT_APP_ID] = app_id
+                    return success_response(command, result=preserved, screenshot=screenshot)
         preserved["warning"] = warning
         if not fits_inline(command, preserved):
             preserved["warning"] = _OMITTED_STATE_WARNING
@@ -3249,8 +3265,24 @@ def _focus_preserving_drop_order(state: AccessibilityState) -> list[int]:
     return drop_order
 
 
+def _without_screenshot_scope(result: dict[str, object]) -> dict[str, object]:
+    if _JOURNAL_SCREENSHOT_APP_ID not in result:
+        return result
+    return {key: value for key, value in result.items() if key != _JOURNAL_SCREENSHOT_APP_ID}
+
+
 def _without_app_observation(result: dict[str, object]) -> dict[str, object]:
-    observation_fields = {"state", "metrics", "app_hint", "browser_hint", "screen", "capture", "image", "coordinates"}
+    observation_fields = {
+        "state",
+        "metrics",
+        "app_hint",
+        "browser_hint",
+        "screen",
+        "capture",
+        "image",
+        "coordinates",
+        _JOURNAL_SCREENSHOT_APP_ID,
+    }
     receipt = {key: value for key, value in result.items() if key not in observation_fields}
     if "matched" in receipt:
         receipt["matched"] = False
