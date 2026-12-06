@@ -166,6 +166,10 @@ On a hosted install, the dashboard becomes available after pairing is approved.
 
 <!-- OUTPUT:END -->
 
+By default, `mindroom run` listens on all interfaces (`0.0.0.0`).
+When it generates a [dashboard API key](configuration/index.md#dashboard-and-api), it prints the path to the `.env` beside `config.yaml` where you can find the key.
+If MindRoom cannot write a required key there, make `.env` writable, supply a key yourself, bind to `--api-host 127.0.0.1`, or explicitly opt out with `MINDROOM_API_KEY=`.
+
 ### Debug logging
 
 ```bash

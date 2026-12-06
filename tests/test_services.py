@@ -1154,15 +1154,37 @@ def test_service_install_refuses_dashboard_settings_the_service_cannot_start_wit
 
 
 @pytest.mark.parametrize("entry_point", ["run --service", "service install"])
+def test_service_install_keeps_explicit_open_dashboard_choice(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    entry_point: str,
+) -> None:
+    """The service must see an explicit empty key that its launching shell opted into."""
+    monkeypatch.setenv("MINDROOM_API_KEY", "")
+    runtime_paths = _shell_runtime(tmp_path, MINDROOM_API_KEY="")
+    manager = _login_service_manager()
+
+    if entry_point == "run --service":
+        assert start_login_service(runtime_paths, manager) is True
+    else:
+        monkeypatch.setenv("MINDROOM_CONFIG_PATH", str(runtime_paths.config_path))
+        with patch("mindroom.cli.service._get_service_manager", return_value=manager):
+            result = runner.invoke(app, ["service", "install", "-y"])
+        assert result.exit_code == 0, result.output
+
+    service_runtime = resolve_primary_runtime_paths(config_path=runtime_paths.config_path, process_env={})
+    assert service_runtime.env_file_values["MINDROOM_API_KEY"] == ""
+
+
+@pytest.mark.parametrize("entry_point", ["run --service", "service install"])
 @pytest.mark.parametrize(
     ("env_content", "warned"),
     [
-        ("MATRIX_HOMESERVER=https://mindroom.chat\n", True),
+        ("MATRIX_HOMESERVER=https://mindroom.chat\n", False),
         ("MINDROOM_API_KEY=dash-key\n", False),
-        # The service's own `mindroom run` generates a key when dedicated workers could reach its dashboard.
-        ("MINDROOM_WORKER_BACKEND=docker\n", False),
+        ("MINDROOM_API_KEY=\n", True),
     ],
-    ids=["keyless", "keyed", "dedicated-workers"],
+    ids=["auto-key", "existing-key", "explicit-open"],
 )
 def test_service_install_warns_when_the_service_dashboard_has_no_key(
     tmp_path: Path,

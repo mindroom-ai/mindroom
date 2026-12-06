@@ -26,9 +26,9 @@ from .config import (
     DEFAULT_API_HOST,
     DEFAULT_API_PORT,
     activate_cli_runtime,
+    dashboard_api_key_is_set,
     print_literal,
     warn_dashboard_without_key,
-    worker_dashboard_api_key_needed,
 )
 from .env_file import upsert_env_values
 from .help_format import examples
@@ -261,6 +261,8 @@ def _shell_service_keys(runtime_paths: RuntimePaths) -> dict[str, str]:
         and not is_unset_env_value(env_key, value)
         and written_env_values.get(name) != value
     }
+    if runtime_paths.process_env.get("MINDROOM_API_KEY") == "" and written_env_values.get("MINDROOM_API_KEY") is None:
+        keys["MINDROOM_API_KEY"] = ""
     _, invalid_copilot_source = configured_copilot_token(runtime_paths)
     if (
         invalid_copilot_source is not None
@@ -311,10 +313,10 @@ def _warn_if_service_dashboard_is_open(service_environment: Mapping[str, str]) -
 
     try:
         runtime_paths = _service_runtime_paths(service_environment)
-        # With dedicated workers, the service's `mindroom run` generates a key when it starts.
+        # The service's `mindroom run` generates a key on its default bind unless there is an explicit opt-out.
         if (
             runtime_paths is None
-            or worker_dashboard_api_key_needed(runtime_paths)
+            or not dashboard_api_key_is_set(runtime_paths)
             or dashboard_requires_credential(runtime_paths)
         ):
             return
