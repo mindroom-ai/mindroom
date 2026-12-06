@@ -15,8 +15,10 @@ import re
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import quote
+
+import json5
 
 from mindroom.atomic_file import atomic_write_bytes_at, existing_file_mode
 from mindroom.logging_config import get_logger
@@ -36,7 +38,6 @@ from mindroom.tool_system.skills import (
     list_skill_files,
     normalize_skill_path,
     parse_skill_markdown,
-    parse_skill_metadata,
     skill_frontmatter_name,
     workspace_entry_names,
 )
@@ -107,9 +108,30 @@ def content_digest(content: str) -> str:
     return hashlib.sha256(content.encode()).hexdigest()
 
 
+def _parse_skill_metadata(raw: object, *, path: str) -> dict[str, Any] | None:
+    """Return skill metadata as a mapping, accepting OpenClaw JSON5 strings, or warn and return None."""
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return {}
+    if isinstance(raw, dict):
+        return cast("dict[str, Any]", raw)
+    if isinstance(raw, str):
+        try:
+            parsed = json5.loads(raw)
+        except Exception as exc:
+            logger.warning("Failed to parse skill metadata JSON5", path=path, error=str(exc))
+            return None
+        if isinstance(parsed, dict):
+            return parsed
+        logger.warning("Skill metadata JSON5 must be an object", path=path)
+        return None
+
+    logger.warning("Skill metadata must be a mapping or JSON5 string", path=path)
+    return None
+
+
 def _learner_owns(frontmatter: dict[str, object], usage: SkillUsage, *, path: str) -> bool:
     """Return whether the learner created or was handed this skill and nobody pinned it."""
-    mindroom = (parse_skill_metadata(frontmatter.get("metadata"), path=path) or {}).get("mindroom")
+    mindroom = (_parse_skill_metadata(frontmatter.get("metadata"), path=path) or {}).get("mindroom")
     flags = mindroom if isinstance(mindroom, dict) else {}
     if flags.get("pinned") is True:
         return False
@@ -169,7 +191,7 @@ def _validate_workspace_markdown(name: str, content: str, *, new: bool, learner:
     if not isinstance(frontmatter_name, str) or (frontmatter_name if new else frontmatter_name.strip()) != name:
         msg = f"Frontmatter name must be exactly {name!r}."
         raise SkillEditError(msg)
-    if parse_skill_metadata(frontmatter.get("metadata"), path=name) is None:
+    if _parse_skill_metadata(frontmatter.get("metadata"), path=name) is None:
         msg = "Frontmatter metadata must be a mapping or a JSON5 object string."
         raise SkillEditError(msg)
     if not isinstance(description, str) or not description.strip():

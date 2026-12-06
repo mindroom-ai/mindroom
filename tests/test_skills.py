@@ -166,24 +166,6 @@ def test_get_bundled_skills_dir_uses_package_fallback(
     assert skills_module._get_bundled_skills_dir() == package_dir
 
 
-def test_parse_skill_with_json5_metadata(tmp_path: Path) -> None:
-    """Parse JSON5 metadata from SKILL.md frontmatter."""
-    metadata = "{openclaw:{always:true,},}"
-    _write_skill(tmp_path, "alpha", "Alpha skill", metadata)
-
-    config = _base_config(["alpha"])
-    skills = _build_skills(
-        "code",
-        config,
-        _runtime_paths(tmp_path),
-        roots=[tmp_path],
-    )
-
-    assert skills is not None
-    skill = _skill(skills, "alpha")
-    assert skill.metadata["openclaw"]["always"] is True
-
-
 def test_openclaw_metadata_does_not_gate_discovery(tmp_path: Path) -> None:
     """Requirements are portable metadata, not conditions on the primary's tools or credentials."""
     _write_skill(
@@ -645,6 +627,9 @@ def test_skill_tools_accept_mindroom_output_path(tmp_path: Path, tools_use_workd
             assert json.loads(saved.read_text())["content"] == ("# Guide" if path else inline["content"])
         else:
             assert saved.read_bytes() == image.read_bytes()
+    overwritten = tool.entrypoint("demo", "image.png", mindroom_output_path="out/image.png")["mindroom_tool_output"]
+    assert overwritten["overwritten"] is True
+    assert overwritten["bytes"] == image.stat().st_size
     refused = tool.entrypoint("demo", "image.png", mindroom_output_path="../outside.png")
     assert refused["mindroom_tool_output"]["status"] == "error"
 
@@ -792,6 +777,82 @@ def test_a_skill_folder_linked_into_an_operator_root_is_listed_offered_and_refre
         assert _skill_names(offered()) == ["alpha"]
     finally:
         skills_module.clear_skill_cache()
+
+
+def test_repointed_operator_skill_refreshes_even_with_the_same_mtime_and_size(tmp_path: Path) -> None:
+    """A linked package update can preserve timestamps and sizes without keeping the same instructions."""
+    root = tmp_path / "skills"
+    root.mkdir()
+    original = _write_skill(tmp_path / "old", "alpha", "Alpha v1")
+    updated = _write_skill(tmp_path / "new", "alpha", "Alpha v2")
+    old_stat = original.stat()
+    os.utime(updated, ns=(old_stat.st_atime_ns, old_stat.st_mtime_ns))
+    assert updated.stat().st_size == old_stat.st_size
+    assert updated.stat().st_mtime_ns == old_stat.st_mtime_ns
+    link = root / "alpha"
+    link.symlink_to(original.parent, target_is_directory=True)
+    snapshot = skills_module.get_skill_snapshot([root])
+    config = _base_config(["alpha"])
+    before = _build_skills("code", config, _runtime_paths(tmp_path), roots=[root])
+    assert before is not None
+    assert _call(before, "skill", "alpha")["description"] == "Alpha v1"
+
+    replacement = root / ".replacement"
+    replacement.symlink_to(updated.parent, target_is_directory=True)
+    replacement.replace(link)
+
+    after = _build_skills("code", config, _runtime_paths(tmp_path), roots=[root])
+    assert after is not None
+    assert _call(after, "skill", "alpha")["description"] == "Alpha v2"
+    assert skills_module.get_skill_snapshot([root]) != snapshot
+
+
+@pytest.mark.parametrize("operation", ["traverse", "resolve"])
+def test_inaccessible_operator_root_does_not_break_discovery_or_the_watcher(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    operation: str,
+) -> None:
+    """Failures even before reading the root contents must not suppress other roots."""
+    root = tmp_path.resolve()
+    unreadable, readable = root / "unreadable", root / "readable"
+    _write_skill(unreadable, "beta", "Beta")
+    alpha = _write_skill(readable, "alpha", "Alpha")
+    path_type = type(tmp_path)
+    stat = path_type.stat
+    resolve = path_type.resolve
+
+    def mask_stat(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        if path == unreadable or unreadable in path.parents:
+            raise PermissionError(path)
+        return stat(path, follow_symlinks=follow_symlinks)
+
+    def mask_resolve(path: Path, *, strict: bool = False) -> Path:
+        if path == unreadable:
+            raise PermissionError(path)
+        return resolve(path, strict=strict)
+
+    if operation == "traverse":
+        monkeypatch.setattr(path_type, "stat", mask_stat)
+    else:
+        monkeypatch.setattr(path_type, "resolve", mask_resolve)
+
+    workspace = agent_workspace_root_path(tmp_path / "storage", "code")
+    roots = [unreadable, readable]
+    with capture_logs() as logs:
+        toolkit = build_skills_toolkit(
+            "code",
+            _base_config(["alpha", "beta"]),
+            workspace_root=workspace,
+            plugin_skill_roots=roots,
+        )
+        listings = skills_module.list_skill_listings(roots)
+        snapshot = skills_module.get_skill_snapshot(roots)
+
+    assert _skill_names(toolkit) == ["alpha"]
+    assert [listing.path for listing in listings if listing.origin == "plugin"] == [alpha]
+    assert [entry[0] for entry in snapshot] == [str(alpha.resolve())]
+    assert any(row["log_level"] == "warning" and row.get("path") == str(unreadable) for row in logs)
 
 
 def test_an_operator_root_that_cannot_be_listed_hides_only_its_own_skills(

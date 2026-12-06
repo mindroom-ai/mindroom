@@ -2638,14 +2638,26 @@ async def test_a_refused_removal_keeps_the_reviews_read(tmp_path: Path) -> None:
     assert "1. Run smoke." in (root / "deploy-checks/SKILL.md").read_text()
 
 
+@pytest.mark.parametrize("pinned", [False, True])
+def test_json5_metadata_preserves_learner_ownership_and_pinning(tmp_path: Path, pinned: bool) -> None:
+    """The learner still understands JSON5 strings in legacy skill frontmatter."""
+    root = tmp_path / "skills"
+    metadata = f"metadata: '{{mindroom:{{learned:true, pinned:{str(pinned).lower()},}},}}'"
+    authored = HANDWRITTEN.replace("description: Mine", f"description: Mine\n{metadata}")
+    _write_skill(root, "handwritten", authored)
+    skill_file = library.read_skill_file(root, "handwritten")
+    assert skill_file is not None
+    assert skill_file.learned is not pinned
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "metadata",
     ['"not json5 {"', "[1, 2]", '"plain words"'],
     ids=["broken json5", "list", "words"],
 )
-async def test_skill_manage_refuses_metadata_that_skill_loading_drops(tmp_path: Path, metadata: str) -> None:
-    """A create or edit whose metadata skill loading cannot read is refused instead of making the skill vanish."""
+async def test_skill_manage_refuses_invalid_metadata(tmp_path: Path, metadata: str) -> None:
+    """Authoring keeps metadata in an object format the learner can read."""
     config, paths = _learner(tmp_path)
     root = _skills_root(config, paths)
     tools = SkillManageTools("mind", config, paths, root)

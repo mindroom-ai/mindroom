@@ -277,8 +277,14 @@ def test_create_skill_conflict(
 
 @pytest.mark.parametrize(
     ("name", "description"),
-    [("Bad Name!", "Has a description"), ("valid-name", " ")],
-    ids=["invalid-name", "missing-description"],
+    [
+        ("Bad Name!", "Has a description"),
+        ("release--notes", "Has a description"),
+        ("a" * 65, "Has a description"),
+        ("Release-Notes", "Has a description"),
+        ("valid-name", " "),
+    ],
+    ids=["invalid-name", "double-hyphen", "too-long", "uppercase", "missing-description"],
 )
 def test_create_skill_still_requires_a_valid_name_and_description(
     test_client: TestClient,

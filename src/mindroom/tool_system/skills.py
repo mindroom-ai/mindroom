@@ -17,8 +17,6 @@ from ntpath import isreserved
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NotRequired, TypedDict, cast
 
-import json5
-
 from mindroom import yaml_io
 from mindroom.background_tasks import create_background_task
 from mindroom.logging_config import get_logger
@@ -26,14 +24,12 @@ from mindroom.path_confinement import open_directory_within_root, read_regular_f
 from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tool_system.output_files import (
     finalize_tool_output_file,
-    output_error_receipt,
     prepare_tool_output_file,
-    saved_tool_output_receipt,
+    publish_output_stream,
     with_optional_output_path,
-    write_bytes_to_output_path,
 )
 from mindroom.tool_system.skill_usage import record_skill_use
-from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT, normalize_output_path_argument
+from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Mapping, Sequence
@@ -63,7 +59,6 @@ __all__ = [
     "list_skill_listings",
     "normalize_skill_path",
     "parse_skill_markdown",
-    "parse_skill_metadata",
     "read_operator_skill_markdown",
     "resolve_skill_listing",
     "skill_can_edit",
@@ -94,8 +89,8 @@ _PROMPT_HEADER = (
 )
 _FRONTMATTER_PATTERN = re.compile(r"\A---[ \t]*\r?\n(.*?)^---[ \t]*\r?$(.*)\Z", re.MULTILINE | re.DOTALL)
 
-# One SKILL.md path with its mtime and size. Support files never affect discovery or prompt caches.
-_SkillFilesEntry = tuple[str, int, int]
+# One SKILL.md path with its mtime, size, device and inode. Support files never affect the cache.
+_SkillFilesEntry = tuple[str, int, int, int, int]
 _SkillSnapshot = tuple[_SkillFilesEntry, ...]
 _SKILL_CACHE: dict[Path, tuple[_SkillSnapshot, list[Skill]]] = {}
 _THIS_DIR = Path(__file__).resolve().parent
@@ -111,7 +106,6 @@ class Skill:
     description: str
     content: str
     source_path: Path
-    metadata: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -223,8 +217,14 @@ class SkillsToolkit(Toolkit):
                 payload = self.instructions_payload(name)
             else:
                 payload, binary = self._read_support_file(skill, relative_path)
-                if binary is not None and policy is not None and request is not None and request.path is not None:
-                    return _export_skill_bytes(policy, mindroom_output_path, binary)
+                if binary is not None and request is not None and request.path is not None:
+                    return publish_output_stream(
+                        request.policy,
+                        request.tool_name,
+                        binary,
+                        output_path=request.path,
+                        output_format="binary",
+                    )
         except (OSError, ValueError) as exc:
             return json.dumps(
                 {
@@ -314,22 +314,6 @@ class SkillsToolkit(Toolkit):
             record()
             return
         create_background_task(asyncio.to_thread(record), name="record_skill_use")
-
-
-def _export_skill_bytes(policy: ToolOutputFilePolicy, output_path: str | None, data: bytes) -> dict[str, object]:
-    path = normalize_output_path_argument(output_path)
-    assert isinstance(path, str)
-    result = write_bytes_to_output_path(policy, path, data)
-    if isinstance(result, str):
-        return output_error_receipt(result)
-    return {
-        "mindroom_tool_output": saved_tool_output_receipt(
-            path=str(result.absolute_path) if policy.tools_use_workdir else path,
-            byte_count=result.byte_count,
-            output_format="binary",
-            overwritten=result.overwritten,
-        ),
-    }
 
 
 def _safe_skill_segment(segment: str) -> bool:
@@ -453,10 +437,14 @@ def get_user_skills_dir() -> Path:
 
 def _get_bundled_skills_dir() -> Path:
     """Return the bundled skills directory from repo checkout or installed package."""
-    if _BUNDLED_SKILLS_DEV_DIR.exists():
-        return _BUNDLED_SKILLS_DEV_DIR
-    if _BUNDLED_SKILLS_PACKAGE_DIR.exists():
-        return _BUNDLED_SKILLS_PACKAGE_DIR
+    for root in (_BUNDLED_SKILLS_DEV_DIR, _BUNDLED_SKILLS_PACKAGE_DIR):
+        try:
+            if stat.S_ISDIR(root.stat().st_mode):
+                return root
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as exc:
+            logger.warning("Failed to inspect bundled skill root", path=str(root), error=str(exc))
     return _BUNDLED_SKILLS_DEV_DIR
 
 
@@ -475,9 +463,9 @@ def list_skill_listings(plugin_skill_roots: Sequence[Path]) -> list[SkillListing
 
     Each root is read as agents load it, so the listings name every skill an agent can be given.
     """
-    bundled_root = _get_bundled_skills_dir().expanduser().resolve()
-    user_root = get_user_skills_dir().expanduser().resolve()
-    plugin_roots = {root.expanduser().resolve() for root in plugin_skill_roots}
+    bundled_root = _resolve_skill_root(_get_bundled_skills_dir())
+    user_root = _resolve_skill_root(get_user_skills_dir())
+    plugin_roots = set(_unique_paths(plugin_skill_roots))
 
     skills_by_name: dict[str, SkillListing] = {}
     for root in default_skill_roots(plugin_skill_roots):
@@ -506,10 +494,12 @@ def resolve_skill_listing(skill_name: str, plugin_skill_roots: Sequence[Path]) -
 
 def skill_can_edit(skill_path: Path) -> bool:
     """Return True if a skill file is editable by users."""
-    user_root = get_user_skills_dir().expanduser().resolve()
+    user_root = _resolve_skill_root(get_user_skills_dir())
+    if user_root is None:
+        return False
     try:
         resolved = skill_path.expanduser().resolve()
-    except OSError:
+    except (OSError, RuntimeError):
         return False
     if resolved != user_root and user_root not in resolved.parents:
         return False
@@ -525,27 +515,31 @@ def get_skill_snapshot(roots: Sequence[Path]) -> _SkillSnapshot:
     """Return a snapshot of SKILL.md files under the provided roots."""
     entries: list[_SkillFilesEntry] = []
     for root in _unique_paths(roots):
-        entries.extend(_snapshot_skill_files(root))
+        entries.extend(_snapshot_skill_files(_available_skill_folders(root)))
     entries.sort()
     return tuple(entries)
 
 
-def _snapshot_skill_files(root: Path) -> list[_SkillFilesEntry]:
-    """Return the state of each skill folder ``_read_skill_root`` reads, so a linked folder changes the snapshot too."""
-    if not root.exists() or not root.is_dir():
-        return []
+def _available_skill_folders(root: Path) -> list[Path]:
+    """Find one operator root's skill folders without failing other roots on an access error."""
     try:
-        folders = _skill_folders(root)
-    except OSError:
+        return _skill_folders(root) if stat.S_ISDIR(root.stat().st_mode) else []
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+    except OSError as exc:
+        logger.warning("Failed to scan skill root", path=str(root), error=str(exc))
         return []
 
+
+def _snapshot_skill_files(folders: Sequence[Path]) -> list[_SkillFilesEntry]:
+    """Fingerprint each regular SKILL.md; include its identity so repointed folders invalidate the cache."""
     entries: list[_SkillFilesEntry] = []
     for folder in folders:
         skill_file = folder / SKILL_FILENAME
         try:
             st = skill_file.lstat()
             if stat.S_ISREG(st.st_mode):
-                entries.append((str(skill_file), st.st_mtime_ns, st.st_size))
+                entries.append((str(skill_file), st.st_mtime_ns, st.st_size, st.st_dev, st.st_ino))
         except OSError:
             continue
     entries.sort()
@@ -613,41 +607,30 @@ def _make_skill(folder: Path, frontmatter: dict[str, Any], content: str) -> Skil
         logger.warning("Skill missing name", path=str(folder))
         return None
     description = frontmatter.get("description")
-    metadata = parse_skill_metadata(frontmatter.get("metadata"), path=str(folder))
     return Skill(
         name=name,
         description=description.strip() if isinstance(description, str) and description.strip() else name,
         content=content,
         source_path=folder,
-        metadata=metadata,
     )
 
 
 def _load_root_skills(root: Path) -> list[Skill]:
-    if not root.exists() or not root.is_dir():
+    resolved_root = _resolve_skill_root(root)
+    if resolved_root is None:
         return []
-
-    resolved_root = root.expanduser().resolve()
-    snapshot = tuple(_snapshot_skill_files(resolved_root))
+    folders = _available_skill_folders(resolved_root)
+    if not folders:
+        _SKILL_CACHE.pop(resolved_root, None)
+        return []
+    snapshot = tuple(_snapshot_skill_files(folders))
     cached = _SKILL_CACHE.get(resolved_root)
     if cached and cached[0] == snapshot:
         return cached[1]
 
-    try:
-        skills = _read_skill_root(resolved_root)
-    except Exception as exc:
-        logger.warning("Failed to load skills", path=str(resolved_root), error=str(exc))
-        if cached:
-            return cached[1]
-        return []
-
+    skills = [skill for folder in folders if (skill := _read_skill_folder(folder)) is not None]
     _SKILL_CACHE[resolved_root] = (snapshot, skills)
     return skills
-
-
-def _read_skill_root(root: Path) -> list[Skill]:
-    """Read one skill folder, or every skill folder directly below ``root``, in directory order."""
-    return [skill for folder in _skill_folders(root) if (skill := _read_skill_folder(folder)) is not None]
 
 
 def read_operator_skill_markdown(folder: Path) -> str:
@@ -663,7 +646,7 @@ def _read_skill_folder(folder: Path) -> Skill | None:
     try:
         content = read_operator_skill_markdown(folder)
         return _make_skill(folder, _parse_operator_frontmatter(content, folder / SKILL_FILENAME), content)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RuntimeError) as exc:
         logger.warning("Error loading skill", path=str(folder), error=str(exc))
         return None
 
@@ -812,40 +795,27 @@ def _load_workspace_skill_directories(
     return skills
 
 
-def parse_skill_metadata(raw: object, *, path: str) -> dict[str, Any] | None:
-    """Return skill metadata as a mapping, accepting OpenClaw JSON5 strings, or warn and return None."""
-    if raw is None or (isinstance(raw, str) and not raw.strip()):
-        return {}
-    if isinstance(raw, dict):
-        return cast("dict[str, Any]", raw)
-    if isinstance(raw, str):
-        try:
-            parsed = json5.loads(raw)
-        except Exception as exc:
-            logger.warning("Failed to parse skill metadata JSON5", path=path, error=str(exc))
-            return None
-        if isinstance(parsed, dict):
-            return parsed
-        logger.warning("Skill metadata JSON5 must be an object", path=path)
+def _resolve_skill_root(root: Path) -> Path | None:
+    try:
+        return root.expanduser().resolve()
+    except (OSError, RuntimeError) as exc:
+        logger.warning("Failed to resolve skill root", path=str(root), error=str(exc))
         return None
-
-    logger.warning("Skill metadata must be a mapping or JSON5 string", path=path)
-    return None
 
 
 def _unique_paths(paths: Sequence[Path]) -> list[Path]:
     seen: set[Path] = set()
     unique_paths: list[Path] = []
     for path in paths:
-        resolved = path.expanduser().resolve()
-        if resolved in seen:
+        resolved = _resolve_skill_root(path)
+        if resolved is None or resolved in seen:
             continue
         seen.add(resolved)
         unique_paths.append(resolved)
     return unique_paths
 
 
-def _root_origin(root: Path, bundled_root: Path, user_root: Path, plugin_roots: set[Path]) -> str:
+def _root_origin(root: Path, bundled_root: Path | None, user_root: Path | None, plugin_roots: set[Path]) -> str:
     if root == bundled_root:
         return "bundled"
     if root == user_root:
