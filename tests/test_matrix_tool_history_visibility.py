@@ -693,8 +693,9 @@ async def test_restricted_search_only_returns_cursors_that_lead_to_visible_hits(
             assert followup["next_batch"] is None
 
 
-async def test_single_thread_tags_lookup_does_not_fetch_unrelated_roots() -> None:
-    """A one-thread query resolves its target and never point-checks the other tagged roots."""
+@pytest.mark.parametrize("thread_id", ["$reply", "$target"])
+async def test_single_thread_tags_lookup_does_not_fetch_unrelated_roots(thread_id: str) -> None:
+    """Resolve the requested event without rechecking its timestamp or fetching unrelated roots."""
     ctx = _make_context()
     ctx = replace(ctx, relations=make_relation_lookup(client=ctx.client, threads={"$target": "$target"}))
     ctx.client.room_get_state.return_value = nio.RoomGetStateResponse(
@@ -718,13 +719,75 @@ async def test_single_thread_tags_lookup_does_not_fetch_unrelated_roots() -> Non
     by_id = {"$reply": reply, "$target": root}
     ctx.client.room_get_event.side_effect = lambda _, event_id: nio.RoomGetEventResponse.from_dict(by_id[event_id])
     with tool_runtime_context(ctx):
-        result = json.loads(await ThreadTagsTools().thread_tags("list", thread_id="$reply"))
+        result = json.loads(await ThreadTagsTools().thread_tags("list", thread_id=thread_id))
     assert result["thread_id"] == "$target"
     assert list(result["tags"]) == ["topic"]
     ctx.client.room_get_state.assert_awaited_once_with(ctx.room_id)
-    assert ctx.client.room_get_event.await_args_list == [
-        call(ctx.room_id, event) for event in ("$reply", "$reply", "$target")
-    ]
+    # Normalization still fetches relation metadata; a direct root needs no separate timestamp lookup.
+    expected = (thread_id, thread_id, "$target") if thread_id == "$reply" else (thread_id, thread_id)
+    assert ctx.client.room_get_event.await_args_list == [call(ctx.room_id, event) for event in expected]
+
+
+@pytest.mark.parametrize("timestamp", [20, 35], ids=["pre-join", "post-join"])
+async def test_thread_tag_listings_agree_on_redacted_roots(timestamp: int) -> None:
+    """A redacted root can retain its tags, but its original timestamp still gates both listings."""
+    ctx = _make_context(threads={"$root": "$root", "$reply": "$root"})
+    ctx.client.room_get_state.return_value = nio.RoomGetStateResponse(
+        [
+            _CREATE,
+            _visibility("joined"),
+            _member(_USER, 30),
+            {
+                **_thread_tag_state_event("$root", "topic"),
+                "origin_server_ts": 40,
+            },
+        ],
+        ctx.room_id,
+    )
+    response = nio.RoomGetEventResponse.from_dict(
+        {
+            **_raw_event(event_id="$root", origin_server_ts=timestamp),
+            "content": {},
+            "unsigned": {"redacted_because": {"event_id": "$redaction", "sender": _USER, "content": {}}},
+        },
+    )
+    assert isinstance(response, nio.RoomGetEventResponse)
+    assert isinstance(response.event, nio.RedactedEvent)
+    ctx.client.room_get_event.return_value = response
+    serve_conversation_reader(
+        ctx.conversation_reader,
+        [make_visible_message(event_id="$reply", timestamp=38)],
+        room_id=ctx.room_id,
+        thread_id="$root",
+    )
+
+    tags = ThreadTagsTools()
+    with tool_runtime_context(ctx):
+        targeted = json.loads(await tags.thread_tags("list", thread_id="$root"))
+        room_wide = json.loads(await tags.thread_tags("list", tag="topic"))
+
+    assert room_wide["status"] == "ok"
+    if timestamp >= 30:
+        assert targeted["status"] == "ok"
+        assert targeted["thread_id"] == "$root"
+        assert targeted["tags"] == room_wide["threads"]["$root"]
+        assert list(targeted["tags"]) == ["topic"]
+    else:
+        assert targeted["status"] == "error"
+        assert room_wide["threads"] == {}
+
+
+async def test_readable_event_populates_window_timestamp_cache() -> None:
+    """Checking a target's content also proves its timestamp within the same window."""
+    ctx = _make_context()
+    ctx.client.room_get_event.return_value = nio.RoomGetEventResponse.from_dict(
+        _raw_event(event_id="$visible", origin_server_ts=40),
+    )
+    window = await read_room_history_window(ctx, ctx.room_id, state_events=[_visibility("joined"), _member(_USER, 30)])
+
+    assert await window.allows_readable_event("$visible")
+    assert await window.allows_event("$visible")
+    ctx.client.room_get_event.assert_awaited_once_with(ctx.room_id, "$visible")
 
 
 @pytest.mark.parametrize("has_predecessor", [True, False])

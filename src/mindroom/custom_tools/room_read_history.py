@@ -195,7 +195,9 @@ class RoomReadHistoryWindow:
         if self._state is None or self.is_unrestricted:
             return self.is_unrestricted
         if event_id not in self._readable_event_allowed:
-            source = await self._read_readable_event_source(event_id)
+            source = await self._read_readable_event_source(event_id, allow_redacted=True)
+            if source is not None and event_id not in self._event_allowed:
+                self._event_allowed[event_id] = await self.allows_timestamp(source.get("origin_server_ts"))
             self._readable_event_allowed[event_id] = source is not None and await self.allows_raw_event(source)
         return self._readable_event_allowed[event_id]
 
@@ -342,7 +344,12 @@ class RoomReadHistoryWindow:
         content = source.get("content")
         return content if isinstance(content, dict) and content else None
 
-    async def _read_readable_event_source(self, event_id: str) -> dict[str, Any] | None:
+    async def _read_readable_event_source(
+        self,
+        event_id: str,
+        *,
+        allow_redacted: bool = False,
+    ) -> dict[str, Any] | None:
         client = self._context.client
         try:
             response = await client.room_get_event(self._room_id, event_id)
@@ -357,9 +364,10 @@ class RoomReadHistoryWindow:
         if isinstance(event, nio.MegolmEvent) and not event.room_id:
             event.room_id = self._room_id
         clear = readable_event(client, event)
-        if clear is None or isinstance(clear, nio.RedactedEvent) or not isinstance(clear.source, dict):
+        if clear is None or (not allow_redacted and isinstance(clear, nio.RedactedEvent)):
             return None
-        return clear.source if clear.source.get("room_id", self._room_id) == self._room_id else None
+        source = clear.source
+        return source if isinstance(source, dict) and source.get("room_id", self._room_id) == self._room_id else None
 
     async def allows_message(
         self,
