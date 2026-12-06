@@ -4290,6 +4290,42 @@ class TestRunApiFlags:
             assert f"listens on {warning_address} without" in output
             assert str(env_path.resolve()) in output
 
+    @pytest.mark.parametrize(
+        ("args", "api_enabled"),
+        [(("--no-api",), False), (("--api-host", "127.0.0.1"), True), ((), None)],
+        ids=["no-api", "loopback", "non-loopback"],
+    )
+    def test_run_with_unresolved_dashboard_key_and_dedicated_workers(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        args: tuple[str, ...],
+        api_enabled: bool | None,
+    ) -> None:
+        """An unresolved secret warns for worker-only checks but blocks non-loopback startup."""
+        monkeypatch.delenv("MISSING", raising=False)
+        cfg = tmp_path / "config.yaml"
+        _write_minimal_runtime_config(cfg)
+        env_path = cfg.with_name(".env")
+        env_text = "MINDROOM_API_KEY=${MISSING}\n"
+        env_path.write_text(env_text, encoding="utf-8")
+
+        with patch("mindroom.orchestrator.main", AsyncMock()) as bot_main:
+            result = _invoke_with_runtime(["run", *args], cfg, env={"MINDROOM_WORKER_BACKEND": "docker"})
+
+        output = normalize_console_output(result.output)
+        assert "resolves to an empty key" in output
+        assert env_path.read_text(encoding="utf-8") == env_text
+        if api_enabled is None:
+            assert result.exit_code == 1, result.output
+            assert "set 'MINDROOM_API_KEY=' to explicitly opt out" in output
+            bot_main.assert_not_called()
+        else:
+            assert result.exit_code == 0, result.output
+            assert "Warning: Dedicated workers can reach the dashboard API without MINDROOM_API_KEY" in output
+            bot_main.assert_awaited_once()
+            assert bot_main.await_args.kwargs["api"] is api_enabled
+
     @pytest.mark.parametrize("error", [PermissionError("denied"), OSError("read-only filesystem")])
     def test_run_refuses_non_loopback_when_dashboard_key_cannot_be_written(
         self,

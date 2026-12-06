@@ -1709,9 +1709,11 @@ def ensure_dashboard_api_key(
     """Generate a key for an exposed dashboard or dedicated workers; return whether to reload `.env`."""
     from mindroom.workers.backend_kinds import worker_backend_kind  # noqa: PLC0415
 
-    if dashboard_has_credential or "MINDROOM_API_KEY" in runtime_paths.process_env:
-        return False
-    if not non_loopback and not worker_backend_kind(runtime_paths).dedicated:
+    if (
+        dashboard_has_credential
+        or "MINDROOM_API_KEY" in runtime_paths.process_env
+        or (not non_loopback and not worker_backend_kind(runtime_paths).dedicated)
+    ):
         return False
     env_path = runtime_paths.env_path
     if "MINDROOM_API_KEY" in runtime_paths.env_file_values:
@@ -1720,11 +1722,13 @@ def ensure_dashboard_api_key(
         # A reference to a missing secret is not the same as an explicit opt-out.
         raw_key = dotenv_values(env_path, interpolate=False, encoding="utf-8-sig").get("MINDROOM_API_KEY")
         if raw_key and raw_key.strip():
-            msg = (
-                f"MINDROOM_API_KEY in {env_path} resolves to an empty key. "
-                "Provide the key in the runtime environment or set 'MINDROOM_API_KEY=' to explicitly opt out."
-            )
-            raise ValueError(msg)
+            if non_loopback:
+                msg = (
+                    f"MINDROOM_API_KEY in {env_path} resolves to an empty key. "
+                    "Provide the key in the runtime environment or set 'MINDROOM_API_KEY=' to explicitly opt out."
+                )
+                raise ValueError(msg)
+            _warn_worker_dashboard_key_not_written(env_path, "MINDROOM_API_KEY resolves to an empty key.")
         return False
     from mindroom.config.bundle import is_in_installed_bundle  # noqa: PLC0415
 
