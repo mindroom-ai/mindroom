@@ -50,6 +50,7 @@ from .migrate import config_migrate
 from .plugins import plugins_app
 from .response_activity import check_active_responses
 from .service import require_login_service, service_app, start_login_service
+from .skills import skills_app
 from .trigger import trigger_app
 
 if TYPE_CHECKING:
@@ -110,6 +111,7 @@ config_app.command("check-applied", rich_help_panel="Deployment")(config_check_a
 app.add_typer(config_app, name="config", rich_help_panel="Configure")
 app.add_typer(plugins_app, name="plugins", rich_help_panel="Configure")
 app.add_typer(avatars_app, name="avatars", rich_help_panel="Configure")
+app.add_typer(skills_app, name="skills", rich_help_panel="Configure")
 app.add_typer(service_app, name="service", rich_help_panel="Keep running")
 app.add_typer(desktop_app, name="desktop", rich_help_panel="Desktop")
 app.add_typer(threads_app, name="threads", rich_help_panel="Troubleshoot")

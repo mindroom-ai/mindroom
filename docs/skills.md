@@ -89,7 +89,7 @@ An installed skill wins over a workspace skill of the same name only if the agen
 
 Workspace skills are available only to the owning agent or private instance.
 They do not appear in the dashboard Skills page or the skills API, because those views are not agent-scoped.
-Hidden entries such as `.usage.json`, `.history/`, and `.archive/` are never loaded as skills.
+Hidden entries such as `.usage.json`, `.history/`, `.archive/`, and `.backups/` are never loaded as skills.
 Place each workspace skill in its own folder: `skills/SKILL.md` is not loaded.
 
 Agents never need write access to a global skill root to create skills, so the bundled, plugin, and user roots can stay read-only, for example in container or Kubernetes deployments.
@@ -225,3 +225,22 @@ Archival is logged rather than announced, because other conversations may share 
 With `notify: true`, a review that changed skills posts an `m.notice` in the conversation naming those skills, such as ``💾 Skill review: created `deploy-checks` ``.
 The notice is also posted when a new response stopped the review after its changes landed, and it is left out of later model context.
 Review log lines carry `kind: skill_learning`, so you can filter logs for them.
+
+## Compacting learned skills
+
+Use `mindroom skills compact` to review and shrink oversized learner-owned skills without editing pinned, human-owned, or installed skills.
+Start with one skill and inspect the proposed change:
+
+```sh
+mindroom skills compact --agent assistant --skill deploy-checks --diff
+```
+
+The default is a dry run: it calls the model and reports proposed sizes without changing skill files.
+Without `--skill`, the command considers every learner-owned skill in the selected agent's workspace; use `--force` to include skills already within their caps.
+For a private agent, pass `--requester` with the Matrix user ID that owns the workspace.
+Compaction uses `--model`, then `skill_learning.model`, then the agent's configured model, subject to the `memory` [AI policy](configuration/index.md#ai-policy-ai_policy).
+The model reads bounded excerpts of the skill and its text support files plus the standing context index; it may miss rules in truncated evidence.
+
+To rewrite the skill, stop the instance or ensure nothing else is editing the workspace, then add `--apply`.
+This generates a fresh proposal, backs up the original directory under `skills/.backups/<UTC-timestamp>/<skill>/`, removes obsolete support files, and leaves the skill's usage history unchanged.
+To restore the original, replace the compacted directory with a copy of the printed backup; backups contain regular files and directories, not symlinks.
