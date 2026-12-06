@@ -18,6 +18,10 @@ from typing import TYPE_CHECKING, Literal, assert_never
 
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.skill_learning.library import (
+    MAX_LEARNED_SKILL_MD_CHARS,
+    MAX_LEARNED_SKILL_TOTAL_BYTES,
+    MAX_LEARNED_SUPPORT_FILE_CHARS,
+    MAX_LEARNED_SUPPORT_FILES,
     MAX_SKILL_FILE_CHARS,
     SkillEditError,
     SkillFile,
@@ -27,6 +31,7 @@ from mindroom.skill_learning.library import (
     read_skill_file,
     remove_skill_file,
     skill_read_call,
+    skill_tree_stats,
     support_file_paths,
     write_skill_file,
 )
@@ -227,11 +232,29 @@ class SkillTools:
             msg = f"{relative_path} does not exist in {entry.name!r}."
             raise SkillEditError(msg)
         self._reads[entry.directory, relative_path] = loaded
-        payload = {
+        payload: dict[str, object] = {
             "skill_name": entry.name,
             "owner": "learner" if loaded.learned else "user",
             "content": loaded.content,
         }
+        if self.learner:
+            _, support_files, total_bytes = await asyncio.to_thread(skill_tree_stats, self.skills_root, entry.directory)
+            file_cap = MAX_LEARNED_SKILL_MD_CHARS if relative_path == SKILL_FILENAME else MAX_LEARNED_SUPPORT_FILE_CHARS
+            budget = {
+                "file_chars": len(loaded.content),
+                "file_char_cap": file_cap,
+                "skill_total_bytes": total_bytes,
+                "skill_total_byte_cap": MAX_LEARNED_SKILL_TOTAL_BYTES,
+                "support_files": support_files,
+                "support_file_cap": MAX_LEARNED_SUPPORT_FILES,
+            }
+            if (
+                len(loaded.content) > file_cap
+                or total_bytes > MAX_LEARNED_SKILL_TOTAL_BYTES
+                or support_files > MAX_LEARNED_SUPPORT_FILES
+            ):
+                budget["over_cap_non_growth"] = True
+            payload["budget"] = budget
         if relative_path == SKILL_FILENAME:
             files, truncated = await asyncio.to_thread(support_file_paths, self.skills_root, entry.directory)
             payload.update(description=entry.description, files=files)

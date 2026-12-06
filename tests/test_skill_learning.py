@@ -589,6 +589,133 @@ def test_learner_never_follows_links_planted_in_the_workspace(tmp_path: Path, pl
     assert not (outside / "x.md").exists()
 
 
+def test_learner_markdown_cap_and_legacy_non_growth(tmp_path: Path) -> None:
+    """New skills must fit the cap, but an oversized file can shrink."""
+    root = tmp_path / "skills"
+    cap = library.MAX_LEARNED_SKILL_MD_CHARS
+    at_cap = LEARNED.ljust(cap, "x")
+    with pytest.raises(library.SkillEditError, match="Prune"):
+        library.create_skill(root, "deploy-checks", at_cap + "x", reserved_names=frozenset(), learner=True)
+    library.create_skill(root, "deploy-checks", at_cap, reserved_names=frozenset(), learner=True)
+    path = root / "deploy-checks/SKILL.md"
+    legacy = at_cap + "yy"
+    path.write_text(legacy)
+    with pytest.raises(library.SkillEditError, match="characters"):
+        library.write_skill_file(
+            root,
+            "deploy-checks",
+            "SKILL.md",
+            legacy + "y",
+            expected_digest=library.content_digest(legacy),
+            learner=True,
+        )
+    library.write_skill_file(
+        root,
+        "deploy-checks",
+        "SKILL.md",
+        legacy[:-1],
+        expected_digest=library.content_digest(legacy),
+        learner=True,
+    )
+    assert path.read_text() == legacy[:-1]
+
+
+def test_learner_support_caps_and_legacy_tree_non_growth(tmp_path: Path) -> None:
+    """The learner cannot bypass file budgets using extra files or multibyte text."""
+    root = tmp_path / "skills"
+    markdown = _write_skill(root, "deploy-checks", LEARNED)
+
+    def write(path: str, text: str) -> None:
+        current = library.read_skill_file(root, "deploy-checks", path)
+        library.write_skill_file(
+            root,
+            "deploy-checks",
+            path,
+            text,
+            expected_digest=current.digest if current else None,
+            learner=True,
+        )
+
+    cap = library.MAX_LEARNED_SUPPORT_FILE_CHARS
+    with pytest.raises(library.SkillEditError, match="characters"):
+        write("notes.md", "x" * (cap + 1))
+    write("notes.md", "x" * cap)
+    with pytest.raises(library.SkillEditError, match="bytes"):
+        write("notes.md", "😀" * cap)
+    notes = markdown.parent / "notes.md"
+    notes.write_text("😀" * (cap + 1))  # Oversized legacy file and tree; bytes, not characters, count.
+    with pytest.raises(library.SkillEditError, match="bytes"):
+        write("SKILL.md", LEARNED + "More.")
+    with pytest.raises(library.SkillEditError, match="Cannot add a support file"):
+        write("another.md", "short")
+    write("notes.md", "😀" * cap)
+    write("notes.md", "short")
+    for index in range(library.MAX_LEARNED_SUPPORT_FILES - 1):
+        write(f"references/note-{index}.md", "short")
+    (markdown.parent / ".hidden").write_text("ignored")
+    (markdown.parent / "link.md").symlink_to(notes)
+    with pytest.raises(library.SkillEditError, match="support file limit"):
+        write("extra.md", "short")
+    assert library.skill_tree_stats(root, "deploy-checks") == (
+        len(LEARNED),
+        library.MAX_LEARNED_SUPPORT_FILES,
+        len(LEARNED.encode()) + 5 * library.MAX_LEARNED_SUPPORT_FILES,
+    )
+
+
+def test_learner_workspace_ceiling_counts_adopted_skills_but_not_human_skills(tmp_path: Path) -> None:
+    """Only active learner-owned skills count toward the creation ceiling."""
+    root = tmp_path / "skills"
+    _write_skill(root, "handwritten", HANDWRITTEN)
+    for index in range(library.MAX_LEARNED_SKILLS_PER_WORKSPACE - 1):
+        name = f"learned-{index}"
+        _write_skill(root, name, LEARNED.replace("deploy-checks", name))
+    library.create_skill(root, "deploy-checks", LEARNED, reserved_names=frozenset(), learner=True)
+    with pytest.raises(library.SkillEditError, match="update an existing skill"):
+        library.create_skill(
+            root,
+            "extra",
+            LEARNED.replace("deploy-checks", "extra"),
+            reserved_names=frozenset(),
+            learner=True,
+        )
+    library.create_skill(
+        root,
+        "human",
+        HANDWRITTEN.replace("handwritten", "human"),
+        reserved_names=frozenset(),
+        learner=False,
+    )
+
+
+@pytest.mark.asyncio
+async def test_learner_skill_reads_report_budget_without_capping_human_writes(tmp_path: Path) -> None:
+    """Human chat and installed-skill updates keep their original Markdown limit."""
+    config, paths = _learner(tmp_path)
+    root = _skills_root(config, paths)
+    _write_skill(root, "deploy-checks", LEARNED)
+    human = SkillManageTools("mind", config, paths, root)
+    at_human_cap = LEARNED.ljust(library.MAX_SKILL_FILE_CHARS, "x")
+    library.validate_installed_skill_update("deploy-checks", at_human_cap, folder_name="deploy-checks")
+    with pytest.raises(library.SkillEditError, match="100000"):
+        library.validate_installed_skill_update("deploy-checks", at_human_cap + "x", folder_name="deploy-checks")
+    assert json.loads(await human.skill_manage("edit", "deploy-checks", content=at_human_cap))["success"]
+    assert not json.loads(await human.skill_manage("edit", "deploy-checks", content=at_human_cap + "x"))["success"]
+
+    catalog = load_skill_catalog(config, paths, "mind", root)
+    learner = SkillTools(root, catalog.entries, catalog.reserved_names, ReviewProgress())
+    read = json.loads(await learner.skill("deploy-checks"))
+    assert read["budget"] == {
+        "file_chars": library.MAX_SKILL_FILE_CHARS,
+        "file_char_cap": library.MAX_LEARNED_SKILL_MD_CHARS,
+        "skill_total_bytes": library.MAX_SKILL_FILE_CHARS,
+        "skill_total_byte_cap": library.MAX_LEARNED_SKILL_TOTAL_BYTES,
+        "support_files": 0,
+        "support_file_cap": library.MAX_LEARNED_SUPPORT_FILES,
+        "over_cap_non_growth": True,
+    }
+
+
 def test_archive_moves_only_inactive_learned_skills(tmp_path: Path) -> None:
     """The deterministic curator pass archives unused learned skills, seeds adopted ones, and never deletes."""
     root = tmp_path / "skills"
@@ -599,8 +726,19 @@ def test_archive_moves_only_inactive_learned_skills(tmp_path: Path) -> None:
     with open_skills_root(root) as root_fd:
         update_skill_usages(
             root_fd,
-            {"deploy-checks": lambda usage: usage.model_copy(update={"created_at": now - timedelta(days=45)})},
+            {
+                "deploy-checks": lambda usage: usage.model_copy(
+                    update={
+                        "created_at": now - timedelta(days=45),
+                        "last_used_at": now - timedelta(days=40),
+                        "last_patched_at": now,
+                    },
+                ),
+            },
         )
+
+        activity = load_skill_usage(root_fd)["deploy-checks"].last_activity_at()
+        assert activity == now - timedelta(days=40)
 
     assert library.archive_unused_skills(root, archive_after_days=30, now=now) == ["deploy-checks"]
     assert not (root / "deploy-checks").exists()

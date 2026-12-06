@@ -429,3 +429,5 @@ _clear_fork_frames  # Reset the compaction fork cache between tests.
 _wait_for_request_log_maintenance  # Wait for request log cleanup in tests.
 _stored_usage  # Read projected session usage in storage tests.
 _clear_cache  # Reset the provider limits cache between tests.
+
+_.last_patched_at  # serialized skill usage telemetry, not an inactivity clock (src/mindroom/tool_system/skill_usage.py)

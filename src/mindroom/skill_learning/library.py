@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import stat
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -47,6 +48,11 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 __all__ = [
+    "MAX_LEARNED_SKILLS_PER_WORKSPACE",
+    "MAX_LEARNED_SKILL_MD_CHARS",
+    "MAX_LEARNED_SKILL_TOTAL_BYTES",
+    "MAX_LEARNED_SUPPORT_FILES",
+    "MAX_LEARNED_SUPPORT_FILE_CHARS",
     "MAX_SKILL_FILE_CHARS",
     "SkillEditError",
     "SkillFile",
@@ -57,6 +63,7 @@ __all__ = [
     "read_skill_file",
     "remove_skill_file",
     "skill_read_call",
+    "skill_tree_stats",
     "support_file_paths",
     "validate_installed_skill_update",
     "validate_skill_content",
@@ -67,6 +74,14 @@ logger = get_logger(__name__)
 
 # Bound skill text written as instructions or loaded inline during a review.
 MAX_SKILL_FILE_CHARS = 100_000
+MAX_LEARNED_SKILL_MD_CHARS = 12_000
+MAX_LEARNED_SUPPORT_FILE_CHARS = 16_000
+MAX_LEARNED_SUPPORT_FILES = 6
+MAX_LEARNED_SKILL_TOTAL_BYTES = 64_000
+MAX_LEARNED_SKILLS_PER_WORKSPACE = 32  # privata: ignore — public learner limit.
+# A worker can fill the tree; fail closed rather than calculating a partial budget.
+_MAX_TREE_ENTRIES = 4096
+_PRUNE = "Prune stale or redundant lines in place."
 # Hermes SKILL_PROMPT_DESC_LIMIT: new skills must fit the one-line skill index every prompt carries.
 _NEW_DESCRIPTION_CHARS = 60
 _NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
@@ -159,12 +174,10 @@ def _parsed_markdown(content: str, *, operator_owned: bool = False) -> tuple[dic
         raise SkillEditError(msg) from exc
 
 
-def _validate_markdown_write_safety(content: str) -> None:
+def _validate_markdown_write_safety(content: str, *, learner: bool = False) -> None:
     _validate_content(SKILL_FILENAME, content)
-    if len(content) > MAX_SKILL_FILE_CHARS:
-        msg = (
-            f"SKILL.md is {len(content)} characters; the limit is {MAX_SKILL_FILE_CHARS}. Move depth into references/."
-        )
+    if not learner and len(content) > MAX_SKILL_FILE_CHARS:
+        msg = f"SKILL.md is {len(content)} characters; the limit is {MAX_SKILL_FILE_CHARS}. {_PRUNE}"
         raise SkillEditError(msg)
 
 
@@ -185,7 +198,7 @@ def validate_skill_content(name: str, content: str, *, new: bool = False, learne
 
 def _validate_workspace_markdown(name: str, content: str, *, new: bool, learner: bool) -> None:
     """Validate the workspace format without imposing new-skill naming rules on adopted identities."""
-    _validate_markdown_write_safety(content)
+    _validate_markdown_write_safety(content, learner=learner)
     frontmatter, body = _parsed_markdown(content)
     description = frontmatter.get("description")
     frontmatter_name = frontmatter.get("name")
@@ -287,27 +300,71 @@ def learned_skill_directories(skills_root: Path, directories: Iterable[str]) -> 
     directories = list(directories)
     if not directories:
         return frozenset()
-    learned: set[str] = set()
     try:
         with _open_skills_root(skills_root) as root_fd:
-            usage = load_skill_usage(root_fd)
-            for directory in directories:
-                try:
-                    with open_directory_within_root(root_fd, directory) as skill_fd:
-                        markdown = _read_skill_file(
-                            skill_fd,
-                            directory,
-                            SKILL_FILENAME,
-                            usage.get(directory, SkillUsage()),
-                        )
-                except (OSError, ValueError):
-                    continue
-                if markdown is not None and markdown.learned:
-                    learned.add(directory)
+            return _learned_directories(root_fd, directories)
     except OSError:
         # Skill loading already warned about a skills directory it could not open.
         return frozenset()
+
+
+def _learned_directories(root_fd: int, directories: Iterable[str]) -> frozenset[str]:
+    learned: set[str] = set()
+    usage = load_skill_usage(root_fd)
+    for directory in directories:
+        try:
+            with open_directory_within_root(root_fd, directory) as skill_fd:
+                markdown = _read_skill_file(skill_fd, directory, SKILL_FILENAME, usage.get(directory, SkillUsage()))
+        except (OSError, ValueError):
+            continue
+        if markdown is not None and markdown.learned:
+            learned.add(directory)
     return frozenset(learned)
+
+
+def skill_tree_stats(skills_root: Path, directory: str) -> tuple[int, int, int]:
+    """Return SKILL.md characters, support file count, and bytes across the active skill tree."""
+    with _open_skills_root(skills_root) as root_fd, open_directory_within_root(root_fd, directory) as skill_fd:
+        return _skill_tree_stats(skill_fd)
+
+
+def _skill_tree_stats(skill_fd: int) -> tuple[int, int, int]:
+    markdown_chars = len(_read_text(skill_fd, SKILL_FILENAME) or "")
+    support_files = total_bytes = scanned = 0
+    pending = [""]
+    while pending:
+        parent = pending.pop()
+        with open_directory_within_root(skill_fd, parent) as directory_fd, os.scandir(directory_fd) as entries:
+            for entry in entries:
+                scanned += 1
+                if scanned > _MAX_TREE_ENTRIES:
+                    msg = f"Skill tree has too many entries to verify its budget. {_PRUNE}"
+                    raise SkillEditError(msg)
+                if entry.name.startswith("."):
+                    continue
+                status = entry.stat(follow_symlinks=False)
+                if stat.S_ISDIR(status.st_mode):
+                    pending.append(f"{parent}/{entry.name}" if parent else entry.name)
+                elif stat.S_ISREG(status.st_mode):
+                    total_bytes += status.st_size
+                    support_files += bool(parent or entry.name != SKILL_FILENAME)
+    return markdown_chars, support_files, total_bytes
+
+
+def _check_learner_budget(skill_fd: int, path: str, current: SkillFile | None, content: str) -> None:
+    file_cap = MAX_LEARNED_SKILL_MD_CHARS if path == SKILL_FILENAME else MAX_LEARNED_SUPPORT_FILE_CHARS
+    before = current.content if current is not None else ""
+    if len(content) > (limit := max(file_cap, len(before))):
+        msg = f"{path} cannot exceed {limit} characters. {_PRUNE}"
+        raise SkillEditError(msg)
+    _, support_files, total_bytes = _skill_tree_stats(skill_fd)
+    if current is None and (support_files >= MAX_LEARNED_SUPPORT_FILES or total_bytes > MAX_LEARNED_SKILL_TOTAL_BYTES):
+        msg = f"Cannot add a support file: the skill is at its support file limit or over its byte budget. {_PRUNE}"
+        raise SkillEditError(msg)
+    after_bytes = total_bytes - len(before.encode()) + len(content.encode())
+    if after_bytes > (limit := max(MAX_LEARNED_SKILL_TOTAL_BYTES, total_bytes)):
+        msg = f"The skill tree cannot exceed {limit} bytes. {_PRUNE}"
+        raise SkillEditError(msg)
 
 
 def support_file_paths(skills_root: Path, name: str) -> tuple[tuple[str, ...], bool]:
@@ -319,6 +376,10 @@ def support_file_paths(skills_root: Path, name: str) -> tuple[tuple[str, ...], b
 def create_skill(skills_root: Path, name: str, content: str, *, reserved_names: frozenset[str], learner: bool) -> None:
     """Create a skill, learner-owned when the learner writes it, whose name no configured or workspace skill uses."""
     validate_skill_content(name, content, new=True, learner=learner)
+    data = content.encode()
+    if learner and (len(content) > MAX_LEARNED_SKILL_MD_CHARS or len(data) > MAX_LEARNED_SKILL_TOTAL_BYTES):
+        msg = f"New SKILL.md must fit {MAX_LEARNED_SKILL_MD_CHARS} characters and {MAX_LEARNED_SKILL_TOTAL_BYTES} bytes. {_PRUNE}"
+        raise SkillEditError(msg)
     if name in reserved_names:
         msg = f"A skill named {name!r} already exists; update it or choose a class-level name."
         raise SkillEditError(msg)
@@ -326,13 +387,19 @@ def create_skill(skills_root: Path, name: str, content: str, *, reserved_names: 
     # A workspace resolved without creating it may not exist yet.
     skills_root.parent.mkdir(parents=True, exist_ok=True)
     with _open_skills_root(skills_root, create=True) as root_fd:
-        directories = workspace_entry_names(root_fd, directories=True).names
-        if name in {entry.lower() for entry in directories}:
+        directories = workspace_entry_names(root_fd, directories=True)
+        if learner and (
+            not directories.complete
+            or len(_learned_directories(root_fd, directories.names)) >= MAX_LEARNED_SKILLS_PER_WORKSPACE
+        ):
+            msg = f"Cannot create a skill within the {MAX_LEARNED_SKILLS_PER_WORKSPACE}-skill workspace cap; update an existing skill instead."
+            raise SkillEditError(msg)
+        if name in {entry.lower() for entry in directories.names}:
             msg = f"A workspace skill directory named {name!r} already exists."
             raise SkillEditError(msg)
         os.mkdir(name, dir_fd=root_fd)
         with open_directory_within_root(root_fd, name) as skill_fd:
-            atomic_write_bytes_at(skill_fd, SKILL_FILENAME, content.encode(), file_mode=_NEW_FILE_MODE)
+            atomic_write_bytes_at(skill_fd, SKILL_FILENAME, data, file_mode=_NEW_FILE_MODE)
         # Like Hermes' record of a create, a new skill never inherits the record of a deleted one of the same name.
         update_skill_usages(
             root_fd,
@@ -359,8 +426,10 @@ def write_skill_file(
         if relative_path == SKILL_FILENAME:
             assert current is not None  # _require_writable already read SKILL.md.
             _validate_workspace_markdown(current.name, content, new=False, learner=learner)
+        if learner:
+            _check_learner_budget(skill_fd, relative_path, current, content)
         if current is not None and current.content == content:
-            # Like Hermes, an unchanged file is refused, so it never reads as an update or resets the skill's age.
+            # Like Hermes, an unchanged file is refused, so it never reads as an update.
             msg = f"No change was made because the new {relative_path} is identical to the current one."
             raise SkillEditError(msg)
         if current is not None:
