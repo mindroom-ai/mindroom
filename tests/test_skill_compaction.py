@@ -19,6 +19,7 @@ from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.constants import resolve_runtime_paths
+from mindroom.path_confinement import MAX_READ_BYTES, read_regular_file_within_root
 from mindroom.providers import registry
 from mindroom.providers.openai.schema import strict_response_schema
 from mindroom.runtime_resolution import resolve_agent_runtime
@@ -266,7 +267,7 @@ async def test_apply_streams_preserved_hidden_files(library: _Library, monkeypat
     data = bytes(range(256)) * 600
     blob.write_bytes(data)
     blob.chmod(0o640)
-    read = Mock(wraps=compaction.read_regular_file_within_root)
+    read = Mock(wraps=read_regular_file_within_root)
     monkeypatch.setattr(compaction, "read_regular_file_within_root", read)
     _install(monkeypatch)
 
@@ -276,6 +277,28 @@ async def test_apply_streams_preserved_hidden_files(library: _Library, monkeypat
     assert path not in [call.args[1] for call in read.call_args_list]
     assert blob.read_bytes() == data
     assert stat.S_IMODE(blob.stat().st_mode) == 0o640
+
+
+@pytest.mark.asyncio
+async def test_apply_counts_hidden_files_against_backup_cap(library: _Library, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An oversized tree is refused before model setup, even when only a hidden file pushes it over the cap."""
+    skill = _skill(library.root)
+    markdown = skill / "SKILL.md"
+    original_inode = skill.stat().st_ino
+    blob = skill / ".cache.bin"
+    with blob.open("wb") as output:
+        output.truncate(MAX_READ_BYTES - markdown.stat().st_size + 1)
+    build_model = Mock(side_effect=AssertionError("Backup size must be checked before building the model."))
+    monkeypatch.setattr(registry, "build_model_provider", build_model)
+
+    [result] = await compact_skills(library.config, library.paths, "helper", apply=True)
+
+    assert result.status == "error"
+    assert result.error == "Skill is too large to compact with backup (64 MiB limit)."
+    assert result.backup_path is None
+    assert skill.stat().st_ino == original_inode
+    assert not (library.root / ".backups").exists()
+    build_model.assert_not_called()
 
 
 def _simulate_cross_user_compaction(skill: Path, monkeypatch: pytest.MonkeyPatch) -> dict[int, tuple[int, int]]:

@@ -1056,7 +1056,7 @@ async def test_optional_triage_fails_closed_and_labels_the_hypothesis(
     assert all(row.kind == "skill_learning" for row in report.request_breakdown)
 
 
-def _seed_oversized_review_evidence(config: Config, paths: RuntimePaths) -> str:
+def _seed_oversized_review_evidence(config: Config, paths: RuntimePaths, *, earlier_notes: int = 9) -> str:
     root = _skills_root(config, paths)
     for index in range(32):
         name = f"deploy-{index:02d}"
@@ -1070,7 +1070,7 @@ def _seed_oversized_review_evidence(config: Config, paths: RuntimePaths) -> str:
         "r1",
         *(
             Message(role="user", content=f"Earlier note {index}: " + "Describe the deployment. " * 32)
-            for index in range(9)
+            for index in range(earlier_notes)
         ),
         Message(role="user", content=correction),
         _answered("Canary checks recorded."),
@@ -1087,19 +1087,50 @@ async def test_editor_fits_first_request_by_shedding_standing_context_first(
     """A real correction reaches the editor in request one even at the minimum input budget."""
     config, paths = _learner(tmp_path)
     config.agents["mind"].skill_learning.max_input_tokens = 4_000
-    correction = _seed_oversized_review_evidence(config, paths)
+    correction = _seed_oversized_review_evidence(config, paths, earlier_notes=1)
     editor = _model()
     install_model_providers(monkeypatch, {"default": editor})
 
     await _review_due(config, paths)
 
     [request] = editor.received
-    assert editor.request_tokens(request) <= 4_000
+    assert editor.request_tokens(request) <= 2_000
     evidence = request.messages[-1].get_content_string()
     assert correction in evidence
     assert "Skill catalog:\n- deploy-00" in evidence
     assert "Standing context index:\n(omitted: input budget)" in evidence
     assert "Recorded reference details" not in evidence
+
+
+@pytest.mark.asyncio
+async def test_small_editor_budget_allows_read_then_patch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Large evidence must not spend the input budget before a read-before-write edit can land."""
+    config, paths = _learner(tmp_path)
+    config.agents["mind"].skill_learning.max_input_tokens = 4_000
+    correction = _seed_oversized_review_evidence(config, paths, earlier_notes=1)
+    markdown = _write_skill(_skills_root(config, paths), "deploy-checks", LEARNED)
+    editor = _model(
+        ("skill", {"name": "deploy-checks"}),
+        (
+            "skill_manage",
+            {
+                "action": "patch",
+                "name": "deploy-checks",
+                "old_string": "1. Run the smoke test.",
+                "new_string": correction,
+            },
+        ),
+    )
+    editor.reports_usage = False
+    install_model_providers(monkeypatch, {"default": editor})
+
+    await _review_due(config, paths)
+
+    first, second = editor.received
+    assert correction in first.messages[-1].get_content_string()
+    assert json.loads(second.messages[-1].get_content_string())["content"] == LEARNED
+    assert sum(map(editor.request_tokens, editor.received)) <= 4_000
+    assert correction in markdown.read_text()
 
 
 @pytest.mark.asyncio

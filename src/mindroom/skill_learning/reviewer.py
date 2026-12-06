@@ -306,7 +306,13 @@ async def review_conversation(
     tools = SkillTools(skills_root, dict(catalog.entries), catalog.reserved_names, progress, configured=catalog.skills)
     prepared_tools = _review_tools(config, runtime_paths, agent_name, tools, catalog)
     system = config.get_prompt("SKILL_REVIEW_PROMPT")
-    evidence = _fit_evidence(model, limit, system, tools=prepared_tools.specs(), sections=sections)
+    specs = prepared_tools.specs()
+    half = limit // 2
+    # The next request repeats the prompt and adds a tool call/result. Leave 256 tokens for a short read.
+    for share in (half - 128, half, limit):
+        evidence = _fit_evidence(model, share, system, tools=specs, sections=sections)
+        if evidence is not None:
+            break
     if evidence is None:
         logger.info("Skill review editor prompt exceeds its input budget", budget_tokens=limit)
         return
