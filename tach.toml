@@ -7654,6 +7654,7 @@ depends_on = [
     "mindroom.desktop.browser_contract",
     "mindroom.desktop.browser_extension_hub",
     "mindroom.desktop.extension_cdp_relay",
+    "mindroom.desktop.native_messaging_framing",
 ]
 visibility = [
     "mindroom.desktop.local_browser",
@@ -8758,6 +8759,7 @@ depends_on = [
     "mindroom.desktop.command_journal",
     "mindroom.desktop.login_method",
     "mindroom.desktop.native_config",
+    "mindroom.desktop.native_messaging_framing",
     "mindroom.desktop.pairing_client",
     "mindroom.desktop.provider",
     "mindroom.desktop.session",
@@ -14266,6 +14268,7 @@ depends_on = [
     "mindroom.desktop.login_method",
     "mindroom.desktop.native_config",
     "mindroom.desktop.native_host_slots",
+    "mindroom.desktop.native_messaging_framing",
     "mindroom.desktop.native_protocol",
     "mindroom.desktop.pairing_client",
     "mindroom.desktop.protocol",

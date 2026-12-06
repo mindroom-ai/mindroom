@@ -46,6 +46,7 @@ from mindroom.desktop.native_host_slots import (
     saved_session_identity,
     session_conflict,
 )
+from mindroom.desktop.native_messaging_framing import MINDROOM_CHROME_WEB_STORE_URL
 from mindroom.desktop.native_protocol import (
     MAX_NATIVE_INPUT_BYTES,
     NATIVE_PROTOCOL_VERSION,
@@ -720,8 +721,9 @@ class _NativeDesktopHost:
                 await runtime.connect_browser()
             except Exception as exc:
                 recovery = (
-                    "Run `mindroom desktop install-browser-extension`, load the MindRoom Browser Control extension "
-                    "in your browser, ensure it is not paused, and retry."
+                    "Run `mindroom desktop install-browser-extension` to register the local host. "
+                    f"Install MindRoom Browser Control from the Chrome Web Store ({MINDROOM_CHROME_WEB_STORE_URL}) "
+                    "or load the unpacked extension, then ensure it is not paused and retry."
                     if config.browser.mode == "extension"
                     else "Check the configured browser mode and endpoint, then retry."
                 )

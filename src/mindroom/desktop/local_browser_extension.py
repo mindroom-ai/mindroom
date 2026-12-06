@@ -14,6 +14,7 @@ from mindroom.browser.input_authority import check_browser_input, mark_browser_d
 from mindroom.desktop.browser_contract import PlaywrightBrowserError
 from mindroom.desktop.browser_extension_hub import BrowserExtensionHub, ExtensionRPCError
 from mindroom.desktop.extension_cdp_relay import ExtensionCDPRelay
+from mindroom.desktop.native_messaging_framing import MINDROOM_CHROME_WEB_STORE_URL
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
@@ -95,8 +96,9 @@ class ExtensionBrowserController:
         if peer is None or not peer.connected:
             msg = (
                 "MindRoom Browser Control extension is not connected. "
-                "Run `mindroom desktop install-browser-extension`, load the unpacked extension in your browser, "
-                "and verify it shows Connected in the toolbar popup."
+                "Run `mindroom desktop install-browser-extension` to register the local host. "
+                f"Install MindRoom Browser Control from the Chrome Web Store ({MINDROOM_CHROME_WEB_STORE_URL}) "
+                "or load the unpacked extension, then verify it shows Connected in the toolbar popup."
             )
             raise PlaywrightBrowserError(msg)
         if peer.paused:

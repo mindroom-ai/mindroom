@@ -21,6 +21,7 @@ from mindroom.cli.help_format import PanelOrderedGroup
 from mindroom.desktop.command_journal import DesktopCommandJournalError, check_controller_binding
 from mindroom.desktop.login_method import DesktopLoginMethod
 from mindroom.desktop.native_config import MAX_JPEG_QUALITY, MIN_JPEG_QUALITY
+from mindroom.desktop.native_messaging_framing import MINDROOM_CHROME_WEB_STORE_URL
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -1240,9 +1241,10 @@ def desktop_install_browser_extension(
             "No installed Chromium-family browser profile directories were detected. "
             "Pass --all-browsers to pre-register manifests.",
         )
+    _print_plain(f"Chrome Web Store: {MINDROOM_CHROME_WEB_STORE_URL}")
     _print_plain(
-        "Next step: open chrome://extensions (or brave://extensions), enable Developer mode, "
-        "click 'Load unpacked', and select the Extension directory shown above.",
+        "Next step: install MindRoom Browser Control from the Chrome Web Store above, or use 'Load unpacked' "
+        "in chrome://extensions or brave://extensions with Developer mode enabled, then select the Extension directory.",
     )
 
 
