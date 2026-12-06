@@ -984,6 +984,18 @@ def test_parallel_accepts_one_callable_or_several(
 
 
 @pytest.mark.usefixtures("in_main")
+def test_parallel_accepts_callables_returned_by_calls(sdk: ModuleType) -> None:
+    """A call can construct branches rather than execute them."""
+
+    def make_branch(value: int) -> Callable[[], int]:
+        return lambda: value
+
+    factory = SimpleNamespace(ask=make_branch)
+    assert sdk.parallel(sdk.foreach([1, 2], make_branch)) == [1, 2]
+    assert sdk.parallel([factory.ask(1), factory.ask(2)]) == [1, 2]
+
+
+@pytest.mark.usefixtures("in_main")
 def test_parallel_given_results_says_to_pass_functions(gateway: FakeWorkflowGateway, sdk: ModuleType) -> None:
     """`parallel([agent(a), agent(b)])` ran its calls one after the other already: the message shows the right form."""
     with pytest.raises(sdk.WorkflowError) as refused:

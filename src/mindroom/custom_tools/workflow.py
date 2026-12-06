@@ -92,13 +92,13 @@ Run durable Python. `start` with `source`, `path`, or saved `name` (optional `ar
 
     from mindroom.workflow import agent, foreach, parallel, spawn, shell, tool, PartialFailure
     def main(args):
-        try: notes = foreach(args["items"], lambda x: agent(f"Review {x}", agent_name="coder"))
+        try: notes = foreach(args["items"], lambda x: agent(f"Review {x}", agent_name=args.get("agent")))
         except PartialFailure as e: notes = e.ok
         checks = parallel([lambda: agent("Review", title="Review changes"), lambda: shell("pytest").output])
         return spawn("editor", system_prompt="Edit the report").ask(str([notes, checks]))
 
 agent(task, *, agent_name=None, title=None, name=None, model=None, system_prompt=None, schema=None, minimal=False, output_path=None, ...): fresh copy by default; title only labels, name addresses peers. shell(cmd) -> .ok, .exit_code, .output. tool("kit.fn", **kwargs) calls tools. Return text or JSON; MindRoom calls main(args). Resume replays Python and reuses saved calls: write via shell/tool/agent; check indeterminate effects before rerun.
-Call workflow_read(action="help") only for peer messaging, shared state, saved workflows, or the model/agent catalog.
+Call workflow_read(action="help") only for advanced features (peers, shared state, schemas, saved workflows) or the model/agent catalog.
 """
 _WORKFLOW_SDK_GUIDE = """\
 Advanced workflow reference

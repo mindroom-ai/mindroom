@@ -141,20 +141,20 @@ def main(args):
     log(f"tests exited with {tests.exit_code}")
     if not tests.ok:
         return agent("Explain these test failures in five lines:\n\n" + tests.output)
-    return tool("filesystem", "read_file", path="CHANGELOG.md")
+    return tool("filesystem.read_file", path="CHANGELOG.md")
 ```
 
-- `agent(prompt)` runs one agent turn and returns its answer as text, or as parsed JSON with `schema`; see [Agents](#agents).
-- `s = spawn(name, **options)` creates an agent that keeps its conversation across `s.ask(message, *, schema=None, timeout=None)` turns; see [Sessions](#sessions).
+- `agent(task)` runs one agent turn and returns its answer as text, or as parsed JSON with `schema`; see [Agents](#agents).
+- `spawn(name, **options)` or `spawn(title=..., **options)` creates an agent that keeps its conversation across `s.ask(message, *, schema=None, timeout=None)` turns; see [Sessions](#sessions).
 - `ask_user(question, options=None)` asks the run's requester in the thread and returns the answer; see [Questions](#questions).
 - `send(to, text)`, `inbox(wait_seconds=0)`, `state.get(key, default=None)` and `state.set(key, value)` exchange messages and shared state with the run's agents; see [Peer Messages And Shared State](#peer-messages-and-shared-state).
 - `shell(command)` runs a command with the agent's `shell` tool and returns `.ok`, `.exit_code`, and `.output`.
   Pass `workdir` to change the command's starting directory without changing the workspace.
   The default inline limit is 50 KiB per stream (stdout and stderr separately); redirect to a file and read it for more.
-- `tool(toolkit, function, **arguments)` calls any other tool of the agent and returns its result.
+- `tool("kit.fn", **arguments)` calls another tool of the agent and returns its result; `tool("kit", "fn", **arguments)` is equivalent.
   Name the toolkit as it is registered: another name of it, such as `file` for `filesystem`, is refused as a tool the run does not have.
   `tool("delegate", "run_subagent", ...)` and `tool("workflow", "workflow_write", action="start", ...)` start an agent and a run; see [Runs Inside Runs](#runs-inside-runs).
-- `foreach(items, fn)` and `parallel([fn1, fn2])` run calls in parallel; see [Fan-Out](#fan-out).
+- `foreach(items, fn)`, `parallel(fn1, fn2)`, and `parallel([fn1, fn2])` run calls in parallel; see [Fan-Out](#fan-out).
 - `sleep(seconds)` pauses only the calling branch for a finite, nonnegative duration in seconds and preserves its deadline across restarts.
 - `sleep_until(when)` pauses only the calling branch until a timezone-aware `datetime` or an ISO 8601 timestamp with a timezone.
   Use a fixed timestamp or derive it from workflow `now()` so the deadline does not move on replay.
@@ -178,25 +178,32 @@ Only a call that provably never reached its tool fails as safe to run again: a h
 ## Agents
 
 ```python
-agent(prompt, *, schema=None, name=None, agent=None, model=None, system=None, tools=None, skills=None, knowledge=None,
-      profile=None, minimal=False, timeout=None, output_path=None, dedicated_worker=False, resource_profile=None)
+agent(task, *, agent_name=None, title=None, name=None, model=None, system_prompt=None, schema=None,
+      tools=None, skills=None, knowledge=None, profile=None, minimal=False, timeout=None, output_path=None,
+      dedicated_worker=None, resource_profile=None, sandbox=None, mount_dir=None, mount_read_only=None)
 ```
 
-`agent(prompt)` runs a fresh copy of the run's agent with all its tools and no memory of the conversation, so the prompt must hold everything the turn needs.
+`agent(task)` runs a fresh copy of the run's agent with its tools and no memory of the conversation, so the task must hold everything the turn needs.
+Pass the task as the first argument or as `task=`.
 The turn runs as a [subagent](agent-orchestration.md) of the run's agent, with the same rules as `run_subagent`: its tools, hooks, approval rules, budgets, and the limit on nested subagents.
-The options are those of `run_subagent` under shorter names.
+Existing saved workflows can still use `prompt`, `agent`, `system`, and `mindroom_output_path`; switching to the canonical spellings preserves replay, but do not pass both spellings for an option.
 
 | Option | Meaning |
 |--------|---------|
 | `schema` | A JSON Schema; the call returns the parsed JSON value that matches it instead of text. See [Structured Output](#structured-output) |
-| `agent` | Run that configured agent, with its own tools, instead of a copy of the run's agent |
-| `name` | A label for the call; it does not pick an agent. Without it the label is the first line of the prompt. Every label is redacted and then cut to 80 characters; one that was cut ends in `... [truncated]` |
+| `agent_name` | Run that configured agent, with its own tools, instead of a copy of the run's agent |
+| `title` | Display label only; it does not address a peer or change which result is reused on resume |
+| `name` | Peer address and fallback display label; it does not select the configured agent |
 | `model` | Any configured model name, such as `haiku` or `opus@high` |
-| `system`, `tools`, `skills`, `knowledge`, `profile` | Shape a copy of the run's agent, as the same arguments of `run_subagent` do. `tools`, `skills` and `knowledge` narrow the copy only together with `system`, and an empty list gives it none |
+| `system_prompt`, `tools`, `skills`, `knowledge`, `profile` | Shape a copy of the run's agent, as the same arguments of `run_subagent` do. `tools`, `skills` and `knowledge` narrow the copy only together with `system_prompt`, and an empty list gives it none |
 | `minimal` | Run the turn in minimal mode |
 | `timeout` | Seconds of work, after which the turn is cancelled and the call raises with kind `timeout`. Time spent waiting for an approval does not count, and the work before an approval or a restart does. The turn is stopped on time also between two attempts of the run; the time MindRoom itself is down counts as work |
 | `output_path` | Also write the answer to this workspace file; not together with `schema` |
-| `dedicated_worker`, `resource_profile` | Those of `run_subagent` |
+| `dedicated_worker`, `resource_profile`, `sandbox`, `mount_dir`, `mount_read_only` | Those of `run_subagent` |
+
+You can pass both `name="be"` for peer messages and `title="Backend API"` for display.
+An unnamed call without a title uses the branch label or the first line of the task.
+Labels are redacted and cut to 80 characters, ending in `... [truncated]` when cut.
 
 A run may name itself, every agent in its agent's `delegate_to`, and every other agent whose bot is in the run's room and that may reply to the requester there.
 So an agent with `workflow` can run the agents of its room without a `delegate_to` entry for them.
@@ -212,7 +219,8 @@ A call made while that access cannot be answered yet, for example while the bot 
 
 A turn that fails raises `AgentError`, whose `kind` says how: `failed`, `cancelled`, `timeout`, `schema`, `refused`, `interrupted`, or `indeterminate`.
 A turn that may not start, for example because the model name is unknown or the agent may not reply to the requester, is `refused` with the sentence `run_subagent` gives.
-`tools`, `skills` or `knowledge` without `system` is refused with `tools, skills and knowledge narrow a copy only together with system=.`
+`tools`, `skills` or `knowledge` without `system_prompt` is refused with `tools, skills and knowledge narrow a copy only together with system_prompt=.`
+If `name="reviewer"` is a configured agent but `agent_name` is omitted, the run logs `name="reviewer" only labels the node. Use agent_name="reviewer" to run that agent.`
 Stopping one agent from the Sub-agents panel fails only that call with kind `cancelled`; the run goes on.
 An agent that had started a tool call ends `indeterminate` instead, however its turn ended: it failed, it ran out of its `timeout`, or it was stopped, alone or with its run.
 No resume runs it again without `rerun`.
@@ -264,20 +272,20 @@ It needs no special tool, so it works with every model, in standard and in minim
 ## Sessions
 
 ```python
-s = spawn(name, *, agent=None, model=None, system=None, tools=None, skills=None, knowledge=None,
-          profile=None, minimal=False, output_path=None, dedicated_worker=False, resource_profile=None)
+s = spawn(name, **options)  # or spawn(title=..., **options)
 answer = s.ask(message, *, schema=None, timeout=None)
 ```
 
-`spawn(name, **options)` creates a session node with the options of `agent()` (except `prompt`, `schema`, and `timeout`).
-Each `s.ask(message)` runs one turn of that agent and returns its answer (or parsed JSON when `schema` is given):
+Pass either `name` (positional or keyword) or `title`, not both; the value is the session's label and peer address.
+The remaining options are those of [`agent()`](#agents), except `task`, `schema`, and `timeout`.
+Supply the task as `message` to `s.ask()`, with optional `schema` and `timeout`; each call runs one turn and returns the answer as text or, with `schema`, parsed JSON:
 
 ```python
 from mindroom.workflow import shell, spawn
 
 def review_loop(task, test_command):
     dev = spawn("dev")
-    reviewer = spawn("reviewer", system="Review diffs. Reply APPROVE or list problems.")
+    reviewer = spawn(title="reviewer", system_prompt="Review diffs. Reply APPROVE or list problems.")
     dev.ask(f"Implement and commit: {task}")
     for _ in range(5):
         tests, review = shell(test_command), reviewer.ask("Review `git diff main`.")
@@ -504,7 +512,8 @@ def main(args):
 ```
 
 - `foreach(items, fn)` calls `fn(item)` for every item in parallel and returns the results in the order of the items.
-- `parallel([fn1, fn2])` calls each function, which takes no argument, in parallel and returns the results in the order of the functions.
+- `parallel(fn1, fn2)` and `parallel([fn1, fn2])` call zero-argument functions in parallel and return results in the order of the functions.
+  Use `parallel(fn1)` for a single function.
   For a loop over items use `foreach`: `parallel([lambda: agent(p) for p in prompts])` is refused with `These functions capture the same loop variable, so each would see its last value. Use foreach(prompts, lambda p: agent(p)).`
   `parallel([agent(a), agent(b)])` is refused with `parallel() takes functions. Write parallel([lambda: agent(a), lambda: agent(b)]) or use foreach(items, fn).`
 - A function may make several calls, one after the other, and may itself call `foreach` or `parallel`.

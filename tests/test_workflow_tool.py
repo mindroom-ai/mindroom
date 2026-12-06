@@ -882,10 +882,6 @@ async def test_start_needs_exactly_one_source(stack: WorkflowStack) -> None:
         ),
         ("def main():\n    return 1\n", "main must accept one positional argument"),
         ("def main(a, /, b):\n    return 1\n", "main must accept one positional argument"),
-        (
-            "from mindroom.workflow import agent\ndef main(args): return agent('hi', timout=5)\n",
-            "Workflow preflight found these issues:\nLine 2, column 24: agent(): unknown option 'timout'. Did you mean timeout?",
-        ),
     ],
 )
 async def test_start_refuses_obvious_source_errors_before_reservation(
@@ -1889,7 +1885,10 @@ async def test_workflow_help_teaches_the_sdk_and_lists_available_agents_models_a
     )
     guide = await stack.call("workflow_read", action="help")
 
-    assert 'workflow_read(action="help")' in write_description
+    assert write_description.rstrip().endswith(
+        'Call workflow_read(action="help") only for advanced features (peers, shared state, schemas, saved workflows) '
+        "or the model/agent catalog.",
+    )
     assert "shell(cmd) -> .ok, .exit_code, .output." in write_description
     assert all(action in write_description for action in ("`start`", "`resume`", "`cancel`", "`save`"))
     assert "SDK:" not in write_description + read_description
@@ -1957,6 +1956,7 @@ def test_offered_workflow_description_example_is_valid_python(stack: WorkflowSta
     end = description.index("\n\nagent(task,", start)
     example = textwrap.dedent(description[start:end])
 
+    assert 'agent_name=args.get("agent")' in example
     tree = ast.parse(example)
     assert any(isinstance(node, ast.FunctionDef) and node.name == "main" for node in tree.body)
 

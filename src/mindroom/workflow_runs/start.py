@@ -26,7 +26,6 @@ from mindroom.turn_restrictions import TurnRestrictions
 from mindroom.workflow_runs.limits import WorkflowLimits, ceiling, validate_max_cost_usd
 from mindroom.workflow_runs.models import WorkflowRun, new_workflow_run_id
 from mindroom.workflow_runs.nodes import resolve_source
-from mindroom.workflow_runs.preflight import preflight_sdk_issues
 from mindroom.workflow_runs.store import WorkflowRunStoreError
 
 if TYPE_CHECKING:
@@ -201,14 +200,6 @@ def preflight_source(raw: bytes) -> str:
         location = f" on line {exc.lineno}" if exc.lineno is not None else ""
         msg = f"SyntaxError{location}: {exc.msg}"
         raise WorkflowRunStoreError(msg) from exc
-    if problems := preflight_sdk_issues(tree):
-        msg = "Workflow preflight found these issues:\n" + "\n".join(problems)
-        raise WorkflowRunStoreError(msg)
-    _validate_main(tree)
-    return raw.decode()
-
-
-def _validate_main(tree: ast.Module) -> None:
     # Look past declarations such as ARGS and helpers; leave dynamic cases to the worker.
     for main in reversed(tree.body):
         if isinstance(main, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -220,7 +211,7 @@ def _validate_main(tree: ast.Module) -> None:
                 continue
         break
     else:
-        return
+        return raw.decode()
     if isinstance(main, (ast.FunctionDef, ast.AsyncFunctionDef)) and main.name == "main" and not main.decorator_list:
         if isinstance(main, ast.AsyncFunctionDef):
             msg = f"Line {main.lineno}: main(args) must be synchronous; use def main(args)."
@@ -230,6 +221,7 @@ def _validate_main(tree: ast.Module) -> None:
         if (positional == 0 and args.vararg is None) or positional - len(args.defaults) > 1 or None in args.kw_defaults:
             msg = f"Line {main.lineno}: main must accept one positional argument; use def main(args)."
             raise WorkflowRunStoreError(msg)
+    return raw.decode()
 
 
 def validate_max_concurrent(value: object) -> int:

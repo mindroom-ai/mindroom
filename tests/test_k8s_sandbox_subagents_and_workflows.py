@@ -1329,13 +1329,13 @@ def test_kubernetes_combined_ephemeral_sandbox_pod_cap_and_shorter_idle_expiry(t
 def test_workflow_sdk_agent_options_preserve_digests_and_forward_contradictions() -> None:
     """Default options stay omitted (preserving replay digests), while invalid combinations travel to the engine."""
     blank = dict.fromkeys(workflow_sdk._SHARED_OPTIONS) | {"minimal": False}
-    assert workflow_sdk._agent_options("agent", {**blank, "name": None}, {}, extra=frozenset({"name"})) == {}
-    assert workflow_sdk._agent_options("spawn", {**blank, "dedicated_worker": False}, {}) == {}
-    assert workflow_sdk._agent_options("agent", {**blank, "dedicated_worker": False, "sandbox": True}, {}) == {
+    assert workflow_sdk._agent_options({**blank, "name": None}, named=True) == {}
+    assert workflow_sdk._agent_options({**blank, "dedicated_worker": False}) == {}
+    assert workflow_sdk._agent_options({**blank, "dedicated_worker": False, "sandbox": True}) == {
         "dedicated_worker": False,
         "sandbox": True,
     }
-    assert workflow_sdk._agent_options("agent", {**blank, "sandbox": False, "mount_dir": "repo"}, {}) == {
+    assert workflow_sdk._agent_options({**blank, "sandbox": False, "mount_dir": "repo"}) == {
         "sandbox": False,
         "mount_dir": "repo",
     }
