@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import shutil
 from typing import TYPE_CHECKING
 
@@ -11,6 +12,7 @@ from pydantic import BaseModel
 
 from mindroom.api import config_lifecycle
 from mindroom.atomic_file import atomic_write_bytes_at, existing_file_mode
+from mindroom.logging_config import get_logger
 from mindroom.path_confinement import open_directory_within_root
 from mindroom.skill_learning.library import SkillEditError, validate_installed_skill_update, validate_skill_content
 from mindroom.tool_system.plugins import config_plugins
@@ -41,6 +43,7 @@ __all__ = [
     "update_skill",
 ]
 
+logger = get_logger(__name__)
 router = APIRouter(prefix="/api/skills", tags=["skills"])
 
 
@@ -63,7 +66,7 @@ class CreateSkillRequest(BaseModel):
     """Request payload for creating a new skill."""
 
     name: str
-    description: str
+    description: str = ""
 
 
 class SkillUpdateRequest(BaseModel):
@@ -108,8 +111,13 @@ async def get_skill(skill_name: str, request: Request) -> SkillDetail:
 
     try:
         content = read_operator_skill_markdown(listing.path.parent)
-    except (OSError, ValueError) as exc:
+    except (FileNotFoundError, NotADirectoryError, IsADirectoryError, ValueError) as exc:
         raise HTTPException(status_code=404, detail="Skill not found") from exc
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise HTTPException(status_code=404, detail="Skill not found") from exc
+        logger.warning("Failed to read skill content", skill_name=skill_name, exc_info=True)
+        raise HTTPException(status_code=500, detail="Failed to read skill content") from exc
 
     return SkillDetail(
         name=listing.name,
@@ -148,11 +156,11 @@ async def update_skill(skill_name: str, payload: SkillUpdateRequest, request: Re
     return {"success": True}
 
 
-@router.post("")
+@router.post("", status_code=201)
 async def create_skill(payload: CreateSkillRequest, request: Request) -> SkillSummary:
     """Create a new user skill."""
     name = payload.name.strip()
-    description = payload.description.strip()
+    description = payload.description.strip() or name
     frontmatter = yaml.safe_dump({"name": name, "description": description}, default_flow_style=False).strip()
     content = f"---\n{frontmatter}\n---\n\n# {name}\n"
     try:

@@ -19,6 +19,7 @@ import pytest
 import structlog
 
 import mindroom.skill_learning.reviewer as reviewer_module
+import mindroom.tool_system.skills as skills_module
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST, LoopHooks, LoopState, SendRequest
 from mindroom.agent_loop.output_limit import _CUT_OFF_TOOL_CALL_RESULT
 from mindroom.agent_loop.run import run_agent
@@ -2869,6 +2870,36 @@ async def test_configured_skill_read_errors_are_refusals(tmp_path: Path) -> None
     assert failed["success"] is False
     assert "Cannot read skill file" in failed["error"]
     assert "owner" not in failed
+
+
+@pytest.mark.asyncio
+async def test_review_caps_inline_configured_support_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Configured support files above the character limit never enter the reviewer prompt."""
+    config, paths = _learner(tmp_path)
+    config.agents["mind"].skills = ["handwritten"]
+    installed = tmp_path / "installed"
+    skill_file = _write_skill(installed, "handwritten", HANDWRITTEN)
+    monkeypatch.setattr(skills_module, "default_skill_roots", lambda _plugin_skill_roots: [installed])
+    root = _skills_root(config, paths)
+    catalog = load_skill_catalog(config, paths, "mind", root)
+    tools = SkillTools(
+        root,
+        catalog.entries,
+        catalog.reserved_names,
+        progress=ReviewProgress(),
+        configured=catalog.skills,
+    )
+    reference = skill_file.with_name("reference.txt")
+
+    content = "é" * library.MAX_SKILL_FILE_CHARS
+    reference.write_text(content, encoding="utf-8")
+    assert json.loads(await tools.skill("handwritten", reference.name))["content"] == content
+
+    reference.write_text(content + "!", encoding="utf-8")
+    refusal = json.loads(await tools.skill("handwritten", reference.name))
+    assert refusal["success"] is False
+    assert f"{reference.name} is too large to load inline during skill review" in refusal["error"]
+    assert "content" not in refusal
 
 
 @pytest.mark.asyncio

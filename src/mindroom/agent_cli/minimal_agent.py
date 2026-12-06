@@ -118,9 +118,10 @@ def _skill_document(skills: SkillsToolkit, name: str, *, has_skill_reader: bool)
         lines.append(f"Directory: {directory}")
     if files := payload["files"]:
         lines.append("Files: " + ", ".join(map(repr, files)))
-    if payload.get("files_truncated"):
+    files_truncated = payload.get("files_truncated", False)
+    if files_truncated:
         lines.append("File listing truncated.")
-    if has_skill_reader and (files or payload.get("files_truncated")):
+    if has_skill_reader and (files or files_truncated):
         arguments = json.dumps({"name": name, "path": "<file>"})
         lines.append(f"Read with `mindroom-agent tools call agent.skill --json {shlex.quote(arguments)}`.")
     return "\n".join([*lines, "", payload["content"]])

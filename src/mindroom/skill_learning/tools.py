@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Literal, assert_never
 
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.skill_learning.library import (
+    MAX_SKILL_FILE_CHARS,
     SkillEditError,
     SkillFile,
     content_digest,
@@ -217,6 +218,13 @@ class SkillTools:
             payload = json.loads(result) if isinstance(result, str) else result
             if isinstance(error := payload.get("error"), str):
                 raise SkillEditError(error)
+            if (
+                relative_path != SKILL_FILENAME
+                and isinstance(content := payload.get("content"), str)
+                and len(content) > MAX_SKILL_FILE_CHARS
+            ):
+                msg = f"{relative_path} is too large to load inline during skill review ({MAX_SKILL_FILE_CHARS} chars max)."
+                raise SkillEditError(msg)
             return {**payload, "owner": entry.owner}
         loaded = await asyncio.to_thread(read_skill_file, self.skills_root, entry.directory, relative_path)
         if loaded is None:

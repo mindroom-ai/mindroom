@@ -4368,6 +4368,7 @@ visibility = ["mindroom.api.startup_probes", "mindroom.orchestrator"]
 path = "mindroom.api.skills"
 depends_on = [
     "mindroom.atomic_file",
+    "mindroom.logging_config",
     "mindroom.path_confinement",
     "mindroom.tool_system.skills",
     "mindroom.skill_learning.library",

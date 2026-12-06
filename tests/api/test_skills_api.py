@@ -1,9 +1,11 @@
 """Tests for skill API endpoints."""
 
+import errno
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from structlog.testing import capture_logs
 
 import mindroom.tool_system.skills as skills_module
 from mindroom.api import skills as skills_api_module
@@ -111,6 +113,29 @@ def test_get_skill_refuses_a_link_swapped_in_after_discovery(
 
     monkeypatch.setattr(skills_api_module, "resolve_skill_listing", lookup_then_swap)
     assert test_client.get("/api/skills/test-skill").status_code == 404
+
+
+@pytest.mark.parametrize("error_number", [errno.EACCES, errno.EIO])
+def test_get_skill_reports_unexpected_read_errors(
+    test_client: TestClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    error_number: int,
+) -> None:
+    """A skill that was found but could not be read returns a logged server error."""
+    _write_skill(tmp_path)
+    _use_skill_root(monkeypatch, tmp_path)
+
+    def fail_read(_folder: Path) -> str:
+        raise OSError(error_number, "Read failed")
+
+    monkeypatch.setattr(skills_api_module, "read_operator_skill_markdown", fail_read)
+    with capture_logs() as logs:
+        response = test_client.get("/api/skills/test-skill")
+
+    assert response.status_code == 500
+    assert response.json() == {"detail": "Failed to read skill content"}
+    assert any(log["event"] == "Failed to read skill content" and log["log_level"] == "warning" for log in logs)
 
 
 def test_update_skill(
@@ -237,21 +262,33 @@ def test_get_skill_not_found(test_client: TestClient) -> None:
     assert response.status_code == 404
 
 
+@pytest.mark.parametrize(
+    ("description_fields", "description"),
+    [
+        ({"description": "A test skill"}, "A test skill"),
+        ({}, "my-skill"),
+        ({"description": ""}, "my-skill"),
+        ({"description": " "}, "my-skill"),
+    ],
+    ids=["specified", "omitted", "empty", "whitespace"],
+)
 def test_create_skill(
     test_client: TestClient,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    description_fields: dict[str, str],
+    description: str,
 ) -> None:
-    """Create a new skill via POST."""
+    """Create a new skill via POST, defaulting a missing or blank description to its name."""
     user_dir = tmp_path / "user-skills"
     _use_skill_root(monkeypatch, user_dir)
     monkeypatch.setattr(skills_api_module, "get_user_skills_dir", lambda: user_dir)
 
-    response = test_client.post("/api/skills", json={"name": "my-skill", "description": "A test skill"})
-    assert response.status_code == 200
+    response = test_client.post("/api/skills", json={"name": "my-skill", **description_fields})
+    assert response.status_code == 201
     data = response.json()
     assert data["name"] == "my-skill"
-    assert data["description"] == "A test skill"
+    assert data["description"] == description
     assert data["origin"] == "user"
     assert data["can_edit"] is True
 
@@ -259,7 +296,7 @@ def test_create_skill(
     assert skill_file.exists()
     content = skill_file.read_text(encoding="utf-8")
     assert "name: my-skill" in content
-    assert "description: A test skill" in content
+    assert f"description: {description}" in content
 
 
 def test_create_skill_conflict(
@@ -276,27 +313,20 @@ def test_create_skill_conflict(
 
 
 @pytest.mark.parametrize(
-    ("name", "description"),
-    [
-        ("Bad Name!", "Has a description"),
-        ("release--notes", "Has a description"),
-        ("a" * 65, "Has a description"),
-        ("Release-Notes", "Has a description"),
-        ("valid-name", " "),
-    ],
-    ids=["invalid-name", "double-hyphen", "too-long", "uppercase", "missing-description"],
+    "name",
+    ["Bad Name!", "release--notes", "a" * 65, "Release-Notes"],
+    ids=["invalid-name", "double-hyphen", "too-long", "uppercase"],
 )
-def test_create_skill_still_requires_a_valid_name_and_description(
+def test_create_skill_requires_a_valid_name(
     test_client: TestClient,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     name: str,
-    description: str,
 ) -> None:
-    """The installed-skill update fallbacks do not apply when creating a new skill."""
+    """Creating a skill still requires a valid directory name."""
     _use_skill_root(monkeypatch, tmp_path)
 
-    response = test_client.post("/api/skills", json={"name": name, "description": description})
+    response = test_client.post("/api/skills", json={"name": name})
     assert response.status_code == 422
 
 

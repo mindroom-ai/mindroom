@@ -47,6 +47,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 __all__ = [
+    "MAX_SKILL_FILE_CHARS",
     "SkillEditError",
     "SkillFile",
     "archive_unused_skills",
@@ -64,9 +65,10 @@ __all__ = [
 
 logger = get_logger(__name__)
 
+# Bound skill text written as instructions or loaded inline during a review.
+MAX_SKILL_FILE_CHARS = 100_000
 # Hermes SKILL_PROMPT_DESC_LIMIT: new skills must fit the one-line skill index every prompt carries.
 _NEW_DESCRIPTION_CHARS = 60
-_MAX_SKILL_MARKDOWN_CHARS = 100_000
 _NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 _HISTORY_DIRNAME = ".history"
 _ARCHIVE_DIRNAME = ".archive"
@@ -159,10 +161,9 @@ def _parsed_markdown(content: str, *, operator_owned: bool = False) -> tuple[dic
 
 def _validate_markdown_write_safety(content: str) -> None:
     _validate_content(SKILL_FILENAME, content)
-    if len(content) > _MAX_SKILL_MARKDOWN_CHARS:
+    if len(content) > MAX_SKILL_FILE_CHARS:
         msg = (
-            f"SKILL.md is {len(content)} characters; the limit is {_MAX_SKILL_MARKDOWN_CHARS}. "
-            "Move depth into references/."
+            f"SKILL.md is {len(content)} characters; the limit is {MAX_SKILL_FILE_CHARS}. Move depth into references/."
         )
         raise SkillEditError(msg)
 
