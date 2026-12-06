@@ -30,7 +30,12 @@ from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.config.runtime import validate_config_with_runtime
-from mindroom.constants import HOOK_SOURCE_RUN_METADATA_KEY, TURN_INTENT_RUN_METADATA_KEY, resolve_runtime_paths
+from mindroom.constants import (
+    AUTOMATION_ORIGIN_RUN_METADATA_KEY,
+    HOOK_SOURCE_RUN_METADATA_KEY,
+    TURN_INTENT_RUN_METADATA_KEY,
+    resolve_runtime_paths,
+)
 from mindroom.custom_tools.skill_manage import SkillManageTools
 from mindroom.entity_resolution import entity_identity_registry, persist_offline_entity_accounts
 from mindroom.history.interrupted_replay import InterruptedReplaySnapshot, _build_interrupted_replay_run
@@ -939,8 +944,29 @@ def test_non_human_run_metadata_excludes_tool_errors_outcomes_and_retry_evidence
     following = replace(_tool_turn("r2"), tools=[tool])
 
     assert p3_signals([run, stopped, following]) == ()
-    assert not turn_p3_evidence(following, previous=stopped).retry_candidate
+    evidence = turn_p3_evidence(following, previous=stopped)
+    assert evidence is not None
+    assert not evidence.retry_candidate
     assert build_session_digest([run, stopped, following]) == build_session_digest([following])
+
+
+@pytest.mark.asyncio
+async def test_routed_schedule_cannot_contribute_correction_evidence(tmp_path: Path) -> None:
+    """A router handoff with scheduled provenance is ineligible on turn completion and historical replay."""
+    config, paths = _learner(tmp_path)
+    run = replace(
+        _run("r1", Message(role="user", content="Always check canary health"), _answered("Canary healthy.")),
+        user_id=ALICE.requester_id,
+        metadata={AUTOMATION_ORIGIN_RUN_METADATA_KEY: "scheduled", TURN_INTENT_RUN_METADATA_KEY: "router_handoff"},
+    )
+    _seed(config, paths, run)
+    runner = _runner(paths)
+
+    assert await _finish_turn(runner, config) is None
+    assert not runner._pending
+    assert not runner._watermarks
+    assert p3_signals([run]) == ()
+    assert build_session_digest([run]) == build_session_digest([])
 
 
 def test_review_digest_redacts_before_clipping() -> None:

@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 from mindroom.agent_loop.run import own_model_messages
 from mindroom.automations.steps import is_automation_hook_source
 from mindroom.constants import (
+    AUTOMATION_ORIGIN_RUN_METADATA_KEY,
     HOOK_SOURCE_RUN_METADATA_KEY,
     REDACTION_MAX_TEXT_INPUT_CHARS,
     TURN_INTENT_RUN_METADATA_KEY,
@@ -39,7 +40,6 @@ __all__ = [
     "P3Evidence",
     "build_session_digest",
     "build_standing_context_index",
-    "is_human_run",
     "p3_signals",
     "run_called_skill_manage",
     "turn_p3_evidence",
@@ -114,10 +114,10 @@ def _human_turn(
 ) -> tuple[list[Utterance], list[str]] | None:
     metadata = run.metadata or {}
     intent = metadata.get(TURN_INTENT_RUN_METADATA_KEY)
-    if is_automation_hook_source(metadata.get(HOOK_SOURCE_RUN_METADATA_KEY)) or intent not in (
-        None,
-        TurnIntent.USER_MESSAGE,
-        TurnIntent.ROUTER_HANDOFF,
+    if (
+        metadata.get(AUTOMATION_ORIGIN_RUN_METADATA_KEY) is not None
+        or is_automation_hook_source(metadata.get(HOOK_SOURCE_RUN_METADATA_KEY))
+        or intent not in (None, TurnIntent.USER_MESSAGE, TurnIntent.ROUTER_HANDOFF)
     ):
         return None
     if is_human_sender is not None and (requester := run_requester(run)) is not None and not is_human_sender(requester):
@@ -127,11 +127,6 @@ def _human_turn(
     if not humans and any(part.kind == "said" for part in parts):
         return None
     return parts, humans
-
-
-def is_human_run(run: RunRecord, is_human_sender: Callable[[str], bool] | None = None) -> bool:
-    """Return whether this stored turn can contribute evidence to skill learning."""
-    return _human_turn(run, is_human_sender) is not None
 
 
 def _tool_results(parts: Sequence[Utterance]) -> list[Message]:
@@ -222,10 +217,10 @@ def turn_p3_evidence(
     *,
     previous: RunRecord | None = None,
     is_human_sender: Callable[[str], bool] | None = None,
-) -> P3Evidence:
-    """Evaluate a completed run and check its predecessor for a possible retry."""
+) -> P3Evidence | None:
+    """Evaluate an eligible human run and check for a possible retry, or return None for non-human runs."""
     if (turn := _human_turn(run, is_human_sender)) is None:
-        return P3Evidence()
+        return None
     parts, humans = turn
     evidence = _turn_evidence(parts, humans)
     if not evidence.retry_candidate:

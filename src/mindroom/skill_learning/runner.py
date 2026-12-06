@@ -33,7 +33,6 @@ from mindroom.skill_learning.tools import ReviewFile, ReviewProgress, library_tu
 from mindroom.skill_learning.transcript import (
     P3Evidence,
     build_session_digest,
-    is_human_run,
     p3_signals,
     run_called_skill_manage,
     turn_p3_evidence,
@@ -248,15 +247,16 @@ class SkillReviewRunner:
         def is_human_sender(sender: str) -> bool:
             return sender not in historical_bots and is_human_requester_id(sender, config, self.runtime_paths)
 
-        if not is_human_run(run, is_human_sender):
+        after_run_id = self._watermarks.get(key)
+        predecessor = next((prior for prior in previous if prior.run_id != after_run_id), None)
+        turn = turn_p3_evidence(run, previous=predecessor, is_human_sender=is_human_sender)
+        if turn is None:
             return
         if run_called_skill_manage(run):
             _store_recent(self._watermarks, key, run_id)
             self._pending.pop(key, None)
             return
-        after_run_id = self._watermarks.get(key)
-        predecessor = next((prior for prior in previous if prior.run_id != after_run_id), None)
-        evidence = self._remember(key, turn_p3_evidence(run, previous=predecessor, is_human_sender=is_human_sender))
+        evidence = self._remember(key, turn)
         running = self._reviews.get(key)
         if (
             (running is not None and not running.done())

@@ -53,6 +53,7 @@ from mindroom.config.main import Config
 from mindroom.config.mid_turn import MidTurnConfig
 from mindroom.config.models import ModelConfig
 from mindroom.constants import (
+    AUTOMATION_ORIGIN_RUN_METADATA_KEY,
     CONTINUED_RUNS_METADATA_KEY,
     MATRIX_RESPONSE_EVENT_ID_METADATA_KEY,
     STREAM_STATUS_APPROVAL_PENDING,
@@ -62,6 +63,7 @@ from mindroom.constants import (
     STREAM_STATUS_KEY,
     STREAM_STATUS_PENDING,
     STREAM_STATUS_STREAMING,
+    TURN_INTENT_RUN_METADATA_KEY,
 )
 from mindroom.conversation_resolver import ConversationResolver, MessageContext
 from mindroom.delivery_gateway import (
@@ -73,6 +75,7 @@ from mindroom.dispatch_source import (
     HOOK_SOURCE_KIND,
     SCHEDULED_SOURCE_KIND,
     SILENT_SCHEDULE_SOURCE_KIND,
+    TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
     ScheduledHistoryBudget,
 )
 from mindroom.entity_resolution import current_internal_sender_ids
@@ -178,7 +181,7 @@ from mindroom.tool_system.tool_function import ToolGate
 from mindroom.tool_system.toolkits import adapt_callable
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.turn_model import TurnModel
-from mindroom.turn_origin import SenderKind, TurnIntent
+from mindroom.turn_origin import SenderKind, TurnIntent, classify_turn_origin
 from mindroom.turn_policy import PreparedDispatch
 from mindroom.turn_record import TurnRecord
 from mindroom.turn_store import SourcePreparation
@@ -8823,6 +8826,8 @@ async def test_skill_review_receives_only_the_completed_runs_identifiers(
         streaming=streaming,
     )
     [run] = runs
+    assert run.metadata is not None
+    assert AUTOMATION_ORIGIN_RUN_METADATA_KEY not in run.metadata
     identity = reviews.calls[0][1]["identity"]
     assert isinstance(identity, ToolExecutionIdentity)
     assert identity.requester_id == "@user:localhost"
@@ -8916,6 +8921,41 @@ async def test_turns_no_person_asked_for_never_schedule_a_skill_review(
     reviews, _runs, send = await _respond_with_skill_learning(tmp_path, monkeypatch, update, bot_account=bot_account)
     send.assert_awaited()
     assert [name for name, _ in reviews.calls] == ["cancel"]
+
+
+@pytest.mark.asyncio
+async def test_routed_schedule_records_automation_provenance_without_handing_off_a_review(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A user-owned schedule relayed by the router is still automation, not a human request."""
+
+    def routed_schedule(request: ResponseRequest) -> ResponseRequest:
+        envelope = request.response_envelope
+        requester = envelope.origin.requester_id
+        origin = classify_turn_origin(
+            transport_sender_id="@mindroom_router:localhost",
+            requester_id=requester,
+            sender_entity_name="router",
+            requester_entity_name=None,
+            source_kind=TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
+            original_sender=requester,
+            trusted_user_relay=True,
+            routed=True,
+            automation_origin=SCHEDULED_SOURCE_KIND,
+        )
+        assert origin.intent is TurnIntent.ROUTER_HANDOFF
+        assert origin.requester_kind is SenderKind.USER
+        return replace(request, response_envelope=replace(envelope, origin=origin))
+
+    reviews, runs, send = await _respond_with_skill_learning(tmp_path, monkeypatch, routed_schedule)
+
+    send.assert_awaited()
+    assert [name for name, _ in reviews.calls] == ["cancel"]
+    [run] = runs
+    assert run.metadata is not None
+    assert run.metadata[TURN_INTENT_RUN_METADATA_KEY] == TurnIntent.ROUTER_HANDOFF.value
+    assert run.metadata[AUTOMATION_ORIGIN_RUN_METADATA_KEY] == SCHEDULED_SOURCE_KIND
 
 
 @pytest.mark.asyncio

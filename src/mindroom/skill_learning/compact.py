@@ -21,7 +21,11 @@ from mindroom.atomic_file import atomic_write_file_at
 from mindroom.constants import REDACTION_LOOKAHEAD_CHARS, REDACTION_MAX_TEXT_INPUT_CHARS
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.provider import RequestOverrides
-from mindroom.path_confinement import open_directory_within_root, read_regular_file_within_root
+from mindroom.path_confinement import (
+    open_directory_within_root,
+    open_regular_file_within_root,
+    read_regular_file_within_root,
+)
 from mindroom.providers import registry as provider_registry
 from mindroom.redaction import redact_sensitive_text
 from mindroom.runtime_resolution import resolve_agent_storage
@@ -49,6 +53,7 @@ from mindroom.tool_system.skills import (
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable, Iterator
     from pathlib import Path
+    from typing import BinaryIO
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -161,7 +166,7 @@ def _validated_files(plan: CompactedSkill, name: str, protected_paths: frozenset
     protected = {path.casefold() for path in protected_paths}
     others = occupied | protected
     for path in occupied:
-        if path in protected or any(_overlaps(path, other) for other in others):
+        if path in protected or any(path.startswith(other + "/") or other.startswith(path + "/") for other in others):
             msg = f"Replacement path {path!r} conflicts with another file or protected entry (including opaque assets)."
             raise SkillEditError(msg)
     return files
@@ -174,10 +179,6 @@ def _check_replacement_caps(size: SkillSize) -> None:
     if size.total_bytes > MAX_LEARNED_SKILL_TOTAL_BYTES:
         msg = "Replacement with preserved opaque assets exceeds the skill byte cap."
         raise SkillEditError(msg)
-
-
-def _overlaps(a: str, b: str) -> bool:
-    return a.startswith(b + "/") or b.startswith(a + "/")
 
 
 def _preserve_metadata(fd: int, path: str, *, owner: os.stat_result, mode: int) -> None:
@@ -198,13 +199,16 @@ def _preserve_metadata(fd: int, path: str, *, owner: os.stat_result, mode: int) 
         raise SkillEditError(msg)
 
 
-def _write(root_fd: int, path: str, data: bytes, *, owner: os.stat_result, mode: int) -> None:
+def _write(root_fd: int, path: str, data: bytes | BinaryIO, *, owner: os.stat_result, mode: int) -> None:
     parent, _, name = path.rpartition("/")
     with (
         open_directory_within_root(root_fd, parent, create=True) as parent_fd,
         atomic_write_file_at(parent_fd, name) as output,
     ):
-        output.write(data)
+        if isinstance(data, bytes):
+            output.write(data)
+        else:
+            shutil.copyfileobj(data, output, length=64 * 1024)
         output.flush()
         _preserve_metadata(output.fileno(), path, owner=owner, mode=mode)
 
@@ -215,9 +219,9 @@ def _copy_entries(src_fd: int, dst_fd: int, tree: SkillTree, paths: Iterable[str
         if stat.S_ISDIR(entry.st_mode):
             with open_directory_within_root(dst_fd, path, create=True):
                 pass
-        else:
-            data = read_regular_file_within_root(src_fd, path, max_bytes=entry.st_size)
-            _write(dst_fd, path, data, owner=entry, mode=entry.st_mode & 0o777)
+            continue
+        with open_regular_file_within_root(src_fd, path) as fd, os.fdopen(fd, "rb", closefd=False) as source:
+            _write(dst_fd, path, source, owner=entry, mode=entry.st_mode & 0o777)
 
 
 def _directory_paths(tree: SkillTree, copied: Iterable[str], files: Iterable[str]) -> set[str]:

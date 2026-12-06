@@ -256,6 +256,28 @@ async def test_apply_backs_up_tree_before_replacement(library: _Library, monkeyp
     assert skipped.status == "skipped"
 
 
+@pytest.mark.asyncio
+async def test_apply_streams_preserved_hidden_files(library: _Library, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A multi-chunk hidden file keeps its bytes and mode without a whole-file read."""
+    skill = _skill(library.root)
+    path = ".cache/blob.bin"
+    blob = skill / path
+    blob.parent.mkdir()
+    data = bytes(range(256)) * 600
+    blob.write_bytes(data)
+    blob.chmod(0o640)
+    read = Mock(wraps=compaction.read_regular_file_within_root)
+    monkeypatch.setattr(compaction, "read_regular_file_within_root", read)
+    _install(monkeypatch)
+
+    [result] = await compact_skills(library.config, library.paths, "helper", apply=True)
+
+    assert result.status == "applied", result.error
+    assert path not in [call.args[1] for call in read.call_args_list]
+    assert blob.read_bytes() == data
+    assert stat.S_IMODE(blob.stat().st_mode) == 0o640
+
+
 def _simulate_cross_user_compaction(skill: Path, monkeypatch: pytest.MonkeyPatch) -> dict[int, tuple[int, int]]:
     """Give the skill root, its existing entries, and freshly created entries distinct owners without root."""
     live = skill.stat()

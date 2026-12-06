@@ -31,6 +31,7 @@ __all__ = [
     "AI_RUN_METADATA_VERSION",
     "ATTACHMENT_IDS_KEY",
     "AUTOMATION_ORIGIN_KEY",
+    "AUTOMATION_ORIGIN_RUN_METADATA_KEY",
     "CALL_CONTENT_KEY",
     "CALL_TRANSCRIPT_CONTENT_KEY",
     "CLASSIC_SYNC_TIMELINE_LIMIT",
@@ -1416,6 +1417,8 @@ MATRIX_TURN_DISCOVERY_EVENT_IDS_METADATA_KEY = "matrix_turn_discovery_event_ids"
 MATRIX_EVENT_ID_METADATA_KEY = "matrix_event_id"
 # Run metadata key holding the trusted hook source of the message that started the run, such as an automation prompt.
 HOOK_SOURCE_RUN_METADATA_KEY = "hook_source"
+# Run metadata key holding trusted automation provenance, even when the router relayed the turn for a person.
+AUTOMATION_ORIGIN_RUN_METADATA_KEY = "automation_origin"
 # Run metadata key holding the intent of the message that started the run, such as a background job follow-up.
 TURN_INTENT_RUN_METADATA_KEY = "turn_intent"
 OWNER_RUN_METADATA_KEY = "mindroom_owner_run"

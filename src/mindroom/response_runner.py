@@ -33,6 +33,7 @@ from mindroom.config.judgment_resolution import cold_cache
 from mindroom.config.resolution import entity_timezone, show_reasoning, show_tool_calls
 from mindroom.constants import (
     AI_RUN_METADATA_KEY,
+    AUTOMATION_ORIGIN_RUN_METADATA_KEY,
     COMPACTIONS_CONTENT_KEY,
     CONTINUED_RUNS_METADATA_KEY,
     HOOK_SOURCE_RUN_METADATA_KEY,
@@ -262,6 +263,8 @@ def _turn_run_metadata(request: ResponseRequest) -> dict[str, Any]:
     recorded = {**(request.matrix_run_metadata or {}), TURN_INTENT_RUN_METADATA_KEY: envelope.origin.intent.value}
     if envelope.hook_source is not None:
         recorded[HOOK_SOURCE_RUN_METADATA_KEY] = envelope.hook_source
+    if (automation_origin := envelope.origin.effective_automation_origin) is not None:
+        recorded[AUTOMATION_ORIGIN_RUN_METADATA_KEY] = automation_origin
     return recorded
 
 
@@ -462,6 +465,7 @@ def _requested_by_a_person(origin: TurnOrigin, config: Config, runtime_paths: Ru
         origin.requester_kind == SenderKind.USER
         and origin.intent in (TurnIntent.USER_MESSAGE, TurnIntent.ROUTER_HANDOFF)
         and not is_automation_source_kind(origin.source_kind)
+        and origin.effective_automation_origin is None
         and origin.requester_id not in persisted_bot_user_ids(runtime_paths)
         and is_human_requester_id(origin.requester_id, config, runtime_paths)
     )
