@@ -723,8 +723,8 @@ async def test_anchor_only_meter_uses_the_reload_plan_when_the_summary_model_dis
     monkeypatch: pytest.MonkeyPatch,
     tokens: int,
 ) -> None:
-    """The live replay limit and prices still apply when the reloaded config has no usable fold policy."""
-    config, paths = _make_config(
+    """Use the live replay limit but turn-start prices when reload removes the summary model."""
+    pinned_config, paths = _make_config(
         tmp_path,
         defaults_compaction=CompactionConfig(model="summary", reserve_tokens=500),
         models={
@@ -737,12 +737,12 @@ async def test_anchor_only_meter_uses_the_reload_plan_when_the_summary_model_dis
             "summary": ModelConfig(provider="openai", id="summary", context_window=48_000),
         },
     )
-    reloaded = config.model_copy(deep=True)
+    reloaded = pinned_config.model_copy(deep=True)
     del reloaded.models["summary"]
     assert reloaded.defaults.compaction is not None
     reloaded.defaults.compaction.replay_window_tokens = 10_000
     reloaded.models["default"].pricing = ModelPricing(input=20, output=0)
-    current = config
+    current = pinned_config
 
     def reload_config() -> str:
         nonlocal current
@@ -757,7 +757,7 @@ async def test_anchor_only_meter_uses_the_reload_plan_when_the_summary_model_dis
             calls(tool_call("reload_config", "reload"), metrics=metrics),
             answer("done"),
         ],
-        identity=model_identity(config.models["default"]),
+        identity=model_identity(pinned_config.models["default"]),
     )
     size_from_anchor = RequestSizer.size_from_anchor
 
@@ -768,12 +768,12 @@ async def test_anchor_only_meter_uses_the_reload_plan_when_the_summary_model_dis
 
     monkeypatch.setattr(RequestSizer, "size_from_anchor", anchor)
     with live_config_context(lambda: current):
-        await collect(
+        _, record = await collect(
             run_agent(
                 spec(model, toolkit(probe, reload_config)),
                 [Message(role="user", content="Try it.")],
                 ctx=context(),
-                hooks=LoopHooks(before_request=(_run_local_hook(config, paths, model),)),
+                hooks=LoopHooks(before_request=(_run_local_hook(pinned_config, paths, model),)),
                 persist=None,
                 request_template=EMPTY_REQUEST,
             ),
@@ -782,7 +782,10 @@ async def test_anchor_only_meter_uses_the_reload_plan_when_the_summary_model_dis
     if tokens == 9000:
         assert is_context_gauge_message(tail)
         assert "[meter] ctx 9k/9.5k 95%" in tail.get_content_string()
-        assert " | $0.06" in tail.get_content_string()
+        terminal = project_run_telemetry(record, config=pinned_config, model_name="default", budget_fallback_from=None)
+        assert terminal.cost_usd is not None
+        assert f"{terminal.cost_usd:.2f}" == "0.03"
+        assert f" | ${terminal.cost_usd:.2f}\n" in tail.get_content_string()
     else:
         assert tail.role == "tool"
 

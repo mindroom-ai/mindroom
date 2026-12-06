@@ -194,12 +194,13 @@ class _MidTurnCompaction:
         self._live = config, inputs, policy
         return self._live
 
-    def _meter_telemetry(self, state: LoopState, config: Config) -> ContextMeterTelemetry:
+    def _meter_telemetry(self, state: LoopState) -> ContextMeterTelemetry:
         record, identity = state.record, self.model.identity
         owns_turn = state.run.history_scope in (None, self.scope)
+        # Match terminal telemetry: only the context budget, not pricing, follows reloads.
         usage = project_turn_usage(
             record,
-            config,
+            self.config,
             model_provider=identity.provider,
             model_id=identity.id,
             started_monotonic=state.started_monotonic,
@@ -225,7 +226,6 @@ class _MidTurnCompaction:
         request: ModelRequest,
         size: RequestSize,
         *,
-        config: Config,
         warn_trigger: int | None = None,
         fold_trigger: int | None = None,
         limit: int | None,
@@ -238,7 +238,7 @@ class _MidTurnCompaction:
             fold_trigger=fold_trigger,
             limit=limit,
             session=scope_fold[1] if (scope_fold := self.scope_fold) is not None else None,
-            telemetry=lambda: self._meter_telemetry(state, config),
+            telemetry=lambda: self._meter_telemetry(state),
             staged_input=bool(state.staged_message_ids),
         )
         if notice is not None:
@@ -431,7 +431,6 @@ async def _size_request_if_compaction_due(
             state,
             request,
             request_size,
-            config=policy.config,
             warn_trigger=min(trigger, warning) if warning is not None else trigger,
             fold_trigger=trigger,
             limit=policy.limit,
@@ -445,7 +444,6 @@ async def _maybe_emit_meter_without_full_size(
     state: LoopState,
     request: ModelRequest,
     *,
-    config: Config,
     inputs: HistoryPreparationInputs,
 ) -> None:
     if not state.record.model_calls or not should_emit_periodic_meter(
@@ -465,13 +463,12 @@ async def _maybe_emit_meter_without_full_size(
         state,
         current,
         size,
-        config=config,
         limit=plan.limit_tokens or plan.active_context_window,
     )
 
 
 async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> None:
-    config, inputs, policy = compaction.resolve_live()
+    _, inputs, policy = compaction.resolve_live()
     messages = state.messages
     live_request = state.request()
     scope_fold = compaction.scope_fold
@@ -487,7 +484,7 @@ async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> 
             or policy.limit is None
         )
     ):
-        await _maybe_emit_meter_without_full_size(compaction, state, live_request, config=config, inputs=inputs)
+        await _maybe_emit_meter_without_full_size(compaction, state, live_request, inputs=inputs)
         return
     request_size = await _size_request_if_compaction_due(compaction, policy, state, live_request, requested=requested)
     if request_size is None:
