@@ -17,6 +17,7 @@ from mindroom.tool_system.skills import (
     SKILL_FILENAME,
     get_user_skills_dir,
     list_skill_listings,
+    read_operator_skill_markdown,
     resolve_skill_listing,
     skill_can_edit,
 )
@@ -105,9 +106,9 @@ async def get_skill(skill_name: str, request: Request) -> SkillDetail:
         raise HTTPException(status_code=404, detail="Skill not found")
 
     try:
-        content = listing.path.read_text(encoding="utf-8")
-    except OSError as exc:
-        raise HTTPException(status_code=500, detail="Failed to read skill content") from exc
+        content = read_operator_skill_markdown(listing.path.parent)
+    except (OSError, ValueError) as exc:
+        raise HTTPException(status_code=404, detail="Skill not found") from exc
 
     return SkillDetail(
         name=listing.name,
@@ -118,9 +119,9 @@ async def get_skill(skill_name: str, request: Request) -> SkillDetail:
     )
 
 
-def _validate_content(directory_name: str, content: str) -> None:
+def _validate_content(name: str, content: str) -> None:
     try:
-        validate_skill_content(directory_name, content)
+        validate_skill_content(name, content)
     except SkillEditError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -135,7 +136,7 @@ async def update_skill(skill_name: str, payload: SkillUpdateRequest, request: Re
     if not skill_can_edit(listing.path):
         raise HTTPException(status_code=403, detail="Skill is read-only")
 
-    _validate_content(listing.path.parent.name, payload.content)
+    _validate_content(listing.name, payload.content)
     tmp_path = listing.path.with_suffix(listing.path.suffix + ".tmp")
     try:
         tmp_path.write_text(payload.content, encoding="utf-8")

@@ -8,6 +8,7 @@ import json
 import mimetypes
 import os
 import re
+import stat
 import unicodedata
 from dataclasses import dataclass, replace
 from functools import partial
@@ -63,6 +64,7 @@ __all__ = [
     "normalize_skill_path",
     "parse_skill_markdown",
     "parse_skill_metadata",
+    "read_operator_skill_markdown",
     "resolve_skill_listing",
     "skill_can_edit",
     "workspace_entry_names",
@@ -141,12 +143,14 @@ class SkillsToolkit(Toolkit):
         *,
         workspace_roots: Mapping[str, Path],
         output_file_policy: ToolOutputFilePolicy | None = None,
+        worker_isolated: bool = False,
     ) -> None:
         super().__init__(name="skills")
         self._skills = dict(skills)
         # The workspace root of each skill that came from an agent workspace.
         self._workspace_roots = dict(workspace_roots)
         self._output_file_policy = output_file_policy
+        self._worker_isolated = worker_isolated
 
     def offered_function(self, function: ToolFunction) -> ToolFunction:
         """Expose the reserved output argument only when this toolkit can honor it."""
@@ -258,7 +262,7 @@ class SkillsToolkit(Toolkit):
         return skill.source_path.resolve(), Path()
 
     def _runnable_directory(self, skill: Skill) -> str | None:
-        if self._output_file_policy is None or self._output_file_policy.tools_use_workdir:
+        if not self._worker_isolated:
             return skill.source_path.as_posix()
         if (workspace := self._workspace_roots.get(skill.name)) is not None:
             return skill.source_path.relative_to(workspace).as_posix()
@@ -343,6 +347,10 @@ def normalize_skill_path(path: str) -> str:
     """Return a safe skill-relative POSIX file path, accepting a leading ``./``."""
     while path.startswith("./"):
         path = path[2:]
+    # Case-insensitive volumes can otherwise treat a supporting path as the real SKILL.md.
+    if path != SKILL_FILENAME and path.casefold() == SKILL_FILENAME.casefold():
+        msg = f"Use the exact spelling {SKILL_FILENAME} for the skill instructions."
+        raise ValueError(msg)
     if not all(_safe_skill_segment(segment) for segment in path.split("/")):
         msg = "Path must name a visible file relative to the skill, with safe POSIX path segments."
         raise ValueError(msg)
@@ -360,7 +368,7 @@ def list_skill_files(root: Path | int, folder: str | Path = Path()) -> tuple[tup
         with os.scandir(directory_fd) as entries:
             for entry in entries:
                 scanned += 1
-                if _safe_skill_segment(entry.name) and (parents or entry.name != SKILL_FILENAME):
+                if _safe_skill_segment(entry.name) and (parents or entry.name.casefold() != SKILL_FILENAME.casefold()):
                     parts = (*parents, entry.name)
                     try:
                         if entry.is_dir(follow_symlinks=False):
@@ -390,6 +398,7 @@ def build_skills_toolkit(
     workspace_root: Path,
     plugin_skill_roots: Sequence[Path],
     output_file_policy: ToolOutputFilePolicy | None = None,
+    worker_isolated: bool = False,
     only: Collection[str] | None = None,
     refused: list[RefusedWorkspaceSkill] | None = None,
 ) -> SkillsToolkit | None:
@@ -418,7 +427,12 @@ def build_skills_toolkit(
         workspace_roots = {name: root for name, root in workspace_roots.items() if name in skills}
     if not skills and not (allowlist and only is None):
         return None
-    return SkillsToolkit(skills, workspace_roots=workspace_roots, output_file_policy=output_file_policy)
+    return SkillsToolkit(
+        skills,
+        workspace_roots=workspace_roots,
+        output_file_policy=output_file_policy,
+        worker_isolated=worker_isolated,
+    )
 
 
 @dataclass(frozen=True)
@@ -528,8 +542,9 @@ def _snapshot_skill_files(root: Path) -> list[_SkillFilesEntry]:
     for folder in folders:
         skill_file = folder / SKILL_FILENAME
         try:
-            stat = skill_file.stat()
-            entries.append((str(skill_file), stat.st_mtime_ns, stat.st_size))
+            st = skill_file.lstat()
+            if stat.S_ISREG(st.st_mode):
+                entries.append((str(skill_file), st.st_mtime_ns, st.st_size))
         except OSError:
             continue
     entries.sort()
@@ -623,16 +638,19 @@ def _read_skill_root(root: Path) -> list[Skill]:
     return [skill for folder in _skill_folders(root) if (skill := _read_skill_folder(folder)) is not None]
 
 
+def read_operator_skill_markdown(folder: Path) -> str:
+    """Allow a symlink to the skill directory, but read only a regular SKILL.md inside it."""
+    return read_regular_file_within_root(
+        folder.resolve(),
+        SKILL_FILENAME,
+        max_bytes=_MAX_OPERATOR_SKILL_FILE_BYTES,
+    ).decode("utf-8")
+
+
 def _read_skill_folder(folder: Path) -> Skill | None:
-    """Read one operator skill's SKILL.md, allowing the skill directory itself to be linked."""
-    skill_file = folder / SKILL_FILENAME
     try:
-        content = read_regular_file_within_root(
-            folder.resolve(),
-            SKILL_FILENAME,
-            max_bytes=_MAX_OPERATOR_SKILL_FILE_BYTES,
-        ).decode("utf-8")
-        return _make_skill(folder, _parse_operator_frontmatter(content, skill_file), content)
+        content = read_operator_skill_markdown(folder)
+        return _make_skill(folder, _parse_operator_frontmatter(content, folder / SKILL_FILENAME), content)
     except (OSError, ValueError) as exc:
         logger.warning("Error loading skill", path=str(folder), error=str(exc))
         return None

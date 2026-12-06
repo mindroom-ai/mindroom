@@ -122,14 +122,21 @@ def _call(skills: SkillsToolkit, function_name: str, *arguments: str) -> dict[st
     return json.loads(skills.functions[function_name](*arguments))
 
 
-def test_bundled_mindroom_docs_skill_is_discoverable(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_bundled_mindroom_docs_skill_is_discoverable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Ensure the bundled mindroom-docs skill is discoverable."""
     bundled_root = skills_module._get_bundled_skills_dir()
     monkeypatch.setattr(skills_module, "default_skill_roots", lambda _plugin_skill_roots: [bundled_root])
     listing = skills_module.resolve_skill_listing("mindroom-docs", ())
     assert listing is not None
     assert listing.origin == "bundled"
-    assert (listing.path.parent / "references" / "reference-index.md").exists()
+    skills = _build_skills("code", _base_config(["mindroom-docs"]), _runtime_paths(tmp_path))
+    assert skills is not None
+    instructions = _call(skills, "skill", "mindroom-docs")
+    assert 'skill(name="mindroom-docs", path="references/reference-index.md")' in instructions["content"]
+    assert "skill(action=" not in instructions["content"]
+    assert "references/reference-index.md" in instructions["files"]
+    index = _call(skills, "skill", "mindroom-docs", "references/reference-index.md")
+    assert "page__deployment__hosted-matrix__index.md" in index["content"]
 
 
 @pytest.mark.parametrize("skill_name", ["open-knowledge-format", "agent-conversations", "overleaf"])
@@ -615,13 +622,13 @@ def test_skill_tools_accept_mindroom_output_path(tmp_path: Path, tools_use_workd
     }
     inline = json.loads(tool.entrypoint("demo"))
     assert inline["content"] == skill_path.read_text()
-    assert ("directory" in inline) is tools_use_workdir
+    assert inline["directory"] == skill_path.parent.as_posix()
     binary = json.loads(tool.entrypoint("demo", "image.png"))
     assert binary["binary"]
     assert binary["mime_type"] == "image/png"
     assert binary["size_bytes"] == len(image.read_bytes())
     assert binary["hint"].startswith("Pass mindroom_output_path")
-    assert binary.get("runnable_path") == (image.as_posix() if tools_use_workdir else None)
+    assert binary["runnable_path"] == image.as_posix()
     assert json.loads(tool.entrypoint("demo", "nul-bytes.txt"))["binary"]
     output_root = policy.saved_output_dir if tools_use_workdir else workspace_root
     for path, target, output_format in (
@@ -640,6 +647,37 @@ def test_skill_tools_accept_mindroom_output_path(tmp_path: Path, tools_use_workd
             assert saved.read_bytes() == image.read_bytes()
     refused = tool.entrypoint("demo", "image.png", mindroom_output_path="../outside.png")
     assert refused["mindroom_tool_output"]["status"] == "error"
+
+
+@pytest.mark.parametrize("worker_isolated", [False, True], ids=["local", "worker"])
+def test_skill_paths_use_execution_placement_not_output_policy(tmp_path: Path, worker_isolated: bool) -> None:
+    """Local tools without an alternate workdir still receive paths; workers get only workspace-relative paths."""
+    workspace = tmp_path / "workspace"
+    workspace_skill = _write_skill(workspace / "skills", "local-guide", "Workspace guide").parent
+    operator = _write_skill(tmp_path / "operator", "installed-guide", "Operator guide").parent
+    for directory in (workspace_skill, operator):
+        (directory / "image.png").write_bytes(b"\xffPNG")
+    skills = _build_skills(
+        "code",
+        _base_config(["installed-guide"]),
+        _runtime_paths(tmp_path),
+        roots=[operator.parent],
+        workspace_root=workspace,
+        output_file_policy=ToolOutputFilePolicy(workspace_root=workspace),
+        worker_isolated=worker_isolated,
+    )
+    assert skills is not None
+    workspace_directory = "skills/local-guide" if worker_isolated else workspace_skill.as_posix()
+    assert _call(skills, "skill", "local-guide")["directory"] == workspace_directory
+    assert _call(skills, "skill", "local-guide", "image.png")["runnable_path"] == f"{workspace_directory}/image.png"
+    operator_payload = _call(skills, "skill", "installed-guide")
+    operator_binary = _call(skills, "skill", "installed-guide", "image.png")
+    if worker_isolated:
+        assert "directory" not in operator_payload
+        assert "runnable_path" not in operator_binary
+    else:
+        assert operator_payload["directory"] == operator.as_posix()
+        assert operator_binary["runnable_path"] == (operator / "image.png").as_posix()
 
 
 def test_bundled_large_support_file_is_auto_saved(tmp_path: Path) -> None:

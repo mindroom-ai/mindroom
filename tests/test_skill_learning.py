@@ -2781,6 +2781,51 @@ async def test_review_skill_reader_accepts_the_same_instruction_paths_as_chat(tm
 
 
 @pytest.mark.asyncio
+async def test_skill_manage_rejects_instruction_case_aliases_on_every_filesystem(tmp_path: Path) -> None:
+    """An instruction alias cannot turn a patch, support write, or removal into an unvalidated SKILL.md edit."""
+    config, paths = _learner(tmp_path)
+    root = _skills_root(config, paths)
+    skill_file = _write_skill(root, "deploy-checks", LEARNED)
+    catalog = load_skill_catalog(config, paths, "mind", root)
+    tools = SkillTools(root, dict(catalog.entries), catalog.reserved_names)
+
+    for alias in ("skill.md", "./SkIlL.Md", "\u017fKILL.md"):
+        for change in (
+            SkillChange("write_file", "deploy-checks", file_path=alias, file_content="No frontmatter."),
+            SkillChange("remove_file", "deploy-checks", file_path=alias),
+            SkillChange("patch", "deploy-checks", file_path=alias, old_string="smoke test", new_string="checks"),
+        ):
+            result = json.loads(await manage_skill_in_chat(config, paths, "mind", root, change))
+            assert result["success"] is False
+            assert "exact spelling SKILL.md" in result["error"]
+            assert skill_file.read_text() == LEARNED
+        assert "exact spelling SKILL.md" in json.loads(await tools.skill("deploy-checks", alias))["error"]
+    assert list(skill_file.parent.iterdir()) == [skill_file]
+
+    for path in ("SKILL.md", "./SKILL.md"):
+        result = await tools.skill_manage("write_file", "deploy-checks", file_path=path, file_content=LEARNED)
+        assert "Use edit or patch" in json.loads(result)["error"]
+    patched = await tools.skill_manage(
+        "patch",
+        "deploy-checks",
+        file_path="./SKILL.md",
+        old_string="smoke test",
+        new_string="checks",
+    )
+    assert json.loads(patched)["success"]
+    assert skill_file.read_text() == LEARNED.replace("smoke test", "checks")
+
+    wrote = await tools.skill_manage(
+        "write_file",
+        "deploy-checks",
+        file_path="notes/skill.md",
+        file_content="Supporting note.",
+    )
+    assert json.loads(wrote)["success"]
+    assert json.loads(await tools.skill("deploy-checks"))["files"] == ["notes/skill.md"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("allowlisted", [False, True])
 async def test_chat_skill_create_reserves_only_the_agents_configured_skills(tmp_path: Path, allowlisted: bool) -> None:
     """An unconfigured bundled skill does not reserve the workspace's name."""

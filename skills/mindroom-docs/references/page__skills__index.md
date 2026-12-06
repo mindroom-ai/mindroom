@@ -192,7 +192,8 @@ It cannot delete a skill; unused learned skills are archived, and you remove any
 In chat, `skill_manage` can change any workspace skill, and a skill it creates belongs to the person, not the learner.
 Configured bundled, plugin, and user skills are read-only.
 Tool approval rules apply to chat calls as to any tool.
-`skill_manage` works only on skills in their own `skills/<name>/` directories, so a workspace whose `skills/SKILL.md` makes the whole directory one skill gets no new skills or edits until that file moves into `skills/<name>/`.
+`skill_manage` creates and edits skills in their own `skills/<name>/` directories.
+A stray `skills/SKILL.md` is refused but does not block loading or editing child skills.
 
 A new skill needs a lowercase hyphenated name matching its directory and a description of at most 60 characters.
 Files that contain a likely literal credential are refused with the offending line named: a quoted API key, token, secret, or password of at least 20 characters that does not name an environment variable, a private key header, or a GitHub, OpenAI, Anthropic, AWS, or GitLab token.

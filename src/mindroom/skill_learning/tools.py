@@ -289,6 +289,9 @@ class SkillTools:
             return target
         target = normalize_skill_path(_required(change.file_path, "file_path"))
         if change.action == "write_file":
+            if target == SKILL_FILENAME:
+                msg = "Use edit or patch to change SKILL.md."
+                raise SkillEditError(msg)
             content = _required(change.file_content, "file_content")
             await self._write(name, directory, target, content, await self._current(directory, target))
         elif change.action == "remove_file":

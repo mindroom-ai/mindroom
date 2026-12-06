@@ -227,6 +227,7 @@ class _AgentToolAssembly:
     cli_shell: bool
     named_workers: bool
     prompt_tools: _PromptToolCapabilities
+    skills: SkillsToolkit | None
     # The tool-call policy the loop runs around every call, the hook bridge; a browser's computer announcement is
     # its functions' own.
     tool_middleware: tuple[ToolMiddleware, ...]
@@ -1272,7 +1273,7 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
     output_file_policy: ToolOutputFilePolicy | None,
     plugins: ConfigPlugins,
     knowledge: AgentKnowledge | None,
-    skills: SkillsToolkit | None,
+    load_skills: Callable[[bool], SkillsToolkit | None] | None = None,
     worker_sandbox: WorkerSandboxConfig | None = None,
     delegation_executor: DelegationExecutor | None = None,
     owns_run_tools: bool = True,
@@ -1563,6 +1564,7 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
         )
         if peer_adapted.functions:
             entries.append(_ToolkitEntry(adapted=peer_adapted, toolkit=peer_tools))
+    skills = load_skills(workspace_in_worker) if load_skills is not None else None
     built = [
         *entries,
         *_generated_entries(
@@ -1771,6 +1773,7 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
             )
         ),
         prompt_tools=prompt_tools,
+        skills=skills,
         local_tool_names=local_tool_names,
         worker_routed_tool_names=worker_routed_tool_names,
         tool_middleware=(hook_middleware,),
@@ -2178,7 +2181,6 @@ def _create_sandbox_agent(
         output_file_policy=None,
         plugins=plugins,
         knowledge=None,
-        skills=None,
         worker_sandbox=worker_sandbox,
         owns_run_tools=owns_run_tools,
         owner_tool_offers=owner_tool_offers,
@@ -2507,16 +2509,19 @@ def create_agent(
     # Approval rules hide generated functions, so skill guidance and the catalog are omitted when approval hides `skill`.
     skill_hidden = any(tool_may_require_approval(config, name, agent_name=agent_name) for name in SKILL_FUNCTION_NAMES)
     refused_skills: list[RefusedWorkspaceSkill] = []
-    skills = _load_agent_skills(
-        agent_name,
-        config,
-        workspace_root=workspace.root,
-        plugin_skill_roots=plugins.skill_roots,
-        output_file_policy=output_file_policy,
-        only=kept_skills,
-        refused=refused_skills,
-    )
-    prompt_skills = None if skill_hidden else skills
+
+    def load_skills(worker_isolated: bool) -> SkillsToolkit | None:
+        return _load_agent_skills(
+            agent_name,
+            config,
+            workspace_root=workspace.root,
+            plugin_skill_roots=plugins.skill_roots,
+            output_file_policy=output_file_policy,
+            worker_isolated=worker_isolated,
+            only=kept_skills,
+            refused=refused_skills,
+        )
+
     # The graph is one more source of the knowledge search, which agents call far more than knowledge_graph.
     # A persona that names its knowledge bases searches only those, as it skips file memory.
     if agent.knowledge_graph and kept_knowledge is None:
@@ -2550,7 +2555,7 @@ def create_agent(
         output_file_policy=output_file_policy,
         plugins=plugins,
         knowledge=enabled_knowledge,
-        skills=prompt_skills,
+        load_skills=None if skill_hidden else load_skills,
         delegation_executor=delegation_executor,
         owns_run_tools=owns_run_tools,
         owner_tool_offers=owner_tool_offers,
@@ -2565,6 +2570,7 @@ def create_agent(
             worker_target=agent_runtime.execution.worker_target,
         ),
     )
+    prompt_skills = tool_assembly.skills
     deferred_names = tool_assembly.deferred_wire_tool_names
     deferred_tools = DeferredTools(names=deferred_names, portable=portable_deferred_tools and bool(deferred_names))
     logger.info(

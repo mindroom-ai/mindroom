@@ -71,6 +71,48 @@ def test_get_skill(
     assert payload["content"].startswith("---")
 
 
+def test_moving_skill_markdown_behind_a_link_invalidates_snapshot_and_api(
+    test_client: TestClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A link to the same inode must not keep discovery or the API serving a cached skill."""
+    root = tmp_path / "skills"
+    skill_file = _write_skill(root)
+    _use_skill_root(monkeypatch, root)
+    assert test_client.get("/api/skills/test-skill").status_code == 200
+    assert skills_module.get_skill_snapshot([root])
+
+    outside = skill_file.rename(tmp_path / "outside.md")
+    skill_file.symlink_to(outside)
+
+    assert skills_module.get_skill_snapshot([root]) == ()
+    assert test_client.get("/api/skills").json() == []
+    assert test_client.get("/api/skills/test-skill").status_code == 404
+
+
+def test_get_skill_refuses_a_link_swapped_in_after_discovery(
+    test_client: TestClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A file that was regular at discovery must still be opened without following a replacement link."""
+    root = tmp_path / "skills"
+    skill_file = _write_skill(root)
+    _use_skill_root(monkeypatch, root)
+    real_lookup = skills_module.resolve_skill_listing
+
+    def lookup_then_swap(name: str, roots: tuple[Path, ...]) -> skills_module.SkillListing | None:
+        listing = real_lookup(name, roots)
+        assert listing is not None
+        outside = skill_file.rename(tmp_path / "outside.md")
+        skill_file.symlink_to(outside)
+        return listing
+
+    monkeypatch.setattr(skills_api_module, "resolve_skill_listing", lookup_then_swap)
+    assert test_client.get("/api/skills/test-skill").status_code == 404
+
+
 def test_update_skill(
     test_client: TestClient,
     tmp_path: Path,
@@ -85,6 +127,28 @@ def test_update_skill(
     assert response.status_code == 200
     assert response.json()["success"] is True
     assert skill_file.read_text(encoding="utf-8") == updated_content
+
+
+def test_update_skill_preserves_the_installed_identity_in_a_differently_named_directory(
+    test_client: TestClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Users can edit the body of a skill whose configured identity differs from its folder's name."""
+    old_location = _write_skill(tmp_path, name="deploy-check")
+    directory = old_location.parent.rename(tmp_path / "deploy-pack")
+    skill_file = directory / old_location.name
+    _use_skill_root(monkeypatch, tmp_path)
+
+    updated = skill_file.read_text().replace("# deploy-check", "Check the latest deployment.")
+    response = test_client.put("/api/skills/deploy-check", json={"content": updated})
+    assert response.status_code == 200
+    assert skill_file.read_text() == updated
+    assert test_client.get("/api/skills/deploy-check").json()["content"] == updated
+
+    renamed = updated.replace("name: deploy-check", "name: deploy-pack")
+    assert test_client.put("/api/skills/deploy-check", json={"content": renamed}).status_code == 422
+    assert skill_file.read_text() == updated
 
 
 def test_update_skill_forbidden(

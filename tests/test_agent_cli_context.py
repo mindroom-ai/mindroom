@@ -145,12 +145,21 @@ def test_the_knowledge_document_lists_each_base_the_agent_s_search_reaches(tmp_p
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("worker_isolated", [False, True], ids=["local", "worker"])
 async def test_live_context_reads_workspace_and_operator_skills(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    worker_isolated: bool,
 ) -> None:
     """The CLI lists without opening skills, reads current files, and exposes only paths usable by Bash."""
     runtime = _runtime_context(tmp_path)
+    runtime = replace(
+        runtime,
+        runtime_paths=replace(
+            runtime.runtime_paths,
+            process_env={"MINDROOM_SANDBOX_EXECUTION_MODE": "all" if worker_isolated else "local"},
+        ),
+    )
     workspace = agent_workspace_root_path(runtime.runtime_paths.storage_root, "helper")
     review = workspace / "skills/code-review"
     tdd = tmp_path / "primary-only-skills/tdd"
@@ -201,10 +210,14 @@ async def test_live_context_reads_workspace_and_operator_skills(
         )
     await owner.close()
     assert "last_used_at" in json.loads(usage.read_text())["code-review"]
-    assert review_doc["text"].startswith("code-review\nDirectory: skills/code-review\nFiles: 'checklist.md'")
+    review_directory = "skills/code-review" if worker_isolated else review.as_posix()
+    assert review_doc["text"].startswith(f"code-review\nDirectory: {review_directory}\nFiles: 'checklist.md'")
     assert review_doc["text"].endswith("Read the whole diff first.")
-    assert operator_doc["text"].startswith("tdd\nFiles: 'templates/unit.txt'")
-    assert str(tdd) not in operator_doc["text"]
+    if worker_isolated:
+        assert operator_doc["text"].startswith("tdd\nFiles: 'templates/unit.txt'")
+        assert str(tdd) not in operator_doc["text"]
+    else:
+        assert operator_doc["text"].startswith(f"tdd\nDirectory: {tdd.as_posix()}\nFiles: 'templates/unit.txt'")
     hint = next(line for line in review_doc["text"].splitlines() if line.startswith("Read with `"))
     argv = shlex.split(hint.removeprefix("Read with `").removesuffix("`."))
     assert argv[:-1] == ["mindroom-agent", "tools", "call", "agent.skill", "--json"]
