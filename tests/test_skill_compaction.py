@@ -187,6 +187,7 @@ async def test_apply_backs_up_tree_before_replacement(library: _Library, monkeyp
     skill.chmod(0o750)
     (skill / "guides").mkdir()
     (skill / "guides/marker.md").write_text("Staged marker format: INI.")
+    (skill / "guides/marker.md").chmod(0o644)
     (skill / "guides").chmod(0o700)
     (skill / "references" / "nested").mkdir(parents=True)
     (skill / "references" / "nested" / "old.md").write_text("An obsolete reference.")
@@ -223,9 +224,8 @@ async def test_apply_backs_up_tree_before_replacement(library: _Library, monkeyp
 
     assert result.status == "applied"
     assert result.backup_path is not None
-    assert result.backup_path.parent.parent == library.root / ".backups"
+    assert result.backup_path == library.root / ".backups" / result.backup_path.parent.name / skill.name
     assert result.backup_path.parent.name.endswith("Z")
-    assert result.backup_path.name == skill.name
     assert result.backup_path.stat().st_ino == original_inode
     assert _snapshot(result.backup_path) == original
     assert _snapshot(skill) == {
