@@ -202,13 +202,14 @@ def _skill_review_sites(
     owner: str,
 ) -> Iterator[_Site | _Warning]:
     learning = agent.skill_learning
-    if not learning.enabled:
-        return
     review = f"{site}.skill_learning"
-    if learning.triage_model is not None:
+    if learning.enabled and learning.triage_model is not None:
         yield _Site(f"{review}.triage_model", "memory", learning.triage_model, owner=owner)
+    # Manual skill compaction uses the explicit model even when automatic learning is off.
     if learning.model is not None:
         yield _Site(f"{review}.model", "memory", learning.model, owner=owner)
+        return
+    if not learning.enabled:
         return
     yield from _inherited_reply_models(
         config,

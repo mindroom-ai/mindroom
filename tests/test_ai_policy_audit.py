@@ -557,6 +557,20 @@ def test_audit_warns_about_opaque_room_overrides_for_inherited_skill_reviews(
         assert warnings == []
 
 
+@pytest.mark.parametrize("explicit_model", [False, True])
+def test_audit_manual_skill_compaction_model_when_learning_is_disabled(explicit_model: bool) -> None:
+    """Manual skill compaction uses the explicit memory model even when automatic learning is off."""
+    source = _audit_source(primary_blocked=True)
+    source["ai_policy"] = {"default": "any", "purposes": {"memory": ["local"]}}
+    source["room_models"] = {"lobby": "cloud"}
+    learning = {"enabled": False, "model": "cloud"} if explicit_model else {"enabled": False}
+    source["agents"]["mind"].update(rooms=["lobby"], skill_learning=learning)
+
+    blocked = [row for row in audit_ai_policy(Config.model_validate(source))["entries"] if row["verdict"] == "BLOCK"]
+    expected = [("agents.mind.skill_learning.model", "memory", "models.cloud")] if explicit_model else []
+    assert [(row["site"], row["purpose"], row["destination"]) for row in blocked] == expected
+
+
 @pytest.mark.parametrize("primary_blocked", [False, True])
 def test_ai_policy_cli(tmp_path: Path, primary_blocked: bool) -> None:
     """Strict fails only on blocked primary calls; filters work in JSON and human mode."""

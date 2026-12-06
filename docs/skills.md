@@ -171,7 +171,12 @@ A new turn in the same conversation stops the running review without marking its
 
 A review sends a compact digest of stored conversation evidence, an index of headings and rules from the agent's workspace context files and `MEMORY.md`, and a skill catalog. The digest emphasizes human corrections, failed tools and possible recovery, loaded skills, and final outcomes. Credential redaction is best-effort and runs before evidence is clipped.
 
-If `triage_model` is set, it proposes candidates for the editor to verify. An invalid result, failure, or `NO_OP` skips the editor. Both stages use the `memory` purpose for [AI policy](configuration/index.md#ai-policy-ai_policy), and only `skill` and `skill_manage` are available to the editor.
+If `triage_model` is set, it proposes candidates for the editor to verify.
+An invalid result, failure, or `NO_OP` skips the editor.
+Both stages use the `memory` purpose for [AI policy](configuration/index.md#ai-policy-ai_policy).
+
+The reviewer limits MindRoom's tools to `skill` and `skill_manage`, but the configured editor model alias still controls provider-hosted tools such as Gemini Google Search.
+Choose an editor alias without hosted search for skill writing, since search can replace function tools.
 
 The editor defaults to no change. It only saves durable standing preferences or workflows, or verified non-obvious local fixes, that are not already covered by standing context or an existing skill. Override the instructions with `SKILL_REVIEW_PROMPT` and `SKILL_TRIAGE_PROMPT` in [built-in prompt overrides](configuration/index.md#built-in-prompt-overrides).
 
