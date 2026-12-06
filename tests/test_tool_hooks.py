@@ -74,6 +74,7 @@ from mindroom.tool_system.runtime_context import (
     emit_custom_event,
     tool_runtime_context,
 )
+from mindroom.tool_system.tool_environment import ToolEnvironment, current_tool_environment
 from mindroom.tool_system.tool_function import ToolFunction, ToolOutcome
 from mindroom.tool_system.toolkits import adapt_callable, adapt_toolkit
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
@@ -1688,13 +1689,14 @@ async def test_a_sync_tool_call_keeps_its_hooks_on_the_loop_and_its_body_off_it(
 
 
 @pytest.mark.asyncio
-async def test_a_later_reply_masks_cli_credentials_read_from_a_file(tmp_path: Path) -> None:
-    """The read has no link to the earlier job's CLI lifetime, but still masks its output and progress."""
+async def test_a_later_reply_masks_issued_tokens_read_from_a_file(tmp_path: Path) -> None:
+    """A later read masks issued credentials in results and progress without the issuing call's environment."""
     path = tmp_path / "earlier-shell.txt"
     bearer = "mrcli_" + "a" * 43
     window = "mrwin_" + "b" * 32
-    path.write_text(f"T{bearer}\nW{window}")
-    expected = f"T{REDACTED}\nW{REDACTED}"
+    broker = f"mrb1.{'c' * 200}.{'d' * 43}"
+    path.write_text(f"T{bearer}\nW{window}\nB{broker}")
+    expected = f"T{REDACTED}\nW{REDACTED}\nB{REDACTED}"
     clean = {"status": ["saved", 1]}
 
     async def read_file() -> ToolOutcome:
@@ -1702,7 +1704,7 @@ async def test_a_later_reply_masks_cli_credentials_read_from_a_file(tmp_path: Pa
         report_tool_progress(content)
         return ToolOutcome(
             content=content,
-            structured_content={"rows": [clean, {bearer: window}]},
+            structured_content={"rows": [clean, {broker: window}]},
             saved_output={"preview": content},
         )
 
@@ -1718,6 +1720,29 @@ async def test_a_later_reply_masks_cli_credentials_read_from_a_file(tmp_path: Pa
     assert result.structured_content == {"rows": [clean, {REDACTED: REDACTED}]}
     assert isinstance(result.structured_content, dict)
     assert result.structured_content["rows"][0] is clean
+
+
+@pytest.mark.asyncio
+async def test_primary_shell_masks_the_exact_broker_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only the proxy credential, not the rest of the broker environment, is added to the exact mask."""
+    proxy_user = "mrb1.short.fixture"  # Deliberately outside the format matcher so this exercises exact masking.
+    overlay = ToolEnvironment(
+        values={"HTTPS_PROXY": f"http://{proxy_user}:mindroom@proxy.test:8768", "NODE_USE_ENV_PROXY": "1"},
+    )
+    monkeypatch.setattr(tool_hooks, "_primary_shell_broker_environment", AsyncMock(return_value=overlay))
+
+    async def run_shell_command() -> str:
+        values = current_tool_environment().values
+        return f"{values['NODE_USE_ENV_PROXY']} {values['HTTPS_PROXY']} {proxy_user}"
+
+    result = await execute_tool_call(
+        replace(adapt_callable(run_shell_command), registered_toolkit="shell"),
+        {},
+        ToolCallContext(run_id="run-1", session_id=_SESSION_ID, call_id="call-1", user_id=None),
+        middleware=(detached_policy(HookRegistry.empty()),),
+    )
+
+    assert result.content == f"1 http://{REDACTED}:mindroom@proxy.test:8768 {REDACTED}"
 
 
 @pytest.mark.asyncio

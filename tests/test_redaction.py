@@ -255,6 +255,15 @@ def test_printed_proxy_settings_hide_the_token_in_the_proxy_user_name() -> None:
     assert "HTTPS_PROXY=http://***@broker:8768" in redacted
 
 
+def test_issued_token_redaction_masks_a_broker_token_embedded_in_text() -> None:
+    """A tool can reveal an issued token without a label or whitespace before it."""
+    token = _minted_broker_token()
+    text = f"mrb1.example.com diagnostic: value=T{token}."
+    expected = f"mrb1.example.com diagnostic: value=T{REDACTED}."
+    assert redact_sensitive_text(text) == expected
+    assert redaction.redact_issued_tokens(text) == expected
+
+
 @pytest.mark.parametrize("name", ["mrb1.example.com", "mrb1.tar.gz", "mrb1.2.3"])
 def test_dotted_names_that_start_like_a_broker_token_stay_visible(name: str) -> None:
     """Only the broker's real token shape is hidden, not a host, file, or version that starts with `mrb1.`."""

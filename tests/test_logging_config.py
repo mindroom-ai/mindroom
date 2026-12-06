@@ -26,6 +26,7 @@ import structlog
 import uvicorn
 from fastapi import FastAPI, WebSocket
 from mem0 import AsyncMemory
+from uvicorn.logging import AccessFormatter
 
 from mindroom import logging_config
 from mindroom.constants import RuntimePaths
@@ -39,6 +40,7 @@ from mindroom.logging_config import (
     subprocess_logging_env,
 )
 from mindroom.message_target import MessageTarget
+from mindroom.redaction import REDACTED
 from tests.conftest import SETTLE_TIMEOUT_SECONDS
 
 if TYPE_CHECKING:
@@ -1235,6 +1237,29 @@ def test_log_file_writer_survives_a_failed_reopen(
     assert "Stale file handle" in capsys.readouterr().err
     events = [json.loads(line)["event"] for line in log_file.read_text().splitlines()]
     assert events == ["Logging initialized", "logged_after_failed_reopen"]
+
+
+@pytest.mark.parametrize("rendered", [False, True], ids=["uvicorn-args", "rendered-message"])
+def test_access_logs_scrub_only_the_report_view_link(*, rendered: bool) -> None:
+    """Access logs retain the slug, asset, and status but not the signed segment or query."""
+    segment = "~1700000000." + "a" * 64
+    report = "/mount/reports/public/pub_" + "b" * 32
+    line = '%s - "%s %s HTTP/%s" %d'
+    logger = logging.getLogger("uvicorn.access")
+    formatter = AccessFormatter('%(client_addr)s - "%(request_line)s" %(status_code)s', use_colors=False)
+    for path, safe in (
+        (f"{report}/{segment}/app.js?v=2", f"{report}/{REDACTED}/app.js"),
+        (f"{report}/{segment}", f"{report}/{REDACTED}"),
+        (f"{report}/{segment}.js", f"{report}/{segment}.js"),
+        (f"/assets/{segment}/app.js", f"/assets/{segment}/app.js"),
+    ):
+        args = ("127.0.0.1:8000", "GET", path, "1.1", 206)
+        record = logger.makeRecord(logger.name, logging.INFO, __file__, 0, line, args, None)
+        if rendered:
+            record = logger.makeRecord(logger.name, logging.INFO, __file__, 0, formatter.format(record), (), None)
+        assert logger.filter(record)
+        output = record.getMessage() if rendered else formatter.format(record)
+        assert output == f'127.0.0.1:8000 - "GET {safe} HTTP/1.1" 206 Partial Content'
 
 
 @pytest.mark.asyncio
