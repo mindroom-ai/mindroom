@@ -31,7 +31,7 @@ from mindroom.history.compaction import (
     projected_messages_transcript,
     scope_usage_recorder,
 )
-from mindroom.history.context_gauge import context_gauge
+from mindroom.history.context_gauge import ContextMeterTelemetry, context_gauge, should_emit_periodic_meter
 from mindroom.history.conversation_text import is_own_thread_message
 from mindroom.history.message_content import has_in_turn_fallback
 from mindroom.history.policy import resolve_history_preparation_inputs
@@ -64,6 +64,7 @@ from mindroom.llm.messages import (
 )
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.logging_config import get_logger
+from mindroom.run_telemetry import project_turn_usage
 from mindroom.session_storage.summary_rows import Fold, summarized_tool_call_ids
 from mindroom.token_counting.counts import count, fit_text, utf8_byte_bound
 from mindroom.tool_system.runtime_context import live_runtime_config
@@ -130,13 +131,13 @@ class _MidTurnCompaction:
     allow_tool_output_pruning: bool
     pruned_tool_output_version: int
     on_handoff_folded: Callable[[], None] | None = None
-    compact_context_available: bool = False
+    show_tool_limit: bool = True
     # Don't retry failed or ineffective automatic folds until a reload or a new hook on approval resume.
     stopped_config: Config | None = None
-    _live: tuple[Config, _Policy | None] = field(init=False)
+    _live: tuple[Config, HistoryPreparationInputs, _Policy | None] = field(init=False)
 
     def __post_init__(self) -> None:
-        self._live = self.config, self._policy_for(self.initial_inputs, self.config)
+        self._live = self.config, self.initial_inputs, self._policy_for(self.initial_inputs, self.config)
 
     @cached_property
     def _sizer(self) -> RequestSizer:
@@ -151,20 +152,19 @@ class _MidTurnCompaction:
             inputs=inputs,
             config=config,
             reloaded=config is not self.config,
-            limit=plan.limit_tokens,
-            fit_limit=plan.fit_limit_tokens,
             sizer=self._sizer,
         )
 
-    def resolve_live_policy(self) -> _Policy | None:
-        """Keep the helper's model and policy together for one request, resolving again only on reload."""
+    def resolve_live(self) -> tuple[HistoryPreparationInputs, _Policy | None]:
+        """Return the current history inputs and optional fold policy, recomputing them only on reload."""
         config = live_runtime_config() or self.config
-        cached_config, cached_policy = self._live
+        cached_config, inputs, policy = self._live
         if config is cached_config:
-            return cached_policy
+            return inputs, policy
 
         if config is self.config:
-            policy = self._policy_for(self.initial_inputs, config)
+            inputs = self.initial_inputs
+            policy = self._policy_for(inputs, config)
         else:
             scope_id = self.scope.scope_id
             settings = self.initial_inputs.history_settings
@@ -189,25 +189,53 @@ class _MidTurnCompaction:
                 or (pinned is not None and model.configured_destination() == pinned.configured_destination())
             )
             policy = self._policy_for(inputs, config) if has_summary_window else None
-        self._live = config, policy
-        return policy
+        self._live = config, inputs, policy
+        return inputs, policy
 
-    def maybe_emit_gauge(self, state: LoopState, size: RequestSize, policy: _Policy, *, trigger: int) -> None:
-        # A member's compact_context call compacts the team leader's request, not its own.
-        if not self.compact_context_available or state.run.history_scope not in (None, self.scope):
-            return
-        request = state.request()
-        warning = policy.inputs.execution_plan.trigger_tokens
-        if (native := request.native_compaction) is not None and native.threshold is not None:
-            warning = native.threshold
+    def _meter_telemetry(self, state: LoopState) -> ContextMeterTelemetry:
+        record, identity = state.record, self.model.identity
+        owns_turn = state.run.history_scope in (None, self.scope)
+        # Match terminal telemetry: only the context budget, not pricing, follows reloads.
+        usage = project_turn_usage(
+            record,
+            self.config,
+            model_provider=identity.provider,
+            model_id=identity.id,
+            started_monotonic=state.started_monotonic,
+            include_subagents=owns_turn,
+        )
+        return ContextMeterTelemetry(
+            step=(record.model_calls or 0) + 1,
+            max_steps=state.model_call_budget.limit if state.model_call_budget is not None else None,
+            tool_calls=record.counted_tool_calls,
+            max_tool_calls=state.max_tool_calls_per_turn if self.show_tool_limit else None,
+            elapsed_seconds=usage.elapsed_seconds,
+            cost_usd=usage.cost_usd,
+            cost_partial=usage.cost_unknown,
+            subagents_usd=usage.subagents_usd,
+            subagents_partial=usage.subagents_cost_unknown,
+        )
+
+    def maybe_emit_gauge(
+        self,
+        state: LoopState,
+        request: ModelRequest,
+        size: RequestSize,
+        *,
+        warn_trigger: int | None = None,
+        fold_trigger: int | None = None,
+        limit: int | None,
+    ) -> None:
         notice = context_gauge(
             request,
             size,
             self.model,
-            warn_trigger=min(trigger, warning) if warning is not None else trigger,
-            fold_trigger=trigger,
-            limit=policy.limit,
+            warn_trigger=warn_trigger,
+            fold_trigger=fold_trigger,
+            limit=limit,
             session=scope_fold[1] if (scope_fold := self.scope_fold) is not None else None,
+            telemetry=lambda: self._meter_telemetry(state),
+            staged_input=bool(state.staged_message_ids),
         )
         if notice is not None:
             state.messages.append(notice)
@@ -270,7 +298,7 @@ def mid_turn_compaction_hook(
     allow_tool_output_pruning: bool = True,
     pruned_tool_output_version: int = PRUNED_TOOL_OUTPUT_VERSION,
     on_handoff_folded: Callable[[], None] | None = None,
-    compact_context_available: bool = False,
+    show_tool_limit: bool = True,
 ) -> BeforeRequestHook:
     """Return the pre-request hook that compacts one run's long turn before a request that would exceed its window.
 
@@ -298,7 +326,7 @@ def mid_turn_compaction_hook(
         allow_tool_output_pruning=allow_tool_output_pruning,
         pruned_tool_output_version=pruned_tool_output_version,
         on_handoff_folded=on_handoff_folded,
-        compact_context_available=compact_context_available,
+        show_tool_limit=show_tool_limit,
     )
 
     async def hook(state: LoopState) -> RequestDecision:
@@ -334,21 +362,18 @@ class _Fold:
 
 @dataclass(frozen=True)
 class _Policy:
-    """The resolved compaction plan and request limit for one model request."""
+    """The resolved compaction plan for one model request."""
 
     inputs: HistoryPreparationInputs
     config: Config
     reloaded: bool
-    limit: int | None
-    # The model's own window minus the reserve; a rewritten request over it would fail at the provider.
-    fit_limit: int | None
     # How the requests of the run's loop are sized.
     sizer: RequestSizer
 
 
 def _mid_turn_trigger(policy: _Policy, request: ModelRequest) -> int | None:
     """Pre-reply owns the soft trigger until the current turn has an exchange, including on resume."""
-    limit, native = policy.limit, request.native_compaction
+    limit, native = policy.inputs.execution_plan.limit_tokens, request.native_compaction
     if (
         limit is not None
         and policy.sizer.model.capabilities.native_compaction_client_triggered
@@ -376,12 +401,13 @@ async def _size_request_if_compaction_due(
     trigger = _mid_turn_trigger(policy, live_request)
     if trigger is None:
         return None
-    if request_size.tokens > trigger and compaction.scope_fold is not None:
+    scope_fold = compaction.scope_fold
+    if request_size.tokens > trigger and scope_fold is not None:
         request_size = (
             await _prune_before_fold(
                 policy,
                 state,
-                compaction.scope_fold,
+                scope_fold,
                 live_request,
                 request_size,
                 trigger=trigger,
@@ -390,14 +416,45 @@ async def _size_request_if_compaction_due(
             )
             or request_size
         )
-    if request_size.tokens <= trigger:
-        compaction.maybe_emit_gauge(state, request_size, policy, trigger=trigger)
-        return None
-    return request_size
+    if request_size.tokens > trigger:
+        return request_size
+    request = state.request()
+    plan = policy.inputs.execution_plan
+    warning = plan.trigger_tokens
+    if (native := request.native_compaction) is not None and native.threshold is not None:
+        warning = native.threshold
+    compaction.maybe_emit_gauge(
+        state,
+        request,
+        request_size,
+        warn_trigger=min(trigger, warning) if warning is not None else trigger,
+        fold_trigger=trigger,
+        limit=plan.limit_tokens,
+    )
+    return None
+
+
+async def _maybe_emit_meter_without_full_size(
+    compaction: _MidTurnCompaction,
+    state: LoopState,
+    request: ModelRequest,
+    *,
+    limit: int | None,
+) -> None:
+    if not state.record.model_calls or not should_emit_periodic_meter(
+        request,
+        compaction.model,
+        staged_input=bool(state.staged_message_ids),
+    ):
+        return
+    size = await asyncio.to_thread(compaction._sizer.size_from_anchor, request)
+    if size is not None:
+        compaction.maybe_emit_gauge(state, state.request(), size, limit=limit)
 
 
 async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> None:
-    policy = compaction.resolve_live_policy()
+    inputs, policy = compaction.resolve_live()
+    plan = inputs.execution_plan
     messages = state.messages
     live_request = state.request()
     scope_fold = compaction.scope_fold
@@ -405,9 +462,11 @@ async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> 
         store, session = scope_fold
         remember_fork_frame(warm_frame_key(store.path, owner_scope(session), session.session_id), live_request)
     requested, focus = _consume_request(state.run.compaction_requests, compaction.scope)
-    if policy is None or (compaction.stopped_config is policy.config and not requested):
-        return
-    if not requested and (not policy.inputs.execution_plan.automatic_compaction or policy.limit is None):
+    if policy is None or (
+        not requested
+        and (compaction.stopped_config is policy.config or not plan.automatic_compaction or plan.limit_tokens is None)
+    ):
+        await _maybe_emit_meter_without_full_size(compaction, state, live_request, limit=plan.limit_tokens)
         return
     request_size = await _size_request_if_compaction_due(compaction, policy, state, live_request, requested=requested)
     if request_size is None:
@@ -466,7 +525,8 @@ async def _finish_fold(
         requested=requested,
         client_triggered=compaction.model.capabilities.native_compaction_client_triggered,
     )
-    if policy.limit is not None and fold.rewritten_tokens > policy.limit:
+    limit = policy.inputs.execution_plan.limit_tokens
+    if limit is not None and fold.rewritten_tokens > limit:
         # What stays (system prompt, tools, summary, prompt) exceeds the replay window on its own; compacting again
         # would only summarize each new tool result before the model ever saw it.
         logger.warning(
@@ -600,11 +660,13 @@ async def _summarize(
     # Replay limits trim history; the running turn's own tool results must all reach the summary.
     settings = replace(policy.inputs.history_settings, max_tool_calls_from_history=None)
     inputs = replace(policy.inputs, history_settings=settings)
+    plan = inputs.execution_plan
+    limit = plan.limit_tokens
     try:
         # What the fold keeps is this reply's static prompt, so the summary gets the history budget left beside it.
         kept_tokens = await asyncio.to_thread(size_request, [*messages[: layout.leading], *layout.kept])
         if scope_fold is None:
-            budget_limit = policy.limit if policy.limit is not None and kept_tokens < policy.limit else policy.fit_limit
+            budget_limit = limit if limit is not None and kept_tokens < limit else plan.fit_limit_tokens
             # Without a stored session to append a summary row to, replayed history is summarized with the turn's
             # exchanges, each message as a snapshot of its own.
             snapshots = [
@@ -613,7 +675,7 @@ async def _summarize(
             ]
             summary, summary_model = await summarize_runs(
                 load_summarizer(
-                    inputs.execution_plan,
+                    plan,
                     inputs.history_settings,
                     config=policy.config,
                     runtime_paths=compaction.runtime_paths,
@@ -675,7 +737,7 @@ async def _summarize(
 
             return _Fold(summary_message, rewritten_tokens, commit=commit_run_local)
         store, session = scope_fold
-        if policy.limit is not None and kept_tokens >= policy.limit:
+        if limit is not None and kept_tokens >= limit:
             # What the fold keeps, such as the prompt's attachments, fills the limit alone, so no summary could fit.
             logger.warning(
                 "Request exceeds the replay window without its history; not compacting",
@@ -694,7 +756,7 @@ async def _summarize(
             size_request,
             store=store,
             session=session,
-            max_summary_tokens=None if policy.limit is None else policy.limit - kept_tokens,
+            max_summary_tokens=None if limit is None else limit - kept_tokens,
             hook_mode=hook_mode,
             focus=focus,
         )
@@ -894,12 +956,13 @@ def _folded_calls(fold: Fold) -> set[str]:
 
 def _require_fit(policy: _Policy, tokens: int, summary_message: Message) -> None:
     """Refuse to send a rewritten request whose kept messages and summary exceed the model's own window."""
-    if policy.fit_limit is None or tokens <= policy.fit_limit:
+    fit_limit = policy.inputs.execution_plan.fit_limit_tokens
+    if fit_limit is None or tokens <= fit_limit:
         return
     summary_tokens = count(policy.sizer.model.token_counter, str(summary_message.content))
     raise HistorySummaryBudgetError(
         summary_tokens=summary_tokens,
-        available_tokens=max(0, policy.fit_limit - (tokens - summary_tokens)),
+        available_tokens=max(0, fit_limit - (tokens - summary_tokens)),
     )
 
 

@@ -13,7 +13,7 @@ from mindroom.constants import PRIOR_USAGE_BY_RUN_METADATA_KEY, RECEIVED_DELEGAT
 from mindroom.delegation.cost import SubagentCost, receive_subagent_cost, receiving_subagent_cost
 from mindroom.llm.runs import RunRecord
 from mindroom.llm.usage import MessageMetrics, ProviderCall, ProviderCallOutcome, RunMetrics, TokenCounts
-from mindroom.run_telemetry import TurnTelemetry, prior_provider_calls, project_run_telemetry
+from mindroom.run_telemetry import TurnTelemetry, prior_provider_calls, project_run_telemetry, project_turn_usage
 
 
 @pytest.mark.parametrize("detailed", [False, True], ids=["root-only", "detailed"])
@@ -92,6 +92,14 @@ def test_unpriced_subagent_cost_is_visible_live_and_after_recovery() -> None:
     telemetry.observe(RunRecord(run_id="run", metadata={RECEIVED_DELEGATIONS_KEY: ["unknown"]}))
     assert telemetry.run is not None
     assert telemetry.run.cost_unknown
+
+
+def test_live_duration_does_not_count_resumed_run_twice(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The monotonic start on an approval resume already includes active time spent before it paused."""
+    monkeypatch.setattr(run_telemetry, "monotonic", lambda: 1002.0)
+    record = RunRecord(run_id="resumed", metrics=RunMetrics(duration=45.0))
+    usage = project_turn_usage(record, Config(), model_provider=None, model_id=None, started_monotonic=955.0)
+    assert usage.elapsed_seconds == 47.0
 
 
 @pytest.mark.asyncio

@@ -25,7 +25,7 @@ from mindroom.agent_loop.tools import NestedToolHost, PreparedTools
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.failure_text import failure_text
 from mindroom.llm.events import RunFinished
-from mindroom.llm.messages import is_own_model_message
+from mindroom.llm.messages import is_context_gauge_message, is_own_model_message
 from mindroom.llm.runs import RunRecord, RunStatus, run_tool_executions
 from mindroom.llm.usage import RunMetrics
 from mindroom.logging_config import get_logger
@@ -380,6 +380,7 @@ async def drive_run[R: AnyRunRecord](
             request_template=template,
             resumed=resumed,
             nested_host=nested_host,
+            started_monotonic=started,
         )
         try:
             async with closing_async_stream(loop):
@@ -469,13 +470,19 @@ def _end(record: AnyRunRecord, messages: Sequence[Message], started: float, stat
     need. A run that stopped after a call, or whose team member run did (``run_tool_executions``), drops it instead:
     such a stop is normally a model switch, whose continuation attempt replays this run and sends the turn context
     again. A scoped fold's marked standing context stays so replay can put its summary after the same stem.
+    Point-in-time context meters also stay so replay does not drop them from the sent prefix.
     """
     stopped = status is not RunStatus.paused and any(tool.stop_after_call for tool in run_tool_executions(record))
     record.messages = [
         message
         for message in messages
         if not message.from_history
-        and (not message.is_turn_context or not stopped or message.meta.compaction_summary_follows)
+        and (
+            not message.is_turn_context
+            or not stopped
+            or message.meta.compaction_summary_follows
+            or is_context_gauge_message(message)
+        )
     ]
     record.status = status
     assert record.metrics is not None

@@ -28,13 +28,16 @@ from mindroom.history.request_messages import TurnMessages, build_request, build
 from mindroom.history.storage import new_scope_session
 from mindroom.history.summary_message import compaction_summary_message, mark_summary_follows
 from mindroom.history.types import HistoryScope, ScopeSummary
+from mindroom.hooks.enrichment import runtime_enrichment_message
 from mindroom.llm.errors import RateLimited
 from mindroom.llm.events import RunFinished, ToolCompleted, ToolStarted
-from mindroom.llm.messages import Message
-from mindroom.llm.provider import ModelIdentity, TextDelta, UsageReported
+from mindroom.llm.messages import CONTEXT_GAUGE_KEY, Message
+from mindroom.llm.provider import ModelIdentity, TextDelta, TurnCompleted, UsageReported
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.llm.usage import RunMetrics, TokenCounts
 from mindroom.media_inputs import MediaInputs
+from mindroom.providers.openai.responses_wire import ResponsesWire, conversation_digest, responses_request_kwargs
+from mindroom.providers.openai.settings import ResponsesSettings
 from mindroom.session_storage.agent_storage import create_agent_state_storage
 from mindroom.session_storage.store import persist_to
 from mindroom.tool_system.context_bound_streams import closing_async_stream
@@ -1419,16 +1422,27 @@ def switch_thread_model(model_name: str) -> str:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("folded", [False, True], ids=["ordinary", "scope-folded"])
-async def test_a_run_that_stopped_after_a_call_keeps_only_the_scope_summary_stem(
+async def test_a_run_that_stopped_after_a_call_keeps_the_sent_meter_and_scope_summary_stem(
     tmp_path: Path,
     *,
     folded: bool,
 ) -> None:
-    """A model switch drops ordinary context, but replay must preserve the scoped fold's request prefix."""
-    model = ScriptedModel([calls(tool_call("switch_thread_model", "c-switch", model_name="opus"))])
+    """A model switch drops ordinary context but keeps the sent meter and marked standing context."""
+    reply = calls(tool_call("switch_thread_model", "c-switch", model_name="opus"))
+    completed = reply[-1]
+    assert isinstance(completed, TurnCompleted)
+
+    async def stamp_response() -> None:
+        completed.message.provider_data = {
+            "response_id": "resp_switch",
+            "mindroom_conversation_sha256": conversation_digest(model.requests[-1].messages),
+        }
+
+    model = ScriptedModel([[Await(stamp_response), *reply]])
     switch = toolkit(switch_thread_model, name="thread_model", stop_after_call=True)
     [prompt] = _prompt()
     standing = Message(role="user", content="standing context", is_turn_context=True)
+    meter = runtime_enrichment_message(key=CONTEXT_GAUGE_KEY, text="[meter] ctx ~1k/2k 50% | step 2", event="notice")
     summary = (
         ScopeSummary(text="The earlier exchanges.", updated_at=datetime(2027, 1, 15, tzinfo=UTC)) if folded else None
     )
@@ -1444,7 +1458,7 @@ async def test_a_run_that_stopped_after_a_call_keeps_only_the_scope_summary_stem
     _, record = await collect(
         run_agent(
             spec(model, switch),
-            [prompt, standing, *rendered],
+            [prompt, standing, *rendered, meter],
             ctx=ctx,
             persist=persist_to(store, session),
             request_template=EMPTY_REQUEST,
@@ -1456,7 +1470,9 @@ async def test_a_run_that_stopped_after_a_call_keeps_only_the_scope_summary_stem
     assert completed_switch.stop_after_call
     stored = store.get_run(record.run_id)
     assert stored is not None
-    assert [message.id for message in stored.messages if message.is_turn_context] == ([standing.id] if folded else [])
+    expected_context = [standing.id, meter.id] if folded else [meter.id]
+    assert [message.id for message in record.messages if message.is_turn_context] == expected_context
+    assert [message.id for message in stored.messages if message.is_turn_context] == expected_context
     history = scope_history_messages(
         [stored],
         scope=scope,
@@ -1474,6 +1490,23 @@ async def test_a_run_that_stopped_after_a_call_keeps_only_the_scope_summary_stem
     assert [(message.content, message.meta) for message in replay[: len(stem)]] == [
         (message.content, message.meta) for message in stem
     ]
+
+    [sent] = model.requests
+    assert sent.messages[-1] is meter
+    replay_request = replace(
+        sent,
+        messages=(*(message for message in sent.messages if message.role == "system"), *replay),
+        portable_replay=False,
+    )
+    wire = responses_request_kwargs(
+        model_id="test-model",
+        request=replay_request,
+        settings=ResponsesSettings(),
+        wire=ResponsesWire(route="openai", store=True, explicit_breakpoint=False, default_instructions=""),
+        provider="OpenAI Responses",
+    )
+    # Only the marked case replays every message sent before the stopping call.
+    assert wire.get("previous_response_id") == ("resp_switch" if folded else None)
 
 
 @pytest.mark.parametrize("stopping", ["approved", "before-pause"])

@@ -682,7 +682,9 @@ async def _reply_with(
         session_id=session_id,
         thread=thread,
     )
-    assert request.messages[-1].files == (attachment,)
+    prompt_message = next(message for message in reversed(request.messages) if not message.is_turn_context)
+    assert prompt_message.role == "user"
+    assert prompt_message.files == (attachment,)
     return text, request
 
 

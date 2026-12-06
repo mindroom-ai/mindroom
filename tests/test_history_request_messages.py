@@ -941,7 +941,7 @@ def test_continuation_notice_replays_between_answers_without_using_a_history_slo
     trailing = continuation_notice_message("One more update")
     run = _agent_run("earlier", messages=[prompt, first, notice, second, trailing])
 
-    for limit, expected in [(2, [first, notice, second]), (1, [second]), (0, [])]:
+    for limit, expected in [(2, [first, notice, second, trailing]), (1, [second, trailing]), (0, [])]:
         replayed = _replay([run], num_history_messages=limit)
         assert [message.id for message in replayed] == [message.id for message in expected]
     assert is_continuation_notice(notice)

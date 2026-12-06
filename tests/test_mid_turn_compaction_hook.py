@@ -7,10 +7,14 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from mindroom.agent_loop.model_loop import EMPTY_REQUEST, LoopHooks, SendRequest
+from mindroom import run_telemetry
+from mindroom.agent_loop.model_loop import EMPTY_REQUEST, LoopHooks, LoopState, SendRequest
 from mindroom.agent_loop.run import run_agent
+from mindroom.agent_loop.tools import PreparedTools
 from mindroom.ai_policy import agent_ai_policy_scope
-from mindroom.config.models import CompactionConfig, ModelConfig
+from mindroom.ai_run_metadata import with_prior_usage
+from mindroom.config.models import CompactionConfig, ModelConfig, ModelPricing
+from mindroom.delegation.cost import SubagentCost, receive_subagent_cost, receiving_subagent_cost
 from mindroom.history import mid_turn_compaction
 from mindroom.history.context_gauge import context_gauge
 from mindroom.history.conversation_text import own_thread_message
@@ -21,20 +25,23 @@ from mindroom.history.summary_message import is_compaction_summary
 from mindroom.history.types import HistoryScope, ResolvedReplayPlan
 from mindroom.hooks.enrichment import runtime_enrichment_message
 from mindroom.llm.errors import ModelSafeguardRefusal
-from mindroom.llm.messages import Message
+from mindroom.llm.messages import CONTEXT_GAUGE_KEY, Message, is_context_gauge_message
 from mindroom.llm.provider import DeferredTools, ModelRequest, NativeCompactionReplay, TurnCompleted
-from mindroom.llm.usage import MessageMetrics
+from mindroom.llm.runs import RunRecord, TeamRunRecord
+from mindroom.llm.usage import MessageMetrics, ProviderCall, RunMetrics, TokenCounts
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.providers import registry as provider_registry
-from mindroom.providers.openai.responses_wire import ResponsesWire, _responses_replay, responses_request_kwargs
+from mindroom.providers.identity import model_identity
+from mindroom.providers.openai.responses_wire import ResponsesWire, request_replay, responses_request_kwargs
 from mindroom.providers.openai.settings import ResponsesSettings
 from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.run_storage import RunStorage
+from mindroom.run_telemetry import project_run_telemetry
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.tool_system.runtime_context import live_config_context
 from tests.agent_loop.helpers import collect, context, spec, toolkit
 from tests.conftest import install_model_providers
-from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
+from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call, usage
 from tests.fakes.summary_model import summary_model
 from tests.history_helpers import (
     BIG_TOOL,
@@ -50,7 +57,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator
     from pathlib import Path
 
-    from mindroom.agent_loop.model_loop import BeforeRequestHook, LoopState, RequestDecision
+    from mindroom.agent_loop.model_loop import BeforeRequestHook, RequestDecision
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.history.summarizer import Summarizer, SummaryModel
@@ -79,14 +86,7 @@ async def test_a_text_fallback_on_a_native_route_stops_asking_the_provider_to_co
     On the Responses wire that means no ``context_management`` and the route's own storage setting again; a failed
     fallback changes nothing, so the provider keeps compacting.
     """
-    config, runtime_paths = _make_config(
-        tmp_path,
-        defaults_compaction=CompactionConfig(model="summary", reserve_tokens=500),
-        models={
-            "default": ModelConfig(provider="openai", id="test-model", context_window=4000),
-            "summary": ModelConfig(provider="openai", id="summary-model", context_window=100_000),
-        },
-    )
+    config, runtime_paths = _small_window_config(tmp_path)
 
     install_model_providers(monkeypatch, {"summary": summary_model()})
 
@@ -98,19 +98,7 @@ async def test_a_text_fallback_on_a_native_route_stops_asking_the_provider_to_co
 
     monkeypatch.setattr(mid_turn_compaction, "summarize_runs", summarize)
     model = ScriptedModel([calls(tool_call("probe", "call_1")), answer("done")])
-    hook = mid_turn_compaction_hook(
-        config=config,
-        runtime_paths=runtime_paths,
-        scope=TEST_AGENT_SCOPE,
-        model_name="default",
-        model=model,
-        history_settings=config.resolve_scope("test_agent").history_settings,
-        storage=None,
-        replay_plan=None,
-        prompt_id=None,
-        lifecycle=None,
-        turn_recorder=None,
-    )
+    hook = _run_local_hook(config, runtime_paths, model)
 
     _, record = await collect(
         run_agent(
@@ -158,19 +146,7 @@ async def test_a_later_loop_of_the_run_sizes_and_falls_back_by_its_own_request_s
     model = ScriptedModel(
         [calls(tool_call("probe", "call_1")), answer("paused"), calls(tool_call("probe", "call_2")), answer("done")],
     )
-    hook = mid_turn_compaction_hook(
-        config=config,
-        runtime_paths=runtime_paths,
-        scope=TEST_AGENT_SCOPE,
-        model_name="default",
-        model=model,
-        history_settings=config.resolve_scope("test_agent").history_settings,
-        storage=None,
-        replay_plan=None,
-        prompt_id=None,
-        lifecycle=None,
-        turn_recorder=None,
-    )
+    hook = _run_local_hook(config, runtime_paths, model)
 
     for prompt in ("Do the task", "Continue the task"):
         await collect(
@@ -216,12 +192,12 @@ def _run_local_hook(
     runtime_paths: RuntimePaths,
     model: ModelProvider,
     *,
-    compact_context_available: bool = False,
+    scope: HistoryScope = TEST_AGENT_SCOPE,
 ) -> BeforeRequestHook:
     return mid_turn_compaction_hook(
         config=config,
         runtime_paths=runtime_paths,
-        scope=TEST_AGENT_SCOPE,
+        scope=scope,
         model_name="default",
         model=model,
         history_settings=config.resolve_scope("test_agent").history_settings,
@@ -230,7 +206,6 @@ def _run_local_hook(
         prompt_id=None,
         lifecycle=None,
         turn_recorder=None,
-        compact_context_available=compact_context_available,
     )
 
 
@@ -476,11 +451,11 @@ def test_mid_turn_reload_preserves_unknown_reply_window(tmp_path: Path) -> None:
     reloaded.models["summary"].context_window = 16_000
 
     with live_config_context(lambda: reloaded):
-        policy = compaction.resolve_live_policy()
+        inputs, policy = compaction.resolve_live()
 
     assert policy is not None
     assert policy.config is reloaded
-    plan = policy.inputs.execution_plan
+    plan = inputs.execution_plan
     assert plan.active_context_window is None
     assert plan.replay_window_tokens == 32_000
     assert plan.limit_tokens == plan.fit_limit_tokens == 31_500
@@ -509,7 +484,7 @@ async def test_gauge_rearms_only_when_a_responses_checkpoint_replaces_the_old_no
     model = ScriptedModel([first_turn, answer("done")])
 
     def size(_self: RequestSizer, _request: ModelRequest, **_kwargs: object) -> RequestSize:
-        return RequestSize(24_000, reported=False)
+        return RequestSize(12_000, reported=False)
 
     monkeypatch.setattr(RequestSizer, "size", size)
     _, record = await collect(
@@ -517,7 +492,7 @@ async def test_gauge_rearms_only_when_a_responses_checkpoint_replaces_the_old_no
             spec(model, toolkit(probe)),
             [Message(role="user", content="Do the task")],
             ctx=context(),
-            hooks=LoopHooks(before_request=(_run_local_hook(config, paths, model, compact_context_available=True),)),
+            hooks=LoopHooks(before_request=(_run_local_hook(config, paths, model),)),
             request_template=ModelRequest(
                 messages=(),
                 native_compaction=native,
@@ -530,16 +505,10 @@ async def test_gauge_rearms_only_when_a_responses_checkpoint_replaces_the_old_no
     assert record.content == "done"
     first, second = model.requests
     old = first.messages[-1]
-    assert 'key="context_budget"' in old.get_content_string()
+    assert is_context_gauge_message(old)
     assert second.messages[: len(first.messages)] == first.messages
-    replay = _responses_replay(
-        second.messages,
-        store=False,
-        portable_replay=True,
-        native_compaction=second.native_compaction,
-        strip_encrypted=second.strip_encrypted_replay,
-    )
-    [active] = [message for message in replay.history if 'key="context_budget"' in message.get_content_string()]
+    replay = request_replay(_RESPONSES_WIRE, second)
+    [active] = [message for message in replay.history if is_context_gauge_message(message)]
     assert (active.id != old.id) == (checkpoint == "active")
 
 
@@ -550,7 +519,7 @@ def test_omitted_gauge_suppresses_a_new_notice_only_after_the_active_native_chec
     notice_after: bool,
 ) -> None:
     """Loaded messages only count after the checkpoint the request actually replays."""
-    old = runtime_enrichment_message(key="context_budget", text="Prior gauge", event="notice")
+    old = runtime_enrichment_message(key=CONTEXT_GAUGE_KEY, text="Prior gauge", event="notice")
     checkpoint = Message(role="assistant", content="Checkpoint answer")
     record_native_checkpoint(checkpoint, [{"type": "compaction", "encrypted_content": "state"}], _NATIVE)
     stored = [checkpoint, old] if notice_after else [old, checkpoint]
@@ -571,6 +540,214 @@ def test_omitted_gauge_suppresses_a_new_notice_only_after_the_active_native_chec
         session=session,
     )
     assert (notice is not None) == (active and not notice_after)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reported", [True, False], ids=["anchor", "no-anchor"])
+async def test_auto_disabled_meter_requires_an_anchor_and_reports_the_budget_counter(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    reported: bool,
+) -> None:
+    """Only the fourth request tries anchoring; if it can, the meter shows the tool admission counter."""
+    config, paths = _make_config(tmp_path, defaults_compaction=CompactionConfig(enabled=False))
+    configured = config.models["default"]
+    configured.pricing = ModelPricing(input=10, output=0)
+    metrics = usage(1000, 1) if reported else None
+    turns = [calls(tool_call("probe", f"call-{i}"), metrics=metrics) for i in range(3)]
+    model = ScriptedModel([*turns, answer("done")], identity=model_identity(configured))
+    sized_steps = []
+    size_from_anchor = RequestSizer.size_from_anchor
+
+    def anchor(sizer: RequestSizer, request: ModelRequest) -> RequestSize | None:
+        sized_steps.append(sum(m.role == "assistant" for m in request.messages) + 1)
+        return size_from_anchor(sizer, request)
+
+    def full_size(*_args: object) -> RequestSize:
+        pytest.fail("disabled compaction cannot size the whole request")
+
+    async def seed_telemetry(state: LoopState) -> RequestDecision:
+        if state.request_index == 3:
+            # The three recorded entries include one uncounted refusal; four nested calls count too.
+            state.record.uncounted_tool_calls = 1
+            state.record.nested_tool_calls = 4
+        started = state.started_monotonic
+        assert started is not None
+        monkeypatch.setattr(run_telemetry, "monotonic", lambda: started + 2)
+        return SendRequest()
+
+    monkeypatch.setattr(RequestSizer, "size", full_size)
+    monkeypatch.setattr(RequestSizer, "size_from_anchor", anchor)
+    await collect(
+        run_agent(
+            spec(model, toolkit(probe), max_tool_calls_per_turn=10),
+            [Message(role="user", content="Do the task")],
+            ctx=context(),
+            hooks=LoopHooks(before_request=(seed_telemetry, _run_local_hook(config, paths, model))),
+            persist=None,
+            request_template=EMPTY_REQUEST,
+            metadata=with_prior_usage(None, {"previous-model": RunMetrics(duration=600.0)}),
+        ),
+    )
+
+    assert sized_steps == [4]
+    final = model.requests[-1].messages
+    assert final[: len(model.requests[-2].messages)] == model.requests[-2].messages
+    assert is_context_gauge_message(final[-1]) == reported
+    if not reported:
+        assert final[-1].role == "tool"
+        return
+    text = final[-1].get_content_string()
+    assert "[meter] ctx " in text
+    assert " | step 4, 6/10 tools | 10m | $0.03" in text
+    assert "(lim " not in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("leader", [True, False], ids=["leader", "member"])
+async def test_meter_spend_follows_the_run_scope(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    leader: bool,
+) -> None:
+    """Leader spend includes member usage and live receipts; a member sees only its own spend."""
+    config, paths = _make_config(tmp_path, defaults_compaction=CompactionConfig(threshold_tokens=20_000))
+    configured = config.models["default"]
+    configured.pricing = ModelPricing(input=10, output=0)
+    model = ScriptedModel([], identity=model_identity(configured))
+    member_tokens = TokenCounts(input_tokens=9000)
+    member = RunRecord(
+        run_id="member",
+        metrics=RunMetrics(tokens=member_tokens),
+        provider_calls=[
+            ProviderCall(
+                provider_attempt_id="member-call",
+                provider=model.identity.provider,
+                model_id=model.identity.id,
+                started_at=0,
+                duration_ms=1,
+                outcome="completed",
+                tokens=member_tokens,
+            ),
+        ],
+    )
+    team = TeamRunRecord(
+        run_id="team",
+        team_id="team",
+        model=model.identity.id,
+        model_provider=model.identity.provider,
+        metrics=RunMetrics(tokens=TokenCounts(input_tokens=1000)),
+        ended_member_runs=[member],
+    )
+    team_scope = HistoryScope(kind="team", scope_id="team")
+    state = LoopState(
+        messages=[Message(role="user", content="Continue")],
+        offered=PreparedTools(functions={}),
+        tools=(),
+        run=replace(context(), history_scope=team_scope),
+        record=team if leader else member,
+        request_index=0,
+        request_template=EMPTY_REQUEST,
+    )
+    monkeypatch.setattr(RequestSizer, "size", lambda *_args: RequestSize(12_000, reported=False))
+    hook = _run_local_hook(config, paths, model, scope=team_scope if leader else TEST_AGENT_SCOPE)
+    with receiving_subagent_cost(SubagentCost()):
+        receive_subagent_cost("known", 0.05)
+        receive_subagent_cost("unpriced", None)
+        await hook(state)
+        text = state.messages[-1].get_content_string()
+        if not leader:
+            assert " | $0.09\n" in text
+            assert "$0.05" not in text
+            return
+        terminal = project_run_telemetry(
+            team,
+            config,
+            model_name="default",
+            budget_fallback_from=None,
+            include_subagents=True,
+        )
+    assert " | $0.10 (+$0.05+ sub)" in text
+    assert terminal.cost_usd is not None
+    assert f"{terminal.cost_usd:.2f}" == "0.10"
+    assert terminal.cost_unknown
+    assert [call.provider_attempt_id for call in terminal.provider_calls] == ["member-call"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tokens", [9000, 9499], ids=["fits", "no-headroom"])
+async def test_anchor_only_meter_uses_the_reload_plan_when_the_summary_model_disappears(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tokens: int,
+) -> None:
+    """Use the live replay limit but turn-start prices when reload removes the summary model."""
+    pinned_config, paths = _make_config(
+        tmp_path,
+        defaults_compaction=CompactionConfig(model="summary", reserve_tokens=500),
+        models={
+            "default": ModelConfig(
+                provider="openai",
+                id="reply",
+                context_window=48_000,
+                pricing=ModelPricing(input=10, output=0),
+            ),
+            "summary": ModelConfig(provider="openai", id="summary", context_window=48_000),
+        },
+    )
+    reloaded = pinned_config.model_copy(deep=True)
+    del reloaded.models["summary"]
+    assert reloaded.defaults.compaction is not None
+    reloaded.defaults.compaction.replay_window_tokens = 10_000
+    reloaded.models["default"].pricing = ModelPricing(input=20, output=0)
+    current = pinned_config
+
+    def reload_config() -> str:
+        nonlocal current
+        current = reloaded
+        return "Reloaded."
+
+    metrics = usage(1000, 1)
+    model = ScriptedModel(
+        [
+            calls(tool_call("probe", "one"), metrics=metrics),
+            calls(tool_call("probe", "two"), metrics=metrics),
+            calls(tool_call("reload_config", "reload"), metrics=metrics),
+            answer("done"),
+        ],
+        identity=model_identity(pinned_config.models["default"]),
+    )
+    size_from_anchor = RequestSizer.size_from_anchor
+
+    def anchor(sizer: RequestSizer, request: ModelRequest) -> RequestSize:
+        size = size_from_anchor(sizer, request)
+        assert size is not None
+        return replace(size, tokens=tokens)
+
+    monkeypatch.setattr(RequestSizer, "size_from_anchor", anchor)
+    with live_config_context(lambda: current):
+        _, record = await collect(
+            run_agent(
+                spec(model, toolkit(probe, reload_config)),
+                [Message(role="user", content="Try it.")],
+                ctx=context(),
+                hooks=LoopHooks(before_request=(_run_local_hook(pinned_config, paths, model),)),
+                persist=None,
+                request_template=EMPTY_REQUEST,
+            ),
+        )
+    tail = model.requests[-1].messages[-1]
+    if tokens == 9000:
+        assert is_context_gauge_message(tail)
+        assert "[meter] ctx 9k/9.5k 95%" in tail.get_content_string()
+        terminal = project_run_telemetry(record, config=pinned_config, model_name="default", budget_fallback_from=None)
+        assert terminal.cost_usd is not None
+        assert f"{terminal.cost_usd:.2f}" == "0.03"
+        assert f" | ${terminal.cost_usd:.2f}\n" in tail.get_content_string()
+    else:
+        assert tail.role == "tool"
 
 
 def spaced() -> str:

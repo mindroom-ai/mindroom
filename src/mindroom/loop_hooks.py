@@ -140,12 +140,6 @@ def offered_tool_output_version(spec: AgentSpec) -> int:
     )
 
 
-def _offers_compact_context(spec: AgentSpec) -> bool:
-    # The build indexes eager and deferred functions before the wire removes the deferred definitions.
-    function = spec.model_functions.get("compact_context")
-    return function is not None and function.registered_toolkit == "compact_context"
-
-
 def agent_loop_hooks(
     build: AgentBuild,
     turn: HookTurn,
@@ -172,11 +166,8 @@ def agent_loop_hooks(
         scope=HistoryScope(kind="agent", scope_id=agent_name),
         history_settings=build.history_settings,
         deferred_tools=build.request_template.deferred_tools,
-        compact_context_available=(
-            build.surface.worker_sandbox is None and "compact_context" in build.surface.toolkit_names
-            if build.surface.mode == "minimal"
-            else _offers_compact_context(build.spec)
-        ),
+        # PreparedAgentToolCatalog counts Bash and inner CLI calls, unlike record.counted_tool_calls.
+        show_tool_limit=build.surface.mode != "minimal",
         tool_middleware=agent_tool_middleware(build),
         tool_hook_registry=build.tool_hook_registry,
         participation=participation,
@@ -225,7 +216,6 @@ def leader_loop_hooks(built: BuiltTeam, turn: HookTurn) -> LoopHooks:
         scope=HistoryScope(kind="team", scope_id=built.spec.leader.id),
         history_settings=built.history_settings,
         deferred_tools=DeferredTools(),
-        compact_context_available=_offers_compact_context(built.spec.leader),
         tool_middleware=built.leader_middleware,
         tool_hook_registry=built.tool_hook_registry,
         # Hook filters name the configured team, not the channel-specific routing identity.
@@ -262,7 +252,7 @@ def _loop_hooks(
     scope: HistoryScope,
     history_settings: ResolvedHistorySettings,
     deferred_tools: DeferredTools,
-    compact_context_available: bool = False,
+    show_tool_limit: bool = True,
     tool_middleware: tuple[ToolMiddleware, ...],
     participation: ParticipationGate | None,
     job_definitions: JobActor | None,
@@ -336,7 +326,7 @@ def _loop_hooks(
             allow_tool_output_pruning=turn.allow_tool_output_pruning,
             pruned_tool_output_version=turn.pruned_tool_output_version,
             on_handoff_folded=clear_turn_start_job_notes,
-            compact_context_available=compact_context_available,
+            show_tool_limit=show_tool_limit,
         ),
     )
     checkpoint = checkpoint_hooks(turn.storage, on_saved=acknowledge_saved_run) if turn.checkpoints else None

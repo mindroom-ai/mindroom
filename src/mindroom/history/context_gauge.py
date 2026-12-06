@@ -1,28 +1,52 @@
-"""Append a point-in-time context budget notice once per compaction cycle."""
+"""Append a point-in-time context and usage meter without rewriting a request's prefix."""
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import re
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Literal
 
 from mindroom.history.replay import scope_visible_runs
 from mindroom.history.summary_message import is_compaction_summary, is_scope_summary
 from mindroom.hooks.enrichment import runtime_enrichment_message
-from mindroom.llm.messages import is_media_follow_up
-from mindroom.native_compaction import checkpoint_items, native_replay
+from mindroom.llm.messages import CONTEXT_GAUGE_KEY, is_context_gauge_message, is_media_follow_up
+from mindroom.llm.prompt_cache import PromptCacheStatus
+from mindroom.native_compaction import native_replay
 from mindroom.token_counting.counts import count
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable
 
     from mindroom.history.request_size import RequestSize
     from mindroom.llm.messages import Message
-    from mindroom.llm.prompt_cache import PromptCacheState
     from mindroom.llm.provider import ModelProvider, ModelRequest
     from mindroom.session_storage.types import ConversationSession
 
-__all__ = ["context_gauge"]
+__all__ = [
+    "ContextMeterTelemetry",
+    "context_gauge",
+    "should_emit_periodic_meter",
+]
 
-_GAUGE_KEY = "context_budget"
+_Tier = Literal[0, 50, 80]
+_PERIODIC_ANSWER_INTERVAL = 3
+_METER_PREFIX = "[meter] "
+_CROSSING_LINE = re.compile(rf"^{re.escape(_METER_PREFIX)}ctx \S+ (\d+)% \((?:lim [^)]+|[58]0%\+)\)", re.MULTILINE)
+
+
+@dataclass(frozen=True, slots=True)
+class ContextMeterTelemetry:
+    """Live turn counters for the next request, separate from context sizing."""
+
+    step: int = 1
+    max_steps: int | None = None
+    tool_calls: int = 0
+    max_tool_calls: int | None = None
+    elapsed_seconds: float | None = None
+    cost_usd: float | None = None
+    cost_partial: bool = False
+    subagents_usd: float | None = None
+    subagents_partial: bool = False
 
 
 def context_gauge(
@@ -30,81 +54,212 @@ def context_gauge(
     request_size: RequestSize,
     model: ModelProvider,
     *,
-    warn_trigger: int,
-    fold_trigger: int,
+    warn_trigger: int | None,
+    fold_trigger: int | None,
     limit: int | None,
     session: ConversationSession | None,
+    telemetry: Callable[[], ContextMeterTelemetry] = ContextMeterTelemetry,
+    staged_input: bool = False,
 ) -> Message | None:
-    """Return an append-only notice once the effective replay crosses halfway, if the notice fits."""
-    tokens = request_size.tokens
-    if limit is None or warn_trigger <= 0 or tokens * 2 < warn_trigger:
+    """Return an append-only notice on a new threshold or after three more answers, if it fits."""
+    if not _can_append(request, model, staged_input=staged_input):
         return None
-    messages = request.messages
-    # An image follow-up can be part of the result batch, not the start of a user turn.
-    if (
-        model.capabilities.strict_tool_continuation
-        and messages
-        and (messages[-1].role == "tool" or is_media_follow_up(messages[-1]))
-    ):
+    periodic_due, seen, boundary = _meter_history(request, model)
+    tier = _tier(request_size.tokens * 100 // warn_trigger) if warn_trigger is not None and warn_trigger > 0 else 0
+    new_tier = tier if tier > seen and tier > _stored_tier(session, boundary) else 0
+    if not new_tier and not periodic_due:
         return None
-    checkpoint = None
-    if (native := request.native_compaction) is not None and not request.strip_encrypted_replay:
-        replay = native_replay(messages, native.route, reset_scope=model.capabilities.replay_reset_scope)
-        if replay.boundary >= 0 and checkpoint_items(candidate := messages[replay.boundary], replay.route):
-            checkpoint = candidate
-        messages = replay.messages
-    if _has_context_gauge_since_summary(messages, session, checkpoint=checkpoint):
+    ceiling = _append_ceiling(request, model, fold_trigger if fold_trigger is not None else limit)
+    if ceiling is not None and request_size.tokens >= ceiling:
         return None
-    level = "the" if tokens >= warn_trigger else "half of the"
-    text = (
-        f"Context reached {level} auto-compaction trigger (~{tokens:,} / {warn_trigger:,} tokens; "
-        f"limit {limit:,}; prompt cache was {_cache_label(request_size.cache)} here). "
-        "Call compact_context(focus=...) at a natural subtask boundary or before a long wait "
-        "if older detail is no longer needed."
+    snapshot = telemetry()
+    if not new_tier and snapshot.step == 1:
+        return None
+
+    parts = (
+        _context_part(request_size, warn_trigger, limit, new_tier),
+        _cache_part(request, request_size),
+        _step_part(snapshot),
+        _elapsed_part(snapshot.elapsed_seconds),
+        _spend_part(snapshot),
     )
-    notice = runtime_enrichment_message(key=_GAUGE_KEY, text=text, event="notice")
-    if tokens + count(model.token_counter, notice.get_content_string(), upper_bound=True) > fold_trigger:
+    text = _METER_PREFIX + " | ".join(filter(None, parts))
+    notice = runtime_enrichment_message(key=CONTEXT_GAUGE_KEY, text=text, event="notice")
+    if (
+        ceiling is not None
+        and request_size.tokens + count(model.token_counter, notice.get_content_string(), upper_bound=True) > ceiling
+    ):
         return None
     return notice
 
 
-def _has_context_gauge_since_summary(
-    messages: Sequence[Message],
-    session: ConversationSession | None,
-    *,
-    checkpoint: Message | None,
-) -> bool:
-    boundary = checkpoint
+def _append_ceiling(request: ModelRequest, model: ModelProvider, ceiling: int | None) -> int | None:
+    native = request.native_compaction
+    # A notice must not itself trip server-side compaction. Portable thresholds are advisory.
+    if (
+        native is not None
+        and native.threshold is not None
+        and not model.capabilities.native_compaction_client_triggered
+    ):
+        return min(ceiling, native.threshold) if ceiling is not None else native.threshold
+    return ceiling
+
+
+def should_emit_periodic_meter(request: ModelRequest, model: ModelProvider, *, staged_input: bool = False) -> bool:
+    """Check whether a request merits even anchor-only sizing when thresholds are disabled."""
+    return _can_append(request, model, staged_input=staged_input) and _meter_history(request, model)[0]
+
+
+def _can_append(request: ModelRequest, model: ModelProvider, *, staged_input: bool) -> bool:
+    messages = request.messages
+    # Appending a user notice after an assistant would replace Claude's synthetic trailing "continue".
+    if staged_input or not messages or messages[-1].role == "assistant" or is_context_gauge_message(messages[-1]):
+        return False
+    if model.capabilities.strict_tool_continuation:
+        # A runtime notice can already follow a tool result or its media; it does not open a new user turn.
+        for message in reversed(messages):
+            if message.role == "assistant":
+                break
+            if message.role == "tool" or is_media_follow_up(message):
+                return False
+            if message.role == "user" and not message.is_turn_context and not message.meta.queued_message_notice:
+                break
+    return True
+
+
+def _meter_history(request: ModelRequest, model: ModelProvider) -> tuple[bool, _Tier, Message | None]:
+    messages = request.messages
+    boundary = None
+    if (native := request.native_compaction) is not None and not request.strip_encrypted_replay:
+        replay = native_replay(messages, native.route, reset_scope=model.capabilities.replay_reset_scope)
+        if replay.boundary >= 0 and replay.route is not None:
+            boundary = messages[replay.boundary]
+        messages = replay.messages
+    seen: _Tier = 0
+    answers, metered = 0, False
     for message in reversed(messages):
         if is_compaction_summary(message):
             # The scope summary is rebuilt for each request. The loaded runs already follow that fold.
             boundary = None if is_scope_summary(message) else message
             break
-        if _is_context_gauge(message):
-            return True
+        if is_context_gauge_message(message):
+            metered = True
+            seen = max(seen, _notice_tier(message.get_content_string()))
+        elif not metered and message.role == "assistant" and not message.from_history:
+            answers += 1
+    return answers >= _PERIODIC_ANSWER_INTERVAL, seen, boundary
+
+
+def _stored_tier(session: ConversationSession | None, boundary: Message | None) -> _Tier:
+    seen: _Tier = 0
     if session is None or (boundary is not None and not boundary.from_history):
-        return False
-    # Replay limits can omit the notice entirely. Inspect the loaded scope only for suppression, never for replay.
+        return seen
+    # Replay limits can omit notices entirely. Inspect loaded history only for tier suppression, never cadence.
     for run in reversed(scope_visible_runs(session)):
         for message in reversed(run.messages):
             if is_compaction_summary(message) or (boundary is not None and message.id == boundary.id):
-                return False
-            if _is_context_gauge(message):
-                return True
-    return False
+                return seen
+            if is_context_gauge_message(message):
+                seen = max(seen, _notice_tier(message.get_content_string()))
+    return seen
 
 
-def _is_context_gauge(message: Message) -> bool:
-    return message.meta.runtime_event == "notice" and f'key="{_GAUGE_KEY}"' in message.get_content_string()
+def _notice_tier(text: str) -> _Tier:
+    # LEGACY_COMPAT: Context-budget prose notices written before the factual meter.
+    # Legacy format: prose without the meter prefix; the at-trigger warning starts with ``"Context reached the "``.
+    # Last legacy release: v2026.12.209.
+    # Handling: an at-trigger notice covers both tiers; any other notice without the prefix covers the half tier.
+    # Coverage: tests/test_context_gauge.py::test_threshold_tiers_are_deduplicated_even_behind_a_newer_periodic_meter
+    if "Context reached the " in text:
+        return 80
+    if _METER_PREFIX not in text:
+        return 50
+    return _tier(int(match[1])) if (match := _CROSSING_LINE.search(text)) else 0
 
 
-def _cache_label(cache: PromptCacheState) -> str:
-    if not cache.is_warm or cache.policy is None:
-        return cache.status.value
-    policy = cache.policy
+def _tier(pct: int) -> _Tier:
+    if pct >= 80:
+        return 80
+    return 50 if pct >= 50 else 0
+
+
+def _format_tokens(tokens: int) -> str:
+    if tokens < 1000:
+        return str(tokens)
+    if tokens < 10_000:
+        # Round in hundreds first so a float just below 9.95 still displays as 10k.
+        return f"{round(tokens / 100) / 10:g}k"
+    return f"{round(tokens / 1000)}k"
+
+
+def _context_part(size: RequestSize, trigger: int | None, limit: int | None, new_tier: _Tier) -> str:
+    target = trigger if trigger is not None and trigger > 0 else limit
+    part = f"ctx {'' if size.reported else '~'}{_format_tokens(size.tokens)}"
+    if target is not None and target > 0:
+        # The persisted percentage identifies the crossing's tier. Rounding could turn 79.9% into 80%.
+        pct = size.tokens * 100 // target if new_tier else round(size.tokens * 100 / target)
+        part += f"/{_format_tokens(target)} {pct}%"
+    if new_tier:
+        marker = f"lim {_format_tokens(limit)}" if limit is not None else f"{new_tier}%+"
+        part += f" ({marker})"
+    return part
+
+
+def _cache_part(request: ModelRequest, size: RequestSize) -> str:
+    cache = size.cache
+    if cache.reason == "no_history":
+        return ""
+    part = f"cache {cache.status.value}"
+    anchor = size.anchor_context
+    if (
+        cache.status in (PromptCacheStatus.WARM, PromptCacheStatus.EXPIRING)
+        and anchor is not None
+        and anchor.tokens > 0
+        and anchor.cache_read_tokens is not None
+        and size.anchor_index is not None
+        and not any(message.role == "assistant" for message in request.messages[size.anchor_index + 1 :])
+    ):
+        part += f" {round(anchor.cache_read_input_tokens * 100 / anchor.tokens)}%"
+    if not cache.is_warm or (policy := cache.policy) is None:
+        return part
     if not policy.fixed_ttl:
-        return "warm (elastic; may evict during waits)"
-    # A fixed policy's warm and cold bounds bracket its nominal TTL symmetrically.
+        return part + " elastic"
+    # The warm and cold bounds bracket the fixed policy's nominal TTL.
     seconds = (policy.warm_ttl_seconds + policy.cold_ttl_seconds) / 2
-    ttl = f"{seconds / 60:g}m" if seconds >= 60 else f"{seconds:g}s"
-    return f"warm ({ttl} TTL)"
+    return part + (f" {seconds / 60:g}m" if seconds >= 60 else f" {seconds:g}s")
+
+
+def _step_part(telemetry: ContextMeterTelemetry) -> str:
+    part = f"step {telemetry.step}"
+    if telemetry.max_steps is not None:
+        part += f"/{telemetry.max_steps}"
+    calls = telemetry.tool_calls
+    if telemetry.max_tool_calls is not None:
+        return f"{part}, {calls}/{telemetry.max_tool_calls} tools"
+    return f"{part}, {calls} {'tool' if calls == 1 else 'tools'}" if calls > 0 else part
+
+
+def _elapsed_part(seconds: float | None) -> str:
+    if seconds is None or seconds < 1:
+        return ""
+    if seconds < 60:
+        return f"{int(seconds)}s"
+    if seconds < 600:
+        return f"{seconds / 60:.1f}m"
+    if seconds < 3600:
+        return f"{round(seconds / 60)}m"
+    return f"{seconds / 3600:.1f}h"
+
+
+def _format_usd(value: float, *, partial: bool = False) -> str:
+    precision = 3 if value < 0.01 else 2 if value < 10 else 1
+    return f"${value:.{precision}f}{'+' if partial else ''}"
+
+
+def _spend_part(telemetry: ContextMeterTelemetry) -> str:
+    sub = telemetry.subagents_usd or 0.0
+    sub_label = _format_usd(sub, partial=telemetry.subagents_partial) if sub > 0 else ""
+    if telemetry.cost_usd is None:
+        return f"{sub_label} sub" if sub_label else ""
+    own = _format_usd(telemetry.cost_usd, partial=telemetry.cost_partial)
+    return f"{own} (+{sub_label} sub)" if sub_label else own

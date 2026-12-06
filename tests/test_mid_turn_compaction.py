@@ -24,7 +24,7 @@ from mindroom.ai import ai_response
 from mindroom.approval.receipt import approval_receipt_hook
 from mindroom.approval.receipt_readers import approval_receipt_context
 from mindroom.automations.steps import AUTOMATION_HOOK_PREFIX
-from mindroom.config.models import CompactionConfig, ModelConfig
+from mindroom.config.models import CompactionConfig, ModelConfig, ToolConfigEntry
 from mindroom.constants import (
     HOOK_SOURCE_RUN_METADATA_KEY,
     MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY,
@@ -73,7 +73,7 @@ from mindroom.hooks.types import EVENT_COMPACTION_AFTER, EVENT_COMPACTION_BEFORE
 from mindroom.llm.events import RunFinished
 from mindroom.llm.media import File, Image
 from mindroom.llm.message_meta import EMPTY_META, MessageMeta
-from mindroom.llm.messages import Message, is_consumable_runtime_event
+from mindroom.llm.messages import Message, is_consumable_runtime_event, is_context_gauge_message
 from mindroom.llm.prompt_cache import (
     ELASTIC_PROMPT_CACHE,
     FIXED_5M_PROMPT_CACHE,
@@ -95,6 +95,10 @@ from mindroom.model_usage import message_context_tokens
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.prompts import BACKGROUND_JOBS_FOLLOW_UP_PROMPT
 from mindroom.providers.anthropic.wire import format_claude_messages
+from mindroom.providers.cache_ladder import mark_message_cache_rungs
+from mindroom.providers.gemini.wire import MediaRoute, format_contents
+from mindroom.providers.openai.responses_wire import ResponsesWire, conversation_digest, responses_request_kwargs
+from mindroom.providers.openai.settings import ResponsesSettings
 from mindroom.providers.session_prompt import answer_of, plan_continuation
 from mindroom.response_turn import TurnSinks
 from mindroom.run_storage import RunStorage
@@ -153,6 +157,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.agent_loop.model_loop import BeforeRequestHook, RequestDecision, TextContinuation
+    from mindroom.agent_modes import AgentMode
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.history.types import CompactionLifecycle
@@ -3065,6 +3070,58 @@ async def test_mid_turn_tier1_prunes_only_stored_results_and_skips_guarded_turns
         assert stored.content == raw
 
 
+def _meter_config(tmp_path: Path, *, enabled: bool = True) -> tuple[Config, RuntimePaths]:
+    config, paths = _config(tmp_path, enabled=enabled, context_window=48_000)
+    assert config.defaults.compaction is not None
+    config.defaults.compaction.threshold_tokens = 20_000
+    config.memory.backend = "none"
+    return config, paths
+
+
+def _calc(call_id: str) -> dict[str, Any]:
+    return tool_call("calculate", call_id, action="add", a=1, b=2)
+
+
+def _size_for_meter(_self: RequestSizer, request: ModelRequest, **_kwargs: object) -> RequestSize:
+    return RequestSize(12_000 if request.messages[-1].role == "tool" else 9_999, reported=False)
+
+
+def _stored_responses_body(request: ModelRequest) -> dict[str, Any]:
+    return responses_request_kwargs(
+        model_id="test-model",
+        request=replace(request, portable_replay=False),
+        settings=ResponsesSettings(),
+        wire=ResponsesWire(route="openai", store=True, explicit_breakpoint=False, default_instructions=""),
+        provider="OpenAI Responses",
+    )
+
+
+async def _assert_meter_wire_prefix(first: ModelRequest, second: ModelRequest, notice: Message) -> None:
+    wire = format_claude_messages(
+        second.messages,
+        append_trailing_user_message=True,
+        earlier_thinking=False,
+        provider="anthropic",
+    )
+    marked = mark_message_cache_rungs(wire.messages, {"type": "ephemeral"}, 2)
+    assert [block["type"] for block in marked[-1]["content"]] == ["tool_result", "text"]
+    assert "cache_control" in marked[-1]["content"][0]
+    assert "cache_control" not in marked[-1]["content"][1]
+
+    response = _stored_responses_body(second)
+    assert response["previous_response_id"] == "resp_first"
+    assert response["input"][-2]["type"] == "function_call_output"
+    assert response["input"][-1]["content"] == notice.content
+
+    route = MediaRoute("Gemini", upload=None)
+    before, _ = await format_contents(first.messages, route, server_tool_parts=False)
+    after, _ = await format_contents(second.messages, route, server_tool_parts=False)
+    assert after[: len(before)] == before
+    [text, result] = after[-1]["parts"]
+    assert text == {"text": notice.content}
+    assert result["function_response"]["id"] == "one"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("surface", "cache", "cache_label"),
@@ -3072,18 +3129,17 @@ async def test_mid_turn_tier1_prunes_only_stored_results_and_skips_guarded_turns
         (
             "standard",
             PromptCacheState(status=PromptCacheStatus.WARM, reason="warm", policy=FIXED_5M_PROMPT_CACHE),
-            "warm (5m TTL)",
+            "warm 5m",
         ),
         (
             "deferred",
             PromptCacheState(status=PromptCacheStatus.WARM, reason="warm", policy=ELASTIC_PROMPT_CACHE),
-            "warm (elastic",
+            "warm elastic",
         ),
-        ("standard", PromptCacheState(status=PromptCacheStatus.COLD, reason="idle_expired"), "cold"),
-        ("absent", PromptCacheState(status=PromptCacheStatus.COLD, reason="idle_expired"), None),
+        ("absent", PromptCacheState(status=PromptCacheStatus.COLD, reason="idle_expired"), "cold"),
         ("auto-disabled", PromptCacheState(status=PromptCacheStatus.COLD, reason="idle_expired"), None),
     ],
-    ids=["fixed-ttl", "deferred-elastic", "cold", "no-tool", "auto-disabled"],
+    ids=["fixed-ttl", "deferred-elastic", "no-tool", "auto-disabled"],
 )
 async def test_context_gauge_is_append_only_and_rearms_after_a_fold(
     tmp_path: Path,
@@ -3093,53 +3149,49 @@ async def test_context_gauge_is_append_only_and_rearms_after_a_fold(
     cache: PromptCacheState,
     cache_label: str | None,
 ) -> None:
-    config, paths = _config(tmp_path, enabled=surface != "auto-disabled", context_window=48_000)
-    assert config.defaults.compaction is not None
-    config.defaults.compaction.threshold_tokens = 20_000
-    config.memory.backend = "none"
-    config.agents["test_agent"].tools = {
-        "standard": ["calculator", "compact_context"],
-        "deferred": ["calculator", {"compact_context": {"defer": True}}],
-        "absent": ["calculator"],
-        "auto-disabled": ["calculator", "compact_context"],
-    }[surface]
-
-    def calc(call_id: str) -> dict[str, Any]:
-        return tool_call("calculate", call_id, action="add", a=1, b=2)
+    config, paths = _meter_config(tmp_path, enabled=surface != "auto-disabled")
+    tools = [ToolConfigEntry(name="calculator")]
+    if surface != "absent":
+        tools.append(ToolConfigEntry(name="compact_context", defer=surface == "deferred"))
+    config.agents["test_agent"].tools = tools
 
     def notices(request: ModelRequest) -> list[Message]:
-        return [
-            m for m in request.messages if m.meta.runtime_event == "notice" and 'key="context_budget"' in str(m.content)
-        ]
+        return [message for message in request.messages if is_context_gauge_message(message)]
+
+    first_turn = calls(_calc("one"))
+    first_answer = first_turn[-1]
+    assert isinstance(first_answer, TurnCompleted)
+
+    async def stamp_response() -> None:
+        first_answer.message.provider_data = {
+            "response_id": "resp_first",
+            "mindroom_conversation_sha256": conversation_digest(model.requests[0].messages),
+        }
 
     async def inspect_prefix() -> None:
         first, second = model.requests
         assert second.messages[: len(first.messages)] == first.messages
-        if cache_label is not None:
-            [notice] = notices(second)
-            assert second.messages[-1] is notice
-            assert second.messages[-2].role == "tool"
-            wire = format_claude_messages(
-                second.messages,
-                append_trailing_user_message=True,
-                earlier_thinking=False,
-                provider="anthropic",
-            )
-            assert [block["type"] for block in wire.messages[-1]["content"]] == ["tool_result", "text"]
+        if cache_label is None:
+            return
+        [notice] = notices(second)
+        assert second.messages[-1] is notice
+        assert second.messages[-2].role == "tool"
+        await _assert_meter_wire_prefix(first, second, notice)
 
     fold_call = (
         tool_call("call_tool", "fold", name="compact_context", arguments={})
         if surface == "deferred"
         else tool_call("compact_context", "fold")
     )
-    turns = [
-        calls(calc("one")),
-        [Await(inspect_prefix), *calls(calc("two"))],
-        calls(calc("never-fold") if surface == "absent" else fold_call),
-        calls(calc("three")),
-        answer("Done"),
-    ]
-    model = ScriptedModel(turns)
+    model = ScriptedModel(
+        [
+            [Await(stamp_response), *first_turn],
+            [Await(inspect_prefix), *calls(_calc("two"))],
+            calls(_calc("never-fold") if surface == "absent" else fold_call),
+            calls(_calc("three")),
+            answer("Done"),
+        ],
+    )
     install_model_providers(monkeypatch, {"default": model})
     sizes_after_tools: list[ModelRequest] = []
 
@@ -3157,20 +3209,71 @@ async def test_context_gauge_is_append_only_and_rearms_after_a_fold(
         result = await ai_response(ctx, paths, config)
     assert result.text.endswith("Done")
     seen = [notices(request) for request in model.requests]
-    if cache_label is None:
+    _assert_gauges_after_fold(seen, summary_calls.inputs, surface, cache_label)
+    if surface == "auto-disabled":
+        assert len(sizes_after_tools) == 1  # Only the requested fold, not the meter, sizes the request.
+
+
+def _assert_gauges_after_fold(
+    seen: list[list[Message]],
+    summaries: Sequence[str],
+    surface: str,
+    cache_label: str | None,
+) -> None:
+    if surface == "auto-disabled":
         assert not any(seen)
-        if surface == "auto-disabled":
-            assert len(sizes_after_tools) == 1  # Only the requested fold, not the gauge, sizes the request.
+        return
+    if surface == "absent":
+        assert [len(messages) for messages in seen] == [0, 1, 1, 1, 2]
+        assert "[meter] ctx ~12k/20k 60% (lim 48k) |" in seen[1][0].get_content_string()
+        assert "[meter] ctx ~12k/20k 60% |" in seen[4][-1].get_content_string()
+        return
+    assert [len(messages) for messages in seen] == [0, 1, 1, 0, 1]
+    assert seen[1][0] == seen[2][0]
+    assert seen[1][0].id != seen[4][0].id
+    for notice in (seen[1][0], seen[4][0]):
+        text = notice.get_content_string()
+        assert f"[meter] ctx ~12k/20k 60% (lim 48k) | cache {cache_label} | step " in text
+    [summary] = summaries
+    assert "context_budget" not in summary
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["minimal", "standard"])
+async def test_meter_matches_the_tool_surface_and_its_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: AgentMode,
+) -> None:
+    config, paths = _meter_config(tmp_path)
+    agent = config.agents["test_agent"]
+    agent.tools = [ToolConfigEntry(name="calculator")]
+    agent.max_tool_calls_per_turn = 6
+
+    async def skip_cli_binding(
+        _build: object,
+        spec: AgentSpec,
+        hooks: LoopHooks,
+        **_kwargs: object,
+    ) -> tuple[AgentSpec, LoopHooks]:
+        return spec, hooks
+
+    monkeypatch.setattr("mindroom.ai.minimal_attempt", skip_cli_binding)
+    model = ScriptedModel([calls(_calc("sum")), answer("Done.")])
+    install_model_providers(monkeypatch, {"default": model})
+
+    monkeypatch.setattr(RequestSizer, "size", _size_for_meter)
+    await ai_response(replace(make_turn_context("test_agent"), agent_mode=mode), paths, config)
+
+    _, metered = model.requests
+    text = metered.messages[-1].get_content_string()
+    [meter_line] = [line for line in text.splitlines() if line.startswith("[meter] ")]
+    segments = meter_line.split(" | ")
+    assert segments[0] == "[meter] ctx ~12k/20k 60% (lim 48k)"
+    if mode == "minimal":
+        assert "step 2, 1 tool" in segments
     else:
-        assert [len(messages) for messages in seen] == [0, 1, 1, 0, 1]
-        assert seen[1][0] == seen[2][0]
-        assert seen[1][0].id != seen[4][0].id
-        for notice in (seen[1][0], seen[4][0]):
-            assert "half of the auto-compaction trigger (~12,000 / 20,000 tokens; limit 47,500" in str(notice.content)
-            assert f"prompt cache was {cache_label}" in str(notice.content)
-            assert "compact_context(focus=...)" in str(notice.content)
-        [summary] = summary_calls.inputs
-        assert "context_budget" not in summary
+        assert "step 2, 1/6 tools" in segments
 
 
 @pytest.mark.asyncio
@@ -3179,11 +3282,8 @@ async def test_gauge_does_not_repeat_when_message_limit_omits_the_old_notice(
     monkeypatch: pytest.MonkeyPatch,
     summary_calls: SummaryCalls,
 ) -> None:
-    config, paths = _config(tmp_path, context_window=48_000)
-    assert config.defaults.compaction is not None
-    config.defaults.compaction.threshold_tokens = 20_000
-    config.memory.backend = "none"
-    config.agents["test_agent"].num_history_messages = 100
+    config, paths = _meter_config(tmp_path)
+    config.agents["test_agent"].num_history_messages = 2
     config.agents["test_agent"].tools = ["compact_context"]
     model = ScriptedModel(
         [
@@ -3209,11 +3309,56 @@ async def test_gauge_does_not_repeat_when_message_limit_omits_the_old_notice(
 
     assert len(summary_calls.inputs) == 1
     gauges = [
-        [message.id for message in request.messages if 'key="context_budget"' in message.get_content_string()]
-        for request in model.requests
+        [message.id for message in request.messages if is_context_gauge_message(message)] for request in model.requests
     ]
-    assert [len(ids) for ids in gauges] == [1, 0, 0, 0, 1]
+    assert [len(ids) for ids in gauges] == [1, 1, 0, 0, 1]
+    assert gauges[0] == gauges[1]
+    assert all("Turn 1" not in message.get_content_string() for message in model.requests[2].messages)
     assert gauges[0] != gauges[-1]
+
+
+@pytest.mark.asyncio
+async def test_gauge_inside_message_limit_replays_in_the_responses_prefix(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config, paths = _meter_config(tmp_path)
+    agent = config.agents["test_agent"]
+    agent.num_history_messages = 50
+    agent.tools = [ToolConfigEntry(name="calculator")]
+    reply = answer("Three.")
+    completed = reply[-1]
+    assert isinstance(completed, TurnCompleted)
+
+    async def store_answer() -> None:
+        completed.message.provider_data = {
+            "response_id": "resp_three",
+            "mindroom_conversation_sha256": conversation_digest(model.requests[-1].messages),
+        }
+
+    model = ScriptedModel(
+        [
+            calls(_calc("calc")),
+            [Await(store_answer), *reply],
+            answer("Done."),
+        ],
+    )
+    install_model_providers(monkeypatch, {"default": model})
+
+    monkeypatch.setattr(RequestSizer, "size", _size_for_meter)
+    turn = make_turn_context("test_agent")
+    await ai_response(replace(turn, prompt="Calculate."), paths, config)
+    await ai_response(replace(turn, prompt="Finish."), paths, config)
+
+    _, metered, followup = model.requests
+    prefix = followup.messages[: len(metered.messages)]
+    assert conversation_digest(prefix) == conversation_digest(metered.messages)
+    assert prefix[-1].id == metered.messages[-1].id
+    assert prefix[-1].from_history
+    assert is_context_gauge_message(prefix[-1])
+    wire = _stored_responses_body(followup)
+    assert wire["previous_response_id"] == "resp_three"
+    assert wire["input"] == [{"role": "user", "content": "Finish."}]
 
 
 @pytest.mark.asyncio
@@ -3221,14 +3366,11 @@ async def test_strict_continuation_gauge_waits_for_user_boundary_and_replays_onc
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    config, paths = _config(tmp_path, context_window=48_000)
-    assert config.defaults.compaction is not None
-    config.defaults.compaction.threshold_tokens = 20_000
-    config.memory.backend = "none"
+    config, paths = _meter_config(tmp_path)
     config.agents["test_agent"].tools = ["calculator", "compact_context"]
     model = ScriptedModel(
         [
-            calls(tool_call("calculate", "sum", action="add", a=1, b=2)),
+            calls(_calc("sum")),
             answer("Three."),
             answer("Still here."),
             answer("Done."),
@@ -3238,7 +3380,7 @@ async def test_strict_continuation_gauge_waits_for_user_boundary_and_replays_onc
     install_model_providers(monkeypatch, {"default": model})
 
     def size(_self: RequestSizer, request: ModelRequest, **_kwargs: object) -> RequestSize:
-        # The first user request has too little headroom; later requests cross half with room to spare.
+        # The first user request has too little headroom; later requests cross 80% with room to spare.
         tokens = 47_499 if request.messages[-1].content == "Calculate" else 24_000
         return RequestSize(tokens, reported=False)
 
@@ -3261,7 +3403,7 @@ async def test_strict_continuation_gauge_waits_for_user_boundary_and_replays_onc
     assert plan_continuation(answer_of(None, tail[0].tool_calls or ()), tail) is not None
     [notice] = [m for m in second_turn.messages if m.meta.runtime_event == "notice"]
     assert second_turn.messages[-1] is notice
-    assert "reached the auto-compaction trigger (~24,000 / 20,000 tokens; limit 47,500" in str(notice.content)
+    assert "[meter] ctx ~24k/20k 120% (lim 48k) | step 1" in notice.get_content_string()
     [replayed] = [m for m in third_turn.messages if m.meta.runtime_event == "notice"]
     assert replayed.id == notice.id
     assert replayed.content == notice.content
@@ -3430,6 +3572,16 @@ async def test_compact_context_in_team_member_compacts_leader_in_team_scope(
     team.config.agents["writer"].tools = ["compact_context"]
     team.config.agents["checker"].tools = []
 
+    assert team.config.defaults.compaction is not None
+    team.config.defaults.compaction.threshold_tokens = 20_000
+    original_size = RequestSizer.size
+
+    def size(sizer: RequestSizer, request: ModelRequest, *, now: float | None = None) -> RequestSize:
+        if "before the next model request in this scope" in request.messages[-1].get_content_string():
+            return RequestSize(12_000, reported=False)
+        return original_size(sizer, request, now=now)
+
+    monkeypatch.setattr(RequestSizer, "size", size)
     notice = Message(
         role="user",
         content="Other threads changed.",
@@ -3455,7 +3607,8 @@ async def test_compact_context_in_team_member_compacts_leader_in_team_scope(
     assert len(summary_calls.inputs) == 1
     writer_requests = team.models["writer-model"].requests
     assert len(writer_requests) == 2
-    assert not any(is_consumable_runtime_event(message) for request in writer_requests for message in request.messages)
+    [meter] = [m for request in writer_requests for m in request.messages if is_consumable_runtime_event(m)]
+    assert "[meter] ctx ~12k/20k 60% (lim 48k) |" in meter.get_content_string()
     assert not any(is_compaction_summary(message) for request in writer_requests for message in request.messages)
     assert any(
         message.role == "tool" and "before the next model request in this scope" in str(message.content)

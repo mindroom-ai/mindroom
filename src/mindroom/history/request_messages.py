@@ -16,7 +16,7 @@ from mindroom.history.run_visibility import replays_in_scope
 from mindroom.history.summary_message import compaction_summary_message, is_scope_summary, summary_follows
 from mindroom.history.tool_pruning import apply_pruned_tool_outputs
 from mindroom.history.types import history_scope_state_from_metadata
-from mindroom.llm.messages import is_continuation_notice, is_queued_notice_message
+from mindroom.llm.messages import is_context_gauge_message, is_continuation_notice, is_queued_notice_message
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
@@ -64,8 +64,8 @@ def scope_history_messages(
     narrow from the configured policy. The run limit applies before the message limit, which counts only messages that
     replay; a tool result whose call the message limit cut off is dropped, since it cannot replay without that call.
     Turn context (``is_turn_context=True``) replays where it was sent, except under a message limit, which counts
-    conversation only. Continuation notices within the window stay without taking a slot, as does the marked stem
-    preceding a scope summary if the window still starts there.
+    conversation only. Continuation notices and context meters from the start of that window onward stay in place
+    without taking a slot, as does the marked stem preceding a scope summary if the window still starts there.
     Each message is a copy marked ``from_history``, so a request never changes a stored run and is never stored again.
     Prompt messages never replay. Tool calls beyond ``max_tool_calls_from_history`` are left out, as is every media
     item except the newest viewed images.
@@ -82,11 +82,13 @@ def scope_history_messages(
         newest = list(dropwhile(lambda index: selected[index].role == "tool", newest))
         keep_stem = num_history_messages > 0 and len(newest) == len(conversation)
         stem = list(takewhile(summary_follows, selected)) if keep_stem else []
-        window = selected[max(len(stem), newest[0]) : newest[-1] + 1] if newest else []
-        selected = [
-            *stem,
-            *(message for message in window if not message.is_turn_context or is_continuation_notice(message)),
-        ]
+        window = selected[max(len(stem), newest[0]) :] if newest else []
+        selected = stem
+        selected.extend(
+            message
+            for message in window
+            if not message.is_turn_context or is_continuation_notice(message) or is_context_gauge_message(message)
+        )
     history = [_history_copy(message) for message in selected]
     if pruned_tool_outputs:
         history = apply_pruned_tool_outputs(history, pruned_tool_outputs)

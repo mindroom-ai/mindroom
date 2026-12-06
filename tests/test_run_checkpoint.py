@@ -51,7 +51,7 @@ from mindroom.history.run_checkpoint import (
 from mindroom.history.storage import new_scope_session, remove_history_of_redacted_events
 from mindroom.history.types import HistoryScope
 from mindroom.hooks.decorators import hook
-from mindroom.hooks.enrichment import continuation_notice_message
+from mindroom.hooks.enrichment import continuation_notice_message, runtime_enrichment_message
 from mindroom.hooks.types import EVENT_TOOL_BEFORE_BATCH
 from mindroom.llm.errors import (
     QUOTA_EXHAUSTED,
@@ -67,7 +67,7 @@ from mindroom.llm.errors import (
 )
 from mindroom.llm.media import VIEWED_IMAGE_ID_PREFIX, Image
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
-from mindroom.llm.messages import Message, is_continuation_notice, is_media_follow_up
+from mindroom.llm.messages import CONTEXT_GAUGE_KEY, Message, is_continuation_notice, is_media_follow_up
 from mindroom.llm.provider import TextDelta, ToolCallReady, TurnCompleted, UsageReported
 from mindroom.llm.request_identity import request_prefixes
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution
@@ -1055,6 +1055,39 @@ def test_a_recovered_run_keeps_the_usage_of_a_cut_off_response(tmp_path: Path) -
     assert cut_off.id not in {message.id for message in recovered.messages}
     requests = run_usage_snapshot(recovered)["requests"]
     assert sum(request["metrics"]["total_tokens"] for request in requests) == 30
+
+
+@pytest.mark.parametrize("extra_context", [False, True], ids=["trailing-meter", "followed-by-context"])
+def test_recovered_run_keeps_its_trailing_meter_in_a_message_window(tmp_path: Path, *, extra_context: bool) -> None:
+    """Replay a dispatched meter after recovery, but not ordinary trailing turn context."""
+    store = _store(_config(tmp_path))
+    session = new_scope_session(session_id=_SESSION, scope=_SCOPE)
+    run = _stored_attempt("cancelled", RunStatus.cancelled)
+    meter = runtime_enrichment_message(key=CONTEXT_GAUGE_KEY, text="[meter] ctx ~1k/2k 50% | step 2", event="notice")
+    run.messages.append(meter)
+    expected_ids = [message.id for message in run.messages]
+    if extra_context:
+        run.messages.append(runtime_enrichment_message(key="memory", text="Transient detail.", event="notice"))
+    store.save_run(session, run, record_usage=True)
+
+    checkpoint = store.get_run(run.run_id)
+    assert checkpoint is not None
+    assert recover_interrupted_run(store, session, checkpoint)
+    recovered = store.get_run(run.run_id)
+    assert recovered is not None
+    assert is_recovered_run(recovered)
+    assert [message.id for message in recovered.messages] == [message.id for message in run.messages]
+
+    history = scope_history_messages(
+        [recovered],
+        scope=_SCOPE,
+        num_history_runs=None,
+        num_history_messages=50,
+        max_tool_calls_from_history=None,
+    )
+    assert [message.id for message in history] == expected_ids
+    assert history[-2].role == "tool"
+    assert history[-1].from_history
 
 
 def _hanging(reached: asyncio.Event) -> Await:
