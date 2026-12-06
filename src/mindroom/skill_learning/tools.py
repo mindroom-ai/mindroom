@@ -215,14 +215,10 @@ class SkillTools:
         if entry.directory is None:
             assert self.configured is not None
             result = await asyncio.to_thread(self.configured.skill, entry.name, relative_path)
-            payload = json.loads(result) if isinstance(result, str) else result
+            payload: dict[str, object] = json.loads(result) if isinstance(result, str) else result
             if isinstance(error := payload.get("error"), str):
                 raise SkillEditError(error)
-            if (
-                relative_path != SKILL_FILENAME
-                and isinstance(content := payload.get("content"), str)
-                and len(content) > MAX_SKILL_FILE_CHARS
-            ):
+            if isinstance(content := payload.get("content"), str) and len(content) > MAX_SKILL_FILE_CHARS:
                 msg = f"{relative_path} is too large to load inline during skill review ({MAX_SKILL_FILE_CHARS} chars max)."
                 raise SkillEditError(msg)
             return {**payload, "owner": entry.owner}
@@ -231,7 +227,7 @@ class SkillTools:
             msg = f"{relative_path} does not exist in {entry.name!r}."
             raise SkillEditError(msg)
         self._reads[entry.directory, relative_path] = loaded
-        payload: dict[str, object] = {
+        payload = {
             "skill_name": entry.name,
             "owner": "learner" if loaded.learned else "user",
             "content": loaded.content,

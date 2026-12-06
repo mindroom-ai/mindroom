@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock, patch
@@ -24,6 +25,7 @@ from mindroom.prompts import (
     SKILLS_TOOL_USAGE_PROMPT,
     WORKSPACE_SKILL_AUTHORING_PROMPT,
 )
+from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call
 from mindroom.tool_system.output_files import tool_workdir
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry
@@ -674,6 +676,50 @@ def test_minimal_mode_deferred_worker_routed_shell_placement(
     assert "- File access for path tools:" not in local_role
     assert "by file_access" not in local_role
     assert "- Not confined to the agent workspace (only a worker isolates them): `shell`." in local_role
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("worker_tool", "defer_shell", "hide_shell", "expected_in_worker"),
+    [
+        pytest.param("filesystem", False, True, True, id="hidden-local-shell"),
+        pytest.param("shell", True, True, False, id="hidden-deferred-worker-shell"),
+        pytest.param("filesystem", True, False, False, id="discoverable-local-shell"),
+    ],
+)
+async def test_skill_paths_follow_the_shell_only_if_it_is_offered(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    worker_tool: str,
+    *,
+    defer_shell: bool,
+    hide_shell: bool,
+    expected_in_worker: bool,
+) -> None:
+    """Skill paths suit the available tools, including a shell discovered through tool search."""
+    skill_dir = _write_skill(_runtime_paths(tmp_path), "release-check")
+    build, _ = _build(
+        tmp_path,
+        monkeypatch,
+        agent_cfg={"tools": [{"shell": {"defer": defer_shell}}, "filesystem"], "worker_tools": [worker_tool]},
+        defaults={"allow_shell_without_worker": True},
+        process_env={"MINDROOM_WORKER_BACKEND": "kubernetes", "MINDROOM_SANDBOX_PROXY_TOKEN": "test-token"},
+        approval_matches=("run_shell_command",) if hide_shell else (),
+        supports_native_tool_approval=False,
+    )
+
+    assert ("run_shell_command" in build.spec.functions) is not hide_shell
+    assert ("run_shell_command" in build.request_template.deferred_tools.names) is (defer_shell and not hide_shell)
+    result = await execute_tool_call(
+        build.spec.functions["skill"],
+        {"name": "release-check"},
+        ToolCallContext(run_id="run", session_id="session", user_id="@alice:localhost", call_id="call-1"),
+        middleware=build.tool_policy,
+    )
+    assert not result.is_error
+    assert json.loads(str(result.content))["directory"] == (
+        "skills/release-check" if expected_in_worker else skill_dir.as_posix()
+    )
 
 
 def test_skills_deduplication_diagnostics_overrides_and_cache_stability(

@@ -2903,6 +2903,38 @@ async def test_review_caps_inline_configured_support_files(tmp_path: Path, monke
 
 
 @pytest.mark.asyncio
+async def test_review_caps_configured_skill_instructions_but_chat_can_read_them(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An operator's oversized SKILL.md is refused in a review, not in an ordinary skill call."""
+    config, paths = _learner(tmp_path)
+    config.agents["mind"].skills = ["handwritten"]
+    installed = tmp_path / "installed"
+    content = HANDWRITTEN.removesuffix("Body\n").ljust(library.MAX_SKILL_FILE_CHARS + 1, "é")
+    _write_skill(installed, "handwritten", content)
+    monkeypatch.setattr(skills_module, "default_skill_roots", lambda _plugin_skill_roots: [installed])
+    root = _skills_root(config, paths)
+    catalog = load_skill_catalog(config, paths, "mind", root)
+    assert catalog.skills is not None
+    tools = SkillTools(
+        root,
+        catalog.entries,
+        catalog.reserved_names,
+        progress=ReviewProgress(),
+        configured=catalog.skills,
+    )
+
+    ordinary = catalog.skills.skill("handwritten")
+    assert isinstance(ordinary, str)
+    assert json.loads(ordinary)["content"] == content
+    refusal = json.loads(await tools.skill("handwritten"))
+    assert refusal["success"] is False
+    assert "SKILL.md is too large to load inline during skill review" in refusal["error"]
+    assert "content" not in refusal
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("allowlisted", [False, True])
 async def test_chat_skill_create_reserves_only_the_agents_configured_skills(tmp_path: Path, allowlisted: bool) -> None:
     """An unconfigured bundled skill does not reserve the workspace's name."""
