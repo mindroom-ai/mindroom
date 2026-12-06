@@ -1,9 +1,8 @@
 """Daily room-scoped snapshots of thread-tag usage for cache-stable prompts.
 
-The `thread_tags` tool description embeds the most-used short tags for the
-current room so agents converge on a shared vocabulary without leaking tag
-names between rooms. The ranked list is rebuilt at most once per day at local
-midnight instead of on every tag change.
+Automatic enrichment can use a ranked list of the room's short tags, after
+verifying its current history policy. The list is rebuilt at most once per
+day at local midnight instead of on every tag change.
 """
 
 from __future__ import annotations
@@ -37,15 +36,13 @@ if TYPE_CHECKING:
 
 __all__ = [
     "claim_vocabulary_check",
-    "format_tag_vocabulary_for_description",
     "format_tag_vocabulary_with_counts",
-    "load_tag_vocabulary_snapshot",
     "maybe_rebuild_tag_vocabulary",
 ]
 
 logger = get_logger(__name__)
 
-_VOCABULARY_DESCRIPTION_TAG_LIMIT = 20
+_VOCABULARY_TAG_LIMIT = 20
 _REBUILD_BOUNDARY_HOUR = 0
 _VOCABULARY_DIRECTORY = "thread_tag_vocabulary"
 # Earlier snapshots did not check history visibility and must not be offered after an upgrade.
@@ -160,7 +157,7 @@ def _parse_snapshot_payload(payload: object, *, room_id: str) -> _TagVocabularyS
     return _TagVocabularySnapshot(built_at=built_at, tags=tuple(usages))
 
 
-def load_tag_vocabulary_snapshot(
+def _load_tag_vocabulary_snapshot(
     runtime_paths: RuntimePaths,
     room_id: str,
 ) -> _TagVocabularySnapshot | None:
@@ -287,7 +284,7 @@ def _ranked_tag_usage(usage: Counter[str]) -> tuple[_TagUsage, ...]:
         ),
         key=lambda item: (-item[1], item[0]),
     )
-    return tuple(_TagUsage(tag=tag, count=count) for tag, count in ranked[:_VOCABULARY_DESCRIPTION_TAG_LIMIT])
+    return tuple(_TagUsage(tag=tag, count=count) for tag, count in ranked[:_VOCABULARY_TAG_LIMIT])
 
 
 def _write_snapshot(
@@ -317,17 +314,18 @@ async def maybe_rebuild_tag_vocabulary(
     runtime_paths: RuntimePaths,
     *,
     now: datetime,
+    return_verified: bool = False,
 ) -> _TagVocabularySnapshot | None:
-    """Return a snapshot when this check reads or rebuilds one."""
+    """Check daily freshness, or revalidate live room policy before offering tags to enrichment."""
     scope_key = _scope_key(runtime_paths, room_id)
     boundary = _most_recent_rebuild_boundary(now, config.timezone)
     try:
         async with _rebuild_lock(scope_key):
             confirmed_boundary = _last_confirmed_fresh_boundaries.get(scope_key)
-            if confirmed_boundary is not None and confirmed_boundary >= boundary:
-                return None
+            confirmed_today = confirmed_boundary is not None and confirmed_boundary >= boundary
             retry_not_before = _rebuild_retry_not_before.get(scope_key)
-            if retry_not_before is not None and retry_not_before > now:
+            cooling_down = retry_not_before is not None and retry_not_before > now
+            if not return_verified and (confirmed_today or cooling_down):
                 return None
 
             response = await _public_room_state(client, room_id)
@@ -341,14 +339,15 @@ async def maybe_rebuild_tag_vocabulary(
                 return None
             timestamp = origin_server_ts_from_event_source(state.visibility_event)
             if state.visibility not in {"shared", "world_readable"} or (
-                state.visibility_event is not None and not isinstance(timestamp, int)
+                not isinstance(timestamp, int)
+                and (state.visibility_event is not None or not state.has_initial_visibility)
             ):
                 _snapshot_path(runtime_paths, room_id).unlink(missing_ok=True)
                 _remember_boundary(_last_confirmed_fresh_boundaries, scope_key, boundary)
                 _rebuild_retry_not_before.pop(scope_key, None)
                 return None
 
-            snapshot = load_tag_vocabulary_snapshot(runtime_paths, room_id)
+            snapshot = _load_tag_vocabulary_snapshot(runtime_paths, room_id)
             verify_roots = not state.has_initial_visibility
             if (
                 not verify_roots
@@ -358,6 +357,11 @@ async def maybe_rebuild_tag_vocabulary(
                 _remember_boundary(_last_confirmed_fresh_boundaries, scope_key, boundary)
                 _rebuild_retry_not_before.pop(scope_key, None)
                 return snapshot
+
+            # Only a fresh rebuild can vouch for a snapshot under a replaced or newly changed policy.
+            _snapshot_path(runtime_paths, room_id).unlink(missing_ok=True)
+            if confirmed_today or cooling_down:
+                return None
 
             usage = await _count_tag_usage(
                 client,
@@ -388,16 +392,8 @@ async def maybe_rebuild_tag_vocabulary(
         _release_rebuild_claim(scope_key, boundary)
 
 
-def format_tag_vocabulary_for_description(snapshot: _TagVocabularySnapshot | None) -> str:
-    """Format the ranked tag list without counts for the thread_tags description."""
-    if snapshot is None or not snapshot.tags:
-        return "No reusable short tags are in use yet; coin sensible new ones."
-    ranked_tags = ", ".join(usage.tag for usage in snapshot.tags[:_VOCABULARY_DESCRIPTION_TAG_LIMIT])
-    return f"Most-used short tags in this room, ranked (rebuilt once a day): {ranked_tags}"
-
-
 def format_tag_vocabulary_with_counts(snapshot: _TagVocabularySnapshot | None) -> str:
     """Format the ranked tag list with usage counts for initial enrichment."""
     if snapshot is None or not snapshot.tags:
         return "(no reusable short tags in use yet)"
-    return "\n".join(f"- {usage.tag} ({usage.count})" for usage in snapshot.tags[:_VOCABULARY_DESCRIPTION_TAG_LIMIT])
+    return "\n".join(f"- {usage.tag} ({usage.count})" for usage in snapshot.tags[:_VOCABULARY_TAG_LIMIT])

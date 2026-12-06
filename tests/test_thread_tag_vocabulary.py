@@ -18,16 +18,15 @@ from mindroom.thread_tag_vocabulary import (
     _MAX_TRACKED_ROOM_SCOPES,
     _REBUILD_BOUNDARY_HOUR,
     _REBUILD_FAILURE_RETRY_DELAY,
-    _VOCABULARY_DESCRIPTION_TAG_LIMIT,
+    _VOCABULARY_TAG_LIMIT,
+    _load_tag_vocabulary_snapshot,
     _most_recent_rebuild_boundary,
     _remember_boundary,
     _snapshot_is_stale,
     _TagUsage,
     _TagVocabularySnapshot,
     claim_vocabulary_check,
-    format_tag_vocabulary_for_description,
     format_tag_vocabulary_with_counts,
-    load_tag_vocabulary_snapshot,
     maybe_rebuild_tag_vocabulary,
 )
 from mindroom.thread_tags import (
@@ -103,7 +102,10 @@ def _client_with_room_state(room_states: dict[str, list[dict[str, object]]]) -> 
     client = AsyncMock()
 
     async def room_get_state(room_id: str) -> nio.RoomGetStateResponse:
-        return nio.RoomGetStateResponse(events=room_states[room_id], room_id=room_id)
+        events = room_states[room_id]
+        if not any(event["type"] == "m.room.history_visibility" for event in events):
+            events = [{"type": "m.room.create", "state_key": "", "content": {}}, *events]
+        return nio.RoomGetStateResponse(events=events, room_id=room_id)
 
     client.room_get_state = AsyncMock(side_effect=room_get_state)
     return client
@@ -222,7 +224,7 @@ def test_room_scope_boundary_maps_are_lru_bounded(tmp_path: Path) -> None:
 
 def test_load_snapshot_missing_file_returns_none(tmp_path: Path) -> None:
     """A missing room snapshot loads as None."""
-    assert load_tag_vocabulary_snapshot(_runtime_paths(tmp_path), _ROOM_A) is None
+    assert _load_tag_vocabulary_snapshot(_runtime_paths(tmp_path), _ROOM_A) is None
 
 
 def test_load_snapshot_omits_automatic_tag_exclusions_from_model_vocabulary(tmp_path: Path) -> None:
@@ -235,11 +237,10 @@ def test_load_snapshot_omits_automatic_tag_exclusions_from_model_vocabulary(tmp_
         tags=[{"tag": "resolved", "count": 5}, {"tag": "bug", "count": 3}],
     )
 
-    snapshot = load_tag_vocabulary_snapshot(runtime_paths, _ROOM_A)
+    snapshot = _load_tag_vocabulary_snapshot(runtime_paths, _ROOM_A)
 
     assert snapshot is not None
     assert snapshot.tags == (_TagUsage(tag="bug", count=3),)
-    assert "resolved" not in format_tag_vocabulary_for_description(snapshot)
     assert "resolved" not in format_tag_vocabulary_with_counts(snapshot)
 
 
@@ -300,7 +301,7 @@ def test_load_snapshot_malformed_payload_returns_none(
     path.parent.mkdir(parents=True)
     path.write_text(payload, encoding="utf-8")
 
-    assert load_tag_vocabulary_snapshot(runtime_paths, _ROOM_A) is None
+    assert _load_tag_vocabulary_snapshot(runtime_paths, _ROOM_A) is None
 
 
 def test_load_snapshot_invalid_utf8_returns_none(tmp_path: Path) -> None:
@@ -310,7 +311,7 @@ def test_load_snapshot_invalid_utf8_returns_none(tmp_path: Path) -> None:
     path.parent.mkdir(parents=True)
     path.write_bytes(b"\xff\xfe")
 
-    assert load_tag_vocabulary_snapshot(runtime_paths, _ROOM_A) is None
+    assert _load_tag_vocabulary_snapshot(runtime_paths, _ROOM_A) is None
 
 
 @pytest.mark.asyncio
@@ -345,11 +346,11 @@ async def test_maybe_rebuild_counts_ranks_and_persists_one_room(tmp_path: Path) 
         _TagUsage(tag="docs", count=1),
     )
     client.room_get_state.assert_awaited_once_with(_ROOM_A)
-    snapshot = load_tag_vocabulary_snapshot(runtime_paths, _ROOM_A)
+    snapshot = _load_tag_vocabulary_snapshot(runtime_paths, _ROOM_A)
     assert snapshot is not None
     assert snapshot.built_at == now
     assert snapshot.tags == rebuilt.tags
-    assert load_tag_vocabulary_snapshot(runtime_paths, _ROOM_B) is None
+    assert _load_tag_vocabulary_snapshot(runtime_paths, _ROOM_B) is None
 
 
 @pytest.mark.asyncio
@@ -367,8 +368,8 @@ async def test_maybe_rebuild_keeps_disjoint_room_vocabularies(tmp_path: Path) ->
     assert await maybe_rebuild_tag_vocabulary(client, _ROOM_A, _config(), runtime_paths, now=now) is not None
     assert await maybe_rebuild_tag_vocabulary(client, _ROOM_B, _config(), runtime_paths, now=now) is not None
 
-    room_a = load_tag_vocabulary_snapshot(runtime_paths, _ROOM_A)
-    room_b = load_tag_vocabulary_snapshot(runtime_paths, _ROOM_B)
+    room_a = _load_tag_vocabulary_snapshot(runtime_paths, _ROOM_A)
+    room_b = _load_tag_vocabulary_snapshot(runtime_paths, _ROOM_B)
     assert room_a is not None
     assert room_a.tags == (_TagUsage(tag="alpha", count=1),)
     assert room_b is not None
@@ -380,7 +381,7 @@ async def test_maybe_rebuild_persists_only_model_reproducible_top_tags(
     tmp_path: Path,
 ) -> None:
     """Snapshots keep only the top 20 tags that model output can preserve."""
-    events = [_tag_state_event(f"$thread{i}", f"tag{i:02d}") for i in range(_VOCABULARY_DESCRIPTION_TAG_LIMIT + 5)]
+    events = [_tag_state_event(f"$thread{i}", f"tag{i:02d}") for i in range(_VOCABULARY_TAG_LIMIT + 5)]
     events.append(_tag_state_event("$long", "x" * 26))
     client = _client_with_room_state({_ROOM_A: events})
     runtime_paths = _runtime_paths(tmp_path)
@@ -396,9 +397,9 @@ async def test_maybe_rebuild_persists_only_model_reproducible_top_tags(
         is not None
     )
 
-    snapshot = load_tag_vocabulary_snapshot(runtime_paths, _ROOM_A)
+    snapshot = _load_tag_vocabulary_snapshot(runtime_paths, _ROOM_A)
     assert snapshot is not None
-    assert len(snapshot.tags) == _VOCABULARY_DESCRIPTION_TAG_LIMIT
+    assert len(snapshot.tags) == _VOCABULARY_TAG_LIMIT
     assert snapshot.tags[-1].tag == "tag19"
     assert all(len(usage.tag) <= 25 for usage in snapshot.tags)
 
@@ -452,7 +453,7 @@ async def test_maybe_rebuild_trusts_fresh_room_snapshot_on_disk(tmp_path: Path) 
     )
     assert refresh is not None
     client.room_get_state.assert_awaited_once_with(_ROOM_A)
-    snapshot = load_tag_vocabulary_snapshot(runtime_paths, _ROOM_A)
+    snapshot = _load_tag_vocabulary_snapshot(runtime_paths, _ROOM_A)
     assert snapshot is not None
     assert snapshot.tags == (_TagUsage(tag="bug", count=2),)
 
@@ -473,7 +474,7 @@ async def test_failed_room_read_removes_snapshot_and_backs_off(tmp_path: Path) -
     )
 
     assert await maybe_rebuild_tag_vocabulary(client, _ROOM_A, _config(), runtime_paths, now=now) is None
-    assert load_tag_vocabulary_snapshot(runtime_paths, _ROOM_A) is None
+    assert _load_tag_vocabulary_snapshot(runtime_paths, _ROOM_A) is None
     client.room_get_state.reset_mock()
     retry_refresh = await maybe_rebuild_tag_vocabulary(
         client,
@@ -485,7 +486,12 @@ async def test_failed_room_read_removes_snapshot_and_backs_off(tmp_path: Path) -
     assert retry_refresh is None
     client.room_get_state.assert_not_awaited()
 
-    client.room_get_state = AsyncMock(return_value=nio.RoomGetStateResponse(events=[], room_id=_ROOM_A))
+    client.room_get_state = AsyncMock(
+        return_value=nio.RoomGetStateResponse(
+            events=[{"type": "m.room.create", "state_key": "", "content": {}}],
+            room_id=_ROOM_A,
+        ),
+    )
     assert (
         await maybe_rebuild_tag_vocabulary(
             client,
@@ -576,30 +582,11 @@ def _snapshot_with_n_tags(count: int) -> _TagVocabularySnapshot:
     )
 
 
-def test_format_for_description_caps_at_limit_without_counts() -> None:
-    """The description ranks tags, caps at the limit, and omits counts."""
-    snapshot = _snapshot_with_n_tags(_VOCABULARY_DESCRIPTION_TAG_LIMIT + 5)
-
-    text = format_tag_vocabulary_for_description(snapshot)
-
-    assert "rebuilt once a day" in text
-    assert text.endswith(", ".join(f"tag{i:02d}" for i in range(_VOCABULARY_DESCRIPTION_TAG_LIMIT)))
-    assert f"tag{_VOCABULARY_DESCRIPTION_TAG_LIMIT:02d}" not in text
-    ranked_list = text.partition("): ")[2]
-    assert "(" not in ranked_list
-
-
-@pytest.mark.parametrize(
-    "snapshot",
-    [None, _TagVocabularySnapshot(built_at=datetime(2026, 7, 12, tzinfo=UTC), tags=())],
-)
-def test_format_for_description_without_tags_falls_back(
-    snapshot: _TagVocabularySnapshot | None,
-) -> None:
-    """An absent or empty snapshot formats as the coin-new-tags fallback."""
-    assert format_tag_vocabulary_for_description(snapshot) == (
-        "No reusable short tags are in use yet; coin sensible new ones."
-    )
+def test_format_with_counts_caps_at_limit() -> None:
+    """Only the top ranked tags are offered for enrichment."""
+    text = format_tag_vocabulary_with_counts(_snapshot_with_n_tags(_VOCABULARY_TAG_LIMIT + 5))
+    assert len(text.splitlines()) == _VOCABULARY_TAG_LIMIT
+    assert text.splitlines()[0] == "- tag00 (25)"
 
 
 def test_format_with_counts_lists_ranked_tags() -> None:
@@ -627,7 +614,7 @@ def test_vocabulary_leaves_out_snoozed(tmp_path: Path) -> None:
         tags=[{"tag": "snoozed", "count": 5}, {"tag": "bug", "count": 3}],
     )
 
-    snapshot = load_tag_vocabulary_snapshot(runtime_paths, _ROOM_A)
+    snapshot = _load_tag_vocabulary_snapshot(runtime_paths, _ROOM_A)
 
     assert snapshot is not None
     assert snapshot.tags == (_TagUsage(tag="bug", count=3),)

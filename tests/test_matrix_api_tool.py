@@ -1135,6 +1135,7 @@ async def test_matrix_api_search_pagination_round_trips_next_batch() -> None:
                 limit=1,
             ),
         )
+        ctx.client._send.assert_awaited_once()
         second_payload = json.loads(
             await tool.matrix_api_read(
                 action="search",
@@ -1144,7 +1145,7 @@ async def test_matrix_api_search_pagination_round_trips_next_batch() -> None:
             ),
         )
 
-    assert first_payload["count"] == 1
+    assert first_payload["count"] == 3
     assert first_payload["next_batch"] == "batch-1"
     assert first_payload["results"][0]["event_id"] == "$first:localhost"
 
@@ -1155,7 +1156,7 @@ async def test_matrix_api_search_pagination_round_trips_next_batch() -> None:
     _, _, second_path, second_data = ctx.client._send.await_args_list[1].args
     assert second_path == nio.Api._build_path(["search"], {"next_batch": "batch-1"})
     assert "next_batch" not in json.loads(second_data)["search_categories"]["room_events"]
-    assert second_payload["count"] == 1
+    assert second_payload["count"] == 3
     assert second_payload["next_batch"] is None
     assert second_payload["results"] == [
         {

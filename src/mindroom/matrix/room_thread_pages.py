@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     from nio.events import BadEventType
 
 __all__ = [
+    "MAX_FILTERED_THREADS_PAGES",
     "ROOM_HISTORY_MESSAGE_TYPES",
     "RoomThreadsPageError",
     "ThreadRootEvent",
@@ -44,6 +45,7 @@ __all__ = [
     "thread_root_ids_page",
 ]
 
+MAX_FILTERED_THREADS_PAGES = 10
 ROOM_HISTORY_MESSAGE_TYPES = ("m.room.message", "m.room.encrypted")
 
 type ThreadRootEvent = nio.Event | nio.BadEvent

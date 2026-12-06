@@ -7,7 +7,7 @@ from collections import Counter
 from dataclasses import replace
 from typing import Any, Literal
 from unittest.mock import call
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import nio
 import pytest
@@ -17,8 +17,10 @@ from mindroom.constants import ROOM_THREAD_MODE_EVENT_TYPE
 from mindroom.custom_tools.matrix_api import MatrixApiTools, _MatrixSearchResponse
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
 from mindroom.custom_tools.matrix_room import MatrixRoomTools
+from mindroom.custom_tools.room_read_history import read_room_history_window
 from mindroom.custom_tools.thread_summary import ThreadSummaryTools
 from mindroom.custom_tools.thread_tags import ThreadTagsTools
+from mindroom.matrix.history_visibility import RoomHistoryState
 from mindroom.thread_tags import THREAD_TAGS_EVENT_TYPE
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from tests.conftest import make_relation_lookup, make_visible_message, serve_conversation_reader
@@ -456,7 +458,7 @@ async def test_thread_listing_scans_past_a_page_of_hidden_roots(
         tool = MatrixRoomTools()
         cursor = None
         if policy_change:
-            ctx.client.room_get_state.return_value = nio.RoomGetStateResponse(room_state[1:], ctx.room_id)
+            ctx.client.room_get_state.return_value = nio.RoomGetStateResponse([_CREATE, *room_state[1:]], ctx.room_id)
             first = json.loads(await tool.matrix_room("threads", limit=1, workflow=workflow))
             cursor = first["next_token"]
             assert cursor == "next"
@@ -466,3 +468,191 @@ async def test_thread_listing_scans_past_a_page_of_hidden_roots(
     assert [row["thread_id"] for row in result["threads"]] == ["$visible"]
     assert ctx.client._send.await_count == 2
     ctx.client.room_get_state.assert_awaited_once_with(ctx.room_id)
+
+
+@pytest.mark.parametrize(
+    "unsigned",
+    [{"redacted_because": {"event_id": "$redaction"}}, {"redacted_by": "$redaction"}, None],
+)
+async def test_redacted_or_malformed_policy_is_not_proven_initial(unsigned: object) -> None:
+    """A redaction can discard the predecessor without removing the visibility value."""
+    ctx = _make_context()
+    state = [_CREATE, {**_visibility("shared", 30), "unsigned": unsigned}, _member(_USER, 40)]
+    assert not RoomHistoryState.from_events(state).has_initial_visibility
+    window = await read_room_history_window(ctx, ctx.room_id, state_events=state)
+    assert not window.is_unrestricted
+    assert not await window.allows_timestamp(20)
+    assert await window.allows_timestamp(50)
+
+
+async def test_default_visibility_without_a_create_event_is_not_proven_unrestricted() -> None:
+    """An incomplete snapshot cannot justify bypassing a target lookup."""
+    ctx = _make_context()
+    window = await read_room_history_window(ctx, ctx.room_id, state_events=[])
+    assert not window.is_unrestricted
+    assert await window.allows_timestamp(10)  # Known timestamps still use default shared visibility.
+    assert await window.allows_event("$target:localhost")
+    ctx.client.room_get_event.assert_awaited_once_with(ctx.room_id, "$target:localhost")
+
+
+@pytest.mark.parametrize(
+    ("visibility", "root_at", "reply_at", "allowed"),
+    [
+        ("joined", 20, 45, False),
+        ("joined", 40, 20, False),
+        ("joined", 40, 45, True),
+        ("shared", 20, 25, True),
+    ],
+)
+async def test_thread_summary_notices_require_visibility_of_the_underlying_history(
+    visibility: str,
+    root_at: int,
+    reply_at: int,
+    allowed: bool,
+) -> None:
+    """Post-join notices, snippets, and relations cannot replay messages outside the requester's history."""
+    ctx = _make_context(room_id=f"!summary-{visibility}-{root_at}-{reply_at}:localhost")
+    client = ctx.client
+    root = "$thread:localhost"
+    client.room_get_state.return_value = nio.RoomGetStateResponse(
+        [_CREATE, _visibility(visibility), _member(_USER, 30)],
+        ctx.room_id,
+    )
+    source = _summary_notice("$title", "Potentially private title", ts=50)
+    content = {**source.content, "m.relates_to": {"rel_type": "m.thread", "event_id": root}}
+    title = _raw_event(event_id=source.event_id, origin_server_ts=50, content=content)
+    ordinary = _raw_event(event_id="$ordinary", origin_server_ts=55)
+    bundle = {
+        **ordinary,
+        "unsigned": {
+            "m.relations": {
+                "m.thread": {"count": 1, "latest_event": title},
+                "m.replace": {**title, "content": {"m.new_content": content}},
+            },
+        },
+    }
+    client.room_messages.return_value = nio.RoomMessagesResponse(
+        ctx.room_id,
+        [nio.Event.parse_event(title)],
+        "",
+        None,
+    )
+    serve_conversation_reader(
+        ctx.conversation_reader,
+        [
+            make_visible_message(event_id=root, timestamp=root_at),
+            make_visible_message(event_id="$reply", timestamp=reply_at),
+            replace(source, content=content),
+        ],
+        room_id=ctx.room_id,
+        thread_id=root,
+    )
+    by_id = {root: _raw_event(event_id=root, origin_server_ts=root_at), "$title": title, "$ordinary": bundle}
+    client.room_get_event.side_effect = lambda _, event_id: nio.RoomGetEventResponse.from_dict(by_id[event_id])
+    client._send.return_value = _MatrixSearchResponse(
+        2,
+        None,
+        [
+            {"result": title},
+            {"result": ordinary, "context": {"events_before": [title], "events_after": [title]}},
+        ],
+    )
+    api, messages = MatrixApiTools(), MatrixMessageTools()
+    with tool_runtime_context(ctx):
+        timeline = json.loads(await messages.matrix_message("read", thread_id="room"))
+        ctx.conversation_reader.read_strict.reset_mock()
+        thread = json.loads(await messages.matrix_message("read"))
+        assert ctx.conversation_reader.read_strict.await_count == 1  # No second hydration for the notice.
+        fetched = json.loads(await api.matrix_api_read("get_event", event_id="$title"))
+        nested = json.loads(await api.matrix_api_read("get_event", event_id="$ordinary"))
+        client.room_get_event.reset_mock()
+        search = json.loads(await api.matrix_api_read("search", search_term="title", event_context={}))
+        assert client.room_get_event.await_count == int(visibility == "joined")  # The hit and context share a proof.
+
+    assert ("$title" in {row["event_id"] for row in timeline["messages"]}) is allowed
+    assert ("$title" in {row["event_id"] for row in thread["messages"]}) is allowed
+    assert fetched["found"] is allowed
+    assert ("m.thread" in nested["event"]["unsigned"]["m.relations"]) is allowed
+    assert ("m.replace" in nested["event"]["unsigned"]["m.relations"]) is (visibility == "shared")
+    assert ("$title" in {row["event_id"] for row in search["results"]}) is allowed
+    context = search["results"][-1]["context"]
+    assert bool(context["events_before"]) is allowed
+    assert bool(context["events_after"]) is allowed
+
+
+@pytest.mark.parametrize(
+    ("hits", "expected", "has_more"),
+    [
+        ([20], [], False),
+        ([40, 20], ["$hit-0"], False),
+        ([40, 20, 50], ["$hit-0"], True),
+    ],
+)
+async def test_restricted_search_only_returns_cursors_that_lead_to_visible_hits(
+    hits: list[int],
+    expected: list[str],
+    has_more: bool,
+) -> None:
+    """Paging ignores hidden-only pages and a returned cursor replays the first unconsumed visible page."""
+    ctx = _make_context()
+    ctx.client.room_get_state.return_value = nio.RoomGetStateResponse(
+        [_CREATE, _visibility("joined"), _member(_USER, 30)],
+        ctx.room_id,
+    )
+
+    async def search(_response_class: type, _method: str, path: str, _body: str) -> _MatrixSearchResponse:
+        batches = parse_qs(urlsplit(path).query).get("next_batch", ["0"])
+        index = int(batches[0])
+        return _MatrixSearchResponse(
+            200,
+            str(index + 1) if index + 1 < len(hits) else None,
+            [
+                {"result": _raw_event(event_id=f"$hit-{index}", origin_server_ts=hits[index])},
+            ],
+        )
+
+    ctx.client._send.side_effect = search
+    with tool_runtime_context(ctx):
+        tool = MatrixApiTools()
+        result = json.loads(await tool.matrix_api_read("search", search_term="needle", limit=1))
+        assert [hit["event_id"] for hit in result["results"]] == expected
+        assert result["count"] == len(expected)
+        assert result["next_batch"] == ("2" if has_more else None)
+        assert ctx.client._send.await_count == len(hits)
+        if has_more:
+            followup = json.loads(
+                await tool.matrix_api_read("search", search_term="needle", limit=1, next_batch=result["next_batch"]),
+            )
+            assert [hit["event_id"] for hit in followup["results"]] == ["$hit-2"]
+            assert followup["next_batch"] is None
+
+
+async def test_single_thread_tags_lookup_does_not_fetch_unrelated_roots() -> None:
+    """A one-thread query resolves its target and never point-checks the other tagged roots."""
+    ctx = _make_context()
+    ctx = replace(ctx, relations=make_relation_lookup(client=ctx.client, threads={"$target": "$target"}))
+    ctx.client.room_get_state.return_value = nio.RoomGetStateResponse(
+        [
+            _CREATE,
+            _visibility("joined"),
+            _member(_USER, 30),
+            *[
+                {**_thread_tag_state_event(root, "topic"), "origin_server_ts": 40}
+                for root in ("$target", "$other", "$another")
+            ],
+        ],
+        ctx.room_id,
+    )
+    root = _raw_event(event_id="$target", origin_server_ts=39)
+    reply = _raw_event(
+        event_id="$reply",
+        origin_server_ts=45,
+        content={"body": "reply", "msgtype": "m.text", "m.relates_to": {"rel_type": "m.thread", "event_id": "$target"}},
+    )
+    by_id = {"$reply": reply, "$target": root}
+    ctx.client.room_get_event.side_effect = lambda _, event_id: nio.RoomGetEventResponse.from_dict(by_id[event_id])
+    with tool_runtime_context(ctx):
+        result = json.loads(await ThreadTagsTools().thread_tags("list", thread_id="$reply"))
+    assert result["thread_id"] == "$target"
+    assert list(result["tags"]) == ["topic"]
+    assert ctx.client.room_get_event.await_args_list == [call(ctx.room_id, "$reply"), call(ctx.room_id, "$target")]

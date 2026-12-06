@@ -54,7 +54,6 @@ from mindroom.thread_summary.state import (
 )
 from mindroom.thread_tag_vocabulary import (
     format_tag_vocabulary_with_counts,
-    load_tag_vocabulary_snapshot,
     maybe_rebuild_tag_vocabulary,
 )
 from mindroom.thread_tags import (
@@ -393,6 +392,8 @@ async def _refresh_tag_vocabulary(
     room_id: str,
     config: Config,
     runtime_paths: RuntimePaths,
+    *,
+    return_verified: bool = False,
 ) -> str | None:
     """Refresh vocabulary and return text when the check already loaded a snapshot."""
     try:
@@ -402,6 +403,7 @@ async def _refresh_tag_vocabulary(
             config,
             runtime_paths,
             now=datetime.now(UTC),
+            return_verified=return_verified,
         )
     except Exception:
         logger.exception("Tag vocabulary rebuild failed", room_id=room_id)
@@ -803,8 +805,10 @@ async def maybe_generate_thread_summary(  # noqa: C901, PLR0911
         is_enrichment_pass = not retitle and state.last_summary_count > 0 and not state.initial_enrichment_complete
         tag_vocabulary = None
         if is_enrichment_pass:
-            tag_vocabulary = refreshed_tag_vocabulary or format_tag_vocabulary_with_counts(
-                load_tag_vocabulary_snapshot(runtime_paths, room_id),
+            tag_vocabulary = (
+                refreshed_tag_vocabulary
+                or await _refresh_tag_vocabulary(client, room_id, config, runtime_paths, return_verified=True)
+                or format_tag_vocabulary_with_counts(None)
             )
         # Pass 1 (last_summary_count == 0) titles the conversation without keeping a provisional title.
         # Pass 2 offers the current title to keep unless it exceeds the short-title rule or this is a retitle.

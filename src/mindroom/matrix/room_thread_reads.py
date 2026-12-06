@@ -19,6 +19,7 @@ from nio.responses import RoomThreadsResponse
 
 from mindroom.logging_config import get_logger
 from mindroom.matrix.room_thread_pages import (
+    MAX_FILTERED_THREADS_PAGES,
     RoomThreadsPageError,
     ThreadRootEvent,
     event_activity_ts,
@@ -38,7 +39,6 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Collection, Sequence
 
 __all__ = [
-    "MAX_FILTERED_THREADS_PAGES",
     "FilteredThreadPage",
     "enumerate_room_thread_root_ids",
     "fetch_room_thread_state",
@@ -54,7 +54,6 @@ _MAX_ENUMERATED_THREAD_ROOTS = 2000
 _MAX_THREAD_ENUMERATION_PAGES = 100
 _MAX_STANDALONE_ROOT_SCAN_PAGES = 20
 _MAX_THREADS_PAGES_PER_CALL = 5
-MAX_FILTERED_THREADS_PAGES = 10
 _MAX_STANDALONE_SCAN_PAGES_PER_CALL = 5
 _THREADS_CURSOR_PREFIX = "mr_threads_v1:"
 _MAX_THREAD_CURSORS = 256

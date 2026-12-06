@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
 from typing import TYPE_CHECKING, Literal
 
 import nio
@@ -13,35 +12,29 @@ from mindroom.custom_tools.attachment_helpers import (
     resolve_requested_room_id,
     room_access_allowed,
 )
-from mindroom.custom_tools.room_read_history import history_scoped_thread_id, read_room_history_window
+from mindroom.custom_tools.room_read_history import read_room_history_window
 from mindroom.custom_tools.tool_payloads import custom_tool_payload, tool_context_or_error
-from mindroom.matrix.event_info import origin_server_ts_from_event_source
 from mindroom.matrix.room_thread_pages import RoomThreadsPageError
-from mindroom.thread_tag_vocabulary import (
-    format_tag_vocabulary_for_description,
-    load_tag_vocabulary_snapshot,
-)
 from mindroom.thread_tags import (
     RESOLVED_THREAD_TAG,
     SNOOZED_THREAD_TAG,
+    THREAD_TAGS_EVENT_TYPE,
     ThreadTagRecord,
     ThreadTagsError,
     ThreadTagsListing,
     coerce_tag_name,
     list_tagged_threads,
     normalize_tag_name,
+    parse_thread_tag_state_key,
     remove_thread_tag,
     set_thread_tag,
 )
 from mindroom.tool_system.authoring import Toolkit
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Mapping
 
-    from mindroom.constants import RuntimePaths
-    from mindroom.custom_tools.room_read_history import RoomReadHistoryWindow
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
-    from mindroom.tool_system.tool_function import ToolFunction
 
 __all__ = ["ThreadTagsTools"]
 
@@ -71,12 +64,25 @@ async def _visible_tag_listing(
     include_tag: str | None,
     exclude_tag: str | None,
     include_untagged: bool = False,
+    thread_id: str | None = None,
 ) -> ThreadTagsListing:
     response = await context.client.room_get_state(room_id)
     if not isinstance(response, nio.RoomGetStateResponse):
         msg = "Failed to fetch room state for thread tags."
         raise ThreadTagsError(msg)
     window = await read_room_history_window(context, room_id, state_events=response.events)
+    state_events = response.events
+    if thread_id is not None:
+        if not await window.allows_event(thread_id):
+            return ThreadTagsListing(tag_state={}, include_untagged=False, truncated=False)
+        state_events = [
+            event
+            for event in state_events
+            if isinstance(event, dict)
+            and event.get("type") == THREAD_TAGS_EVENT_TYPE
+            and (key := parse_thread_tag_state_key(event.get("state_key"))) is not None
+            and key[0] == thread_id
+        ]
     return await list_tagged_threads(
         context.client,
         room_id,
@@ -84,37 +90,10 @@ async def _visible_tag_listing(
         include_tag=include_tag,
         exclude_tag=exclude_tag,
         include_untagged=include_untagged,
-        state_events=response.events,
+        state_events=state_events,
         allows_timestamp=window.allows_timestamp,
-        allows_thread_root=window.allows_event,
+        allows_thread_root=window.allows_event if thread_id is None else None,
     )
-
-
-async def _canonical_untag_allowed(
-    context: ToolRuntimeContext,
-    room_id: str,
-    root_id: str,
-    window: RoomReadHistoryWindow,
-    state_events: Sequence[Mapping[str, object]],
-) -> bool:
-    if window.is_unrestricted:
-        return True
-    try:
-        response = await context.client.room_get_event(room_id, root_id)
-    except Exception:
-        return False
-    if isinstance(response, nio.RoomGetEventResponse):
-        return await window.allows_timestamp(origin_server_ts_from_event_source(response.event.source))
-    if isinstance(response, nio.RoomGetEventError) and response.status_code == "M_NOT_FOUND":
-        # Orphan cleanup can be authorized by visible tag state, but never by a hidden existing root.
-        for event in state_events:
-            if (
-                isinstance(event, dict)
-                and history_scoped_thread_id(event) == root_id
-                and await window.allows_timestamp(event.get("origin_server_ts"))
-            ):
-                return True
-    return False
 
 
 def _normalize_tool_tag(tag: str) -> str:
@@ -177,25 +156,8 @@ def _normalize_topic_tool_tag(tag: str) -> str:
 class ThreadTagsTools(Toolkit):
     """Tool for tagging, untagging, and listing Matrix thread tags via shared room state."""
 
-    def __init__(
-        self,
-        runtime_paths: RuntimePaths | None = None,
-        current_room_id: str | None = None,
-    ) -> None:
+    def __init__(self) -> None:
         super().__init__(name="thread_tags", tools=[self.thread_tags])
-        self._vocabulary_line = (
-            format_tag_vocabulary_for_description(load_tag_vocabulary_snapshot(runtime_paths, current_room_id))
-            if runtime_paths is not None and current_room_id is not None
-            else None
-        )
-
-    def offered_function(self, function: ToolFunction) -> ToolFunction:
-        """Append the current room's ranked tag vocabulary to ``thread_tags`` when room context is available."""
-        if function.name == "thread_tags" and self._vocabulary_line is not None:
-            base = function.description or ""
-            description = f"{base}\n{self._vocabulary_line}" if base else self._vocabulary_line
-            return replace(function, description=description)
-        return function
 
     @staticmethod
     def _payload(status: str, **kwargs: object) -> str:
@@ -217,7 +179,7 @@ class ThreadTagsTools(Toolkit):
         """Tag, untag, or list topic tags on Matrix threads (actions: 'tag', 'untag', 'list'; only pass parameters for the chosen action; `room_id` defaults to current room).
 
         - `tag`: set or update `tag` on `thread_id` (defaults to current thread); optional `room_id`, `note`, `data` (JSON object).
-        - `untag`: remove `tag` from `thread_id` (defaults to current thread); optional `room_id`, `canonical=True` (skip root lookup).
+        - `untag`: remove `tag` from `thread_id` (defaults to current thread); optional `room_id`, `canonical=True` (skip resolving the root ID).
         - `list`: inspect one thread or room-wide (`thread_id` omitted inspects current thread only when no `room_id`, tag filter, or `include_untagged=True` is passed; otherwise queries room-wide, e.g. unresolved: `action="list", exclude_tag="resolved", include_untagged=True`). Filters: `tag` (exact, excludes untagged), `include_tag` (has tag, excludes untagged), `exclude_tag` (lacks tag, untagged pass), `include_untagged=True` (enumerate every thread root with empty `tags`, including reply-less top-level roots unless `io.mindroom.thread_mode` is `room`, adds `include_untagged` & `truncated`, incompatible with `thread_id`; defaults to False).
 
         Tags normalize to lowercase hyphenated slugs (canonical IDs <=50 chars preserved; new free-form tags <=25 chars, e.g. `"feature-request"`). Prefer existing tags (1-3 typical, <=5 max). Thread lifecycle state cannot be changed with this tool (use `thread_resolution` / `thread_snooze` when configured).
@@ -229,7 +191,7 @@ class ThreadTagsTools(Toolkit):
             room_id: Target room ID, alias, or name; defaults to current room.
             note: Short note attached to the tag ('tag' only).
             data: JSON object attached to the tag ('tag' only).
-            canonical: Skip root lookup when thread_id is already canonical ('untag' only).
+            canonical: Skip resolving thread_id when it is already the root ID ('untag' only).
             include_tag: Filter requiring this tag ('list' only).
             exclude_tag: Filter excluding this tag ('list' only).
             include_untagged: Include untagged thread roots in room-wide queries ('list' only; incompatible with thread_id).
@@ -386,36 +348,8 @@ class ThreadTagsTools(Toolkit):
             assert thread_target.canonical_thread_id is not None
             target_thread_id = thread_target.canonical_thread_id
 
-        if canonical:
-            try:
-                response = await context.client.room_get_state(resolved_room_id)
-            except Exception:
-                response = None
-            state_events = response.events if isinstance(response, nio.RoomGetStateResponse) else None
-            window = (
-                None
-                if state_events is None
-                else await read_room_history_window(
-                    context,
-                    resolved_room_id,
-                    state_events=state_events,
-                )
-            )
-            visible = (
-                window is not None
-                and state_events is not None
-                and await _canonical_untag_allowed(
-                    context,
-                    resolved_room_id,
-                    target_thread_id,
-                    window,
-                    state_events,
-                )
-            )
-        else:
-            window = await read_room_history_window(context, resolved_room_id)
-            visible = await window.allows_event(target_thread_id)
-        if not visible or window is None:
+        window = await read_room_history_window(context, resolved_room_id)
+        if not await window.allows_event(target_thread_id):
             return self._payload(
                 "error",
                 action="untag",
@@ -550,6 +484,7 @@ class ThreadTagsTools(Toolkit):
                 tag=normalized_tag,
                 include_tag=normalized_include_tag,
                 exclude_tag=normalized_exclude_tag,
+                thread_id=normalized_thread_id,
             )
         except ThreadTagsError as exc:
             return self._payload("error", **common, thread_id=normalized_thread_id, message=str(exc))

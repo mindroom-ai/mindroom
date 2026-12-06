@@ -28,6 +28,7 @@ from mindroom.tool_system.runtime_context import (
     tool_runtime_context,
 )
 from mindroom.tool_system.tool_schema import tool_description
+from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 from tests.agent_tool_helpers import toolkit_offers
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.conftest import (
@@ -1613,9 +1614,13 @@ async def test_untag_thread_canonical_skips_normalization() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("root_at", "tag_at", "status"), [(None, 40, "ok"), (None, 20, "error"), (20, 40, "error")])
-async def test_canonical_untag_requires_visible_orphan_state(root_at: int | None, tag_at: int, status: str) -> None:
-    """Only a genuinely missing root can be replaced by proof that its tag is visible."""
+@pytest.mark.parametrize(("root_at", "tag_at", "status"), [(None, 40, "error"), (20, 40, "error"), (35, 40, "ok")])
+async def test_canonical_untag_requires_visible_root_in_restricted_room(
+    root_at: int | None,
+    tag_at: int,
+    status: str,
+) -> None:
+    """Not-found could be a hidden root; visible tag state does not authorize removal."""
     root = "$orphan"
     ctx = _make_context()
     ctx.client.room_get_state.return_value = nio.RoomGetStateResponse(
@@ -1672,69 +1677,19 @@ def _vocabulary_runtime_paths(
     return runtime_paths
 
 
-def test_tag_thread_description_embeds_ranked_room_vocabulary(tmp_path: Path) -> None:
-    """The thread_tags description lists the top tags ranked, without counts."""
-    room_id = "!room-a:localhost"
-    runtime_paths = _vocabulary_runtime_paths(
-        tmp_path,
-        {room_id: [f"tag{i:02d}" for i in range(25)]},
-    )
-    tool = ThreadTagsTools(
-        runtime_paths=runtime_paths,
-        current_room_id=room_id,
-    )
-
+def test_thread_tags_description_does_not_inject_disk_vocabulary(tmp_path: Path) -> None:
+    """Loading the toolkit for the current room cannot expose unverified tags from disk."""
+    room_id = "!room:localhost"
+    paths = _vocabulary_runtime_paths(tmp_path, {room_id: ["secret-tag"]})
+    context = _make_context(room_id=room_id)
+    target = ResolvedWorkerTarget(None, "general", context.execution_identity, None, None, None)
+    tool = get_tool_by_name("thread_tags", paths, worker_target=target, tools=builtin_tool_registry())
+    assert isinstance(tool, ThreadTagsTools)
     description = toolkit_offers(tool, "thread_tags").description
-
+    assert description == tool_description(tool.thread_tags)
     assert description is not None
-    assert "rebuilt once a day" in description
-    assert "tag00, tag01" in description
-    assert "tag19" in description
-    assert "tag20" not in description  # capped at the top 20
-    assert "25" not in description.split("Most-used short tags", 1)[1]  # no counts in the ranked list
-
-
-def test_tag_thread_description_never_leaks_another_room_vocabulary(tmp_path: Path) -> None:
-    """The current room's tool schema excludes tags from every other room."""
-    room_a = "!room-a:localhost"
-    room_b = "!room-b:localhost"
-    runtime_paths = _vocabulary_runtime_paths(
-        tmp_path,
-        {room_a: ["alpha"], room_b: ["secret-beta"]},
-    )
-    tool = ThreadTagsTools(
-        runtime_paths=runtime_paths,
-        current_room_id=room_a,
-    )
-
-    description = toolkit_offers(tool, "thread_tags").description
-
-    assert description is not None
-    assert "alpha" in description
-    assert "secret-beta" not in description
-
-
-def test_tag_thread_description_without_snapshot_keeps_guidance(tmp_path: Path) -> None:
-    """With no snapshot on disk the description still carries tagging guidance."""
-    room_id = "!room-a:localhost"
-    tool = ThreadTagsTools(
-        runtime_paths=_vocabulary_runtime_paths(tmp_path, {}),
-        current_room_id=room_id,
-    )
-
-    description = toolkit_offers(tool, "thread_tags").description
-
-    assert description is not None
+    assert "secret-tag" not in description
     assert "Prefer existing tags" in description
-    assert "Thread lifecycle state cannot be changed" in description
-    assert "No reusable short tags are in use yet" in description
-
-
-def test_tag_thread_description_untouched_without_room_identity(tmp_path: Path) -> None:
-    """Construction without Matrix room identity exposes no vocabulary snapshot."""
-    tool = ThreadTagsTools(runtime_paths=_vocabulary_runtime_paths(tmp_path, {}))
-
-    assert toolkit_offers(tool, "thread_tags").description == tool_description(tool.thread_tags)
 
 
 @pytest.mark.asyncio

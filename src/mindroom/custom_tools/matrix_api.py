@@ -24,6 +24,7 @@ from mindroom.matrix.client_room_admin import room_admin_power_user
 from mindroom.matrix.inline_media import strip_inline_media_from_content
 from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.reserved_content import MINDROOM_RESERVED_PREFIXES, reserved_content_keys
+from mindroom.matrix.room_thread_pages import MAX_FILTERED_THREADS_PAGES
 from mindroom.matrix.state_failures import StateFailure, state_failure
 from mindroom.matrix.thread_mutation_impact import (
     event_thread_membership_known,
@@ -400,13 +401,7 @@ class MatrixApiTools(Toolkit):
         for key in ("events_before", "events_after"):
             raw_events = context_dict.get(key)
             events = (
-                [
-                    event
-                    for raw in raw_events
-                    if await window.allows_timestamp(
-                        (event := cls._normalize_search_event_payload(raw))["origin_server_ts"],
-                    )
-                ]
+                [cls._normalize_search_event_payload(raw) for raw in raw_events if await window.allows_raw_event(raw)]
                 if isinstance(raw_events, list)
                 else []
             )
@@ -1247,11 +1242,7 @@ class MatrixApiTools(Toolkit):
         if isinstance(response, nio.RoomGetEventResponse):
             raw_event = response.event.source
             window = await read_room_history_window(context, room_id)
-            if (
-                not isinstance(raw_event, dict)
-                or not await window.allows_timestamp(raw_event.get("origin_server_ts"))
-                or not await window.allows_state_event(raw_event)
-            ):
+            if not isinstance(raw_event, dict) or not await window.allows_raw_event(raw_event):
                 return missing
             event_data = (
                 {**raw_event, "content": stripped}
@@ -1281,6 +1272,32 @@ class MatrixApiTools(Toolkit):
             response=response,
         )
 
+    async def _visible_search_results(
+        self,
+        response: _MatrixSearchResponse,
+        window: RoomReadHistoryWindow,
+        *,
+        include_context: bool,
+    ) -> list[dict[str, object]]:
+        results = []
+        for raw_result in response.results:
+            raw_event = raw_result.get("result")
+            if not await window.allows_raw_event(raw_event):
+                continue
+            event = self._normalize_search_event_payload(raw_event)
+            rank = raw_result.get("rank")
+            result: dict[str, object] = {"rank": float(rank) if isinstance(rank, (int, float)) else 0.0, **event}
+            if include_context:
+                context = await self._normalize_search_context_payload(
+                    raw_result.get("context"),
+                    window,
+                    event["sender"],
+                )
+                if context is not None:
+                    result["context"] = context
+            results.append(result)
+        return results
+
     async def _search(
         self,
         context: ToolRuntimeContext,
@@ -1294,13 +1311,14 @@ class MatrixApiTools(Toolkit):
         search_filter: dict[str, object] | None,
         event_context: dict[str, object] | None,
     ) -> str:
+        requested_limit = 10 if limit is None else limit
         try:
             request_body = self._build_search_request_body(
                 room_id=room_id,
                 search_term=search_term,
                 keys=keys,
                 order_by="rank" if order_by is None else order_by,
-                limit=10 if limit is None else limit,
+                limit=requested_limit,
                 search_filter=search_filter,
                 event_context=event_context,
             )
@@ -1312,53 +1330,56 @@ class MatrixApiTools(Toolkit):
                 message=str(exc),
             )
 
-        try:
-            response = await context.client._send(
-                _MatrixSearchResponse,
-                "POST",
-                path,
-                nio.Api.to_json(request_body),
+        window = await read_room_history_window(context, room_id)
+        request_json = nio.Api.to_json(request_body)
+        visible_results: list[dict[str, object]] = []
+        current_batch = next_batch.strip() if next_batch is not None else None
+        seen_batches = {current_batch}
+        out_next_batch = None
+        for _ in range(MAX_FILTERED_THREADS_PAGES):
+            try:
+                response = await context.client._send(_MatrixSearchResponse, "POST", path, request_json)
+            except Exception as exc:
+                response = exc
+            if not isinstance(response, _MatrixSearchResponse):
+                return self._error_payload(
+                    action="search",
+                    room_id=room_id,
+                    message="Failed to search Matrix room events.",
+                    response=response,
+                )
+            page_visible = await self._visible_search_results(
+                response,
+                window,
+                include_context=event_context is not None,
             )
-        except Exception as exc:
-            response = exc
+            if window.is_unrestricted:
+                return self._payload(
+                    "ok",
+                    action="search",
+                    room_id=room_id,
+                    count=response.count,
+                    next_batch=response.next_batch,
+                    results=page_visible,
+                )
+            if page_visible and visible_results and len(visible_results) + len(page_visible) > requested_limit:
+                # Replay this whole visible page on the next call instead of losing its overflow.
+                out_next_batch = current_batch
+                break
+            visible_results.extend(page_visible[:requested_limit])
+            current_batch = response.next_batch.strip() if response.next_batch is not None else None
+            if not current_batch or current_batch in seen_batches:
+                break
+            seen_batches.add(current_batch)
+            path = self._build_search_path(current_batch)
 
-        if isinstance(response, _MatrixSearchResponse):
-            window = await read_room_history_window(context, room_id)
-            normalized_results: list[dict[str, object]] = []
-            include_context = event_context is not None
-            for raw_result in response.results:
-                event_payload = self._normalize_search_event_payload(raw_result.get("result"))
-                if not await window.allows_timestamp(event_payload["origin_server_ts"]):
-                    continue
-                rank = raw_result.get("rank")
-                normalized_result: dict[str, object] = {
-                    "rank": float(rank) if isinstance(rank, (int, float)) else 0.0,
-                    **event_payload,
-                }
-                if include_context:
-                    context_payload = await self._normalize_search_context_payload(
-                        raw_result.get("context"),
-                        window,
-                        event_payload["sender"],
-                    )
-                    if context_payload is not None:
-                        normalized_result["context"] = context_payload
-                normalized_results.append(normalized_result)
-
-            return self._payload(
-                "ok",
-                action="search",
-                room_id=room_id,
-                count=len(normalized_results),
-                next_batch=response.next_batch,
-                results=normalized_results,
-            )
-
-        return self._error_payload(
+        return self._payload(
+            "ok",
             action="search",
             room_id=room_id,
-            message="Failed to search Matrix room events.",
-            response=response,
+            count=len(visible_results),
+            next_batch=out_next_batch,
+            results=visible_results,
         )
 
     async def _prepare_action(

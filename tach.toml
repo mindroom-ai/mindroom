@@ -852,6 +852,7 @@ depends_on = [
     "mindroom.logging_config",
 ]
 visibility = [
+    "mindroom.custom_tools.room_read_history",
     "mindroom.bot",
     "mindroom.contacts.policy",
     "mindroom.conversation_resolver",
@@ -4493,6 +4494,8 @@ depends_on = [
     "mindroom.matrix.history_visibility",
     "mindroom.requester_identity",
     "mindroom.thread_tags",
+    "mindroom.constants",
+    "mindroom.matrix.conversation_reads",
 ]
 visibility = [
     "mindroom.custom_tools.matrix_api",
@@ -4806,11 +4809,9 @@ depends_on = [
 [[modules]]
 path = "mindroom.custom_tools.thread_tags"
 depends_on = [
-    "mindroom.matrix.event_info",
     "mindroom.custom_tools.room_read_history",
     "mindroom.custom_tools.attachment_helpers",
     "mindroom.custom_tools.tool_payloads",
-    "mindroom.thread_tag_vocabulary",
     "mindroom.thread_tags",
     "mindroom.tool_system.authoring",
     "mindroom.matrix.room_thread_pages",
@@ -7124,6 +7125,7 @@ depends_on = [
     "mindroom.tools.native_helpers",
     "mindroom.logging_config",
     "mindroom.requester_identity",
+    "mindroom.matrix.room_thread_pages",
 ]
 
 [[modules]]
@@ -7967,6 +7969,7 @@ depends_on = [
     "mindroom.matrix_identifiers",
 ]
 visibility = [
+    "mindroom.custom_tools.matrix_api",
     "mindroom.matrix.room_history_reads",
     "mindroom.matrix.room_thread_reads",
     "mindroom.custom_tools.matrix_room_threads",
@@ -11686,6 +11689,7 @@ from = ["mindroom.matrix.client_visible_messages"]
 
 [[interfaces]]
 expose = [
+    "MAX_FILTERED_THREADS_PAGES",
     "ROOM_HISTORY_MESSAGE_TYPES",
     "RoomThreadsPageError",
     "ThreadRootEvent",
@@ -11704,7 +11708,6 @@ from = ["mindroom.matrix.room_thread_pages"]
 
 [[interfaces]]
 expose = [
-    "MAX_FILTERED_THREADS_PAGES",
     "FilteredThreadPage",
     "enumerate_room_thread_root_ids",
     "fetch_room_thread_state",

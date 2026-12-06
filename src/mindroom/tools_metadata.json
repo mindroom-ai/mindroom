@@ -1041,7 +1041,7 @@
       "consumes_workspace_paths": false,
       "default_execution_target": "primary",
       "dependencies": null,
-      "description": "Tag, untag, and list tags on conversation threads (actions: 'tag', 'untag', 'list')",
+      "description": "Tag, untag, and list visible tags on conversation threads (actions: 'tag', 'untag', 'list')",
       "display_name": "Thread Tags",
       "docs_url": "https://docs.mindroom.chat/tools/matrix-and-attachments/#thread_tags",
       "executes_code": false,

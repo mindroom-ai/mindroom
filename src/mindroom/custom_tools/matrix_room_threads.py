@@ -23,9 +23,12 @@ from mindroom.matrix.client_visible_messages import (
     thread_root_body_preview,
     trusted_visible_sender_ids,
 )
-from mindroom.matrix.room_thread_pages import RoomThreadsPageError, room_thread_mode_from_state_events
-from mindroom.matrix.room_thread_reads import (
+from mindroom.matrix.room_thread_pages import (
     MAX_FILTERED_THREADS_PAGES,
+    RoomThreadsPageError,
+    room_thread_mode_from_state_events,
+)
+from mindroom.matrix.room_thread_reads import (
     fetch_room_thread_state,
     get_filtered_room_threads_page,
     get_room_threads_page_with_state,
@@ -70,7 +73,6 @@ class _RoomWorkflow:
     identities: _Identities
     labels: dict[str, dict[str, object]]
     resting_later: set[str]
-    include_standalone_roots: bool
     classify: Callable[[str, int | None], dict[str, object]]
     checked_questions: set[str] = field(default_factory=set)
 
@@ -234,8 +236,7 @@ async def _workflow_snapshot(
         for tid, label in labels.items()
         if label["workflow"] == "later" and (facts[tid].get("snoozed_until_ts") or 0) <= now
     }
-    standalone = room_thread_mode_from_state_events(state.events) != "room"
-    return _RoomWorkflow(room_id, identities, labels, resting, standalone, classify)
+    return _RoomWorkflow(room_id, identities, labels, resting, classify)
 
 
 async def _check_questions(  # noqa: C901
@@ -392,15 +393,14 @@ async def _read_thread_page(
     max_threads_pages: int = MAX_FILTERED_THREADS_PAGES,
 ) -> _RoomThreads:
     client = context.client
-    filter_workflow = workflow is not None and workflow != "all"
+    workflow_filter = None if workflow == "all" else workflow
     if previous is not None and previous.window is not None:
         scan, window, standalone = previous.snapshot, previous.window, previous.include_standalone_roots
     else:
         state = await fetch_room_thread_state(client, room_id, workflow=workflow, page_token=page_token)
         window = await read_room_history_window(context, room_id, state_events=state.events)
         scan = None if identities is None else await _workflow_snapshot(context, room_id, state, identities, window)
-        standalone = room_thread_mode_from_state_events(state.events) != "room"
-        if not filter_workflow and window.is_unrestricted:
+        if workflow_filter is None and window.is_unrestricted:
             roots, next_token, has_more, _ = await get_room_threads_page_with_state(
                 client,
                 room_id,
@@ -412,6 +412,7 @@ async def _read_thread_page(
             )
             rows = await _thread_rows(client, room_id, roots, scan, window)
             return _RoomThreads(rows, has_more, next_token, snapshot=scan, window=window)
+        standalone = room_thread_mode_from_state_events(state.events) != "room"
 
     async def accept(events: Sequence[ThreadRootEvent]) -> set[str]:
         valid = [
@@ -419,10 +420,10 @@ async def _read_thread_page(
             for event in events
             if _thread_row(room_id, event) is not None and await window.allows_timestamp(event.server_timestamp)
         ]
-        if filter_workflow and scan is not None:
+        if workflow_filter is not None and scan is not None:
             # Only resting automations can change buckets in the scan; idle rows stay in needs_you.
             await _check_questions(client, valid, scan, window)
-            return {event.event_id for event in valid if scan.label(event.event_id)["workflow"] == workflow}
+            return {event.event_id for event in valid if scan.label(event.event_id)["workflow"] == workflow_filter}
         return {event.event_id for event in valid}
 
     page = await get_filtered_room_threads_page(
@@ -435,7 +436,7 @@ async def _read_thread_page(
         paginate=paginate,
         resume=previous.page if previous else None,
         max_threads_pages=max_threads_pages,
-        match_ids=scan.match_ids(workflow) if scan is not None and workflow not in (None, "all") else None,
+        match_ids=scan.match_ids(workflow_filter) if scan is not None and workflow_filter is not None else None,
         accept_events=accept,
     )
     rows = await _thread_rows(client, room_id, page.roots, scan, window)

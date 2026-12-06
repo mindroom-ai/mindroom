@@ -681,7 +681,7 @@ class MatrixMessageOperations:
     ) -> MatrixMessageOperationResult:
         reader = context.conversation_reader
         window = await read_room_history_window(context, room_id)
-        thread_messages = await complete_thread_history(reader, room_id, thread_id)
+        local_history = thread_messages = await complete_thread_history(reader, room_id, thread_id)
         root = next((message for message in thread_messages if message.event_id == thread_id), None)
         if root is not None and await window.allows_message(root):
             # A fork reads as its parent's messages up to the fork point, then its own.
@@ -713,7 +713,8 @@ class MatrixMessageOperations:
             source_room = message.room_id or room_id
             if source_room not in windows:
                 windows[source_room] = await read_room_history_window(context, source_room)
-            if await windows[source_room].allows_message(message):
+            known_history = local_history if source_room == room_id and message.thread_id == thread_id else None
+            if await windows[source_room].allows_message(message, thread_history=known_history):
                 visible_messages.append(message)
         recent_messages = visible_messages[-read_limit:]
         return self._result(

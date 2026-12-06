@@ -62,12 +62,16 @@ class RoomHistoryState:
     @property
     def has_initial_visibility(self) -> bool:
         """Whether state gives no indication that the current policy replaced an earlier one."""
-        if self.visibility_event is None:
-            return True
-        unsigned = self.visibility_event.get("unsigned")
-        if isinstance(unsigned, Mapping) and (unsigned.get("replaces_state") is not None or "prev_content" in unsigned):
+        if self.create_event is None:
             return False
-        return self.create_event is not None
+        if self.visibility_event is None or "unsigned" not in self.visibility_event:
+            return True
+        unsigned = self.visibility_event["unsigned"]
+        return (
+            isinstance(unsigned, Mapping)
+            and unsigned.get("replaces_state") is None
+            and not {"prev_content", "redacted_because", "redacted_by"} & unsigned.keys()
+        )
 
     @classmethod
     def from_events(cls, state_events: Iterable[Mapping[str, Any]]) -> RoomHistoryState:

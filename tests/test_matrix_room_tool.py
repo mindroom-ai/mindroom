@@ -70,11 +70,19 @@ from tests.trigger_store_helpers import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterable, Iterator
     from contextlib import AbstractContextManager
 
 _NEXT_BATCH_PAGE_TOKEN = "next_batch"  # noqa: S105
 _THREAD_PAGE_TOKEN = "tok123"  # noqa: S105
+
+
+def _shared_room_state(room_id: str, events: Iterable[object] = ()) -> nio.RoomGetStateResponse:
+    """A complete state response for an ordinary room with default shared history."""
+    return nio.RoomGetStateResponse(
+        events=[{"type": "m.room.create", "state_key": "", "content": {}}, *events],
+        room_id=room_id,
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -96,7 +104,7 @@ def _make_context(
     client.rooms = {}
     client.olm = None
     client.user_id = "@mindroom_general:localhost"
-    client.room_get_state = AsyncMock(return_value=nio.RoomGetStateResponse(events=[], room_id=room_id))
+    client.room_get_state = AsyncMock(return_value=_shared_room_state(room_id))
     return make_test_tool_runtime_context(
         agent_name="general",
         target=MessageTarget.resolve(
@@ -1926,7 +1934,7 @@ _SNOOZE_END_MS = int(datetime(2999, 1, 1, tzinfo=UTC).timestamp() * 1000)
 def _workflow_context(events: list[dict[str, object]]) -> ToolRuntimeContext:
     """A context whose room state holds `events` and in which the general agent is replying in `$busy`."""
     ctx = _make_context()
-    ctx.client.room_get_state.return_value = nio.RoomGetStateResponse(events=events, room_id="!room:localhost")
+    ctx.client.room_get_state.return_value = _shared_room_state(events=events, room_id="!room:localhost")
     bot = MagicMock(
         active_working_thread_ids_for_room=lambda room_id: frozenset({"$busy"} if room_id == ctx.room_id else ()),
     )
@@ -2048,6 +2056,7 @@ async def test_threads_filter_finds_matches_buried_behind_resolved_roots(workflo
             roots.append(_thread_event(f"$match-{i}", ts=2000 - i))
         following = str(i + 1) if i + 1 < page_count or workflow == "later" else None
         pages[ctx.room_id, str(i) if i else None] = roots, following
+    ctx.client.room_get_state.return_value = _shared_room_state(ctx.room_id, state)
     counts = _serve_workflow_pages(ctx, pages)
     with tool_runtime_context(ctx), patch(_APPROVAL_STORE, return_value=None):
         payload = json.loads(await MatrixRoomTools().matrix_room(action="threads", workflow=workflow))
@@ -2223,7 +2232,6 @@ async def test_workflow_question_probe_does_not_repeat_during_row_hydration() ->
         (1000, frozenset({_AGENT_ID}), {ctx.requester_id}),
         {"$asking": {"workflow": "later"}},
         {"$asking"},
-        False,
         lambda _tid, ts: {"workflow": "needs_you", "why": "question"} if ts else {"workflow": "later"},
     )
     root = _thread_event(
@@ -2378,7 +2386,7 @@ def _all_rooms_context(shared_members: object = None, **members: object) -> Tool
 
     ctx.client.joined_members = AsyncMock(side_effect=joined_members)
     ctx.client.room_get_state = AsyncMock(
-        side_effect=lambda room_id: nio.RoomGetStateResponse(events=[], room_id=room_id),
+        side_effect=lambda room_id: _shared_room_state(room_id),
     )
     return ctx
 
@@ -2428,7 +2436,7 @@ async def test_workflow_thread_listing_reuses_state_and_masks_cross_room_standal
     ctx = _all_rooms_context()
     client = ctx.client
     client.access_token = "test-token"  # noqa: S105
-    client.room_get_state.side_effect = lambda room_id: nio.RoomGetStateResponse(
+    client.room_get_state.side_effect = lambda room_id: _shared_room_state(
         room_id=room_id,
         events=[{"type": ROOM_THREAD_MODE_EVENT_TYPE, "state_key": "", "content": {"mode": mode}}],
     )
@@ -2468,6 +2476,7 @@ async def test_workflow_thread_listing_reuses_state_and_masks_cross_room_standal
     assert (stripped["timestamp"], stripped["latest_activity_ts"], stripped["reply_count"]) == (1000, 1200, 1)
     wanted_rooms = [ctx.room_id, "!shared:localhost"] if target == "all" else [ctx.room_id]
     assert sorted(call.args[0] for call in client.room_get_state.await_args_list) == sorted(wanted_rooms)
+    client.room_get_event.assert_not_awaited()
     client.room_get_state_event.assert_not_awaited()
 
 
@@ -2545,7 +2554,7 @@ async def test_threads_all_rooms_closed_bucket_only_scans_rooms_with_candidates(
     ctx = _all_rooms_context()
     candidate = "$busy" if workflow == "working" else "$snoozed"
     state = [_tag_event(candidate, "snoozed", _SNOOZE)] if workflow == "later" else []
-    ctx.client.room_get_state.side_effect = lambda room_id: nio.RoomGetStateResponse(
+    ctx.client.room_get_state.side_effect = lambda room_id: _shared_room_state(
         events=state if room_id == ctx.room_id else [],
         room_id=room_id,
     )
@@ -2580,7 +2589,7 @@ async def test_threads_all_rooms_shares_extra_page_budget(workflow: str) -> None
     state = [_ROOM_MODE_STATE, _tag_event("$done", "resolved")]
     if workflow == "later":
         state += [_tag_event("$match", "snoozed", _SNOOZE), _tag_event("$unseen", "snoozed", _SNOOZE)]
-    ctx.client.room_get_state.side_effect = lambda room_id: nio.RoomGetStateResponse(events=state, room_id=room_id)
+    ctx.client.room_get_state.side_effect = lambda room_id: _shared_room_state(events=state, room_id=room_id)
     pages = {
         (room_id, str(i) if i else None): (
             [_thread_event("$match" if room_id == ctx.room_id and i == 1 else "$done")],
@@ -2614,7 +2623,7 @@ async def test_threads_all_rooms_keeps_first_pass_rows_when_top_up_is_rate_limit
     if workflow == "working":
         bot = MagicMock(active_working_thread_ids_for_room=lambda room_id: candidates.get(room_id, frozenset()))
         ctx = replace(ctx, orchestrator=MagicMock(agent_bots={"general": bot}))
-    ctx.client.room_get_state.side_effect = lambda room_id: nio.RoomGetStateResponse(
+    ctx.client.room_get_state.side_effect = lambda room_id: _shared_room_state(
         events=[
             _ROOM_MODE_STATE,
             *(_tag_event(tid, "snoozed", _SNOOZE) for tid in candidates[room_id] if workflow == "later"),
@@ -2649,7 +2658,7 @@ async def test_threads_all_rooms_later_prefers_newer_native_roots_from_second_pa
     """An older standalone root found on pass one must not displace a newer match from pass two."""
     ctx = _all_rooms_context(shared_members=_joined(_AGENT_ID))
     roots = ["$newest", "$newer", "$standalone"]
-    ctx.client.room_get_state.side_effect = lambda room_id: nio.RoomGetStateResponse(
+    ctx.client.room_get_state.side_effect = lambda room_id: _shared_room_state(
         events=[_tag_event(tid, "snoozed", _SNOOZE) for tid in roots],
         room_id=room_id,
     )
@@ -2684,7 +2693,7 @@ async def test_threads_all_rooms_later_prefers_newer_native_roots_from_second_pa
 async def test_threads_all_rooms_full_page_skips_unneeded_second_pass(*, has_replies: bool) -> None:
     """A full native page or exhausted native history does not trigger a second pass."""
     ctx = _all_rooms_context(shared_members=_joined(_AGENT_ID))
-    ctx.client.room_get_state.side_effect = lambda room_id: nio.RoomGetStateResponse(
+    ctx.client.room_get_state.side_effect = lambda room_id: _shared_room_state(
         events=[_tag_event(tid, "snoozed", _SNOOZE) for tid in ("$here", "$unseen")],
         room_id=room_id,
     )
@@ -2713,7 +2722,7 @@ async def test_threads_all_rooms_later_finds_standalone_root_on_third_history_pa
     """The cross-room native-page budget must not truncate the initial standalone-root scan."""
     ctx = _all_rooms_context()
     tags = [_tag_event("$resolved", "resolved"), _tag_event("$snoozed", "snoozed", _SNOOZE)]
-    ctx.client.room_get_state.side_effect = lambda room_id: nio.RoomGetStateResponse(
+    ctx.client.room_get_state.side_effect = lambda room_id: _shared_room_state(
         events=tags if room_id == ctx.room_id else [],
         room_id=room_id,
     )
@@ -2993,7 +3002,7 @@ async def test_threads_all_rooms_skips_bad_records_and_fails_only_the_room_that_
         "!shared:localhost": [],
     }
     ctx.client.room_get_state = AsyncMock(
-        side_effect=lambda room_id: nio.RoomGetStateResponse(events=states[room_id], room_id=room_id),
+        side_effect=lambda room_id: _shared_room_state(events=states[room_id], room_id=room_id),
     )
 
     async def approvals(*, room_id: str, **_kwargs: object) -> dict[str | None, int]:
@@ -3574,7 +3583,7 @@ async def test_threads_encrypted_root_body_preview_cross_room_stays_redacted() -
     ctx = _all_rooms_context()
     persist_schedule_writer(ctx.runtime_paths, _AGENT_ID, entity_name="general")
     ctx.client.room_get_state = AsyncMock(
-        side_effect=lambda room_id: nio.RoomGetStateResponse(events=[_ENCRYPTION_STATE], room_id=room_id),
+        side_effect=lambda room_id: _shared_room_state(events=[_ENCRYPTION_STATE], room_id=room_id),
     )
     now_ms = int(datetime.now(UTC).timestamp() * 1000)
     shared_question = _encrypted_wire_event("$shared_q", sender=_AGENT_ID, ts=now_ms)

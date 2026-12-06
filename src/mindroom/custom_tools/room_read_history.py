@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING, Any
 
 import nio
 
+from mindroom.constants import THREAD_SUMMARY_CONTENT_KEY
+from mindroom.matrix.conversation_reads import complete_thread_history
 from mindroom.matrix.event_info import origin_server_ts_from_event_source
 from mindroom.matrix.history_visibility import RoomHistoryState
 from mindroom.requester_identity import equivalent_requester_ids, is_human_requester_id, is_persisted_managed_entity_id
@@ -18,12 +20,12 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
+    from mindroom.matrix.thread_history_result import ThreadHistoryResult
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
 __all__ = [
     "HISTORY_SCOPED_STATE_TYPES",
     "RoomReadHistoryWindow",
-    "history_scoped_thread_id",
     "read_history_scoped_state_content",
     "read_room_history_window",
 ]
@@ -32,13 +34,30 @@ HISTORY_SCOPED_STATE_TYPES = frozenset({THREAD_TAGS_EVENT_TYPE, "io.mindroom.thr
 _FULL_HISTORY = frozenset({"shared", "world_readable"})
 
 
-def history_scoped_thread_id(event: Mapping[str, Any]) -> str | None:
+def _history_scoped_thread_id(event: Mapping[str, Any]) -> str | None:
     """Extract the root from per-tag keys and older state keyed directly by a thread ID."""
     state_key = event.get("state_key")
     if event.get("type") not in HISTORY_SCOPED_STATE_TYPES or not isinstance(state_key, str):
         return None
     parsed = parse_thread_tag_state_key(state_key)
     return parsed[0] if parsed is not None else state_key
+
+
+def _summary_content(content: object) -> bool:
+    if not isinstance(content, Mapping):
+        return False
+    replacement = content.get("m.new_content")
+    return THREAD_SUMMARY_CONTENT_KEY in content or (
+        isinstance(replacement, Mapping) and THREAD_SUMMARY_CONTENT_KEY in replacement
+    )
+
+
+def _summary_thread(content: object) -> str | None:
+    relation = content.get("m.relates_to") if isinstance(content, Mapping) else None
+    if isinstance(relation, Mapping) and relation.get("rel_type") == "m.thread":
+        root = relation.get("event_id")
+        return root if isinstance(root, str) and root else None
+    return None
 
 
 async def _membership_cutoffs(
@@ -88,6 +107,7 @@ class RoomReadHistoryWindow:
     _cutoffs: tuple[int | None, int | None] | None = None
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     _event_allowed: dict[str, bool] = field(default_factory=dict)
+    _thread_allowed: dict[str, bool] = field(default_factory=dict)
 
     @property
     def is_unrestricted(self) -> bool:
@@ -121,7 +141,7 @@ class RoomReadHistoryWindow:
             return True
         return await self.allows_timestamp(event.get("origin_server_ts")) and (
             self.is_unrestricted
-            or ((root := history_scoped_thread_id(event)) is not None and await self.allows_event(root))
+            or ((root := _history_scoped_thread_id(event)) is not None and await self.allows_event(root))
         )
 
     async def allows_event(self, event_id: str) -> bool:
@@ -143,6 +163,43 @@ class RoomReadHistoryWindow:
             origin_server_ts_from_event_source(response.event.source),
         )
 
+    async def allows_raw_event(self, event: object) -> bool:
+        """Verify a raw event and the source history of any summary notice."""
+        if (
+            not isinstance(event, Mapping)
+            or not await self.allows_timestamp(event.get("origin_server_ts"))
+            or not await self.allows_state_event(event)
+        ):
+            return False
+        content = event.get("content")
+        return (
+            self.is_unrestricted
+            or not _summary_content(content)
+            or await self._allows_summary(
+                _summary_thread(content),
+            )
+        )
+
+    async def _allows_summary(self, thread_id: str | None, messages: ThreadHistoryResult | None = None) -> bool:
+        if thread_id is None:
+            return False
+        if thread_id not in self._thread_allowed:
+            allowed = False
+            if await self.allows_event(thread_id):
+                try:
+                    if messages is None:
+                        messages = await complete_thread_history(
+                            self._context.conversation_reader,
+                            self._room_id,
+                            thread_id,
+                        )
+                    allowed = messages.is_full_history and await self.allows_thread(thread_id, messages)
+                except Exception:
+                    # Unavailable history cannot justify exposing a derived title.
+                    allowed = False
+            self._thread_allowed[thread_id] = allowed
+        return self._thread_allowed[thread_id]
+
     async def sanitize_event(self, event: dict[str, Any]) -> dict[str, Any]:
         """Remove predecessor content and bundled events the requester cannot read."""
         raw = event.get("unsigned")
@@ -155,7 +212,7 @@ class RoomReadHistoryWindow:
                 unsigned.pop("prev_content", None)
                 unsigned.pop("prev_sender", None)
         if isinstance(redaction := raw.get("redacted_because"), dict):
-            if await self.allows_timestamp(redaction.get("origin_server_ts")):
+            if await self.allows_raw_event(redaction):
                 unsigned["redacted_because"] = await self.sanitize_event(redaction)
             else:
                 unsigned.pop("redacted_because")
@@ -171,15 +228,13 @@ class RoomReadHistoryWindow:
                 if kind == "m.thread":
                     if "latest_event" in value:
                         latest = value["latest_event"]
-                        if not isinstance(latest, dict) or not await self.allows_timestamp(
-                            latest.get("origin_server_ts"),
-                        ):
+                        if not isinstance(latest, dict) or not await self.allows_raw_event(latest):
                             continue
                         value = {**value, "latest_event": await self.sanitize_event(latest)}
                 elif kind == "m.replace" or (
                     not self.is_unrestricted and {"origin_server_ts", "content"} & value.keys()
                 ):
-                    if not await self.allows_timestamp(value.get("origin_server_ts")):
+                    if not await self.allows_raw_event(value):
                         continue
                     value = await self.sanitize_event(value)
             visible[kind] = value
@@ -188,12 +243,27 @@ class RoomReadHistoryWindow:
     async def allows_thread(self, thread_id: str, messages: Sequence[ResolvedVisibleMessage]) -> bool:
         """Verify a complete thread before reading or replacing an aggregate summary."""
         for message in messages:
-            if not await self.allows_message(message):
+            if not await self._allows_message_source(message):
                 return False
         return any(message.event_id == thread_id for message in messages)
 
-    async def allows_message(self, message: ResolvedVisibleMessage) -> bool:
-        """A folded message exposes both its original and its visible replacement."""
+    async def allows_message(
+        self,
+        message: ResolvedVisibleMessage,
+        *,
+        thread_history: ThreadHistoryResult | None = None,
+    ) -> bool:
+        """Allow the original and replacement, and the source history of any summary notice."""
+        return await self._allows_message_source(message) and (
+            self.is_unrestricted
+            or not _summary_content(message.content)
+            or await self._allows_summary(
+                message.thread_id or _summary_thread(message.content),
+                thread_history,
+            )
+        )
+
+    async def _allows_message_source(self, message: ResolvedVisibleMessage) -> bool:
         return (
             await self.allows_timestamp(message.timestamp)
             and (message.edited_timestamp is None or await self.allows_timestamp(message.edited_timestamp))
