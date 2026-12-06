@@ -28,12 +28,12 @@ if TYPE_CHECKING:
 
 @dataclass
 class _HttpResponse:
-    payload: dict[str, Any]
+    payload: dict[str, Any] | list[dict[str, Any]]
     status: int = 200
     content_type: str = "application/json"
     content_disposition: None = None
 
-    async def json(self) -> dict[str, Any]:
+    async def json(self) -> dict[str, Any] | list[dict[str, Any]]:
         return json.loads(json.dumps(self.payload))
 
 
@@ -109,6 +109,8 @@ async def history(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncItera
     async def transport(_client: nio.AsyncClient, method: str, path: str, *_args: object) -> _HttpResponse:
         parsed = urlparse(path)
         assert method == "GET"
+        if parsed.path.endswith("/state"):
+            return _HttpResponse([])
         assert parsed.path.endswith("/messages")
         query = parse_qs(parsed.query)
         assert query["dir"] == ["b"]

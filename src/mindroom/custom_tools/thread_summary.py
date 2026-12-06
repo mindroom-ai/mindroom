@@ -7,6 +7,7 @@ from mindroom.custom_tools.attachment_helpers import (
     resolve_requested_room_id,
     room_access_allowed,
 )
+from mindroom.custom_tools.room_read_history import read_room_history_window
 from mindroom.custom_tools.tool_payloads import custom_tool_payload, tool_context_or_error
 from mindroom.matrix.provenance import TurnOutput
 from mindroom.thread_summary.notices import ThreadSummaryWriteError, set_manual_thread_summary
@@ -75,11 +76,13 @@ class ThreadSummaryTools(Toolkit):
                 room_id=resolved_room_id,
                 message="summary must be a non-empty string.",
             )
+        window = await read_room_history_window(context, resolved_room_id)
         thread_target = await resolve_canonical_tool_thread_target(
             context,
             room_id=resolved_room_id,
             thread_id=thread_id,
             fail_closed_on_normalization_error=True,
+            read_event_info=None if window.is_unrestricted else window.readable_event_info,
         )
         if thread_target.error is not None:
             return self._payload(
@@ -105,6 +108,7 @@ class ThreadSummaryTools(Toolkit):
                 entity_name=context.agent_name,
                 membership_index=context.require_agent_reply_memberships(),
                 pin=pin,
+                allows_history=window.allows_thread,
             )
         except ThreadSummaryWriteError as exc:
             return self._payload(

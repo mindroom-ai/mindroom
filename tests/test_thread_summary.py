@@ -92,7 +92,11 @@ from mindroom.thread_summary.schedule import (
     thread_summary_message_count_hint,
 )
 from mindroom.thread_summary.state import THREAD_SUMMARY_MAX_LENGTH, SummaryState
-from mindroom.thread_tag_vocabulary import claim_vocabulary_check, load_tag_vocabulary_snapshot
+from mindroom.thread_tag_vocabulary import (
+    _load_tag_vocabulary_snapshot,
+    claim_vocabulary_check,
+    maybe_rebuild_tag_vocabulary,
+)
 from mindroom.thread_tags import THREAD_TAGS_EVENT_TYPE
 from mindroom.tool_system.events import ToolTraceEntry, build_tool_trace_content
 from mindroom.turn_policy import DispatchPlan, PreparedDispatch
@@ -306,6 +310,7 @@ class _RoomState:
 
     user_id: str
     events: dict[str, dict[str, object]] = field(default_factory=dict)
+    history_visibility: str | None = None
     failing_reads: frozenset[int] = frozenset()
     read_failure: Exception | nio.RoomGetStateError = field(default_factory=lambda: TimeoutError("state timeout"))
     failing_tags: frozenset[str] = frozenset()
@@ -349,10 +354,20 @@ class _RoomState:
         failure = self._count_read()
         if failure is not None:
             return failure
-        events: list[dict[str, object]] = [
+        events: list[dict[str, object]] = [{"type": "m.room.create", "state_key": "", "content": {}}]
+        events.extend(
             {"type": THREAD_TAGS_EVENT_TYPE, "state_key": key, "content": content}
             for key, content in self.events.items()
-        ]
+        )
+        if self.history_visibility is not None:
+            events.append(
+                {
+                    "type": "m.room.history_visibility",
+                    "state_key": "",
+                    "origin_server_ts": 1000,
+                    "content": {"history_visibility": self.history_visibility},
+                },
+            )
         rooms = self._client.rooms if self._client is not None and isinstance(self._client.rooms, dict) else {}
         room = rooms.get(room_id)
         if room is not None:
@@ -2208,7 +2223,7 @@ class TestMaybeGenerateThreadSummary:
         assert _sent_summaries(self.client) == []
         assert self.baselines.is_finalized(_ROOM, _THREAD)
         # Vocabulary upkeep still ran, and nothing wrote tag state.
-        assert load_tag_vocabulary_snapshot(self.rp, _ROOM) is not None
+        assert _load_tag_vocabulary_snapshot(self.rp, _ROOM) is not None
         self.client.room_put_state.assert_not_awaited()
 
         # Explicit retitle=True bypasses finalized state, writes a fresh title, and never retags.
@@ -2553,7 +2568,7 @@ class TestMaybeGenerateThreadSummary:
 
         await self._maybe_generate(_mock_config(first_threshold=1))
 
-        assert load_tag_vocabulary_snapshot(self.rp, _ROOM) is None
+        assert _load_tag_vocabulary_snapshot(self.rp, _ROOM) is None
         assert self.room_state.tags(_THREAD) == ["bug"]
 
     async def test_raw_tag_write_failure_does_not_block_remaining_tags_or_summary(self) -> None:
@@ -2774,17 +2789,39 @@ class TestMaybeGenerateThreadSummary:
         assert self.room_state.tags(_THREAD) == ["launch"]
         assert self.baselines.is_finalized(_ROOM, _THREAD)
 
-    async def test_refreshed_vocabulary_snapshot_is_reused_for_initial_enrichment(self) -> None:
+    @pytest.mark.parametrize("confirmed_today", [False, True])
+    async def test_verified_vocabulary_snapshot_is_reused_for_initial_enrichment(self, confirmed_today: bool) -> None:
         """The vocabulary the freshness upkeep rebuilt is what the initial enrichment offers."""
         self.room_state.tag("$other1", "bug")
         self.room_state.tag("$other2", "bug")
+        config = _mock_config()
+        if confirmed_today:
+            assert await maybe_rebuild_tag_vocabulary(self.client, _ROOM, config, self.rp, now=datetime.now(UTC))
         model = self._summarizer(_ThreadEnrichment(title="Summary", tags=["bug"]))
         self._history(_make_due_second_summary_history())
 
-        await self._maybe_generate(_mock_config())
+        await self._maybe_generate(config)
 
         (request,) = model.requests
         assert "- bug (2)" in _prompt(request)
+
+    async def test_enrichment_drops_same_day_vocabulary_after_history_becomes_restricted(self) -> None:
+        """A previously confirmed rebuild is not authority to reuse a room's tags in an enrichment prompt."""
+        self.room_state.tag("$other", "formerly-public-tag")
+        config = _mock_config()
+        assert await maybe_rebuild_tag_vocabulary(self.client, _ROOM, config, self.rp, now=datetime.now(UTC))
+        assert _load_tag_vocabulary_snapshot(self.rp, _ROOM) is not None
+        self.room_state.history_visibility = "joined"
+        model = self._summarizer(_ThreadEnrichment(title="Summary", tags=["new-tag"]))
+        self._history(_make_due_second_summary_history())
+
+        await self._maybe_generate(config)
+
+        (request,) = model.requests
+        assert "formerly-public-tag" not in _prompt(request)
+        assert "(no reusable short tags in use yet)" in _prompt(request)
+        assert _load_tag_vocabulary_snapshot(self.rp, _ROOM) is None
+        assert self.room_state.tags(_THREAD) == ["new-tag"]
 
     async def test_model_resolution_failure_cools_down_untitled_thread(self) -> None:
         """Room override lookup failures on untitled threads enter cooldown without advancing the baseline."""

@@ -19,6 +19,9 @@ from mindroom.requester_identity import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
+    from mindroom.matrix.event_info import EventInfo
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
 __all__ = [
@@ -242,6 +245,7 @@ async def resolve_canonical_tool_thread_target(
     allow_context_fallback: bool = True,
     fail_closed_on_normalization_error: bool = False,
     allow_standalone_root: bool = False,
+    read_event_info: Callable[[str], Awaitable[EventInfo | None]] | None = None,
 ) -> _CanonicalToolThreadTarget:
     """Resolve one tool thread target into the canonical thread root or a stable error."""
     requested_thread_id = resolve_context_thread_id(
@@ -264,6 +268,7 @@ async def resolve_canonical_tool_thread_target(
             room_id,
             requested_thread_id,
             allow_standalone_root=allow_standalone_root,
+            read_event_info=read_event_info,
         )
     except Exception:
         if not fail_closed_on_normalization_error:
@@ -282,7 +287,13 @@ async def resolve_canonical_tool_thread_target(
     )
 
 
-async def explicit_thread_root(context: ToolRuntimeContext, *, room_id: str, thread_id: str) -> str:
+async def explicit_thread_root(
+    context: ToolRuntimeContext,
+    *,
+    room_id: str,
+    thread_id: str,
+    read_event_info: Callable[[str], Awaitable[EventInfo | None]] | None = None,
+) -> str:
     """Return the root of the thread an explicit thread ID belongs to, or the ID itself.
 
     Matrix rejects a reply as a thread root, so a reply event ID resolves to its
@@ -295,6 +306,7 @@ async def explicit_thread_root(context: ToolRuntimeContext, *, room_id: str, thr
         room_id=room_id,
         thread_id=thread_id,
         fail_closed_on_normalization_error=True,
+        read_event_info=read_event_info,
     )
     return target.canonical_thread_id or thread_id
 

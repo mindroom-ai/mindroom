@@ -19,6 +19,7 @@ from nio.responses import RoomThreadsResponse
 
 from mindroom.logging_config import get_logger
 from mindroom.matrix.room_thread_pages import (
+    MAX_FILTERED_THREADS_PAGES,
     RoomThreadsPageError,
     ThreadRootEvent,
     event_activity_ts,
@@ -28,7 +29,6 @@ from mindroom.matrix.room_thread_pages import (
     raw_room_messages_page,
     read_room_thread_mode,
     refresh_buffered_standalone_roots,
-    room_thread_mode_from_state_events,
     room_threads_page,
     thread_root_ids_page,
 )
@@ -38,13 +38,11 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Collection, Sequence
 
 __all__ = [
-    "MAX_FILTERED_THREADS_PAGES",
     "FilteredThreadPage",
     "enumerate_room_thread_root_ids",
     "fetch_room_thread_state",
     "get_filtered_room_threads_page",
-    "get_room_threads_page",
-    "get_room_threads_page_with_state",
+    "get_room_threads_listing",
     "recent_thread_reply_sources",
 ]
 
@@ -54,7 +52,6 @@ _MAX_ENUMERATED_THREAD_ROOTS = 2000
 _MAX_THREAD_ENUMERATION_PAGES = 100
 _MAX_STANDALONE_ROOT_SCAN_PAGES = 20
 _MAX_THREADS_PAGES_PER_CALL = 5
-MAX_FILTERED_THREADS_PAGES = 10
 _MAX_STANDALONE_SCAN_PAGES_PER_CALL = 5
 _THREADS_CURSOR_PREFIX = "mr_threads_v1:"
 _MAX_THREAD_CURSORS = 256
@@ -66,15 +63,20 @@ async def _enumerate_native_roots(
     room_id: str,
     max_thread_roots: int,
     page_size: int,
+    allows_timestamp: Callable[[object], Awaitable[bool]] | None,
 ) -> tuple[dict[str, int], bool]:
     roots: dict[str, int] = {}
     seen_tokens: set[str] = set()
+    seen_roots: set[str] = set()
     token = None
     for page_count in range(1, _MAX_THREAD_ENUMERATION_PAGES + 1):
         page, next_token = await thread_root_ids_page(client, room_id, limit=page_size, page_token=token)
-        before = len(roots)
-        for root_id, ts in page:
-            if not root_id or root_id in roots:
+        before = len(seen_roots)
+        for root_id, ts, origin_ts in page:
+            if not root_id or root_id in seen_roots:
+                continue
+            seen_roots.add(root_id)
+            if allows_timestamp is not None and not await allows_timestamp(origin_ts):
                 continue
             if len(roots) >= max_thread_roots:
                 return roots, True
@@ -90,7 +92,7 @@ async def _enumerate_native_roots(
                 reason="empty_page" if not page else "repeated_token" if next_token in seen_tokens else "page_cap",
             )
             break
-        if len(roots) in (before, max_thread_roots):
+        if len(seen_roots) == before or len(roots) >= max_thread_roots:
             break
         seen_tokens.add(next_token)
         token = next_token
@@ -102,6 +104,7 @@ async def _enumerate_standalone_roots(
     room_id: str,
     native: dict[str, int],
     max_thread_roots: int,
+    allows_timestamp: Callable[[object], Awaitable[bool]] | None,
 ) -> tuple[dict[str, int], bool]:
     cutoff = native[next(reversed(native))] if len(native) >= max_thread_roots else None
     standalone: dict[str, int] = {}
@@ -115,6 +118,7 @@ async def _enumerate_standalone_roots(
                 and event.event_id not in native
                 and event.event_id not in standalone
                 and is_standalone_thread_root(client, room_id, event)
+                and (allows_timestamp is None or await allows_timestamp(event.server_timestamp))
             ):
                 if len(standalone) >= max_thread_roots:
                     return standalone, True
@@ -138,14 +142,21 @@ async def enumerate_room_thread_root_ids(
     max_thread_roots: int = _MAX_ENUMERATED_THREAD_ROOTS,
     page_size: int = 100,
     include_standalone_roots: bool = False,
+    allows_timestamp: Callable[[object], Awaitable[bool]] | None = None,
 ) -> tuple[list[str], bool]:
     """Enumerate native /threads IDs, optionally merging recent standalone roots by activity."""
     if max_thread_roots <= 0:
         return [], True
-    native, truncated = await _enumerate_native_roots(client, room_id, max_thread_roots, page_size)
+    native, truncated = await _enumerate_native_roots(client, room_id, max_thread_roots, page_size, allows_timestamp)
     if not include_standalone_roots:
         return list(native), truncated
-    standalone, messages_truncated = await _enumerate_standalone_roots(client, room_id, native, max_thread_roots)
+    standalone, messages_truncated = await _enumerate_standalone_roots(
+        client,
+        room_id,
+        native,
+        max_thread_roots,
+        allows_timestamp,
+    )
     merged = native | standalone
     ordered = sorted(merged, key=merged.__getitem__, reverse=True)
     return ordered[:max_thread_roots], truncated or messages_truncated or len(merged) > max_thread_roots
@@ -417,7 +428,7 @@ async def _read_buffered_page(
     )
 
 
-async def _get_room_threads_listing(
+async def get_room_threads_listing(
     client: nio.AsyncClient,
     room_id: str,
     *,
@@ -427,6 +438,7 @@ async def _get_room_threads_listing(
     paginate: bool,
     workflow: str | None = None,
 ) -> _ThreadListing:
+    """List roots with or without a resumable cursor, retaining whether more history remains."""
     state = _load_thread_cursor(page_token, room_id, client, workflow)
     if limit <= 0:
         return [], None, False
@@ -447,33 +459,11 @@ async def _get_room_threads_listing(
     return roots, _store_thread_cursor(cursor) if paginate and cursor is not None else None, cursor is not None
 
 
-async def get_room_threads_page(
-    client: nio.AsyncClient,
-    room_id: str,
-    *,
-    limit: int,
-    page_token: str | None = None,
-    include_standalone_roots: bool | None = None,
-    workflow: str | None = None,
-) -> tuple[list[ThreadRootEvent], str | None]:
-    """List native and eligible reply-less roots, re-reading unread native pages with /threads."""
-    roots, next_token, _ = await _get_room_threads_listing(
-        client,
-        room_id,
-        limit=limit,
-        page_token=page_token,
-        include_standalone_roots=include_standalone_roots,
-        paginate=True,
-        workflow=workflow,
-    )
-    return roots, next_token
-
-
 async def fetch_room_thread_state(
     client: nio.AsyncClient,
     room_id: str,
     *,
-    workflow: str,
+    workflow: str | None,
     page_token: str | None = None,
 ) -> nio.RoomGetStateResponse:
     """Validate the listing cursor, then read room state for the mode and workflow labels."""
@@ -489,44 +479,6 @@ async def fetch_room_thread_state(
             retry_after_ms=getattr(state, "retry_after_ms", None),
         )
     return state
-
-
-async def get_room_threads_page_with_state(
-    client: nio.AsyncClient,
-    room_id: str,
-    *,
-    limit: int,
-    page_token: str | None = None,
-    workflow: str | None,
-    paginate: bool = True,
-) -> tuple[list[ThreadRootEvent], str | None, bool, nio.RoomGetStateResponse | None]:
-    """Reuse workflow state for mode gating; unlabelled listings only read the mode when needed."""
-    state = (
-        await fetch_room_thread_state(client, room_id, workflow=workflow, page_token=page_token)
-        if workflow is not None
-        else None
-    )
-    standalone = None if state is None else room_thread_mode_from_state_events(state.events) != "room"
-    if paginate:
-        roots, next_token = await get_room_threads_page(
-            client,
-            room_id,
-            limit=limit,
-            page_token=page_token,
-            include_standalone_roots=standalone,
-            workflow=workflow,
-        )
-        return roots, next_token, next_token is not None, state
-    roots, _, has_more = await _get_room_threads_listing(
-        client,
-        room_id,
-        limit=limit,
-        page_token=page_token,
-        include_standalone_roots=standalone,
-        paginate=False,
-        workflow=workflow,
-    )
-    return roots, None, has_more, state
 
 
 @dataclass(frozen=True, slots=True)
@@ -553,7 +505,7 @@ async def get_filtered_room_threads_page(
     room_id: str,
     *,
     limit: int,
-    workflow: str,
+    workflow: str | None,
     include_standalone_roots: bool,
     page_token: str | None = None,
     paginate: bool = True,
@@ -567,7 +519,14 @@ async def get_filtered_room_threads_page(
     if limit <= 0 or (match_ids is not None and not match_ids) or (resume is not None and state is None):
         return FilteredThreadPage([])
     if state is None:
-        state = _ThreadCursorState(room_id, _client_scope(client), workflow=workflow)
+        # A room may become restricted between an unfiltered native page and its continuation.
+        state = _ThreadCursorState(
+            room_id,
+            _client_scope(client),
+            workflow=workflow,
+            threads_token=page_token,
+            messages_done=page_token is not None,
+        )
     if not include_standalone_roots:
         state = replace(state, standalone=(), messages_done=True, messages_token=None)
     roots, cursor = await _read_buffered_page(

@@ -93,6 +93,7 @@ def _encrypted_client(room_id: str, *, encrypted: bool = True, has_olm: bool = T
     client.olm = MagicMock() if has_olm else None
     client.user_id = "@mindroom_agent:localhost"
     client.room_send = AsyncMock(return_value=nio.RoomSendResponse(event_id="$sent", room_id=room_id))
+    client.room_get_state = AsyncMock(return_value=nio.RoomGetStateResponse([], room_id))
     return client
 
 
@@ -591,7 +592,18 @@ async def test_model_read_boundaries_strip_inline_media_keys(tmp_path: Path) -> 
             "content": edit_with_keys,
         },
     )
-    ctx.client.room_get_event = AsyncMock(return_value=raw_response)
+    original = nio.RoomGetEventResponse.from_dict(
+        {
+            "type": "m.room.message",
+            "event_id": "$e1",
+            "sender": "@mindroom_agent:localhost",
+            "origin_server_ts": 999,
+            "content": sent,
+        },
+    )
+    ctx.client.room_get_event = AsyncMock(
+        side_effect=lambda _, event_id: {"$e1": original, "$e2": raw_response}[event_id],
+    )
     with tool_runtime_context(ctx):
         api_payload = json.loads(await MatrixApiTools().matrix_api_read(action="get_event", event_id="$e2"))
     assert api_payload["status"] == "ok"

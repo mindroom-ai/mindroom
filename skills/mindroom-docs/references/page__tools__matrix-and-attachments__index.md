@@ -120,7 +120,7 @@ Without `thread_id`, `action="tag"` and `action="untag"` use the current thread;
 Without `thread_id`, `action="list"` lists the current thread only when no `room_id`, tag filter, or `include_untagged=True` is given; passing any of those without `thread_id` (or calling outside a thread) lists the whole room.
 
 Tag names that are already valid IDs of up to 50 characters are kept; other input is lowercased and hyphenated into a tag of at most 25 characters.
-The `thread_tags()` description shows the agent up to 20 of the room's most-used tags, refreshed daily, so it reuses existing vocabulary.
+Use `thread_tags(action="list")` to discover tags you can read. Automatic thread enrichment can reuse a daily vocabulary only after checking the room’s current history visibility.
 Some tags validate their `data`: `blocked.data.blocked_by` must be a list of strings, `waiting.data.waiting_on` a non-empty string, `priority.data.level` one of `high`, `medium`, or `low`, and `due.data.deadline` an ISO-8601 timestamp.
 
 `resolved` is thread lifecycle state, so `action="tag"` and `action="untag"` reject it; use [`thread_resolution`] instead.

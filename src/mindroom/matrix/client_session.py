@@ -26,6 +26,7 @@ from mindroom.constants import (
 from mindroom.failure_text import failure_text
 from mindroom.logging_config import get_logger
 from mindroom.matrix.encrypted_event_metadata import encryption_visible_metadata
+from mindroom.matrix.history_visibility import is_valid_history_state
 from mindroom.startup_errors import PermanentStartupError
 from mindroom.tls_trust import verifying_ssl_context
 
@@ -82,7 +83,8 @@ def _is_state_event(event: object) -> bool:
     fields = cast("dict[str, object]", event)
     if not all(isinstance(fields.get(field), str) for field in _STATE_EVENT_STRING_FIELDS):
         return False
-    return isinstance(fields.get("origin_server_ts"), int)
+    timestamp = fields.get("origin_server_ts")
+    return isinstance(timestamp, int) and not isinstance(timestamp, bool)
 
 
 class _RoomStateResponse(nio.RoomGetStateResponse):
@@ -90,15 +92,27 @@ class _RoomStateResponse(nio.RoomGetStateResponse):
 
     nio validates every event with jsonschema on the event loop, hundreds of milliseconds per read of a room with
     thousands of state events. A body that is not a list answers with nio's error response, and an entry without the
-    required fields is dropped.
+    required fields is dropped. History readers separately reject snapshots marked as unsafe.
     """
 
+    has_invalid_history_state: bool = False
+
     @classmethod
-    def from_dict(cls, parsed_dict: Any, room_id: str) -> nio.RoomGetStateResponse | nio.RoomGetStateError:  # noqa: ANN401
+    def from_dict(cls, parsed_dict: Any, room_id: str) -> _RoomStateResponse | nio.RoomGetStateError:  # noqa: ANN401
         """Keep the well-formed state events of one room-state body."""
         if not isinstance(parsed_dict, list):
             return cls.create_error(parsed_dict, room_id)
-        return cls([event for event in parsed_dict if _is_state_event(event)], room_id)
+        events = []
+        invalid_history = False
+        for event in parsed_dict:
+            valid_shape = _is_state_event(event)
+            if valid_shape:
+                events.append(event)
+            if not invalid_history:
+                invalid_history = not is_valid_history_state(event, has_wire_fields=valid_shape)
+        response = cls(events, room_id)
+        response.has_invalid_history_state = invalid_history
+        return response
 
 
 @contextmanager

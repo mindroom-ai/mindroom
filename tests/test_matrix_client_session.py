@@ -65,6 +65,71 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
+@pytest.mark.parametrize(
+    ("visibility", "timestamp"),
+    [("joined", None), ("joined", True), ("joined", "42"), (None, 42), ("", 42), ([], 42)],
+)
+def test_malformed_history_visibility_flags_the_room_state_read(visibility: object, timestamp: object) -> None:
+    """Losing a malformed history policy must not turn it into default shared history."""
+    event = {
+        "type": "m.room.history_visibility",
+        "state_key": "",
+        "sender": "@admin:localhost",
+        "event_id": "$policy",
+        "content": {"history_visibility": visibility},
+    }
+    if timestamp is not None:
+        event["origin_server_ts"] = timestamp
+    result = client_session._RoomStateResponse.from_dict([event], "!room:localhost")
+    assert isinstance(result, client_session._RoomStateResponse)
+    assert result.has_invalid_history_state
+    assert result.events == ([event] if timestamp == 42 else [])
+    assert result.room_id == "!room:localhost"
+
+
+@pytest.mark.parametrize(
+    ("event_type", "content"),
+    [("m.room.create", {"predecessor": []}), ("m.room.tombstone", {"replacement_room": 3}), (None, None)],
+)
+def test_room_state_decoder_flags_unusable_upgrade_state(event_type: str | None, content: object) -> None:
+    """Malformed authorization state does not prevent other readers from using the snapshot."""
+    source = {
+        "type": "org.example.state",
+        "state_key": "custom",
+        "sender": "@admin:localhost",
+        "event_id": "$custom",
+        "origin_server_ts": 1,
+        "content": {"custom": [1, 2]},
+    }
+    result = client_session._RoomStateResponse.from_dict([source], "!room:localhost")
+    assert isinstance(result, client_session._RoomStateResponse)
+    assert not result.has_invalid_history_state
+    assert result.events == [source]
+    invalid = None if event_type is None else {**source, "type": event_type, "state_key": "", "content": content}
+    result = client_session._RoomStateResponse.from_dict([source, invalid, {"state_key": "unknown"}], "!room:localhost")
+    assert isinstance(result, client_session._RoomStateResponse)
+    assert result.has_invalid_history_state
+    assert result.events == ([source] if invalid is None else [source, invalid])
+
+
+def test_room_state_decoder_accepts_v12_upgrade_redaction_and_historical_ids() -> None:
+    """Room v12 predecessors need no event ID and redaction may erase a tombstone body."""
+    events = [
+        {"type": "m.room.create", "state_key": "", "content": {"predecessor": {"room_id": "!old:localhost"}}},
+        {"type": "m.room.tombstone", "state_key": "", "content": {}},
+        {"type": "m.room.member", "state_key": "@a!b:example.org", "content": {"membership": "join"}},
+        {"type": "m.room.history_visibility", "state_key": "not-policy", "content": {"invalid": True}},
+    ]
+    state = [
+        {"sender": "@Alice:example.org", "event_id": f"$event{index}", "origin_server_ts": index, **event}
+        for index, event in enumerate(events)
+    ]
+    result = client_session._RoomStateResponse.from_dict(state, "!room:localhost")
+    assert isinstance(result, nio.RoomGetStateResponse)
+    assert not result.has_invalid_history_state
+    assert result.events == state
+
+
 def _runtime_paths(tmp_path: Path) -> RuntimePaths:
     return RuntimePaths(
         config_path=tmp_path / "config.yaml",

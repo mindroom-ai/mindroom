@@ -13,7 +13,12 @@ import nio
 from nio.responses import Response, verify
 from nio.schemas import Schemas
 
-from mindroom.constants import STREAM_STATUS_KEY, UNREADABLE_EDIT_NOTICE, UNREADABLE_SIDECAR_NOTICE
+from mindroom.constants import (
+    STREAM_STATUS_KEY,
+    THREAD_SUMMARY_CONTENT_KEY,
+    UNREADABLE_EDIT_NOTICE,
+    UNREADABLE_SIDECAR_NOTICE,
+)
 from mindroom.entity_resolution import current_internal_sender_ids
 from mindroom.matrix.conversation_hydration import readable_event
 from mindroom.matrix.event_info import EventInfo, reply_to_event_id_from_content
@@ -28,6 +33,8 @@ from mindroom.matrix.visible_body import bundled_visible_body_preview, visible_b
 from mindroom.tool_system.events import body_without_tool_markers
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
     from nio.events import BadEventType
 
     from mindroom.config.main import Config
@@ -95,6 +102,13 @@ class ResolvedVisibleMessage:
     indeterminate, never room level.
     """
 
+    original_timestamp_known: bool = True
+    """Whether the timestamp came from the original rather than from an edit alone."""
+
+    original_is_summary: bool = False
+    original_content_known: bool = True
+    """Whether we saw the original content, rather than only the latest replacement."""
+
     @classmethod
     def from_message_data(
         cls,
@@ -112,6 +126,7 @@ class ResolvedVisibleMessage:
             content=message_data["content"],
             thread_id=thread_id,
             latest_event_id=latest_event_id,
+            original_is_summary=THREAD_SUMMARY_CONTENT_KEY in message_data["content"],
         )
         message.refresh_stream_status()
         return message
@@ -138,6 +153,7 @@ class ResolvedVisibleMessage:
             thread_id=thread_id,
             latest_event_id=event_id,
             room_id=room_id,
+            original_is_summary=content is not None and THREAD_SUMMARY_CONTENT_KEY in content,
         )
         message.refresh_stream_status()
         return message
@@ -317,10 +333,13 @@ async def _bundled_replacement_body(
     config: Config,
     runtime_paths: RuntimePaths,
     trusted_sender_ids: Collection[str] | None = None,
+    allows_timestamp: Callable[[object], Awaitable[bool]] | None = None,
 ) -> str | None:
     """Return one canonical bundled replacement body using runtime-derived sender trust."""
     trusted_sender_ids = _resolved_trusted_sender_ids(config, runtime_paths, trusted_sender_ids)
     for candidate in bundled_replacement_candidates(event_source):
+        if allows_timestamp is not None and not await allows_timestamp(candidate.get("origin_server_ts")):
+            continue
         resolved_candidate = await resolve_event_source_content(candidate, client)
         body = bundled_visible_body_preview(
             resolved_candidate,
@@ -438,6 +457,7 @@ async def thread_root_body_preview(
     runtime_paths: RuntimePaths,
     trusted_sender_ids: Collection[str] | None = None,
     room_id: str | None = None,
+    allows_timestamp: Callable[[object], Awaitable[bool]] | None = None,
 ) -> str:
     """Return the canonical preview body for one thread root event."""
     trusted_sender_ids = _resolved_trusted_sender_ids(config, runtime_paths, trusted_sender_ids)
@@ -463,6 +483,7 @@ async def thread_root_body_preview(
         config=config,
         runtime_paths=runtime_paths,
         trusted_sender_ids=trusted_sender_ids,
+        allows_timestamp=allows_timestamp,
     )
     if replacement_body is not None:
         return message_preview(replacement_body)
@@ -670,6 +691,8 @@ async def _apply_latest_edits_to_messages(
             latest_event_id=edit_event.event_id,
             edited_timestamp=edit_event.server_timestamp,
             thread_id_known=False,
+            original_timestamp_known=False,
+            original_content_known=False,
         )
         synthesized_message.refresh_stream_status()
         messages_by_event_id[original_event_id] = synthesized_message

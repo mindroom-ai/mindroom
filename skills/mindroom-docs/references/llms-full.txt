@@ -14942,7 +14942,7 @@ Without `thread_id`, `action="tag"` and `action="untag"` use the current thread;
 Without `thread_id`, `action="list"` lists the current thread only when no `room_id`, tag filter, or `include_untagged=True` is given; passing any of those without `thread_id` (or calling outside a thread) lists the whole room.
 
 Tag names that are already valid IDs of up to 50 characters are kept; other input is lowercased and hyphenated into a tag of at most 25 characters.
-The `thread_tags()` description shows the agent up to 20 of the room's most-used tags, refreshed daily, so it reuses existing vocabulary.
+Use `thread_tags(action="list")` to discover tags you can read. Automatic thread enrichment can reuse a daily vocabulary only after checking the room’s current history visibility.
 Some tags validate their `data`: `blocked.data.blocked_by` must be a list of strings, `waiting.data.waiting_on` a non-empty string, `priority.data.level` one of `high`, `medium`, or `low`, and `due.data.deadline` an ISO-8601 timestamp.
 
 `resolved` is thread lifecycle state, so `action="tag"` and `action="untag"` reject it; use [`thread_resolution`] instead.
@@ -20012,6 +20012,12 @@ An agent or team mentioned in another entity's reply acts for the human or confi
 Work no person started, such as a shared agent's automation run and the delegations, todos, mentions, and schedules that mention another agent it makes, acts as that agent's own account, which every other agent and team admits only through its own `access`.
 A schedule that mentions no agent is routed only to responders its recorded requester may address.
 When that requester is an agent and the trigger is visible, the responder the route names checks the steward's account instead.
+The Matrix read tools filter timeline content and thread tags by the requester’s room history visibility, not the agent’s own history.
+For an unattended read, they use the strictest cutoff of the currently joined humans, or the agent’s cutoff if no humans are joined.
+Events older than the current `m.room.history_visibility` state event use the conservative `joined` cutoff instead of reconstructing past room policy.
+The membership walk looks back at most 20 earlier membership events per identity; when the walk stops, earlier unverified membership cannot extend what the tool reads.
+These checks control event visibility, not the text a sender included: user-authored reply fallback text in a post-join event is preserved.
+Restricted search checks up to 10 homeserver pages per call. If the scan cap is reached before the requested number of visible results is found, the response omits the continuation cursor unless a visible page must be replayed. Counts report only the visible results returned.
 
 ## Protecting the primary from worker code
 

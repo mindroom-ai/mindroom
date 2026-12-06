@@ -580,6 +580,41 @@ async def test_normal_turn_sends_into_its_contact_room_for_an_owner_who_only_was
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
+async def test_invited_owner_reads_shared_contact_history_from_their_personal_room(tmp_path: Path) -> None:
+    """The owner can read their contact room without joining it or walking membership history."""
+    config, paths = _setup(tmp_path)
+    _contact(paths)
+    context = _context(config, paths, room_id=PERSONAL_ROOM)
+    history = [
+        {
+            "type": "m.room.history_visibility",
+            "state_key": "",
+            "origin_server_ts": 1,
+            "content": {"history_visibility": "shared"},
+        },
+        {"type": "m.room.member", "state_key": OWNER, "origin_server_ts": 3, "content": {"membership": "invite"}},
+    ]
+    context.client.room_get_state.return_value = nio.RoomGetStateResponse(history, CONTACT_ROOM)
+    message = nio.Event.parse_event(
+        {
+            "event_id": "$contact-message",
+            "type": "m.room.message",
+            "sender": CO_OWNER,
+            "origin_server_ts": 2,
+            "content": {"body": "A message before the owner was invited", "msgtype": "m.text"},
+        },
+    )
+    context.client.room_messages.return_value = nio.RoomMessagesResponse(CONTACT_ROOM, [message], "", None)
+
+    payload = await _call(context, action="read", room_id=CONTACT_ROOM, thread_id="room")
+
+    assert payload["status"] == "ok"
+    assert [item["event_id"] for item in payload["messages"]] == ["$contact-message"]
+    context.client.room_get_event.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
 async def test_only_the_owner_drives_the_agent_into_its_contact_room(tmp_path: Path) -> None:
     """Someone else allowed to use the agent cannot send through it into its contact room, even when joined there."""
     config, paths = _setup(tmp_path, administrators=(CO_OWNER,))

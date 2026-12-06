@@ -25,6 +25,7 @@ from mindroom.custom_tools.matrix_message_idempotency import (
     MatrixMessageIdempotencyError,
     claim_matrix_message_send,
 )
+from mindroom.custom_tools.room_read_history import read_room_history_window
 from mindroom.custom_tools.tool_payloads import custom_tool_payload, tool_context_or_error
 from mindroom.delegation.lifecycle import running_child_run
 from mindroom.requester_identity import is_human_requester_id
@@ -35,6 +36,7 @@ from mindroom.tool_system.context_scope import current_tool_call
 if TYPE_CHECKING:
     from mindroom.config.models import FileAccess
     from mindroom.custom_tools.matrix_message_idempotency import MatrixMessageSendClaim
+    from mindroom.custom_tools.room_read_history import RoomReadHistoryWindow
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
 __all__ = ["MatrixMessageTools"]
@@ -125,6 +127,7 @@ class _DispatchTarget:
     recipient: str | None
     recipient_user_id: str | None
     title: str | None
+    history_window: RoomReadHistoryWindow | None = None
 
 
 async def _resolve_dispatch_target(
@@ -177,8 +180,15 @@ async def _resolve_dispatch_target(
                 return f"Recipient '{recipient}' uses room conversations. Omit new_thread/thread_id or use thread_id=\"room\"."
             thread_id = "room"
     # A replayed keyed send delivers its stored target, so only a new request resolves its thread.
+    window = None
     if stored_intent is None and thread_id is not None and thread_id != "room":
-        thread_id = await explicit_thread_root(context, room_id=room_id, thread_id=thread_id)
+        window = await read_room_history_window(context, room_id)
+        thread_id = await explicit_thread_root(
+            context,
+            room_id=room_id,
+            thread_id=thread_id,
+            read_event_info=None if window.is_unrestricted else window.readable_event_info,
+        )
     effective_thread_id = (
         stored_intent.thread_id
         if stored_intent is not None
@@ -200,6 +210,7 @@ async def _resolve_dispatch_target(
         recipient=recipient,
         recipient_user_id=recipient_user_id,
         title=title,
+        history_window=window,
     )
 
 
@@ -388,6 +399,9 @@ class MatrixMessageTools(Toolkit):
         # Keep the original rate-limit order except where a child's final target must be checked first.
         if child is None and (error := rate_limit()) is not None:
             return self._payload("error", room_id=room_id, message=error)
+        if action == "read" and room_id == context.room_id and thread_id == context.resolved_thread_id:
+            # The active root is already canonical; use the same path as an implicit current-thread read.
+            thread_id = None
         target = await _resolve_dispatch_target(
             context,
             room_id,
@@ -445,6 +459,7 @@ class MatrixMessageTools(Toolkit):
             send_claim=send_claim,
             recipient_name=target.recipient,
             title=target.title,
+            history_window=target.history_window,
             read_limit=max(1, min(limit if limit is not None else self._DEFAULT_READ_LIMIT, self._MAX_READ_LIMIT)),
         )
         return self._payload(result.status, **result.fields)

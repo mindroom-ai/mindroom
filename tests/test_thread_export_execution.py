@@ -351,7 +351,7 @@ async def test_export_summary_matches_the_thread_listing(
     )
     history = [_thread_message("$thread1", "Thread root", 1000), *summaries]
     serve_conversation_reader(ctx.conversation_reader, history, room_id=_SUMMARY_ROOM_ID, thread_id="$thread1")
-    with tool_runtime_context(ctx), patch(_MOCK_TARGET, return_value=([_thread_event("$thread1")], None)):
+    with tool_runtime_context(ctx), patch(_MOCK_TARGET, return_value=([_thread_event("$thread1")], None, False)):
         listing = json.loads(await MatrixRoomTools().matrix_room(action="threads", include_summaries=True))
 
     exported_history = copy.deepcopy(history)

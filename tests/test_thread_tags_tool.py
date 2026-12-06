@@ -7,8 +7,9 @@ import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
-from unittest.mock import AsyncMock, patch
+from unittest.mock import ANY, AsyncMock, patch
 
+import nio
 import pytest
 from pydantic import ValidationError
 
@@ -27,15 +28,20 @@ from mindroom.tool_system.runtime_context import (
     tool_runtime_context,
 )
 from mindroom.tool_system.tool_schema import tool_description
+from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 from tests.agent_tool_helpers import toolkit_offers
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.conftest import (
     bind_runtime_paths,
     make_conversation_reader_mock,
+    make_matrix_client_mock,
     make_relation_lookup,
     runtime_paths_for,
     test_runtime_paths,
 )
+from tests.test_matrix_api_tool import _raw_event
+from tests.test_matrix_tool_history_visibility import _member, _visibility
+from tests.test_thread_tags import _thread_tag_state_event
 
 if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
@@ -61,7 +67,7 @@ def _make_context(
             reply_to_event_id=reply_to_event_id,
         ),
         requester_id=requester_id,
-        client=AsyncMock(),
+        client=make_matrix_client_mock(),
         config=config,
         runtime_paths=runtime_paths_for(config),
         relations=make_relation_lookup(),
@@ -80,10 +86,28 @@ def _state(thread_root_id: str, **tags: ThreadTagRecord) -> ThreadTagsState:
 
 
 def _listing(tag_state: dict[str, ThreadTagsState]) -> ThreadTagsListing:
-    return ThreadTagsListing(
-        tag_state=tag_state,
-        include_untagged=False,
-        truncated=False,
+    return ThreadTagsListing(tag_state=tag_state, include_untagged=False, truncated=False)
+
+
+def _assert_list_call(
+    mock: AsyncMock,
+    context: ToolRuntimeContext,
+    *,
+    tag: str | None = None,
+    include_tag: str | None = None,
+    exclude_tag: str | None = None,
+    include_untagged: bool = False,
+) -> None:
+    mock.assert_awaited_once_with(
+        context.client,
+        context.room_id,
+        tag=tag,
+        include_tag=include_tag,
+        exclude_tag=exclude_tag,
+        include_untagged=include_untagged,
+        state_events=ANY,
+        allows_timestamp=ANY,
+        allows_thread_root=ANY,
     )
 
 
@@ -176,6 +200,7 @@ async def test_tag_thread_defaults_to_context_thread_id(repeat_room_id: bool) ->
         context.room_id,
         "$ctx-thread:localhost",
         allow_standalone_root=True,
+        read_event_info=None,
     )
     mock_set.assert_awaited_once_with(
         context.client,
@@ -247,6 +272,7 @@ async def test_tag_thread_explicit_thread_id_overrides_same_room_context() -> No
         context.room_id,
         "$explicit-event:localhost",
         allow_standalone_root=True,
+        read_event_info=None,
     )
     mock_set.assert_awaited_once_with(
         context.client,
@@ -290,6 +316,7 @@ async def test_untag_thread_defaults_to_context_thread_id(repeat_room_id: bool) 
         context.room_id,
         "$ctx-thread:localhost",
         allow_standalone_root=True,
+        read_event_info=None,
     )
     mock_remove.assert_awaited_once_with(
         context.client,
@@ -389,6 +416,7 @@ async def test_untag_thread_explicit_thread_id_overrides_same_room_context() -> 
         context.room_id,
         "$explicit-event:localhost",
         allow_standalone_root=True,
+        read_event_info=None,
     )
     mock_remove.assert_awaited_once_with(
         context.client,
@@ -432,14 +460,9 @@ async def test_list_thread_tags_defaults_to_context_thread_id() -> None:
         context.room_id,
         "$ctx-thread:localhost",
         allow_standalone_root=True,
+        read_event_info=None,
     )
-    mock_list.assert_awaited_once_with(
-        context.client,
-        context.room_id,
-        tag=None,
-        include_tag=None,
-        exclude_tag=None,
-    )
+    _assert_list_call(mock_list, context)
 
 
 @pytest.mark.asyncio
@@ -474,14 +497,9 @@ async def test_list_thread_tags_explicit_thread_id_overrides_same_room_context()
         context.room_id,
         "$explicit-event:localhost",
         allow_standalone_root=True,
+        read_event_info=None,
     )
-    mock_list.assert_awaited_once_with(
-        context.client,
-        context.room_id,
-        tag=None,
-        include_tag=None,
-        exclude_tag=None,
-    )
+    _assert_list_call(mock_list, context)
 
 
 @pytest.mark.asyncio
@@ -600,6 +618,7 @@ async def test_tag_thread_normalizes_explicit_thread_id_before_write() -> None:
         context.room_id,
         "$reply-event:localhost",
         allow_standalone_root=True,
+        read_event_info=None,
     )
     mock_set.assert_awaited_once_with(
         context.client,
@@ -682,14 +701,7 @@ async def test_list_thread_tags_uses_room_wide_listing_without_thread_context() 
     assert payload["threads"]["$thread-one:localhost"]["resolved"]["data"] == {}
     assert payload["threads"]["$thread-one:localhost"]["resolved"]["set_by"] == "@user:localhost"
     assert payload["threads"]["$thread-one:localhost"]["resolved"]["set_at"].startswith("2026-03-21T19:02:03")
-    mock_list.assert_awaited_once_with(
-        context.client,
-        context.room_id,
-        tag=None,
-        include_tag=None,
-        exclude_tag=None,
-        include_untagged=False,
-    )
+    _assert_list_call(mock_list, context)
 
 
 @pytest.mark.asyncio
@@ -725,315 +737,81 @@ async def test_list_thread_tags_lists_room_wide_when_no_thread_is_available() ->
     assert payload["threads"]["$thread-two:localhost"]["blocked"]["data"] == {"blocked_by": ["$other:localhost"]}
     assert payload["threads"]["$thread-two:localhost"]["blocked"]["set_by"] == "@user:localhost"
     assert datetime.fromisoformat(payload["threads"]["$thread-two:localhost"]["blocked"]["set_at"]).tzinfo is not None
-    mock_list.assert_awaited_once_with(
-        context.client,
-        context.room_id,
-        tag="blocked",
-        include_tag=None,
-        exclude_tag=None,
-        include_untagged=False,
-    )
+    _assert_list_call(mock_list, context, tag="blocked")
+
+
+_LONG_TAG = "abcdefghijklmnopqrstuvwxyz"
 
 
 @pytest.mark.asyncio
-async def test_list_thread_tags_room_wide_filters_by_include_tag_only() -> None:
-    """Room-wide listing should keep only threads that carry the included tag."""
-    tool = ThreadTagsTools()
+@pytest.mark.parametrize(
+    ("filters", "normalized", "matches", "shown"),
+    [
+        pytest.param(
+            {"include_tag": "blocked"},
+            (None, "blocked", None),
+            {"$one": ["blocked"], "$three": ["blocked", "resolved"]},
+            {"$one": ["blocked"], "$three": ["blocked", "resolved"]},
+            id="include-only",
+        ),
+        pytest.param(
+            {"tag": "blocked", "include_tag": "waiting"},
+            ("blocked", "waiting", None),
+            {"$two": ["blocked", "waiting"]},
+            {"$two": ["blocked"]},
+            id="include-and-tag",
+        ),
+        pytest.param(
+            {"tag": "blocked", "exclude_tag": "resolved"},
+            ("blocked", None, "resolved"),
+            {"$one": ["blocked"]},
+            {"$one": ["blocked"]},
+            id="exclude-with-tag",
+        ),
+        pytest.param({"include_tag": "nonexistent"}, (None, "nonexistent", None), {}, {}, id="missing-include"),
+        pytest.param({"exclude_tag": "resolved"}, (None, None, "resolved"), {}, {}, id="exclude-all"),
+        pytest.param(
+            {"include_tag": "BloCked", "exclude_tag": "ReSoLved"},
+            (None, "blocked", "resolved"),
+            {"$one": ["blocked"]},
+            {"$one": ["blocked"]},
+            id="case-fold",
+        ),
+        pytest.param(
+            {"tag": "Follow Up", "include_tag": " Needs Review ", "exclude_tag": "Already_Resolved"},
+            ("follow-up", "needs-review", "already-resolved"),
+            {},
+            {},
+            id="coerce-all-filters",
+        ),
+        pytest.param(
+            {"tag": _LONG_TAG, "include_tag": _LONG_TAG, "exclude_tag": _LONG_TAG[:25]},
+            (_LONG_TAG, _LONG_TAG, _LONG_TAG[:25]),
+            {},
+            {},
+            id="preserve-long-tag-beside-prefix-sibling",
+        ),
+    ],
+)
+async def test_list_room_wide_tag_filters(
+    filters: dict[str, str],
+    normalized: tuple[str | None, str | None, str | None],
+    matches: dict[str, list[str]],
+    shown: dict[str, list[str]],
+) -> None:
+    """Normalize delegated filters and serialize only the requested tag from each matching thread."""
     context = _make_context(thread_id=None, reply_to_event_id=None)
-
-    with (
-        patch(
-            "mindroom.custom_tools.thread_tags.list_tagged_threads",
-            new=AsyncMock(
-                return_value=_listing(
-                    {
-                        "$thread-one:localhost": _state(
-                            "$thread-one:localhost",
-                            blocked=_record(data={"blocked_by": ["$other:localhost"]}),
-                        ),
-                        "$thread-three:localhost": _state(
-                            "$thread-three:localhost",
-                            blocked=_record(data={"blocked_by": ["$other:localhost"]}),
-                            resolved=_record(note="done"),
-                        ),
-                    },
-                ),
-            ),
-        ) as mock_list,
-        tool_runtime_context(context),
-    ):
-        payload = json.loads(await tool.thread_tags("list", include_tag="blocked"))
+    listing = _listing({root: _state(root, **{tag: _record() for tag in tags}) for root, tags in matches.items()})
+    mock_list = AsyncMock(return_value=listing)
+    with patch("mindroom.custom_tools.thread_tags.list_tagged_threads", new=mock_list), tool_runtime_context(context):
+        payload = json.loads(await ThreadTagsTools().thread_tags("list", **filters))
 
     assert payload["status"] == "ok"
     assert payload["room_wide"] is True
-    assert payload["include_tag"] == "blocked"
-    assert payload["exclude_tag"] is None
-    assert list(payload["threads"]) == ["$thread-one:localhost", "$thread-three:localhost"]
-    assert set(payload["threads"]["$thread-one:localhost"]) == {"blocked"}
-    assert set(payload["threads"]["$thread-three:localhost"]) == {"blocked", "resolved"}
-    mock_list.assert_awaited_once_with(
-        context.client,
-        context.room_id,
-        tag=None,
-        include_tag="blocked",
-        exclude_tag=None,
-        include_untagged=False,
-    )
-
-
-@pytest.mark.asyncio
-async def test_list_thread_tags_room_wide_requires_tag_and_include_tag_together() -> None:
-    """Room-wide listing should require both tag filters when tag and include_tag are combined."""
-    tool = ThreadTagsTools()
-    context = _make_context(thread_id=None, reply_to_event_id=None)
-
-    with (
-        patch(
-            "mindroom.custom_tools.thread_tags.list_tagged_threads",
-            new=AsyncMock(
-                return_value=_listing(
-                    {
-                        "$thread-two:localhost": _state(
-                            "$thread-two:localhost",
-                            blocked=_record(data={"blocked_by": ["$other:localhost"]}),
-                            waiting=_record(data={"waiting_on": ["@owner:localhost"]}),
-                        ),
-                    },
-                ),
-            ),
-        ) as mock_list,
-        tool_runtime_context(context),
-    ):
-        payload = json.loads(await tool.thread_tags("list", tag="blocked", include_tag="waiting"))
-
-    assert payload["status"] == "ok"
-    assert payload["room_wide"] is True
-    assert payload["tag"] == "blocked"
-    assert payload["include_tag"] == "waiting"
-    assert list(payload["threads"]) == ["$thread-two:localhost"]
-    assert list(payload["threads"]["$thread-two:localhost"]) == ["blocked"]
-    mock_list.assert_awaited_once_with(
-        context.client,
-        context.room_id,
-        tag="blocked",
-        include_tag="waiting",
-        exclude_tag=None,
-        include_untagged=False,
-    )
-
-
-@pytest.mark.asyncio
-async def test_list_thread_tags_room_wide_requires_tag_without_excluded_tag() -> None:
-    """Room-wide listing should keep threads with the tag unless they also carry the excluded tag."""
-    tool = ThreadTagsTools()
-    context = _make_context(thread_id=None, reply_to_event_id=None)
-
-    with (
-        patch(
-            "mindroom.custom_tools.thread_tags.list_tagged_threads",
-            new=AsyncMock(
-                return_value=_listing(
-                    {
-                        "$thread-one:localhost": _state(
-                            "$thread-one:localhost",
-                            blocked=_record(data={"blocked_by": ["$other:localhost"]}),
-                        ),
-                    },
-                ),
-            ),
-        ) as mock_list,
-        tool_runtime_context(context),
-    ):
-        payload = json.loads(await tool.thread_tags("list", tag="blocked", exclude_tag="resolved"))
-
-    assert payload["status"] == "ok"
-    assert payload["room_wide"] is True
-    assert payload["tag"] == "blocked"
-    assert payload["exclude_tag"] == "resolved"
-    assert list(payload["threads"]) == ["$thread-one:localhost"]
-    assert list(payload["threads"]["$thread-one:localhost"]) == ["blocked"]
-    mock_list.assert_awaited_once_with(
-        context.client,
-        context.room_id,
-        tag="blocked",
-        include_tag=None,
-        exclude_tag="resolved",
-        include_untagged=False,
-    )
-
-
-@pytest.mark.asyncio
-async def test_list_thread_tags_room_wide_returns_empty_when_include_tag_matches_nothing() -> None:
-    """Room-wide listing should return an empty result when no thread has the included tag."""
-    tool = ThreadTagsTools()
-    context = _make_context(thread_id=None, reply_to_event_id=None)
-
-    with (
-        patch(
-            "mindroom.custom_tools.thread_tags.list_tagged_threads",
-            new=AsyncMock(
-                return_value=_listing({}),
-            ),
-        ) as mock_list,
-        tool_runtime_context(context),
-    ):
-        payload = json.loads(await tool.thread_tags("list", include_tag="nonexistent"))
-
-    assert payload["status"] == "ok"
-    assert payload["room_wide"] is True
-    assert payload["include_tag"] == "nonexistent"
-    assert payload["threads"] == {}
-    mock_list.assert_awaited_once_with(
-        context.client,
-        context.room_id,
-        tag=None,
-        include_tag="nonexistent",
-        exclude_tag=None,
-        include_untagged=False,
-    )
-
-
-@pytest.mark.asyncio
-async def test_list_thread_tags_room_wide_returns_empty_when_exclude_tag_filters_all_threads() -> None:
-    """Room-wide listing should return an empty result when every thread has the excluded tag."""
-    tool = ThreadTagsTools()
-    context = _make_context(thread_id=None, reply_to_event_id=None)
-
-    with (
-        patch(
-            "mindroom.custom_tools.thread_tags.list_tagged_threads",
-            new=AsyncMock(
-                return_value=_listing({}),
-            ),
-        ) as mock_list,
-        tool_runtime_context(context),
-    ):
-        payload = json.loads(await tool.thread_tags("list", exclude_tag="resolved"))
-
-    assert payload["status"] == "ok"
-    assert payload["room_wide"] is True
-    assert payload["exclude_tag"] == "resolved"
-    assert payload["threads"] == {}
-    mock_list.assert_awaited_once_with(
-        context.client,
-        context.room_id,
-        tag=None,
-        include_tag=None,
-        exclude_tag="resolved",
-        include_untagged=False,
-    )
-
-
-@pytest.mark.asyncio
-async def test_list_thread_tags_room_wide_normalizes_mixed_case_include_and_exclude_tags() -> None:
-    """Room-wide listing should normalize include and exclude tag inputs before filtering."""
-    tool = ThreadTagsTools()
-    context = _make_context(thread_id=None, reply_to_event_id=None)
-
-    with (
-        patch(
-            "mindroom.custom_tools.thread_tags.list_tagged_threads",
-            new=AsyncMock(
-                return_value=_listing(
-                    {
-                        "$thread-one:localhost": _state(
-                            "$thread-one:localhost",
-                            blocked=_record(data={"blocked_by": ["$other:localhost"]}),
-                        ),
-                    },
-                ),
-            ),
-        ) as mock_list,
-        tool_runtime_context(context),
-    ):
-        payload = json.loads(await tool.thread_tags("list", include_tag="BloCked", exclude_tag="ReSoLved"))
-
-    assert payload["status"] == "ok"
-    assert payload["room_wide"] is True
-    assert payload["include_tag"] == "blocked"
-    assert payload["exclude_tag"] == "resolved"
-    assert list(payload["threads"]) == ["$thread-one:localhost"]
-    mock_list.assert_awaited_once_with(
-        context.client,
-        context.room_id,
-        tag=None,
-        include_tag="blocked",
-        exclude_tag="resolved",
-        include_untagged=False,
-    )
-
-
-@pytest.mark.asyncio
-async def test_list_thread_tags_coerces_all_free_form_tag_filters() -> None:
-    """Every list filter should use the same model-facing tag coercion."""
-    tool = ThreadTagsTools()
-    context = _make_context(thread_id=None, reply_to_event_id=None)
-
-    with (
-        patch(
-            "mindroom.custom_tools.thread_tags.list_tagged_threads",
-            new=AsyncMock(return_value=_listing({})),
-        ) as mock_list,
-        tool_runtime_context(context),
-    ):
-        payload = json.loads(
-            await tool.thread_tags(
-                "list",
-                tag="Follow Up",
-                include_tag=" Needs Review ",
-                exclude_tag="Already_Resolved",
-            ),
-        )
-
-    assert payload["status"] == "ok"
-    assert payload["tag"] == "follow-up"
-    assert payload["include_tag"] == "needs-review"
-    assert payload["exclude_tag"] == "already-resolved"
-    mock_list.assert_awaited_once_with(
-        context.client,
-        context.room_id,
-        tag="follow-up",
-        include_tag="needs-review",
-        exclude_tag="already-resolved",
-        include_untagged=False,
-    )
-
-
-@pytest.mark.asyncio
-async def test_list_thread_tags_preserves_long_canonical_filter_beside_prefix_sibling() -> None:
-    """List filters must preserve exact 26-50 character canonical tag IDs."""
-    tool = ThreadTagsTools()
-    context = _make_context(thread_id=None, reply_to_event_id=None)
-    long_tag = "abcdefghijklmnopqrstuvwxyz"
-    short_sibling = long_tag[:25]
-
-    with (
-        patch(
-            "mindroom.custom_tools.thread_tags.list_tagged_threads",
-            new=AsyncMock(return_value=_listing({})),
-        ) as list_tags,
-        tool_runtime_context(context),
-    ):
-        payload = json.loads(
-            await tool.thread_tags(
-                "list",
-                tag=long_tag,
-                include_tag=long_tag,
-                exclude_tag=short_sibling,
-            ),
-        )
-
-    assert payload["tag"] == long_tag
-    assert payload["include_tag"] == long_tag
-    assert payload["exclude_tag"] == short_sibling
-    list_tags.assert_awaited_once_with(
-        context.client,
-        context.room_id,
-        tag=long_tag,
-        include_tag=long_tag,
-        exclude_tag=short_sibling,
-        include_untagged=False,
-    )
+    assert (payload["tag"], payload["include_tag"], payload["exclude_tag"]) == normalized
+    assert list(payload["threads"]) == list(shown)
+    assert {root: list(tags) for root, tags in payload["threads"].items()} == shown
+    _assert_list_call(mock_list, context, tag=normalized[0], include_tag=normalized[1], exclude_tag=normalized[2])
 
 
 @pytest.mark.asyncio
@@ -1069,14 +847,7 @@ async def test_list_thread_tags_explicit_same_room_target_can_list_room_wide_fro
     assert payload["room_wide"] is True
     assert list(payload["threads"]) == ["$thread-two:localhost"]
     assert list(payload["threads"]["$thread-two:localhost"]) == ["blocked"]
-    mock_list.assert_awaited_once_with(
-        context.client,
-        context.room_id,
-        tag="blocked",
-        include_tag=None,
-        exclude_tag=None,
-        include_untagged=False,
-    )
+    _assert_list_call(mock_list, context, tag="blocked")
     mock_normalize.assert_not_awaited()
 
 
@@ -1140,14 +911,7 @@ async def test_list_thread_tags_include_untagged_headline_query_from_runtime_con
     assert list(payload["threads"]) == ["$blocked-thread:localhost", "$untagged-thread:localhost"]
     assert payload["threads"]["$untagged-thread:localhost"] == {}
     assert "tag_state" not in payload
-    mock_list.assert_awaited_once_with(
-        context.client,
-        context.room_id,
-        tag=None,
-        include_tag=None,
-        exclude_tag="resolved",
-        include_untagged=True,
-    )
+    _assert_list_call(mock_list, context, exclude_tag="resolved", include_untagged=True)
 
 
 @pytest.mark.asyncio
@@ -1219,14 +983,7 @@ async def test_list_thread_tags_include_untagged_suppresses_in_thread_context_fa
     assert payload["status"] == "ok"
     assert payload["room_wide"] is True
     assert list(payload["threads"]) == ["$untagged-thread:localhost"]
-    mock_list.assert_awaited_once_with(
-        context.client,
-        context.room_id,
-        tag=None,
-        include_tag=None,
-        exclude_tag=None,
-        include_untagged=True,
-    )
+    _assert_list_call(mock_list, context, include_untagged=True)
     mock_normalize.assert_not_awaited()
 
 
@@ -1253,14 +1010,7 @@ async def test_list_thread_tags_include_untagged_tag_filter_excludes_untagged_th
     assert payload["status"] == "ok"
     assert list(payload["threads"]) == ["$resolved-thread:localhost"]
     assert "resolved" in payload["threads"]["$resolved-thread:localhost"]
-    mock_list.assert_awaited_once_with(
-        context.client,
-        context.room_id,
-        tag="resolved",
-        include_tag=None,
-        exclude_tag=None,
-        include_untagged=True,
-    )
+    _assert_list_call(mock_list, context, tag="resolved", include_untagged=True)
 
 
 @pytest.mark.asyncio
@@ -1397,14 +1147,7 @@ async def test_list_thread_tags_tag_filters_query_room_wide_inside_thread(
     assert payload["room_wide"] is True
     assert list(payload["threads"]) == ["$other-thread:localhost"]
     mock_normalize.assert_not_awaited()
-    mock_list.assert_awaited_once_with(
-        context.client,
-        context.room_id,
-        tag=tag,
-        include_tag=include_tag,
-        exclude_tag=exclude_tag,
-        include_untagged=False,
-    )
+    _assert_list_call(mock_list, context, tag=tag, include_tag=include_tag, exclude_tag=exclude_tag)
 
 
 @pytest.mark.asyncio
@@ -1442,13 +1185,7 @@ async def test_list_thread_tags_filters_thread_specific_payload() -> None:
     assert payload["tags"]["blocked"]["data"] == {"blocked_by": ["$other:localhost"]}
     assert payload["tags"]["blocked"]["set_by"] == "@user:localhost"
     assert datetime.fromisoformat(payload["tags"]["blocked"]["set_at"]).tzinfo is not None
-    mock_list.assert_awaited_once_with(
-        context.client,
-        context.room_id,
-        tag="blocked",
-        include_tag=None,
-        exclude_tag=None,
-    )
+    _assert_list_call(mock_list, context, tag="blocked")
 
 
 @pytest.mark.asyncio
@@ -1538,6 +1275,8 @@ async def test_untag_thread_canonical_skips_normalization() -> None:
     assert payload["status"] == "ok"
     assert payload["action"] == "untag"
     assert payload["thread_id"] == "$orphaned-root:localhost"
+    context.client.room_get_event.assert_not_awaited()
+    context.client.room_get_state.assert_awaited_once_with(context.room_id)
     mock_normalize.assert_not_awaited()
     mock_remove.assert_awaited_once_with(
         context.client,
@@ -1546,6 +1285,44 @@ async def test_untag_thread_canonical_skips_normalization() -> None:
         "topic",
         requester_user_id=context.requester_id,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("root_at", "tag_at", "status"), [(None, 40, "error"), (20, 40, "error"), (35, 40, "ok")])
+async def test_canonical_untag_requires_visible_root_in_restricted_room(
+    root_at: int | None,
+    tag_at: int,
+    status: str,
+) -> None:
+    """Not-found could be a hidden root; visible tag state does not authorize removal."""
+    root = "$orphan"
+    ctx = _make_context()
+    ctx.client.room_get_state.return_value = nio.RoomGetStateResponse(
+        [
+            _visibility("joined"),
+            _member(ctx.requester_id, 30),
+            {**_thread_tag_state_event(root, "topic"), "origin_server_ts": tag_at},
+        ],
+        ctx.room_id,
+    )
+    fetched = (
+        nio.RoomGetEventError("missing", status_code="M_NOT_FOUND")
+        if root_at is None
+        else nio.RoomGetEventResponse.from_dict(_raw_event(event_id=root, origin_server_ts=root_at))
+    )
+    ctx.client.room_get_event = AsyncMock(return_value=fetched)
+    with (
+        patch(
+            "mindroom.custom_tools.thread_tags.remove_thread_tag",
+            new=AsyncMock(return_value=_state(root)),
+        ) as remove,
+        tool_runtime_context(ctx),
+    ):
+        result = json.loads(await ThreadTagsTools().thread_tags("untag", tag="topic", thread_id=root, canonical=True))
+    assert result["status"] == status
+    ctx.client.room_get_state.assert_awaited_once_with(ctx.room_id)
+    ctx.client.room_get_event.assert_awaited_once_with(ctx.room_id, root)
+    assert remove.await_count == int(status == "ok")
 
 
 # -- vocabulary-aware tool description --
@@ -1563,7 +1340,7 @@ def _vocabulary_runtime_paths(
         path.write_text(
             json.dumps(
                 {
-                    "version": 1,
+                    "version": thread_tag_vocabulary._SNAPSHOT_VERSION,
                     "room_id": room_id,
                     "built_at": datetime.now(UTC).isoformat(),
                     "tags": [{"tag": tag, "count": len(tags) - index} for index, tag in enumerate(tags)],
@@ -1574,69 +1351,19 @@ def _vocabulary_runtime_paths(
     return runtime_paths
 
 
-def test_tag_thread_description_embeds_ranked_room_vocabulary(tmp_path: Path) -> None:
-    """The thread_tags description lists the top tags ranked, without counts."""
-    room_id = "!room-a:localhost"
-    runtime_paths = _vocabulary_runtime_paths(
-        tmp_path,
-        {room_id: [f"tag{i:02d}" for i in range(25)]},
-    )
-    tool = ThreadTagsTools(
-        runtime_paths=runtime_paths,
-        current_room_id=room_id,
-    )
-
+def test_thread_tags_description_does_not_inject_disk_vocabulary(tmp_path: Path) -> None:
+    """Loading the toolkit for the current room cannot expose unverified tags from disk."""
+    room_id = "!room:localhost"
+    paths = _vocabulary_runtime_paths(tmp_path, {room_id: ["secret-tag"]})
+    context = _make_context(room_id=room_id)
+    target = ResolvedWorkerTarget(None, "general", context.execution_identity, None, None, None)
+    tool = get_tool_by_name("thread_tags", paths, worker_target=target, tools=builtin_tool_registry())
+    assert isinstance(tool, ThreadTagsTools)
     description = toolkit_offers(tool, "thread_tags").description
-
+    assert description == tool_description(tool.thread_tags)
     assert description is not None
-    assert "rebuilt once a day" in description
-    assert "tag00, tag01" in description
-    assert "tag19" in description
-    assert "tag20" not in description  # capped at the top 20
-    assert "25" not in description.split("Most-used short tags", 1)[1]  # no counts in the ranked list
-
-
-def test_tag_thread_description_never_leaks_another_room_vocabulary(tmp_path: Path) -> None:
-    """The current room's tool schema excludes tags from every other room."""
-    room_a = "!room-a:localhost"
-    room_b = "!room-b:localhost"
-    runtime_paths = _vocabulary_runtime_paths(
-        tmp_path,
-        {room_a: ["alpha"], room_b: ["secret-beta"]},
-    )
-    tool = ThreadTagsTools(
-        runtime_paths=runtime_paths,
-        current_room_id=room_a,
-    )
-
-    description = toolkit_offers(tool, "thread_tags").description
-
-    assert description is not None
-    assert "alpha" in description
-    assert "secret-beta" not in description
-
-
-def test_tag_thread_description_without_snapshot_keeps_guidance(tmp_path: Path) -> None:
-    """With no snapshot on disk the description still carries tagging guidance."""
-    room_id = "!room-a:localhost"
-    tool = ThreadTagsTools(
-        runtime_paths=_vocabulary_runtime_paths(tmp_path, {}),
-        current_room_id=room_id,
-    )
-
-    description = toolkit_offers(tool, "thread_tags").description
-
-    assert description is not None
+    assert "secret-tag" not in description
     assert "Prefer existing tags" in description
-    assert "Thread lifecycle state cannot be changed" in description
-    assert "No reusable short tags are in use yet" in description
-
-
-def test_tag_thread_description_untouched_without_room_identity(tmp_path: Path) -> None:
-    """Construction without Matrix room identity exposes no vocabulary snapshot."""
-    tool = ThreadTagsTools(runtime_paths=_vocabulary_runtime_paths(tmp_path, {}))
-
-    assert toolkit_offers(tool, "thread_tags").description == tool_description(tool.thread_tags)
 
 
 @pytest.mark.asyncio

@@ -598,19 +598,33 @@ async def test_standalone_room_message_resolves_for_resolution_and_tags_not_thre
             "type": "m.room.message",
             "content": {"msgtype": "m.text", "body": "hi"},
         },
-        state_event_id: {"event_id": state_event_id, "type": "m.room.topic", "content": {"topic": "ops"}},
-        encrypted_id: {"event_id": encrypted_id, "type": "m.room.encrypted", "content": {"ciphertext": "opaque"}},
+        state_event_id: {
+            "event_id": state_event_id,
+            "type": "m.room.topic",
+            "state_key": "",
+            "content": {"topic": "ops"},
+        },
+        encrypted_id: {
+            "event_id": encrypted_id,
+            "type": "m.room.encrypted",
+            "content": {
+                "algorithm": "m.megolm.v1.aes-sha2",
+                "ciphertext": "opaque",
+                "device_id": "TEST",
+                "sender_key": "test-key",
+                "session_id": "test-session",
+            },
+        },
     }
 
     async def get_event(_room_id: str, event_id: str) -> RoomGetEventResponse | RoomGetEventError:
         if event_id not in events:
             return RoomGetEventError("missing", status_code="M_NOT_FOUND")
-        resp = RoomGetEventResponse()
-        resp.event = MagicMock(source=events[event_id])
-        return resp
+        return RoomGetEventResponse.from_dict({"sender": "@user:localhost", "origin_server_ts": 1, **events[event_id]})
 
     context = _context(tmp_path, thread_id=None)
     context.client.room_get_event = AsyncMock(side_effect=get_event)
+    context.client.room_get_state = AsyncMock(return_value=RoomGetStateResponse([], context.room_id))
     context = replace(context, relations=make_relation_lookup(client=context.client))
 
     with (

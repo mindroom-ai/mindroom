@@ -13,6 +13,11 @@ import nio
 from mindroom.approval.manager import get_approval_store
 from mindroom.constants import THREAD_SUMMARY_CONTENT_KEY
 from mindroom.custom_tools.matrix_agent_discovery import CONTACT_STATUS_UNAVAILABLE
+from mindroom.custom_tools.room_read_history import (
+    HISTORY_SCOPED_STATE_TYPES,
+    RoomReadHistoryWindow,
+    read_room_history_window,
+)
 from mindroom.custom_tools.tool_payloads import custom_tool_payload
 from mindroom.entity_resolution import persisted_bot_user_ids
 from mindroom.event_sources import EventSourceRegistry
@@ -22,16 +27,26 @@ from mindroom.matrix.client_visible_messages import (
     thread_root_body_preview,
     trusted_visible_sender_ids,
 )
-from mindroom.matrix.room_thread_pages import RoomThreadsPageError, room_thread_mode_from_state_events
-from mindroom.matrix.room_thread_reads import (
+from mindroom.matrix.room_thread_pages import (
     MAX_FILTERED_THREADS_PAGES,
+    RoomThreadsPageError,
+    bundled_thread_metadata,
+    room_thread_mode_from_state_events,
+)
+from mindroom.matrix.room_thread_reads import (
     fetch_room_thread_state,
     get_filtered_room_threads_page,
-    get_room_threads_page_with_state,
+    get_room_threads_listing,
     recent_thread_reply_sources,
 )
 from mindroom.requester_identity import equivalent_requester_ids
 from mindroom.thread_summary.state import current_thread_summary
+from mindroom.thread_tags import (
+    RESOLVED_THREAD_TAG,
+    SNOOZED_THREAD_TAG,
+    THREAD_TAGS_EVENT_TYPE,
+    parse_thread_tag_state_key,
+)
 from mindroom.thread_workflow import (
     QUESTION_WAITS_MS,
     active_room_thread_trigger_counts,
@@ -69,7 +84,6 @@ class _RoomWorkflow:
     identities: _Identities
     labels: dict[str, dict[str, object]]
     resting_later: set[str]
-    include_standalone_roots: bool
     classify: Callable[[str, int | None], dict[str, object]]
     checked_questions: set[str] = field(default_factory=set)
 
@@ -90,14 +104,8 @@ class _RoomThreads:
     error: Exception | None = None
     snapshot: _RoomWorkflow | None = None
     page: FilteredThreadPage | None = None
-
-
-def _thread_metadata(source: dict[str, Any]) -> dict[str, Any]:
-    """Return the event's bundled `m.thread` aggregation, empty when any level of it is malformed."""
-    unsigned = source.get("unsigned")
-    relations = unsigned.get("m.relations") if isinstance(unsigned, dict) else None
-    thread_metadata = relations.get("m.thread") if isinstance(relations, dict) else None
-    return thread_metadata if isinstance(thread_metadata, dict) else {}
+    window: RoomReadHistoryWindow | None = None
+    include_standalone_roots: bool = True
 
 
 def _thread_row(room_id: str, event: ThreadRootEvent) -> dict[str, object] | None:
@@ -112,7 +120,7 @@ def _thread_row(room_id: str, event: ThreadRootEvent) -> dict[str, object] | Non
     ):
         logger.warning("Skipping malformed room thread root", room_id=room_id, event_type=type(event).__name__)
         return None
-    thread_metadata = _thread_metadata(source)
+    thread_metadata = bundled_thread_metadata(source)
     reply_count = thread_metadata.get("count")
     latest_event = thread_metadata.get("latest_event")
     latest_activity_ts = latest_event.get("origin_server_ts") if isinstance(latest_event, dict) else None
@@ -133,16 +141,18 @@ async def _add_current_summaries(
     room_id: str,
     threads: list[dict[str, object]],
     trusted_sender_ids: frozenset[str],
+    windows: Mapping[str, RoomReadHistoryWindow],
 ) -> None:
     membership_index = context.require_agent_reply_memberships()
     reads = asyncio.Semaphore(_SUMMARY_READ_CONCURRENCY)
 
     async def add_current_summary(thread: dict[str, object]) -> None:
+        source_room_id = cast("str", thread.get("room_id", room_id))
         async with reads:
             try:
                 current_summary = await current_thread_summary(
                     context.client,
-                    cast("str", thread.get("room_id", room_id)),
+                    source_room_id,
                     cast("str", thread["thread_id"]),
                     config=context.config,
                     runtime_paths=context.runtime_paths,
@@ -150,6 +160,7 @@ async def _add_current_summaries(
                     entity_name=context.agent_name,
                     membership_index=membership_index,
                     trusted_sender_ids=trusted_sender_ids,
+                    allows_history=windows[source_room_id].allows_thread,
                 )
             except Exception:
                 if "room_id" not in thread:  # A named listing fails as it always has.
@@ -170,11 +181,23 @@ def _labelling_identities(context: ToolRuntimeContext) -> _Identities:
     return int(time.time() * 1000), bot_ids, equivalent_requester_ids(context.requester_id, config, paths)
 
 
+def _is_lifecycle_tag_event(event: Mapping[str, Any]) -> bool:
+    if event.get("type") != THREAD_TAGS_EVENT_TYPE:
+        return False
+    lifecycle = {RESOLVED_THREAD_TAG, SNOOZED_THREAD_TAG}
+    if (key := parse_thread_tag_state_key(event.get("state_key"))) is not None:
+        return key[1] in lifecycle
+    content = event.get("content")
+    tags = content.get("tags") if isinstance(content, dict) else None
+    return isinstance(tags, dict) and bool(lifecycle & tags.keys())
+
+
 async def _workflow_snapshot(
     context: ToolRuntimeContext,
     room_id: str,
     state: nio.RoomGetStateResponse,
     identities: _Identities,
+    window: RoomReadHistoryWindow,
 ) -> _RoomWorkflow:
     """Read the room's classifier inputs once, before searching for matching visible roots."""
     now, bot_ids, requester_ids = identities
@@ -191,7 +214,24 @@ async def _workflow_snapshot(
         requester_ids=requester_ids,
         event_sources=event_sources,
     )
-    facts = await asyncio.to_thread(room_thread_facts, room_id, state, paths, bot_ids, now, active_trigger_counts=tally)
+    visible_state = replace(
+        state,
+        events=await window.filter_state_events(
+            event
+            for event in state.events
+            if isinstance(event, dict)
+            and (event.get("type") not in HISTORY_SCOPED_STATE_TYPES or _is_lifecycle_tag_event(event))
+        ),
+    )
+    facts = await asyncio.to_thread(
+        room_thread_facts,
+        room_id,
+        visible_state,
+        paths,
+        bot_ids,
+        now,
+        active_trigger_counts=tally,
+    )
     bots = orchestrator.agent_bots.values() if orchestrator is not None else ()
     replying = set[str | None]().union(*(bot.active_working_thread_ids_for_room(room_id) for bot in bots))
     manager = get_approval_store()
@@ -218,14 +258,14 @@ async def _workflow_snapshot(
         for tid, label in labels.items()
         if label["workflow"] == "later" and (facts[tid].get("snoozed_until_ts") or 0) <= now
     }
-    standalone = room_thread_mode_from_state_events(state.events) != "room"
-    return _RoomWorkflow(room_id, identities, labels, resting, standalone, classify)
+    return _RoomWorkflow(room_id, identities, labels, resting, classify)
 
 
 async def _check_questions(  # noqa: C901
     client: nio.AsyncClient,
     roots: Sequence[ThreadRootEvent],
     snapshot: _RoomWorkflow,
+    window: RoomReadHistoryWindow,
     *,
     include_idle: bool = False,
 ) -> None:
@@ -240,8 +280,11 @@ async def _check_questions(  # noqa: C901
             and isinstance(content.get(THREAD_SUMMARY_CONTENT_KEY), dict)
         )
 
-    def reply_question_ts(reply: dict[str, Any]) -> int | None:
-        return latest_reply_question_ts({"io.mindroom.latest_reply": reply}, bot_ids, requester_ids)
+    async def reply_question_ts(reply: dict[str, Any]) -> int | None:
+        ts = latest_reply_question_ts({"io.mindroom.latest_reply": reply}, bot_ids, requester_ids)
+        if await window.allows_timestamp(reply.get("origin_server_ts")) and await window.allows_timestamp(ts):
+            return ts
+        return None
 
     def decrypt_bot_reply(raw: Mapping[str, Any]) -> dict[str, Any] | None:
         sender = raw.get("sender")
@@ -259,10 +302,13 @@ async def _check_questions(  # noqa: C901
         async with reads:
             sources = await recent_thread_reply_sources(client, room_id, thread_id, limit=_TITLE_NOTICE_BACKWALK_LIMIT)
         for raw in sources or ():
-            if (reply := decrypt_bot_reply(raw)) is None:
+            if (
+                not await window.allows_timestamp(raw.get("origin_server_ts"))
+                or (reply := decrypt_bot_reply(raw)) is None
+            ):
                 return thread_id, None
             if not is_summary(reply):
-                return thread_id, reply_question_ts(reply)
+                return thread_id, await reply_question_ts(reply)
         return thread_id, None
 
     question_times: dict[str, int | None] = {}
@@ -277,12 +323,13 @@ async def _check_questions(  # noqa: C901
         # A question counts only in a thread the requester started.
         if event.sender not in requester_ids or not isinstance(event.source, dict):
             continue
-        meta = _thread_metadata(event.source)
-        if isinstance(meta.get("io.mindroom.latest_reply"), dict):
-            question_times[tid] = latest_reply_question_ts(meta, bot_ids, requester_ids)
+        meta = bundled_thread_metadata(event.source)
+        if isinstance(latest_reply := meta.get("io.mindroom.latest_reply"), dict):
+            question_times[tid] = await reply_question_ts(latest_reply)
         elif (
             isinstance(raw := meta.get("latest_event"), dict)
             and raw.get("type") == "m.room.encrypted"
+            and await window.allows_timestamp(raw.get("origin_server_ts"))
             and (reply := decrypt_bot_reply(raw)) is not None
         ):
             if is_summary(reply):
@@ -290,7 +337,7 @@ async def _check_questions(  # noqa: C901
                 if not isinstance(ts, int) or isinstance(ts, bool) or ts > now - QUESTION_WAITS_MS:
                     backwalk_ids.append(tid)
             else:
-                question_times[tid] = reply_question_ts(reply)
+                question_times[tid] = await reply_question_ts(reply)
 
     if backwalk_ids:
         reads = asyncio.Semaphore(_SUMMARY_READ_CONCURRENCY)
@@ -303,15 +350,21 @@ async def _thread_rows(
     room_id: str,
     roots: list[ThreadRootEvent],
     snapshot: _RoomWorkflow | None,
+    window: RoomReadHistoryWindow,
 ) -> _ThreadRows:
     """Return well-formed roots with labels, resolving questions only for the rows being returned."""
+    roots = [event for event in roots if await window.allows_timestamp(event.server_timestamp)]
     if snapshot is not None:
-        await _check_questions(client, roots, snapshot, include_idle=True)
-    return [
-        (row if snapshot is None else row | snapshot.label(event.event_id), event)
-        for event in roots
-        if (row := _thread_row(room_id, event)) is not None
-    ]
+        await _check_questions(client, roots, snapshot, window, include_idle=True)
+    rows: _ThreadRows = []
+    for event in roots:
+        if (row := _thread_row(room_id, event)) is not None:
+            if not await window.allows_timestamp(row.get("latest_activity_ts")):
+                row.pop("latest_activity_ts", None)
+            if snapshot is not None:
+                row.update(snapshot.label(event.event_id))
+            rows.append((row, event))
+    return rows
 
 
 async def _threads_payload(
@@ -319,6 +372,7 @@ async def _threads_payload(
     room_id: str,
     rows: _ThreadRows,
     include_summaries: bool,
+    windows: Mapping[str, RoomReadHistoryWindow],
     **listing: object,
 ) -> str:
     """Read the previews, and with `include_summaries` the summaries, of the rows to return, and list them."""
@@ -336,6 +390,7 @@ async def _threads_payload(
                 runtime_paths=context.runtime_paths,
                 trusted_sender_ids=trusted_sender_ids,
                 room_id=source_room_id,
+                allows_timestamp=windows[source_room_id].allows_timestamp,
             )
         except Exception:
             if "room_id" not in row:  # A named listing fails as it always has.
@@ -343,7 +398,7 @@ async def _threads_payload(
             logger.warning("matrix_room_threads_preview_unreadable", room_id=row["room_id"], exc_info=True)
     threads = [row for row, _event in rows]
     if include_summaries:
-        await _add_current_summaries(context, room_id, threads, trusted_sender_ids)
+        await _add_current_summaries(context, room_id, threads, trusted_sender_ids, windows)
     return _payload("ok", room_id=room_id, count=len(threads), threads=threads, **listing)
 
 
@@ -360,50 +415,62 @@ async def _read_thread_page(
     max_threads_pages: int = MAX_FILTERED_THREADS_PAGES,
 ) -> _RoomThreads:
     client = context.client
-    if workflow is None or workflow == "all":
-        roots, next_token, has_more, state = await get_room_threads_page_with_state(
-            client,
-            room_id,
-            limit=limit,
-            page_token=page_token,
-            workflow=workflow,
-            paginate=paginate,
-        )
-        snapshot = None
-        if state is not None and identities is not None:
-            snapshot = await _workflow_snapshot(context, room_id, state, identities)
-        rows = await _thread_rows(client, room_id, roots, snapshot)
-        return _RoomThreads(rows, has_more, next_token, snapshot=snapshot)
-
-    assert identities is not None
-    cached = previous.snapshot if previous else None
-    if cached is not None:
-        scan = cached
+    workflow_filter = None if workflow == "all" else workflow
+    if previous is not None and previous.window is not None:
+        scan, window, standalone = previous.snapshot, previous.window, previous.include_standalone_roots
     else:
         state = await fetch_room_thread_state(client, room_id, workflow=workflow, page_token=page_token)
-        scan = await _workflow_snapshot(context, room_id, state, identities)
+        window = await read_room_history_window(context, room_id, state_response=state)
+        scan = None if identities is None else await _workflow_snapshot(context, room_id, state, identities, window)
+        standalone = room_thread_mode_from_state_events(state.events) != "room"
+        if workflow_filter is None and window.is_unrestricted:
+            roots, next_token, has_more = await get_room_threads_listing(
+                client,
+                room_id,
+                limit=limit,
+                page_token=page_token,
+                workflow=workflow,
+                paginate=paginate,
+                include_standalone_roots=standalone,
+            )
+            rows = await _thread_rows(client, room_id, roots, scan, window)
+            return _RoomThreads(rows, has_more, next_token, snapshot=scan, window=window)
 
     async def accept(events: Sequence[ThreadRootEvent]) -> set[str]:
-        # Only resting automations can change buckets in the scan; idle rows stay in needs_you.
-        valid = [event for event in events if _thread_row(room_id, event) is not None]
-        await _check_questions(client, valid, scan)
-        return {event.event_id for event in valid if scan.label(event.event_id)["workflow"] == workflow}
+        valid = [
+            event
+            for event in events
+            if _thread_row(room_id, event) is not None and await window.allows_timestamp(event.server_timestamp)
+        ]
+        if workflow_filter is not None and scan is not None:
+            # Only resting automations can change buckets in the scan; idle rows stay in needs_you.
+            await _check_questions(client, valid, scan, window)
+            return {event.event_id for event in valid if scan.label(event.event_id)["workflow"] == workflow_filter}
+        return {event.event_id for event in valid}
 
     page = await get_filtered_room_threads_page(
         client,
         room_id,
         limit=limit,
         workflow=workflow,
-        include_standalone_roots=scan.include_standalone_roots,
+        include_standalone_roots=standalone,
         page_token=page_token,
         paginate=paginate,
         resume=previous.page if previous else None,
         max_threads_pages=max_threads_pages,
-        match_ids=scan.match_ids(workflow),
+        match_ids=scan.match_ids(workflow_filter) if scan is not None and workflow_filter is not None else None,
         accept_events=accept,
     )
-    rows = await _thread_rows(client, room_id, page.roots, scan)
-    return _RoomThreads(rows, page.has_more, page.next_token, snapshot=scan, page=page)
+    rows = await _thread_rows(client, room_id, page.roots, scan, window)
+    return _RoomThreads(
+        rows,
+        page.has_more,
+        page.next_token,
+        snapshot=scan,
+        page=page,
+        window=window,
+        include_standalone_roots=standalone,
+    )
 
 
 async def list_room_threads(
@@ -423,7 +490,8 @@ async def list_room_threads(
         hints = {k: v for k, v in (("errcode", exc.errcode), ("retry_after_ms", exc.retry_after_ms)) if v is not None}
         return _payload("error", response=exc.response, room_id=room_id, **hints)
     listing = {"next_token": page.next_token, "has_more": page.has_more}
-    return await _threads_payload(context, room_id, page.rows, include_summaries, **listing)
+    assert page.window is not None
+    return await _threads_payload(context, room_id, page.rows, include_summaries, {room_id: page.window}, **listing)
 
 
 def _extra_page_budgets(unfinished: int) -> list[int]:
@@ -492,6 +560,11 @@ async def list_all_rooms_threads(
         "all",
         rows[:limit],
         include_summaries,
+        {
+            room_id: result.window
+            for room_id, result in zip(room_ids, results, strict=True)
+            if result.window is not None
+        },
         next_token=None,
         has_more=len(rows) > limit or any(result.has_more for result in results),
         **({"failed_room_ids": sorted(room_id for room_id, _exc in failed)} if failed else {}),

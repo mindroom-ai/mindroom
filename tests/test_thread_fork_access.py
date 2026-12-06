@@ -15,6 +15,7 @@ from mindroom.config.matrix import MatrixSyncConfig
 from mindroom.config.models import ModelConfig
 from mindroom.constants import FORK_CONTENT_KEY, ORIGINAL_SENDER_KEY, RuntimePaths
 from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide, update_contacts
+from mindroom.matrix.client_session import _RoomStateResponse
 from mindroom.matrix.state import MatrixState
 from mindroom.matrix.thread_diagnostics import is_thread_history_degraded
 from mindroom.matrix.thread_fork_access import authorize_cross_room_fork_access
@@ -175,6 +176,38 @@ def _member_state_event(
     if replaces_state is not None:
         event["unsigned"] = {"replaces_state": replaces_state}
     return event
+
+
+@pytest.mark.asyncio
+async def test_cross_room_fork_denies_a_dropped_parent_history_policy(tmp_path: Path) -> None:
+    """A parent snapshot with an invalid policy cannot be mistaken for default shared history."""
+    config, paths = _setup(tmp_path)
+    client = _client({_SOURCE: _room(_SOURCE), _TARGET: _room(_TARGET)})
+    members = [
+        {**_member_state_event(user_id, membership="join", origin_server_ts=0), "event_id": f"$join-{index}"}
+        for index, user_id in enumerate((_AGENT, _ALICE))
+    ]
+    policy = {
+        "type": "m.room.history_visibility",
+        "state_key": "",
+        "sender": _ALICE,
+        "event_id": "$policy",
+        "content": {"history_visibility": "joined"},
+    }
+    response = _RoomStateResponse.from_dict([*members, policy], _SOURCE)
+    assert isinstance(response, nio.RoomGetStateResponse)
+    assert response.has_invalid_history_state
+    assert response.events == members
+    client.room_get_state = AsyncMock(return_value=response)
+    auth = await authorize_cross_room_fork_access(
+        client=client,
+        config=config,
+        runtime_paths=paths,
+        hop=_hop(),
+        requester_id=_ALICE,
+        nonblocking=False,
+    )
+    assert auth.decision is CrossRoomForkDecision.DENIED
 
 
 @pytest.mark.asyncio
@@ -1083,7 +1116,12 @@ async def test_parent_joined_visibility_denies_late_joiner_cleanly_without_degra
         return_value=nio.RoomGetStateResponse(
             room_id=_SOURCE,
             events=[
-                {"type": "m.room.history_visibility", "state_key": "", "content": {"history_visibility": "joined"}},
+                {
+                    "type": "m.room.history_visibility",
+                    "state_key": "",
+                    "origin_server_ts": 0,
+                    "content": {"history_visibility": "joined"},
+                },
                 _member_state_event(_AGENT, membership="join", origin_server_ts=0),
                 _member_state_event(_ALICE, membership="join", origin_server_ts=1000),
                 _member_state_event(_BOB, membership="join", origin_server_ts=2000),
@@ -1132,7 +1170,12 @@ async def test_parent_joined_visibility_denies_late_joiner_cleanly_without_degra
         return_value=nio.RoomGetStateResponse(
             room_id=_SOURCE,
             events=[
-                {"type": "m.room.history_visibility", "state_key": "", "content": {"history_visibility": "joined"}},
+                {
+                    "type": "m.room.history_visibility",
+                    "state_key": "",
+                    "origin_server_ts": 0,
+                    "content": {"history_visibility": "joined"},
+                },
                 _member_state_event(_AGENT, membership="join", origin_server_ts=0),
                 _member_state_event(_ALICE, membership="join", origin_server_ts=1000),
                 _member_state_event(_BOB, membership="join", origin_server_ts=1500),
@@ -1164,7 +1207,12 @@ async def test_parent_joined_visibility_denies_late_joiner_cleanly_without_degra
             nio.RoomGetStateResponse(
                 room_id=_SOURCE,
                 events=[
-                    {"type": "m.room.history_visibility", "state_key": "", "content": {"history_visibility": "joined"}},
+                    {
+                        "type": "m.room.history_visibility",
+                        "state_key": "",
+                        "origin_server_ts": 0,
+                        "content": {"history_visibility": "joined"},
+                    },
                     _member_state_event(_AGENT, membership="join", origin_server_ts=0),
                     _member_state_event(_ALICE, membership="join", origin_server_ts=1000),
                     _member_state_event(_BOB, membership="join", origin_server_ts=1500),

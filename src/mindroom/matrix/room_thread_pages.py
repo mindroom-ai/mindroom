@@ -29,9 +29,11 @@ if TYPE_CHECKING:
     from nio.events import BadEventType
 
 __all__ = [
+    "MAX_FILTERED_THREADS_PAGES",
     "ROOM_HISTORY_MESSAGE_TYPES",
     "RoomThreadsPageError",
     "ThreadRootEvent",
+    "bundled_thread_metadata",
     "event_activity_ts",
     "is_standalone_thread_root",
     "is_thread_root_event",
@@ -44,6 +46,7 @@ __all__ = [
     "thread_root_ids_page",
 ]
 
+MAX_FILTERED_THREADS_PAGES = 10
 ROOM_HISTORY_MESSAGE_TYPES = ("m.room.message", "m.room.encrypted")
 
 type ThreadRootEvent = nio.Event | nio.BadEvent
@@ -91,13 +94,14 @@ def _matrix_int(value: object) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
-def _bundled_thread(source: Mapping[str, Any]) -> dict[str, Any]:
+def bundled_thread_metadata(source: Mapping[str, Any]) -> dict[str, Any]:
+    """Return the event's bundled `m.thread` aggregation, empty for malformed metadata."""
     return _object(_object(_object(source.get("unsigned")).get("m.relations")).get("m.thread"))
 
 
 def _has_bundled_thread_replies(source: Mapping[str, Any]) -> bool:
     """Report whether the server bundled replies to this root."""
-    bundle = _bundled_thread(source)
+    bundle = bundled_thread_metadata(source)
     return (_matrix_int(bundle.get("count")) or 0) > 0 or isinstance(bundle.get("latest_event"), dict)
 
 
@@ -107,7 +111,7 @@ def is_thread_root_event(event: object) -> TypeGuard[ThreadRootEvent]:
 
 
 def _activity_ts(source: dict[str, Any], root_ts: object) -> int:
-    latest_ts = _matrix_int(_object(_bundled_thread(source).get("latest_event")).get("origin_server_ts"))
+    latest_ts = _matrix_int(_object(bundled_thread_metadata(source).get("latest_event")).get("origin_server_ts"))
     return latest_ts if latest_ts is not None else _matrix_int(root_ts) or 0
 
 
@@ -295,7 +299,7 @@ def is_standalone_thread_root(client: nio.AsyncClient, room_id: str, event: nio.
 class _RoomThreadRootIds(Response):
     """One /threads page without parsing its roots into events."""
 
-    entries: list[tuple[str, int]]
+    entries: list[tuple[str, int, int | None]]
     next_batch: str | None
 
     @classmethod
@@ -304,7 +308,12 @@ class _RoomThreadRootIds(Response):
         """Return IDs and activity times, or nio's error for a page that fails its schema."""
         del room_id
         entries = [
-            (root["event_id"], _activity_ts(root, root.get("origin_server_ts"))) for root in parsed_dict["chunk"]
+            (
+                root["event_id"],
+                _activity_ts(root, root.get("origin_server_ts")),
+                _matrix_int(root.get("origin_server_ts")),
+            )
+            for root in parsed_dict["chunk"]
         ]
         return cls(entries, parsed_dict.get("next_batch"))
 
@@ -315,8 +324,8 @@ async def thread_root_ids_page(
     *,
     limit: int,
     page_token: str | None = None,
-) -> tuple[list[tuple[str, int]], str | None]:
-    """Fetch root IDs and activity times without building any events."""
+) -> tuple[list[tuple[str, int, int | None]], str | None]:
+    """Fetch root IDs, activity times, and origin timestamps without building events."""
     response = await room_threads_page(client, room_id, _RoomThreadRootIds, limit=limit, page_token=page_token)
     return response.entries, response.next_batch
 

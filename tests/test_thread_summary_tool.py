@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import tempfile
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import ANY, AsyncMock, patch
 
 import pytest
 from pydantic import ValidationError
@@ -28,6 +28,7 @@ from tests.authorization_helpers import (
 from tests.conftest import (
     bind_runtime_paths,
     make_conversation_reader_mock,
+    make_matrix_client_mock,
     make_relation_lookup,
     runtime_paths_for,
     test_runtime_paths,
@@ -53,7 +54,7 @@ def _make_context(
             reply_to_event_id=reply_to_event_id,
         ),
         requester_id="@user:localhost",
-        client=AsyncMock(),
+        client=make_matrix_client_mock(),
         config=config,
         runtime_paths=runtime_paths_for(config),
         relations=make_relation_lookup(),
@@ -147,6 +148,7 @@ async def test_set_thread_summary_defaults_to_context_room_and_thread() -> None:
         context.room_id,
         "$ctx-thread:localhost",
         allow_standalone_root=False,
+        read_event_info=None,
     )
     mock_set.assert_awaited_once_with(
         context.client,
@@ -159,6 +161,7 @@ async def test_set_thread_summary_defaults_to_context_room_and_thread() -> None:
         entity_name=context.agent_name,
         membership_index=context.require_agent_reply_memberships(),
         pin=True,
+        allows_history=ANY,
         provenance=TurnOutput(context.turn_restrictions),
     )
 
@@ -195,6 +198,7 @@ async def test_set_thread_summary_returns_helper_summary() -> None:
         entity_name=context.agent_name,
         membership_index=context.require_agent_reply_memberships(),
         pin=True,
+        allows_history=ANY,
         provenance=TurnOutput(context.turn_restrictions),
     )
 
@@ -247,6 +251,7 @@ async def test_set_thread_summary_normalizes_explicit_thread_id() -> None:
         context.room_id,
         "$reply-event:localhost",
         allow_standalone_root=False,
+        read_event_info=None,
     )
     mock_set.assert_awaited_once_with(
         context.client,
@@ -259,6 +264,7 @@ async def test_set_thread_summary_normalizes_explicit_thread_id() -> None:
         entity_name=context.agent_name,
         membership_index=context.require_agent_reply_memberships(),
         pin=True,
+        allows_history=ANY,
         provenance=TurnOutput(context.turn_restrictions),
     )
 
