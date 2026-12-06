@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import itertools
+import os
 import sys
 import threading
 import tokenize
@@ -499,15 +500,27 @@ def _evict_plugin_modules(
     return modules, cache
 
 
-def _imported_from_root(root: Path, loaded_before: set[str]) -> dict[str, ModuleType]:
+def _imported_from_root(
+    root: Path,
+    loaded_before: set[str],
+    resolved_files: dict[str, str] | None = None,
+    dir_cache: dict[str, str] | None = None,
+) -> dict[str, ModuleType]:
     """Return the modules imported from ``root`` since ``loaded_before`` under a name outside the canonical prefix."""
+    if resolved_files is None:
+        resolved_files = {}
+    if dir_cache is None:
+        dir_cache = {}
+    root_path = os.path.normcase(str(root))
+    # Require a path boundary, keeping the separator when root is the filesystem root.
+    root_prefix = root_path.rstrip(os.sep) + os.sep
     return {
         module_name: module
         for module_name, module in tuple(sys.modules.items())
         if module is not None
         and module_name not in loaded_before
         and not module_name.startswith(PLUGIN_MODULE_PREFIX)
-        and _module_within(module, root)
+        and _module_within(module, root_path, root_prefix, resolved_files, dir_cache)
     }
 
 
@@ -790,6 +803,9 @@ def candidate_tool_registry(
         unresolved = {plugin.path for plugin in skipped}
         plugin_tools: dict[str, tuple[str, ToolMetadata]] = {}
         unavailable: dict[str, ToolMetadata] = {}
+        # These caches assume symlinks are not retargeted during candidate validation.
+        resolved_files: dict[str, str] = {}
+        dir_cache: dict[str, str] = {}
         for plugin_base, plugin_entry in plugin_bases:
             loaded = _PUBLISHED.plugins.get(plugin_base.root)
             if loaded is not None and _loaded_from_current_source(loaded, plugin_base):
@@ -798,7 +814,7 @@ def candidate_tool_registry(
                 registrations: dict[str, ToolMetadata] = {}
                 completed: list[str] = []
                 try:
-                    _execute_candidate_plugin(plugin_base, registrations, completed)
+                    _execute_candidate_plugin(plugin_base, registrations, completed, resolved_files, dir_cache)
                 except (Exception, SystemExit) as exc:
                     skipped.append(_skipped_plugin(plugin_entry, plugin_base, exc))
                     if plugin_base.tools_module_path is not None and "tools" not in completed:
@@ -829,6 +845,8 @@ def _execute_candidate_plugin(
     plugin: plugin_imports.PluginBase,
     registrations: dict[str, ToolMetadata],
     completed: list[str],
+    resolved_files: dict[str, str],
+    dir_cache: dict[str, str],
 ) -> None:
     """Execute one plugin's modules under a fresh namespace as loading it does, collecting its tools module's tools.
 
@@ -837,7 +855,7 @@ def _execute_candidate_plugin(
     that another thread imports meanwhile stay.
     """
     prefix = f"{CANDIDATE_PLUGIN_MODULE_PREFIX}{next(_CANDIDATE_NAMESPACES)}_"
-    existing = _imported_from_root(plugin.root, set())
+    existing = _imported_from_root(plugin.root, set(), resolved_files, dir_cache)
     _remove_modules(existing)
     loaded_before = set(sys.modules)
     try:
@@ -856,15 +874,35 @@ def _execute_candidate_plugin(
                 _oauth_provider_callback(entry.module)
             completed.append(kind)
     finally:
-        candidate_modules = {**_modules_named((), prefix), **_imported_from_root(plugin.root, loaded_before)}
+        candidate_modules = {
+            **_modules_named((), prefix),
+            **_imported_from_root(plugin.root, loaded_before, resolved_files, dir_cache),
+        }
         _remove_modules(candidate_modules)
         _cancel_module_tasks(candidate_modules.values())
         _reinstate_modules(existing)
 
 
-def _module_within(module: ModuleType, root: Path) -> bool:
+def _module_within(
+    module: ModuleType,
+    root_path: str,
+    root_prefix: str,
+    resolved_files: dict[str, str],
+    dir_cache: dict[str, str],
+) -> bool:
     module_file = getattr(module, "__file__", None)
-    return isinstance(module_file, str) and Path(module_file).resolve().is_relative_to(root)
+    if not isinstance(module_file, str):
+        return False
+    if (resolved := resolved_files.get(module_file)) is None:
+        dirname, base = os.path.split(module_file)
+        if (resolved_dir := dir_cache.get(dirname)) is None:
+            dir_cache[dirname] = resolved_dir = os.path.realpath(dirname)
+        # Avoid constructing a Path for every entry in sys.modules.
+        candidate = os.path.join(resolved_dir, base)  # noqa: PTH118
+        if base in ("", ".", "..") or os.path.islink(candidate):  # noqa: PTH114
+            candidate = os.path.realpath(module_file)
+        resolved_files[module_file] = resolved = os.path.normcase(candidate)
+    return resolved == root_path or resolved.startswith(root_prefix)
 
 
 def _skipped_plugin(

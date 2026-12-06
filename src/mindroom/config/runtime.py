@@ -56,7 +56,9 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.config.personal_agents import PersonalAgentRoster, PersonalAgentTemplateConfig
+    from mindroom.config.plugin import PluginEntryConfig
     from mindroom.constants import RuntimePaths
+    from mindroom.mcp.config import MCPServerConfig
     from mindroom.tool_system.plugin_imports import SkippedPlugin
     from mindroom.tool_system.registry import ToolRegistry
 
@@ -70,6 +72,8 @@ __all__ = [
 ]
 
 _APPROVED_EGRESS_ENABLED_ENV = "MINDROOM_APPROVED_EGRESS_ENABLED"
+
+type _CandidateRegistry = tuple[ToolRegistry, tuple[SkippedPlugin, ...]]
 
 logger = get_logger(__name__)
 
@@ -108,9 +112,22 @@ def validate_config_with_runtime_tools(
         expansion = expand_personal_agents(data, roster.entries)
     except ValueError as exc:
         raise ConfigRuntimeValidationError(str(exc)) from exc
+
+    base_inputs: tuple[list[PluginEntryConfig], dict[str, MCPServerConfig]] | None = None
+    base_registry: _CandidateRegistry | None = None
+
+    def candidate_registry(config: Config) -> _CandidateRegistry:
+        nonlocal base_inputs, base_registry
+        inputs = config.plugins, config.mcp_servers
+        if base_registry is None:
+            base_inputs, base_registry = inputs, plugins.candidate_tool_registry(config, runtime_paths)
+            return base_registry
+        return base_registry if inputs == base_inputs else plugins.candidate_tool_registry(config, runtime_paths)
+
     config, tools, skipped = _validate_runtime_data(
         expansion.data,
         runtime_paths,
+        candidate_registry,
         tolerate_plugin_load_errors=tolerate_plugin_load_errors,
         tool_registry_overlay=tool_registry_overlay,
     )
@@ -120,6 +137,7 @@ def validate_config_with_runtime_tools(
             _validate_runtime_data(
                 expansion.probe_data,
                 runtime_paths,
+                candidate_registry,
                 tolerate_plugin_load_errors=tolerate_plugin_load_errors,
                 tool_registry_overlay=tool_registry_overlay,
             )
@@ -143,6 +161,7 @@ def validate_config_with_runtime_tools(
             config, tools, skipped = _validate_runtime_data(
                 generated_data,
                 runtime_paths,
+                candidate_registry,
                 tolerate_plugin_load_errors=tolerate_plugin_load_errors,
                 tool_registry_overlay=tool_registry_overlay,
             )
@@ -159,6 +178,7 @@ def validate_config_with_runtime_tools(
 def _validate_runtime_data(
     data: object,
     runtime_paths: RuntimePaths,
+    candidate_registry: Callable[[Config], _CandidateRegistry],
     *,
     tolerate_plugin_load_errors: bool,
     tool_registry_overlay: Callable[[Config, ToolRegistry], ToolRegistry] | None = None,
@@ -172,12 +192,12 @@ def _validate_runtime_data(
     config.record_approved_egress(enabled=runtime_paths.env_flag(_APPROVED_EGRESS_ENABLED_ENV))
 
     try:
-        tools, skipped = _validate_authored_tool_entries(
-            config,
-            runtime_paths,
-            tolerate_plugin_load_errors=tolerate_plugin_load_errors,
-            tool_registry_overlay=tool_registry_overlay,
-        )
+        tools, skipped = candidate_registry(config)
+        if skipped and not tolerate_plugin_load_errors:
+            raise skipped[0].error
+        if tool_registry_overlay is not None:
+            tools = tool_registry_overlay(config, tools)
+        _validate_tool_registry(config, tools)
     except (PluginValidationError, ToolConfigOverrideError, ToolMetadataValidationError) as exc:
         raise ConfigRuntimeValidationError(str(exc)) from exc
     return config, tools, skipped
@@ -267,27 +287,6 @@ def _validate_authored_tool_entry(
         config_path_prefix=config_path_prefix,
         tool_metadata=tool_validation_snapshot,
     )
-
-
-def _validate_authored_tool_entries(
-    config: Config,
-    runtime_paths: RuntimePaths,
-    *,
-    tolerate_plugin_load_errors: bool,
-    tool_registry_overlay: Callable[[Config, ToolRegistry], ToolRegistry] | None = None,
-) -> tuple[ToolRegistry, tuple[SkippedPlugin, ...]]:
-    """Validate authored tool references against the tools this candidate config can build.
-
-    A plugin that fails to load fails validation unless ``tolerate_plugin_load_errors``; then its tools stay
-    authored and unavailable.
-    """
-    tools, skipped = plugins.candidate_tool_registry(config, runtime_paths)
-    if skipped and not tolerate_plugin_load_errors:
-        raise skipped[0].error
-    if tool_registry_overlay is not None:
-        tools = tool_registry_overlay(config, tools)
-    _validate_tool_registry(config, tools)
-    return tools, skipped
 
 
 def validate_tool_registry(config: Config, tools: ToolRegistry) -> None:
