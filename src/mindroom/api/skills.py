@@ -11,7 +11,7 @@ from pydantic import BaseModel
 
 from mindroom.api import config_lifecycle
 from mindroom.constants import safe_replace
-from mindroom.skill_learning.library import SkillEditError, validate_skill_content
+from mindroom.skill_learning.library import SkillEditError, validate_installed_skill_update, validate_skill_content
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.skills import (
     SKILL_FILENAME,
@@ -119,13 +119,6 @@ async def get_skill(skill_name: str, request: Request) -> SkillDetail:
     )
 
 
-def _validate_content(name: str, content: str) -> None:
-    try:
-        validate_skill_content(name, content)
-    except SkillEditError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-
-
 @router.put("/{skill_name}")
 async def update_skill(skill_name: str, payload: SkillUpdateRequest, request: Request) -> dict[str, bool]:
     """Update a skill's SKILL.md content."""
@@ -136,7 +129,10 @@ async def update_skill(skill_name: str, payload: SkillUpdateRequest, request: Re
     if not skill_can_edit(listing.path):
         raise HTTPException(status_code=403, detail="Skill is read-only")
 
-    _validate_content(listing.name, payload.content)
+    try:
+        validate_installed_skill_update(listing.name, payload.content, folder_name=listing.path.parent.name)
+    except SkillEditError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     tmp_path = listing.path.with_suffix(listing.path.suffix + ".tmp")
     try:
         tmp_path.write_text(payload.content, encoding="utf-8")
@@ -154,7 +150,10 @@ async def create_skill(payload: CreateSkillRequest, request: Request) -> SkillSu
     description = payload.description.strip()
     frontmatter = yaml.safe_dump({"name": name, "description": description}, default_flow_style=False).strip()
     content = f"---\n{frontmatter}\n---\n\n# {name}\n"
-    _validate_content(name, content)
+    try:
+        validate_skill_content(name, content)
+    except SkillEditError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     if _listing(name, request) is not None:
         raise HTTPException(status_code=409, detail="A skill with this name already exists")
 

@@ -12340,6 +12340,7 @@ expose = [
     "read_operator_skill_markdown",
     "resolve_skill_listing",
     "skill_can_edit",
+    "skill_frontmatter_name",
     "workspace_entry_names",
     "list_skill_files",
     "normalize_skill_path",

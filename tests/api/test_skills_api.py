@@ -129,6 +129,38 @@ def test_update_skill(
     assert skill_file.read_text(encoding="utf-8") == updated_content
 
 
+@pytest.mark.parametrize(
+    "frontmatter",
+    ["", "---\nname: deploy-check\n---\n\n", "---\ndescription: ''\n---\n\n"],
+    ids=["plain-markdown", "missing-description", "fallback-name-and-description"],
+)
+def test_can_edit_installed_skills_with_discovery_fallbacks(
+    test_client: TestClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    frontmatter: str,
+) -> None:
+    """GET and PUT agree on the identity and description of handwritten skills."""
+    skill_file = _write_skill(tmp_path, name="deploy-check")
+    original = frontmatter + "# Deployment checklist\n"
+    skill_file.write_text(original, encoding="utf-8")
+    _use_skill_root(monkeypatch, tmp_path)
+    url = "/api/skills/deploy-check"
+
+    response = test_client.get(url)
+    assert response.status_code == 200
+    skill = response.json()
+    assert skill["can_edit"] is True
+    assert skill["name"] == "deploy-check"
+    assert skill["description"] == "deploy-check"
+    assert skill["content"] == original
+
+    edited = original + "\nCheck the alert dashboard.\n"
+    assert test_client.put(url, json={"content": edited}).status_code == 200
+    assert skill_file.read_text(encoding="utf-8") == edited
+    assert test_client.get(url).json() == {**skill, "content": edited}
+
+
 def test_update_skill_preserves_the_installed_identity_in_a_differently_named_directory(
     test_client: TestClient,
     tmp_path: Path,
@@ -148,6 +180,7 @@ def test_update_skill_preserves_the_installed_identity_in_a_differently_named_di
 
     renamed = updated.replace("name: deploy-check", "name: deploy-pack")
     assert test_client.put("/api/skills/deploy-check", json={"content": renamed}).status_code == 422
+    assert test_client.put("/api/skills/deploy-check", json={"content": "# No name"}).status_code == 422
     assert skill_file.read_text() == updated
 
 
@@ -208,15 +241,22 @@ def test_create_skill_conflict(
     assert response.status_code == 409
 
 
-def test_create_skill_invalid_name(
+@pytest.mark.parametrize(
+    ("name", "description"),
+    [("Bad Name!", "Has a description"), ("valid-name", " ")],
+    ids=["invalid-name", "missing-description"],
+)
+def test_create_skill_still_requires_a_valid_name_and_description(
     test_client: TestClient,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    name: str,
+    description: str,
 ) -> None:
-    """POST with an invalid name returns 422."""
+    """The installed-skill update fallbacks do not apply when creating a new skill."""
     _use_skill_root(monkeypatch, tmp_path)
 
-    response = test_client.post("/api/skills", json={"name": "Bad Name!", "description": "Nope"})
+    response = test_client.post("/api/skills", json={"name": name, "description": description})
     assert response.status_code == 422
 
 
@@ -274,14 +314,18 @@ def test_delete_skill_forbidden(
 @pytest.mark.parametrize(
     "content",
     [
-        "No frontmatter.",
-        "---\nname: different\ndescription: Valid YAML\n---\nBody.\n",
-        "---\nname: test-skill\ndescription: ''\n---\nBody.\n",
+        "---\nname: different\n---\nBody.\n",
+        "---\nname: ''\n---\nBody.\n",
         "---\nname: test-skill\ndescription: Use when: broken YAML\n---\nBody.\n",
-        "---\nname: test-skill\ndescription: Valid YAML\n---\npassword = '" + "x" * 24 + "'\n",
+        "---\n- not a mapping\n---\nBody.\n",
+        "---\nnull\n---\nBody.\n",
+        "password = '" + "x" * 24 + "'\n",
+        "Body with NUL bytes\x00",
+        "x" * 100_001,
     ],
+    ids=["rename", "blank-name", "malformed-yaml", "non-mapping", "null", "credential", "binary", "oversized"],
 )
-def test_update_requires_strict_agent_skills_content(
+def test_update_rejects_invalid_frontmatter_renames_and_unsafe_writes(
     test_client: TestClient,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

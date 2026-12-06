@@ -67,6 +67,7 @@ __all__ = [
     "read_operator_skill_markdown",
     "resolve_skill_listing",
     "skill_can_edit",
+    "skill_frontmatter_name",
     "workspace_entry_names",
 ]
 
@@ -572,19 +573,16 @@ def _frontmatter_yaml(content: str, match: re.Match[str]) -> str:
     return "\n" * content.count("\n", 0, match.start(1)) + match.group(1)
 
 
-def parse_skill_markdown(content: str) -> tuple[dict[str, Any], str]:
-    """Split one ``SKILL.md`` into its frontmatter mapping and instructions, as workspace skill loading reads them.
-
-    The YAML loader refuses frontmatter that worker code could write to exhaust the primary.
-    """
+def parse_skill_markdown(content: str, *, require_frontmatter: bool = True) -> tuple[dict[str, Any], str]:
+    """Split ``SKILL.md`` into instructions and an alias-free YAML mapping, optionally absent."""
     match = _match_skill_frontmatter(content)
-    if not match:
+    if match is None:
+        if not require_frontmatter:
+            return {}, content.strip()
         msg = "Skill missing frontmatter"
         raise SkillMarkdownError(msg)
     try:
         frontmatter = yaml_io.safe_load_without_aliases(_frontmatter_yaml(content, match))
-        if frontmatter is None:
-            frontmatter = {}
     except Exception as exc:
         msg = f"Failed to parse skill frontmatter: {exc}"
         raise SkillMarkdownError(msg) from exc
@@ -594,12 +592,17 @@ def parse_skill_markdown(content: str) -> tuple[dict[str, Any], str]:
     return cast("dict[str, Any]", frontmatter), match.group(2).strip()
 
 
+def skill_frontmatter_name(frontmatter: Mapping[str, object], *, folder_name: str) -> str | None:
+    """Use the directory name only when the frontmatter omits the name, as discovery does."""
+    name = frontmatter.get("name", folder_name)
+    return (name.strip() or None) if isinstance(name, str) else None
+
+
 def _make_skill(folder: Path, frontmatter: dict[str, Any], content: str) -> Skill | None:
-    name = frontmatter.get("name", folder.name)
-    if not isinstance(name, str) or not name.strip():
+    name = skill_frontmatter_name(frontmatter, folder_name=folder.name)
+    if name is None:
         logger.warning("Skill missing name", path=str(folder))
         return None
-    name = name.strip()
     description = frontmatter.get("description")
     metadata = parse_skill_metadata(frontmatter.get("metadata"), path=str(folder))
     return Skill(

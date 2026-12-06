@@ -37,6 +37,7 @@ from mindroom.tool_system.skills import (
     normalize_skill_path,
     parse_skill_markdown,
     parse_skill_metadata,
+    skill_frontmatter_name,
     workspace_entry_names,
 )
 
@@ -55,6 +56,7 @@ __all__ = [
     "remove_skill_file",
     "skill_read_call",
     "support_file_paths",
+    "validate_installed_skill_update",
     "validate_skill_content",
     "write_skill_file",
 ]
@@ -124,18 +126,16 @@ def _validate_skill_name(name: str) -> None:
         raise SkillEditError(msg)
 
 
-def _parsed_markdown(content: str) -> tuple[dict[str, Any], str]:
+def _parsed_markdown(content: str, *, require_frontmatter: bool = True) -> tuple[dict[str, Any], str]:
     """Return an edited SKILL.md's frontmatter and body, refusing what skill loading could not read."""
     try:
-        return parse_skill_markdown(content)
+        return parse_skill_markdown(content, require_frontmatter=require_frontmatter)
     except SkillMarkdownError as exc:
         msg = f"SKILL.md frontmatter is not a valid YAML mapping: {exc}"
         raise SkillEditError(msg) from exc
 
 
-def validate_skill_content(name: str, content: str, *, new: bool = False, learner: bool = False) -> None:
-    """Require a writable SKILL.md: a valid directory-matching name, description and no literal credentials."""
-    _validate_skill_name(name)
+def _validate_markdown_write_safety(content: str) -> None:
     _validate_content(SKILL_FILENAME, content)
     if len(content) > _MAX_SKILL_MARKDOWN_CHARS:
         msg = (
@@ -143,6 +143,21 @@ def validate_skill_content(name: str, content: str, *, new: bool = False, learne
             "Move depth into references/."
         )
         raise SkillEditError(msg)
+
+
+def validate_installed_skill_update(name: str, content: str, *, folder_name: str) -> None:
+    """Allow plain Markdown and frontmatter fallbacks while preserving the installed skill's identity."""
+    _validate_markdown_write_safety(content)
+    frontmatter, _ = _parsed_markdown(content, require_frontmatter=False)
+    if skill_frontmatter_name(frontmatter, folder_name=folder_name) != name:
+        msg = f"The skill's name must stay {name!r}."
+        raise SkillEditError(msg)
+
+
+def validate_skill_content(name: str, content: str, *, new: bool = False, learner: bool = False) -> None:
+    """Require a writable SKILL.md: a valid directory-matching name, description and no literal credentials."""
+    _validate_skill_name(name)
+    _validate_markdown_write_safety(content)
     frontmatter, body = _parsed_markdown(content)
     description = frontmatter.get("description")
     frontmatter_name = frontmatter.get("name")
