@@ -493,7 +493,9 @@ def scroll_background(
         msg = "macOS could not create a scroll event."
         raise RuntimeError(msg)
     api.CGEventSetLocation(event, (x, y))
-    macos_skylight.set_window_location(event, *_window_location((x, y), window_rect))
+    # Unlike mouse events, AppKit always reads wheel window locations as window-local, top-left coordinates.
+    loc_x, loc_y = (x, y) if window_rect is None else (x - window_rect.x, y - window_rect.y)
+    macos_skylight.set_window_location(event, float(loc_x), float(loc_y))
     _stamp_window_fields(api, event, pid, window_id)
     api.CGEventSetFlags(event, 0)
     _deliver_pid_event(api, pid, event, attach_auth_message=False)

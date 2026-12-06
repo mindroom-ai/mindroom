@@ -278,6 +278,25 @@ def test_right_click_hover_scroll_and_cg_post_to_pid_fallback(
     assert wheel_ev["sl_fields"][51] == 99
 
 
+@pytest.mark.usefixtures("quartz")
+@pytest.mark.parametrize("window_local", [False, True])
+@pytest.mark.parametrize(("rect", "expected_win_loc"), [(WINDOW_RECT, (150.0, 175.0)), (None, (250.0, 375.0))])
+def test_scroll_background_uses_window_local_wheel_coordinates(
+    skylight: SimpleNamespace,
+    window_local: bool,
+    rect: DesktopRect | None,
+    expected_win_loc: tuple[float, float],
+) -> None:
+    """Wheel hit-testing uses window coordinates regardless of the mouse coordinate convention."""
+    skylight.window_local = window_local
+    point = (250, 375)
+    scroll_background(42, *point, clicks=3, horizontal=False, window_id=99, window_rect=rect, check=lambda _: None)
+
+    [wheel] = [event for _, event, _ in skylight.posts if "wheel" in event]
+    assert wheel["point"] == point
+    assert wheel["win_loc"] == expected_win_loc
+
+
 @pytest.mark.parametrize(
     ("action", "delay", "expected_buttons"),
     [("click", 0.05, 0), ("drag", 0.05, 0), ("click", 0.015, 0), ("drag", 0.1, 2), ("drag", 0.001, 2)],

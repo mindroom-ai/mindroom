@@ -187,7 +187,7 @@ class NativeDesktopConfig:
         *,
         revision: int,
         enabled: bool,
-        allowed_app_ids: tuple[str, ...],
+        allowed_app_ids: tuple[object, ...],
         capture: NativeCaptureConfig,
         browser: NativeBrowserConfig,
         files: NativeFilesConfig | None = None,
@@ -207,7 +207,7 @@ class NativeDesktopConfig:
         )
         object.__setattr__(self, "revision", revision)
         object.__setattr__(self, "enabled", enabled)
-        object.__setattr__(self, "allowed_app_ids", allowed_app_ids)
+        object.__setattr__(self, "allowed_app_ids", _allowed_app_ids(allowed_app_ids))
         object.__setattr__(self, "capture", capture)
         object.__setattr__(self, "browser", browser)
         object.__setattr__(self, "files", NativeFilesConfig() if files is None else files)
@@ -280,7 +280,7 @@ class NativeDesktopConfig:
             revision=revision,
             enabled=enabled,
             controllers=controllers,
-            allowed_app_ids=_allowed_app_ids(payload.get("allowed_app_ids")),
+            allowed_app_ids=_list_as_tuple(payload.get("allowed_app_ids"), "allowed application"),
             capture=capture,
             browser=browser,
             files=files,
@@ -289,7 +289,7 @@ class NativeDesktopConfig:
 
     def with_allowed_apps(self, raw: object) -> NativeDesktopConfig:
         """Validate an app-only edit without revalidating unrelated browser paths."""
-        return replace(self, allowed_app_ids=_allowed_app_ids(raw))
+        return replace(self, allowed_app_ids=_list_as_tuple(raw, "allowed application"))
 
     def with_local_access(self, files_raw: object, shell_raw: object) -> NativeDesktopConfig:
         """Validate a folder and shell edit without revalidating unrelated settings."""
@@ -511,6 +511,8 @@ def save_native_config(
     """Compare, increment, and durably replace native configuration."""
     if isinstance(expected_revision, bool) or not isinstance(expected_revision, int) or expected_revision < 0:
         raise NativeConfigError("invalid_request", "Native desktop expected_revision must be a non-negative integer.")
+    # Revalidate the in-memory config before creating the directory or lock file.
+    saved = replace(config, revision=expected_revision + 1)
     create_directory_durable(path.parent, mode=0o700)
     with advisory_file_lock(path.with_suffix(".lock")):
         try:
@@ -529,7 +531,6 @@ def save_native_config(
                 "revision_conflict",
                 "Native desktop configuration revision does not match the edit.",
             )
-        saved = replace(config, revision=current_revision + 1)
         write_json_file_durable(
             path,
             saved.to_payload(),
@@ -679,7 +680,7 @@ def _pairing_id(raw: object) -> str:
     return value
 
 
-def _validate_text_items(items: tuple[str, ...], label: str, *, allow_empty: bool = False) -> tuple[str, ...]:
+def _validate_text_items(items: tuple[object, ...], label: str, *, allow_empty: bool = False) -> tuple[str, ...]:
     if len(items) > 256:
         raise NativeConfigError("invalid_request", f"Native desktop {label} must be a list of at most 256 entries.")
     if not items and not allow_empty:
@@ -690,14 +691,20 @@ def _validate_text_items(items: tuple[str, ...], label: str, *, allow_empty: boo
     return values
 
 
-def _text_tuple(raw: object, label: str, *, allow_empty: bool = False) -> tuple[str, ...]:
+def _list_as_tuple(raw: object, label: str) -> tuple[object, ...]:
     if not isinstance(raw, list) or len(raw) > 256:
         raise NativeConfigError("invalid_request", f"Native desktop {label} must be a list of at most 256 entries.")
-    return _validate_text_items(tuple(raw), label, allow_empty=allow_empty)
+    return tuple(raw)
 
 
-def _allowed_app_ids(raw: object) -> tuple[str, ...]:
-    app_ids = _text_tuple(raw, "allowed application", allow_empty=True)
+def _text_tuple(raw: object, label: str) -> tuple[str, ...]:
+    return _validate_text_items(_list_as_tuple(raw, label), label)
+
+
+def _allowed_app_ids(items: tuple[object, ...]) -> tuple[str, ...]:
+    if not isinstance(items, tuple):
+        raise NativeConfigError("invalid_request", "Native desktop allowed applications must be a tuple.")
+    app_ids = _validate_text_items(items, "allowed application", allow_empty=True)
     if reserved := sorted(app_id for app_id in app_ids if is_mindroom_app(app_id)):
         raise NativeConfigError(
             "invalid_request",
