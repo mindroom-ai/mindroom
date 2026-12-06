@@ -882,6 +882,10 @@ async def test_start_needs_exactly_one_source(stack: WorkflowStack) -> None:
         ),
         ("def main():\n    return 1\n", "main must accept one positional argument"),
         ("def main(a, /, b):\n    return 1\n", "main must accept one positional argument"),
+        (
+            "from mindroom.workflow import agent\ndef main(args): return agent('hi', timout=5)\n",
+            "Workflow preflight found these issues:\nLine 2, column 24: agent(): unknown option 'timout'. Did you mean timeout?",
+        ),
     ],
 )
 async def test_start_refuses_obvious_source_errors_before_reservation(

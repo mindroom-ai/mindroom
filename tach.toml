@@ -20359,6 +20359,11 @@ depends_on = [
 visibility = ["mindroom._headless_config", "mindroom.headless"]
 
 [[modules]]
+path = "mindroom.workflow_runs.preflight"
+depends_on = []
+visibility = ["mindroom.workflow_runs.start"]
+
+[[modules]]
 path = "mindroom.workflow_runs.start"
 depends_on = [
     "mindroom.background_tasks",
@@ -20371,6 +20376,7 @@ depends_on = [
     "mindroom.workflow_runs.limits",
     "mindroom.workflow_runs.models",
     "mindroom.workflow_runs.nodes",
+    "mindroom.workflow_runs.preflight",
     "mindroom.workflow_runs.store",
     "mindroom.tool_jobs.settings",
     "mindroom.approval.tool_approval",

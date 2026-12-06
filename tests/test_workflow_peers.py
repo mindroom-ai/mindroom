@@ -1142,7 +1142,7 @@ agents:
     assert "send(to, text)" in guide
     assert "read_peer_messages" in guide
     assert "Models: default." in guide
-    assert "Agents you can run with agent=: deckhand." in guide
+    assert "Agents you can run with agent_name=: deckhand." in guide
 
     class _FakeProvider:
         async def stream(self, request: ModelRequest) -> AsyncIterator[TurnCompleted]:

@@ -1404,9 +1404,9 @@ async def test_narrowed_copy_is_offered_the_tools_its_call_lists_and_no_other(
         ({"model": "opus5"}, "Cannot delegate: Unknown model 'opus5'. Available models: default."),
         ({"agent": "stranger"}, "Cannot delegate to 'stranger': it is no longer an allowed target."),
         ({"agent": "nobody"}, "Cannot delegate to 'nobody': that agent is not allowed to reply to you."),
-        ({"tools": ["shell"]}, "tools, skills and knowledge narrow a copy only together with system=."),
-        ({"tools": []}, "tools, skills and knowledge narrow a copy only together with system=."),
-        ({"knowledge": []}, "tools, skills and knowledge narrow a copy only together with system=."),
+        ({"tools": ["shell"]}, "tools, skills and knowledge narrow a copy only together with system_prompt=."),
+        ({"tools": []}, "tools, skills and knowledge narrow a copy only together with system_prompt=."),
+        ({"knowledge": []}, "tools, skills and knowledge narrow a copy only together with system_prompt=."),
         ({"dedicated_worker": True}, "Cannot delegate: watcher may not run subagents in dedicated workers."),
     ],
 )
@@ -1693,7 +1693,7 @@ async def test_name_that_is_an_agent_logs_that_it_only_labels(stack: WorkflowSta
     await stack.result("@1", "agent", _PROMPT | {"name": "notes"}, {"name": "notes"})
 
     assert stack.store.log(stack.run_id) == [
-        'name="watcher" only labels the node. Use agent="watcher" to run that agent.',
+        'name="watcher" only labels the node. Use agent_name="watcher" to run that agent.',
     ]
     assert (_node(stack).label, _node(stack, "@1").label) == ("watcher", "notes")
 
