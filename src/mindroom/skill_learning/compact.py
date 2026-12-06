@@ -22,7 +22,7 @@ from pydantic import BaseModel, ConfigDict
 from mindroom.agent_loop.helper import complete_prompt
 from mindroom.ai_policy import AIPolicyError, with_agent_ai_policy_scope
 from mindroom.atomic_file import atomic_write_file_at
-from mindroom.background_tasks import run_blocking_until_complete
+from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.constants import REDACTION_LOOKAHEAD_CHARS, REDACTION_MAX_TEXT_INPUT_CHARS
 from mindroom.helper_usage import HelperUsageOwner, record_helper_usage
 from mindroom.llm.errors import ProviderError
@@ -54,7 +54,7 @@ from mindroom.tool_system.skills import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterator, Mapping
+    from collections.abc import Awaitable, Callable, Collection, Iterator, Mapping
     from pathlib import Path
 
     from mindroom.config.main import Config
@@ -133,7 +133,8 @@ class AutoCompactionOutcome:
     """One unattended attempt and its updated revision-pinned skips."""
 
     status: Literal["none", "applied", "changed", "cancelled", "error"]
-    skipped_revisions: dict[str, str]
+    # (Revision, largest truncated evidence budget); None is a model-independent preflight refusal.
+    skipped_revisions: dict[str, tuple[str, int | None]]
     name: str | None = None
     directory: str | None = None
     before: SkillSize | None = None
@@ -264,6 +265,49 @@ def _write(root_fd: int, path: str, data: bytes, mode: int, *, replace: bool = F
         output.write(data)
 
 
+def _unlink(root_fd: int, path: str) -> None:
+    parent, _, name = path.rpartition("/")
+    with open_directory_within_root(root_fd, parent) as parent_fd:
+        os.unlink(name, dir_fd=parent_fd)
+
+
+def _prune_empty_parents(root_fd: int, path: str, *, keep: Collection[tuple[int, int]] = ()) -> None:
+    for ancestor in _parents(path):
+        grandparent, _, name = ancestor.rpartition("/")
+        with suppress(OSError), open_directory_within_root(root_fd, grandparent) as parent_fd:
+            if keep:
+                # The spelling in the plan may be an alias of an existing directory on macOS.
+                entry = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+                if (entry.st_dev, entry.st_ino) in keep:
+                    break
+            os.rmdir(name, dir_fd=parent_fd)
+
+
+def _publish_replacement(live_fd: int, backup_fd: int, tree: SkillTree, files: dict[str, bytes]) -> None:
+    # Publish the instructions only once all the files they can refer to are in place.
+    paths = [*(path for path in files if path != SKILL_FILENAME), SKILL_FILENAME]
+    written: list[str] = []
+    try:
+        for path in paths:
+            existing = tree.active_files.get(path)
+            mode = NEW_SKILL_FILE_MODE if existing is None else existing.st_mode & 0o777
+            _write(live_fd, path, files[path], mode, replace=existing is not None)
+            written.append(path)
+    except OSError:
+        original_dirs = {(entry.st_dev, entry.st_ino) for entry in tree.entries.values() if stat.S_ISDIR(entry.st_mode)}
+        # Even the failed write may have made parent directories before trying to publish.
+        _prune_empty_parents(live_fd, paths[len(written)], keep=original_dirs)
+        for path in reversed(written):
+            with suppress(OSError):
+                if (existing := tree.active_files.get(path)) is not None:
+                    data = read_regular_file_within_root(backup_fd, path, max_bytes=existing.st_size)
+                    _write(live_fd, path, data, existing.st_mode & 0o777, replace=True)
+                else:
+                    _unlink(live_fd, path)
+                    _prune_empty_parents(live_fd, path, keep=original_dirs)
+        raise
+
+
 def _replace(
     root_fd: int,
     live_fd: int,
@@ -290,31 +334,22 @@ def _replace(
                 os.mkdir(stamp, mode=0o700, dir_fd=backups_fd)
                 break
         backup_name = stamp if auto else f"{stamp}/{directory}"
+        backup = f"{backup_parent}/{backup_name}"
         with open_directory_within_root(backups_fd, backup_name, create=True, mode=0o700) as backup_fd:
             for path in sorted(replaceable):
                 entry = tree.active_files[path]
                 data = read_regular_file_within_root(live_fd, path, max_bytes=entry.st_size)
                 _write(backup_fd, path, data, entry.st_mode & 0o777)
-        with suppress(OSError):
-            os.fsync(backups_fd)
-
-    backup = f"{backup_parent}/{backup_name}"
-    try:
-        for path, data in files.items():
-            existing = tree.active_files.get(path)
-            mode = NEW_SKILL_FILE_MODE if existing is None else existing.st_mode & 0o777
-            _write(live_fd, path, data, mode, replace=existing is not None)
-        for path in sorted(replaceable - files.keys()):
-            parent, _, name = path.rpartition("/")
-            with open_directory_within_root(live_fd, parent) as parent_fd:
-                os.unlink(name, dir_fd=parent_fd)
-            for ancestor in _parents(path):
-                grandparent, _, name = ancestor.rpartition("/")
-                with suppress(OSError), open_directory_within_root(live_fd, grandparent) as parent_fd:
-                    os.rmdir(name, dir_fd=parent_fd)
-    except OSError as exc:
-        msg = f"Could not finish applying compaction; restore text files from {backup}: {exc}"
-        raise SkillEditError(msg) from exc
+            with suppress(OSError):
+                os.fsync(backups_fd)
+            try:
+                _publish_replacement(live_fd, backup_fd, tree, files)
+                for path in sorted(replaceable - files.keys()):
+                    _unlink(live_fd, path)
+                    _prune_empty_parents(live_fd, path)
+            except OSError as exc:
+                msg = f"Could not finish applying compaction; restore text files from {backup}: {exc}"
+                raise SkillEditError(msg) from exc
     return backup
 
 
@@ -375,13 +410,13 @@ def _prepare_auto_compaction(
     budget: int,
     now: datetime,
     recent_use_days: int,
-    skipped_revisions: Mapping[str, str],
-) -> tuple[_PreparedSkill | None, dict[str, str], list[str] | None]:
+    skipped_revisions: Mapping[str, tuple[str, int | None]],
+) -> tuple[_PreparedSkill | None, dict[str, tuple[str, int | None]], list[str] | None]:
     @cache
     def standing_context() -> str:
         return _standing_context(config, skills_root.parent, agent_name, budget)
 
-    newly_skipped: dict[str, str] = {}
+    newly_skipped: dict[str, tuple[str, int | None]] = {}
     with suppress(FileNotFoundError), open_directory_within_root(skills_root.parent, skills_root.name) as root_fd:
         entries = workspace_entry_names(root_fd, directories=True)
         if not entries.complete:
@@ -408,11 +443,13 @@ def _prepare_auto_compaction(
                     continue
                 revision = hashlib.sha256(repr(sorted(_revision(tree).items())).encode()).hexdigest()
                 dir_stat = os.fstat(skill_fd)
-                if skipped_revisions.get(directory) == revision:
+                cached_revision, cached_budget = skipped_revisions.get(directory, ("", None))
+                if cached_revision == revision and (cached_budget is None or budget <= cached_budget):
                     continue
                 try:
                     opaque, opaque_bytes = _preflight(skill_fd, tree)
                 except SkillEditError as exc:
+                    newly_skipped[directory] = (revision, None)
                     reason = str(exc)
                 else:
                     standing = standing_context()
@@ -430,8 +467,8 @@ def _prepare_auto_compaction(
                             prompt,
                         )
                         return prepared, newly_skipped, entries.names
+                    newly_skipped[directory] = (revision, budget)
                     reason = "Compaction evidence would be truncated."
-                newly_skipped[directory] = revision
                 logger.info("Skipping automatic skill compaction for this revision", directory=directory, error=reason)
         return None, newly_skipped, entries.names
     return None, newly_skipped, []
@@ -447,11 +484,12 @@ async def compact_recent_oversized_skill(
     model_name: str,
     session_id: str,
     identity: ToolExecutionIdentity | None,
-    skipped_revisions: Mapping[str, str],
+    skipped_revisions: Mapping[str, tuple[str, int | None]],
     can_apply: Callable[[], bool],
     timeout_seconds: float,
     recent_use_days: int = 14,
     now: datetime | None = None,
+    on_applied: Callable[[AutoCompactionOutcome], None] | None = None,
 ) -> AutoCompactionOutcome:
     """Prepare and rewrite at most one recently used skill without locking the library during inference."""
     outcome = AutoCompactionOutcome("none", dict(skipped_revisions))
@@ -473,6 +511,9 @@ async def compact_recent_oversized_skill(
             outcome.skipped_revisions = {name: skipped_revisions[name] for name in present if name in skipped_revisions}
             outcome.skipped_revisions.update(newly_skipped)
         if prepared is None:
+            return outcome
+        if not can_apply():
+            outcome.status = "cancelled"
             return outcome
         outcome.name, outcome.directory, outcome.before = prepared.markdown.name, prepared.directory, prepared.before
         # A changed revision is eligible again, including when a later provider call fails.
@@ -511,14 +552,18 @@ async def compact_recent_oversized_skill(
             prepared.opaque_bytes,
         )
         outcome.summary = redact_sensitive_text(plan.summary, max_length=500)
+
+        async def apply() -> None:
+            outcome.backup_path = await asyncio.to_thread(_apply_auto_replacement, skills_root, prepared, files)
+            outcome.status = "applied"
+            if on_applied is not None:
+                on_applied(outcome)
+
         async with library_turn(skills_root):
             if not can_apply():
                 outcome.status = "cancelled"
                 return outcome
-            outcome.backup_path = await run_blocking_until_complete(
-                partial(_apply_auto_replacement, skills_root, prepared, files),
-            )
-        outcome.status = "applied"
+            await run_coroutine_until_complete(apply())
     except (AIPolicyError, ProviderError, OSError, ValueError, SQLiteError) as exc:
         # TimeoutError is an OSError; SkillEditError is a ValueError.
         outcome.status = "changed" if isinstance(exc, SkillEditError) and str(exc) == _CHANGED_ERROR else "error"

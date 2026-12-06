@@ -14,6 +14,7 @@ from unittest.mock import Mock
 import pytest
 from typer.testing import CliRunner
 
+from mindroom.atomic_file import atomic_write_file_at
 from mindroom.cli.main import app
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.ai_policy import AIPolicyConfig
@@ -42,8 +43,9 @@ from tests.fakes.scripted_model import Await, ScriptedModel, answer, usage
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from contextlib import AbstractContextManager
     from pathlib import Path
-    from typing import Any
+    from typing import Any, BinaryIO
 
     from mindroom.constants import RuntimePaths
 
@@ -709,7 +711,7 @@ def _use(root: Path, **ages: int | None) -> None:
 
 async def _auto(
     library: _Library,
-    skipped: dict[str, str] | None = None,
+    skipped: dict[str, tuple[str, int | None]] | None = None,
     *,
     timeout_seconds: float = 5,
     can_apply: Callable[[], bool] = lambda: True,
@@ -727,6 +729,54 @@ async def _auto(
         timeout_seconds=timeout_seconds,
         now=_NOW,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("auto", [False, True], ids=["cli", "auto"])
+async def test_apply_rolls_back_support_writes_before_publishing_markdown(
+    used_library: _Library,
+    monkeypatch: pytest.MonkeyPatch,
+    auto: bool,
+) -> None:
+    """A failed support write preserves live instructions and undoes support changes in either apply path."""
+    skill = _skill(used_library.root)
+    _use(used_library.root, **{"deploy-checks": 0})
+    existing = skill / "rules.md"
+    existing.write_text("Keep this rule.\n")
+    existing.chmod(0o640)
+    obsolete = skill / "old.md"
+    obsolete.write_text("Still used by the original instructions.\n")
+    (skill / "empty").mkdir()
+    before = _snapshot(skill)
+    plan = _plan(
+        support_files={
+            "rules.md": "New rule.\n",
+            "empty/new/note.md": "New note.\n",
+            "references/nested/blocked.md": "Cannot write here.\n",
+        },
+    )
+    _install(monkeypatch, plan)
+    failure = PermissionError("References are read-only")
+
+    def fail_write(fd: int, filename: str, *, file_mode: int, replace: bool) -> AbstractContextManager[BinaryIO]:
+        if filename == "blocked.md":
+            assert (skill / "SKILL.md").read_bytes() == before["SKILL.md"]
+            assert obsolete.exists()
+            assert existing.read_text() == "New rule.\n"
+            assert (skill / "empty/new/note.md").is_file()
+            raise failure
+        return atomic_write_file_at(fd, filename, file_mode=file_mode, replace=replace)
+
+    monkeypatch.setattr(compaction, "atomic_write_file_at", fail_write)
+    if auto:
+        result = await _auto(used_library)
+    else:
+        [result] = await compact_skills(used_library.config, used_library.paths, "helper", apply=True)
+
+    assert result.status == "error"
+    assert str(failure) in (result.error or "")
+    assert _snapshot(skill) == before
+    assert stat.S_IMODE(existing.stat().st_mode) == 0o640
 
 
 @pytest.mark.asyncio
@@ -798,6 +848,8 @@ async def test_auto_skips_incomplete_or_impossible_evidence_until_the_revision_c
     assert first.status == "applied"
     assert first.directory == "deploy-checks"
     assert first.skipped_revisions.keys() == {"long", "opaque"}
+    assert first.skipped_revisions["long"][1] == 64_000
+    assert first.skipped_revisions["opaque"][1] is None
     assert len(model.requests) == 1
     assert evidence.call_count == 2
     unchanged = await _auto(used_library, first.skipped_revisions)
@@ -805,10 +857,22 @@ async def test_auto_skips_incomplete_or_impossible_evidence_until_the_revision_c
     assert unchanged.skipped_revisions == first.skipped_revisions
     assert evidence.call_count == 2
 
+    used_library.config.models["default"].context_window = 35_000
+    expanded = await _auto(used_library, unchanged.skipped_revisions)
+    assert expanded.status == "none"
+    assert expanded.skipped_revisions["long"] == (first.skipped_revisions["long"][0], 70_000)
+    assert expanded.skipped_revisions["opaque"] == first.skipped_revisions["opaque"]
+    assert evidence.call_count == 3
+    used_library.config.models["default"].context_window = 32_000
+    smaller = await _auto(used_library, expanded.skipped_revisions)
+    assert smaller.status == "none"
+    assert smaller.skipped_revisions == expanded.skipped_revisions
+    assert evidence.call_count == 3
+
     opaque.rename(root.parent / "gone")
     (long_skill / "SKILL.md").write_text(_markdown("long", "Advice.\n" * 2000))
     _install(monkeypatch, _plan(_markdown("long")))
-    retried = await _auto(used_library, unchanged.skipped_revisions)
+    retried = await _auto(used_library, smaller.skipped_revisions)
     assert retried.status == "applied"
     assert retried.directory == "long"
     assert not retried.skipped_revisions
