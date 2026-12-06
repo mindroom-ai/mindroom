@@ -61,17 +61,14 @@ class RoomHistoryState:
 
     @property
     def has_initial_visibility(self) -> bool:
-        """Whether state gives no indication that the current policy replaced an earlier one."""
-        if self.create_event is None:
-            return False
-        if self.visibility_event is None or "unsigned" not in self.visibility_event:
-            return True
-        unsigned = self.visibility_event["unsigned"]
-        return (
-            isinstance(unsigned, Mapping)
-            and unsigned.get("replaces_state") is None
-            and not {"prev_content", "redacted_because", "redacted_by"} & unsigned.keys()
-        )
+        """Whether state proves that default shared history has applied since creation."""
+        return self.create_event is not None and self.visibility_event is None
+
+    @property
+    def has_predecessor(self) -> bool:
+        """Whether a homeserver may expand searches into an earlier room version."""
+        content = self.create_event.get("content") if self.create_event is not None else None
+        return isinstance(content, Mapping) and "predecessor" in content
 
     @classmethod
     def from_events(cls, state_events: Iterable[Mapping[str, Any]]) -> RoomHistoryState:

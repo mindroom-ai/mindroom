@@ -4740,6 +4740,7 @@ depends_on = [
     "mindroom.matrix.client_visible_messages",
     "mindroom.requester_identity",
     "mindroom.thread_summary.state",
+    "mindroom.thread_tags",
     "mindroom.thread_workflow",
     "mindroom.tool_system.plugin_room_access",
     "mindroom.matrix.room_thread_reads",

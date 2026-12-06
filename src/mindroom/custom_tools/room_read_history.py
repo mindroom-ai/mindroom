@@ -116,6 +116,11 @@ class RoomReadHistoryWindow:
             self._state is not None and self._state.visibility in _FULL_HISTORY and self._state.has_initial_visibility
         )
 
+    @property
+    def has_predecessor(self) -> bool:
+        """Whether room searches may include predecessor-room results."""
+        return self._state is not None and self._state.has_predecessor
+
     async def allows_timestamp(self, timestamp: object) -> bool:
         """Return whether the timestamp is valid and within the requester's view."""
         if self._state is None or not isinstance(timestamp, int) or isinstance(timestamp, bool):
@@ -167,6 +172,7 @@ class RoomReadHistoryWindow:
         """Verify a raw event and the history it depends on."""
         if (
             not isinstance(event, Mapping)
+            or ("room_id" in event and event["room_id"] != self._room_id)
             or not await self.allows_timestamp(event.get("origin_server_ts"))
             or not await self.allows_state_event(event)
         ):
@@ -255,6 +261,8 @@ class RoomReadHistoryWindow:
 
     async def allows_thread(self, thread_id: str, messages: Sequence[ResolvedVisibleMessage]) -> bool:
         """Verify a complete thread before reading or replacing an aggregate summary."""
+        if self.is_unrestricted:
+            return True
         for message in messages:
             if not await self._allows_message_source(message):
                 return False

@@ -473,7 +473,7 @@ async def test_maybe_rebuild_trusts_fresh_room_snapshot_on_disk(tmp_path: Path) 
 
 
 @pytest.mark.asyncio
-async def test_failed_room_read_removes_snapshot_and_backs_off(tmp_path: Path) -> None:
+async def test_failed_room_read_keeps_snapshot_and_backs_off(tmp_path: Path) -> None:
     """A failed room read publishes nothing and suppresses immediate retry storms."""
     client = AsyncMock()
     client.room_get_state = AsyncMock(return_value=object())
@@ -488,7 +488,7 @@ async def test_failed_room_read_removes_snapshot_and_backs_off(tmp_path: Path) -
     )
 
     assert await maybe_rebuild_tag_vocabulary(client, _ROOM_A, _config(), runtime_paths, now=now) is None
-    assert _load_tag_vocabulary_snapshot(runtime_paths, _ROOM_A) is None
+    assert _load_tag_vocabulary_snapshot(runtime_paths, _ROOM_A) is not None
     client.room_get_state.reset_mock()
     retry_refresh = await maybe_rebuild_tag_vocabulary(
         client,
@@ -515,6 +515,29 @@ async def test_failed_room_read_removes_snapshot_and_backs_off(tmp_path: Path) -
             now=now + _REBUILD_FAILURE_RETRY_DELAY,
         )
         is not None
+    )
+
+
+@pytest.mark.asyncio
+async def test_confirmed_vocabulary_recovers_after_transient_state_error(tmp_path: Path) -> None:
+    """An in-day failure withholds tags without losing a fresh snapshot that can be reverified."""
+    paths = _runtime_paths(tmp_path)
+    config = _config()
+    now = datetime(2026, 7, 12, 12, 0, tzinfo=UTC)
+    client = _client_with_room_state({_ROOM_A: [_tag_state_event("$root", "bug")]})
+    snapshot = await maybe_rebuild_tag_vocabulary(client, _ROOM_A, config, paths, now=now)
+    assert snapshot is not None
+    assert not claim_vocabulary_check(_ROOM_A, config, paths, now=now)
+
+    read_state = client.room_get_state.side_effect
+    client.room_get_state.side_effect = TimeoutError
+    assert await maybe_rebuild_tag_vocabulary(client, _ROOM_A, config, paths, now=now, return_verified=True) is None
+    assert _load_tag_vocabulary_snapshot(paths, _ROOM_A) == snapshot
+
+    client.room_get_state.side_effect = read_state
+    retry = now + thread_tag_vocabulary._REBUILD_FAILURE_RETRY_DELAY + timedelta(seconds=1)
+    assert (
+        await maybe_rebuild_tag_vocabulary(client, _ROOM_A, config, paths, now=retry, return_verified=True) == snapshot
     )
 
 
@@ -593,12 +616,9 @@ async def test_public_vocabulary_counts_tags_only_under_the_current_policy(
     snapshot = await maybe_rebuild_tag_vocabulary(client, _ROOM_A, config, paths, now=now)
 
     assert snapshot is not None
-    expected = [_TagUsage("current", 1)]
-    if policy_history == "initial":
-        expected.append(_TagUsage("pre-policy-root", 1))
-    assert snapshot.tags == tuple(expected)
+    assert snapshot.tags == (_TagUsage("current", 1),)
     client.room_get_state.assert_awaited_once_with(_ROOM_A)
-    assert client.room_get_event.await_count == (0 if policy_history == "initial" else 2)
+    assert client.room_get_event.await_count == 2
 
     # Pass 2 rechecks state, not the roots, even though today's background rebuild is confirmed.
     client.room_get_event.reset_mock()
@@ -608,10 +628,14 @@ async def test_public_vocabulary_counts_tags_only_under_the_current_policy(
     assert client.room_get_state.await_count == 2
     client.room_get_event.assert_not_awaited()
 
-    # A different policy event must invalidate the snapshot even with the same timestamp.
+    # A different eligible policy requires a same-day rebuild, not use of the old snapshot.
     policy["event_id"] = "$other-policy"
-    assert await maybe_rebuild_tag_vocabulary(client, _ROOM_A, config, paths, now=now, return_verified=True) is None
-    assert not _snapshot_file(paths, _ROOM_A).exists()
+    policy["origin_server_ts"] = 45
+    rebuilt = await maybe_rebuild_tag_vocabulary(client, _ROOM_A, config, paths, now=now, return_verified=True)
+    assert rebuilt is not None
+    assert rebuilt.policy_event_id == "$other-policy"
+    assert rebuilt.tags == ()
+    assert rebuilt == _load_tag_vocabulary_snapshot(paths, _ROOM_A)
 
 
 def _snapshot_with_n_tags(count: int) -> _TagVocabularySnapshot:

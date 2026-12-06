@@ -341,7 +341,7 @@ async def maybe_rebuild_tag_vocabulary(
             except (AttributeError, KeyError, TypeError):
                 state = None
             if response is None or state is None:
-                _snapshot_path(runtime_paths, room_id).unlink(missing_ok=True)
+                # Do not offer a cached snapshot without live verification, but keep it for recovery.
                 _remember_boundary(_rebuild_retry_not_before, scope_key, now + _REBUILD_FAILURE_RETRY_DELAY)
                 return None
             visibility_event = state.visibility_event
@@ -373,7 +373,7 @@ async def maybe_rebuild_tag_vocabulary(
 
             # Never offer a stale snapshot or one built under a different policy event.
             _snapshot_path(runtime_paths, room_id).unlink(missing_ok=True)
-            if confirmed_today or cooling_down:
+            if cooling_down:
                 return None
 
             usage = await _count_tag_usage(

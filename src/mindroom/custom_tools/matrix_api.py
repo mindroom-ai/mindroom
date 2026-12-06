@@ -391,6 +391,8 @@ class MatrixApiTools(Toolkit):
         raw_context: object,
         window: RoomReadHistoryWindow,
         result_sender: object,
+        *,
+        room_id: str,
     ) -> dict[str, object] | None:
         context_dict = cls._copy_string_keyed_dict(raw_context)
         if context_dict is None:
@@ -401,7 +403,11 @@ class MatrixApiTools(Toolkit):
         for key in ("events_before", "events_after"):
             raw_events = context_dict.get(key)
             events = (
-                [cls._normalize_search_event_payload(raw) for raw in raw_events if await window.allows_raw_event(raw)]
+                [
+                    cls._normalize_search_event_payload(raw)
+                    for raw in raw_events
+                    if isinstance(raw, dict) and raw.get("room_id") == room_id and await window.allows_raw_event(raw)
+                ]
                 if isinstance(raw_events, list)
                 else []
             )
@@ -1277,12 +1283,17 @@ class MatrixApiTools(Toolkit):
         response: _MatrixSearchResponse,
         window: RoomReadHistoryWindow,
         *,
+        room_id: str,
         include_context: bool,
     ) -> list[dict[str, object]]:
         results = []
         for raw_result in response.results:
             raw_event = raw_result.get("result")
-            if not await window.allows_raw_event(raw_event):
+            if (
+                not isinstance(raw_event, dict)
+                or raw_event.get("room_id") != room_id
+                or not await window.allows_raw_event(raw_event)
+            ):
                 continue
             event = self._normalize_search_event_payload(raw_event)
             rank = raw_result.get("rank")
@@ -1292,6 +1303,7 @@ class MatrixApiTools(Toolkit):
                     raw_result.get("context"),
                     window,
                     event["sender"],
+                    room_id=room_id,
                 )
                 if context is not None:
                     result["context"] = context
@@ -1336,7 +1348,7 @@ class MatrixApiTools(Toolkit):
         current_batch = next_batch.strip() if next_batch is not None else None
         seen_batches = {current_batch}
         out_next_batch = None
-        for _ in range(MAX_FILTERED_THREADS_PAGES):
+        for page in range(MAX_FILTERED_THREADS_PAGES):
             try:
                 response = await context.client._send(_MatrixSearchResponse, "POST", path, request_json)
             except Exception as exc:
@@ -1351,9 +1363,15 @@ class MatrixApiTools(Toolkit):
             page_visible = await self._visible_search_results(
                 response,
                 window,
+                room_id=room_id,
                 include_context=event_context is not None,
             )
-            if window.is_unrestricted:
+            if (
+                page == 0
+                and window.is_unrestricted
+                and not window.has_predecessor
+                and len(page_visible) == len(response.results)
+            ):
                 return self._payload(
                     "ok",
                     action="search",

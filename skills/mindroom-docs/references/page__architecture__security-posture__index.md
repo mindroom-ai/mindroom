@@ -34,6 +34,10 @@ A schedule that mentions no agent is routed only to responders its recorded requ
 When that requester is an agent and the trigger is visible, the responder the route names checks the steward's account instead.
 The Matrix read tools filter timeline content and thread tags by the requester’s room history visibility, not the agent’s own history.
 For an unattended read, they use the strictest cutoff of the currently joined humans, or the agent’s cutoff if no humans are joined.
+Events older than the current `m.room.history_visibility` state event use the conservative `joined` cutoff instead of reconstructing past room policy.
+The membership walk looks back at most 20 earlier membership events per identity; when the walk stops, earlier unverified membership cannot extend what the tool reads.
+These checks control event visibility, not the text a sender included: user-authored reply fallback text in a post-join event is preserved.
+Restricted search checks up to 10 homeserver pages per call and does not report a `truncated` flag, so hitting the cap does not reveal that hidden matches exist.
 
 ## Protecting the primary from worker code
 

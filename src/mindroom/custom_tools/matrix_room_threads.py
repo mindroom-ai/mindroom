@@ -13,7 +13,11 @@ import nio
 from mindroom.approval.manager import get_approval_store
 from mindroom.constants import THREAD_SUMMARY_CONTENT_KEY
 from mindroom.custom_tools.matrix_agent_discovery import CONTACT_STATUS_UNAVAILABLE
-from mindroom.custom_tools.room_read_history import RoomReadHistoryWindow, read_room_history_window
+from mindroom.custom_tools.room_read_history import (
+    HISTORY_SCOPED_STATE_TYPES,
+    RoomReadHistoryWindow,
+    read_room_history_window,
+)
 from mindroom.custom_tools.tool_payloads import custom_tool_payload
 from mindroom.entity_resolution import persisted_bot_user_ids
 from mindroom.event_sources import EventSourceRegistry
@@ -36,6 +40,12 @@ from mindroom.matrix.room_thread_reads import (
 )
 from mindroom.requester_identity import equivalent_requester_ids
 from mindroom.thread_summary.state import current_thread_summary
+from mindroom.thread_tags import (
+    RESOLVED_THREAD_TAG,
+    SNOOZED_THREAD_TAG,
+    THREAD_TAGS_EVENT_TYPE,
+    parse_thread_tag_state_key,
+)
 from mindroom.thread_workflow import (
     QUESTION_WAITS_MS,
     active_room_thread_trigger_counts,
@@ -178,6 +188,17 @@ def _labelling_identities(context: ToolRuntimeContext) -> _Identities:
     return int(time.time() * 1000), bot_ids, equivalent_requester_ids(context.requester_id, config, paths)
 
 
+def _is_lifecycle_tag_event(event: Mapping[str, Any]) -> bool:
+    if event.get("type") != THREAD_TAGS_EVENT_TYPE:
+        return False
+    lifecycle = {RESOLVED_THREAD_TAG, SNOOZED_THREAD_TAG}
+    if (key := parse_thread_tag_state_key(event.get("state_key"))) is not None:
+        return key[1] in lifecycle
+    content = event.get("content")
+    tags = content.get("tags") if isinstance(content, dict) else None
+    return isinstance(tags, dict) and bool(lifecycle & tags.keys())
+
+
 async def _workflow_snapshot(
     context: ToolRuntimeContext,
     room_id: str,
@@ -200,7 +221,18 @@ async def _workflow_snapshot(
         requester_ids=requester_ids,
         event_sources=event_sources,
     )
-    visible_state = replace(state, events=[event for event in state.events if await window.allows_state_event(event)])
+    visible_state = replace(
+        state,
+        events=[
+            event
+            for event in state.events
+            if isinstance(event, dict)
+            and (
+                event.get("type") not in HISTORY_SCOPED_STATE_TYPES
+                or (_is_lifecycle_tag_event(event) and await window.allows_state_event(event))
+            )
+        ],
+    )
     facts = await asyncio.to_thread(
         room_thread_facts,
         room_id,

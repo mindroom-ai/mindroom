@@ -259,7 +259,7 @@ async def test_get_event_sanitizes_nested_history_without_mutating_the_source(vi
     """Unsigned predecessor and bundle payloads must independently pass the history check."""
     ctx = _make_context()
     ctx.client.room_get_state.return_value = nio.RoomGetStateResponse(
-        [_CREATE, _visibility(visibility), _member(_USER, 30)],
+        [_CREATE, _member(_USER, 30), *([_visibility("joined")] if visibility == "joined" else [])],
         ctx.room_id,
     )
     old = _raw_event(event_id="$old", origin_server_ts=20)
@@ -304,20 +304,20 @@ async def test_get_event_sanitizes_nested_history_without_mutating_the_source(vi
             assert visible["prev_sender"] == prev["prev_sender"]
 
 
-@pytest.mark.parametrize("visibility", ["joined", "shared"])
-async def test_raw_edits_cannot_expose_an_original_outside_history(visibility: str) -> None:
+@pytest.mark.parametrize("visibility", ["joined", "shared", None])
+async def test_raw_edits_cannot_expose_an_original_outside_history(visibility: str | None) -> None:
     """Event reads and search snippets verify the original, not just the edit timestamp."""
     ctx = _make_context()
     client = ctx.client
     client.room_get_state.return_value = nio.RoomGetStateResponse(
-        [_CREATE, _visibility(visibility), _member(_USER, 30)],
+        [_CREATE, _member(_USER, 30), *([_visibility(visibility, 30)] if visibility is not None else [])],
         ctx.room_id,
     )
     old = _raw_event(event_id="$old", origin_server_ts=20)
     new = _raw_event(event_id="$new", origin_server_ts=40)
     hidden_edit = _make_bundled_replacement(event_id="$old", body="Edited old message")
     visible_edit = _make_bundled_replacement(event_id="$new", body="Edited new message")
-    edits = [hidden_edit, visible_edit]
+    edits = [{**edit, "room_id": ctx.room_id} for edit in (hidden_edit, visible_edit)]
     by_id = {event["event_id"]: event for event in (old, new, *edits)}
     client.room_get_event.side_effect = lambda _, event_id: nio.RoomGetEventResponse.from_dict(by_id[event_id])
     client._send.return_value = _MatrixSearchResponse(
@@ -328,24 +328,24 @@ async def test_raw_edits_cannot_expose_an_original_outside_history(visibility: s
             {"result": new, "context": {"events_before": edits, "events_after": edits}},
         ],
     )
-    shared = visibility == "shared"
+    unrestricted = visibility is None
     tool = MatrixApiTools()
     with tool_runtime_context(ctx):
         event = json.loads(await tool.matrix_api_read("get_event", event_id="$old-edit"))
-        assert event["found"] is shared
+        assert event["found"] is unrestricted
         calls = [call(ctx.room_id, "$old-edit")]
-        if not shared:
+        if not unrestricted:
             calls.append(call(ctx.room_id, "$old"))
         assert client.room_get_event.await_args_list == calls
         client.room_get_event.reset_mock()
         result = json.loads(await tool.matrix_api_read("search", search_term="edited", event_context={}))
 
-    expected = ["$old-edit", "$new-edit"] if shared else ["$new-edit"]
+    expected = ["$old-edit", "$new-edit"] if unrestricted else ["$new-edit"]
     assert [hit["event_id"] for hit in result["results"]] == [*expected, "$new"]
     for key in ("events_before", "events_after"):
         assert [hit["event_id"] for hit in result["results"][-1]["context"][key]] == expected
     assert client.room_get_event.await_args_list == (
-        [] if shared else [call(ctx.room_id, "$old"), call(ctx.room_id, "$new")]
+        [] if unrestricted else [call(ctx.room_id, "$old"), call(ctx.room_id, "$new")]
     )
 
 
@@ -370,26 +370,13 @@ async def test_thread_bundle_drops_hidden_title_and_reply_without_touching_the_s
     assert {"io.mindroom.title", "io.mindroom.latest_reply"} <= bundle.keys()
 
 
-@pytest.mark.parametrize(
-    ("visibility", "changed", "expected_lookups"),
-    [
-        ("joined", False, 1),
-        ("shared", False, 0),
-        ("shared", True, 1),
-    ],
-)
-async def test_short_timeline_does_not_publish_edits_of_hidden_originals(
-    visibility: str,
-    changed: bool,
-    expected_lookups: int,
-) -> None:
-    """An edit's newer timestamp cannot make an omitted original visible."""
-    ctx = _make_context(room_id=f"!short-{visibility}-{changed}:localhost")
-    policy = _visibility(visibility, 30 if changed else 10)
-    if changed:
-        policy["unsigned"] = {"prev_content": {"history_visibility": "joined"}}
+@pytest.mark.parametrize("visibility", ["joined", "shared", None])
+async def test_short_room_read_verifies_the_original_timestamp(visibility: str | None) -> None:
+    """An edit cannot supply its newer timestamp in place of an original outside the fetched batch."""
+    ctx = _make_context(room_id=f"!short-{visibility}:localhost")
+    policy = [_visibility(visibility, 30)] if visibility is not None else []
     ctx.client.room_get_state.return_value = nio.RoomGetStateResponse(
-        [_CREATE, policy, _member(_USER, 30)],
+        [_CREATE, _member(_USER, 30), *policy],
         ctx.room_id,
     )
     edit = _make_bundled_replacement(event_id="$original", body="updated", sender="@alice:localhost")
@@ -405,8 +392,8 @@ async def test_short_timeline_does_not_publish_edits_of_hidden_originals(
     )
     with tool_runtime_context(ctx):
         result = json.loads(await MatrixMessageTools().matrix_message("read", thread_id="room", limit=1))
-    assert [msg["event_id"] for msg in result["messages"]] == ([] if expected_lookups else ["$original"])
-    assert ctx.client.room_get_event.await_count == expected_lookups
+    assert [msg["event_id"] for msg in result["messages"]] == ([] if visibility is not None else ["$original"])
+    assert ctx.client.room_get_event.await_count == int(visibility is not None)
 
 
 async def test_tags_written_after_join_do_not_disclose_hidden_roots() -> None:
@@ -477,7 +464,7 @@ async def test_send_event_enforces_all_raw_relation_targets(kind: str) -> None:
         allowed = await tool.matrix_api_write("send_event", event_type=event_type, content=content("$new"))
         assert json.loads(allowed)["status"] == "ok"
         ctx.client.room_get_event.reset_mock()
-        ctx.client.room_get_state.return_value = nio.RoomGetStateResponse([_CREATE, _visibility("shared")], ctx.room_id)
+        ctx.client.room_get_state.return_value = nio.RoomGetStateResponse([_CREATE], ctx.room_id)
         shared = await tool.matrix_api_write("send_event", event_type=event_type, content=content("$old"))
         assert json.loads(shared)["status"] == "ok"
         ctx.client.room_get_event.assert_not_awaited()
@@ -581,13 +568,13 @@ async def test_thread_summary_notices_require_visibility_of_the_underlying_histo
     client = ctx.client
     root = "$thread:localhost"
     client.room_get_state.return_value = nio.RoomGetStateResponse(
-        [_CREATE, _visibility(visibility), _member(_USER, 30)],
+        [_CREATE, _member(_USER, 30), *([_visibility("joined")] if visibility == "joined" else [])],
         ctx.room_id,
     )
     source = _summary_notice("$title", "Potentially private title", ts=50)
     content = {**source.content, "m.relates_to": {"rel_type": "m.thread", "event_id": root}}
-    title = _raw_event(event_id=source.event_id, origin_server_ts=50, content=content)
-    ordinary = _raw_event(event_id="$ordinary", origin_server_ts=55)
+    title = _raw_event(event_id=source.event_id, room_id=ctx.room_id, origin_server_ts=50, content=content)
+    ordinary = _raw_event(event_id="$ordinary", room_id=ctx.room_id, origin_server_ts=55)
     bundle = {
         **ordinary,
         "unsigned": {
@@ -722,3 +709,90 @@ async def test_single_thread_tags_lookup_does_not_fetch_unrelated_roots() -> Non
     assert result["thread_id"] == "$target"
     assert list(result["tags"]) == ["topic"]
     assert ctx.client.room_get_event.await_args_list == [call(ctx.room_id, "$reply"), call(ctx.room_id, "$target")]
+
+
+@pytest.mark.parametrize("has_predecessor", [True, False])
+async def test_search_reports_only_local_room_hits_context_and_counts(*, has_predecessor: bool) -> None:
+    """An upgraded or mixed result set cannot expose predecessor hits or their count."""
+    ctx = _make_context()
+    predecessor = "!old:localhost"
+    create = {**_CREATE, "content": {"predecessor": {"room_id": predecessor}}} if has_predecessor else _CREATE
+    ctx.client.room_get_state.return_value = nio.RoomGetStateResponse([create], ctx.room_id)
+    foreign = _raw_event(event_id="$foreign", room_id=predecessor, sender="@old:localhost", origin_server_ts=100)
+    missing_room = {key: value for key, value in foreign.items() if key != "room_id"}
+    local = _raw_event(event_id="$local", room_id=ctx.room_id, origin_server_ts=100)
+    neighbours = [foreign, local, missing_room]
+    context = {
+        "events_before": neighbours,
+        "events_after": neighbours,
+        "profile_info": {"@old:localhost": {"displayname": "Hidden"}, "@alice:localhost": {"displayname": "Alice"}},
+    }
+    local_page = [{"result": local, "context": context}]
+    foreign_page = [{"result": foreign}, {"result": missing_room}]
+    # An upgraded room's first page can be all local even though its count includes predecessor hits.
+    first, second = (local_page, foreign_page) if has_predecessor else (foreign_page, local_page)
+    ctx.client._send.side_effect = [_MatrixSearchResponse(105, "next", first), _MatrixSearchResponse(105, None, second)]
+    ctx.client.room_get_event.side_effect = lambda *_: nio.RoomGetEventResponse.from_dict(foreign)
+
+    with tool_runtime_context(ctx):
+        api = MatrixApiTools()
+        payload = json.loads(await api.matrix_api_read("search", search_term="needle", event_context={}))
+        event = json.loads(await api.matrix_api_read("get_event", event_id="$foreign"))
+
+    assert [hit["event_id"] for hit in payload["results"]] == ["$local"]
+    assert payload["count"] == 1
+    assert payload["next_batch"] is None
+    assert ctx.client._send.await_count == 2
+    assert event["found"] is False
+    hit_context = payload["results"][0]["context"]
+    for key in ("events_before", "events_after"):
+        assert [item["event_id"] for item in hit_context[key]] == ["$local"]
+    assert list(hit_context["profile_info"]) == ["@alice:localhost"]
+
+
+async def test_unrestricted_thread_history_does_not_require_a_projected_root() -> None:
+    """A shared-by-default room can read a thread with a missing/redacted projected root."""
+    ctx = _make_context()
+    window = await read_room_history_window(ctx, ctx.room_id, state_events=[_CREATE])
+    assert await window.allows_thread("$root", [make_visible_message(event_id="$reply", timestamp=40)])
+    ctx.client.room_get_event.assert_not_awaited()
+
+
+@pytest.mark.parametrize("lifecycle_tag", [False, True])
+async def test_room_metadata_and_workflow_do_not_verify_unrelated_topic_tag_roots(*, lifecycle_tag: bool) -> None:
+    """Neither an m.room.name lookup nor workflow labels need topic tags from unrelated threads."""
+    ctx = _make_context()
+    ctx.client.access_token = "testing"  # noqa: S105
+    topic = {**_thread_tag_state_event("$unrelated", "topic"), "origin_server_ts": 40}
+    legacy_topic = {**topic, "state_key": "$legacy", "content": {"tags": {"topic": topic["content"]}}}
+    lifecycle = [{**_thread_tag_state_event("$visible", "resolved"), "origin_server_ts": 45}] if lifecycle_tag else []
+    ctx.client.room_get_state.return_value = nio.RoomGetStateResponse(
+        [
+            _CREATE,
+            _visibility("joined"),
+            _member(_USER, 30),
+            topic,
+            legacy_topic,
+            *lifecycle,
+            {"type": "m.room.name", "state_key": "", "content": {"name": "Local room"}},
+            {"type": ROOM_THREAD_MODE_EVENT_TYPE, "state_key": "", "content": {"mode": "room"}},
+        ],
+        ctx.room_id,
+    )
+    root = _raw_event(event_id="$visible", room_id=ctx.room_id, origin_server_ts=40)
+    ctx.client.room_get_event.side_effect = lambda *_: nio.RoomGetEventResponse.from_dict(root)
+
+    async def thread_page(response_class: type, _method: str, _path: str, response_data: tuple[str]) -> object:
+        return response_class.from_dict({"chunk": [root]}, *response_data)
+
+    ctx.client._send.side_effect = thread_page
+
+    with tool_runtime_context(ctx):
+        tool = MatrixRoomTools()
+        name = json.loads(await tool.matrix_room("state", event_type="m.room.name"))
+        ctx.client.room_get_event.assert_not_awaited()
+        listing = json.loads(await tool.matrix_room("threads", workflow="done" if lifecycle_tag else "needs_you"))
+
+    assert name["events"] == [{"state_key": "", "content": {"name": "Local room"}}]
+    assert [row["thread_id"] for row in listing["threads"]] == ["$visible"]
+    assert ctx.client.room_get_event.await_args_list == ([call(ctx.room_id, "$visible")] if lifecycle_tag else [])
