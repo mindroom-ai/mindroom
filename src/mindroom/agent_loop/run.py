@@ -380,6 +380,7 @@ async def drive_run[R: AnyRunRecord](
             request_template=template,
             resumed=resumed,
             nested_host=nested_host,
+            started_monotonic=started,
         )
         try:
             async with closing_async_stream(loop):

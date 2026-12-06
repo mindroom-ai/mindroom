@@ -8,6 +8,7 @@ Without persisted replay the summary is a message of the running turn itself.
 from __future__ import annotations
 
 import asyncio
+import time
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from functools import cached_property
@@ -15,12 +16,15 @@ from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from mindroom.agent_loop.model_loop import SendRequest
+from mindroom.ai_run_metadata import prior_usage_by_run, turn_usage
+from mindroom.budgets.pricing import model_prices, price_run_usage
 from mindroom.constants import (
     AI_RUN_METADATA_KEY,
     PRIOR_USAGE_BY_RUN_METADATA_KEY,
     PRIOR_USAGE_RUN_METADATA_KEY,
     ROUTER_AGENT_NAME,
 )
+from mindroom.delegation.cost import received_subagent_cost_usd
 from mindroom.helper_usage import get_helper_usage_owner
 from mindroom.history.compaction import (
     ConversationChangedError,
@@ -31,7 +35,7 @@ from mindroom.history.compaction import (
     projected_messages_transcript,
     scope_usage_recorder,
 )
-from mindroom.history.context_gauge import context_gauge
+from mindroom.history.context_gauge import ContextMeterTelemetry, context_gauge, should_emit_periodic_meter
 from mindroom.history.conversation_text import is_own_thread_message
 from mindroom.history.message_content import has_in_turn_fallback
 from mindroom.history.policy import resolve_history_preparation_inputs
@@ -76,6 +80,7 @@ if TYPE_CHECKING:
     from mindroom.agent_loop.model_loop import BeforeRequestHook, LoopState, RequestDecision
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.history.context_gauge import CompactContextHint
     from mindroom.history.request_size import RequestSize, RequestSizer
     from mindroom.history.summary_call import SummaryUsageRecorder
     from mindroom.history.turn_recorder import TurnRecorder
@@ -90,6 +95,7 @@ if TYPE_CHECKING:
         ResolvedReplayPlan,
     )
     from mindroom.llm.messages import Message
+    from mindroom.llm.prompt_cache import PromptCacheState
     from mindroom.llm.provider import ModelProvider, ModelRequest
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.run_storage import RunStorage
@@ -130,7 +136,7 @@ class _MidTurnCompaction:
     allow_tool_output_pruning: bool
     pruned_tool_output_version: int
     on_handoff_folded: Callable[[], None] | None = None
-    compact_context_available: bool = False
+    compact_context_hint: CompactContextHint = "none"
     # Don't retry failed or ineffective automatic folds until a reload or a new hook on approval resume.
     stopped_config: Config | None = None
     _live: tuple[Config, _Policy | None] = field(init=False)
@@ -192,22 +198,53 @@ class _MidTurnCompaction:
         self._live = config, policy
         return policy
 
-    def maybe_emit_gauge(self, state: LoopState, size: RequestSize, policy: _Policy, *, trigger: int) -> None:
-        # A member's compact_context call compacts the team leader's request, not its own.
-        if not self.compact_context_available or state.run.history_scope not in (None, self.scope):
-            return
-        request = state.request()
-        warning = policy.inputs.execution_plan.trigger_tokens
-        if (native := request.native_compaction) is not None and native.threshold is not None:
-            warning = native.threshold
+    def _meter_telemetry(self, state: LoopState) -> ContextMeterTelemetry:
+        record, identity = state.record, self.model.identity
+        metrics = turn_usage(tuple(prior_usage_by_run(record.metadata).values()), record.metrics)
+        cost, partial, _ = price_run_usage(
+            metrics,
+            record.provider_calls,
+            model_provider=identity.provider,
+            model_id=identity.id,
+            prices=model_prices(self.config),
+            zero_when_known_empty=False,
+        )
+        started = state.started_monotonic
+        return ContextMeterTelemetry(
+            step=(record.model_calls or 0) + 1,
+            max_steps=state.model_call_budget.limit if state.model_call_budget is not None else None,
+            tool_calls=len(record.tools or ()),
+            max_tool_calls=state.max_tool_calls_per_turn,
+            elapsed_seconds=max(0.0, time.monotonic() - started) if started is not None else None,
+            cost_usd=cost,
+            cost_partial=partial,
+            subagents_usd=received_subagent_cost_usd(),
+            # A member's compact_context call compacts the leader's request, not its own.
+            compact_context_hint=self.compact_context_hint if state.run.history_scope in (None, self.scope) else "none",
+            staged_input=bool(state.staged_message_ids),
+        )
+
+    def maybe_emit_gauge(
+        self,
+        state: LoopState,
+        request: ModelRequest,
+        size: RequestSize | None,
+        *,
+        warn_trigger: int | None = None,
+        fold_trigger: int | None = None,
+        limit: int | None,
+        cache_state: PromptCacheState | None = None,
+    ) -> None:
         notice = context_gauge(
             request,
             size,
             self.model,
-            warn_trigger=min(trigger, warning) if warning is not None else trigger,
-            fold_trigger=trigger,
-            limit=policy.limit,
+            warn_trigger=warn_trigger,
+            fold_trigger=fold_trigger,
+            limit=limit,
             session=scope_fold[1] if (scope_fold := self.scope_fold) is not None else None,
+            cache_state=cache_state,
+            telemetry=self._meter_telemetry(state),
         )
         if notice is not None:
             state.messages.append(notice)
@@ -270,7 +307,7 @@ def mid_turn_compaction_hook(
     allow_tool_output_pruning: bool = True,
     pruned_tool_output_version: int = PRUNED_TOOL_OUTPUT_VERSION,
     on_handoff_folded: Callable[[], None] | None = None,
-    compact_context_available: bool = False,
+    compact_context_hint: CompactContextHint = "none",
 ) -> BeforeRequestHook:
     """Return the pre-request hook that compacts one run's long turn before a request that would exceed its window.
 
@@ -298,7 +335,7 @@ def mid_turn_compaction_hook(
         allow_tool_output_pruning=allow_tool_output_pruning,
         pruned_tool_output_version=pruned_tool_output_version,
         on_handoff_folded=on_handoff_folded,
-        compact_context_available=compact_context_available,
+        compact_context_hint=compact_context_hint,
     )
 
     async def hook(state: LoopState) -> RequestDecision:
@@ -391,9 +428,43 @@ async def _size_request_if_compaction_due(
             or request_size
         )
     if request_size.tokens <= trigger:
-        compaction.maybe_emit_gauge(state, request_size, policy, trigger=trigger)
+        request = state.request()
+        warning = policy.inputs.execution_plan.trigger_tokens
+        if (native := request.native_compaction) is not None and native.threshold is not None:
+            warning = native.threshold
+        compaction.maybe_emit_gauge(
+            state,
+            request,
+            request_size,
+            warn_trigger=min(trigger, warning) if warning is not None else trigger,
+            fold_trigger=trigger,
+            limit=policy.limit,
+        )
         return None
     return request_size
+
+
+async def _maybe_emit_meter_without_full_size(
+    compaction: _MidTurnCompaction,
+    state: LoopState,
+    request: ModelRequest,
+    *,
+    policy: _Policy | None,
+) -> None:
+    if not state.record.model_calls or not should_emit_periodic_meter(
+        request,
+        compaction.model,
+        staged_input=bool(state.staged_message_ids),
+    ):
+        return
+    size, cache = await asyncio.to_thread(compaction._sizer.size_from_anchor, request)
+    plan = compaction.initial_inputs.execution_plan
+    limit = (
+        policy.limit
+        if policy is not None and policy.limit is not None
+        else (plan.limit_tokens or plan.active_context_window)
+    )
+    compaction.maybe_emit_gauge(state, request, size, limit=limit, cache_state=cache)
 
 
 async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> None:
@@ -405,9 +476,15 @@ async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> 
         store, session = scope_fold
         remember_fork_frame(warm_frame_key(store.path, owner_scope(session), session.session_id), live_request)
     requested, focus = _consume_request(state.run.compaction_requests, compaction.scope)
-    if policy is None or (compaction.stopped_config is policy.config and not requested):
-        return
-    if not requested and (not policy.inputs.execution_plan.automatic_compaction or policy.limit is None):
+    if policy is None or (
+        not requested
+        and (
+            compaction.stopped_config is policy.config
+            or not policy.inputs.execution_plan.automatic_compaction
+            or policy.limit is None
+        )
+    ):
+        await _maybe_emit_meter_without_full_size(compaction, state, live_request, policy=policy)
         return
     request_size = await _size_request_if_compaction_due(compaction, policy, state, live_request, requested=requested)
     if request_size is None:

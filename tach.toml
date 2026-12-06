@@ -16158,6 +16158,9 @@ visibility = ["mindroom.history.manual", "mindroom.history.summarizer"]
 [[modules]]
 path = "mindroom.history.mid_turn_compaction"
 depends_on = [
+    "mindroom.ai_run_metadata",
+    "mindroom.budgets.pricing",
+    "mindroom.delegation.cost",
     "mindroom.history.message_content",
     "mindroom.history.tool_pruning",
     "mindroom.history.compaction",

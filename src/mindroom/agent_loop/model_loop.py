@@ -145,6 +145,7 @@ class LoopState:
     model_call_budget: ModelCallBudget | None = None
     # Input included in request sizing but not yet observed by a lead request.
     staged_message_ids: set[str] = field(default_factory=set)
+    started_monotonic: float | None = None
 
     @property
     def history_messages(self) -> Sequence[Message]:
@@ -356,6 +357,7 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
     request_template: ModelRequest,
     resumed: Sequence[RunRequirement] | None = None,
     nested_host: NestedToolHost | None = None,
+    started_monotonic: float | None = None,
 ) -> AsyncIterator[LoopEvent]:
     """Request, run the requested tools, and repeat until the run completes or pauses; ``LoopEnded`` comes last.
 
@@ -391,6 +393,7 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
         ),
         max_tool_calls_per_turn=max_tool_calls_per_turn,
         model_call_budget=hooks.model_call_budget,
+        started_monotonic=started_monotonic,
     )
     progress = _Progress()
     control = hooks.turn_control

@@ -1526,10 +1526,13 @@ async def test_cold_approval_rebuild_restores_the_goal_tool_and_loop(
     assert len(model.requests) == 5
     assert all("complete_goal" in {tool.name for tool in request.tools} for request in model.requests[1:])
     assert GOAL_INSTRUCTIONS in system_text(model.requests[1].messages)
-    for request in model.requests[2:4]:
-        notice = request.messages[-1]
+    third, fourth = model.requests[2:4]
+    for notice in (third.messages[-1], fourth.messages[-2]):
         assert is_continuation_notice(notice)
         assert GOAL_CONTINUATION_NOTICE_TEXT in notice.get_content_string()
+    assert fourth.messages[: len(third.messages)] == third.messages
+    assert "step 4" in fourth.messages[-1].get_content_string()
+    assert 'key="context_budget"' in fourth.messages[-1].get_content_string()
     run = store.get_run(paused.run_id)
     assert run is not None
     assert restore_owner_run(run) == replace(owner, fulfilled=True)

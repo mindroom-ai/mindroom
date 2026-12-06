@@ -29,6 +29,7 @@ from mindroom.llm.provider import (
 )
 from mindroom.llm.request_identity import request_prefixes, v2_digest
 from mindroom.llm.usage import MessageMetrics, TokenCounts
+from mindroom.model_usage import ContextTokens
 from mindroom.providers.pipeline.media import media_fallback_projection, media_fallback_stream
 from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.session_storage.agent_storage import create_session_storage
@@ -72,15 +73,38 @@ def _first(*messages: Message) -> ModelRequest:
     return ModelRequest(messages=(Message(role="system", content="You help."), *messages))
 
 
-def test_a_request_after_an_answer_is_its_reported_size_plus_what_follows(tmp_path: Path) -> None:
+def test_anchor_only_sizing_never_tokenizes_a_full_request(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     model = ScriptedModel([])
     first = _first(Message(role="user", content="Hi"))
     answer = _answered(model, first, "Hello")
     later = replace(first, messages=(*first.messages, answer, Message(role="user", content="More please")))
+    sizer = request_sizer(model, _config(tmp_path), "default")
+    index = len(first.messages)
+    expected = RequestSize(_REPORTED + model.request_tokens(later, start=index), reported=True)
+    starts = []
+    request_tokens = model.request_tokens
 
-    size = _sized(tmp_path, model, later)
+    def count_delta(request: ModelRequest, *, start: int = 0) -> int:
+        assert start == index
+        starts.append(start)
+        return request_tokens(request, start=start)
 
-    assert size == RequestSize(_REPORTED + model.request_tokens(later, start=len(first.messages)), reported=True)
+    monkeypatch.setattr(model, "request_tokens", count_delta)
+    size, cache = sizer.size_from_anchor(first)
+    assert size is None
+    assert cache.reason == "no_history"
+    assert not starts
+
+    anchored, cache = sizer.size_from_anchor(later)
+    assert anchored is not None
+    assert anchored == expected
+    assert anchored.anchor_index == index
+    assert anchored.anchor_context == ContextTokens(_REPORTED)
+    assert anchored.cache is cache
+    assert starts == [index]
+    sized = sizer.size(later)
+    assert sized == anchored
+    assert sized.anchor_context == anchored.anchor_context
 
 
 def test_reported_usage_from_a_different_dispatch_route_is_not_an_anchor(tmp_path: Path) -> None:

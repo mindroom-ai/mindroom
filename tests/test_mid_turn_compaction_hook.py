@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import pytest
@@ -10,7 +11,7 @@ import pytest
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST, LoopHooks, SendRequest
 from mindroom.agent_loop.run import run_agent
 from mindroom.ai_policy import agent_ai_policy_scope
-from mindroom.config.models import CompactionConfig, ModelConfig
+from mindroom.config.models import CompactionConfig, ModelConfig, ModelPricing
 from mindroom.history import mid_turn_compaction
 from mindroom.history.context_gauge import context_gauge
 from mindroom.history.conversation_text import own_thread_message
@@ -26,6 +27,7 @@ from mindroom.llm.provider import DeferredTools, ModelRequest, NativeCompactionR
 from mindroom.llm.usage import MessageMetrics
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.providers import registry as provider_registry
+from mindroom.providers.identity import model_identity
 from mindroom.providers.openai.responses_wire import ResponsesWire, _responses_replay, responses_request_kwargs
 from mindroom.providers.openai.settings import ResponsesSettings
 from mindroom.providers.pipeline.wrapped import WrappedProvider
@@ -34,7 +36,7 @@ from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.tool_system.runtime_context import live_config_context
 from tests.agent_loop.helpers import collect, context, spec, toolkit
 from tests.conftest import install_model_providers
-from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
+from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call, usage
 from tests.fakes.summary_model import summary_model
 from tests.history_helpers import (
     BIG_TOOL,
@@ -53,8 +55,10 @@ if TYPE_CHECKING:
     from mindroom.agent_loop.model_loop import BeforeRequestHook, LoopState, RequestDecision
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.history.context_gauge import CompactContextHint
     from mindroom.history.summarizer import Summarizer, SummaryModel
     from mindroom.history.types import HistoryPreparationInputs
+    from mindroom.llm.prompt_cache import PromptCacheState
     from mindroom.llm.provider import ModelProvider, StreamEvent
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
@@ -216,7 +220,7 @@ def _run_local_hook(
     runtime_paths: RuntimePaths,
     model: ModelProvider,
     *,
-    compact_context_available: bool = False,
+    compact_context_hint: CompactContextHint = "none",
 ) -> BeforeRequestHook:
     return mid_turn_compaction_hook(
         config=config,
@@ -230,7 +234,7 @@ def _run_local_hook(
         prompt_id=None,
         lifecycle=None,
         turn_recorder=None,
-        compact_context_available=compact_context_available,
+        compact_context_hint=compact_context_hint,
     )
 
 
@@ -517,7 +521,7 @@ async def test_gauge_rearms_only_when_a_responses_checkpoint_replaces_the_old_no
             spec(model, toolkit(probe)),
             [Message(role="user", content="Do the task")],
             ctx=context(),
-            hooks=LoopHooks(before_request=(_run_local_hook(config, paths, model, compact_context_available=True),)),
+            hooks=LoopHooks(before_request=(_run_local_hook(config, paths, model, compact_context_hint="tool"),)),
             request_template=ModelRequest(
                 messages=(),
                 native_compaction=native,
@@ -571,6 +575,55 @@ def test_omitted_gauge_suppresses_a_new_notice_only_after_the_active_native_chec
         session=session,
     )
     assert (notice is not None) == (active and not notice_after)
+
+
+@pytest.mark.asyncio
+async def test_auto_disabled_meter_only_sizes_the_delta_when_periodic_is_due(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The fourth request carries anchored usage and active time, without a full scan for sizing."""
+    config, paths = _make_config(tmp_path, defaults_compaction=CompactionConfig(enabled=False))
+    configured = config.models["default"]
+    configured.pricing = ModelPricing(input=10, output=0)
+    turns = [calls(tool_call("probe", f"call-{i}"), metrics=usage(1000, 1)) for i in range(3)]
+    model = ScriptedModel([*turns, answer("done")], identity=model_identity(configured))
+    sized_steps = []
+    size_from_anchor = RequestSizer.size_from_anchor
+
+    def anchor(sizer: RequestSizer, request: ModelRequest) -> tuple[RequestSize | None, PromptCacheState]:
+        sized_steps.append(sum(m.role == "assistant" for m in request.messages) + 1)
+        return size_from_anchor(sizer, request)
+
+    def full_size(*_args: object) -> RequestSize:
+        pytest.fail("disabled compaction cannot size the whole request")
+
+    async def elapsed(state: LoopState) -> RequestDecision:
+        started = state.started_monotonic
+        assert started is not None
+        monkeypatch.setattr(mid_turn_compaction, "time", SimpleNamespace(monotonic=lambda: started + 72))
+        return SendRequest()
+
+    monkeypatch.setattr(RequestSizer, "size", full_size)
+    monkeypatch.setattr(RequestSizer, "size_from_anchor", anchor)
+    await collect(
+        run_agent(
+            spec(model, toolkit(probe)),
+            [Message(role="user", content="Do the task")],
+            ctx=context(),
+            hooks=LoopHooks(before_request=(elapsed, _run_local_hook(config, paths, model))),
+            persist=None,
+            request_template=EMPTY_REQUEST,
+        ),
+    )
+
+    assert sized_steps == [4]
+    final = model.requests[-1].messages
+    assert final[: len(model.requests[-2].messages)] == model.requests[-2].messages
+    text = final[-1].get_content_string()
+    assert "[meter] ctx " in text
+    assert " | step 4, 3 tools | 1.2m | $0.03" in text
+    assert "Threshold" not in text
 
 
 def spaced() -> str:

@@ -77,6 +77,7 @@ if TYPE_CHECKING:
     from mindroom.agent_loop.tools import RefusedCall, ToolBatch
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.history.context_gauge import CompactContextHint
     from mindroom.history.turn_recorder import TurnRecorder
     from mindroom.history.types import (
         CompactionLifecycle,
@@ -165,6 +166,12 @@ def agent_loop_hooks(
     MEMORY.md copy (``turn.memory_copy``) restarts the idle time before the conversation loads the file again.
     """
     jobs = build.tool_jobs
+    hint: CompactContextHint = "none"
+    if build.surface.mode == "minimal":
+        if build.surface.worker_sandbox is None and "compact_context" in build.surface.toolkit_names:
+            hint = "cli"
+    elif _offers_compact_context(build.spec):
+        hint = "tool"
     agent_name = build.spec.id
     hooks = _loop_hooks(
         turn,
@@ -172,11 +179,7 @@ def agent_loop_hooks(
         scope=HistoryScope(kind="agent", scope_id=agent_name),
         history_settings=build.history_settings,
         deferred_tools=build.request_template.deferred_tools,
-        compact_context_available=(
-            build.surface.worker_sandbox is None and "compact_context" in build.surface.toolkit_names
-            if build.surface.mode == "minimal"
-            else _offers_compact_context(build.spec)
-        ),
+        compact_context_hint=hint,
         tool_middleware=agent_tool_middleware(build),
         tool_hook_registry=build.tool_hook_registry,
         participation=participation,
@@ -225,7 +228,7 @@ def leader_loop_hooks(built: BuiltTeam, turn: HookTurn) -> LoopHooks:
         scope=HistoryScope(kind="team", scope_id=built.spec.leader.id),
         history_settings=built.history_settings,
         deferred_tools=DeferredTools(),
-        compact_context_available=_offers_compact_context(built.spec.leader),
+        compact_context_hint="tool" if _offers_compact_context(built.spec.leader) else "none",
         tool_middleware=built.leader_middleware,
         tool_hook_registry=built.tool_hook_registry,
         # Hook filters name the configured team, not the channel-specific routing identity.
@@ -262,7 +265,7 @@ def _loop_hooks(
     scope: HistoryScope,
     history_settings: ResolvedHistorySettings,
     deferred_tools: DeferredTools,
-    compact_context_available: bool = False,
+    compact_context_hint: CompactContextHint = "none",
     tool_middleware: tuple[ToolMiddleware, ...],
     participation: ParticipationGate | None,
     job_definitions: JobActor | None,
@@ -336,7 +339,7 @@ def _loop_hooks(
             allow_tool_output_pruning=turn.allow_tool_output_pruning,
             pruned_tool_output_version=turn.pruned_tool_output_version,
             on_handoff_folded=clear_turn_start_job_notes,
-            compact_context_available=compact_context_available,
+            compact_context_hint=compact_context_hint,
         ),
     )
     checkpoint = checkpoint_hooks(turn.storage, on_saved=acknowledge_saved_run) if turn.checkpoints else None
