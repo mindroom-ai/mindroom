@@ -19,21 +19,76 @@ from mindroom.delegation.lifecycle import (
     start_child_turn,
 )
 from mindroom.delegation.records import DelegationRecordLocator, DelegationRecordOwner
-from mindroom.delegation.recovery import _cancel_delegations, read_child_run
+from mindroom.delegation.recovery import _cancel_delegations, interrupt_child, read_child_run
 from mindroom.delegation.sessions import reserve_subagent_turn
-from mindroom.delegation.state import DELEGATION_STATE_KEY, DelegationState
+from mindroom.delegation.state import DELEGATION_STATE_KEY, DelegationState, child_scope
 from mindroom.delegation.storage import freeze_delegation_storage
+from mindroom.history.request_messages import scope_history_messages
+from mindroom.history.run_checkpoint import save_run_checkpoint
+from mindroom.history.storage import new_scope_session
+from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
+from mindroom.llm.usage import ProviderCall, RunMetrics, TokenCounts
 from mindroom.redaction import redact_sensitive_text
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
 from tests.approval_continuation_helpers import answered_calls
 from tests.conftest import test_runtime_paths
-from tests.test_delegation_audit import _child, _config, _identity, _record_dir
+from tests.test_delegation_audit import _child, _config, _identity, _record_dir, _start
+from tests.usage_helpers import usage_rows
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+
+@pytest.mark.asyncio
+async def test_interrupting_an_empty_child_checkpoint_records_settled_usage(tmp_path: Path) -> None:
+    """A restarted child keeps its settled request in the ledger without replaying the empty turn."""
+    config = _config()
+    paths = test_runtime_paths(tmp_path)
+    child = _child()
+    await _start(child, config, paths)
+    identity = _identity("child", child.session_id)
+    storage = create_session_storage("child", config, paths, identity)
+    scope = child_scope(child)
+    session = new_scope_session(session_id=child.session_id, scope=scope)
+    tokens = TokenCounts(input_tokens=7, output_tokens=11, total_tokens=18)
+    call = ProviderCall(
+        provider_attempt_id="child-attempt",
+        provider="openai",
+        started_at=1,
+        duration_ms=25,
+        outcome="completed",
+        tokens=tokens,
+    )
+    checkpoint = RunRecord(
+        run_id=child.run_id,
+        agent_id="child",
+        session_id=child.session_id,
+        user_id=identity.requester_id,
+        messages=[Message(role="user", content="Inspect the report")],
+        metrics=RunMetrics(tokens=tokens),
+        provider_calls=[call],
+    )
+    await save_run_checkpoint(storage, session, checkpoint)
+    assert not usage_rows(storage, child.run_id)
+
+    await interrupt_child(child, config=config, runtime_paths=paths, reason="Restarted", status="failed")
+
+    [ledger] = usage_rows(storage, child.run_id)
+    assert ledger["metrics"]["total_tokens"] == 18
+    assert storage.run_provider_calls(child.session_id, [child.run_id], include_members=False) == (call,)
+    assert (child.status, child.result) == ("failed", "Restarted")
+    [stored] = storage.list_runs(child.session_id)
+    assert (stored.status, stored.error) == (RunStatus.error, "Restarted")
+    assert not scope_history_messages(
+        [stored],
+        scope=scope,
+        num_history_runs=None,
+        num_history_messages=None,
+        max_tool_calls_from_history=None,
+    )
 
 
 @pytest.mark.asyncio

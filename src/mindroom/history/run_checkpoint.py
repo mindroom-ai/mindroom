@@ -122,6 +122,16 @@ def is_recovered_run(run: AnyRunRecord) -> bool:
     return bool((run.metadata or {}).get(_RECOVERED_RUN_KEY))
 
 
+def checkpoint_has_settled_usage(run: AnyRunRecord) -> bool:
+    """Return whether an unrecovered checkpoint has usage or observed calls to record separately from history."""
+    metrics = run.metrics
+    return (
+        run.status is RunStatus.cancelled
+        and not is_recovered_run(run)
+        and (bool(run.provider_calls) or (metrics is not None and (metrics.reported or bool(metrics.details))))
+    )
+
+
 def recover_interrupted_run(
     store: ConversationStore,
     session: ConversationSession,
@@ -284,12 +294,7 @@ def _recover_interrupted_attempt(
     """Recover a replayable turn, or record the checkpoint's usage without making it visible."""
     if natively and recover_interrupted_run(store, session, run):
         return True
-    if (
-        run.status is RunStatus.cancelled
-        and not is_recovered_run(run)
-        and run.metrics is not None
-        and run.metrics.reported
-    ):
+    if checkpoint_has_settled_usage(run):
         store.save_run(session, run, record_usage=True)
     return False
 
@@ -383,6 +388,7 @@ __all__ = [
     "STOPPED_BY_USER_NOTE",
     "CheckpointHooks",
     "InterruptedTurn",
+    "checkpoint_has_settled_usage",
     "checkpoint_hooks",
     "is_recovered_run",
     "link_response_event",

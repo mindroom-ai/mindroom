@@ -35,7 +35,7 @@ from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision
 from mindroom.goal_mode import GOAL_CONTINUATION_NOTICE_TEXT
 from mindroom.history.conversation_text import utterances
 from mindroom.history.interrupted_replay import is_interrupted_replay_run
-from mindroom.history.request_messages import build_resume_request
+from mindroom.history.request_messages import build_resume_request, scope_history_messages
 from mindroom.history.run_checkpoint import (
     FAILED_TURN_NOTE,
     INTERRUPTED_CALL_RESULT,
@@ -71,7 +71,7 @@ from mindroom.llm.messages import Message, is_continuation_notice, is_media_foll
 from mindroom.llm.provider import TextDelta, ToolCallReady, TurnCompleted, UsageReported
 from mindroom.llm.request_identity import request_prefixes
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution
-from mindroom.llm.usage import MessageMetrics, RunMetrics
+from mindroom.llm.usage import MessageMetrics, ProviderCall, RunMetrics
 from mindroom.owner_run_options import OwnerRun, OwnerRunOption, restore_owner_run
 from mindroom.providers.anthropic.wire import format_claude_messages
 from mindroom.providers.claude_wire_blocks import CLAUDE_BLOCKS_KEY
@@ -826,6 +826,50 @@ async def test_empty_cutoff_checkpoints_spend_before_the_corrective_request(
     assert (resumed.model_calls, resumed.stop_reason) == (2, "max_model_calls")
     [request] = model.requests
     assert [message.content for message in request.messages if message.role != "system"] == ["Do the work"]
+
+
+@pytest.mark.asyncio
+async def test_empty_checkpoint_recovery_keeps_provider_calls_without_reported_tokens(tmp_path: Path) -> None:
+    """An empty cutoff spends a provider call even when it produces no usage report or replayable work."""
+    store = _store(_config(tmp_path))
+    session = new_scope_session(session_id=_SESSION, scope=_SCOPE)
+    call = ProviderCall(
+        provider_attempt_id="attempt-1",
+        provider="openai",
+        started_at=1,
+        duration_ms=25,
+        outcome="completed",
+        tokens=None,
+        cost_unknown=True,
+    )
+    checkpoint = RunRecord(
+        run_id="cutoff",
+        agent_id="general",
+        session_id=_SESSION,
+        metadata=build_matrix_run_metadata(_EVENT, []),
+        messages=[Message(role="user", content="Do the work")],
+        model_calls=1,
+        metrics=RunMetrics(),
+        provider_calls=[call],
+    )
+    await save_run_checkpoint(store, session, checkpoint)
+    assert _usage_rows(tmp_path) == []
+
+    for _ in range(2):
+        recovered = recover_interrupted_turn(store, _SESSION, _SCOPE, {_EVENT}, natively=True)
+        assert (recovered.attempts, recovered.model_calls) == ([checkpoint.run_id], 1)
+        assert store.run_provider_calls(_SESSION, recovered.attempts, include_members=False) == (call,)
+        [ledger] = _usage_rows(tmp_path)
+        assert (ledger["metrics"], ledger["requests"]) == ({}, [])
+        [stored] = store.list_runs(_SESSION)
+        assert stored.status is RunStatus.cancelled
+        assert not scope_history_messages(
+            [stored],
+            scope=_SCOPE,
+            num_history_runs=None,
+            num_history_messages=None,
+            max_tool_calls_from_history=None,
+        )
 
 
 def _stored_attempt(run_id: str, status: RunStatus, continued: Sequence[str] = ()) -> RunRecord:
