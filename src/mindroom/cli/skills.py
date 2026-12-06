@@ -30,17 +30,20 @@ def _compact(
     from mindroom.config.main import CONFIG_LOAD_USER_ERROR_TYPES, config_validation_summary  # noqa: PLC0415
     from mindroom.matrix.identity import try_parse_historical_matrix_user_id  # noqa: PLC0415
     from mindroom.skill_learning.compact import compact_skills  # noqa: PLC0415
-    from mindroom.tool_system.worker_routing import ToolExecutionIdentity  # noqa: PLC0415
+    from mindroom.tool_system.worker_routing import build_requester_execution_identity  # noqa: PLC0415
 
-    identity = None
-    if requester is not None:
-        if (requester_id := try_parse_historical_matrix_user_id(requester)) is None:
-            msg = "Use a full Matrix user ID such as @requester:example.org."
-            raise typer.BadParameter(msg, param_hint="--requester")
-        identity = ToolExecutionIdentity("matrix", agent, requester_id, None, None, None, None)
+    requester_id = try_parse_historical_matrix_user_id(requester) if requester is not None else None
+    if requester is not None and requester_id is None:
+        msg = "Use a full Matrix user ID such as @requester:example.org."
+        raise typer.BadParameter(msg, param_hint="--requester")
     try:
         runtime_paths = activate_cli_runtime(config_path)
         config = load_config_quiet(runtime_paths)
+        identity = (
+            build_requester_execution_identity(agent_name=agent, runtime_paths=runtime_paths, requester_id=requester_id)
+            if requester_id is not None
+            else None
+        )
         results = asyncio.run(
             compact_skills(
                 config,

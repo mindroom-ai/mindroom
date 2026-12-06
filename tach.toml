@@ -6069,6 +6069,7 @@ depends_on = [
     "mindroom.reply_presentation",
     "mindroom.reply_scope",
     "mindroom.reply_turn.enrichment",
+    "mindroom.requester_identity",
     "mindroom.response_activity",
     "mindroom.response_admission",
     "mindroom.response_sources",
@@ -15743,6 +15744,7 @@ visibility = [
     "mindroom.history.conversation_text",
     "mindroom.reply_turn.locked_turn",
     "mindroom.plugin_api",
+    "mindroom.skill_learning.transcript",
 ]
 
 [[modules]]
@@ -15912,6 +15914,7 @@ visibility = [
 path = "mindroom.skill_learning.transcript"
 depends_on = [
     "mindroom.agent_loop",
+    "mindroom.automations.steps",
     "mindroom.history.conversation_text",
     "mindroom.history.run_visibility",
     "mindroom.history.types",
@@ -15948,7 +15951,6 @@ depends_on = [
     "mindroom.ai_policy",
     "mindroom.atomic_file",
     "mindroom.constants",
-    "mindroom.logging_config",
     "mindroom.skill_learning.tree",
     "mindroom.skill_learning.validation",
     "mindroom.llm",
@@ -15981,6 +15983,8 @@ depends_on = [
     "mindroom.ai_policy",
     "mindroom.agent_loop",
     "mindroom.agent_loop.helper",
+    "mindroom.agent_loop.prompt",
+    "mindroom.agent_loop.structured",
     "mindroom.tool_system.skills",
     "mindroom.redaction",
     "mindroom.session_storage.agent_storage",

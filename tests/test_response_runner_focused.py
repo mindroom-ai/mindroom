@@ -8783,12 +8783,15 @@ async def _respond_with_skill_learning(
     *,
     streaming: bool = False,
     fail: bool = False,
+    bot_account: str | None = None,
 ) -> tuple[_RecordedSkillReviews, list[RunRecord | TeamRunRecord], AsyncMock]:
     bot = _bot(tmp_path)
     coordinator = unwrap_extracted_collaborator(bot._response_runner)
     assert bot.client is not None
     bot.client.room_send.return_value = nio.RoomSendResponse(event_id="$response", room_id="!room:localhost")
     coordinator.deps.runtime.config.agents["general"].skill_learning.enabled = True
+    if bot_account is not None:
+        coordinator.deps.runtime.config.bot_accounts = [bot_account]
     reviews = _RecordedSkillReviews(fail=fail)
     monkeypatch.setattr(bot.orchestrator, "_skill_reviews", reviews)
     model = ScriptedModel([answer("The scripted answer to the request.")])
@@ -8857,13 +8860,17 @@ async def test_a_completed_response_links_its_reply_event_onto_its_stored_run(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("requested_by", ["a schedule", "a hook", "another agent", "a job follow-up"])
+@pytest.mark.parametrize(
+    "requested_by",
+    ["a schedule", "a hook", "another agent", "a job follow-up", "an external bot"],
+)
 async def test_turns_no_person_asked_for_never_schedule_a_skill_review(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     requested_by: str,
 ) -> None:
-    """Like cron runs in Hermes, automation, agent requests, and job follow-ups have no person to learn from."""
+    """Automation, bots, and job follow-ups have no person to learn from."""
+    bot_account = "@integration:localhost" if requested_by == "an external bot" else None
 
     def update(request: ResponseRequest) -> ResponseRequest:
         envelope = request.response_envelope
@@ -8893,6 +8900,12 @@ async def test_turns_no_person_asked_for_never_schedule_a_skill_review(
                     source_kind=source_kind,
                 ),
             )
+        if bot_account is not None:
+            return replace(
+                request,
+                user_id=bot_account,
+                response_envelope=replace(envelope, origin=message_origin(sender_id=bot_account)),
+            )
         origin = message_origin(
             sender_id="@mindroom_helper:localhost",
             sender_entity_name="helper",
@@ -8900,7 +8913,7 @@ async def test_turns_no_person_asked_for_never_schedule_a_skill_review(
         )
         return replace(request, response_envelope=replace(envelope, origin=origin))
 
-    reviews, _runs, send = await _respond_with_skill_learning(tmp_path, monkeypatch, update)
+    reviews, _runs, send = await _respond_with_skill_learning(tmp_path, monkeypatch, update, bot_account=bot_account)
     send.assert_awaited()
     assert [name for name, _ in reviews.calls] == ["cancel"]
 

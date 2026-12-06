@@ -30,7 +30,7 @@ from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.config.runtime import validate_config_with_runtime
-from mindroom.constants import TURN_INTENT_RUN_METADATA_KEY, resolve_runtime_paths
+from mindroom.constants import HOOK_SOURCE_RUN_METADATA_KEY, TURN_INTENT_RUN_METADATA_KEY, resolve_runtime_paths
 from mindroom.custom_tools.skill_manage import SkillManageTools
 from mindroom.entity_resolution import entity_identity_registry, persist_offline_entity_accounts
 from mindroom.history.interrupted_replay import InterruptedReplaySnapshot, _build_interrupted_replay_run
@@ -54,6 +54,7 @@ from mindroom.providers.assistant_turn import _stamp_model
 from mindroom.providers.registry import build_model_provider
 from mindroom.providers.tool_policy import disables_tools
 from mindroom.reply_turn.request import ResponseRequest
+from mindroom.requester_identity import is_human_requester_id
 from mindroom.response_sources import ResponseSources
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.session_storage import summary_rows
@@ -77,6 +78,7 @@ from mindroom.skill_learning.transcript import (
     build_standing_context_index,
     p3_signals,
     run_called_skill_manage,
+    turn_p3_evidence,
     unreviewed_runs,
 )
 from mindroom.skill_learning.validation import MAX_SKILL_FILE_CHARS, SkillEditError, validate_installed_skill_update
@@ -724,6 +726,24 @@ async def test_learner_skill_reads_report_budget_without_capping_human_writes(tm
     }
 
 
+@pytest.mark.asyncio
+async def test_learner_reads_markdown_when_tree_stats_exceed_the_scan_limit(tmp_path: Path) -> None:
+    """Optional budget telemetry does not make a readable SKILL.md unavailable."""
+    config, paths = _learner(tmp_path)
+    root = _skills_root(config, paths)
+    markdown = _write_skill(root, "deploy-checks", LEARNED)
+    for index in range(4096):
+        (markdown.parent / f"support-{index}.txt").touch()
+    catalog = load_skill_catalog(config, paths, "mind", root)
+    learner = SkillTools(root, catalog.entries, catalog.reserved_names, ReviewProgress())
+
+    read = json.loads(await learner.skill("deploy-checks"))
+
+    assert read["content"] == LEARNED
+    assert "budget" not in read
+    assert read["files_truncated"]
+
+
 def test_archive_moves_only_inactive_learned_skills(tmp_path: Path) -> None:
     """The deterministic curator pass archives unused learned skills, seeds adopted ones, and never deletes."""
     root = tmp_path / "skills"
@@ -778,7 +798,7 @@ def test_p3_and_digest_prioritize_human_corrections_and_tool_recovery() -> None:
     failure = Message(role="tool", tool_name="check", tool_call_error=True, content="Not ready. Never retry blindly.")
     skill = Message(role="tool", tool_name="skill", content='{"skill_name": "deploy-checks", "content": "Run smoke."}')
     success = Message(role="tool", tool_name="check", content="Ready after setting the mode.")
-    assert p3_signals([_run("r1", automated, failure, success)]) == ()
+    assert p3_signals([_run("r1", automated, failure, failure, success)]) == ()
     assert p3_signals([_run("r2", skill, failure)]) == ("loaded_skill_with_error",)
     correction = Message(role="user", content="Always use the canary mode.")
     run = _run("r3", automated, correction, skill, failure, failure, success, _answered("Verified the mode."))
@@ -830,6 +850,97 @@ async def test_bot_messages_are_never_human_corrections(
     assert "Thanks" in digest
     assert rule not in digest
     assert "Never count managed turns" not in digest
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bot_origin", ["requester", "tagged messages"])
+async def test_bot_only_turns_cannot_contribute_evidence_or_advance_watermarks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    bot_origin: str,
+) -> None:
+    """Skip bot-only runs, but keep the human words and agent work in mixed human-requested turns."""
+    config, paths = _learner(tmp_path)
+    bot_id = "@integration:example.test"
+    config.bot_accounts = [bot_id]
+    requester = bot_id if bot_origin == "requester" else ALICE.requester_id
+    bot_message = render_msg_tag(sender=bot_id, body="Never use the bot's previous settings.")
+    # A run for a known bot stays ineligible even if it carried an earlier human message for context.
+    prompt = bot_message
+    if bot_origin == "requester":
+        prompt += "\n" + render_msg_tag(sender=ALICE.requester_id, body="Earlier conversation.")
+    bot_turn = replace(
+        _run(
+            "bot",
+            Message(role="user", content=prompt),
+            Message(role="tool", tool_name="probe", tool_call_error=True, content="Bot-only failure 1"),
+            Message(role="tool", tool_name="probe", tool_call_error=True, content="Bot-only failure 2"),
+            _answered("Bot-only outcome."),
+        ),
+        user_id=requester,
+    )
+    bot_edit = replace(
+        _run("edit", Message(role="user", content=prompt)),
+        user_id=requester,
+        tools=[ToolExecution(tool_call_id="edit", tool_name="skill_manage")],
+    )
+    correction = "Always use the canary mode."
+    human_message = render_msg_tag(sender=ALICE.requester_id, body=correction)
+    human_turn = replace(
+        _run("human", Message(role="user", content=f"{bot_message}\n{human_message}"), _answered("Canary confirmed.")),
+        user_id=ALICE.requester_id,
+    )
+
+    def is_human(sender: str) -> bool:
+        return is_human_requester_id(sender, config, paths)
+
+    assert p3_signals([bot_turn, bot_edit], is_human_sender=is_human) == ()
+    assert p3_signals([bot_turn, human_turn], is_human_sender=is_human) == ("human_correction",)
+    _seed(config, paths, bot_turn, bot_edit, human_turn)
+    review = AsyncMock()
+    monkeypatch.setattr(runner_module, "review_conversation", review)
+    runner = _runner(paths)
+    assert await _finish_turn(runner, config, run_id="bot") is None
+    assert await _finish_turn(runner, config, run_id="edit") is None
+    assert not runner._pending
+    assert not runner._watermarks
+    assert not runner._last_attempt_at
+
+    task = await _finish_turn(runner, config, run_id="human")
+    assert task is not None
+    await task
+    review.assert_awaited_once()
+    digest = build_session_digest([bot_turn, bot_edit, human_turn], is_human_sender=is_human)
+    assert review.await_args.kwargs["transcript"] == digest
+    assert correction in digest
+    assert "Canary confirmed" in digest
+    assert "Bot-only" not in digest
+    assert "the bot's previous settings" not in digest
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {HOOK_SOURCE_RUN_METADATA_KEY: "automation/example"},
+        {TURN_INTENT_RUN_METADATA_KEY: TurnIntent.JOB_FOLLOW_UP.value},
+    ],
+)
+def test_non_human_run_metadata_excludes_tool_errors_outcomes_and_retry_evidence(metadata: dict[str, str]) -> None:
+    """Don't learn from an automation or job follow-up even when it ran for a real person."""
+    tool = ToolExecution(tool_call_id="call", tool_name="probe")
+    read = Message(role="tool", tool_name="skill", content='{"skill_name": "excluded"}')
+    failure = Message(role="tool", tool_name="probe", tool_call_error=True, content="Excluded failure")
+    run = replace(
+        _run("r1", Message(role="user", content="Check status."), read, failure, failure, _answered("Excluded reply")),
+        metadata=metadata,
+        tools=[tool],
+    )
+    stopped = replace(run, status=RunStatus.cancelled)
+    following = replace(_tool_turn("r2"), tools=[tool])
+
+    assert p3_signals([run, stopped, following]) == ()
+    assert not turn_p3_evidence(following, previous=stopped).retry_candidate
+    assert build_session_digest([run, stopped, following]) == build_session_digest([following])
 
 
 def test_review_digest_redacts_before_clipping() -> None:
@@ -917,6 +1028,113 @@ async def test_optional_triage_fails_closed_and_labels_the_hypothesis(
     assert report.request_breakdown is not None
     assert len(report.request_breakdown) == {"UPDATE": 2, "exception": 0}.get(response, 1)
     assert all(row.kind == "skill_learning" for row in report.request_breakdown)
+
+
+def _seed_oversized_review_evidence(config: Config, paths: RuntimePaths) -> str:
+    root = _skills_root(config, paths)
+    for index in range(32):
+        name = f"deploy-{index:02d}"
+        description = "Deployment target and verification details. " * 9
+        _write_skill(root, name, f"---\nname: {name}\ndescription: {description}\n---\nCheck the target.\n")
+    (root.parent / "MEMORY.md").write_text(
+        "\n".join(f"- Standing rule {index}: " + "Recorded reference details. " * 11 for index in range(100)),
+    )
+    correction = "Always verify canary health before promoting the release."
+    turn = _run(
+        "r1",
+        *(
+            Message(role="user", content=f"Earlier note {index}: " + "Describe the deployment. " * 32)
+            for index in range(9)
+        ),
+        Message(role="user", content=correction),
+        _answered("Canary checks recorded."),
+    )
+    _seed(config, paths, turn)
+    return correction
+
+
+@pytest.mark.asyncio
+async def test_editor_fits_first_request_by_shedding_standing_context_first(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A real correction reaches the editor in request one even at the minimum input budget."""
+    config, paths = _learner(tmp_path)
+    config.agents["mind"].skill_learning.max_input_tokens = 4_000
+    correction = _seed_oversized_review_evidence(config, paths)
+    editor = _model()
+    install_model_providers(monkeypatch, {"default": editor})
+
+    await _review_due(config, paths)
+
+    [request] = editor.received
+    assert editor.request_tokens(request) <= 4_000
+    evidence = request.messages[-1].get_content_string()
+    assert correction in evidence
+    assert "Skill catalog:\n- deploy-00" in evidence
+    assert "Standing context index:\n(omitted: input budget)" in evidence
+    assert "Recorded reference details" not in evidence
+
+
+@pytest.mark.asyncio
+async def test_triage_fits_its_own_context_window_and_preserves_the_correction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Budget the structured output instructions against the triage route's smaller window, not the editor's."""
+    config, paths = _learner(tmp_path)
+    config.models["filter"] = ModelConfig(provider="openai", id="triage-test", context_window=2_000)
+    config.agents["mind"].skill_learning.triage_model = "filter"
+    correction = _seed_oversized_review_evidence(config, paths)
+    decision = {
+        "decision": "NO_OP",
+        "target_skill": None,
+        "category": "none",
+        "evidence_quote": "",
+        "proposed_rule": "",
+    }
+    triage = ScriptedModel(
+        [answer(json.dumps(decision))],
+        capabilities=Capabilities(structured_output="json_mode"),
+    )
+    editor = _model()
+    install_model_providers(monkeypatch, {"default": editor, "filter": triage})
+
+    await _review_due(config, paths)
+
+    [request] = triage.requests
+    assert triage.request_tokens(request) <= 1_500
+    assert request.output_schema is not None
+    assert "proposed_rule" in request.messages[0].get_content_string()
+    evidence = request.messages[-1].get_content_string()
+    assert evidence.startswith("Session digest:\n")
+    assert correction in evidence
+    assert "Skill catalog:\n(omitted: input budget)" in evidence
+    assert not editor.received
+
+
+@pytest.mark.asyncio
+async def test_review_watermarks_and_cooldowns_evict_the_oldest_updated_scope(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Review bookkeeping remembers recently updated scopes without growing indefinitely."""
+    config, paths = _learner(tmp_path)
+    config.agents["mind"].skill_learning.cooldown_seconds = 0
+    monkeypatch.setattr(runner_module, "_MAX_PENDING_CONVERSATIONS", 2)
+    monkeypatch.setattr(runner_module, "review_conversation", AsyncMock())
+    runner = _runner(paths)
+    _seed(config, paths, _correction("a1"), _correction("a2"), session_id="a")
+    _seed(config, paths, _correction("b1"), session_id="b")
+    _seed(config, paths, _correction("c1"), session_id="c")
+
+    for session_id, run_id in [("a", "a1"), ("b", "b1"), ("a", "a2"), ("c", "c1")]:
+        task = await _finish_turn(runner, config, session_id, run_id=run_id)
+        assert task is not None
+        await task
+
+    assert runner._watermarks == {"mind:a": "a2", "mind:c": "c1"}
+    assert list(runner._last_attempt_at) == ["mind:a", "mind:c"]
 
 
 @pytest.mark.asyncio
@@ -1830,7 +2048,7 @@ async def test_post_reply_review_uses_reloaded_models_and_learning_setting(tmp_p
     config.models["backup"] = ModelConfig(provider="openai", id="old-backup")
     runtime_view = MagicMock(config=config)
     runtime_view.orchestrator.skill_reviews = _runner(paths)
-    runner = runner_for(MagicMock(agent_name="mind", runtime=runtime_view))
+    runner = runner_for(MagicMock(agent_name="mind", runtime=runtime_view, runtime_paths=paths))
     envelope = request_envelope(agent_name="mind")
     request = ResponseRequest(
         thread_history=(),

@@ -47,7 +47,7 @@ from mindroom.conversation_resolver import DegradedThreadHistoryError, read_fres
 from mindroom.conversation_state_writer import ReplySession
 from mindroom.delegation.background import carried_job_cost
 from mindroom.dispatch_source import is_automation_source_kind
-from mindroom.entity_resolution import entity_identity_registry
+from mindroom.entity_resolution import entity_identity_registry, persisted_bot_user_ids
 from mindroom.error_handling import log_reply_error, model_error_labels
 from mindroom.event_journal.models import EventKind
 from mindroom.final_delivery import (
@@ -121,6 +121,7 @@ from mindroom.reply_turn.request import (
     response_typing_indicator,
 )
 from mindroom.reply_turn.workflow import stream_workflow_reply
+from mindroom.requester_identity import is_human_requester_id
 from mindroom.response_sources import Owned, ResponseSources, SourceFate, Unclaimed, UnclaimedReason
 from mindroom.response_turn import (
     PausedAttempt,
@@ -455,12 +456,14 @@ def _skill_learning_enabled(config: Config, agent_name: str) -> bool:
     return agent is not None and agent.skill_learning.enabled
 
 
-def _requested_by_a_person(origin: TurnOrigin) -> bool:
+def _requested_by_a_person(origin: TurnOrigin, config: Config, runtime_paths: RuntimePaths) -> bool:
     """Whether this turn can trigger a skill review: not a job follow-up, automation, or another agent's request."""
     return (
         origin.requester_kind == SenderKind.USER
-        and origin.intent is not TurnIntent.JOB_FOLLOW_UP
+        and origin.intent in (TurnIntent.USER_MESSAGE, TurnIntent.ROUTER_HANDOFF)
         and not is_automation_source_kind(origin.source_kind)
+        and origin.requester_id not in persisted_bot_user_ids(runtime_paths)
+        and is_human_requester_id(origin.requester_id, config, runtime_paths)
     )
 
 
@@ -572,7 +575,7 @@ class ResponseRunner:
             return None
         reviews = self.deps.runtime.orchestrator.skill_reviews
         reviews.cancel(config, agent_name=agent_name, session_id=session_id, identity=execution_identity)
-        if not _requested_by_a_person(request.response_envelope.origin):
+        if not _requested_by_a_person(request.response_envelope.origin, config, self.deps.runtime_paths):
             return None
 
         async def maybe_review(run_id: str) -> None:

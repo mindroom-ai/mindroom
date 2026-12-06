@@ -24,7 +24,7 @@ from mindroom.providers.openai.schema import strict_response_schema
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.skill_learning import compact as compaction
 from mindroom.skill_learning.compact import CompactedSkill, CompactedSupportFile, compact_skills
-from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+from mindroom.tool_system.worker_routing import ToolExecutionIdentity, build_requester_execution_identity
 from tests.conftest import install_model_providers
 from tests.fakes.scripted_model import Await, ScriptedModel, answer
 
@@ -207,7 +207,7 @@ async def test_apply_backs_up_tree_before_replacement(library: _Library, monkeyp
             },
         ),
     )
-    original, original_usage = _snapshot(skill), usage.read_bytes()
+    original, original_usage, original_inode = _snapshot(skill), usage.read_bytes(), skill.stat().st_ino
     plan = _plan(support_files={"guides/marker.md": "Staged marker format: YAML.", "run.sh": "#!/bin/sh\n# New checks"})
     model = _install(monkeypatch, plan)
 
@@ -221,6 +221,7 @@ async def test_apply_backs_up_tree_before_replacement(library: _Library, monkeyp
     assert result.backup_path.parent.parent == library.root / ".backups"
     assert result.backup_path.parent.name.endswith("Z")
     assert result.backup_path.name == skill.name
+    assert result.backup_path.stat().st_ino == original_inode
     assert _snapshot(result.backup_path) == original
     assert _snapshot(skill) == {
         "SKILL.md": plan.skill_md.encode(),
@@ -307,13 +308,17 @@ async def test_apply_preserves_ownership_and_directory_setgid(
 
     assert result.status == "applied", result.error
     assert result.backup_path is not None
+    for path in (result.backup_path.parent, result.backup_path.parent.parent):
+        status = path.stat()
+        assert owners[status.st_ino] == skill_owner
+        assert stat.S_IMODE(status.st_mode) == 0o700
     for root in (skill, result.backup_path):
         status = root.stat()
         assert owners[status.st_ino] == skill_owner
         assert stat.S_IMODE(status.st_mode) == 0o750 | setgid
         for relative, original in retained.items():
             status = (root / relative).stat()
-            assert owners[status.st_ino] == (original.st_uid, original.st_gid)
+            assert owners.get(status.st_ino, (status.st_uid, status.st_gid)) == (original.st_uid, original.st_gid)
             assert stat.S_IMODE(status.st_mode) == stat.S_IMODE(original.st_mode)
     new_directory = (skill / "guides/new").stat()
     assert owners[new_directory.st_ino] == skill_owner
@@ -321,14 +326,14 @@ async def test_apply_preserves_ownership_and_directory_setgid(
     assert owners[(skill / "guides/new/note.md").stat().st_ino] == skill_owner
 
 
-@pytest.mark.parametrize("failure", ["backup", "staging"])
+@pytest.mark.parametrize("failure", ["stamp", "staging"])
 @pytest.mark.asyncio
 async def test_apply_refuses_unpreservable_ownership(
     library: _Library,
     monkeypatch: pytest.MonkeyPatch,
     failure: str,
 ) -> None:
-    """Do not swap the live tree if either temporary tree cannot preserve ownership."""
+    """Do not swap the live tree if the stamp directory or replacement cannot preserve ownership."""
     skill = _skill(library.root)
     skill.chmod(0o750)
     guides = skill / "guides"
@@ -346,7 +351,10 @@ async def test_apply_refuses_unpreservable_ownership(
         if (
             (uid, gid) == skill_owner
             and stat.S_ISDIR(os.fstat(fd).st_mode)
-            and ("new.md" in os.listdir(fd)) == (failure == "staging")
+            and (
+                (failure == "stamp" and (library.root / ".backups").stat().st_ino != os.fstat(fd).st_ino)
+                or (failure == "staging" and "new.md" in os.listdir(fd))
+            )
         ):
             raise PermissionError(errno.EPERM, "Cannot change ownership")
         chown(fd, uid, gid)
@@ -366,13 +374,8 @@ async def test_apply_refuses_unpreservable_ownership(
         assert current[:7] == original[:7]
         assert (current.st_mtime_ns, current.st_ctime_ns) == (original.st_mtime_ns, original.st_ctime_ns)
     assert list(library.root.glob(".compact-*")) == []
-    if failure == "backup":
-        assert result.backup_path is None
-        assert list((library.root / ".backups").iterdir()) == []
-    else:
-        assert result.backup_path is not None
-        assert _snapshot(result.backup_path) == before
-        assert list((library.root / ".backups").iterdir()) == [result.backup_path.parent]
+    assert result.backup_path is None
+    assert list((library.root / ".backups").iterdir()) == []
 
 
 @pytest.mark.asyncio
@@ -498,19 +501,20 @@ async def test_invalid_output_never_writes(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["write", "rename"])
+@pytest.mark.parametrize("failure", ["write", "rename", 1, 2, 3], ids=["write", "rename", "root", "stamp", "backups"])
 async def test_apply_rolls_back_failed_replacement(
     library: _Library,
     monkeypatch: pytest.MonkeyPatch,
-    failure: str,
+    failure: str | int,
 ) -> None:
-    """Neither a failed staging write nor a failed swap may change the original skill."""
+    """Staging, publishing, and syncing any of the swap directories can fail without losing the original tree."""
     skill = _skill(library.root)
     (skill / "old.txt").write_text("Don't delete this until the replacement is committed.")
     original = _snapshot(skill)
     original_inode = skill.stat().st_ino
     _install(monkeypatch, _plan(support_files={"new.txt": "replacement"}))
-    write, rename = compaction._write, os.rename
+    write, rename, fsync = compaction._write, os.rename, os.fsync
+    synced = 0
 
     def refuse_write(root_fd: int, path: str, data: bytes, *, owner: os.stat_result, mode: int = 0o644) -> None:
         if path == "new.txt":
@@ -522,18 +526,29 @@ async def test_apply_rolls_back_failed_replacement(
             raise OSError(errno.EIO, "publishing staged skill failed")
         rename(src, dst, **kwargs)
 
+    def refuse_fsync(fd: int) -> None:
+        nonlocal synced
+        if (skill / "new.txt").is_file():
+            synced += 1
+            if synced == failure:
+                raise OSError(errno.EIO, "syncing swap directories failed")
+        fsync(fd)
+
     if failure == "write":
         monkeypatch.setattr(compaction, "_write", refuse_write)
-    else:
+    elif failure == "rename":
         monkeypatch.setattr(os, "rename", refuse_swap)
+    else:
+        monkeypatch.setattr(os, "fsync", refuse_fsync)
     [result] = await compact_skills(library.config, library.paths, "helper", apply=True)
 
     assert result.status == "error"
     assert result.error is not None
     assert "failed" in result.error
-    assert result.backup_path is not None
-    assert _snapshot(result.backup_path) == _snapshot(skill) == original
+    assert result.backup_path is None
+    assert _snapshot(skill) == original
     assert skill.stat().st_ino == original_inode
+    assert list((library.root / ".backups").iterdir()) == []
     assert list(library.root.glob(".compact-*")) == []
 
 
@@ -747,20 +762,38 @@ def test_compact_cli(library: _Library, monkeypatch: pytest.MonkeyPatch) -> None
     assert (skill / "SKILL.md").read_text() == _markdown()
 
 
+@pytest.mark.parametrize("routing", [{}, {"CUSTOMER_ID": "customer-test", "ACCOUNT_ID": "account-test"}])
 def test_compact_cli_resolves_only_the_requested_private_workspace(
     library: _Library,
     monkeypatch: pytest.MonkeyPatch,
+    routing: dict[str, str],
 ) -> None:
-    """Require the correct requester before selecting a private workspace."""
+    """Find a private workspace under the same tenant and account as a normal runtime request."""
     library.paths.config_path.write_text(
         "agents:\n  helper:\n    display_name: Helper\n    private:\n      per: user\nmodels:\n  default:\n    provider: openai\n    id: test-model\n",
     )
     monkeypatch.setenv("MINDROOM_STORAGE_PATH", str(library.paths.storage_root))
+    for key, value in routing.items():
+        monkeypatch.setenv(key, value)
+    paths = resolve_runtime_paths(
+        config_path=library.paths.config_path,
+        storage_path=library.paths.storage_root,
+        process_env=routing,
+    )
     library.config.agents["helper"].private = AgentPrivateConfig(per="user")
     requester = "@requester:example.org"
-    identity = ToolExecutionIdentity("matrix", "helper", requester, None, None, None, None)
-    private_root = resolve_agent_runtime("helper", library.config, library.paths, identity).workspace.root / "skills"
-    _skill(private_root)
+    identity = build_requester_execution_identity(agent_name="helper", runtime_paths=paths, requester_id=requester)
+    private_root = resolve_agent_runtime("helper", library.config, paths, identity).workspace.root / "skills"
+    skill = _skill(private_root)
+    if routing:
+        default_identity = build_requester_execution_identity(
+            agent_name="helper",
+            runtime_paths=library.paths,
+            requester_id=requester,
+        )
+        unscoped = resolve_agent_runtime("helper", library.config, library.paths, default_identity).workspace.root
+        unscoped_skill = _skill(unscoped / "skills")
+        unscoped_original = (unscoped_skill / "SKILL.md").read_bytes()
     runner = CliRunner()
     options = ["skills", "compact", "--agent", "helper", "--config", str(library.paths.config_path)]
     missing = runner.invoke(app, options)
@@ -770,7 +803,10 @@ def test_compact_cli_resolves_only_the_requested_private_workspace(
     assert other.exit_code == 1
     assert "No matching workspace skill" in other.output
     _install(monkeypatch)
-    selected = runner.invoke(app, [*options, "--requester", requester])
-    assert selected.exit_code == 0
-    assert "deploy-checks: dry_run" in selected.output
+    selected = runner.invoke(app, [*options, "--requester", requester, "--apply", "-s", "deploy-checks"])
+    assert selected.exit_code == 0, selected.output
+    assert "deploy-checks: applied" in selected.output
+    assert (skill / "SKILL.md").read_text() == _markdown()
+    if routing:
+        assert (unscoped_skill / "SKILL.md").read_bytes() == unscoped_original
     assert not library.root.exists()

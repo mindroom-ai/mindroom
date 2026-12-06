@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import weakref
+from contextlib import suppress
 from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Literal, assert_never
@@ -236,23 +237,30 @@ class SkillTools:
             "content": loaded.content,
         }
         if self.learner:
-            _, support_files, total_bytes = await asyncio.to_thread(skill_tree_stats, self.skills_root, entry.directory)
-            file_cap = MAX_LEARNED_SKILL_MD_CHARS if relative_path == SKILL_FILENAME else MAX_LEARNED_SUPPORT_FILE_CHARS
-            budget = {
-                "file_chars": len(loaded.content),
-                "file_char_cap": file_cap,
-                "skill_total_bytes": total_bytes,
-                "skill_total_byte_cap": MAX_LEARNED_SKILL_TOTAL_BYTES,
-                "support_files": support_files,
-                "support_file_cap": MAX_LEARNED_SUPPORT_FILES,
-            }
-            if (
-                len(loaded.content) > file_cap
-                or total_bytes > MAX_LEARNED_SKILL_TOTAL_BYTES
-                or support_files > MAX_LEARNED_SUPPORT_FILES
-            ):
-                budget["over_cap_non_growth"] = True
-            payload["budget"] = budget
+            with suppress(SkillEditError, OSError):
+                _, support_files, total_bytes = await asyncio.to_thread(
+                    skill_tree_stats,
+                    self.skills_root,
+                    entry.directory,
+                )
+                file_cap = (
+                    MAX_LEARNED_SKILL_MD_CHARS if relative_path == SKILL_FILENAME else MAX_LEARNED_SUPPORT_FILE_CHARS
+                )
+                budget = {
+                    "file_chars": len(loaded.content),
+                    "file_char_cap": file_cap,
+                    "skill_total_bytes": total_bytes,
+                    "skill_total_byte_cap": MAX_LEARNED_SKILL_TOTAL_BYTES,
+                    "support_files": support_files,
+                    "support_file_cap": MAX_LEARNED_SUPPORT_FILES,
+                }
+                if (
+                    len(loaded.content) > file_cap
+                    or total_bytes > MAX_LEARNED_SKILL_TOTAL_BYTES
+                    or support_files > MAX_LEARNED_SUPPORT_FILES
+                ):
+                    budget["over_cap_non_growth"] = True
+                payload["budget"] = budget
         if relative_path == SKILL_FILENAME:
             files, truncated = await asyncio.to_thread(support_file_paths, self.skills_root, entry.directory)
             payload.update(description=entry.description, files=files)

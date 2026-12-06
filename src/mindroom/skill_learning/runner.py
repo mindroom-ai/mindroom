@@ -33,6 +33,7 @@ from mindroom.skill_learning.tools import ReviewFile, ReviewProgress, library_tu
 from mindroom.skill_learning.transcript import (
     P3Evidence,
     build_session_digest,
+    is_human_run,
     p3_signals,
     run_called_skill_manage,
     turn_p3_evidence,
@@ -58,6 +59,13 @@ logger = get_logger(__name__)
 _NOTICE_FILE_DIFF_CHARS = 4_000
 _NOTICE_DIFF_CHARS = 12_000
 _MAX_PENDING_CONVERSATIONS = 1024
+
+
+def _store_recent[T](entries: OrderedDict[str, T], key: str, value: T) -> None:
+    entries[key] = value
+    entries.move_to_end(key)
+    if len(entries) > _MAX_PENDING_CONVERSATIONS:
+        entries.popitem(last=False)
 
 
 class _NoticeBot(Protocol):
@@ -176,8 +184,8 @@ class SkillReviewRunner:
 
     runtime_paths: RuntimePaths
     bot_provider: Callable[[str], _NoticeBot | None]
-    _watermarks: dict[str, str] = field(default_factory=dict, init=False)
-    _last_attempt_at: dict[str, float] = field(default_factory=dict, init=False)
+    _watermarks: OrderedDict[str, str] = field(default_factory=OrderedDict, init=False)
+    _last_attempt_at: OrderedDict[str, float] = field(default_factory=OrderedDict, init=False)
     _pending: OrderedDict[str, P3Evidence] = field(default_factory=OrderedDict, init=False)
     _reviews: dict[str, asyncio.Task[None]] = field(default_factory=dict, init=False)
     _notices: dict[asyncio.Task[None], str] = field(default_factory=dict, init=False)
@@ -204,10 +212,9 @@ class SkillReviewRunner:
 
     def _remember(self, key: str, evidence: P3Evidence) -> P3Evidence:
         if evidence.error_count or evidence.signals() or evidence.retry_candidate:
-            self._pending.setdefault(key, P3Evidence()).merge(evidence)
-            self._pending.move_to_end(key)
-            if len(self._pending) > _MAX_PENDING_CONVERSATIONS:
-                self._pending.popitem(last=False)
+            pending = self._pending.get(key, P3Evidence())
+            pending.merge(evidence)
+            _store_recent(self._pending, key, pending)
         return self._pending.get(key, evidence)
 
     async def maybe_review(
@@ -221,11 +228,14 @@ class SkillReviewRunner:
         correlation_id: str,
     ) -> None:
         """Read the just-finished run and its predecessor; check qualifying evidence in the background."""
-        if self._stopped or agent_name in self._fenced_agents or (agent := config.agents.get(agent_name)) is None:
+        if (
+            self._stopped
+            or agent_name in self._fenced_agents
+            or (agent := config.agents.get(agent_name)) is None
+            or not agent.skill_learning.enabled
+        ):
             return
         settings = agent.skill_learning
-        if not settings.enabled:
-            return
         scope = _ReviewScope(agent_name, session_id, identity)
         key = scope.key(config, self.runtime_paths)
         lifetime = self._lifetimes.setdefault(agent_name, object())
@@ -233,15 +243,17 @@ class SkillReviewRunner:
         if not self._is_current(agent_name, lifetime) or not runs:
             return
         run, *previous = runs
-        if run_called_skill_manage(run):
-            self._watermarks[key] = run_id
-            self._pending.pop(key, None)
-            return
         historical_bots = persisted_bot_user_ids(self.runtime_paths)
 
         def is_human_sender(sender: str) -> bool:
             return sender not in historical_bots and is_human_requester_id(sender, config, self.runtime_paths)
 
+        if not is_human_run(run, is_human_sender):
+            return
+        if run_called_skill_manage(run):
+            _store_recent(self._watermarks, key, run_id)
+            self._pending.pop(key, None)
+            return
         after_run_id = self._watermarks.get(key)
         predecessor = next((prior for prior in previous if prior.run_id != after_run_id), None)
         evidence = self._remember(key, turn_p3_evidence(run, previous=predecessor, is_human_sender=is_human_sender))
@@ -362,13 +374,13 @@ class SkillReviewRunner:
             if not evidence.signals():
                 self._remember(key, P3Evidence(error_count=evidence.error_count, recovery=evidence.recovery))
             return
-        self._last_attempt_at[key] = time.monotonic()
+        _store_recent(self._last_attempt_at, key, time.monotonic())
         log_context = _review_log_context(scope, correlation_id)
         with bound_log_context(**log_context), bind_llm_request_log_context(**log_context):
             await self._run_review(config, scope, transcript, lifetime)
         # A later chat skill_manage call may have moved this watermark while the review ran.
         if self._is_current(scope.agent, lifetime) and self._watermarks.get(key) == after_run_id:
-            self._watermarks[key] = run_id
+            _store_recent(self._watermarks, key, run_id)
 
     async def _run_review(
         self,

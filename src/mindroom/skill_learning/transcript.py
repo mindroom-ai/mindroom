@@ -11,8 +11,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from mindroom.agent_loop.run import own_model_messages
-from mindroom.constants import REDACTION_MAX_TEXT_INPUT_CHARS, TURN_INTENT_RUN_METADATA_KEY
-from mindroom.history.conversation_text import one_line, utterances
+from mindroom.automations.steps import is_automation_hook_source
+from mindroom.constants import (
+    HOOK_SOURCE_RUN_METADATA_KEY,
+    REDACTION_MAX_TEXT_INPUT_CHARS,
+    TURN_INTENT_RUN_METADATA_KEY,
+)
+from mindroom.history.conversation_text import one_line, run_requester, utterances
 from mindroom.history.interrupted_replay import is_interrupted_replay_run
 from mindroom.history.run_checkpoint import is_recovered_run
 from mindroom.history.run_visibility import replays_in_scope, run_in_scope
@@ -34,6 +39,7 @@ __all__ = [
     "P3Evidence",
     "build_session_digest",
     "build_standing_context_index",
+    "is_human_run",
     "p3_signals",
     "run_called_skill_manage",
     "turn_p3_evidence",
@@ -90,13 +96,9 @@ def run_called_skill_manage(run: RunRecord | None) -> bool:
 
 
 def _human_messages(
-    run: RunRecord,
     parts: Sequence[Utterance],
     is_human_sender: Callable[[str], bool] | None,
 ) -> list[str]:
-    intent = (run.metadata or {}).get(TURN_INTENT_RUN_METADATA_KEY)
-    if intent not in (None, TurnIntent.USER_MESSAGE, TurnIntent.ROUTER_HANDOFF):
-        return []
     return [
         part.unredacted
         for part in parts
@@ -104,6 +106,32 @@ def _human_messages(
         and (part.sender is None or is_human_sender is None or is_human_sender(part.sender))
         and not _AUTOMATED.search(part.unredacted)
     ]
+
+
+def _human_turn(
+    run: RunRecord,
+    is_human_sender: Callable[[str], bool] | None,
+) -> tuple[list[Utterance], list[str]] | None:
+    metadata = run.metadata or {}
+    intent = metadata.get(TURN_INTENT_RUN_METADATA_KEY)
+    if is_automation_hook_source(metadata.get(HOOK_SOURCE_RUN_METADATA_KEY)) or intent not in (
+        None,
+        TurnIntent.USER_MESSAGE,
+        TurnIntent.ROUTER_HANDOFF,
+    ):
+        return None
+    if is_human_sender is not None and (requester := run_requester(run)) is not None and not is_human_sender(requester):
+        return None
+    parts = utterances(run, agent_work=True)
+    humans = _human_messages(parts, is_human_sender)
+    if not humans and any(part.kind == "said" for part in parts):
+        return None
+    return parts, humans
+
+
+def is_human_run(run: RunRecord, is_human_sender: Callable[[str], bool] | None = None) -> bool:
+    """Return whether this stored turn can contribute evidence to skill learning."""
+    return _human_turn(run, is_human_sender) is not None
 
 
 def _tool_results(parts: Sequence[Utterance]) -> list[Message]:
@@ -196,8 +224,9 @@ def turn_p3_evidence(
     is_human_sender: Callable[[str], bool] | None = None,
 ) -> P3Evidence:
     """Evaluate a completed run and check its predecessor for a possible retry."""
-    parts = utterances(run, agent_work=True)
-    humans = _human_messages(run, parts, is_human_sender)
+    if (turn := _human_turn(run, is_human_sender)) is None:
+        return P3Evidence()
+    parts, humans = turn
     evidence = _turn_evidence(parts, humans)
     if not evidence.retry_candidate:
         evidence.retry_candidate = _retried(previous, run, humans, is_human_sender)
@@ -218,9 +247,9 @@ def _retried(
     humans: Sequence[str],
     is_human_sender: Callable[[str], bool] | None,
 ) -> bool:
-    if previous is None or not _interrupted(previous):
+    if previous is None or not _interrupted(previous) or (turn := _human_turn(previous, is_human_sender)) is None:
         return False
-    earlier = _human_messages(previous, utterances(previous, agent_work=True), is_human_sender)
+    _, earlier = turn
     return bool(set(earlier).intersection(humans)) or _repeated_tool(previous, run)
 
 
@@ -234,8 +263,9 @@ def p3_signals(
     interrupted: RunRecord | None = None
     retried = False
     for run in runs:
-        parts = utterances(run, agent_work=True)
-        humans = _human_messages(run, parts, is_human_sender)
+        if (human_turn := _human_turn(run, is_human_sender)) is None:
+            continue
+        parts, humans = human_turn
         turn = _turn_evidence(parts, humans)
         if interrupted is not None and not retried:
             retried = turn.retry_candidate or _retried(interrupted, run, humans, is_human_sender)
@@ -267,12 +297,13 @@ def build_session_digest(
     failures: list[str] = []
     outcomes: list[str] = []
     loaded: set[str] = set()
-    for index, run in enumerate(runs, 1):
-        parts = utterances(run, agent_work=True)
-        humans.extend(
-            (bool(_CUE.search(text)), f"- Turn {index}: {_preview(text, 850)}")
-            for text in _human_messages(run, parts, is_human_sender)
-        )
+    index = 0
+    for run in runs:
+        if (turn := _human_turn(run, is_human_sender)) is None:
+            continue
+        parts, messages = turn
+        index += 1
+        humans.extend((bool(_CUE.search(text)), f"- Turn {index}: {_preview(text, 850)}") for text in messages)
         tools = _tool_results(parts)
         loaded.update(name for tool in tools if (name := _loaded_skill(tool)))
         for failed, recovery in _recovery_pairs(tools):
@@ -292,7 +323,7 @@ def build_session_digest(
             status = "interrupted" if _interrupted(run) else run.status.value.lower()
             outcomes.append(f"- Turn {index} ({status}): {_preview(final, 410) or '(no final reply)'}")
 
-    header = f"Session: {len(runs)} turns. Loaded skills: {_preview(', '.join(sorted(loaded)), 650) or '(none)'}"
+    header = f"Session: {index} turns. Loaded skills: {_preview(', '.join(sorted(loaded)), 650) or '(none)'}"
     if summary:
         header += f"\nEarlier compaction summary: {_preview(summary, max(0, min(1_200, max_chars // 10)))}"
     humans.reverse()  # Prefer recent messages within each priority.

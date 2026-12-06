@@ -13,13 +13,15 @@ from pydantic import BaseModel
 from mindroom.agent_loop.helper import complete_prompt
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST, EndRun, LoopHooks, SendRequest, run_model_loop
 from mindroom.agent_loop.output_limit import OutputLimitPolicy
+from mindroom.agent_loop.prompt import join_sections
 from mindroom.agent_loop.spec import RunContext, UnstoredSession
+from mindroom.agent_loop.structured import output_format_prompt
 from mindroom.agent_loop.tools import PreparedTools
 from mindroom.ai_policy import with_agent_ai_policy_scope
 from mindroom.custom_tools.skill_manage import SkillManageTools
 from mindroom.helper_usage import HelperUsageOwner, record_helper_usage
 from mindroom.llm.messages import Message
-from mindroom.llm.provider import RequestOverrides
+from mindroom.llm.provider import ModelRequest, RequestOverrides
 from mindroom.llm.runs import RunRecord
 from mindroom.llm.usage import RunMetrics
 from mindroom.logging_config import get_logger
@@ -35,12 +37,13 @@ from mindroom.tool_system.toolkits import adapt_toolkit
 from mindroom.turn_model import ModelScope, resolve_turn_model
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from pathlib import Path
 
     from mindroom.agent_loop.model_loop import LoopState, RequestDecision
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.llm.provider import ModelProvider
+    from mindroom.llm.provider import ModelProvider, ToolSpec
     from mindroom.skill_learning.tools import ReviewProgress, SkillCatalog
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
@@ -99,13 +102,75 @@ def _review_tools(
     )
 
 
+def _input_limit(config: Config, model_name: str, max_input_tokens: int) -> int:
+    window = config.models[model_name].context_window
+    return max_input_tokens if window is None else min(max_input_tokens, int(window * 0.75))
+
+
+def _fit_evidence(
+    model: ModelProvider,
+    limit: int,
+    system: str,
+    *,
+    tools: tuple[ToolSpec, ...] = (),
+    output_schema: type[BaseModel] | None = None,
+    sections: Sequence[tuple[str, str]],
+) -> str | None:
+    """Spend the request budget on redacted sections in priority order, including the prompt and schema overhead."""
+    system_messages = (Message(role="system", content=system),) if system else ()
+
+    def fits(text: str) -> bool:
+        request = ModelRequest(
+            messages=(*system_messages, Message(role="user", content=text)),
+            tools=tools,
+            output_schema=output_schema,
+        )
+        return model.request_tokens(request) <= limit
+
+    def fit_prefix(text: str, best: str, *, before: str = "", after: str = "") -> str:
+        low, high = 1, len(text) - 1
+        while low <= high:
+            size = (low + high) // 2
+            prefix = text[:size]
+            # Prefer a complete line near the cut; a code-point slice keeps longer lines valid UTF-8.
+            newline = prefix.rfind("\n", max(0, size - 160))
+            if newline > 0:
+                prefix = prefix[:newline]
+            candidate = f"{before}{prefix.rstrip()}\n… [truncated]{after}"
+            if fits(candidate):
+                best = candidate
+                low = size + 1
+            else:
+                high = size - 1
+        return best
+
+    rendered = [f"{title}:\n{text or '(none)'}" for title, text in sections]
+    full = "\n\n".join(rendered)
+    if fits(full):
+        return full
+    for index in reversed(range(len(sections))):
+        title, text = sections[index]
+        rendered[index] = f"{title}:\n(omitted: input budget)"
+        omitted = "\n\n".join(rendered)
+        if fits(omitted):
+            before = "\n\n".join((*rendered[:index], f"{title}:\n"))
+            after = "".join(f"\n\n{section}" for section in rendered[index + 1 :])
+            return fit_prefix(text, omitted, before=before, after=after)
+    # In a particularly tight window, even the omission labels may not fit. Spend that space on the digest instead.
+    transcript = sections[0][1]
+    if fits(transcript):
+        return transcript
+    return (fit_prefix(transcript, "") or None) if fits("") else None
+
+
 async def _triage(
     config: Config,
     runtime_paths: RuntimePaths,
     model_name: str,
     identity: ToolExecutionIdentity | None,
     owner: HelperUsageOwner,
-    evidence: str,
+    limit: int,
+    sections: Sequence[tuple[str, str]],
 ) -> _TriageDecision | None:
     try:
         model = provider_registry.build_model_provider(
@@ -115,10 +180,16 @@ async def _triage(
             execution_identity=identity,
             purpose="memory",
         )
+        prompt = config.get_prompt("SKILL_TRIAGE_PROMPT")
+        system = join_sections((prompt, output_format_prompt(model.capabilities, _TriageDecision)))
+        evidence = _fit_evidence(model, limit, system, output_schema=_TriageDecision, sections=sections)
+        if evidence is None:
+            logger.info("Skill review triage prompt exceeds its input budget", budget_tokens=limit)
+            return None
         result = await complete_prompt(
             model,
             evidence,
-            instructions=(config.get_prompt("SKILL_TRIAGE_PROMPT"),),
+            instructions=(prompt,),
             schema=_TriageDecision,
             overrides=RequestOverrides(wait_for_connectivity=False),
         )
@@ -194,23 +265,34 @@ async def review_conversation(
         f"- {entry.name} ({entry.owner}): {entry.description}"
         for entry in sorted(catalog.entries.values(), key=lambda item: item.name)
     )
-    evidence = (
-        f"Session digest:\n{transcript}\n\nStanding context index:\n{standing or '(none)'}"
-        f"\n\nSkill catalog:\n{redact_sensitive_text(names, max_length=12_000) or '(none)'}"
-    )
+    sections = [
+        ("Session digest", transcript),
+        ("Skill catalog", redact_sensitive_text(names, max_length=12_000)),
+        ("Standing context index", standing),
+    ]
     settings = config.agents[agent_name].skill_learning
     owner = HelperUsageOwner(storage_factory=storage, session_id=session_id)
     if settings.triage_model is not None:
-        hypothesis = await _triage(config, runtime_paths, settings.triage_model, identity, owner, evidence)
+        triage_limit = _input_limit(config, settings.triage_model, settings.max_input_tokens)
+        hypothesis = await _triage(
+            config,
+            runtime_paths,
+            settings.triage_model,
+            identity,
+            owner,
+            triage_limit,
+            sections,
+        )
         if hypothesis is None:
             return
-        evidence += "\n\nUnverified Stage 1 hypothesis:\n" + redact_sensitive_text(
+        proposed = redact_sensitive_text(
             (
                 f"Category: {hypothesis.category}\nTarget: {hypothesis.target_skill or '(none)'}"
                 f"\nEvidence quote: {hypothesis.evidence_quote}\nProposed rule: {hypothesis.proposed_rule}"
             ),
             max_length=1_000,
         )
+        sections.insert(1, ("Unverified Stage 1 hypothesis", proposed))
 
     model_name = _replay_model_name(config, runtime_paths, agent_name, identity)
     model = provider_registry.build_model_provider(
@@ -220,14 +302,16 @@ async def review_conversation(
         execution_identity=identity,
         purpose="memory",
     )
-    limit = settings.max_input_tokens
-    if (window := config.models[model_name].context_window) is not None:
-        limit = min(limit, int(window * 0.75))
+    limit = _input_limit(config, model_name, settings.max_input_tokens)
     tools = SkillTools(skills_root, dict(catalog.entries), catalog.reserved_names, progress, configured=catalog.skills)
-    messages = [
-        Message(role="system", content=config.get_prompt("SKILL_REVIEW_PROMPT")),
-        Message(role="user", content=evidence),
-    ]
+    prepared_tools = _review_tools(config, runtime_paths, agent_name, tools, catalog)
+    system = config.get_prompt("SKILL_REVIEW_PROMPT")
+    evidence = _fit_evidence(model, limit, system, tools=prepared_tools.specs(), sections=sections)
+    if evidence is None:
+        logger.info("Skill review editor prompt exceeds its input budget", budget_tokens=limit)
+        return
+    messages = [Message(role="system", content=system)] if system else []
+    messages.append(Message(role="user", content=evidence))
     initial_messages = len(messages)
     metrics = RunMetrics()
     record = RunRecord(
@@ -242,7 +326,7 @@ async def review_conversation(
         async for _ in run_model_loop(
             model,
             messages,
-            _review_tools(config, runtime_paths, agent_name, tools, catalog),
+            prepared_tools,
             record=record,
             run=RunContext(run_id=record.run_id, session=UnstoredSession(session_id)),
             hooks=_review_hooks(config, model, model_name, metrics, limit),
