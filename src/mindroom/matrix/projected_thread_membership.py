@@ -111,7 +111,7 @@ async def resolve_thread_root_event_id(
     event_id: str,
     *,
     allow_standalone_root: bool = False,
-    allows_event: Callable[[str], Awaitable[bool]] | None = None,
+    read_event_info: Callable[[str], Awaitable[EventInfo | None]] | None = None,
 ) -> str | None:
     """Resolve one event ID into a canonical thread root when thread membership can prove one."""
     normalized_event_id = event_id.strip()
@@ -119,19 +119,21 @@ async def resolve_thread_root_event_id(
         return None
 
     async def fetch_event_info(lookup_room_id: str, lookup_event_id: str) -> EventInfo | None:
-        if allows_event is not None and not await allows_event(lookup_event_id):
-            return None
+        if read_event_info is not None:
+            return await read_event_info(lookup_event_id)
         return await _degradable_event_info(relations, lookup_room_id, lookup_event_id)
 
     async def lookup_thread_id(lookup_room_id: str, lookup_event_id: str) -> str | None:
         # A journal entry for a visible reply may already have skipped one or more hidden ancestors.
-        return None if allows_event is not None else await relations.strict_thread_id(lookup_room_id, lookup_event_id)
+        return (
+            None if read_event_info is not None else await relations.strict_thread_id(lookup_room_id, lookup_event_id)
+        )
 
     event_info = await fetch_event_info(room_id, normalized_event_id)
     if event_info is None:
         # Local state only. The homeserver was just asked for this exact
         # event and could not answer; asking it again resolves nothing.
-        return None if allows_event is not None else await relations.admitted_thread_id(room_id, normalized_event_id)
+        return None if read_event_info is not None else await relations.admitted_thread_id(room_id, normalized_event_id)
     if allow_standalone_root and event_info.can_be_thread_root and event_info.event_type == "m.room.message":
         return normalized_event_id
 

@@ -592,7 +592,7 @@ async def test_buffered_cursor_is_scoped_to_room_and_account_or_client(user_id: 
     await _assert_invalid_cursor(other, cursor)
     other.room_get_state = AsyncMock()
     with pytest.raises(RoomThreadsPageError, match="Invalid or expired threads page_token"):
-        await reads.get_room_threads_page_with_state(other, _ROOM, limit=1, page_token=cursor, workflow="all")
+        await reads.fetch_room_thread_state(other, _ROOM, page_token=cursor, workflow="all")
     other.room_get_state.assert_not_awaited()
     await _assert_invalid_cursor(client, cursor, "!other:example.org")
     await _assert_invalid_cursor(client, "mr_threads_v1:unknown")

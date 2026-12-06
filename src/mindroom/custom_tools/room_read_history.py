@@ -10,8 +10,10 @@ from typing import TYPE_CHECKING, Any
 import nio
 
 from mindroom.constants import THREAD_SUMMARY_CONTENT_KEY
+from mindroom.logging_config import get_logger
 from mindroom.matrix.conversation_hydration import readable_event
 from mindroom.matrix.conversation_reads import complete_thread_history
+from mindroom.matrix.event_info import EventInfo
 from mindroom.matrix.history_visibility import (
     RoomHistoryState,
     filter_event_ids,
@@ -39,6 +41,7 @@ __all__ = [
 HISTORY_SCOPED_STATE_TYPES = frozenset({THREAD_TAGS_EVENT_TYPE, "io.mindroom.thread.tags"})
 _FULL_HISTORY = frozenset({"shared", "world_readable"})
 _MAX_SUMMARY_FORK_DEPTH = 8
+logger = get_logger(__name__)
 
 
 def _history_scoped_thread_id(event: Mapping[str, Any]) -> str | None:
@@ -114,7 +117,7 @@ class RoomReadHistoryWindow:
     _cutoffs: tuple[int | None, int | None] | None = None
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     _event_allowed: dict[str, bool] = field(default_factory=dict)
-    _readable_event_allowed: dict[str, bool] = field(default_factory=dict)
+    _readable_event_infos: dict[str, EventInfo | None] = field(default_factory=dict)
     _thread_allowed: dict[str, bool] = field(default_factory=dict)
 
     @property
@@ -190,16 +193,17 @@ class RoomReadHistoryWindow:
         timestamp = await read_event_timestamp(self._context.client, self._room_id, event_id)
         return await self.allows_timestamp(timestamp)
 
-    async def allows_readable_event(self, event_id: str) -> bool:
-        """Authorize the event and its source history before following its relations."""
-        if self._state is None or self.is_unrestricted:
-            return self.is_unrestricted
-        if event_id not in self._readable_event_allowed:
+    async def readable_event_info(self, event_id: str) -> EventInfo | None:
+        """Return relations only after authorizing the event and its source history."""
+        if self._state is None:
+            return None
+        if event_id not in self._readable_event_infos:
             source = await self._read_readable_event_source(event_id, allow_redacted=True)
             if source is not None and event_id not in self._event_allowed:
                 self._event_allowed[event_id] = await self.allows_timestamp(source.get("origin_server_ts"))
-            self._readable_event_allowed[event_id] = source is not None and await self.allows_raw_event(source)
-        return self._readable_event_allowed[event_id]
+            info = EventInfo.from_event(source) if source is not None and await self.allows_raw_event(source) else None
+            self._readable_event_infos[event_id] = info
+        return self._readable_event_infos[event_id]
 
     async def allows_raw_event(self, event: object) -> bool:
         """Verify a raw event and the history it depends on."""
@@ -417,6 +421,7 @@ async def read_room_history_window(
         if not is_valid_history_timestamp(timestamp):
             return RoomReadHistoryWindow(context, room_id, None, None)
     except Exception:
+        logger.warning("Failed to resolve room read history window", room_id=room_id, exc_info=True)
         return RoomReadHistoryWindow(context, room_id, None, None)
     return RoomReadHistoryWindow(context, room_id, state, timestamp)
 
@@ -426,14 +431,14 @@ async def read_history_scoped_state_content(
     room_id: str,
     event_type: str,
     state_key: str,
-) -> dict[str, Any] | None:
+) -> dict[str, Any] | nio.RoomGetStateError | Exception | None:
     """Read one history-scoped state event; the content-only endpoint cannot prove its timestamp."""
     try:
         response = await context.client.room_get_state(room_id)
-    except Exception:
-        return None
+    except Exception as exc:
+        return exc
     if not isinstance(response, nio.RoomGetStateResponse):
-        return None
+        return response
     window = await read_room_history_window(context, room_id, state_events=response.events)
     for event in response.events:
         if (

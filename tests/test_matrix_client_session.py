@@ -82,6 +82,30 @@ def test_malformed_history_visibility_fails_the_room_state_read(timestamp: objec
     assert result.room_id == "!room:localhost"
 
 
+@pytest.mark.parametrize(
+    ("event_type", "content"),
+    [("m.room.create", {"predecessor": []}), ("m.room.tombstone", {"replacement_room": 3}), (None, None)],
+)
+def test_room_state_decoder_rejects_unusable_upgrade_state(event_type: str | None, content: object) -> None:
+    """An unknown list entry or a malformed upgrade marker must never be silently removed."""
+    source = {
+        "type": "org.example.state",
+        "state_key": "custom",
+        "sender": "@admin:localhost",
+        "event_id": "$custom",
+        "origin_server_ts": 1,
+        "content": {"custom": [1, 2]},
+    }
+    result = client_session._RoomStateResponse.from_dict([source], "!room:localhost")
+    assert isinstance(result, nio.RoomGetStateResponse)
+    assert result.events == [source]
+    invalid = None if event_type is None else {**source, "type": event_type, "state_key": "", "content": content}
+    assert isinstance(
+        client_session._RoomStateResponse.from_dict([source, invalid], "!room:localhost"),
+        nio.RoomGetStateError,
+    )
+
+
 def _runtime_paths(tmp_path: Path) -> RuntimePaths:
     return RuntimePaths(
         config_path=tmp_path / "config.yaml",

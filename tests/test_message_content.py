@@ -1108,6 +1108,7 @@ class TestResolvedMessageExtraction:
             config=config,
             runtime_paths=runtime_paths,
             trusted_sender_ids=trusted_sender_ids,
+            allows_timestamp=None,
         )
         mock_resolve.assert_awaited_once_with(
             event.source,

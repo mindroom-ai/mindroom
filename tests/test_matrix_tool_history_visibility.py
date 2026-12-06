@@ -21,7 +21,9 @@ from mindroom.custom_tools.matrix_room import MatrixRoomTools
 from mindroom.custom_tools.room_read_history import read_room_history_window
 from mindroom.custom_tools.thread_summary import ThreadSummaryTools
 from mindroom.custom_tools.thread_tags import ThreadTagsTools
+from mindroom.matrix.client_session import _RoomStateResponse
 from mindroom.matrix.history_visibility import RoomHistoryState, read_event_timestamp
+from mindroom.matrix.room_thread_pages import MAX_FILTERED_THREADS_PAGES
 from mindroom.thread_tags import THREAD_TAGS_EVENT_TYPE
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from tests.conftest import make_relation_lookup, make_visible_message, serve_conversation_reader
@@ -53,11 +55,38 @@ def _member(user: str, ts: object, *, membership: str = "join", replaces: str | 
 
 def _visibility(visibility: str, ts: object = 10) -> dict[str, object]:
     return {
-        "type": "m.room.history_visibility",
+        **_raw_event(event_id="$visibility", event_type="m.room.history_visibility"),
         "state_key": "",
         "origin_server_ts": ts,
         "content": {"history_visibility": visibility},
     }
+
+
+def _joined_state(room_id: str, *events: dict[str, Any]) -> nio.RoomGetStateResponse:
+    """Serve the common join boundary with optional tag or mode state."""
+    return nio.RoomGetStateResponse([_CREATE, _visibility("joined"), _member(_USER, 30), *events], room_id)
+
+
+@pytest.mark.parametrize("bad_fields", [{"state_key": None}, {"content": []}, {"content": {"membership": "invalid"}}])
+async def test_decoder_rejects_malformed_members_before_unattended_history_reads(bad_fields: dict[str, object]) -> None:
+    """An undecodable human join must not give an unattended tool the earlier bot cutoff."""
+    ctx = _make_context()
+    ctx = replace(ctx, requester_id=ctx.client.user_id)
+    base = [_visibility("joined"), _member(ctx.client.user_id, 20)]
+    human = _member(_USER, 40)
+    valid = _RoomStateResponse.from_dict([*base, human], ctx.room_id)
+    assert isinstance(valid, nio.RoomGetStateResponse)
+    ctx.client.room_get_state.return_value = valid
+    window = await read_room_history_window(ctx, ctx.room_id)
+    assert not await window.allows_timestamp(30)
+    assert await window.allows_timestamp(45)
+
+    malformed = _RoomStateResponse.from_dict([*base, {**human, **bad_fields}], ctx.room_id)
+    ctx.client.room_get_state.return_value = malformed
+    window = await read_room_history_window(ctx, ctx.room_id)
+    assert isinstance(malformed, nio.RoomGetStateError)
+    assert not await window.allows_timestamp(30)
+    assert not await window.allows_timestamp(45)
 
 
 @pytest.mark.parametrize(("visibility", "visible"), [("invited", ["$invited", "$joined"]), ("joined", ["$joined"])])
@@ -256,7 +285,11 @@ async def test_thread_listing_tags_and_summaries_hide_old_history() -> None:
     client.room_send.assert_not_awaited()
 
 
-_CREATE = {"type": "m.room.create", "state_key": "", "content": {}}
+_CREATE = {
+    **_raw_event(event_id="$create", event_type="m.room.create", origin_server_ts=0),
+    "state_key": "",
+    "content": {},
+}
 
 
 @pytest.mark.parametrize("visibility", ["joined", "shared"])
@@ -644,10 +677,7 @@ async def test_thread_summary_notices_require_visibility_of_the_underlying_histo
 async def test_raw_summary_edit_uses_the_original_notices_thread(root_timestamp: int) -> None:
     """A summary edit names its original notice, not the thread whose history it summarizes."""
     ctx = _make_context()
-    ctx.client.room_get_state.return_value = nio.RoomGetStateResponse(
-        [_CREATE, _visibility("joined"), _member(_USER, 30)],
-        ctx.room_id,
-    )
+    ctx.client.room_get_state.return_value = _joined_state(ctx.room_id)
     original = _summary_notice("$title", "Original title", ts=50)
     revised = _summary_notice("$edit", "Revised title", ts=60)
     edit = _raw_event(
@@ -691,24 +721,23 @@ async def test_raw_summary_edit_uses_the_original_notices_thread(root_timestamp:
 
 
 @pytest.mark.parametrize(
-    ("hits", "expected", "has_more"),
+    ("hits", "expected", "cursor", "send_count"),
     [
-        ([20], [], False),
-        ([40, 20], ["$hit-0"], False),
-        ([40, 20, 50], ["$hit-0"], True),
+        ([20], [], None, 1),
+        ([20, 40], ["$hit-1"], None, 2),
+        ([40, 20, 50], ["$hit-0"], "1", 1),
+        ([20] * MAX_FILTERED_THREADS_PAGES + [50], [], str(MAX_FILTERED_THREADS_PAGES), MAX_FILTERED_THREADS_PAGES),
     ],
 )
-async def test_restricted_search_only_returns_cursors_that_lead_to_visible_hits(
+async def test_restricted_search_resumes_after_limit_or_page_budget(
     hits: list[int],
     expected: list[str],
-    has_more: bool,
+    cursor: str | None,
+    send_count: int,
 ) -> None:
-    """Paging ignores hidden-only pages and a returned cursor replays the first unconsumed visible page."""
+    """Stop without extra fetches and resume scanning rather than dropping results behind hidden pages."""
     ctx = _make_context()
-    ctx.client.room_get_state.return_value = nio.RoomGetStateResponse(
-        [_CREATE, _visibility("joined"), _member(_USER, 30)],
-        ctx.room_id,
-    )
+    ctx.client.room_get_state.return_value = _joined_state(ctx.room_id)
 
     async def search(_response_class: type, _method: str, path: str, _body: str) -> _MatrixSearchResponse:
         batches = parse_qs(urlsplit(path).query).get("next_batch", ["0"])
@@ -727,9 +756,9 @@ async def test_restricted_search_only_returns_cursors_that_lead_to_visible_hits(
         result = json.loads(await tool.matrix_api_read("search", search_term="needle", order_by="recent", limit=1))
         assert [hit["event_id"] for hit in result["results"]] == expected
         assert result["count"] == len(expected)
-        assert result["next_batch"] == ("2" if has_more else None)
-        assert ctx.client._send.await_count == len(hits)
-        if has_more:
+        assert result["next_batch"] == cursor
+        assert ctx.client._send.await_count == send_count
+        if cursor is not None:
             followup = json.loads(
                 await tool.matrix_api_read(
                     "search",
@@ -739,7 +768,7 @@ async def test_restricted_search_only_returns_cursors_that_lead_to_visible_hits(
                     next_batch=result["next_batch"],
                 ),
             )
-            assert [hit["event_id"] for hit in followup["results"]] == ["$hit-2"]
+            assert [hit["event_id"] for hit in followup["results"]] == [f"$hit-{len(hits) - 1}"]
             assert followup["next_batch"] is None
 
 
@@ -748,17 +777,12 @@ async def test_single_thread_tags_lookup_does_not_fetch_unrelated_roots(thread_i
     """Resolve the requested event without rechecking its timestamp or fetching unrelated roots."""
     ctx = _make_context()
     ctx = replace(ctx, relations=make_relation_lookup(client=ctx.client, threads={"$target": "$target"}))
-    ctx.client.room_get_state.return_value = nio.RoomGetStateResponse(
-        [
-            _CREATE,
-            _visibility("joined"),
-            _member(_USER, 30),
-            *[
-                {**_thread_tag_state_event(root, "topic"), "origin_server_ts": 40}
-                for root in ("$target", "$other", "$another")
-            ],
-        ],
+    ctx.client.room_get_state.return_value = _joined_state(
         ctx.room_id,
+        *(
+            {**_thread_tag_state_event(root, "topic"), "origin_server_ts": 40}
+            for root in ("$target", "$other", "$another")
+        ),
     )
     root = _raw_event(event_id="$target", origin_server_ts=39)
     reply = _raw_event(
@@ -773,8 +797,8 @@ async def test_single_thread_tags_lookup_does_not_fetch_unrelated_roots(thread_i
     assert result["thread_id"] == "$target"
     assert list(result["tags"]) == ["topic"]
     ctx.client.room_get_state.assert_awaited_once_with(ctx.room_id)
-    # Normalization still fetches relation metadata; a direct root needs no separate timestamp lookup.
-    expected = (thread_id, thread_id, "$target") if thread_id == "$reply" else (thread_id, thread_id)
+    # A reply still needs its root checked; a direct root needs just one point fetch.
+    expected = (thread_id, "$target") if thread_id == "$reply" else (thread_id,)
     assert ctx.client.room_get_event.await_args_list == [call(ctx.room_id, event) for event in expected]
 
 
@@ -827,6 +851,24 @@ async def test_thread_tag_listings_agree_on_redacted_roots(timestamp: int) -> No
         assert room_wide["threads"] == {}
 
 
+async def test_tag_state_transport_failure_is_not_a_missing_event() -> None:
+    """A failed full-state read reports its transport error, not found=False."""
+    ctx = _make_context()
+    ctx.client.room_get_state.side_effect = TimeoutError("state read timed out")
+    with tool_runtime_context(ctx):
+        result = json.loads(await MatrixApiTools().matrix_api_read("get_state", event_type=THREAD_TAGS_EVENT_TYPE))
+        room_result = json.loads(
+            await MatrixRoomTools().matrix_room("state", event_type=THREAD_TAGS_EVENT_TYPE, state_key=""),
+        )
+    assert result["status"] == "error"
+    assert result["message"] == "Failed to fetch Matrix state event."
+    assert result["response"] == "TimeoutError: state read timed out"
+    assert "found" not in result
+    assert room_result["status"] == "error"
+    assert room_result["message"] == "Failed to fetch state event."
+    assert "response" not in room_result
+
+
 async def test_readable_event_populates_window_timestamp_cache() -> None:
     """Checking a target's content also proves its timestamp within the same window."""
     ctx = _make_context()
@@ -835,7 +877,7 @@ async def test_readable_event_populates_window_timestamp_cache() -> None:
     )
     window = await read_room_history_window(ctx, ctx.room_id, state_events=[_visibility("joined"), _member(_USER, 30)])
 
-    assert await window.allows_readable_event("$visible")
+    assert await window.readable_event_info("$visible") is not None
     assert await window.allows_event("$visible")
     ctx.client.room_get_event.assert_awaited_once_with(ctx.room_id, "$visible")
 
@@ -1300,10 +1342,7 @@ async def test_thread_targets_do_not_resolve_hidden_replies() -> None:
         threads=dict.fromkeys(("$old_root", "$pre_join_reply", "$post_join_plain"), "$old_root"),
     )
     client = ctx.client
-    client.room_get_state.return_value = nio.RoomGetStateResponse(
-        [_CREATE, _visibility("joined"), _member(_USER, 30)],
-        ctx.room_id,
-    )
+    client.room_get_state.return_value = _joined_state(ctx.room_id)
     relation = {"rel_type": "m.thread", "event_id": "$old_root"}
     content = {"msgtype": "m.text", "body": "Reply", "m.relates_to": relation}
     timestamps = {"$old_root": 10, "$pre_join_reply": 20, "$post_join_reply": 40}
@@ -1391,10 +1430,7 @@ async def test_redaction_dry_run_cannot_distinguish_hidden_from_missing_targets(
     """Pre-join events and later state, edits and titles derived from them look absent."""
     ctx = _make_context()
     client = ctx.client
-    client.room_get_state.return_value = nio.RoomGetStateResponse(
-        [_CREATE, _visibility("joined"), _member(_USER, 30)],
-        ctx.room_id,
-    )
+    client.room_get_state.return_value = _joined_state(ctx.room_id)
     title = _summary_notice("$title", "Derived title", ts=45)
     tagged = _thread_tag_state_event("$old", "topic")
     events = {

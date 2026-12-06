@@ -194,12 +194,12 @@ class MatrixRoomTools(Toolkit):
         if event_type in HISTORY_SCOPED_STATE_TYPES:
             content = await read_history_scoped_state_content(context, room_id, event_type, state_key)
             return self._payload(
-                "ok" if content is not None else "error",
+                "ok" if isinstance(content, dict) else "error",
                 action="state",
                 room_id=room_id,
                 event_type=event_type,
                 state_key=state_key,
-                **({"content": content} if content is not None else {"message": "Failed to fetch state event."}),
+                **({"content": content} if isinstance(content, dict) else {"message": "Failed to fetch state event."}),
             )
         try:
             response = await context.client.room_get_state_event(

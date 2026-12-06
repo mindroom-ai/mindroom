@@ -867,6 +867,24 @@ class MatrixApiTools(Toolkit):
             response=response,
         )
 
+    async def _get_history_scoped_state(
+        self,
+        context: ToolRuntimeContext,
+        room_id: str,
+        event_type: str,
+        state_key: str,
+    ) -> str:
+        content = await read_history_scoped_state_content(context, room_id, event_type, state_key)
+        fields = {"action": "get_state", "room_id": room_id, "event_type": event_type, "state_key": state_key}
+        if content is not None and not isinstance(content, dict):
+            return self._error_payload(**fields, message="Failed to fetch Matrix state event.", response=content)
+        return self._payload(
+            "ok",
+            **fields,
+            found=content is not None,
+            **({"content": content} if content is not None else {}),
+        )
+
     async def _get_state(
         self,
         context: ToolRuntimeContext,
@@ -889,20 +907,11 @@ class MatrixApiTools(Toolkit):
 
         assert normalized_event_type is not None
         if normalized_event_type in HISTORY_SCOPED_STATE_TYPES:
-            content = await read_history_scoped_state_content(
+            return await self._get_history_scoped_state(
                 context,
                 room_id,
                 normalized_event_type,
                 resolved_state_key,
-            )
-            return self._payload(
-                "ok",
-                action="get_state",
-                room_id=room_id,
-                event_type=normalized_event_type,
-                state_key=resolved_state_key,
-                found=content is not None,
-                **({"content": content} if content is not None else {}),
             )
 
         try:
@@ -1418,24 +1427,23 @@ class MatrixApiTools(Toolkit):
                     next_batch=response.next_batch,
                     results=page_visible[:requested_limit],
                 )
-            if retry_ranked:
-                seen_foreign_rooms.update(
-                    foreign
-                    for hit in response.results
-                    if isinstance(event := hit.get("result"), dict)
-                    and isinstance(foreign := event.get("room_id"), str)
-                    and foreign != room_id
-                )
+            seen_foreign_rooms.update(
+                foreign
+                for hit in (response.results if retry_ranked else ())
+                if isinstance(event := hit.get("result"), dict)
+                and isinstance(foreign := event.get("room_id"), str)
+                and foreign != room_id
+            )
             if page_visible and visible_results and len(visible_results) + len(page_visible) > requested_limit:
                 # Replay this whole visible page on the next call instead of losing its overflow.
                 out_next_batch = current_batch
                 break
             visible_results.extend(page_visible[:requested_limit])
             current_batch = response.next_batch.strip() if response.next_batch is not None else None
+            if len(visible_results) >= requested_limit or page + 1 == MAX_FILTERED_THREADS_PAGES:
+                out_next_batch = current_batch if current_batch and current_batch not in seen_batches else None
+                break
             if not current_batch or current_batch in seen_batches:
-                can_replay = (
-                    retry_ranked and len(visible_results) < requested_limit and page + 1 < MAX_FILTERED_THREADS_PAGES
-                )
                 replay_limit = (
                     _prepare_ranked_search_replay(
                         filter_payload,
@@ -1444,7 +1452,7 @@ class MatrixApiTools(Toolkit):
                         seen_foreign_rooms=seen_foreign_rooms,
                         excluded_rooms=excluded_rooms,
                     )
-                    if can_replay
+                    if retry_ranked
                     else None
                 )
                 if replay_limit is None:

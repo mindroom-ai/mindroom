@@ -36,7 +36,7 @@ from mindroom.matrix.room_thread_pages import (
 from mindroom.matrix.room_thread_reads import (
     fetch_room_thread_state,
     get_filtered_room_threads_page,
-    get_room_threads_page_with_state,
+    get_room_threads_listing,
     recent_thread_reply_sources,
 )
 from mindroom.requester_identity import equivalent_requester_ids
@@ -422,19 +422,19 @@ async def _read_thread_page(
         state = await fetch_room_thread_state(client, room_id, workflow=workflow, page_token=page_token)
         window = await read_room_history_window(context, room_id, state_events=state.events)
         scan = None if identities is None else await _workflow_snapshot(context, room_id, state, identities, window)
+        standalone = room_thread_mode_from_state_events(state.events) != "room"
         if workflow_filter is None and window.is_unrestricted:
-            roots, next_token, has_more, _ = await get_room_threads_page_with_state(
+            roots, next_token, has_more = await get_room_threads_listing(
                 client,
                 room_id,
                 limit=limit,
                 page_token=page_token,
                 workflow=workflow,
                 paginate=paginate,
-                state=state,
+                include_standalone_roots=standalone,
             )
             rows = await _thread_rows(client, room_id, roots, scan, window)
             return _RoomThreads(rows, has_more, next_token, snapshot=scan, window=window)
-        standalone = room_thread_mode_from_state_events(state.events) != "room"
 
     async def accept(events: Sequence[ThreadRootEvent]) -> set[str]:
         valid = [

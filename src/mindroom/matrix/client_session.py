@@ -26,6 +26,7 @@ from mindroom.constants import (
 from mindroom.failure_text import failure_text
 from mindroom.logging_config import get_logger
 from mindroom.matrix.encrypted_event_metadata import encryption_visible_metadata
+from mindroom.matrix_identifiers import is_concrete_matrix_user_id
 from mindroom.startup_errors import PermanentStartupError
 from mindroom.tls_trust import verifying_ssl_context
 
@@ -73,6 +74,7 @@ class _AsyncRequestHeaders(Protocol):
 
 
 _STATE_EVENT_STRING_FIELDS = ("type", "state_key", "sender", "event_id")
+_HISTORY_STATE_TYPES = {"m.room.member", "m.room.create", "m.room.tombstone", "m.room.history_visibility"}
 
 
 def _is_state_event(event: object) -> bool:
@@ -86,12 +88,43 @@ def _is_state_event(event: object) -> bool:
     return isinstance(timestamp, int) and not isinstance(timestamp, bool)
 
 
+def _valid_history_state(event: dict[str, Any]) -> bool:
+    """Check state that cannot be omitted without changing the requester's history boundary."""
+    content = event.get("content")
+    if (
+        not _is_state_event(event)
+        or not isinstance(content, dict)
+        or (event["type"] != "m.room.member" and event["state_key"] != "")
+    ):
+        return False
+    if event["type"] == "m.room.member":
+        return is_concrete_matrix_user_id(event["state_key"]) and content.get("membership") in (
+            "join",
+            "invite",
+            "leave",
+            "ban",
+            "knock",
+        )
+    match event["type"]:
+        case "m.room.create" if "predecessor" in content:
+            predecessor = content["predecessor"]
+            return isinstance(predecessor, dict) and all(
+                isinstance(predecessor.get(key), str) and predecessor[key] for key in ("room_id", "event_id")
+            )
+        case "m.room.tombstone":
+            return isinstance(replacement := content.get("replacement_room"), str) and bool(replacement)
+        case "m.room.history_visibility":
+            return content.get("history_visibility") in ("joined", "invited", "shared", "world_readable")
+        case _:
+            return True
+
+
 class _RoomStateResponse(nio.RoomGetStateResponse):
     """Room state checked field by field instead of by nio's JSON schema validation.
 
     nio validates every event with jsonschema on the event loop, hundreds of milliseconds per read of a room with
     thousands of state events. A body that is not a list answers with nio's error response, and an entry without the
-    required fields is dropped, unless it is the history policy, which must fail closed.
+    required fields is dropped only if its type is known to be unrelated to history authorization.
     """
 
     @classmethod
@@ -101,14 +134,14 @@ class _RoomStateResponse(nio.RoomGetStateResponse):
             return cls.create_error(parsed_dict, room_id)
         events = []
         for event in parsed_dict:
-            if _is_state_event(event):
+            if not isinstance(event, dict) or not isinstance(event_type := event.get("type"), str):
+                return nio.RoomGetStateError("Malformed room state entry.", room_id=room_id)
+            if event_type in _HISTORY_STATE_TYPES:
+                if not _valid_history_state(event):
+                    return nio.RoomGetStateError(f"Malformed {event_type} state entry.", room_id=room_id)
                 events.append(event)
-            elif (
-                isinstance(event, dict)
-                and event.get("type") == "m.room.history_visibility"
-                and event.get("state_key") == ""
-            ):
-                return cls.create_error(parsed_dict, room_id)
+            elif _is_state_event(event):
+                events.append(event)
         return cls(events, room_id)
 
 

@@ -699,7 +699,7 @@ async def test_members_read_refused_for_a_membership_change_is_read_again() -> N
 
 # --- threads ---
 
-_MOCK_TARGET = "mindroom.matrix.room_thread_reads.get_room_threads_page"
+_MOCK_TARGET = "mindroom.custom_tools.matrix_room_threads.get_room_threads_listing"
 
 
 def _thread_event(
@@ -769,14 +769,14 @@ def _make_bundled_replacement(
 
 @pytest.mark.asyncio
 async def test_threads_happy_path() -> None:
-    """Threads should return thread roots via get_room_threads_page."""
+    """Threads should return thread roots via get_room_threads_listing."""
     tool = MatrixRoomTools()
     ctx = _make_context()
 
     e1 = _thread_event("$thread1", "@alice:localhost", "Thread root message", 1000, reply_count=5)
     e2 = _thread_event("$thread2", "@bob:localhost", "Another thread", 2000, reply_count=2)
 
-    with tool_runtime_context(ctx), patch(_MOCK_TARGET, return_value=([e1, e2], None)) as mock:
+    with tool_runtime_context(ctx), patch(_MOCK_TARGET, return_value=([e1, e2], None, False)) as mock:
         payload = json.loads(await tool.matrix_room(action="threads"))
 
     mock.assert_awaited_once()
@@ -830,7 +830,7 @@ async def test_threads_precompute_trusted_sender_ids_once_for_previews() -> None
 
     with (
         tool_runtime_context(ctx),
-        patch(_MOCK_TARGET, return_value=(events, None)),
+        patch(_MOCK_TARGET, return_value=(events, None, False)),
         patch(
             "mindroom.custom_tools.matrix_room_threads.trusted_visible_sender_ids",
             return_value=trusted_sender_ids,
@@ -872,7 +872,7 @@ async def test_threads_preview_prefers_bundled_replacement_body(
         },
     }
 
-    with tool_runtime_context(ctx), patch(_MOCK_TARGET, return_value=([event], None)):
+    with tool_runtime_context(ctx), patch(_MOCK_TARGET, return_value=([event], None, False)):
         payload = json.loads(await tool.matrix_room(action="threads"))
 
     assert payload["status"] == "ok"
@@ -899,7 +899,7 @@ async def test_threads_preview_prefers_trusted_canonical_body_from_bundled_repla
         },
     }
 
-    with tool_runtime_context(ctx), patch(_MOCK_TARGET, return_value=([event], None)):
+    with tool_runtime_context(ctx), patch(_MOCK_TARGET, return_value=([event], None, False)):
         payload = json.loads(await tool.matrix_room(action="threads"))
 
     assert payload["status"] == "ok"
@@ -931,7 +931,7 @@ async def test_threads_preview_prefers_nested_bundled_replacement_over_wrapper_p
         },
     }
 
-    with tool_runtime_context(ctx), patch(_MOCK_TARGET, return_value=([event], None)):
+    with tool_runtime_context(ctx), patch(_MOCK_TARGET, return_value=([event], None, False)):
         payload = json.loads(await tool.matrix_room(action="threads"))
 
     assert payload["status"] == "ok"
@@ -952,7 +952,7 @@ async def test_threads_preview_prefers_trusted_visible_body_without_bundled_repl
     )
     event.source["content"]["io.mindroom.visible_body"] = "Final root message"
 
-    with tool_runtime_context(ctx), patch(_MOCK_TARGET, return_value=([event], None)):
+    with tool_runtime_context(ctx), patch(_MOCK_TARGET, return_value=([event], None, False)):
         payload = json.loads(await tool.matrix_room(action="threads"))
 
     assert payload["status"] == "ok"
@@ -997,7 +997,7 @@ async def test_threads_preview_resolves_large_file_root_through_canonical_visibl
         },
     )
 
-    with tool_runtime_context(ctx), patch(_MOCK_TARGET, return_value=([event], None)):
+    with tool_runtime_context(ctx), patch(_MOCK_TARGET, return_value=([event], None, False)):
         payload = json.loads(await tool.matrix_room(action="threads"))
 
     assert payload["status"] == "ok"
@@ -1022,7 +1022,7 @@ async def test_threads_preview_preserves_empty_bundled_replacement_body() -> Non
         },
     }
 
-    with tool_runtime_context(ctx), patch(_MOCK_TARGET, return_value=([event], None)):
+    with tool_runtime_context(ctx), patch(_MOCK_TARGET, return_value=([event], None, False)):
         payload = json.loads(await tool.matrix_room(action="threads"))
 
     assert payload["status"] == "ok"
@@ -1037,7 +1037,7 @@ async def test_threads_respects_limit() -> None:
 
     events = [_thread_event(f"$t{i}", body=f"Thread {i}", ts=i * 1000) for i in range(3)]
 
-    with tool_runtime_context(ctx), patch(_MOCK_TARGET, return_value=(events, _NEXT_BATCH_PAGE_TOKEN)) as mock:
+    with tool_runtime_context(ctx), patch(_MOCK_TARGET, return_value=(events, _NEXT_BATCH_PAGE_TOKEN, True)) as mock:
         payload = json.loads(await tool.matrix_room(action="threads", limit=3))
 
     mock.assert_awaited_once_with(
@@ -1046,6 +1046,7 @@ async def test_threads_respects_limit() -> None:
         limit=3,
         page_token=None,
         include_standalone_roots=True,
+        paginate=True,
         workflow=None,
     )
     assert payload["status"] == "ok"
@@ -1066,7 +1067,7 @@ async def test_threads_encrypted_event_preview() -> None:
     encrypted_event.server_timestamp = 1000
     encrypted_event.source = {}
 
-    with tool_runtime_context(ctx), patch(_MOCK_TARGET, return_value=([encrypted_event], None)):
+    with tool_runtime_context(ctx), patch(_MOCK_TARGET, return_value=([encrypted_event], None, False)):
         payload = json.loads(await tool.matrix_room(action="threads"))
 
     assert payload["threads"][0]["body_preview"] == "[encrypted]"
@@ -1091,7 +1092,7 @@ async def test_threads_malformed_thread_metadata_falls_back_to_zero_reply_count(
     event = _thread_event("$thread1", body="Thread root")
     event.source["unsigned"] = unsigned
 
-    with tool_runtime_context(ctx), patch(_MOCK_TARGET, return_value=([event], None)):
+    with tool_runtime_context(ctx), patch(_MOCK_TARGET, return_value=([event], None, False)):
         payload = json.loads(await tool.matrix_room(action="threads"))
 
     assert payload["status"] == "ok"
@@ -1113,11 +1114,11 @@ async def test_threads_page_token_is_forwarded_stripped(
     page_token: str | None,
     expected_page_token: str | None,
 ) -> None:
-    """page_token reaches get_room_threads_page stripped; an omitted or blank one starts from the first page."""
+    """page_token reaches get_room_threads_listing stripped; an omitted or blank one starts from the first page."""
     tool = MatrixRoomTools()
     ctx = _make_context()
 
-    with tool_runtime_context(ctx), patch(_MOCK_TARGET, return_value=([], None)) as mock:
+    with tool_runtime_context(ctx), patch(_MOCK_TARGET, return_value=([], None, False)) as mock:
         payload = json.loads(await tool.matrix_room(action="threads", page_token=page_token))
 
     mock.assert_awaited_once_with(
@@ -1126,6 +1127,7 @@ async def test_threads_page_token_is_forwarded_stripped(
         limit=20,
         page_token=expected_page_token,
         include_standalone_roots=True,
+        paginate=True,
         workflow=None,
     )
     assert payload["status"] == "ok"
@@ -1137,7 +1139,7 @@ async def test_threads_empty_room() -> None:
     tool = MatrixRoomTools()
     ctx = _make_context()
 
-    with tool_runtime_context(ctx), patch(_MOCK_TARGET, return_value=([], None)):
+    with tool_runtime_context(ctx), patch(_MOCK_TARGET, return_value=([], None, False)):
         payload = json.loads(await tool.matrix_room(action="threads"))
 
     assert payload["status"] == "ok"
@@ -1189,11 +1191,11 @@ async def test_threads_error_with_retry() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("limit", "expected_limit"), [(None, 20), (0, 1), (999, 50)])
 async def test_threads_limit_clamping_end_to_end(limit: int | None, expected_limit: int) -> None:
-    """The thread limit defaults to 20 and is clamped to [1, 50] before reaching get_room_threads_page."""
+    """The thread limit defaults to 20 and is clamped to [1, 50] before reaching get_room_threads_listing."""
     tool = MatrixRoomTools()
     ctx = _make_context()
 
-    with tool_runtime_context(ctx), patch(_MOCK_TARGET, return_value=([], None)) as mock:
+    with tool_runtime_context(ctx), patch(_MOCK_TARGET, return_value=([], None, False)) as mock:
         await tool.matrix_room(action="threads", limit=limit)
 
     mock.assert_awaited_once_with(
@@ -1202,6 +1204,7 @@ async def test_threads_limit_clamping_end_to_end(limit: int | None, expected_lim
         limit=expected_limit,
         page_token=None,
         include_standalone_roots=True,
+        paginate=True,
         workflow=None,
     )
 
@@ -1537,8 +1540,8 @@ async def test_threads_includes_latest_activity_ts() -> None:
 
     with (
         patch(
-            "mindroom.matrix.room_thread_reads.get_room_threads_page",
-            new=AsyncMock(return_value=([thread_root], None)),
+            _MOCK_TARGET,
+            new=AsyncMock(return_value=([thread_root], None, False)),
         ),
         patch(
             "mindroom.custom_tools.matrix_room_threads.thread_root_body_preview",
@@ -1606,8 +1609,8 @@ async def test_threads_resolves_large_bundled_replacement_through_canonical_visi
 
     with (
         patch(
-            "mindroom.matrix.room_thread_reads.get_room_threads_page",
-            new=AsyncMock(return_value=([thread_root], None)),
+            _MOCK_TARGET,
+            new=AsyncMock(return_value=([thread_root], None, False)),
         ),
         tool_runtime_context(ctx),
     ):
@@ -1641,8 +1644,8 @@ async def test_threads_skips_malformed_roots() -> None:
 
     with (
         patch(
-            "mindroom.matrix.room_thread_reads.get_room_threads_page",
-            new=AsyncMock(return_value=([MalformedThreadRoot(), thread_root], None)),
+            _MOCK_TARGET,
+            new=AsyncMock(return_value=([MalformedThreadRoot(), thread_root], None, False)),
         ),
         patch(
             "mindroom.custom_tools.matrix_room_threads.thread_root_body_preview",
@@ -1777,7 +1780,7 @@ async def test_threads_show_current_summary_and_pin_state(
     ]
     serve_conversation_reader(ctx.conversation_reader, history, room_id="!room:localhost", thread_id="$thread1")
 
-    with tool_runtime_context(ctx), patch(_MOCK_TARGET, return_value=([_thread_event("$thread1")], None)):
+    with tool_runtime_context(ctx), patch(_MOCK_TARGET, return_value=([_thread_event("$thread1")], None, False)):
         payload = json.loads(await tool.matrix_room(action="threads", include_summaries=True))
 
     assert payload["status"] == "ok"
@@ -1804,7 +1807,7 @@ async def test_threads_omit_summary_when_thread_history_is_incomplete(failure: s
     else:
         ctx.conversation_reader.read_strict.side_effect = RuntimeError("history unavailable")
 
-    with tool_runtime_context(ctx), patch(_MOCK_TARGET, return_value=([_thread_event("$thread1")], None)):
+    with tool_runtime_context(ctx), patch(_MOCK_TARGET, return_value=([_thread_event("$thread1")], None, False)):
         payload = json.loads(await tool.matrix_room(action="threads", include_summaries=True))
 
     assert payload["status"] == "ok"
@@ -1845,7 +1848,7 @@ async def test_threads_show_title_pinned_by_a_person(tmp_path: Path) -> None:
     tool = MatrixRoomTools()
     ctx = _human_pin_context(tmp_path, sender="@owner:example.com", room_cached=True)
 
-    with tool_runtime_context(ctx), patch(_MOCK_TARGET, return_value=([_thread_event("$thread1")], None)):
+    with tool_runtime_context(ctx), patch(_MOCK_TARGET, return_value=([_thread_event("$thread1")], None, False)):
         payload = json.loads(await tool.matrix_room(action="threads", include_summaries=True))
 
     assert payload["status"] == "ok"
@@ -1860,7 +1863,7 @@ async def test_threads_omit_summary_while_pin_authority_is_pending(tmp_path: Pat
     tool = MatrixRoomTools()
     ctx = _human_pin_context(tmp_path, sender="@outsider:example.com", room_cached=False)
 
-    with tool_runtime_context(ctx), patch(_MOCK_TARGET, return_value=([_thread_event("$thread1")], None)):
+    with tool_runtime_context(ctx), patch(_MOCK_TARGET, return_value=([_thread_event("$thread1")], None, False)):
         payload = json.loads(await tool.matrix_room(action="threads", include_summaries=True))
 
     assert payload["status"] == "ok"
@@ -1877,7 +1880,7 @@ async def test_threads_returns_structured_transport_error() -> None:
 
     with (
         patch(
-            "mindroom.matrix.room_thread_reads.get_room_threads_page",
+            _MOCK_TARGET,
             new=AsyncMock(
                 side_effect=RoomThreadsPageError(
                     response="TimeoutError: request timed out",
@@ -1998,7 +2001,7 @@ async def test_threads_rows_carry_their_workflow_group() -> None:
     roots, state = _four_roots()
     ctx = _workflow_context(state)
 
-    with tool_runtime_context(ctx), patch(_MOCK_TARGET, return_value=(roots, None)):
+    with tool_runtime_context(ctx), patch(_MOCK_TARGET, return_value=(roots, None, False)):
         payload = json.loads(await MatrixRoomTools().matrix_room(action="threads", workflow="all"))
 
     labels = [{key: row[key] for key in ("workflow", "why", "back_at") if key in row} for row in payload["threads"]]
@@ -2261,7 +2264,7 @@ async def test_threads_state_read_failure_is_an_error(state_read: dict[str, obje
     ctx = _workflow_context([])
     ctx.client.room_get_state = AsyncMock(**state_read)
 
-    with tool_runtime_context(ctx), patch(_MOCK_TARGET, return_value=([_thread_event("$a")], None)):
+    with tool_runtime_context(ctx), patch(_MOCK_TARGET, return_value=([_thread_event("$a")], None, False)):
         payload = json.loads(await MatrixRoomTools().matrix_room(action="threads", workflow="all"))
 
     assert payload["status"] == "error"
@@ -2291,7 +2294,7 @@ async def test_threads_row_waits_on_an_approval(state: list[dict[str, object]], 
 
     with (
         tool_runtime_context(ctx),
-        patch(_MOCK_TARGET, return_value=([_thread_event("$t1")], None)),
+        patch(_MOCK_TARGET, return_value=([_thread_event("$t1")], None, False)),
         patch(_APPROVAL_STORE, return_value=manager),
     ):
         payload = json.loads(await MatrixRoomTools().matrix_room(action="threads", workflow="all"))
@@ -2320,7 +2323,7 @@ async def test_threads_row_waits_on_a_question_only_for_the_thread_starter() -> 
 
     with (
         tool_runtime_context(ctx),
-        patch(_MOCK_TARGET, return_value=(roots, None)),
+        patch(_MOCK_TARGET, return_value=(roots, None, False)),
         patch(_APPROVAL_STORE, return_value=None),
     ):
         payload = json.loads(await MatrixRoomTools().matrix_room(action="threads", workflow="all"))
@@ -2339,7 +2342,7 @@ async def test_threads_without_an_approval_store_still_lists() -> None:
 
     with (
         tool_runtime_context(ctx),
-        patch(_MOCK_TARGET, return_value=([_thread_event("$t1")], None)),
+        patch(_MOCK_TARGET, return_value=([_thread_event("$t1")], None, False)),
         patch(_APPROVAL_STORE, return_value=None),
     ):
         payload = json.loads(await MatrixRoomTools().matrix_room(action="threads", workflow="all"))
@@ -2392,7 +2395,7 @@ def _all_rooms_context(shared_members: object = None, **members: object) -> Tool
 
 
 def _pages(pages: dict[str, object]) -> AsyncMock:
-    """Answer `get_room_threads_page` per room; an exception value is raised."""
+    """Answer `get_room_threads_listing` per room; an exception value is raised."""
 
     async def page(_client: object, room_id: str, *, paginate: bool = True, **_kwargs: object) -> object:
         result = pages.get(room_id, ([], None))
@@ -2407,7 +2410,7 @@ def _pages(pages: dict[str, object]) -> AsyncMock:
 
 def _mock_room_pages(pages: AsyncMock) -> AbstractContextManager[AsyncMock]:
     """Script paginated and one-shot room listings at their shared reader."""
-    return patch("mindroom.matrix.room_thread_reads._get_room_threads_listing", new=pages)
+    return patch(_MOCK_TARGET, new=pages)
 
 
 def _read_rooms(mock: AsyncMock) -> set[str]:
@@ -3057,7 +3060,7 @@ async def test_threads_state_read_keeps_the_homeservers_retry_hint() -> None:
         return_value=nio.RoomGetStateError(message="slow down", status_code="M_LIMIT_EXCEEDED", retry_after_ms=5000),
     )
 
-    with tool_runtime_context(ctx), patch(_MOCK_TARGET, return_value=([_thread_event("$a")], None)):
+    with tool_runtime_context(ctx), patch(_MOCK_TARGET, return_value=([_thread_event("$a")], None, False)):
         payload = json.loads(await MatrixRoomTools().matrix_room(action="threads", workflow="needs_you"))
 
     assert payload["status"] == "error"
@@ -3072,7 +3075,7 @@ async def test_threads_without_workflow_lets_a_preview_transport_error_through()
 
     with (
         tool_runtime_context(ctx),
-        patch(_MOCK_TARGET, return_value=([_thread_event("$a")], None)),
+        patch(_MOCK_TARGET, return_value=([_thread_event("$a")], None, False)),
         patch(
             "mindroom.custom_tools.matrix_room_threads.thread_root_body_preview",
             new=AsyncMock(side_effect=ClientError("down")),
@@ -3137,7 +3140,7 @@ async def test_threads_named_room_reports_an_unreadable_approval_journal() -> No
 
     with (
         tool_runtime_context(ctx),
-        patch(_MOCK_TARGET, return_value=([_thread_event("$a")], None)),
+        patch(_MOCK_TARGET, return_value=([_thread_event("$a")], None, False)),
         patch(_APPROVAL_STORE, return_value=manager),
     ):
         payload = json.loads(await MatrixRoomTools().matrix_room(action="threads", workflow="all"))
@@ -3328,7 +3331,7 @@ async def test_threads_encrypted_latest_event_question_streamed_edit_missing_key
 
     with (
         tool_runtime_context(ctx),
-        patch(_MOCK_TARGET, return_value=(roots, None)),
+        patch(_MOCK_TARGET, return_value=(roots, None, False)),
         patch(_APPROVAL_STORE, return_value=None),
     ):
         payload = json.loads(await MatrixRoomTools().matrix_room(action="threads", workflow="all"))
@@ -3427,7 +3430,7 @@ async def test_threads_encrypted_title_notice_backwalk() -> None:
 
     with (
         tool_runtime_context(ctx),
-        patch(_MOCK_TARGET, return_value=(roots, None)),
+        patch(_MOCK_TARGET, return_value=(roots, None, False)),
         patch(_APPROVAL_STORE, return_value=None),
     ):
         payload = json.loads(await MatrixRoomTools().matrix_room(action="threads", workflow="all"))
@@ -3475,7 +3478,7 @@ async def test_threads_plaintext_room_without_latest_reply_skips_latest_event_fa
 
     with (
         tool_runtime_context(ctx),
-        patch(_MOCK_TARGET, return_value=([q_root, t_root], None)),
+        patch(_MOCK_TARGET, return_value=([q_root, t_root], None, False)),
         patch(_APPROVAL_STORE, return_value=None),
     ):
         payload = json.loads(await MatrixRoomTools().matrix_room(action="threads", workflow="all"))
@@ -3565,7 +3568,7 @@ async def test_threads_encrypted_root_body_preview_decrypts_and_falls_back() -> 
         _encrypted_root("$root_missing"),
     ]
 
-    with tool_runtime_context(ctx), patch(_MOCK_TARGET, return_value=(roots, None)):
+    with tool_runtime_context(ctx), patch(_MOCK_TARGET, return_value=(roots, None, False)):
         payload = json.loads(await MatrixRoomTools().matrix_room(action="threads"))
 
     assert [(row["thread_id"], row["body_preview"]) for row in payload["threads"]] == [

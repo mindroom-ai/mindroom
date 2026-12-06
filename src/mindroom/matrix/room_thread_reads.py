@@ -29,7 +29,6 @@ from mindroom.matrix.room_thread_pages import (
     raw_room_messages_page,
     read_room_thread_mode,
     refresh_buffered_standalone_roots,
-    room_thread_mode_from_state_events,
     room_threads_page,
     thread_root_ids_page,
 )
@@ -43,8 +42,8 @@ __all__ = [
     "enumerate_room_thread_root_ids",
     "fetch_room_thread_state",
     "get_filtered_room_threads_page",
+    "get_room_threads_listing",
     "get_room_threads_page",
-    "get_room_threads_page_with_state",
     "recent_thread_reply_sources",
 ]
 
@@ -430,7 +429,7 @@ async def _read_buffered_page(
     )
 
 
-async def _get_room_threads_listing(
+async def get_room_threads_listing(
     client: nio.AsyncClient,
     room_id: str,
     *,
@@ -440,6 +439,7 @@ async def _get_room_threads_listing(
     paginate: bool,
     workflow: str | None = None,
 ) -> _ThreadListing:
+    """List roots with or without a resumable cursor, retaining whether more history remains."""
     state = _load_thread_cursor(page_token, room_id, client, workflow)
     if limit <= 0:
         return [], None, False
@@ -470,7 +470,7 @@ async def get_room_threads_page(
     workflow: str | None = None,
 ) -> tuple[list[ThreadRootEvent], str | None]:
     """List native and eligible reply-less roots, re-reading unread native pages with /threads."""
-    roots, next_token, _ = await _get_room_threads_listing(
+    roots, next_token, _ = await get_room_threads_listing(
         client,
         room_id,
         limit=limit,
@@ -502,42 +502,6 @@ async def fetch_room_thread_state(
             retry_after_ms=getattr(state, "retry_after_ms", None),
         )
     return state
-
-
-async def get_room_threads_page_with_state(
-    client: nio.AsyncClient,
-    room_id: str,
-    *,
-    limit: int,
-    page_token: str | None = None,
-    workflow: str | None,
-    paginate: bool = True,
-    state: nio.RoomGetStateResponse | None = None,
-) -> tuple[list[ThreadRootEvent], str | None, bool, nio.RoomGetStateResponse]:
-    """Reuse the room state for mode gating and the caller's history policy."""
-    if state is None:
-        state = await fetch_room_thread_state(client, room_id, workflow=workflow, page_token=page_token)
-    standalone = room_thread_mode_from_state_events(state.events) != "room"
-    if paginate:
-        roots, next_token = await get_room_threads_page(
-            client,
-            room_id,
-            limit=limit,
-            page_token=page_token,
-            include_standalone_roots=standalone,
-            workflow=workflow,
-        )
-        return roots, next_token, next_token is not None, state
-    roots, _, has_more = await _get_room_threads_listing(
-        client,
-        room_id,
-        limit=limit,
-        page_token=page_token,
-        include_standalone_roots=standalone,
-        paginate=False,
-        workflow=workflow,
-    )
-    return roots, None, has_more, state
 
 
 @dataclass(frozen=True, slots=True)

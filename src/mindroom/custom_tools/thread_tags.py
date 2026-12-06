@@ -250,7 +250,7 @@ class ThreadTagsTools(Toolkit):
             room_id=resolved_room_id,
             thread_id=thread_id,
             allow_standalone_root=True,
-            allows_event=None if window.is_unrestricted else window.allows_readable_event,
+            read_event_info=None if window.is_unrestricted else window.readable_event_info,
         )
         if thread_target.error is not None:
             return self._payload(
@@ -307,7 +307,7 @@ class ThreadTagsTools(Toolkit):
                 thread_id=effective_thread_id,
                 allow_context_fallback=False,
                 allow_standalone_root=True,
-                allows_event=None if window.is_unrestricted else window.allows_readable_event,
+                read_event_info=None if window.is_unrestricted else window.readable_event_info,
             )
             if thread_target.error is not None:
                 return self._payload(
@@ -388,7 +388,7 @@ class ThreadTagsTools(Toolkit):
             tags=_serialized_tags(await state.visible_tags(window.allows_timestamp)),
         )
 
-    async def _list_thread_tags(  # noqa: C901, PLR0911
+    async def _list_thread_tags(  # noqa: PLR0911
         self,
         context: ToolRuntimeContext,
         resolved_room_id: str,
@@ -439,60 +439,25 @@ class ThreadTagsTools(Toolkit):
             )
             return self._payload("error", **common, **target, message="Failed to fetch room state for thread tags.")
         window = await read_room_history_window(context, resolved_room_id, state_events=response.events)
-        if effective_thread_id is None:
-            try:
-                listing = await _visible_tag_listing(
-                    context,
-                    resolved_room_id,
-                    window,
-                    response.events,
-                    tag=normalized_tag,
-                    include_tag=normalized_include_tag,
-                    exclude_tag=normalized_exclude_tag,
-                    include_untagged=include_untagged,
-                )
-            except RoomThreadsPageError as exc:
-                error_payload: dict[str, object] = {
-                    **common,
-                    "message": f"Failed to enumerate room thread roots: {exc.response}",
-                    "response": exc.response,
-                    "include_untagged": include_untagged,
-                }
-                if exc.errcode is not None:
-                    error_payload["errcode"] = exc.errcode
-                if exc.retry_after_ms is not None:
-                    error_payload["retry_after_ms"] = exc.retry_after_ms
-                return self._payload("error", **error_payload)
-            except ThreadTagsError as exc:
-                return self._payload("error", **common, include_untagged=include_untagged, message=str(exc))
-
-            serialized_threads = {
-                thread_root_id: _serialized_tags_for_output(state.tags, tag=normalized_tag)
-                for thread_root_id, state in listing.tag_state.items()
-            }
-            payload_fields: dict[str, object] = {**common, "room_wide": True, "threads": serialized_threads}
-            if include_untagged:
-                payload_fields["include_untagged"] = True
-                payload_fields["truncated"] = listing.truncated
-            return self._payload("ok", **payload_fields)
-
-        thread_target = await resolve_canonical_tool_thread_target(
-            context,
-            room_id=resolved_room_id,
-            thread_id=effective_thread_id,
-            allow_context_fallback=False,
-            allow_standalone_root=True,
-            allows_event=None if window.is_unrestricted else window.allows_readable_event,
-        )
-        if thread_target.error is not None:
-            return self._payload(
-                "error",
-                **common,
-                thread_id=thread_target.requested_thread_id,
-                message=thread_target.error,
+        normalized_thread_id = None
+        if effective_thread_id is not None:
+            thread_target = await resolve_canonical_tool_thread_target(
+                context,
+                room_id=resolved_room_id,
+                thread_id=effective_thread_id,
+                allow_context_fallback=False,
+                allow_standalone_root=True,
+                read_event_info=None if window.is_unrestricted else window.readable_event_info,
             )
-        assert thread_target.canonical_thread_id is not None
-        normalized_thread_id = thread_target.canonical_thread_id
+            if thread_target.error is not None:
+                return self._payload(
+                    "error",
+                    **common,
+                    thread_id=thread_target.requested_thread_id,
+                    message=thread_target.error,
+                )
+            assert thread_target.canonical_thread_id is not None
+            normalized_thread_id = thread_target.canonical_thread_id
 
         try:
             listing = await _visible_tag_listing(
@@ -503,11 +468,40 @@ class ThreadTagsTools(Toolkit):
                 tag=normalized_tag,
                 include_tag=normalized_include_tag,
                 exclude_tag=normalized_exclude_tag,
+                include_untagged=include_untagged,
                 thread_id=normalized_thread_id,
             )
+        except RoomThreadsPageError as exc:
+            if normalized_thread_id is not None:
+                raise
+            return self._payload(
+                "error",
+                **common,
+                include_untagged=include_untagged,
+                message=f"Failed to enumerate room thread roots: {exc.response}",
+                response=exc.response,
+                **({"errcode": exc.errcode} if exc.errcode is not None else {}),
+                **({"retry_after_ms": exc.retry_after_ms} if exc.retry_after_ms is not None else {}),
+            )
         except ThreadTagsError as exc:
-            return self._payload("error", **common, thread_id=normalized_thread_id, message=str(exc))
+            target = (
+                {"include_untagged": include_untagged}
+                if normalized_thread_id is None
+                else {"thread_id": normalized_thread_id}
+            )
+            return self._payload("error", **common, **target, message=str(exc))
 
-        state = listing.tag_state.get(normalized_thread_id)
-        tags = _serialized_tags_for_output(state.tags, tag=normalized_tag) if state is not None else {}
-        return self._payload("ok", **common, thread_id=normalized_thread_id, tags=tags)
+        if normalized_thread_id is not None:
+            state = listing.tag_state.get(normalized_thread_id)
+            tags = _serialized_tags_for_output(state.tags, tag=normalized_tag) if state is not None else {}
+            return self._payload("ok", **common, thread_id=normalized_thread_id, tags=tags)
+        return self._payload(
+            "ok",
+            **common,
+            room_wide=True,
+            threads={
+                thread_root_id: _serialized_tags_for_output(state.tags, tag=normalized_tag)
+                for thread_root_id, state in listing.tag_state.items()
+            },
+            **({"include_untagged": True, "truncated": listing.truncated} if include_untagged else {}),
+        )

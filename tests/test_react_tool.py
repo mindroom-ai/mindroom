@@ -88,6 +88,29 @@ async def test_react_other_room_refused(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_react_hidden_and_unavailable_targets_do_not_spend_budget(tmp_path: Path) -> None:
+    """A restricted lookup cannot distinguish a hidden target from an absent or forbidden one."""
+    context = _context(tmp_path)
+    context.client.room_get_state.return_value = nio.RoomGetStateResponse(
+        [_visibility("joined"), _member(context.requester_id, 10_000)],
+        ROOM_ID,
+    )
+    hidden_event = await context.client.room_get_event(ROOM_ID, "$hidden")
+    context.client.room_get_event.side_effect = [
+        hidden_event,
+        nio.RoomGetEventError("Missing", status_code="M_NOT_FOUND"),
+        nio.RoomGetEventError("Forbidden", status_code="M_FORBIDDEN"),
+    ]
+    with tool_runtime_context(context):
+        tool = ReactTools()
+        hidden = await tool.react("$hidden", "👍")
+        assert hidden == await tool.react("$missing", "👍") == await tool.react("$forbidden", "👍")
+    assert "Target event is unavailable." in hidden
+    context.client.room_send.assert_not_awaited()
+    assert not MatrixMessageTools._recent_actions
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "failure",
     [nio.RoomGetEventError("M_LIMIT_EXCEEDED", status_code="429"), nio.RoomGetEventError("timeout")],

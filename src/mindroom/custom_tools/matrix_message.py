@@ -187,7 +187,7 @@ async def _resolve_dispatch_target(
             context,
             room_id=room_id,
             thread_id=thread_id,
-            allows_event=None if window.is_unrestricted else window.allows_readable_event,
+            read_event_info=None if window.is_unrestricted else window.readable_event_info,
         )
     effective_thread_id = (
         stored_intent.thread_id
