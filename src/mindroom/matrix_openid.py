@@ -20,6 +20,7 @@ __all__ = [
     "homeserver_binds_openid_audience",
     "homeserver_openid_binding",
     "openid_audience",
+    "verify_bound_matrix_openid",
     "verify_matrix_openid",
     "verify_unbound_matrix_openid",
 ]
@@ -100,6 +101,29 @@ async def verify_matrix_openid(
         audience=openid_audience(paths),
         request_origin=request_origin,
     )
+
+
+async def verify_bound_matrix_openid(
+    token: MatrixOpenIDToken,
+    paths: RuntimePaths,
+    *,
+    binding_required_detail: str,
+    request_origin: str | None = None,
+) -> str:
+    """Require a token verified for this deployment by a homeserver that enforces audience binding.
+
+    Verify on both sides of the capability check: it only shows binding was on at the time of the probe,
+    so a single switch during verification cannot make both checks accept an unbound token.
+    """
+    user_id = await verify_matrix_openid(token, paths, request_origin=request_origin)
+    binding = await homeserver_openid_binding(paths)
+    if binding is None:
+        raise MatrixOpenIDError(503, _BINDING_CHECK_FAILED + ".")
+    if not binding:
+        raise MatrixOpenIDError(403, binding_required_detail)
+    if await verify_matrix_openid(token, paths, request_origin=request_origin) != user_id:
+        raise MatrixOpenIDError(401, "Matrix OpenID verification failed.")
+    return user_id
 
 
 async def verify_unbound_matrix_openid(access_token: str, paths: RuntimePaths) -> str:

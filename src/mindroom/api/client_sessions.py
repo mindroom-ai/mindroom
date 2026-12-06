@@ -13,19 +13,12 @@ from pydantic import BaseModel, ConfigDict
 
 from mindroom.api import config_lifecycle
 from mindroom.api.app_state import ensure_app_state
-from mindroom.matrix_openid import (
-    MatrixOpenIDError,
-    MatrixOpenIDToken,
-    homeserver_openid_binding,
-    verify_matrix_openid,
-)
+from mindroom.matrix_openid import MatrixOpenIDError, MatrixOpenIDToken, verify_bound_matrix_openid
 from mindroom.origins import allowed_client_origins
 from mindroom.runtime_env_policy import COMPUTER_ALLOWED_ORIGINS_ENV
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-
-    from mindroom.constants import RuntimePaths
 
 __all__ = [
     "SESSION_PROTOCOL",
@@ -195,30 +188,19 @@ def allowed_client_origin(websocket: WebSocket) -> bool:
     return websocket.headers.get("origin") in allowed_client_origins(paths, COMPUTER_ALLOWED_ORIGINS_ENV)
 
 
-async def _verified_user(token: MatrixOpenIDToken, paths: RuntimePaths, request: Request) -> str:
-    try:
-        return await verify_matrix_openid(token, paths, request_origin=str(request.base_url))
-    except MatrixOpenIDError as error:
-        raise HTTPException(error.status_code, error.detail) from None
-
-
 @router.post("")
 async def exchange_openid_token(payload: _ExchangeRequest, request: Request) -> dict[str, str | int]:
-    """Exchange a configured-homeserver OpenID token for a client session token.
-
-    Without binding, any backend a user opens from the client could replay their token here. `/versions` shows only
-    that binding was on after the first verification, so the token is verified again afterwards, as Connections'
-    dashboard sign-in does: a binding switch between the requests cannot then pass an unbound token in either direction.
-    """
+    """Exchange a deployment-bound Matrix OpenID token for a client session token."""
     paths = config_lifecycle.require_api_state(request.app).snapshot.runtime_paths
-    user_id = await _verified_user(payload.openid_token, paths, request)
-    binding = await homeserver_openid_binding(paths)
-    if binding is None:
-        raise HTTPException(503, "Could not check whether the homeserver binds OpenID tokens.")
-    if not binding:
-        raise HTTPException(403, "Client sessions need a homeserver that binds OpenID tokens to this deployment.")
-    if await _verified_user(payload.openid_token, paths, request) != user_id:
-        raise HTTPException(401, "Matrix OpenID verification failed.")
+    try:
+        user_id = await verify_bound_matrix_openid(
+            payload.openid_token,
+            paths,
+            binding_required_detail="Client sessions need a homeserver that binds OpenID tokens to this deployment.",
+            request_origin=str(request.base_url),
+        )
+    except MatrixOpenIDError as error:
+        raise HTTPException(error.status_code, error.detail) from None
     session = client_session_store(request.app).create(user_id)
     return {"session_token": session.token, "user_id": session.user_id, "expires_at": int(session.expires_at)}
 

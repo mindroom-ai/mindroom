@@ -11543,9 +11543,8 @@ HTTP is allowed only for `localhost` and literal loopback or private IP addresse
 One invalid entry disables the whole list.
 The [Connections portal](https://docs.mindroom.chat/connections-portal/#settings) reads its own list, `MINDROOM_CONNECTIONS_ALLOWED_ORIGINS`, with these same rules but its own defaults, and Chat uses the same runtime origin for both.
 
-Chat opens a computer with a Matrix OpenID token that the runtime verifies at the configured homeserver.
-Audience binding and the rollout order are described under [Token binding](https://docs.mindroom.chat/connections-portal/#token-binding).
-Under binding, the origin of Chat's Computers `apiUrl` must equal the origin of `MINDROOM_PUBLIC_URL`, or `http://localhost:<MINDROOM_PORT>` when it is unset.
+Opening a computer requires a homeserver that [binds Matrix OpenID tokens](https://docs.mindroom.chat/connections-portal/#token-binding) to this deployment, such as MindRoom's Tuwunel fork with `mindroom_openid_audience` enabled.
+The origin of Chat's Computers `apiUrl` must equal the origin of `MINDROOM_PUBLIC_URL`, or `http://localhost:<MINDROOM_PORT>` when it is unset.
 
 Opening a computer requires that the requester and the agent are both joined to the room, that the agent's [access policy](https://docs.mindroom.chat/authorization/#responder-access) lets the requester use it, and that the requester belongs to the configured Matrix server.
 A session lasts at most one hour.
@@ -19716,9 +19715,8 @@ A homeserver that binds tokens, MindRoom's Tuwunel fork with `mindroom_openid_au
 MindRoom never derives the audience from the request, because a replaying backend controls the `Host` header, so on a binding homeserver sign-in fails with 401 when Chat opens another origin than the audience; then set `MINDROOM_PUBLIC_URL` to the origin Chat opens.
 Without binding support tokens are not bound, and a backend that a user points Chat at could replay the token to another deployment on the same homeserver until the token expires.
 On such a homeserver, keep the OpenID token lifetime short (`openid_token_ttl` on Tuwunel); MindRoom then accepts sign-in from Chat only from origins listed in `MINDROOM_CONNECTIONS_ALLOWED_ORIGINS`, which accepts that risk.
-Roll out in this order: first MindRoom backends, then MindRoom Chat clients including the iOS app, and only then the homeserver release that binds tokens.
-Older backends verify Computers tokens without an audience and would reject Chat's bound tokens with 401.
-Older Chat clients, including iOS app versions that are still in App Store review, send unbound tokens that a new backend rejects with 401 once the homeserver binds.
+Before enabling homeserver binding, upgrade any backend that still verifies Computer tokens without an audience and any Chat client, including iOS, that still requests unbound tokens.
+Enable homeserver binding before deploying a runtime that requires it for new Computer sessions.
 The request-by-request exchange is described in [Connections portal sign-in](https://docs.mindroom.chat/architecture/security-posture/#connections-portal-sign-in).
 
 ## Trusted Upstream Sign-In
@@ -20289,6 +20287,7 @@ Like Connections sign-in, it refuses with 403 unless the homeserver binds tokens
 It answers 503 when it cannot check whether the homeserver binds tokens, and verifies the token a second time after that check, requiring the same user, so binding switched off between the two requests cannot pass an unbound token.
 It answers with a random session token that lives only in the backend's memory and expires after 3600 seconds, so a restart signs every client out.
 `DELETE /api/client-sessions` ends the session whose token its `Authorization: Bearer` header carries at once, as a client does at sign-out, and answers 401 for a missing, unknown, or expired token.
+`POST /api/computers/sessions` requires the same OpenID audience binding checks before it authorizes access to a worker Computer, and does not accept dashboard API keys or client-session bearers.
 Plugin HTTP routes check the session only when a request arrives, so a response already streaming outlives the session's expiry or revocation; a websocket signed in with `client_stream` closes at either.
 The store keeps at most 8 sessions per user, evicting that user's oldest past it, and 10,000 in all, evicting the oldest of anyone's past that, so it never refuses a sign-in and, below 10,000 sessions, one user's sign-ins never sign another user out.
 A plugin's `routes_module` router is served under `/api/plugins/<plugin>/` by the primary, which adds no authentication of its own, so a route that does not depend on `require_client_user`, `require_room_member`, `require_room_reader`, `require_room_messenger`, or `require_platform_administrator` is public; plugin code already runs with the primary's full trust.
