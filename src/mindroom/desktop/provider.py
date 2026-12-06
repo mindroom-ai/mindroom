@@ -695,7 +695,7 @@ class PyAutoGuiDesktopProvider:
         pages: int,
         is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
-        """Try native AX page scrolling first, falling back to wheel input at the element's center."""
+        """Send wheel input at the center of the validated scroll bounds."""
         clicks = _scroll_clicks(direction, pages)
         target = self._accessibility.scroll_element(
             app_id,
@@ -705,8 +705,6 @@ class PyAutoGuiDesktopProvider:
             pages,
             is_interrupted=is_interrupted,
         )
-        if target is None:
-            return
         if target.element.bounds is None:
             msg = f"Accessibility element {element_index} has no scrollable screen bounds."
             error = AccessibilityScrollPartialError if target.ax_scroll_sent else DesktopProviderError

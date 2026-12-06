@@ -91,12 +91,6 @@ _MAX_MENU_BAR_DEPTH = 5
 _MAX_MENU_BAR_ITEMS = 400
 _FOCUS_BEFORE_SET_ROLES = frozenset({"AXComboBox", "AXSearchField", "AXTextField"})
 _TEXT_FIELD_ROLES = frozenset({"AXComboBox", "AXSearchField", "AXTextArea", "AXTextField"})
-_AX_SCROLL_PAGE_ACTIONS: dict[str, str] = {
-    "up": "AXScrollUpByPage",
-    "down": "AXScrollDownByPage",
-    "left": "AXScrollLeftByPage",
-    "right": "AXScrollRightByPage",
-}
 _VISIBLE_ROW_CONTAINER_ROLES = frozenset({"AXOutline", "AXTable"})
 _CONTAINER_ROLES = frozenset(
     {
@@ -642,8 +636,8 @@ class AccessibilityBackend(Protocol):
         pages: int,
         *,
         is_interrupted: Callable[[], bool] | None = None,
-    ) -> ElementActionTarget | None:
-        """Try native AX scroll actions on an element or its scroll container before wheel fallback."""
+    ) -> ElementActionTarget:
+        """Resolve a validated target for wheel scrolling at an element or its enclosing scroll area."""
         ...
 
     def scroll_to_visible(
@@ -1458,23 +1452,27 @@ class _MacAccessibilityBackend:
             error = AccessibilityActionOutcomeUnknownError if input_sent else AccessibilityWindowChangedError
             raise error(msg)
 
-    def _native_scroll_target(
+    def _scroll_bounds(
         self,
         current: _StoredMacState,
         current_index: int,
-        reference: object,
-        scroll_action: str,
-    ) -> object | None:
-        element = current.public.elements[current_index]
-        if scroll_action in element.actions:
-            return reference
+        element: AccessibilityElement,
+    ) -> DesktopRect | None:
+        if element.role == "AXScrollArea":
+            return element.bounds
+        window, sheets = current.public.window, current.attached_sheets
         for ancestor in reversed(current.identities[current_index].ancestors):
             if self._copy_attribute(ancestor, self._services.kAXRoleAttribute) != "AXScrollArea":
                 continue
-            ancestor_actions = _public_action_names(self._raw_action_names(ancestor))
-            if scroll_action in ancestor_actions:
-                return ancestor
-        return None
+            ancestor_rect = self._element_rect(ancestor)
+            if ancestor_rect is None or not _element_inside_target_bounds(ancestor_rect, window, sheets):
+                continue
+            # AppKit may report the document's full bounds instead of its visible portion.
+            clipped = _intersect_rects(element.bounds, ancestor_rect) if element.bounds is not None else None
+            if clipped is not None and _element_inside_target_bounds(clipped, window, sheets):
+                return clipped
+            return ancestor_rect
+        return element.bounds
 
     def scroll_element(
         self,
@@ -1485,54 +1483,36 @@ class _MacAccessibilityBackend:
         pages: int,
         *,
         is_interrupted: Callable[[], bool] | None = None,
-    ) -> ElementActionTarget | None:
-        """Try native ``AXScroll*ByPage`` actions before falling back to validated wheel coordinates."""
+    ) -> ElementActionTarget:
+        """Validate wheel bounds without invoking AppKit page actions, which can move the view and still fail."""
         if direction not in DESKTOP_SCROLL_DIRECTIONS:
             msg = "direction must be up, down, left, or right."
             raise AccessibilityError(msg)
         if type(pages) is not int or not 1 <= pages <= 10:
             msg = "pages must be between 1 and 10."
             raise AccessibilityError(msg)
-        current, current_index = self._current_action_state(app_id, state_id, element_index, allow_dismissed_sheet=True)
+        current, current_index = self._current_action_state(app_id, state_id, element_index)
         reference = self._validate_element_index(current, current_index)
         self._require_element_enabled(current, current_index)
-        scroll_action = _AX_SCROLL_PAGE_ACTIONS[direction]
-        native_target = self._native_scroll_target(current, current_index, reference, scroll_action)
-        if native_target is not None:
-            unsupported = self._unsupported_ax_action_errors()
-            for page_index in range(pages):
-                self._check_ax_dispatch(current, input_sent=page_index > 0, is_interrupted=is_interrupted)
-                error = self._services.AXUIElementPerformAction(native_target, scroll_action)
-                if error == self._services.kAXErrorSuccess:
-                    continue
-                if page_index == 0 and error in unsupported:
-                    break
-                msg = f"macOS accessibility scroll action returned error {error}; the outcome is unknown."
-                raise AccessibilityActionOutcomeUnknownError(msg)
-            else:
-                return None
-        self._require_same_attached_sheets(self._stored_state(app_id, state_id), current.attached_sheets)
         element = current.public.elements[current_index]
+        scroll_bounds = self._scroll_bounds(current, current_index, element)
+        window, sheets = current.public.window, current.attached_sheets
         ax_scroll_sent = False
         if "AXScrollToVisible" in element.actions and (
-            element.bounds is None
-            or not _element_inside_target_bounds(element.bounds, current.public.window, current.attached_sheets)
+            scroll_bounds is None or not _element_inside_target_bounds(scroll_bounds, window, sheets)
         ):
             element, ax_scroll_sent = self._try_scroll_to_visible(current, reference, element, is_interrupted)
+            scroll_bounds = element.bounds
         self._check_ax_dispatch(current, input_sent=ax_scroll_sent, is_interrupted=is_interrupted)
-        if element.bounds is not None and not _element_inside_target_bounds(
-            element.bounds,
-            current.public.window,
-            current.attached_sheets,
-        ):
+        if scroll_bounds is not None and not _element_inside_target_bounds(scroll_bounds, window, sheets):
             msg = f"Accessibility element {element_index} is outside the allowed app window."
             error = AccessibilityScrollPartialError if ax_scroll_sent else AccessibilityError
             raise error(msg)
         process_id = None if current.application is None else int(current.application.processIdentifier())
         return ElementActionTarget(
-            element,
+            replace(element, bounds=scroll_bounds) if scroll_bounds != element.bounds else element,
             process_id,
-            window=current.public.window,
+            window=window,
             window_id=current.window_id,
             input_window_id=macos_skylight.ax_window_id(reference),
             allow_xpc_panel=current.allow_xpc_panel,
@@ -1551,13 +1531,16 @@ class _MacAccessibilityBackend:
         current, current_index = self._current_action_state(app_id, state_id, element_index, allow_dismissed_sheet=True)
         reference = self._validate_element_index(current, current_index)
         self._require_element_enabled(current, current_index)
+        raw_actions = self._raw_action_names(reference)
+        unsupported_msg = f"Accessibility element {element_index} does not support AXScrollToVisible."
+        if raw_actions is None or "AXScrollToVisible" not in raw_actions:
+            raise AccessibilityError(unsupported_msg)
         self._check_ax_dispatch(current, is_interrupted=is_interrupted)
         error = self._services.AXUIElementPerformAction(reference, "AXScrollToVisible")
         if error == self._services.kAXErrorSuccess:
             return
         if error in self._unsupported_ax_action_errors():
-            msg = f"Accessibility element {element_index} does not support AXScrollToVisible."
-            raise AccessibilityError(msg)
+            raise AccessibilityError(unsupported_msg)
         msg = f"macOS accessibility AXScrollToVisible returned error {error}; the outcome is unknown."
         raise AccessibilityActionOutcomeUnknownError(msg)
 
@@ -3527,11 +3510,10 @@ class _ScreenshotOnlyAccessibilityBackend:
         pages: int,
         *,
         is_interrupted: Callable[[], bool] | None = None,
-    ) -> ElementActionTarget | None:
+    ) -> ElementActionTarget:
         """Reject semantic scrolling on a screenshot-only backend."""
         del direction, pages, is_interrupted
-        self.element_for_action(app_id, state_id, element_index)
-        return None
+        return self.element_for_action(app_id, state_id, element_index)
 
     def scroll_to_visible(
         self,
@@ -4070,6 +4052,13 @@ def rect_inside(rect: DesktopRect, container: DesktopRect) -> bool:
         and rect.x + rect.width <= container.x + container.width
         and rect.y + rect.height <= container.y + container.height
     )
+
+
+def _intersect_rects(a: DesktopRect, b: DesktopRect) -> DesktopRect | None:
+    x, y = max(a.x, b.x), max(a.y, b.y)
+    width = min(a.x + a.width, b.x + b.width) - x
+    height = min(a.y + a.height, b.y + b.height) - y
+    return DesktopRect(x, y, width, height) if width > 0 and height > 0 else None
 
 
 def _rect_center_inside(rect: DesktopRect, container: DesktopRect) -> bool:
