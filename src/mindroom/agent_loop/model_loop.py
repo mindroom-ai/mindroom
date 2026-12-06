@@ -50,8 +50,10 @@ from mindroom.llm.message_meta import MessageMeta, ModelProvenance
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import (
     ModelRequest,
+    ModelSelected,
     ProviderCallSink,
     ReasoningDelta,
+    StreamProgress,
     StreamTracker,
     TextDelta,
     TurnCompleted,
@@ -70,7 +72,7 @@ if TYPE_CHECKING:
 
     from mindroom.agent_loop.spec import RunContext
     from mindroom.agent_loop.tools import NestedToolHost, PreparedTools, ToolBatch
-    from mindroom.llm.provider import ModelIdentity, ModelProvider, ModelSelected, StopReason, StreamEvent, ToolSpec
+    from mindroom.llm.provider import ModelIdentity, ModelProvider, StopReason, StreamEvent, ToolSpec
     from mindroom.llm.runs import AnyRunRecord, ToolExecution
     from mindroom.llm.usage import MessageMetrics, RunMetrics
     from mindroom.tool_system.invocation import ToolMiddleware
@@ -722,16 +724,21 @@ def _tool_batch_answers(
     state: LoopState,
     answer_tool_calls: AnswerToolCalls | None,
 ) -> list[Message] | None:
-    """Refuse truncated calls even when there is no request left to retry them."""
-    if turn.stop_reason == "output_limit" and not state.can_request:
+    """Honor terminal answers even if no request remains to retry truncated calls."""
+    try:
+        answers = answer_tool_calls(state.messages, turn.stop_reason) if answer_tool_calls is not None else None
+    except ModelOutputLimitError as exc:
+        error = exc
+    else:
+        if (
+            turn.stop_reason != "output_limit"
+            or state.can_request
+            or any(message.stop_after_tool_call for message in answers or ())
+        ):
+            return answers
         error = ModelOutputLimitError(
             "The output limit cut off this model's tool calls before completion, and no requests remain to retry.",
         )
-    else:
-        try:
-            return answer_tool_calls(state.messages, turn.stop_reason) if answer_tool_calls is not None else None
-        except ModelOutputLimitError as exc:
-            error = exc
     # Nothing was dispatched. Keep the refusal for recovery so it doesn't imply these calls may have run.
     _record_batch(state.record, answered_tool_batch(cut_off_tool_answers(turn.message)))
     raise error
@@ -1099,6 +1106,7 @@ async def _stream_turn(  # noqa: C901, PLR0912, PLR0915
     turn: TurnCompleted | None = None
     steered: _SteeredBeforeOutput | None = None
     handed_off = False
+    committed_hosted_work = False
     shown: list[str] = []
     try:
         interrupted = control.is_interrupted if control is not None else None
@@ -1117,6 +1125,10 @@ async def _stream_turn(  # noqa: C901, PLR0912, PLR0915
                     yield event
                 elif isinstance(event, ReasoningDelta):
                     yield event
+                elif isinstance(event, ModelSelected):
+                    committed_hosted_work = False
+                elif isinstance(event, StreamProgress) and event.commits:
+                    committed_hosted_work = True
                 elif isinstance(event, TurnCompleted):
                     turn = event
         if steered is not None:
@@ -1135,7 +1147,8 @@ async def _stream_turn(  # noqa: C901, PLR0912, PLR0915
         except ModelOutputLimitError:
             state.request_index += 1
             if (
-                not state.can_request
+                committed_hosted_work
+                or not state.can_request
                 or hooks.retry_empty_output is None
                 or (notice := hooks.retry_empty_output(state.messages)) is None
             ):

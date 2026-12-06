@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from mindroom.agent_loop.build import prompt_for_turn
-from mindroom.agent_loop.model_loop import EndRun, LoopHooks, LoopState, RequestDecision, SendRequest
+from mindroom.agent_loop.model_loop import LoopHooks, LoopState, ModelCallBudget, SendRequest
 from mindroom.agent_loop.output_limit import _CUT_OFF_TOOL_CALL_RESULT, OutputLimitPolicy
 from mindroom.agent_loop.run import run_agent
 from mindroom.agent_loop.spec import RunContext, UnstoredSession
@@ -434,14 +434,13 @@ async def evaluate_case(case: EvalCase, provider: ModelProvider, *, max_turns: i
         ctx = RunContext(run_id=cid, session=UnstoredSession(cid), user_id="@user:localhost", model_name="default")
         raw_history: list[tuple[str, int, str, dict[str, Any]]] = []
         batch_raw: dict[str, str] = {}
-        current_turn = [0]
+        current_turn = 0
         mem = {"mem_1": "Staging retries use fixed 1s backoff."}
         stub_state: dict[str, Any] = {"tags": {"backend": {}}, "memories": mem, "attachments": {}}
 
-        async def before_req(state: LoopState) -> RequestDecision:
-            if state.request_index >= max_turns:
-                return EndRun()
-            current_turn[0] = state.request_index + 1
+        async def before_req(state: LoopState) -> SendRequest:
+            nonlocal current_turn
+            current_turn = state.request_index + 1
             return SendRequest()
 
         def rewrite_calls(calls: list[dict[str, Any]], fns: Mapping[str, ToolFunction]) -> list[dict[str, Any]]:
@@ -449,7 +448,7 @@ async def evaluate_case(case: EvalCase, provider: ModelProvider, *, max_turns: i
             for tc in calls:
                 call_id, fn = str(tc.get("id") or ""), tc.get("function")
                 raw_name = str(fn.get("name") or "") if isinstance(fn, Mapping) else ""
-                raw_history.append((call_id, current_turn[0], raw_name, _parse_raw_args(fn)))
+                raw_history.append((call_id, current_turn, raw_name, _parse_raw_args(fn)))
                 batch_raw[call_id] = raw_name
             return resolve_call_tool_calls(calls, fns) if deferred.portable else calls
 
@@ -463,6 +462,7 @@ async def evaluate_case(case: EvalCase, provider: ModelProvider, *, max_turns: i
         output_limit = OutputLimitPolicy()
         hooks = LoopHooks(
             before_request=(before_req,),
+            model_call_budget=ModelCallBudget(max_turns),
             answer_tool_calls=output_limit.answer_tool_calls,
             retry_empty_output=output_limit.retry_empty_output,
             rewrite_tool_calls=rewrite_calls,
@@ -482,7 +482,7 @@ async def evaluate_case(case: EvalCase, provider: ModelProvider, *, max_turns: i
         mis = sum(fc.values())
         passed, err = _verify_case(case, workspace, calls, err)
         tok = record.metrics.tokens if record and record.metrics else None
-        turns = (record.model_calls or 0) if record else current_turn[0]
+        turns = (record.model_calls or 0) if record else current_turn
         in_t, out_t = (tok.input_tokens, tok.output_tokens) if tok else (0, 0)
         dt = round(time.monotonic() - started, 3)
         return CaseResult(case.case_id, passed, passed and not mis, turns, mis, fc, calls, in_t, out_t, dt, err)

@@ -55,6 +55,7 @@ from mindroom.llm.provider import (
     ToolCallReady,
     TurnCompleted,
     UsageReported,
+    hosted_tool_started,
 )
 from mindroom.llm.provider import ReasoningDelta as ReasoningEvent
 from mindroom.llm.request_identity import request_prefixes, v2_digest
@@ -1995,6 +1996,21 @@ async def test_empty_output_limit_correction_uses_the_normal_request_boundary(*,
     assert "Keep reasoning brief" in notice.get_content_string()
     assert not included_in_summary_input(notice)
     assert record.content == "Done"
+
+
+@pytest.mark.parametrize(("hosted_tool", "retry"), [("code_execution", False), ("tool_search_call", True)])
+async def test_empty_output_limit_retries_only_read_only_hosted_work(hosted_tool: str, *, retry: bool) -> None:
+    model = ScriptedModel([[hosted_tool_started(hosted_tool), *_empty_output_limit()], answer("Done")])
+    hooks = LoopHooks(retry_empty_output=OutputLimitPolicy().retry_empty_output)
+
+    if retry:
+        _, record = await run_loop(spec(model), _prompt(), hooks=hooks)
+        assert record.content == "Done"
+        assert len(model.requests) == 2
+    else:
+        with pytest.raises(ModelOutputLimitError, match="output token limit while reasoning"):
+            await run_loop(spec(model), _prompt(), hooks=hooks)
+        assert len(model.requests) == 1
 
 
 @pytest.mark.parametrize("tool_calls", [False, True], ids=["reasoning", "tool-calls"])

@@ -1051,6 +1051,30 @@ async def test_a_queued_message_prevents_retry_after_a_cut_off_wrap_up(
     )
 
 
+@pytest.mark.asyncio
+async def test_a_queued_message_ends_a_truncated_tool_batch_at_the_model_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    probe: type[_ProbeToolkit],
+) -> None:
+    """Truncated calls after a pause notice need neither tool dispatch nor another request."""
+    reply = _reply(
+        tmp_path,
+        monkeypatch,
+        [calls(tool_call("touch", "first", label="a")), _cut_off(tool_call("touch", "wrap-up", label="b"))],
+    )
+    reply.config.agents["assistant"].max_model_calls_per_turn = 2
+
+    with queued_message_signal_context(_QueuedState(pending=True)):
+        chunks = await _stream(reply)
+
+    assert len(reply.model.requests) == 2
+    assert is_queued_notice_message(reply.model.requests[-1].messages[-1])
+    assert probe.calls == ["a"]
+    assert not any(isinstance(chunk, FailedReply) for chunk in chunks)
+    assert _stored(reply).status is RunStatus.completed
+
+
 def _notice_markers(messages: Sequence[Message]) -> list[object]:
     return [message.meta.queued_message_notice for message in messages if is_queued_notice_message(message)]
 

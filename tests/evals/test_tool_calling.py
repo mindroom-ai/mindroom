@@ -505,6 +505,28 @@ async def test_eval_recovers_from_reasoning_only_output_limit() -> None:
 
 
 @pytest.mark.asyncio
+async def test_eval_fails_when_the_last_request_hits_the_output_limit() -> None:
+    """Successful tool steps do not make a cutoff on the last allowed request a pass."""
+    provider = _ScriptedProvider(
+        [
+            *_SCRIPTS["workflow_runs_check"],
+            TurnCompleted(
+                message=Message(role="assistant", reasoning_content="Thinking..."),
+                stop_reason="output_limit",
+            ),
+        ],
+    )
+
+    result = await evaluate_case(CASES_BY_ID["workflow_runs_check"], provider, max_turns=3)
+
+    assert result.passed is False
+    assert result.first_try_passed is False
+    assert result.error is not None
+    assert "output token limit while reasoning" in result.error
+    assert len(provider.requests) == result.turns == 3
+
+
+@pytest.mark.asyncio
 async def test_run_cli_end_to_end_and_output_limit_resilience(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
