@@ -249,7 +249,6 @@ async def test_loop_hooks_prunes_before_compaction_and_checkpoint_without_mutati
         job_notices_for=None,
         queued_notices=False,
         steering=False,
-        skill_review_capture=None,
     )
 
     messages = [Message(role="system", content="You are Code."), Message(role="user", content="capture 11")]

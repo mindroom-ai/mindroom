@@ -58,7 +58,6 @@ from mindroom.response_runner import _participation_for_request
 from mindroom.response_sources import ResponseSources
 from mindroom.run_storage import RunStorage
 from mindroom.session_storage.types import ConversationSession
-from mindroom.skill_learning.capture import SkillReviewCapture
 from mindroom.teams.members import BuiltTeam
 from mindroom.tool_jobs.execution import JobActor
 from mindroom.tool_system.context_scope import detached_requester_context
@@ -139,7 +138,7 @@ def _hook_turn(config: Config, paths: RuntimePaths, *, storage: RunStorage | Non
 
 
 def test_agent_and_leader_runs_install_their_hooks_in_order(tmp_path: Path) -> None:
-    """Both runs share one policy; the leader has no gate, job definitions, tool search, or skill capture.
+    """Both runs share one policy; the leader has no gate, job definitions, or tool search.
 
     The job definitions project first, so the participation decision and mid-turn compaction see the definitions the
     request sends. The approval receipt and any parent steering join the request before mid-turn compaction sizes it.
@@ -158,7 +157,6 @@ def test_agent_and_leader_runs_install_their_hooks_in_order(tmp_path: Path) -> N
         build,
         turn,
         participation=ParticipationGate(),
-        skill_review_capture=SkillReviewCapture(),
     )
     leader = leader_loop_hooks(_built_team(model), turn)
 
@@ -189,8 +187,6 @@ def test_agent_and_leader_runs_install_their_hooks_in_order(tmp_path: Path) -> N
         assert _stages(hooks.after_turn) == ["native_compaction_after_turn_hook"]
         assert _stages(hooks.after_tool_batch) == ["queued_notice_after_tool_batch", "job_notice_hook"]
         assert _stages(hooks.on_resume_entry) == ["queued_notice_on_resume_entry"]
-    assert agent.on_loop_end is not None
-    assert leader.on_loop_end is None
 
 
 @pytest.mark.asyncio

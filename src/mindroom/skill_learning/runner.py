@@ -44,7 +44,6 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.skill_learning.capture import CapturedRequest
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 __all__ = ["SkillReviewRunner"]
@@ -143,12 +142,10 @@ class SkillReviewRunner:
         session_id: str,
         identity: ToolExecutionIdentity | None,
         run_id: str,
-        captured: CapturedRequest | None,
         correlation_id: str,
     ) -> None:
         """Add a person's completed response to its conversation's count, and start a review once the count is due.
 
-        ``captured`` is the response's final model request, which the review forks when it belongs to ``run_id``, and
         ``correlation_id`` is the response's, which the review's logs carry.
         """
         scope = _ReviewScope(agent_name, session_id, identity)
@@ -169,7 +166,6 @@ class SkillReviewRunner:
             self._review(
                 config,
                 scope,
-                captured if captured is not None and captured.run_id == run_id else None,
                 correlation_id,
             ),
             name=f"skill_review:{scope.agent}",
@@ -192,16 +188,15 @@ class SkillReviewRunner:
         self,
         config: Config,
         scope: _ReviewScope,
-        captured: CapturedRequest | None,
         correlation_id: str,
     ) -> None:
         # The review runs in a fresh context, so it binds its conversation's fields, as the response's turn did, for
         # its LLM usage, request, and notice logs.
         log_context = _review_log_context(scope, correlation_id)
         with bound_log_context(**log_context), bind_llm_request_log_context(**log_context):
-            await self._run_review(config, scope, captured)
+            await self._run_review(config, scope)
 
-    async def _run_review(self, config: Config, scope: _ReviewScope, captured: CapturedRequest | None) -> None:
+    async def _run_review(self, config: Config, scope: _ReviewScope) -> None:
         settings = config.agents[scope.agent].skill_learning
         progress = ReviewProgress()
         try:
@@ -226,7 +221,6 @@ class SkillReviewRunner:
                     session_id=scope.session,
                     identity=scope.identity,
                     skills_root=skills_root,
-                    captured=captured,
                     progress=progress,
                 ),
                 timeout=settings.timeout_seconds,

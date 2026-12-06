@@ -8,23 +8,42 @@ __all__ = ["SkillLearningConfig"]
 
 
 class SkillLearningConfig(BaseModel):
-    """Periodically review standalone agent conversations and maintain learned workspace skills."""
+    """Review standalone agent conversations for durable improvements to learned workspace skills."""
 
     model_config = ConfigDict(extra="forbid")
 
     enabled: bool = Field(default=False, description="Review conversations and maintain learned workspace skills")
     model: str | None = Field(
         default=None,
-        description="Review model alias; defaults to the model of the reviewed response",
+        description="Editor model alias; defaults to the agent's resolved room or thread model",
         json_schema_extra=dashboard_hint(reference="model"),
     )
     review_interval: int = Field(
         default=10,
         ge=1,
         le=1000,
-        description="Model replies, counting each tool-calling step, between reviews of one conversation",
+        deprecated=True,
+        description="Deprecated compatibility field; evidence-based skill learning ignores this value",
     )
-    timeout_seconds: int = Field(default=120, ge=10, le=900, description="Maximum seconds per review")
+    cooldown_seconds: int = Field(
+        default=1800,
+        ge=0,
+        le=86400,
+        description="Minimum seconds between review attempts in one conversation",
+    )
+    triage_model: str | None = Field(
+        default=None,
+        description="Optional candidate-filter model alias; omit to review in one stage",
+        json_schema_extra=dashboard_hint(reference="model"),
+    )
+    max_input_tokens: int = Field(
+        default=100_000,
+        ge=4_000,
+        le=600_000,
+        description="Aggregate input token budget for the editor",
+    )
+    max_tool_calls: int = Field(default=6, ge=1, le=32, description="Maximum tool calls per review")
+    timeout_seconds: int = Field(default=90, ge=10, le=900, description="Maximum seconds per review")
     notify: bool = Field(default=True, description="Post a notice in the conversation when a review changes skills")
     archive_after_days: int = Field(
         default=30,

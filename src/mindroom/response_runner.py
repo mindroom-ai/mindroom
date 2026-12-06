@@ -134,7 +134,6 @@ from mindroom.room_tree.note import with_room_tree
 from mindroom.run_telemetry import TurnTelemetry, prior_provider_calls
 from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.scheduling.scheduled_run_records import record_silent_schedule_started_if_needed
-from mindroom.skill_learning.capture import SkillReviewCapture
 from mindroom.teams.envelope import TeamTurnSpec, team_response_stream
 from mindroom.teams.formation import select_ad_hoc_team_mode
 from mindroom.teams.members import allow_direct_private_team_agents
@@ -563,25 +562,22 @@ class ResponseRunner:
     def _response_skill_review(
         self,
         request: ResponseRequest,
-        runtime: PreparedResponseRuntime,
         *,
         session_id: str,
         execution_identity: ToolExecutionIdentity | None,
-    ) -> tuple[Callable[[str], Coroutine[Any, Any, None]] | None, PreparedResponseRuntime]:
+    ) -> Callable[[str], Coroutine[Any, Any, None]] | None:
         """Stop the conversation's running review, and return a person's response's skill-review handoff.
 
-        Like Hermes, a response starting in a conversation stops its running review. The returned runtime records the
-        response's final request for the review to fork. A contact turn, which the other side drives, skips reviews.
+        A new response stops its running review. A contact turn, which the other side drives, skips reviews.
         """
         config = self.deps.runtime.config
         agent_name = self.deps.agent_name
         if not _skill_learning_enabled(config, agent_name) or request.contact is not None:
-            return None, runtime
+            return None
         reviews = self.deps.runtime.orchestrator.skill_reviews
         reviews.cancel(config, agent_name=agent_name, session_id=session_id, identity=execution_identity)
         if not _requested_by_a_person(request.response_envelope.origin):
-            return None, runtime
-        capture = SkillReviewCapture()
+            return None
 
         async def count(run_id: str) -> None:
             current = self.deps.runtime.config
@@ -593,11 +589,10 @@ class ResponseRunner:
                 session_id=session_id,
                 identity=execution_identity,
                 run_id=run_id,
-                captured=capture.latest,
                 correlation_id=correlation_id_for_request(request),
             )
 
-        return count, replace(runtime, skill_review_capture=capture)
+        return count
 
     def _note_final_delivery_timing(self, request: ResponseRequest, delivery: FinalDeliveryOutcome) -> None:
         """Mark the terminal visible reply and response completion for one delivery."""
@@ -1405,7 +1400,6 @@ class ResponseRunner:
             active_model_name=runtime.active_model_name,
             active_event_ids=frozenset(active_event_ids),
             participation=runtime.participation,
-            skill_review_capture=runtime.skill_review_capture,
             model_prompt=runtime.model_prompt,
             compaction_lifecycle=compaction_lifecycle,
             refresh_scheduler=self.locked.knowledge_refresh_scheduler(),
@@ -2946,9 +2940,8 @@ class ResponseRunner:
                 origin=request.response_envelope.origin,
             )
         )
-        queue_skill_review, runtime = self._response_skill_review(
+        queue_skill_review = self._response_skill_review(
             request,
-            runtime,
             session_id=session_id,
             execution_identity=execution_identity,
         )

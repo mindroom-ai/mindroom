@@ -16,7 +16,7 @@ So a request whose conversation a compaction or a history limit rewrote sends it
 the same messages, such as a retry or a resumed run, sends the same held prompt and updates.
 
 Only a conversation's own turns write its file. A run that only reads it (``ModelRequest.prompt_hold_pin``), such
-as a skill review's fork or an approval resumed after its turn, is sent what the file held at its first request
+as an approval resumed after its turn, is sent what the file held at its first request
 when it continues that as it is and its newest answer records a request sent the same, and its own requests
 otherwise: every request of the run is sent the same prompt, the one the run it continues was sent.
 

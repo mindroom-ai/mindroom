@@ -5411,9 +5411,9 @@ agents:
     display_name: Assistant
     skill_learning:
       enabled: true
-      model: null  # null reviews on the response's own model and reuses its prompt cache
-      review_interval: 10
-      timeout_seconds: 120
+      model: null  # Use the agent's current conversation model
+      triage_model: null  # Run the editor directly
+      timeout_seconds: 90
       notify: true
       archive_after_days: 30
 ```
@@ -5429,11 +5429,14 @@ All `agents.<name>.skill_learning` fields are optional, and unknown fields are r
 | Field | Type | Default | Bounds and behavior |
 |---|---|---|---|
 | `enabled` | boolean | `false` | Count completed standalone responses, review conversations that reach the interval, and offer the `skill_manage` tool. |
-| `model` | string or null | `null` | Review model alias from `models`; null reviews on the model the response used and reuses its prompt cache, while another model replays a digest of the conversation. |
-| `review_interval` | integer | `10` | 1–1000 model replies per conversation between reviews, counting each tool-calling step. |
-| `timeout_seconds` | integer | `120` | 10–900 seconds per review. |
+| `model` | string or null | `null` | Editor model alias from `models`. With `null`, use the agent's current conversation model without chat-only budget or cheap-model substitutions. |
+| `triage_model` | string or null | `null` | Optional model alias for a candidate filter before the editor. With `null`, run the editor directly. |
+| `review_interval` | integer | `10` | 1–1000 model replies per conversation between reviews. |
+| `timeout_seconds` | integer | `90` | 10–900 seconds for the model review, including triage if configured. |
+| `max_input_tokens` | integer | `100000` | 4000–600000 editor input tokens across requests, capped at 75% of the model's `context_window` if configured. |
+| `max_tool_calls` | integer | `6` | 1–32 editor tool calls per review. |
 | `notify` | boolean | `true` | Post an `m.notice` in the conversation when a review changes skills. |
-| `archive_after_days` | integer | `30` | 0–3650 days with no use, creation, or `skill_manage` edit before a learned skill is archived; `0` keeps learned skills indefinitely. |
+| `archive_after_days` | integer | `30` | 0–3650 days since the last use or creation; edits do not reset inactivity. `0` keeps learned skills indefinitely. |
 
 ### When reviews run
 
@@ -5448,27 +5451,16 @@ Counts live in memory, so a restart starts every count over, and a review that f
 
 ### What a review sees
 
-By default, the review resends the final model request of the response that made the conversation due, on the same model with the review prompt appended.
-The provider can serve it from its prompt cache, and the review sees the conversation verbatim, including tool calls and results.
-This request is sent unredacted, because it is the request the same provider just received.
+A review sends a compact digest of stored conversation evidence, an index of headings and rules from the agent's workspace context files and `MEMORY.md`, and a skill catalog. The digest emphasizes human corrections, failed tools and possible recovery, loaded skills, and final outcomes. Credential redaction is best-effort and runs before evidence is clipped.
 
-The review instead replays a digest of the stored conversation on a separate request when `skill_learning.model` names another model, the agent runs in minimal mode, or the final request cannot be reused or is too large for the review's input budget.
-A digest shows the newest 24 messages verbatim and older messages shortened, leaves out older tool results, and redacts credential-like values on a best-effort basis.
-Without its own `model`, a digest replay runs on the model the response used.
+If `triage_model` is set, it proposes candidates for the editor to verify. An invalid result, failure, or `NO_OP` skips the editor. Both stages use the `memory` purpose for [AI policy](https://docs.mindroom.chat/configuration/#ai-policy-ai_policy), and only `skill` and `skill_manage` are available to the editor.
 
-A review's input budget scales with the review model's `context_window`.
-Set `context_window` on the agent's model so long conversations can still be reviewed verbatim; without it, a final request over about 30,000 input tokens is replayed as a digest.
-A review makes a bounded number of tool calls and stops after `timeout_seconds`.
-
-Only the skill tools run during a review; any other tool the agent has answers that it is not available, and scripts never run.
-Provider-hosted tools, such as a provider's web search, stay available because the provider runs them.
-The review prompt asks for class-level skills that capture lessons rather than logs, treats user corrections as first-class signals, prefers patches over rewrites, and excludes environment-specific failures, transient errors, one-off narratives, and unresolved attempts.
-Override it through the `SKILL_REVIEW_PROMPT` [built-in prompt override](https://docs.mindroom.chat/configuration/#built-in-prompt-overrides).
+The editor defaults to no change. It only saves durable standing preferences or workflows, or verified non-obvious local fixes, that are not already covered by standing context or an existing skill. Override the instructions with `SKILL_REVIEW_PROMPT` and `SKILL_TRIAGE_PROMPT` in [built-in prompt overrides](https://docs.mindroom.chat/configuration/#built-in-prompt-overrides).
 
 ### The skill_manage tool
 
 Agents with skill learning enabled get a `skill_manage` tool, and the review writes skills with the same tool.
-When an agent with skill learning also has active tool search (at least one other deferred toolkit), auto-injected `skill_manage` is automatically deferred behind tool search while still preserving forked review prompt-cache reuse.
+When an agent with skill learning also has active tool search (at least one other deferred toolkit), auto-injected `skill_manage` is automatically deferred behind tool search.
 Other agents can list `skill_manage` in `tools` (inline or with `defer: true`) to save skills from chat.
 Its actions are `create` a skill from a full `SKILL.md`, `patch` text in `SKILL.md` or a support file, `edit` to replace `SKILL.md`, and `write_file` or `remove_file` for one support file at a skill-relative path such as `checklist.md`, `assets/template.json`, or `references/cloud/rollback.md`.
 It cannot delete a skill; unused learned skills are archived, and you remove any skill by deleting its directory.
@@ -5504,7 +5496,7 @@ Private agents learn only from and into the requester's private workspace, and s
 Before `skill_manage` replaces or removes a file, in chat or in a review, it saves the previous version under `skills/.history/<skill>/`, keeping the ten newest versions.
 Copy a saved version back to restore it.
 
-Before each review, learned skills with no use, creation, or `skill_manage` edit for `archive_after_days` days move to `skills/.archive/<skill>--<timestamp>`; nothing is deleted.
+Before each review, learned skills with no use or creation for `archive_after_days` days move to `skills/.archive/<skill>--<timestamp>`; nothing is deleted.
 Move a directory back to `skills/<skill>/` to restore it.
 Archiving a skill forgets its ownership record, and a deleted skill's record is forgotten at the next review, so a skill restored or recreated after that starts a new inactivity period.
 A restored learned skill still carries `learned: true` and stays learner-owned; add `pinned: true` to keep the learner from editing or archiving it.
@@ -20408,7 +20400,7 @@ Do not report or "fix" these; they are deliberate.
   Counting them would rotate the session about every ten seconds while a reply streams, each rotation sharing a new key with every device.
 - A [temporary secret](https://docs.mindroom.chat/tools/execution-and-coding/#temporary_secrets) reaches the shell commands of the conversation whose requester gave it, in a worker too, and MindRoom removes it from tool results only on a best-effort basis; the requester accepts with each card that the agent's commands hold the value.
   A value kept for 24 hours lies unencrypted in a file of the primary, as the credential store's files do.
-- A skill review may resend the reviewed conversation unredacted to the provider that just received it, and a digest replay redacts credentials only on a best-effort basis; see [What a review sees](https://docs.mindroom.chat/skills/#what-a-review-sees).
+- A skill review sends a bounded digest of scoped conversation evidence and an index of workspace-confined context files; it redacts credentials on a best-effort basis. Both model stages use the `memory` AI policy purpose; see [What a review sees](https://docs.mindroom.chat/skills/#what-a-review-sees).
   The check that refuses skill files holding a literal credential is a heuristic for common formats; a miss is not a vulnerability, because skills live in the agent's own workspace next to the conversation history that already held the value.
 - Automatic skill learning trusts the `metadata.mindroom` frontmatter flags and the provenance and usage in `skills/.usage.json` inside the workspace, which worker code can change; that only lets it make the learner edit or archive skills worker code could already change itself.
 - `skill_manage`, used in chat by agents that list it or learn skills and by skill reviews, runs in the primary process and writes only below the agent's workspace `skills/` directory through no-follow descriptors, regardless of `file_access`, like MindRoom-owned output.
@@ -29123,7 +29115,7 @@ notify    at most once per hour
 Check whether the run was a runaway loop, such as the same tool call repeated or calls to unknown tools, or legitimate long work.
 Each call to a tool the run does not offer logs a `tool_not_offered` warning, and each call whose arguments cannot be decoded logs an `invalid_tool_arguments` warning with `reason` `decode` or `not_object`; both carry `entity` and `tool_name`, never the arguments.
 For legitimate long work, raise that entity's `max_tool_calls_per_turn`.
-Skill reviews also log this record under the reviewed agent's name, with a fixed `budget` of 16 that `max_tool_calls_per_turn` does not change.
+Skill reviews also log this record under the reviewed agent's name, with a `budget` from `skill_learning.max_tool_calls` rather than `max_tool_calls_per_turn`.
 
 ### `model_call_limit_reached`
 

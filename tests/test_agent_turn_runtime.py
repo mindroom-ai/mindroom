@@ -80,7 +80,6 @@ from mindroom.response_sources import ResponseSources
 from mindroom.response_turn import ResponsePausedForApproval, ResponseTurnContext, TurnSinks
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession
-from mindroom.skill_learning.capture import SkillReviewCapture
 from mindroom.thread_models import resolve_thread_model_override
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
 from mindroom.tool_jobs.resources import execution_resources
@@ -1690,7 +1689,7 @@ async def test_the_hooks_of_a_reply_are_installed_in_their_documented_order(
 
     monkeypatch.setattr(ai, "run_agent", capturing)
 
-    await _stream(reply, participation=ParticipationGate(), skill_review_capture=SkillReviewCapture())
+    await _stream(reply, participation=ParticipationGate())
 
     hooks = captured["hooks"]
     assert [function.__qualname__.split(".")[0] for function in hooks.before_request] == [
@@ -1709,7 +1708,6 @@ async def test_the_hooks_of_a_reply_are_installed_in_their_documented_order(
     assert [middleware.__name__ for middleware in hooks.tool_middleware] == ["middleware"]
     assert len(hooks.after_tool_batch) == 1
     assert len(hooks.on_resume_entry) == 1
-    assert hooks.on_loop_end is not None
     assert captured["request_template"].native_compaction is None
 
 
@@ -2000,25 +1998,6 @@ async def test_session_state_a_tool_changes_is_saved_with_the_run(
     session = reply.storage.load_session(SESSION_ID)
     assert session is not None
     assert session.session_state == {"remembered": "blue"}
-
-
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("probe")
-async def test_the_skill_review_capture_keeps_the_final_request(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A response that counts toward skill learning leaves its final request, ending in the model's answer."""
-    reply = _reply(tmp_path, monkeypatch, [calls(tool_call("touch", "call_1", label="a")), answer("Final answer.")])
-    capture = SkillReviewCapture()
-
-    await _stream(reply, skill_review_capture=capture)
-
-    assert capture.latest is not None
-    assert (capture.latest.run_id, capture.latest.model_name) == ("run-1", "default")
-    final = capture.latest.request.messages[-1]
-    assert (final.role, final.content) == ("assistant", "Final answer.")
-    assert {"remember", "touch"} <= {tool.name for tool in capture.latest.request.tools}
 
 
 def _runner(reply: _Reply) -> ResponseRunner:

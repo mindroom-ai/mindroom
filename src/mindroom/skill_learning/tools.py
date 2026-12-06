@@ -3,8 +3,7 @@
 In chat, ``skill_manage`` changes any workspace skill and the skills it creates belong to their human owner, like
 Hermes' foreground ``skill_manage``. In a review, the learner changes only learner-owned skills, must load a file in the
 same review before changing it, and records each change as it lands, like Hermes' background-review guards. The review's
-read tools take the names and arguments of the agent's skill tools, so a review can serve the schemas the agent's own
-request advertised.
+read tools take the names and arguments of the agent's skill tools, so a review can serve the same schemas.
 """
 
 from __future__ import annotations

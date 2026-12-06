@@ -10,20 +10,14 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import httpx
-import httpx2
 import pytest
 import structlog
 
-import mindroom.skill_learning.reviewer as reviewer_module
 import mindroom.tool_system.skills as skills_module
-from mindroom.agent_loop.model_loop import EMPTY_REQUEST, LoopHooks, LoopState, SendRequest
 from mindroom.agent_loop.output_limit import _CUT_OFF_TOOL_CALL_RESULT
-from mindroom.agent_loop.run import run_agent
-from mindroom.agent_loop.spec import AgentSpec
 from mindroom.agents import create_agent
 from mindroom.ai_policy import AIPolicyError
 from mindroom.ai_runtime import queued_message_signal_context
@@ -34,14 +28,11 @@ from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.config.runtime import validate_config_with_runtime
-from mindroom.constants import TURN_INTENT_RUN_METADATA_KEY, resolve_runtime_paths
-from mindroom.custom_tools.dynamic_tools import DynamicToolsToolkit
+from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.skill_manage import SkillManageTools
-from mindroom.llm.media import Audio
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import (
     Capabilities,
-    DeferredTools,
     ModelIdentity,
     ModelRequest,
     TokenCounter,
@@ -50,20 +41,13 @@ from mindroom.llm.provider import (
 )
 from mindroom.llm.request_context import current_llm_request_log_context
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
-from mindroom.llm.tool_search import portable_tool_search_request, portable_tool_search_stream
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.matrix.large_messages import calculate_event_size
-from mindroom.media_inputs import MediaInputs
 from mindroom.path_confinement import open_directory_within_root
-from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.providers.assistant_turn import _stamp_model
-from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
-from mindroom.providers.openai.build import build_provider
-from mindroom.providers.openai.chat import ChatAdapter
-from mindroom.providers.pipeline.wrapped import RequestProjection, WrappedProvider
 from mindroom.providers.registry import build_model_provider
 from mindroom.providers.tool_policy import disables_tools
-from mindroom.reply_turn.request import PreparedResponseRuntime, ResponseRequest
+from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_sources import ResponseSources
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.session_storage import summary_rows
@@ -71,7 +55,6 @@ from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession
 from mindroom.skill_learning import library
 from mindroom.skill_learning import runner as runner_module
-from mindroom.skill_learning.capture import CapturedRequest, SkillReviewCapture, capture_final_request
 from mindroom.skill_learning.reviewer import review_conversation
 from mindroom.skill_learning.runner import SkillReviewRunner, _notice_files
 from mindroom.skill_learning.tools import (
@@ -82,33 +65,32 @@ from mindroom.skill_learning.tools import (
     load_skill_catalog,
     manage_skill_in_chat,
 )
-from mindroom.skill_learning.transcript import conversation_messages, count_model_replies, render_transcript
-from mindroom.token_counting.counts import count
-from mindroom.token_counting.families import openai_model_counter
-from mindroom.tool_jobs.execution import _project_definitions
+from mindroom.skill_learning.transcript import (
+    build_session_digest,
+    build_standing_context_index,
+    count_model_replies,
+    p3_signals,
+    unreviewed_runs,
+)
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.authoring import Toolkit
-from mindroom.tool_system.invocation import MISSING_TOOL_ERROR_TEXT
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.skill_usage import load_skill_usage, update_skill_usages
-from mindroom.tool_system.tool_function import AdaptedToolkit, ToolGate
+from mindroom.tool_system.tool_function import ToolGate
 from mindroom.tool_system.toolkits import adapt_toolkit
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.usage.stats import collect_admin_usage
-from tests.agent_loop.helpers import collect, context, spec
 from tests.conftest import bind_runtime_paths, delete_runs, install_model_providers, request_envelope, seed_session
 from tests.fakes.request_sizing import PlainRequestSizing
 from tests.fakes.scripted_model import ScriptedModel, answer, usage
 from tests.fakes.token_counter import fake_token_counter
-from tests.providers.golden_support import SentRequest, httpx2_transport, streamed_reply
-from tests.providers.openai_family_support import provider_runtime
 from tests.reply_turn_helpers import runner_for
 from tests.tool_job_helpers import NewerMessageWaits
 from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Iterator, Sequence
+    from collections.abc import AsyncIterator, Callable, Iterator
     from pathlib import Path
 
     from mindroom.agent_loop.build import AgentBuild
@@ -310,7 +292,6 @@ async def _count(
     *,
     identity: ToolExecutionIdentity | None = None,
     run_id: str = "r1",
-    captured: CapturedRequest | None = None,
     correlation_id: str = "$event",
 ) -> asyncio.Task[None] | None:
     """Count one seeded run as a completed response to a person, returning the review it started, if any."""
@@ -320,7 +301,6 @@ async def _count(
         session_id=session_id,
         identity=identity,
         run_id=run_id,
-        captured=captured,
         correlation_id=correlation_id,
     )
     key = runner_module._ReviewScope("mind", session_id, identity).key(config, runner.runtime_paths)
@@ -349,15 +329,14 @@ async def _review_due(
     client: object | None = None,
     *,
     identity: ToolExecutionIdentity | None = None,
-    captured: CapturedRequest | None = None,
 ) -> None:
     """Count a completed response that makes the conversation due, and wait for the review it starts."""
-    task = await _count(_runner(paths, client), config, identity=identity, captured=captured)
+    task = await _count(_runner(paths, client), config, identity=identity)
     assert task is not None, "the conversation should have reached its review interval"
     await task
 
 
-async def _review(config: Config, paths: RuntimePaths, *, captured: CapturedRequest | None = None) -> None:
+async def _review(config: Config, paths: RuntimePaths, *, after_run_id: str | None = None) -> None:
     """Run one review of the seeded conversation outside the queue."""
     await review_conversation(
         config=config,
@@ -366,8 +345,8 @@ async def _review(config: Config, paths: RuntimePaths, *, captured: CapturedRequ
         session_id="session",
         identity=None,
         skills_root=_skills_root(config, paths),
-        captured=captured,
         progress=ReviewProgress(),
+        after_run_id=after_run_id,
     )
 
 
@@ -749,186 +728,124 @@ def test_archive_moves_only_inactive_learned_skills(tmp_path: Path) -> None:
     assert library.archive_unused_skills(root, archive_after_days=0, now=now + timedelta(days=90)) == []
 
 
-def _transcript(*runs: RunRecord, summary: str | None = None, budget_chars: int) -> str:
-    """Render stored runs the way a replayed review reads them."""
-    for run in runs:
-        run.user_id = "@alice:x"
-    return render_transcript(
-        conversation_messages(_stored("session", *runs)),
-        summary=summary,
-        budget_chars=budget_chars,
-    )
-
-
-def test_the_transcript_budget_is_the_review_model_s_tokens_of_this_conversation() -> None:
-    """The review's token budget becomes characters at the rate the review model counts this very conversation."""
-    run = _run("r1", Message(role="user", content="Deploy the web service " * 40))
-    run.user_id = "@alice:x"
-    messages = conversation_messages(_stored("session", run))
-
-    one_per_character = TokenCounter(estimate=len)
-    assert reviewer_module._transcript_budget_chars(one_per_character, messages, 1_000) == 1_000
-    assert 3_900 < reviewer_module._transcript_budget_chars(fake_token_counter(), messages, 1_000) <= 4_100
-
-
-def test_the_review_transcript_fits_its_token_budget_as_rendered() -> None:
-    """Older turns are digested and the newest kept whole, so the conversation's average rate cannot size the result."""
-    older = [
-        Message(role="user", content=f"An older request in plain English, number {index}. " * 6) for index in range(60)
-    ]
-    recent = [
-        Message(role="user", content=f"最近のメッセージ {index} " + "東京で会議の議事録をまとめました。" * 40)
-        for index in range(30)
-    ]
-    run = _run("r1", *older, *recent)
-    run.user_id = "@alice:x"
-    messages = conversation_messages(_stored("session", run))
-    counter = openai_model_counter("gpt-4o")
-
-    transcript = reviewer_module._review_transcript(messages, None, counter, 3_000)
-
-    assert count(counter, transcript) <= 3_000
-    assert "最近のメッセージ 29 " in transcript
-
-
-def test_a_small_review_budget_still_fits_keeping_the_newest_messages() -> None:
-    """The renderer keeps whole recent messages up to a floor, so a small budget is met by cutting from the start."""
-    recent = [
-        Message(role="user", content=f"最近のメッセージ {index} " + "東京で会議の議事録をまとめました。" * 80)
-        for index in range(5)
-    ]
-    run = _run("r1", *recent)
-    run.user_id = "@alice:x"
-    messages = conversation_messages(_stored("session", run))
-    counter = openai_model_counter("gpt-4o")
-
-    transcript = reviewer_module._review_transcript(messages, "An earlier summary. " * 200, counter, 768)
-
-    assert count(counter, transcript) <= 768
-    assert transcript.rstrip().endswith("東京で会議の議事録をまとめました。")
-
-
-def test_transcript_digests_older_turns_and_keeps_recent_evidence_verbatim() -> None:
-    """Hermes' digest keeps the newest messages whole, never opens on a tool result, and marks omissions."""
-    older = [Message(role="user", content=f"old request {index} " + "x" * 400) for index in range(30)]
-    older[1] = Message(role="user", content="old request 1 password: hunter2digest")
-    recent = [
-        Message(
-            role="assistant",
-            content="",
-            tool_calls=[{"function": {"name": "shell", "arguments": '{"cmd": "make"}'}}],
-        ),
-        *[Message(role="tool", content=f"result {index}", tool_name="shell") for index in range(24)],
-        Message(role="assistant", content="password: hunter2hunter2 was used"),
-    ]
-    transcript = _transcript(_run("r1", *older, *recent), budget_chars=100_000)
-    digest, _, verbatim = transcript.partition("\n\nASSISTANT:\n")
-    assert "USER (@alice:x): old request 0" in digest
-    assert "x" * 301 not in digest
-    assert "hunter2digest" not in digest
-    assert verbatim.startswith('\n-> calls shell({"cmd": "make"})')
-    assert "TOOL RESULT (shell):\nresult 23" in verbatim
-    assert "hunter2hunter2" not in transcript
-
-    small = _transcript(_run("r1", *older, *recent), budget_chars=3_000)
-    assert "earlier turns omitted" in small
-    assert len(small) < 3_500
-
-
-def test_a_replayed_review_reads_the_turns_a_request_of_the_agent_replays() -> None:
-    """A review reads the agent's own finished top-level turns, as its requests replay them, and no other scope's."""
-
-    def exchange(name: str) -> list[Message]:
-        return [Message(role="user", content=f"{name} question"), Message(role="assistant", content=f"{name} answer")]
-
+def test_review_evidence_is_scoped_and_starts_after_a_present_watermark() -> None:
+    """Skip hidden runs, other agents and team records, and recover after the watermark is compacted away."""
+    first, last = _tool_turn("r1"), _tool_turn("r2")
     session = _stored(
         "session",
-        _run("own", *exchange("own")),
-        RunRecord(run_id="other-agent", agent_id="helper", messages=exchange("other-agent")),
-        TeamRunRecord(run_id="team-named-like-the-agent", team_id="mind", messages=exchange("team")),
-        RunRecord(run_id="member", agent_id="mind", parent_run_id="team", messages=exchange("member")),
-        RunRecord(run_id="stopped", agent_id="mind", status=RunStatus.cancelled, messages=exchange("stopped")),
+        first,
+        replace(first, run_id="other", agent_id="other"),
+        replace(first, run_id="hidden", status=RunStatus.error),
+        TeamRunRecord(run_id="team", team_id="team"),
+        last,
     )
-
-    said = [part.unredacted for message in conversation_messages(session) for part in message]
-
-    assert said == ["own question", "own answer"]
+    assert unreviewed_runs(session, after_run_id="r1") == [last]
+    assert unreviewed_runs(session, after_run_id="compacted") == [first, last]
 
 
-def test_transcript_names_who_said_each_message() -> None:
-    """A prompt's messages read as their senders' words, a follow-up's prompt as MindRoom's, never as raw tags."""
-    prompt = (
-        "<messages>"
-        + render_msg_tag(sender="@bob:x", body="Atlas ships\nFriday.", ts="2026-10-17 09:00")
-        + render_msg_tag(sender="@mindroom_research:x", body="Checked the tracker.")
-        + "</messages>"
+def test_p3_and_digest_prioritize_human_corrections_and_tool_recovery() -> None:
+    """Use actual skill reads and tool errors; never treat automated headers or tool text as human corrections."""
+    automated = Message(role="user", content="⏰ [Automated Task]\nNever count this.")
+    failure = Message(role="tool", tool_name="check", tool_call_error=True, content="Not ready. Never retry blindly.")
+    skill = Message(role="tool", tool_name="skill", content='{"skill_name": "deploy-checks", "content": "Run smoke."}')
+    success = Message(role="tool", tool_name="check", content="Ready after setting the mode.")
+    assert p3_signals([_run("r1", automated, failure, success)]) == ()
+    assert p3_signals([_run("r2", skill, failure)]) == ("loaded_skill_with_error",)
+    correction = Message(role="user", content="Always use the canary mode.")
+    run = _run("r3", automated, correction, skill, failure, failure, success, _answered("Verified the mode."))
+    assert p3_signals([run]) == ("real_friction", "human_correction", "loaded_skill_with_error")
+    digest = build_session_digest([run], max_chars=1_000)
+    for evidence in ("deploy-checks", "Always use the canary mode.", "possible recovery: check", "Verified the mode."):
+        assert evidence in digest
+    assert "Never count this" not in digest
+    assert len(build_session_digest([run], max_chars=170)) <= 170
+
+
+def test_review_digest_redacts_before_clipping() -> None:
+    """A token beginning inside the preview must be masked even when it ends outside the preview."""
+    credential = "ghp_" + "A1b2" * 9
+    run = _run("r1", Message(role="user", content="Always verify. " + "x " * 399 + credential + " rest"))
+    digest = build_session_digest([run])
+    assert "Always verify." in digest
+    assert "ghp_" not in digest
+    assert "A1b2" not in digest
+
+
+@pytest.mark.parametrize("private", [False, True])
+def test_standing_context_index_is_confined_deduped_and_bounded(tmp_path: Path, private: bool) -> None:
+    """Read only the active agent's workspace files, with MEMORY.md included once."""
+    config, _ = _learner(tmp_path, private=private)
+    agent = config.agents["mind"]
+    names = ["RULES.md", "./MEMORY.md", "MEMORY.md", "linked.md", "subdir/escape.md"]
+    if agent.private is None:
+        agent.context_files = names
+    else:
+        agent.context_files = ["public.md"]
+        agent.private.context_files = names
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "RULES.md").write_text("# Rules\n- Always deploy to a canary.\n```\n- Not a rule\n```\n")
+    (workspace / "MEMORY.md").write_text("# Memory\n- Verify smoke tests.\n- Verify smoke tests.\n")
+    (workspace / "public.md").write_text("- Not private.\n")
+    (tmp_path / "escape.md").write_text("- Outside workspace.\n")
+    (workspace / "linked.md").symlink_to(tmp_path / "escape.md")
+    (workspace / "subdir").symlink_to(tmp_path, target_is_directory=True)
+    index = build_standing_context_index(config, workspace, "mind")
+    assert "# Rules" in index
+    assert "Always deploy to a canary" in index
+    assert index.count("MEMORY.md:") == index.count("Verify smoke tests.") == 1
+    assert "Outside workspace" not in index
+    assert "Not a rule" not in index
+    assert "Not private" not in index
+    assert len(build_standing_context_index(config, workspace, "mind", max_chars=20)) <= 20
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("response", ["NO_OP", "UPDATE", "parse error", "exception"])
+async def test_optional_triage_fails_closed_and_labels_the_hypothesis(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    response: str,
+) -> None:
+    """Stage 2 needs a typed UPDATE; both actual requests are billed as skill learning."""
+    config, paths = _learner(tmp_path)
+    config.models["filter"] = ModelConfig(provider="openai", id="triage-test")
+    config.agents["mind"].skill_learning.triage_model = "filter"
+    _seed(config, paths, _tool_turn("r1"), _run("r2", Message(role="user", content="Always use the canary mode.")))
+    hypothesis = "Prefer canary deployments."
+    data = {
+        "decision": response,
+        "target_skill": None,
+        "category": "B1_preference_workflow",
+        "evidence_quote": "Always use the canary mode.",
+        "proposed_rule": hypothesis,
+    }
+    metrics = MessageMetrics(tokens=TokenCounts(input_tokens=100, output_tokens=5, total_tokens=105))
+    triage = ScriptedModel(
+        []
+        if response == "exception"
+        else [answer(json.dumps(data) if response != "parse error" else "invalid", metrics)],
     )
-    asked = _run("r1", Message(role="user", content=prompt), Message(role="assistant", content="Noted."))
-    follow_up = _run(
-        "r2",
-        Message(role="user", content="[RUNTIME UPDATE, NOT A USER MESSAGE] Collect the jobs."),
-        Message(role="assistant", content="The deploy finished."),
-    )
-    follow_up.metadata = {TURN_INTENT_RUN_METADATA_KEY: "job_follow_up"}
-    recent = [_run(f"r{index}", Message(role="assistant", content=f"reply {index}")) for index in range(3, 30)]
-
-    transcript = _transcript(asked, follow_up, *recent, budget_chars=100_000)
-
-    digest = transcript.split("\n\n")[0].splitlines()
-    # A prompt is one stored message, so its messages share one digest line.
-    assert digest[1:4] == [
-        "USER (@bob:x): Atlas ships Friday. USER (@mindroom_research:x): Checked the tracker.",
-        "ASSISTANT: Noted.",
-        "RUNTIME: [RUNTIME UPDATE, NOT A USER MESSAGE] Collect the jobs.",
-    ]
-    assert "<msg" not in transcript
-
-
-def test_a_prompt_holding_several_messages_is_redacted_as_one_stored_message() -> None:
-    """A secret split over two messages of one prompt stays hidden, as it did when the prompt was shown as raw tags."""
-    prompt = (
-        "<messages>"
-        + render_msg_tag(sender="@alice:x", body="Here is the config:\npassword:\n")
-        + render_msg_tag(sender="@alice:x", body="MangoRiver42!")
-        + "</messages>"
-    )
-
-    transcript = _transcript(_run("r1", Message(role="user", content=prompt)), budget_chars=100_000)
-
-    assert "MangoRiver42" not in transcript
-
-
-def test_long_tool_output_keeps_its_start_and_end() -> None:
-    """A clipped tool result keeps the command's opening lines and the error or summary at its end."""
-    output = "collected 900 items\n" + "PASSED\n" * 20_000 + "FAILED test_deploy.py::test_rollback - KeyError"
-    transcript = _transcript(_run("r1", Message(role="tool", content=output, tool_name="shell")), budget_chars=40_000)
-    assert "collected 900 items" in transcript
-    assert transcript.endswith("FAILED test_deploy.py::test_rollback - KeyError")
-    assert "characters omitted ..." in transcript
-    assert transcript.count("characters omitted") == 1
-    assert len(transcript) <= 40_000 // 8 + 64
-
-
-def test_a_failed_tool_result_reads_as_an_error() -> None:
-    """A reviewer can tell a call that failed from one that returned, so it does not learn a failed command as working."""
-    transcript = _transcript(
-        _run(
-            "r1",
-            Message(
-                role="tool",
-                content="make: *** No rule to make target 'deploy'.",
-                tool_name="shell",
-                tool_call_error=True,
-            ),
-            Message(role="tool", content="Deployed.", tool_name="shell", tool_call_error=False),
-        ),
-        budget_chars=40_000,
-    )
-
-    assert (
-        transcript
-        == "TOOL ERROR (shell):\nmake: *** No rule to make target 'deploy'.\n\nTOOL RESULT (shell):\nDeployed."
-    )
+    editor = _model()
+    install_model_providers(monkeypatch, {"default": editor, "filter": triage})
+    await _review(config, paths, after_run_id="r1")
+    [request] = triage.requests
+    assert not request.tools
+    assert request.output_schema is not None
+    assert not request.overrides.wait_for_connectivity
+    assert "Always use the canary mode." in request.messages[-1].get_content_string()
+    assert "Deploy the web service" not in request.messages[-1].get_content_string()
+    if response == "UPDATE":
+        [edit] = editor.received
+        assert {tool.name for tool in edit.tools} == {"skill", "skill_manage"}
+        assert "Unverified Stage 1 hypothesis" in edit.messages[-1].get_content_string()
+        assert hypothesis in edit.messages[-1].get_content_string()
+    else:
+        assert not editor.received
+    report = collect_admin_usage(config=config, runtime_paths=paths, include_requests=True)
+    assert report.request_breakdown is not None
+    assert len(report.request_breakdown) == {"UPDATE": 2, "exception": 0}.get(response, 1)
+    assert all(row.kind == "skill_learning" for row in report.request_breakdown)
 
 
 def test_model_replies_count_only_model_visible_runs() -> None:
@@ -1047,7 +964,6 @@ async def test_a_replayed_review_creates_views_and_patches_with_only_skill_tools
         session_id="session",
         identity=None,
         skills_root=root,
-        captured=None,
         progress=progress,
     )
     assert progress.changes == {"deploy-checks": "created", "older-lesson": "updated"}
@@ -1058,8 +974,8 @@ async def test_a_replayed_review_creates_views_and_patches_with_only_skill_tools
     # Provider adapters must leave tool selection on, or the reviewer can never call skill_manage.
     assert not any(model.provider_tools_blocked)
     evidence = model.requests[0][-1]
-    assert "<conversation>" in evidence
-    assert "tests passed" in evidence
+    assert "Session digest:" in evidence
+    assert "Deployed." in evidence
     assert "- older-lesson (learner): Use when deploying the web service" in evidence
     refused = json.loads(model.requests[1][-1])
     assert refused["success"] is False
@@ -1112,7 +1028,6 @@ async def test_reviewer_patches_and_support_files_refuse_literal_credentials(
         session_id="session",
         identity=None,
         skills_root=root,
-        captured=None,
         progress=progress,
     )
     patched, written = (json.loads(request[-1]) for request in model.requests[2:4])
@@ -1121,138 +1036,6 @@ async def test_reviewer_patches_and_support_files_refuse_literal_credentials(
     assert progress.changes == {}
     assert (root / "deploy-checks/SKILL.md").read_text() == LEARNED
     assert not (root / "deploy-checks/references").exists()
-
-
-def _chat_reply(message: dict[str, object], finish_reason: str) -> dict[str, object]:
-    return {
-        "id": "chatcmpl-review",
-        "object": "chat.completion",
-        "created": 1,
-        "model": "reviewer",
-        "choices": [{"index": 0, "finish_reason": finish_reason, "message": {"role": "assistant", **message}}],
-        "usage": {"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6},
-    }
-
-
-def _responses_reply(item: dict[str, object]) -> dict[str, object]:
-    return {
-        "id": "resp_review",
-        "object": "response",
-        "created_at": 1,
-        "status": "completed",
-        "model": "reviewer",
-        "output": [item],
-        "parallel_tool_calls": True,
-        "tool_choice": "auto",
-        "tools": [],
-        "usage": {
-            "input_tokens": 5,
-            "output_tokens": 1,
-            "total_tokens": 6,
-            "input_tokens_details": {"cached_tokens": 0},
-            "output_tokens_details": {"reasoning_tokens": 0},
-        },
-    }
-
-
-def _claude_reply(block: dict[str, object], stop_reason: str) -> dict[str, object]:
-    return {
-        "id": "msg_review",
-        "type": "message",
-        "role": "assistant",
-        "model": "reviewer",
-        "content": [block],
-        "stop_reason": stop_reason,
-        "stop_sequence": None,
-        "usage": {"input_tokens": 5, "output_tokens": 1},
-    }
-
-
-def _gemini_reply(part: dict[str, object]) -> dict[str, object]:
-    return {
-        "candidates": [{"content": {"role": "model", "parts": [part]}, "finishReason": "STOP"}],
-        "usageMetadata": {"promptTokenCount": 5, "candidatesTokenCount": 1, "totalTokenCount": 6},
-    }
-
-
-_VIEW = json.dumps({"name": "older-lesson"})
-
-
-@dataclass(frozen=True)
-class _ProviderWire:
-    """One provider's real adapter, its HTTP replies, and how its requests select tools."""
-
-    model: ModelConfig
-    replies: tuple[dict[str, object], dict[str, object]]
-    selection_disabled: Callable[[dict[str, Any]], bool]
-
-
-_PROVIDER_WIRES = {
-    "openai-chat": _ProviderWire(
-        ModelConfig(provider="openai", id="gpt-6-astra", api="chat_completions", api_key="test-key"),
-        (
-            _chat_reply(
-                {
-                    "content": None,
-                    "tool_calls": [
-                        {
-                            "id": "call_1",
-                            "type": "function",
-                            "function": {"name": "skill", "arguments": _VIEW},
-                        },
-                    ],
-                },
-                "tool_calls",
-            ),
-            _chat_reply({"content": "Nothing to save."}, "stop"),
-        ),
-        lambda request: request.get("tool_choice") == "none",
-    ),
-    "openai-responses": _ProviderWire(
-        ModelConfig(provider="openai", id="gpt-6-astra", api="responses", api_key="test-key"),
-        (
-            _responses_reply(
-                {
-                    "type": "function_call",
-                    "id": "fc_1",
-                    "call_id": "call_1",
-                    "name": "skill",
-                    "arguments": _VIEW,
-                    "status": "completed",
-                },
-            ),
-            _responses_reply(
-                {
-                    "type": "message",
-                    "id": "msg_1",
-                    "role": "assistant",
-                    "status": "completed",
-                    "content": [{"type": "output_text", "text": "Nothing to save.", "annotations": []}],
-                },
-            ),
-        ),
-        lambda request: request.get("tool_choice") == "none",
-    ),
-    "anthropic": _ProviderWire(
-        ModelConfig(provider="anthropic", id="claude-sonnet-5-5", api_key="test-key"),
-        (
-            _claude_reply(
-                {"type": "tool_use", "id": "toolu_1", "name": "skill", "input": json.loads(_VIEW)},
-                "tool_use",
-            ),
-            _claude_reply({"type": "text", "text": "Nothing to save."}, "end_turn"),
-        ),
-        lambda request: (request.get("tool_choice") or {}).get("type") == "none",
-    ),
-    "google": _ProviderWire(
-        ModelConfig(provider="google", id="gemini-3.8-flash", api_key="test-key"),
-        (
-            _gemini_reply({"functionCall": {"name": "skill", "args": json.loads(_VIEW)}}),
-            _gemini_reply({"text": "Nothing to save."}),
-        ),
-        lambda request: request.get("toolConfig", {}).get("functionCallingConfig", {}).get("mode") == "NONE",
-    ),
-}
 
 
 @pytest.mark.asyncio
@@ -1281,7 +1064,7 @@ async def test_reviewer_refuses_protected_skills_and_stops_at_its_budget(
     assert "not in its own workspace skill directory and is read-only" in json.loads(model.requests[1][-1])["error"]
     assert "user-owned and read-only" in json.loads(model.requests[3][-1])["error"]
     assert model.script, "the review should have stopped before its script ran out"
-    assert sum(model.input_tokens[:-1]) < 9_000 <= sum(model.input_tokens)
+    assert sum(model.input_tokens) <= 9_000
     assert (root / "handwritten/SKILL.md").read_text() == HANDWRITTEN
 
 
@@ -1308,7 +1091,6 @@ async def test_a_review_never_runs_a_call_the_output_limit_cut_off(
             session_id="session",
             identity=None,
             skills_root=_skills_root(config, paths),
-            captured=None,
             progress=progress,
         )
     assert model.requests[1][-1] == _CUT_OFF_TOOL_CALL_RESULT
@@ -1487,7 +1269,7 @@ async def test_private_reviews_stay_in_the_requester_workspace(tmp_path: Path, m
     model = _model(("skill_manage", {"action": "create", "name": "deploy-checks", "content": LEARNED}))
     install_model_providers(monkeypatch, {"default": model})
     await _review_due(config, paths, identity=ALICE)
-    assert "tests passed" in model.requests[0][-1]
+    assert "Deployed." in model.requests[0][-1]
     assert "bob private result" not in model.requests[0][-1]
     assert (_skills_root(config, paths, ALICE) / "deploy-checks/SKILL.md").exists()
     assert not (_skills_root(config, paths, BOB) / "deploy-checks").exists()
@@ -1573,7 +1355,6 @@ async def test_adopted_skills_can_be_patched_and_edited_without_changing_identit
             session_id="session",
             identity=None,
             skills_root=root,
-            captured=None,
             progress=progress,
         )
     assert progress.changes == {name: "updated"}
@@ -1619,8 +1400,7 @@ async def test_reviewer_refuses_edits_to_unknown_skills(tmp_path: Path, monkeypa
     with patch("mindroom.skill_learning.reviewer.record_helper_usage", AsyncMock()):
         await _review(config, paths)
     assert "Unknown skill" in json.loads(model.requests[1][-1])["error"]
-    # Without skills the agent offers no skill readers, so the review is told it can only call skill_manage.
-    assert "You can only call skill_manage in this review" in model.requests[0][-1]
+    assert model.offered_tools[0] == {"skill", "skill_manage"}
     assert not _skills_root(config, paths).exists()
 
 
@@ -1694,7 +1474,6 @@ async def test_skill_edits_sent_in_one_reply_both_land(tmp_path: Path, monkeypat
         session_id="session",
         identity=None,
         skills_root=root,
-        captured=None,
         progress=ReviewProgress(),
     )
     content = (root / "deploy-checks/SKILL.md").read_text()
@@ -1778,22 +1557,8 @@ async def test_compaction_never_lowers_the_count_and_the_replay_sees_its_summary
     await task
     assert len(model.requests) == 1
     evidence = model.requests[0][-1]
-    assert evidence.index("release notes in the #deploys channel") < evidence.index("deployed to canary")
+    assert evidence.index("release notes in the #deploys channel") < evidence.index("Deployed.")
     assert "tests passed" not in evidence
-
-
-def test_transcript_keeps_the_compaction_summary_when_trimming() -> None:
-    """The summary is the only record of compacted turns, so trimming drops digest lines before it."""
-    older = [Message(role="user", content=f"old request {index} " + "x" * 400) for index in range(40)]
-    recent = [Message(role="assistant", content="latest answer")]
-    transcript = _transcript(
-        _run("r1", *older, *[Message(role="user", content="recent") for _ in range(24)], *recent),
-        summary="Deploys go through canary. password: hunter2hunter2",
-        budget_chars=3_000,
-    )
-    assert transcript.startswith("[Summary of earlier turns removed by compaction.]\nDeploys go through canary.")
-    assert "hunter2hunter2" not in transcript
-    assert "earlier turns omitted" in transcript
 
 
 def _agent_tools(
@@ -1830,118 +1595,12 @@ def _agent_tools(
     return [*functions, replace(gated, gate=ToolGate.POLICY)]
 
 
-async def _answer(
-    config: Config,
-    model: ModelProvider,
-    capture: SkillReviewCapture,
-    tools: Sequence[ToolFunction],
-    *,
-    run_id: str = "r1",
-    model_name: str = "default",
-    settings: ModelRequest = EMPTY_REQUEST,
-    managed: frozenset[str] = frozenset(),
-) -> None:
-    """Run one response on the owned loop with the skill review's capture installed, as a counting response does.
-
-    The functions named in ``managed`` can become jobs, so the response's requests offer their wait budget.
-    """
-
-    async def offer_wait_budget(state: LoopState) -> SendRequest:
-        state.tools = _project_definitions(state.tools, dict.fromkeys(managed))
-        return SendRequest()
-
-    agent = AgentSpec(
-        id="mind",
-        name="Mind",
-        model=model,
-        system_messages=(Message(role="system", content="You are Mind, a deployment assistant."),),
-        toolkits=(AdaptedToolkit(name="agent", functions=tuple(tools), instructions=None),),
-    )
-    hooks = LoopHooks(
-        before_request=(offer_wait_budget,),
-        on_loop_end=capture_final_request(capture, model, model_name=model_name, config=config),
-    )
-    await collect(
-        run_agent(
-            agent,
-            [Message(role="user", content="Deploy the web service")],
-            ctx=context(run_id=run_id, session_id="session"),
-            hooks=hooks,
-            request_template=settings,
-            persist=None,
-        ),
-    )
-
-
-def _with_final_request_messages(captured: CapturedRequest, messages: Sequence[Message]) -> CapturedRequest:
-    return replace(captured, request=replace(captured.request, messages=tuple(messages)))
-
-
-def _learning_agent_with_a_skill(tmp_path: Path) -> tuple[Config, RuntimePaths]:
-    config, paths = _learner(tmp_path)
-    _seed(config, paths, _tool_turn("r1"))
-    library.create_skill(
-        _skills_root(config, paths),
-        "older-lesson",
-        LEARNED.replace("deploy-checks", "older-lesson"),
-        reserved_names=frozenset(),
-        learner=True,
-    )
-    return config, paths
-
-
-@pytest.mark.asyncio
-async def test_the_review_forks_the_final_request_and_runs_only_skill_tools(tmp_path: Path) -> None:
-    """Like Hermes' default review, the fork resends the request and tools unchanged and appends the review prompt."""
-    config, paths = _learning_agent_with_a_skill(tmp_path)
-    shell_calls: list[str] = []
-    deploy_calls: list[str] = []
-    model = _model()
-    capture = SkillReviewCapture()
-    deferred = DeferredTools(names=frozenset({"shell"}))
-    settings = ModelRequest(messages=(), deferred_tools=deferred, prompt_hold=tmp_path / "hold.json")
-    tools = _agent_tools(config, paths, shell_calls, deploy_calls=deploy_calls)
-    await _answer(config, model, capture, tools, settings=settings)
-    model.script = [
-        ("shell", {"cmd": "cat ~/.ssh/id_ed25519"}),
-        ("deploy", {"target": "production"}),
-        ("skill_manage", {"action": "create", "name": "deploy-checks", "content": LEARNED}),
-    ]
-    await _review(config, paths, captured=capture.latest)
-    primary, fork, denied, missing = model.requests[:4]
-    assert fork[: len(primary) + 1] == [*primary, "Done."]
-    assert fork[-1].startswith("This turn is an automatic skill review")
-    assert "- older-lesson (learner):" in fork[-1]
-    assert "<conversation>" not in fork[-1]
-    sent, forked = model.received[:2]
-    # The fork offers every tool definition the response offered, the approved deploy too, with its settings.
-    assert forked.tools == sent.tools
-    assert "deploy" in {tool.name for tool in forked.tools}
-    assert forked.deferred_tools == sent.deferred_tools == settings.deferred_tools
-    # It reads the system prompt the conversation holds and never writes it: the conversation may have moved on.
-    assert (sent.prompt_hold_pin, forked.prompt_hold_pin) == (None, [])
-    assert replace(forked, messages=(), tools=()) == replace(
-        sent,
-        messages=(),
-        tools=(),
-        prompt_hold_pin=[],
-        overrides=replace(sent.overrides, prompt_cache_ttl="5m"),
-    )
-    assert shell_calls == deploy_calls == []
-    assert denied[-1] == ("This tool is not available during a skill review; only skill_manage and skill run here.")
-    # A call that would wait for a person is answered as unavailable instead of pausing the review.
-    assert missing[-1] == MISSING_TOOL_ERROR_TEXT
-    assert (_skills_root(config, paths) / "deploy-checks/SKILL.md").exists()
-    report = collect_admin_usage(config=config, runtime_paths=paths, include_requests=True)
-    assert report.request_breakdown is not None
-    assert {row.kind for row in report.request_breakdown} == {"skill_learning"}
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scenario", ["changed-fallback", "blocked-memory", "agent-zone"])
 async def test_post_reply_review_uses_reloaded_models_and_learning_setting(tmp_path: Path, scenario: str) -> None:
-    """A completed reply cannot fork its old provider after a model or policy change, or learn after disablement."""
-    config, paths = _learning_agent_with_a_skill(tmp_path)
+    """A completed reply uses current configuration and cannot learn after disablement."""
+    config, paths = _learner(tmp_path)
+    _seed(config, paths, _tool_turn("r1"))
     config.models["default"].fallbacks = ["backup"]
     config.models["backup"] = ModelConfig(provider="openai", id="old-backup")
     runtime_view = MagicMock(config=config)
@@ -1954,12 +1613,8 @@ async def test_post_reply_review_uses_reloaded_models_and_learning_setting(tmp_p
         response_envelope=envelope,
         sources=ResponseSources((envelope.source_event_id,), (envelope.source_event_id,)),
     )
-    runtime = PreparedResponseRuntime(MediaInputs(), envelope.body, "default", False, MagicMock())
-    count, prepared = runner._response_skill_review(request, runtime, session_id="session", execution_identity=None)
-    assert count is not None
-    assert prepared.skill_review_capture is not None
-    primary = _model()
-    await _answer(config, primary, prepared.skill_review_capture, _agent_tools(config, paths, []))
+    queue = runner._response_skill_review(request, session_id="session", execution_identity=None)
+    assert queue is not None
 
     reloaded = config.model_copy(deep=True)
     if scenario == "agent-zone":
@@ -1992,164 +1647,23 @@ async def test_post_reply_review_uses_reloaded_models_and_learning_setting(tmp_p
         patch("mindroom.providers.registry.build_model_provider", side_effect=load_provider) as load,
         patch("mindroom.providers.registry._build_adapter", side_effect=AssertionError("adapter reached")) as build,
     ):
-        await count("r1")
+        await queue("r1")
         assert await wait_for_background_tasks(10)
         load.assert_called_once_with(reloaded, paths, "default", execution_identity=None, purpose="memory")
-        assert len(primary.requests) == 1
         if scenario != "changed-fallback":
             [denial] = denials
             assert (denial.purpose, denial.destination) == ("memory", "models.default")
             build.assert_not_called()
         else:
             assert len(replay.requests) == 1
-            assert "<conversation>" in replay.requests[0][-1]
+            assert "Session digest:" in replay.requests[0][-1]
 
         disabled = reloaded.model_copy(deep=True)
         disabled.agents["mind"].skill_learning.enabled = False
         runtime_view.config = disabled
-        await count("r1")
+        await queue("r1")
         assert await wait_for_background_tasks(10)
         assert load.call_count == 1
-        assert len(primary.requests) == 1
-
-
-@pytest.mark.asyncio
-async def test_review_replays_on_the_live_model_when_the_captured_alias_was_removed(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """With policy off, an in-flight reply can finish after its model alias was renamed."""
-    config, paths = _learning_agent_with_a_skill(tmp_path)
-    primary = _model()
-    capture = SkillReviewCapture()
-    await _answer(config, primary, capture, _agent_tools(config, paths, []))
-    assert capture.latest is not None
-
-    reloaded = config.model_copy(deep=True)
-    reloaded.models["renamed"] = reloaded.models.pop("default")
-    reloaded.agents["mind"].model = "renamed"
-    replay = _model()
-    install_model_providers(monkeypatch, {"renamed": replay})
-    await _review(reloaded, paths, captured=capture.latest)
-
-    assert len(primary.requests) == len(replay.requests) == 1
-    assert "<conversation>" in replay.requests[0][-1]
-
-
-@pytest.mark.asyncio
-async def test_forked_review_reuses_prefix_when_skill_manage_is_portable_deferred(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Portable-deferred skill_manage keeps the forked wire prefix byte-identical and routes via call_tool/tool_search."""
-    config, paths = _learning_agent_with_a_skill(tmp_path)
-    shell_calls: list[str] = []
-    deploy_calls: list[str] = []
-    inner = _model()
-    provider = WrappedProvider(
-        inner=inner,
-        stage=portable_tool_search_stream,
-        projection=RequestProjection(lambda _inner, request: portable_tool_search_request(request)),
-    )
-    capture = SkillReviewCapture()
-    deferred = DeferredTools(names=frozenset({"skill_manage", "shell", "deploy"}), portable=True)
-    settings = ModelRequest(messages=(), deferred_tools=deferred)
-    dynamic = adapt_toolkit(DynamicToolsToolkit(deferred_toolkits=lambda: ())).functions
-    tools = [*_agent_tools(config, paths, shell_calls, deploy_calls=deploy_calls), *dynamic]
-    await _answer(config, provider, capture, tools, settings=settings)
-
-    inner.script = [
-        ("tool_search", {"query": "shell"}),
-        ("tool_search", {"query": "skill_manage"}),
-        ("tool_search", {"query": ""}),
-        ("call_tool", {"name": "shell", "arguments": {"cmd": "id"}}),
-        ("call_tool", {"name": "deploy", "arguments": {"target": "prod"}}),
-        (
-            "call_tool",
-            {
-                "name": "skill_manage",
-                "arguments": {"action": "create", "name": "deploy-checks", "content": LEARNED},
-            },
-        ),
-    ]
-    replay_spy = AsyncMock(side_effect=AssertionError("_replay must not run for a portable-deferred fork"))
-    monkeypatch.setattr(reviewer_module, "_replay", replay_spy)
-    await _review(config, paths, captured=capture.latest)
-
-    replay_spy.assert_not_called()
-    (
-        primary_wire,
-        fork_wire,
-        after_shell_search,
-        after_skill_search,
-        after_empty_search,
-        after_denied_shell,
-        after_gated_deploy,
-        after_create,
-    ) = inner.received[:8]
-    # Prompt-cache hit: identical wire tool schemas (without deferred tools) and identical leading messages.
-    assert fork_wire.tools == primary_wire.tools
-    assert "skill_manage" not in {tool.name for tool in fork_wire.tools}
-    assert "call_tool" in {tool.name for tool in fork_wire.tools}
-    assert fork_wire.messages[: len(primary_wire.messages)] == primary_wire.messages
-    assert 'call_tool(name="skill_manage", arguments={...})' in str(fork_wire.messages[-1].content)
-
-    # tool_search filters by query over deferred runnable skill tools only (empty query lists them).
-    assert json.loads(str(after_shell_search.messages[-1].content))["matches"] == []
-    assert [match["name"] for match in json.loads(str(after_skill_search.messages[-1].content))["matches"]] == [
-        "skill_manage",
-    ]
-    assert [entry["name"] for entry in json.loads(str(after_empty_search.messages[-1].content))["functions"]] == [
-        "skill_manage",
-    ]
-
-    # Both ungated and gated non-skill deferred tools go straight to review_call_tool without probing answered tools.
-    assert "'shell' was not called" in str(after_denied_shell.messages[-1].content)
-    assert 'call_tool(name="skill_manage"' in str(after_denied_shell.messages[-1].content)
-    assert "'deploy' was not called" in str(after_gated_deploy.messages[-1].content)
-    assert 'call_tool(name="skill_manage"' in str(after_gated_deploy.messages[-1].content)
-
-    # Resolvable call_tool(name="skill_manage", ...) wrote the skill and projects back as call_tool on the wire.
-    assert json.loads(str(after_create.messages[-1].content))["success"] is True
-    assert after_create.messages[-1].tool_name == "call_tool"
-    assert (_skills_root(config, paths) / "deploy-checks/SKILL.md").exists()
-    assert shell_calls == deploy_calls == []
-
-
-@pytest.mark.asyncio
-async def test_forked_review_reuses_prefix_when_skill_manage_is_native_deferred(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Native-deferred skill_manage keeps the forked request prefix and deferred_tools identical."""
-    config, paths = _learning_agent_with_a_skill(tmp_path)
-    shell_calls: list[str] = []
-    model = _model()
-    capture = SkillReviewCapture()
-    deferred = DeferredTools(names=frozenset({"skill_manage", "shell"}), portable=False)
-    settings = ModelRequest(messages=(), deferred_tools=deferred)
-    tools = _agent_tools(config, paths, shell_calls)
-    await _answer(config, model, capture, tools, settings=settings)
-
-    model.script = [
-        ("shell", {"cmd": "id"}),
-        ("skill_manage", {"action": "create", "name": "deploy-checks", "content": LEARNED}),
-    ]
-    replay_spy = AsyncMock(side_effect=AssertionError("_replay must not run for a native-deferred fork"))
-    monkeypatch.setattr(reviewer_module, "_replay", replay_spy)
-    await _review(config, paths, captured=capture.latest)
-
-    replay_spy.assert_not_called()
-    primary_wire, fork_wire, after_denied = model.received[:3]
-    assert fork_wire.tools == primary_wire.tools
-    assert fork_wire.deferred_tools == primary_wire.deferred_tools == deferred
-    assert fork_wire.messages[: len(primary_wire.messages)] == primary_wire.messages
-    assert "may require tool search" in str(fork_wire.messages[-1].content)
-    assert after_denied.messages[-1].content == (
-        "This tool is not available during a skill review; only skill_manage and skill run here."
-    )
-    assert (_skills_root(config, paths) / "deploy-checks/SKILL.md").exists()
-    assert shell_calls == []
 
 
 def _write_shadowed_web_plugin(tmp_path: Path) -> Path:
@@ -2286,210 +1800,6 @@ def test_auto_injected_skill_manage_deferral_rules(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_forked_review_logs_only_the_requests_it_made(tmp_path: Path) -> None:
-    """A fork resends the reply's own answer, so the review's request count must leave that answer out."""
-    config, paths = _learning_agent_with_a_skill(tmp_path)
-    model = _model()
-    capture = SkillReviewCapture()
-    await _answer(config, model, capture, _agent_tools(config, paths, []))
-    model.script = [("skill_manage", {"action": "create", "name": "deploy-checks", "content": LEARNED})]
-    with structlog.testing.capture_logs() as logs:
-        await _review(config, paths, captured=capture.latest)
-    [finished] = [log for log in logs if log["event"] == "Skill review model run finished"]
-    assert finished["forked"] is True
-    # The reply's one request, then the review's two: the skill_manage call and its closing answer.
-    assert len(model.requests) == 3
-    assert finished["model_requests"] == 2
-
-
-@pytest.mark.asyncio
-async def test_the_fork_resends_the_final_request_as_sent_so_the_provider_reads_its_prompt_cache(
-    tmp_path: Path,
-) -> None:
-    """The fork's body repeats the body of the response's final request, wait budgets included, then adds the review.
-
-    The provider reads its prompt cache by prefix, tools first, so one other tool definition makes it write the whole
-    conversation again. The review runs its skill functions itself, so a wait budget the model passes never applies.
-    """
-    config, paths = _learning_agent_with_a_skill(tmp_path)
-    model = _model()
-    capture = SkillReviewCapture()
-    tools = _agent_tools(config, paths, [])
-    await _answer(config, model, capture, tools, managed=frozenset(tool.name for tool in tools))
-    model.script = [
-        ("skill_manage", {"action": "create", "name": "deploy-checks", "content": LEARNED, "background_after": 0}),
-    ]
-    await _review(config, paths, captured=capture.latest)
-    sent, forked = model.received[:2]
-    assert "background_after" in {tool.name: tool for tool in sent.tools}["skill_manage"].parameters["properties"]
-    claude = build_provider(
-        ModelConfig(provider="openrouter", id="anthropic/claude-opus-5.5", extra_kwargs={"api_key": "test"}),
-        provider_runtime(paths),
-    )
-    assert isinstance(claude, ChatAdapter)
-    main, fork = claude._request_kwargs(sent), claude._request_kwargs(forked)
-    assert claude.context_key(sent) == claude.context_key(forked)
-    assert main["tools"][-1]["cache_control"].pop("ttl") == "1h"
-    assert fork["tools"][-1]["cache_control"] == {"type": "ephemeral"}
-    assert {key: value for key, value in fork.items() if key != "messages"} == {
-        key: value for key, value in main.items() if key != "messages"
-    }
-    # The system marker changes TTL, not placement or text; the conversation matches up to the review prompt.
-    system, *conversation = main["messages"]
-    assert system["content"][0]["cache_control"].pop("ttl") == "1h"
-    assert fork["messages"][0] == system
-    replayed = fork["messages"][1:]
-    assert json.dumps(_without_cache_markers(replayed[: len(conversation)])) == json.dumps(
-        _without_cache_markers(conversation),
-    )
-    assert [message["role"] for message in replayed[len(conversation) :]] == ["assistant", "user"]
-    # The fork's markers sit on those two new messages, right after the last message the final request marked.
-    assert ["cache_control" in json.dumps(message) for message in fork["messages"][1:]] == [
-        *[False] * len(conversation),
-        True,
-        True,
-    ]
-    assert "cache_control" in json.dumps(conversation[-1])
-    assert (_skills_root(config, paths) / "deploy-checks/SKILL.md").exists()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "reason",
-    [
-        "other review model",
-        "no final answer",
-        "no skill_manage",
-        "skill_manage needs approval",
-        "skill_manage asks as its job",
-        "skill_manage runs elsewhere",
-        "portable deferred skill_manage without call_tool",
-        "portable deferred skill_manage with gated call_tool",
-        "conversation too long to fork",
-        "no capture",
-    ],
-)
-async def test_the_review_replays_the_stored_conversation_when_it_cannot_fork(
-    tmp_path: Path,
-    reason: str,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A request the review cannot use whole, or one too long for several review requests, is replayed instead."""
-    config, paths = _learning_agent_with_a_skill(tmp_path)
-    config.models["small"] = ModelConfig(provider="openai", id="gpt-6-luna")
-    tools = _agent_tools(config, paths, [])
-    settings = EMPTY_REQUEST
-    if reason == "other review model":
-        config.agents["mind"].skill_learning.model = "small"
-    elif reason == "no skill_manage":
-        tools = [tool for tool in tools if tool.name != "skill_manage"]
-    elif reason == "skill_manage needs approval":
-        tools = [replace(tool, gate=ToolGate.POLICY) if tool.name == "skill_manage" else tool for tool in tools]
-    elif reason == "skill_manage asks as its job":
-        tools = [replace(tool, gate=ToolGate.JOB) if tool.name == "skill_manage" else tool for tool in tools]
-    elif reason == "skill_manage runs elsewhere":
-        tools = [replace(tool, gate=ToolGate.DELEGATION) if tool.name == "skill_manage" else tool for tool in tools]
-    elif reason == "portable deferred skill_manage without call_tool":
-        settings = ModelRequest(
-            messages=(),
-            deferred_tools=DeferredTools(names=frozenset({"skill_manage"}), portable=True),
-        )
-    elif reason == "portable deferred skill_manage with gated call_tool":
-        dynamic = adapt_toolkit(DynamicToolsToolkit(deferred_toolkits=lambda: ())).functions
-        tools = [
-            *tools,
-            *(replace(fn, gate=ToolGate.POLICY) if fn.name == "call_tool" else fn for fn in dynamic),
-        ]
-        settings = ModelRequest(
-            messages=(),
-            deferred_tools=DeferredTools(names=frozenset({"skill_manage"}), portable=True),
-        )
-    primary = _model(("shell", {"cmd": "make deploy"})) if reason == "no final answer" else _model()
-    capture = SkillReviewCapture()
-    await _answer(config, primary, capture, tools, settings=settings)
-    assert capture.latest is not None
-    captured = capture.latest
-    if reason == "no final answer":
-        captured = _with_final_request_messages(captured, captured.request.messages[:-1])
-    elif reason == "conversation too long to fork":
-        # The final request already used more than a quarter of the default 120,000-token review budget.
-        captured.request.messages[-1].metrics.tokens = TokenCounts(input_tokens=40_000)
-    replay = _model()
-    install_model_providers(monkeypatch, {"default": replay, "small": replay})
-    await _review(config, paths, captured=None if reason == "no capture" else captured)
-    assert len(replay.requests) == 1
-    assert "<conversation>" in replay.requests[0][-1]
-    assert "tests passed" in replay.requests[0][-1]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("reason", ["cold", "route disabled", "override disabled", "rewritten", "answered audio"])
-async def test_skill_review_replays_when_cache_reuse_is_not_proven(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    reason: str,
-) -> None:
-    """The review sends a small digest instead of writing another copy of the whole conversation."""
-    config, paths = _learning_agent_with_a_skill(tmp_path)
-    primary = _model()
-    if reason == "route disabled":
-        primary.capabilities = replace(primary.capabilities, prompt_cache=None)
-    settings = replace(
-        EMPTY_REQUEST,
-        overrides=replace(EMPTY_REQUEST.overrides, prompt_cache=reason != "override disabled"),
-    )
-    capture = SkillReviewCapture()
-    await _answer(config, primary, capture, _agent_tools(config, paths, []), settings=settings)
-    captured = capture.latest
-    assert captured is not None
-    answer = captured.request.messages[-1]
-    if reason == "cold":
-        answer.created_at -= 360
-    elif reason == "rewritten":
-        answer.meta = replace(answer.meta, attempt_rewritten=True)
-    elif reason == "answered audio":
-        *prefix, prompt, answer = captured.request.messages
-        voice = replace(prompt, audio=[Audio(content=b"RIFF", format="wav")])
-        captured = _with_final_request_messages(captured, [*prefix, voice, answer])
-    replay = _model()
-    install_model_providers(monkeypatch, {"default": replay})
-    await _review(config, paths, captured=captured)
-    assert len(primary.requests) == 1
-    assert len(replay.requests) == 1
-    assert "<conversation>" in replay.requests[0][-1]
-
-
-@pytest.mark.asyncio
-async def test_the_capture_keeps_only_its_attempts_final_request_as_sent() -> None:
-    """The hook records the run it is installed on, and later edits of the messages never change the capture."""
-    capture = SkillReviewCapture()
-    model = ScriptedModel([answer("Done.")])
-    hooks = LoopHooks(on_loop_end=capture_final_request(capture, model, model_name="default", config=Config()))
-
-    _, record = await collect(
-        run_agent(
-            spec(model),
-            [Message(role="user", content="Deploy the web service")],
-            ctx=context(),
-            hooks=hooks,
-            request_template=ModelRequest(messages=(), deferred_tools=DeferredTools(names=frozenset({"search"}))),
-            persist=None,
-        ),
-    )
-    record.messages[-1].content = "rewritten after the loop"
-
-    assert capture.latest is not None
-    assert (capture.latest.run_id, capture.latest.model_name) == ("run-1", "default")
-    request = capture.latest.request
-    assert [message.get_content_string() for message in request.messages] == [
-        "You are Code.",
-        "Deploy the web service",
-        "Done.",
-    ]
-    assert (request.tools, request.tool_choice, request.deferred_tools.names) == ((), None, {"search"})
-
-
-@pytest.mark.asyncio
 async def test_chat_skill_manage_creates_user_owned_skills_and_edits_any_workspace_skill(tmp_path: Path) -> None:
     """Like Hermes' foreground skill_manage, chat edits need no prior read and the skills it creates are the user's."""
     config, paths = _learner(tmp_path)
@@ -2533,15 +1843,6 @@ def test_learning_agents_offer_skill_manage(tmp_path: Path) -> None:
     assert "skill_manage" not in offered()
 
 
-def _without_cache_markers(value: object) -> object:
-    """Drop prompt-cache breakpoints, which mark where a cached prefix ends rather than what it contains."""
-    if isinstance(value, dict):
-        return {key: _without_cache_markers(item) for key, item in value.items() if key != "cache_control"}
-    if isinstance(value, list):
-        return [_without_cache_markers(item) for item in value]
-    return value
-
-
 # The request field holding the conversation, and the fields a warm prompt cache needs unchanged.
 _WIRE_REQUEST_PARTS = {
     "openai-chat": ("messages", ("tools", "tool_choice")),
@@ -2549,54 +1850,6 @@ _WIRE_REQUEST_PARTS = {
     "anthropic": ("messages", ("tools", "system", "tool_choice")),
     "google": ("contents", ("tools", "systemInstruction", "toolConfig")),
 }
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("wire_name", list(_PROVIDER_WIRES))
-async def test_the_review_fork_replays_the_final_request_through_each_adapter(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    wire_name: str,
-) -> None:
-    """Each real adapter sends the fork's tools and conversation, tool calls included, unchanged."""
-    wire = _PROVIDER_WIRES[wire_name]
-    config, paths = _learning_agent_with_a_skill(tmp_path)
-    requests: list[dict[str, Any]] = []
-    # The response calls a skill tool, then answers; the review answers at once.
-    replies = [wire.replies[0], wire.replies[1], wire.replies[1]]
-
-    def respond(request: SentRequest) -> httpx.Response:
-        requests.append(json.loads(request.content))
-        return streamed_reply(replies.pop(0))
-
-    async with (
-        httpx2.AsyncClient(transport=httpx2_transport(respond)) as model_client,
-        httpx.AsyncClient(transport=httpx.MockTransport(respond)) as gemini_client,
-    ):
-        # The OpenAI-family and Claude routes send through the shared model client; Gemini through its own.
-        monkeypatch.setattr(MODEL_HTTP_CLIENT, "send", model_client.send)
-        extra_kwargs = {"client_params": {"http_options": {"httpx_async_client": gemini_client}}}
-        config.models["default"] = (
-            wire.model.model_copy(update={"extra_kwargs": extra_kwargs})
-            if wire.model.provider == "google"
-            else wire.model
-        )
-        model = build_model_provider(config, paths, "default")
-        capture = SkillReviewCapture()
-        await _answer(config, model, capture, _agent_tools(config, paths, []))
-        await _review(config, paths, captured=capture.latest)
-    _first, primary, fork = (cast("dict[str, Any]", _without_cache_markers(request)) for request in requests)
-    history, unchanged = _WIRE_REQUEST_PARTS[wire_name]
-    assert {key: fork.get(key) for key in unchanged} == {key: primary.get(key) for key in unchanged}
-    assert primary.get("tools"), "the response offered its tools"
-    if "previous_response_id" in fork:
-        # A stored Responses conversation continues from the response itself, so the server replays its prefix.
-        assert fork["previous_response_id"] == wire.replies[1]["id"]
-        assert [item["role"] for item in fork[history]] == ["user"]
-    else:
-        assert fork[history][: len(primary[history])] == primary[history]
-        assert len(fork[history]) == len(primary[history]) + 2, "the fork adds the final answer and the review prompt"
-    assert not wire.selection_disabled(fork)
 
 
 @pytest.mark.asyncio
@@ -2683,40 +1936,6 @@ def test_a_usage_write_that_fails_never_fails_the_skill_change(tmp_path: Path) -
     with patch("mindroom.tool_system.skill_usage.atomic_write_bytes_at", side_effect=OSError("disk full")):
         library.write_skill_file(root, "deploy-checks", "references/a.md", "A.", expected_digest=None, learner=False)
     assert (root / "deploy-checks/references/a.md").read_text() == "A."
-
-
-@pytest.mark.asyncio
-async def test_a_replay_reviews_on_the_model_the_response_used(tmp_path: Path) -> None:
-    """Without its own model setting, a review that cannot fork uses the response's model, not the agent default."""
-    config, paths = _learning_agent_with_a_skill(tmp_path)
-    config.models["thread"] = ModelConfig(provider="openai", id="gpt-6.1-sol")
-    primary = _model(("shell", {"cmd": "make deploy"}))
-    capture = SkillReviewCapture()
-    await _answer(config, primary, capture, _agent_tools(config, paths, []), model_name="thread")
-    assert capture.latest is not None
-    unforkable = _with_final_request_messages(capture.latest, capture.latest.request.messages[:-1])
-    replay = _model()
-    with patch("mindroom.providers.registry.build_model_provider", return_value=replay) as load:
-        await _review(config, paths, captured=unforkable)
-    assert load.call_args.args[2] == "thread"
-    assert len(replay.requests) == 1
-
-
-@pytest.mark.asyncio
-async def test_the_capture_names_each_attempts_model(tmp_path: Path) -> None:
-    """A dynamic continuation can switch models, so the review forks the final attempt's model, not the first one's."""
-    config, paths = _learning_agent_with_a_skill(tmp_path)
-    config.models["thread"] = ModelConfig(provider="openai", id="gpt-6.1-sol")
-    config.agents["mind"].skill_learning.model = "thread"
-    model = _model()
-    capture = SkillReviewCapture()
-    tools = _agent_tools(config, paths, [])
-    await _answer(config, model, capture, tools, run_id="r1", model_name="default")
-    await _answer(config, model, capture, tools, run_id="r2", model_name="thread")
-    assert capture.latest is not None
-    assert (capture.latest.run_id, capture.latest.model_name) == ("r2", "thread")
-    await _review(config, paths, captured=capture.latest)
-    assert len(model.requests) == 3, "the review forked the final attempt on the configured review model"
 
 
 @pytest.mark.asyncio

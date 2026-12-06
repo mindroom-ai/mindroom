@@ -336,7 +336,6 @@ async def _skill_learning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Pa
         session_id="session",
         identity=None,
         skills_root=tmp_path / "skills",
-        captured=None,
         progress=ReviewProgress(),
     )
     return paths.storage_root

@@ -676,7 +676,6 @@ def _agent_loop_hooks(
             loop_control=run_context.loop_control,
         ),
         participation=ctx.participation,
-        skill_review_capture=ctx.skill_review_capture,
         # Delegated children and silent helper turns do not own their own reply.
         steering=ctx.delegation_depth == 0 and ctx.usage_kind is None,
     )
