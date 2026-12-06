@@ -122,7 +122,7 @@ from tests.test_desktop_local_browser import (
 from tests.test_olm_to_device import olm_transport
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable
+    from collections.abc import AsyncIterator, Awaitable, Callable
 
     from mindroom.desktop.browser_contract import BrowserProvider
 
@@ -2350,7 +2350,35 @@ async def test_stop_access_fences_input_while_bounded_browser_setup_drains(  # n
     expire: bool,
 ) -> None:
     """Stop fences input immediately and reaps the resources acquired before the setup deadline."""
-    entered, release = asyncio.Event(), asyncio.Event()
+    setup_timeout = SETTLE_TIMEOUT_SECONDS
+    entered, release, expire_setup = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    real_within_seconds = page_snapshot.within_seconds
+
+    async def expire_first_call[T](seconds: float, call: Awaitable[T]) -> T:
+        # Restore the real timeout before starting setup so teardown calls use it.
+        monkeypatch.setattr(page_snapshot, "within_seconds", real_within_seconds)
+        assert seconds == setup_timeout
+        task = asyncio.ensure_future(call)
+        waiter = asyncio.create_task(expire_setup.wait())
+        try:
+            done, _ = await asyncio.wait((task, waiter), return_when=asyncio.FIRST_COMPLETED)
+            if task in done:
+                return await task
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+            raise TimeoutError
+        finally:
+            waiter.cancel()
+            with suppress(asyncio.CancelledError):
+                await waiter
+            if not task.done():
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
+
+    if expire:
+        monkeypatch.setattr(page_snapshot, "within_seconds", expire_first_call)
 
     async def stall() -> None:
         entered.set()
@@ -2362,9 +2390,13 @@ async def test_stop_access_fences_input_while_bounded_browser_setup_drains(  # n
     monkeypatch.setattr("mindroom.desktop.local_browser._async_playwright", lambda: manager)
     relay = None
     if phase in {"manager", "guards"}:
-        browser, relay = _install_fake_extension_start(monkeypatch, tmp_path, context, timeout=1)
+        browser, relay = _install_fake_extension_start(monkeypatch, tmp_path, context, timeout=setup_timeout)
     else:
-        browser = _LocalPlaywrightDesktopBrowser(mode="profile", output_dir=tmp_path, call_timeout_seconds=1)
+        browser = _LocalPlaywrightDesktopBrowser(
+            mode="profile",
+            output_dir=tmp_path,
+            call_timeout_seconds=setup_timeout,
+        )
     proxy = SimpleNamespace(endpoint="socks5://127.0.0.1:1234", start=stall, close=AsyncMock())
     open_tab = AsyncMock(side_effect=AssertionError("browser setup must not run"))
     if phase == "url":
@@ -2395,7 +2427,7 @@ async def test_stop_access_fences_input_while_bounded_browser_setup_drains(  # n
     bridge = _make_browser_bridge(resources, browser)
     session = DesktopBridgeSession(bridge, browser, (asyncio.create_task(bridge.run()),), resources)
     try:
-        async with asyncio.timeout(4):
+        async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
             await bridge.on_to_device_event(_event(command))
             await entered.wait()
             await bridge.on_to_device_event(_event(_browser_command("act", 2, "queued", kind="wait")))
@@ -2404,7 +2436,9 @@ async def test_stop_access_fences_input_while_bounded_browser_setup_drains(  # n
             await asyncio.sleep(0)
             assert bridge.local_status()["gui_mode"] == "stopped"
             assert not stop.done()
-            if not expire:
+            if expire:
+                expire_setup.set()
+            else:
                 release.set()
             await stop
         assert manager.stopped == int(phase not in {"url", "manager"} or (phase == "manager" and not expire))
@@ -2420,9 +2454,11 @@ async def test_stop_access_fences_input_while_bounded_browser_setup_drains(  # n
         assert response.result.get("action_outcome") == ("unknown" if phase == "guards" else None)
         assert "interrupted_by_user" not in response.result
         if expire:
-            assert "did not finish within 1 seconds" in str(response.result.get("warning", response.error))
+            detail = response.result.get("warning", response.error)
+            assert f"did not finish within {setup_timeout:g} seconds" in str(detail)
     finally:
         release.set()
+        expire_setup.set()
         await session.close()
 
 
