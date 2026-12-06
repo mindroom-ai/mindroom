@@ -166,21 +166,12 @@ async def format_contents(
             contents.append({"role": role, "parts": parts})
     for content in contents:
         if content["role"] == "model":
-            # Cover older turns too, so adding a user turn doesn't change the signed prefix.
-            _ensure_function_call_signature(content["parts"])
+            # Only add this on the wire; it doesn't carry reasoning for gemini_request_parts to count.
+            _sign_unsigned_function_calls(content["parts"])
         # Gemini 4 rejects a last user turn that ends with anything but its function responses, as a request ending
         # with a model turn, so the text and media that follow tool results go before them.
         content["parts"].sort(key=lambda part: "function_response" in part)
     return contents, system_text(messages) or None
-
-
-def _ensure_function_call_signature(parts: list[dict[str, Any]]) -> None:
-    """Sign the first function call if needed, even if an earlier text part is signed."""
-    for part in parts:
-        if "function_call" in part:
-            if not part.get("thought_signature"):
-                part["thought_signature"] = _SKIP_THOUGHT_SIGNATURE
-            return
 
 
 def _replays_signatures(
@@ -241,6 +232,15 @@ def gemini_request_parts(
 
 def _is_tool_result(message: Message) -> bool:
     return message.role == "tool" and message.tool_name is not None
+
+
+def _sign_unsigned_function_calls(parts: Sequence[dict[str, Any]]) -> None:
+    """Sign the first function call if needed, regardless of signatures on other parts."""
+    for part in parts:
+        if "function_call" in part:
+            if not part.get("thought_signature"):
+                part["thought_signature"] = _SKIP_THOUGHT_SIGNATURE
+            return
 
 
 def _message_parts(

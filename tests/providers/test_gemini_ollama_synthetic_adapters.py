@@ -77,7 +77,6 @@ if TYPE_CHECKING:
     from mindroom.llm.provider import StreamEvent
 
 GEMINI = {"provider": "google", "id": "gemini-3.1-pro-preview", "api_key": "test-key"}
-_SKIP_SIGNATURE_ON_WIRE = "c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I="
 GEMINI_VERTEX = {
     "provider": "gemini",
     "id": "gemini-3.1-pro-preview",
@@ -107,6 +106,7 @@ PNG = bytes.fromhex(
     "89504e470d0a1a0a0000000d4948445200000001000000010806000000"
     "1f15c4890000000d49444154789c636001000000050001a5f645400000000049454e44ae426082",
 )
+_FOREIGN_CALL_SIGNATURE = base64.b64encode(b"skip_thought_signature_validator").decode("ascii")
 
 
 @pytest.fixture(autouse=True)
@@ -1074,7 +1074,7 @@ async def test_gemini_replays_undecodable_tool_arguments_as_empty(tmp_path: Path
     assert sent["body"]["contents"][1]["parts"] == [
         {
             "functionCall": {"id": "call-1", "name": "get_weather", "args": {}},
-            "thoughtSignature": _SKIP_SIGNATURE_ON_WIRE,
+            "thoughtSignature": _FOREIGN_CALL_SIGNATURE,
         },
     ]
 
@@ -1086,19 +1086,15 @@ def _weather_result(call_id: str) -> Message:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("signature", [None, "", "c2lnMQ=="], ids=["null", "empty", "real"])
 async def test_gemini_signs_only_the_first_call_in_each_model_content(signature: str | None, tmp_path: Path) -> None:
-    """The merged text and the second parallel call never take the first call's skip signature."""
-    parallel = Message(
-        role="assistant",
-        tool_calls=[
-            {**stored_tool_call("first", "get_weather", "{}"), "thought_signature": signature},
-            stored_tool_call("parallel", "get_weather", "{}"),
-        ],
-    )
+    """The first call needs its own signature even when a later merged call is signed."""
+    first_call = {**stored_tool_call("first", "get_weather", "{}"), "thought_signature": signature}
+    signed_call = {**stored_tool_call("parallel", "get_weather", "{}"), "thought_signature": "c2lnMg=="}
     sequential = Message(role="assistant", tool_calls=[stored_tool_call("next", "get_weather", "{}")])
     messages = (
         Message(role="user", content="Weather?"),
         Message(role="assistant", content="Checking."),
-        parallel,
+        Message(role="assistant", tool_calls=[first_call]),
+        Message(role="assistant", tool_calls=[signed_call]),
         _weather_result("first"),
         _weather_result("parallel"),
         sequential,
@@ -1114,11 +1110,10 @@ async def test_gemini_signs_only_the_first_call_in_each_model_content(signature:
     ]
     text, first, second = parallel_parts
     assert text == {"text": "Checking."}
-    assert (first["functionCall"]["id"], first["thoughtSignature"]) == ("first", signature or _SKIP_SIGNATURE_ON_WIRE)
-    assert second["functionCall"]["id"] == "parallel"
-    assert "thoughtSignature" not in second
+    assert (first["functionCall"]["id"], first["thoughtSignature"]) == ("first", signature or _FOREIGN_CALL_SIGNATURE)
+    assert (second["functionCall"]["id"], second["thoughtSignature"]) == ("parallel", "c2lnMg==")
     (single,) = sequential_parts
-    assert (single["functionCall"]["id"], single["thoughtSignature"]) == ("next", _SKIP_SIGNATURE_ON_WIRE)
+    assert (single["functionCall"]["id"], single["thoughtSignature"]) == ("next", _FOREIGN_CALL_SIGNATURE)
 
 
 @pytest.mark.asyncio
@@ -1167,9 +1162,9 @@ async def test_gemini_resumes_its_own_signed_history_after_a_gemini_fallback(
             if "functionCall" in part
         ]
 
-    assert signatures(backup_wire, 0) == [_SKIP_SIGNATURE_ON_WIRE]
-    assert signatures(backup_wire) == [_SKIP_SIGNATURE_ON_WIRE, "c2lnMg=="]
-    assert signatures(primary_wire) == ["c2lnMQ==", _SKIP_SIGNATURE_ON_WIRE, _SKIP_SIGNATURE_ON_WIRE]
+    assert signatures(backup_wire, 0) == [_FOREIGN_CALL_SIGNATURE]
+    assert signatures(backup_wire) == [_FOREIGN_CALL_SIGNATURE, "c2lnMg=="]
+    assert signatures(primary_wire) == ["c2lnMQ==", _FOREIGN_CALL_SIGNATURE, _FOREIGN_CALL_SIGNATURE]
 
 
 @pytest.mark.asyncio
@@ -1486,8 +1481,8 @@ async def test_gemini_only_replays_and_counts_real_signatures_on_their_route(
             {"toolCall": _STORED_SEARCH_CALL, "thoughtSignature": "c2lnMQ=="},
         ]
     assert native[:-1] == expected_prefix
-    assert native[-1]["thoughtSignature"] == ("c2lnMQ==" if keep else _SKIP_SIGNATURE_ON_WIRE)
-    assert other[0]["thoughtSignature"] == _SKIP_SIGNATURE_ON_WIRE
+    assert native[-1]["thoughtSignature"] == ("c2lnMQ==" if keep else _FOREIGN_CALL_SIGNATURE)
+    assert other[0]["thoughtSignature"] == _FOREIGN_CALL_SIGNATURE
     unmetered = replace(request, messages=tuple(replace(msg, metrics=MessageMetrics()) for msg in request.messages))
     assert adapter.request_tokens(request) - adapter.request_tokens(unmetered) == (100 if keep else 0)
 
@@ -1911,6 +1906,37 @@ async def test_gemini_empty_text_parts_add_no_deltas_but_keep_their_signature(tm
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("split_messages", [False, True], ids=["one-message", "adjacent-messages"])
+async def test_gemini_signs_only_the_first_parallel_foreign_tool_call(tmp_path: Path, *, split_messages: bool) -> None:
+    """Vertex gets one signature for parallel fallback calls, even across adjacent assistant messages."""
+    cities = ("Paris", "London")
+    calls = [
+        {
+            "id": city,
+            "type": "function",
+            "function": {"name": "get_weather", "arguments": json.dumps({"city": city})},
+        }
+        for city in cities
+    ]
+    batches = [[call] for call in calls] if split_messages else [calls]
+    messages = (
+        Message(role="user", content="Weather in Paris and London?"),
+        *(Message(role="assistant", tool_calls=batch) for batch in batches),
+        *(Message(role="tool", tool_call_id=city, tool_name="get_weather", content="Sunny.") for city in cities),
+    )
+    request = _request(*messages, tools=[WEATHER])
+
+    body, _ = await run_adapter(GEMINI_VERTEX, request, tmp_path, gemini_sse(_gemini_chunk({"text": "ok"})))
+
+    _, model, _ = body["body"]["contents"]
+    assert model["role"] == "model"
+    first, second = model["parts"]
+    assert (first["functionCall"]["id"], second["functionCall"]["id"]) == cities
+    assert first.get("thoughtSignature") == _FOREIGN_CALL_SIGNATURE
+    assert "thoughtSignature" not in second
+
+
+@pytest.mark.asyncio
 async def test_gemini_replays_a_reply_in_the_order_its_parts_arrived(tmp_path: Path) -> None:
     """Every part replays in arrival order, a signed one apart from the unsigned text before it; a legacy row merges."""
     call = {"functionCall": {"id": "call-1", "name": "get_weather", "args": {"city": "Paris"}}}
@@ -1942,10 +1968,7 @@ async def test_gemini_replays_a_reply_in_the_order_its_parts_arrived(tmp_path: P
         body, _ = await run_adapter(GEMINI, _request(*messages), tmp_path, gemini_sse(_gemini_chunk({"text": "ok"})))
         sent.append(body["body"]["contents"][1]["parts"])
 
-    function_call = {
-        "functionCall": {"id": "call-1", "name": "get_weather", "args": {"city": "Paris"}},
-        "thoughtSignature": _SKIP_SIGNATURE_ON_WIRE,
-    }
+    function_call = {**call, "thoughtSignature": _FOREIGN_CALL_SIGNATURE}
     assert sent[0] == [
         {"text": "Look"},
         {"text": "ing.", "thoughtSignature": "c2lnMQ=="},

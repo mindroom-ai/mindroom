@@ -782,15 +782,34 @@ async def test_restart_diagnostic_does_not_offer_continuation_after_a_write(stac
 
 
 @pytest.mark.asyncio
-async def test_agent_that_timed_out_after_it_called_a_tool_is_not_run_again_without_rerun(stack: WorkflowStack) -> None:
+async def test_agent_that_timed_out_after_it_called_a_tool_is_not_run_again_without_rerun(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Its time ran out after its write: the node is not `timeout`, which a resume would run again.
 
     The reproducer of the second full review (Opus M1b).
     """
-    stack.child_script(calls(tool_call("append", "c1", line="a")), [Await(asyncio.Event().wait), *answer("done")])
-    with pytest.raises(NodeFailed) as failed:
-        await stack.result("@0", "agent", _PROMPT, {"timeout": 1.0})
+    post_write = asyncio.Event()
+    await_child = agent_nodes.await_child
+
+    async def hang_after_write() -> None:
+        post_write.set()
+        await asyncio.Event().wait()
+
+    async def await_child_after_write(*args: Any, **kwargs: Any) -> object:  # noqa: ANN401
+        await asyncio.wait_for(post_write.wait(), SETTLE_TIMEOUT_SECONDS)
+        return await await_child(*args, **kwargs)
+
+    stack.child_script(calls(tool_call("append", "c1", line="a")), [Await(hang_after_write), *answer("done")])
+    with monkeypatch.context() as patch:
+        # Keep startup off the wall-clock budget; the real job wait still uses the event loop's clock.
+        patch.setattr(agent_nodes, "time", SimpleNamespace(time=lambda: 1_000_000.0))
+        patch.setattr(agent_nodes, "await_child", await_child_after_write)
+        with pytest.raises(NodeFailed) as failed:
+            await asyncio.wait_for(stack.result("@0", "agent", _PROMPT, {"timeout": 0.05}), SETTLE_TIMEOUT_SECONDS)
     assert (failed.value.kind, stack.counting_tool.lines) == ("indeterminate", ["a"])
+    assert stack.node_job("@0").status == "cancelled"
 
     await stack.engine.cancel(stack.run_id, reason="Stopped.")
     await stack.resume(stack.run_id)
@@ -1202,11 +1221,12 @@ async def test_timeout_stops_the_agent_also_while_no_attempt_waits_for_it(stack:
     await asyncio.wait_for(wait_for_status(stack.jobs, job_id, "cancelled"), 5)
     stack.child_script(answer("second try"))
     answers: list[object] = []
-    while not answers:
-        # Asked again, as the script's SDK does, while the wait that stopped the turn gives its outcome back.
-        with suppress(ScriptRuntimeUnavailableError):
-            answers.append(await stack.result("@0", "agent", _PROMPT, {"timeout": 1.0}))
-        await asyncio.sleep(0.05)
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        while not answers:
+            # Asked again, as the script's SDK does, while the wait that stopped the turn gives its outcome back.
+            with suppress(ScriptRuntimeUnavailableError):
+                answers.append(await stack.result("@0", "agent", _PROMPT))
+            await asyncio.sleep(0.05)
     assert (answers, _node(stack).generation) == (["second try"], 2)
 
 
