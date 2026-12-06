@@ -16,6 +16,7 @@ from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Self, cast
@@ -3351,8 +3352,10 @@ class TestMultiAgentOrchestrator:
                 ),
                 config=mock_config,
             )
-            await orchestrator.initialize()
+            with patch.object(orchestrator, "_sync_mcp_manager", new=AsyncMock()) as sync_mcp:
+                await orchestrator.initialize()
 
+        sync_mcp.assert_awaited_once_with(mock_config)
         assert create_managed_bot.call_count == 2
         assert any(log["event"] == "calls_dependency_preload_failed" for log in logs) is (import_error is not None)
 
@@ -6029,6 +6032,123 @@ def _matrix_free_startup(orchestrator: _MultiAgentOrchestrator) -> Iterator[Asyn
         patch("mindroom.orchestration.entity_fleet.sync_forever_with_restart", new=AsyncMock()),
     ):
         yield setup
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("required_fails", [False, True])
+async def test_startup_overlaps_optional_bots_but_waits_for_required_mcp(
+    tmp_path: Path,
+    *,
+    required_fails: bool,
+) -> None:
+    """Only required dependents wait for discovery; a failed required server prevents login and schedules a retry."""
+    paths = orchestrator_runtime_paths(tmp_path, config_path=tmp_path / "config.yaml")
+    config = Config.model_validate(
+        {
+            "agents": {
+                "optional": {"display_name": "Optional", "tools": ["mcp_extra"]},
+                "dependent": {"display_name": "Dependent", "tools": ["mcp_needed"]},
+            },
+            "matrix_space": {"enabled": False},
+            "mcp_servers": {
+                "needed": {"transport": "stdio", "command": "unused", "required": True},
+                "extra": {"transport": "stdio", "command": "unused"},
+            },
+        },
+        context={"runtime_paths": paths},
+    )
+    orchestrator = _MultiAgentOrchestrator(runtime_paths=paths, config=config)
+    syncing, optional_start, synced = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    dependent_start = asyncio.Event()
+
+    async def sync_mcp(_config: Config) -> None:
+        syncing.set()
+        await asyncio.wait_for(optional_start.wait(), SETTLE_TIMEOUT_SECONDS)
+        failed = {"needed"} if required_fails else set()
+        orchestrator._mcp_manager = MagicMock(
+            failed_required_server_ids=MagicMock(return_value=failed),
+            failed_server_ids=MagicMock(return_value=failed),
+            shutdown=AsyncMock(),
+        )
+        synced.set()
+
+    async def start_optional() -> None:
+        assert syncing.is_set()
+        assert not synced.is_set()
+        optional_start.set()
+        await asyncio.wait_for((synced if required_fails else dependent_start).wait(), SETTLE_TIMEOUT_SECONDS)
+
+    async def start_dependent() -> None:
+        assert synced.is_set()
+        dependent_start.set()
+
+    optional = _startable_bot("optional", start=AsyncMock(side_effect=start_optional))
+    dependent = _startable_bot("dependent", start=AsyncMock(side_effect=start_dependent))
+    bots = {"optional": optional, "dependent": dependent}
+    with (
+        _matrix_free_startup(orchestrator),
+        patch.object(orchestrator, "_sync_mcp_manager", side_effect=sync_mcp),
+        patch(
+            "mindroom.orchestrator.prepare_managed_accounts",
+            return_value={name: AgentMatrixUser(name, f"@{name}:localhost", name, password=None) for name in bots},
+        ),
+        patch("mindroom.orchestrator.create_bot_for_entity", side_effect=lambda name, *_a, **_kw: bots[name]),
+        patch.object(orchestrator.fleet, "schedule_retries") as retries,
+        patch.object(orchestrator.fleet, "start_sync") as start_sync,
+    ):
+        await _run_orchestrator_start_until_ready(orchestrator)
+
+    optional.start.assert_awaited_once()
+    assert dependent.start.await_count == (0 if required_fails else 1)
+    retries.assert_called_once_with(["dependent"] if required_fails else [])
+    start_sync.assert_called_once_with([optional] if required_fails else [optional, dependent])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failing", "error"),
+    [
+        ("mcp", RuntimeError),
+        ("bots", RuntimeError),
+        ("mcp", asyncio.CancelledError),
+        ("bots", asyncio.CancelledError),
+        ("startup", asyncio.CancelledError),
+    ],
+)
+async def test_failed_startup_drains_both_parallel_tasks(
+    tmp_path: Path,
+    failing: str,
+    error: type[BaseException],
+) -> None:
+    """Either child failure or cancellation of startup must await both branches' asynchronous cleanup."""
+    orchestrator = _MultiAgentOrchestrator(runtime_paths=TestAgentBot._runtime_paths(tmp_path), config=Config())
+    entered = {name: asyncio.Event() for name in ("mcp", "bots")}
+    cleaned: set[str] = set()
+
+    async def branch(name: str, _arg: object) -> None:
+        entered[name].set()
+        try:
+            await entered["bots" if name == "mcp" else "mcp"].wait()
+            if name == failing:
+                raise error
+            if failing == "startup" and name == "mcp":
+                startup.cancel()
+            await asyncio.Event().wait()
+        finally:
+            await asyncio.sleep(0)
+            cleaned.add(name)
+
+    with (
+        patch("mindroom.orchestrator.wait_for_matrix_homeserver", new=AsyncMock()),
+        patch.object(orchestrator, "initialize", new=AsyncMock()),
+        patch.object(orchestrator, "_sync_mcp_manager", side_effect=partial(branch, "mcp")),
+        patch.object(orchestrator.fleet, "try_start", side_effect=partial(branch, "bots")),
+    ):
+        startup = asyncio.create_task(orchestrator._start_runtime())
+        with pytest.raises(error):
+            await asyncio.wait_for(startup, SETTLE_TIMEOUT_SECONDS)
+
+    assert cleaned == entered.keys()
 
 
 @pytest.mark.asyncio

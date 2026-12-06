@@ -320,10 +320,10 @@ def test_validate_with_runtime_does_not_mask_unexpected_tool_validation_errors(
     """Unexpected internal type and value errors escape instead of becoming 422-style config errors."""
     runtime_paths = _minimal_runtime_paths(tmp_path)
 
-    def _raise(_config: Config, _runtime_paths: object, **_kwargs: object) -> None:
+    def _raise(_config: Config, _tools: ToolRegistry) -> None:
         raise error_type(message)
 
-    monkeypatch.setattr(config_runtime, "_validate_authored_tool_entries", _raise)
+    monkeypatch.setattr(config_runtime, "_validate_tool_registry", _raise)
 
     with pytest.raises(error_type, match=message):
         validate_config_with_runtime(
@@ -1495,8 +1495,48 @@ def test_removing_a_package_plugin_drops_its_modules_package_names(
         assert [
             entry
             for entry in plugin_module.MODULE_IMPORT_CACHE.values()
-            if plugins_module._module_within(entry.module, plugin_root)
+            if plugins_module._module_within(entry.module, plugin_root, {}, {})
         ] == []
+
+
+@pytest.mark.parametrize("installed", [False, True])
+def test_candidate_imports_follow_symlinks_and_leave_other_modules_alone(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    installed: bool,
+) -> None:
+    """Candidate imports execute afresh via either kind of symlink, then leave no candidate modules behind."""
+    root = tmp_path / "plugin"
+    root.mkdir()
+    linked = tmp_path / "linked"
+    linked.symlink_to(root, target_is_directory=True)
+    neighbor = tmp_path / "plugin-neighbor"
+    neighbor.mkdir()
+    (root / "parent_helper.py").write_text("VALUE = 'fresh'\n")
+    (root / "target.py").write_text("VALUE = 'fresh'\n")
+    (neighbor / "file_helper.py").symlink_to(root / "target.py")
+    (neighbor / "outside_helper.py").write_text("VALUE = 'fresh'\n")
+    (root / "mindroom.plugin.json").write_text('{"name": "linked-test", "hooks_module": "hooks.py"}')
+    (root / "hooks.py").write_text(
+        "import parent_helper, file_helper, outside_helper\n"
+        "assert parent_helper.VALUE == file_helper.VALUE == 'fresh'\n"
+        "assert outside_helper.VALUE == 'untouched'\n",
+    )
+    monkeypatch.syspath_prepend(str(neighbor))
+    monkeypatch.syspath_prepend(str(linked))
+    config = Config.model_validate({"plugins": [str(root)]})
+    with _forgetting_modules("parent_helper", "file_helper", "outside_helper"):
+        outside = importlib.import_module("outside_helper")
+        vars(outside)["VALUE"] = "untouched"
+        previous = {name: importlib.import_module(name) for name in ("parent_helper", "file_helper") if installed}
+        for module in previous.values():
+            vars(module)["VALUE"] = "installed"
+
+        assert candidate_tool_registry(config, _minimal_runtime_paths(tmp_path))[1] == ()
+        assert sys.modules["outside_helper"] is outside
+        for name in ("parent_helper", "file_helper"):
+            assert sys.modules.get(name) is previous.get(name)
 
 
 def _prepare_unpublished(config: Config, runtime_paths: RuntimePaths) -> None:
