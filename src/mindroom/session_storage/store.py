@@ -630,7 +630,7 @@ class ConversationStore:
         usage_id: str,
         kind: IndependentUsageKind,
         requester_id: str | None,
-        usage: HelperUsage,
+        usage: HelperUsage | RunRecord,
         initial_session: ConversationSession | None = None,
     ) -> None:
         """Upsert helper usage as ``usage_id``, owned by a conversation and a requester, beside the run log.

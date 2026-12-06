@@ -32,7 +32,6 @@ from mindroom.usage.storage import (
     USAGE_KINDS,
     IndependentUsageKind,
     _message_request_snapshot,
-    request_usage,
     run_usage_snapshot,
 )
 from tests.conftest import delete_runs, persist_entity_accounts, persist_runs, seed_session_row, test_runtime_paths
@@ -339,7 +338,7 @@ def test_an_assistant_message_from_history_is_no_request_of_the_run() -> None:
         from_history=True,
     )
 
-    assert (request_usage(replayed), _message_request_snapshot(replayed)) == (None, None)
+    assert _message_request_snapshot(replayed) is None
 
 
 @pytest.mark.parametrize(

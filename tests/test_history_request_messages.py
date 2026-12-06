@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from mindroom.agent_loop.output_limit import OutputLimitPolicy
 from mindroom.constants import MATRIX_EVENT_ID_METADATA_KEY
 from mindroom.history import message_content
 from mindroom.history.interrupted_replay import (
@@ -954,6 +955,26 @@ def test_continuation_notice_replays_between_answers_without_using_a_history_slo
     assert stored_turn_input([prompt, notice]).prompt_text == "Write status updates"
     paused = [prompt, first, notice, _tool_call("write")]
     assert build_resume_request(paused=paused, summary=None, history=[]) == paused
+
+
+def test_output_limit_correction_does_not_displace_the_user_prompt() -> None:
+    prompt = Message(role="user", content="Check the draft.")
+    correction = OutputLimitPolicy().retry_empty_output()
+    assert correction is not None
+    final = Message(role="assistant", content="The draft looks good.")
+    run = replace(_agent_run("earlier"), messages=[prompt, Message.from_dict(correction.to_dict()), final])
+
+    for limit, expected in [(2, [prompt, final]), (None, [prompt, correction, final])]:
+        replayed = scope_history_messages(
+            [run],
+            scope=_AGENT,
+            num_history_runs=None,
+            num_history_messages=limit,
+            max_tool_calls_from_history=None,
+        )
+        assert [(message.role, message.content) for message in replayed] == [
+            (message.role, message.content) for message in expected
+        ]
 
 
 def test_resumed_request_moves_the_stored_system_message_first() -> None:

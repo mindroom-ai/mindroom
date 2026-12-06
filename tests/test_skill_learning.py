@@ -99,7 +99,7 @@ from mindroom.usage.stats import collect_admin_usage
 from tests.agent_loop.helpers import collect, context, spec
 from tests.conftest import bind_runtime_paths, delete_runs, install_model_providers, request_envelope, seed_session
 from tests.fakes.request_sizing import PlainRequestSizing
-from tests.fakes.scripted_model import ScriptedModel, answer
+from tests.fakes.scripted_model import ScriptedModel, answer, usage
 from tests.fakes.token_counter import fake_token_counter
 from tests.providers.golden_support import SentRequest, httpx2_transport, streamed_reply
 from tests.providers.openai_family_support import provider_runtime
@@ -1138,7 +1138,7 @@ async def test_reviewer_refuses_protected_skills_and_stops_at_its_budget(
         *[("skill", {"name": "handwritten"})] * 12,
     )
     install_model_providers(monkeypatch, {"default": model})
-    with patch("mindroom.skill_learning.reviewer.record_run_usage", AsyncMock()):
+    with patch("mindroom.skill_learning.reviewer.record_helper_usage", AsyncMock()):
         await _review(config, paths)
     assert "not in its own workspace skill directory and is read-only" in json.loads(model.requests[1][-1])["error"]
     assert "user-owned and read-only" in json.loads(model.requests[3][-1])["error"]
@@ -1162,7 +1162,7 @@ async def test_a_review_never_runs_a_call_the_output_limit_cut_off(
     model.cut_off_requests = frozenset({1})
     progress = ReviewProgress()
     install_model_providers(monkeypatch, {"default": model})
-    with patch("mindroom.skill_learning.reviewer.record_run_usage", AsyncMock()):
+    with patch("mindroom.skill_learning.reviewer.record_helper_usage", AsyncMock()):
         await review_conversation(
             config=config,
             runtime_paths=paths,
@@ -1179,6 +1179,45 @@ async def test_a_review_never_runs_a_call_the_output_limit_cut_off(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("retry", [True, False], ids=["retry-succeeds", "input-budget-exhausted"])
+async def test_a_review_bills_discarded_output_even_without_retained_messages(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    retry: bool,
+) -> None:
+    """Each cutoff counts once, even when the input budget stops the review before any reply is kept."""
+    config, paths = _learner(tmp_path, context_window=12_000)
+    _seed(config, paths, _tool_turn("r1"))
+    cutoff_usage = usage(100 if retry else 9_000, 30)
+    model = ScriptedModel(
+        [
+            [
+                UsageReported(cutoff_usage),
+                TurnCompleted(
+                    message=Message(role="assistant", reasoning_content="Thinking...", metrics=cutoff_usage),
+                    stop_reason="output_limit",
+                ),
+            ],
+            answer("Done.", usage(120, 4)),
+        ],
+    )
+    install_model_providers(monkeypatch, {"default": model})
+
+    await _review(config, paths)
+
+    assert len(model.requests) == (2 if retry else 1)
+    if retry:
+        assert model.requests[1].messages[-1].meta.runtime_event == "notice"
+        assert not any(message.reasoning_content for message in model.requests[1].messages)
+    report = collect_admin_usage(config=config, runtime_paths=paths, include_requests=True)
+    assert report.request_breakdown is not None
+    billed = sorted(row.totals.total_tokens for row in report.request_breakdown if row.kind == "skill_learning")
+    assert billed == ([124, 130] if retry else [9_030])
+    assert report.totals.total_tokens == sum(billed)
+
+
+@pytest.mark.asyncio
 async def test_the_budget_counts_what_each_request_sends(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Like Hermes, the budget adds the input each request reported, so one reply's tool results share a request."""
     config, paths = _learner(tmp_path, context_window=40_000)
@@ -1192,7 +1231,7 @@ async def test_the_budget_counts_what_each_request_sends(tmp_path: Path, monkeyp
         ("skill_manage", {**patch_step, "new_string": "1. Run the smoke test.\n2. Check logs."}),
     )
     install_model_providers(monkeypatch, {"default": model})
-    with patch("mindroom.skill_learning.reviewer.record_run_usage", AsyncMock()):
+    with patch("mindroom.skill_learning.reviewer.record_helper_usage", AsyncMock()):
         await _review(config, paths)
     assert (root / "deploy-checks/SKILL.md").read_text().endswith("2. Check logs.\n")
     assert len(model.requests) == 3
@@ -1335,7 +1374,7 @@ async def test_skill_manage_offers_its_actions_as_a_string_enum(
     _seed(config, paths, _tool_turn("r1"))
     model = _model()
     install_model_providers(monkeypatch, {"default": model})
-    with patch("mindroom.skill_learning.reviewer.record_run_usage", AsyncMock()):
+    with patch("mindroom.skill_learning.reviewer.record_helper_usage", AsyncMock()):
         await _review(config, paths)
     action = model.tool_parameters["skill_manage"]["properties"]["action"]
     assert (action["type"], action["enum"]) == ("string", ["create", "patch", "edit", "write_file", "remove_file"])
@@ -1388,7 +1427,7 @@ async def test_adopted_skills_can_be_patched_and_edited_without_changing_identit
     )
     progress = ReviewProgress()
     install_model_providers(monkeypatch, {"default": model})
-    with patch("mindroom.skill_learning.reviewer.record_run_usage", AsyncMock()):
+    with patch("mindroom.skill_learning.reviewer.record_helper_usage", AsyncMock()):
         await review_conversation(
             config=config,
             runtime_paths=paths,
@@ -1439,7 +1478,7 @@ async def test_reviewer_refuses_edits_to_unknown_skills(tmp_path: Path, monkeypa
         ("skill_manage", {"action": "write_file", "name": "", "file_path": "references/x.md", "file_content": "x"}),
     )
     install_model_providers(monkeypatch, {"default": model})
-    with patch("mindroom.skill_learning.reviewer.record_run_usage", AsyncMock()):
+    with patch("mindroom.skill_learning.reviewer.record_helper_usage", AsyncMock()):
         await _review(config, paths)
     assert "Unknown skill" in json.loads(model.requests[1][-1])["error"]
     # Without skills the agent offers no skill readers, so the review is told it can only call skill_manage.
@@ -2562,7 +2601,7 @@ async def test_the_review_validates_skill_tool_arguments_like_the_agents_tools(
         ("skill_manage", {**patch_step, "new_string": "1. Smoke.", "replace_all": "false"}),
     )
     install_model_providers(monkeypatch, {"default": model})
-    with patch("mindroom.skill_learning.reviewer.record_run_usage", AsyncMock()):
+    with patch("mindroom.skill_learning.reviewer.record_helper_usage", AsyncMock()):
         await _review(config, paths)
     assert "Input should be 'create', 'patch', 'edit', 'write_file' or 'remove_file'" in model.requests[2][-1]
     assert "occurs 2 times" in json.loads(model.requests[3][-1])["error"]

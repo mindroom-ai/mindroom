@@ -38,7 +38,7 @@ from mindroom.entity_resolution import entity_identity_registry
 from mindroom.final_delivery import AwaitingApproval, Cancelled, Completed, FinalDeliveryOutcome
 from mindroom.history.interrupted_replay import is_interrupted_replay_run, persist_interrupted_replay_snapshot
 from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
-from mindroom.history.run_checkpoint import FAILED_TURN_NOTE, INTERRUPTED_CALL_RESULT, is_recovered_run
+from mindroom.history.run_checkpoint import FAILED_TURN_NOTE, is_recovered_run
 from mindroom.history.storage import new_scope_session, read_scope_state
 from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.history.types import CompactionOutcome, HistoryScope
@@ -1897,7 +1897,7 @@ async def test_a_third_cut_off_response_fails_the_run(
     assert [(message.tool_call_id, message.content) for message in run.messages if message.role == "tool"] == [
         ("call_0", _CUT_OFF_TOOL_CALL_RESULT),
         ("call_1", _CUT_OFF_TOOL_CALL_RESULT),
-        ("call_2", INTERRUPTED_CALL_RESULT),
+        ("call_2", _CUT_OFF_TOOL_CALL_RESULT),
     ]
     assert run.messages[-1].content == FAILED_TURN_NOTE
 

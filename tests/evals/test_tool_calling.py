@@ -500,7 +500,7 @@ async def test_eval_recovers_from_reasoning_only_output_limit() -> None:
     result = await evaluate_case(CASES_BY_ID["workflow_runs_check"], provider)
 
     assert result.first_try_passed
-    assert len(provider.requests) == 4
+    assert len(provider.requests) == result.turns == 4
     assert provider.requests[1].messages[-1].meta.runtime_event == "notice"
 
 

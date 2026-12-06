@@ -1951,16 +1951,11 @@ def _empty_output_limit(*, reasoning: bool = True) -> list[ScriptStep]:
 
 
 @pytest.mark.parametrize("reasoning", [True, False], ids=["reasoning", "empty"])
-@pytest.mark.parametrize("can_retry", [True, False], ids=["corrects", "budget-stop"])
-async def test_empty_output_limit_correction_uses_the_normal_request_boundary(
-    *,
-    reasoning: bool,
-    can_retry: bool,
-) -> None:
+async def test_empty_output_limit_correction_uses_the_normal_request_boundary(*, reasoning: bool) -> None:
     model = ScriptedModel([_empty_output_limit(reasoning=reasoning), answer("Done", usage(9, 2))])
     messages = _prompt()
     prompt = tuple(messages)
-    budget = ModelCallBudget(limit=2 if can_retry else 1)
+    budget = ModelCallBudget(limit=2)
     prepared = []
     notifications = []
 
@@ -1985,20 +1980,14 @@ async def test_empty_output_limit_correction_uses_the_normal_request_boundary(
         ),
     )
 
-    assert prepared == ([0, 1] if can_retry else [0])
+    assert prepared == [0, 1]
     assert budget.started == record.model_calls == len(model.requests) == len(prepared)
-    assert notifications == ([11, 11, 13, 13] if can_retry else [11, 11])
+    assert notifications == [11, 11, 13, 13]
     assert record.metrics is not None
-    assert record.metrics.tokens.total_tokens == (29 if can_retry else 18)
+    assert record.metrics.tokens.total_tokens == 29
     record.messages = messages
-    assert [entry["metrics"]["total_tokens"] for entry in run_usage_snapshot(record)["requests"]] == (
-        [18, 11] if can_retry else [18]
-    )
+    assert [entry["metrics"]["total_tokens"] for entry in run_usage_snapshot(record)["requests"]] == [18, 11]
     assert any(isinstance(event, ReasoningDelta) for event in events) is reasoning
-    if not can_retry:
-        assert tuple(messages) == prompt
-        assert events[-1] == LoopEnded(paused=False, stop_reason="max_model_calls")
-        return
     assert model.requests[1].messages == (*prompt, messages[-2])
     notice = messages[-2]
     assert notice.role == "user"
@@ -2006,6 +1995,35 @@ async def test_empty_output_limit_correction_uses_the_normal_request_boundary(
     assert "Keep reasoning brief" in notice.get_content_string()
     assert not included_in_summary_input(notice)
     assert record.content == "Done"
+
+
+@pytest.mark.parametrize("tool_calls", [False, True], ids=["reasoning", "tool-calls"])
+async def test_output_limit_at_the_last_model_call_fails_without_retry(*, tool_calls: bool) -> None:
+    cut_off = calls(tool_call("echo", "one", text="truncated"), metrics=usage(7, 11))
+    cut_off[-1] = replace(cut_off[-1], stop_reason="output_limit")
+    model = ScriptedModel([cut_off if tool_calls else _empty_output_limit()])
+    messages = _prompt()
+    record = run_record()
+    budget = ModelCallBudget(limit=1)
+    policy = OutputLimitPolicy()
+
+    with pytest.raises(ModelOutputLimitError, match=r"output (?:token )?limit"):
+        await run_loop(
+            spec(model, toolkit(echo)),
+            messages,
+            record=record,
+            hooks=LoopHooks(
+                retry_empty_output=policy.retry_empty_output,
+                answer_tool_calls=policy.answer_tool_calls,
+                model_call_budget=budget,
+            ),
+        )
+
+    assert budget.started == record.model_calls == len(model.requests) == 1
+    assert [message.role for message in messages] == ["system", "user", "assistant"]
+    assert [tool.result for tool in record.tools or ()] == ([_CUT_OFF_TOOL_CALL_RESULT] if tool_calls else [])
+    record.messages = messages
+    assert [entry["metrics"]["total_tokens"] for entry in run_usage_snapshot(record)["requests"]] == [18]
 
 
 @pytest.mark.parametrize("last_has_calls", [False, True])

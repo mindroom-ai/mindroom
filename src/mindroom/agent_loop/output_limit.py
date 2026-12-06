@@ -38,6 +38,14 @@ _EMPTY_OUTPUT_LIMIT_NOTICE = (
 )
 
 
+def cut_off_tool_answers(message: Message) -> list[Message]:
+    """Answer each call without assuming its arguments were completely generated."""
+    return [
+        failed_answer(call.get("id"), (call.get("function") or {}).get("name"), _CUT_OFF_TOOL_CALL_RESULT)
+        for call in message.tool_calls or ()
+    ]
+
+
 @dataclass(slots=True)
 class OutputLimitPolicy:
     """Count all cut-off responses that require correction within one run."""
@@ -56,22 +64,24 @@ class OutputLimitPolicy:
             )
             raise ModelOutputLimitError(msg)
         logger.warning("tool_calls_cut_off_by_output_limit", cut_off_responses=self._cut_off_responses)
-        return [
-            failed_answer(call.get("id"), (call.get("function") or {}).get("name"), _CUT_OFF_TOOL_CALL_RESULT)
-            for call in messages[-1].tool_calls or []
-        ]
+        return cut_off_tool_answers(messages[-1])
 
     def retry_empty_output(self) -> Message | None:
         """Return the runtime notice for an empty or reasoning-only response, if a retry remains."""
         if not self._take_retry():
             return None
         logger.warning("empty_response_cut_off_by_output_limit", cut_off_responses=self._cut_off_responses)
-        # Keep the notice where it was sent on replay, but do not read it as user speech or summarize it.
-        return Message(role="user", content=_EMPTY_OUTPUT_LIMIT_NOTICE, meta=MessageMeta(runtime_event="notice"))
+        # Like an approval receipt, the correction replays in place in unbounded history but is not a conversation slot.
+        return Message(
+            role="user",
+            content=_EMPTY_OUTPUT_LIMIT_NOTICE,
+            is_turn_context=True,
+            meta=MessageMeta(runtime_event="notice"),
+        )
 
     def _take_retry(self) -> bool:
         self._cut_off_responses += 1
         return self._cut_off_responses <= _OUTPUT_LIMIT_RETRIES
 
 
-__all__ = ["OutputLimitPolicy"]
+__all__ = ["OutputLimitPolicy", "cut_off_tool_answers"]

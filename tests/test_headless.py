@@ -28,7 +28,7 @@ from mindroom.history.run_checkpoint import FAILED_TURN_NOTE
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.media import File
 from mindroom.llm.messages import Message
-from mindroom.llm.provider import ModelRequest, complete
+from mindroom.llm.provider import ModelRequest, TurnCompleted, complete
 from mindroom.llm.request_context import bind_request_headers
 from mindroom.matrix.state import matrix_state_for_runtime
 from mindroom.providers import model_http_client
@@ -1017,6 +1017,31 @@ def _model_server(monkeypatch: pytest.MonkeyPatch, route: str, *replies: _Reply 
     wire = Wire(respond)
     monkeypatch.setattr(model_http_client, "_loop_client", lambda: wire.client)
     return wire
+
+
+@pytest.mark.asyncio
+async def test_a_headless_cutoff_on_the_last_model_request_is_a_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An empty cutoff must fail the reply when there is no request left to correct it."""
+    cutoff = TurnCompleted(
+        message=Message(role="assistant", reasoning_content="Thinking..."),
+        stop_reason="output_limit",
+    )
+    model = ScriptedModel([[cutoff]])
+    install_model_providers(monkeypatch, {"default": model})
+
+    async with HeadlessSession(_config(), agent="coder", storage=tmp_path / "storage", workdir=tmp_path) as session:
+        result = await session.send("Check the result.", max_model_calls=1)
+
+    assert result.failed
+    assert not result.completed
+    assert result.stop_reason == "error"
+    assert result.model_calls == len(model.requests) == 1
+    assert result.error is not None
+    assert "while reasoning" in result.error.message
+    assert result.run_metadata["io.mindroom.ai_run"]["error"]["code"] == "output_limit"
 
 
 @pytest.mark.asyncio

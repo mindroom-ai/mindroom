@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any
 from mindroom.agent_loop.build import prompt_for_turn
 from mindroom.agent_loop.model_loop import EndRun, LoopHooks, LoopState, RequestDecision, SendRequest
 from mindroom.agent_loop.output_limit import _CUT_OFF_TOOL_CALL_RESULT, OutputLimitPolicy
-from mindroom.agent_loop.run import own_model_messages, run_agent
+from mindroom.agent_loop.run import run_agent
 from mindroom.agent_loop.spec import RunContext, UnstoredSession
 from mindroom.agents import create_agent
 from mindroom.config.runtime import validate_config_with_runtime
@@ -482,7 +482,7 @@ async def evaluate_case(case: EvalCase, provider: ModelProvider, *, max_turns: i
         mis = sum(fc.values())
         passed, err = _verify_case(case, workspace, calls, err)
         tok = record.metrics.tokens if record and record.metrics else None
-        turns = len(own_model_messages(record)) if record else current_turn[0]
+        turns = (record.model_calls or 0) if record else current_turn[0]
         in_t, out_t = (tok.input_tokens, tok.output_tokens) if tok else (0, 0)
         dt = round(time.monotonic() - started, 3)
         return CaseResult(case.case_id, passed, passed and not mis, turns, mis, fc, calls, in_t, out_t, dt, err)

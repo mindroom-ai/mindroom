@@ -19,6 +19,7 @@ from dataclasses import dataclass, field, replace
 from itertools import chain
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
+from mindroom.agent_loop.output_limit import cut_off_tool_answers
 from mindroom.agent_loop.tools import (
     PlannedCall,
     RefusedCall,
@@ -424,7 +425,6 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
         if isinstance(turn, _SteeredBeforeOutput):
             break
         if isinstance(turn, _RetryEmptyOutput):
-            state.request_index += 1
             retry_notice = turn.notice
             continue
         assert turn is not None
@@ -672,7 +672,7 @@ async def _run_tool_batch(
     message = turn.message
     assert message.tool_calls
     record = state.record
-    answers = hooks.answer_tool_calls(state.messages, turn.stop_reason) if hooks.answer_tool_calls else None
+    answers = _tool_batch_answers(turn, state, hooks.answer_tool_calls)
     if answers is not None:
         batch = answered_tool_batch(answers)
     else:
@@ -713,6 +713,26 @@ async def _run_tool_batch(
     progress.paused = batch.paused or _waits_for_decision(record)
     async for event in _settle_batch(batch.answers(executed), state, progress, hooks.after_tool_batch):
         yield event
+
+
+def _tool_batch_answers(
+    turn: TurnCompleted,
+    state: LoopState,
+    answer_tool_calls: AnswerToolCalls | None,
+) -> list[Message] | None:
+    """Refuse truncated calls even when there is no request left to retry them."""
+    if turn.stop_reason == "output_limit" and not state.can_request:
+        error = ModelOutputLimitError(
+            "The output limit cut off this model's tool calls before completion, and no requests remain to retry.",
+        )
+    else:
+        try:
+            return answer_tool_calls(state.messages, turn.stop_reason) if answer_tool_calls is not None else None
+        except ModelOutputLimitError as exc:
+            error = exc
+    # Nothing was dispatched. Keep the refusal for recovery so it doesn't imply these calls may have run.
+    _record_batch(state.record, answered_tool_batch(cut_off_tool_answers(turn.message)))
+    raise error
 
 
 async def _plan_with_hook(plan: PlanToolBatchHook, state: LoopState, batch: ToolBatch) -> ToolBatch:
@@ -1111,7 +1131,12 @@ async def _stream_turn(  # noqa: C901, PLR0912, PLR0915
         try:
             turn = _validate_completed_turn(turn, provider=tracker.identity.provider)
         except ModelOutputLimitError:
-            if hooks.retry_empty_output is None or (notice := hooks.retry_empty_output()) is None:
+            state.request_index += 1
+            if (
+                not state.can_request
+                or hooks.retry_empty_output is None
+                or (notice := hooks.retry_empty_output()) is None
+            ):
                 raise
             billing_messages = []
             _keep_unaccepted(billing_messages, record, turn, tracker, "")

@@ -15,7 +15,8 @@ import pytest
 
 from mindroom import loop_hooks
 from mindroom import reply_lifecycle as rl
-from mindroom.agent_loop.model_loop import ContinueText, LoopHooks, SendRequest, StopText
+from mindroom.agent_loop.model_loop import EMPTY_REQUEST, NO_HOOKS, ContinueText, LoopHooks, SendRequest, StopText
+from mindroom.agent_loop.run import resume_agent, run_agent
 from mindroom.ai import TurnResult, ai_response
 from mindroom.ai_policy import AIPolicyError
 from mindroom.cancellation import request_task_cancel
@@ -29,9 +30,11 @@ from mindroom.constants import (
     resolve_runtime_paths,
 )
 from mindroom.dispatch_source import ScheduledHistoryBudget
+from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, approval_arguments_digest
 from mindroom.goal_mode import GOAL_CONTINUATION_NOTICE_TEXT
 from mindroom.history.conversation_text import utterances
 from mindroom.history.interrupted_replay import is_interrupted_replay_run
+from mindroom.history.request_messages import build_resume_request
 from mindroom.history.run_checkpoint import (
     FAILED_TURN_NOTE,
     INTERRUPTED_CALL_RESULT,
@@ -61,8 +64,9 @@ from mindroom.llm.errors import (
     ProviderUnavailable,
     RateLimited,
 )
+from mindroom.llm.media import VIEWED_IMAGE_ID_PREFIX, Image
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
-from mindroom.llm.messages import Message, is_continuation_notice
+from mindroom.llm.messages import Message, is_continuation_notice, is_media_follow_up
 from mindroom.llm.provider import TextDelta, ToolCallReady, TurnCompleted, UsageReported
 from mindroom.llm.request_identity import request_prefixes
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution
@@ -75,12 +79,14 @@ from mindroom.reply_turn.enrichment import interrupted_attempt_model_prompt
 from mindroom.response_turn import TurnSinks, build_matrix_run_metadata
 from mindroom.run_storage import RunStorage
 from mindroom.session_storage.agent_storage import create_session_storage
+from mindroom.session_storage.store import persist_to
 from mindroom.session_storage.summary_rows import Fold, StoredPrefixProof, append_summary
 from mindroom.tool_system.events import ToolTraceEntry
+from mindroom.tool_system.tool_function import ToolValue
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.usage.storage import run_usage_snapshot
 from tests.access_schema_support import with_responder_access
-from tests.agent_loop.helpers import run_loop, spec
+from tests.agent_loop.helpers import add, collect, context, gated, run_loop, spec, toolkit
 from tests.conftest import (
     bind_runtime_paths,
     install_model_providers,
@@ -315,6 +321,84 @@ async def test_only_safe_failures_replay_native_messages(
     assert session is not None
     assert await remove_history_of_redacted_events(store, session, redacted) == ["$error-reply"]
     assert store.get_run(run.run_id) is None
+
+
+@pytest.mark.asyncio
+async def test_a_failed_approval_resume_does_not_duplicate_results_after_tool_media(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The next turn sees both the image call and the approved call answered once, in their original order."""
+
+    def picture() -> ToolValue:
+        """Return an image with the tool result."""
+        image = Image(id=f"{VIEWED_IMAGE_ID_PREFIX}test", content=b"test image", format="png")
+        return ToolValue(content="Found it.", images=(image,))
+
+    async def fail() -> None:
+        msg = "Gateway failure"
+        raise ProviderUnavailable(msg, provider="Synthetic", status_code=500)
+
+    args = {"a": 2, "b": 3}
+    model = ScriptedModel(
+        [calls(tool_call("picture", "image"), tool_call("add", "approved", **args)), [Await(fail)], answer("OK.")],
+    )
+    config = _config(tmp_path)
+    install_model_providers(monkeypatch, {"default": model})
+    store = _store(config)
+    session = new_scope_session(session_id=_SESSION, scope=_SCOPE)
+    persist = persist_to(store, session)
+    agent = replace(spec(model, toolkit(picture), gated(add)), id="general")
+    _, paused = await collect(
+        run_agent(
+            agent,
+            [Message(role="user", content="Find a picture and add two numbers.")],
+            ctx=context("mixed-batch"),
+            persist=persist,
+            request_template=EMPTY_REQUEST,
+        ),
+    )
+    assert paused.status is RunStatus.paused
+    assert is_media_follow_up(paused.messages[-1])
+    approved = ApprovalCall(
+        "approved",
+        "add",
+        "general",
+        2**62,
+        decision=ApprovalDecision.APPROVED,
+        arguments_digest=approval_arguments_digest(args),
+    )
+
+    with pytest.raises(ProviderUnavailable, match="Gateway failure"):
+        await collect(
+            resume_agent(
+                agent,
+                paused,
+                build_resume_request(paused=paused.messages, summary=None, history=[]),
+                approved=(approved,),
+                denied={},
+                external_results={},
+                context=context,
+                hooks=NO_HOOKS,
+                persist=persist,
+                request_template=EMPTY_REQUEST,
+            ),
+        )
+
+    resumed = model.requests[1].messages
+    assert resumed[-3].tool_call_id == "image"
+    assert is_media_follow_up(resumed[-2])
+    assert resumed[-1].tool_call_id == "approved"
+    assert recover_failed_run(store, session, paused.run_id, "$error-reply")
+
+    await _respond(config, prompt="Continue", event_id="$next")
+
+    assert [message.tool_call_id for message in model.requests[2].messages if message.role == "tool"] == [
+        "image",
+        "approved",
+    ]
+    sent, replayed = _wire(model.requests[1]), _wire(model.requests[2])
+    assert replayed[: len(sent)] == sent
 
 
 @pytest.mark.asyncio

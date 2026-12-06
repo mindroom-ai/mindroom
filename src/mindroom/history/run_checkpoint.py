@@ -176,12 +176,12 @@ def _recover_run_tail(
         and not folded_tool_call_ids(store, session_id=session.session_id, run_id=run.run_id)
     ):
         return False
-    # The batch's results follow its assistant message; a batch cut short stored none of them. A run without one
-    # called no tool, or a mid-turn fold took every call into the scope's summary: its messages stay as they are.
+    # A resumed approval can answer a call after a media message from the calls that finished before the pause.
+    # Look past that media, but insert any missing results next to the leading results without moving what was sent.
     start = end = len(messages) if calling is None else calling + 1
     while end < len(messages) and messages[end].role == "tool":
         end += 1
-    answered = {message.tool_call_id for message in messages[start:end]}
+    answered = {message.tool_call_id for message in messages[start:] if message.role == "tool"}
     tools = list(run.tools or ())
     # A provider may reuse a call id within one run; the last batch's executions are the last recorded.
     places = {tool.tool_call_id: place for place, tool in enumerate(tools)}
