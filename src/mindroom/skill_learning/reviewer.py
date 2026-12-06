@@ -28,7 +28,7 @@ from mindroom.providers import registry as provider_registry
 from mindroom.redaction import redact_sensitive_text
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.skill_learning.tools import SkillTools, load_skill_catalog
-from mindroom.skill_learning.transcript import build_session_digest, build_standing_context_index, unreviewed_runs
+from mindroom.skill_learning.transcript import build_standing_context_index
 from mindroom.tool_system.skills import SkillsToolkit
 from mindroom.tool_system.tool_schema import validated_entrypoint
 from mindroom.tool_system.toolkits import adapt_toolkit
@@ -183,21 +183,11 @@ async def review_conversation(
     identity: ToolExecutionIdentity | None,
     skills_root: Path,
     progress: ReviewProgress,
-    after_run_id: str | None = None,
+    transcript: str,
 ) -> None:
-    """Review the conversation since its watermark, recording each skill write as it lands."""
+    """Review qualified conversation evidence, recording each skill write as it lands."""
     storage = partial(create_session_storage, agent_name, config, runtime_paths, execution_identity=identity)
 
-    def digest() -> str | None:
-        session = storage().load_session(session_id)
-        if session is None or not (runs := unreviewed_runs(session, after_run_id=after_run_id)):
-            return None
-        summary = session.summary.text if session.summary is not None else None
-        return build_session_digest(runs, summary=summary)
-
-    transcript = await asyncio.to_thread(digest)
-    if transcript is None:
-        return
     standing = await asyncio.to_thread(build_standing_context_index, config, skills_root.parent, agent_name)
     catalog = await asyncio.to_thread(load_skill_catalog, config, runtime_paths, agent_name, skills_root)
     names = "\n".join(

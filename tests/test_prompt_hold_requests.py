@@ -14,7 +14,6 @@ from typing import TYPE_CHECKING, Any
 import httpx
 import pytest
 
-from mindroom import ai
 from mindroom.ai import ai_response
 from mindroom.approval.receipt_readers import approval_receipt_context
 from mindroom.config.agent import AgentPrivateConfig
@@ -25,12 +24,12 @@ from mindroom.hooks.types import EnrichmentItem
 from mindroom.llm.media import Image
 from mindroom.llm.messages import Message, system_text
 from mindroom.llm.provider import Capabilities, ModelRequest, ToolSpec, TurnCompleted, complete
-from mindroom.loop_hooks import agent_loop_hooks
 from mindroom.media_inputs import MediaInputs
 from mindroom.participation import ParticipationGate
 from mindroom.prompts import INLINE_MEDIA_FALLBACK_PROMPT
 from mindroom.providers import registry as provider_registry
 from mindroom.providers.pipeline import compose, prompt_hold
+from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.response_runner import _paused_with_committed_presentation
 from mindroom.response_turn import ResponsePausedForApproval
 from mindroom.runtime_resolution import resolve_agent_runtime
@@ -54,14 +53,11 @@ from tests.test_approval_turn_continuation import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Callable
 
-    from mindroom.agent_loop.build import AgentBuild
-    from mindroom.agent_loop.model_loop import LoopHooks, LoopState
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.llm.provider import ModelProvider, StreamEvent
-    from mindroom.loop_hooks import HookTurn
     from mindroom.response_turn import PausedAttempt, ResponseTurnContext
 
 _OPUS = "anthropic/claude-opus-5.5"
@@ -164,15 +160,19 @@ class _Conversation:
         conversation.install(monkeypatch)
         return conversation
 
-    def install(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def install(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        observe: Callable[[ModelProvider, ModelRequest], AsyncIterator[StreamEvent]] | None = None,
+    ) -> None:
         """Build the conversation's model as the registry does, with its HTTP traffic answered by the wire."""
-        builds: list[ModelProvider] = []
 
         def build(config: Config, _paths: object, model_name: str = "default", **_kwargs: object) -> ModelProvider:
             model = config.models[model_name].model_dump(exclude_none=True)
             root = Path(tempfile.mkdtemp(dir=self.runtime_paths.storage_root))
-            builds.append(pipeline_provider(openai_family_adapter(model, root, self.respond)))
-            return builds[-1]
+            provider = pipeline_provider(openai_family_adapter(model, root, self.respond))
+            return provider if observe is None else WrappedProvider(provider, observe)
 
         monkeypatch.setattr(provider_registry, "build_model_provider", build)
 
@@ -1058,17 +1058,20 @@ def _billed(prompt_tokens: int = 8500) -> httpx.Response:
     )
 
 
-def _observe_last_request(monkeypatch: pytest.MonkeyPatch) -> list[tuple[ModelProvider, ModelRequest]]:
-    """Keep each reply's final loop request with the answer and its reported usage attached."""
+def _observe_last_request(
+    conversation: _Conversation,
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[tuple[ModelProvider, ModelRequest]]:
+    """Capture the provider's request and the answer carrying its reported usage."""
     seen: list[tuple[ModelProvider, ModelRequest]] = []
 
-    def observe(build: AgentBuild, turn: HookTurn, **kwargs: Any) -> LoopHooks:  # noqa: ANN401
-        def remember(state: LoopState, request: ModelRequest) -> None:
-            seen.append((build.spec.model, replace(request, messages=tuple(state.messages))))
+    async def observe(inner: ModelProvider, request: ModelRequest) -> AsyncIterator[StreamEvent]:
+        async for event in inner.stream(request):
+            if isinstance(event, TurnCompleted):
+                seen.append((inner, replace(request, messages=(*request.messages, event.message))))
+            yield event
 
-        return replace(agent_loop_hooks(build, turn, **kwargs), on_loop_end=remember)
-
-    monkeypatch.setattr(ai, "agent_loop_hooks", observe)
+    conversation.install(monkeypatch, observe=observe)
     return seen
 
 
@@ -1088,7 +1091,7 @@ async def test_usage_reported_for_a_held_request_sizes_only_a_request_sent_the_s
 ) -> None:
     """The answer records what its request was sent, though the hold is gone or changed when the answer arrives."""
     conversation = _Conversation.start(tmp_path, monkeypatch, _answer(), _billed())
-    last_requests = _observe_last_request(monkeypatch)
+    last_requests = _observe_last_request(conversation, monkeypatch)
     conversation.write_rules("- " + "keep an old copy of these rules. " * 130)
     await conversation.turn("First question")
     conversation.write_rules(_VIOLET)
@@ -1134,7 +1137,7 @@ async def test_usage_reported_for_a_request_sent_as_built_sizes_only_requests_se
 ) -> None:
     """A request that extends an answer's request, both sent as built, is sized from the usage the answer reported."""
     conversation = _Conversation.start(tmp_path, monkeypatch, _billed(), _billed(7000), _billed())
-    last_requests = _observe_last_request(monkeypatch)
+    last_requests = _observe_last_request(conversation, monkeypatch)
     await conversation.turn("First question")
     size, estimate = _next_size(*last_requests[-1])
     assert size.reported

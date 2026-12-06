@@ -512,6 +512,8 @@ Matrix sync callback
 | `skill_learning/tools.py` | Skill tools shared by chat and the review: ownership, read-before-write, and landed-change tracking |
 | `skill_learning/transcript.py` | Scoped replay evidence, deterministic signals, redacted session digests and standing context indexes |
 | `skill_learning/compact.py` | Operator-initiated skill rewrites from bounded workspace evidence, with previews and recoverable backups |
+| `skill_learning/tree.py` | Bounded no-follow workspace skill inventory and asset classification |
+| `skill_learning/validation.py` | Skill frontmatter, ownership, and content validation |
 | `skill_learning/library.py` | Confined workspace skill writes, ownership provenance, history snapshots, and archival |
 | `listening/` | Listening agents: durable per-room markers (`markers.py`), the polling service that hears rooms and decides when a silent turn is due (`service.py`), and the silent turn itself, which offers only `listen.tools` and never sends its text (`turn.py`) |
 | `automations/runner.py` | Automation schedule loop: cron timing per shared agent or private instance, definition lookup and `AutomationContext`, the visible prompts tagged `automation/<name>` in the agent's room or the requester's personal room, and the steps after their runs |

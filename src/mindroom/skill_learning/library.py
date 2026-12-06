@@ -11,19 +11,25 @@ from __future__ import annotations
 
 import hashlib
 import os
-import re
-import stat
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING
 from urllib.parse import quote
-
-import json5
 
 from mindroom.atomic_file import atomic_write_bytes_at, existing_file_mode
 from mindroom.logging_config import get_logger
 from mindroom.path_confinement import open_directory_within_root, read_regular_file_within_root
+from mindroom.skill_learning.tree import inventory_skill_tree
+from mindroom.skill_learning.validation import (
+    PRUNE_GUIDANCE,
+    SkillEditError,
+    learner_owns,
+    mindroom_flags,
+    validate_skill_content,
+    validate_skill_file_content,
+    validate_workspace_markdown,
+)
 from mindroom.tool_system.skill_usage import (
     SkillUsage,
     forget_missing_skill_usage,
@@ -31,9 +37,7 @@ from mindroom.tool_system.skill_usage import (
     update_skill_usages,
 )
 from mindroom.tool_system.skills import (
-    MAX_WORKSPACE_SKILL_DESCRIPTION_CHARS,
     MAX_WORKSPACE_SKILL_FILE_BYTES,
-    MAX_WORKSPACE_SKILL_NAME_CHARS,
     SKILL_FILENAME,
     SkillMarkdownError,
     list_skill_files,
@@ -53,9 +57,7 @@ __all__ = [
     "MAX_LEARNED_SKILL_TOTAL_BYTES",
     "MAX_LEARNED_SUPPORT_FILES",
     "MAX_LEARNED_SUPPORT_FILE_CHARS",
-    "MAX_SKILL_FILE_CHARS",
     "NEW_SKILL_FILE_MODE",
-    "SkillEditError",
     "SkillFile",
     "archive_unused_skills",
     "content_digest",
@@ -67,51 +69,21 @@ __all__ = [
     "skill_read_call",
     "skill_tree_stats",
     "support_file_paths",
-    "validate_installed_skill_update",
-    "validate_skill_content",
-    "validate_skill_file_content",
-    "walk_skill_tree",
     "write_skill_file",
 ]
 
 logger = get_logger(__name__)
 
-# Bound skill text written as instructions or loaded inline during a review.
-MAX_SKILL_FILE_CHARS = 100_000
 MAX_LEARNED_SKILL_MD_CHARS = 12_000
 MAX_LEARNED_SUPPORT_FILE_CHARS = 16_000
 MAX_LEARNED_SUPPORT_FILES = 6
 MAX_LEARNED_SKILL_TOTAL_BYTES = 64_000
 MAX_LEARNED_SKILLS_PER_WORKSPACE = 32
-# A worker can fill the tree; fail closed rather than calculating a partial budget.
-_MAX_TREE_ENTRIES = 4096
-_PRUNE = "Prune stale or redundant lines in place."
-# Hermes SKILL_PROMPT_DESC_LIMIT: new skills must fit the one-line skill index every prompt carries.
-_NEW_DESCRIPTION_CHARS = 60
-_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 _HISTORY_DIRNAME = ".history"
 _ARCHIVE_DIRNAME = ".archive"
 _HISTORY_KEEP = 10
 # New skill files and history snapshots are readable like a hand-written skill, not left at the temp file's 0o600.
 NEW_SKILL_FILE_MODE = 0o644
-# Hermes Agent's skill guard patterns for credentials written into skill content (tools/skills_guard.py, MIT).
-_CREDENTIAL_PATTERNS = tuple(
-    re.compile(pattern, re.IGNORECASE)
-    for pattern in (
-        r"(?:api[_-]?key|token|secret|password)\s*[=:]\s*[\"'](?!(?-i:[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)[\"'])"
-        r"[A-Za-z0-9+/=_-]{20,}",
-        r"-----BEGIN\s+(RSA\s+)?PRIVATE\s+KEY-----",
-        r"ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{80,}",
-        r"sk-[A-Za-z0-9]{20,}",
-        r"sk-ant-[A-Za-z0-9_-]{90,}",
-        r"AKIA[0-9A-Z]{16}",
-        r"glpat-[A-Za-z0-9_\-]{20,}",
-    )
-)
-
-
-class SkillEditError(ValueError):
-    """A refused skill edit, worded for the model that asked for it."""
 
 
 @dataclass(frozen=True)
@@ -128,134 +100,6 @@ class SkillFile:
 def content_digest(content: str) -> str:
     """Return the revision identity used by read-before-write checks."""
     return hashlib.sha256(content.encode()).hexdigest()
-
-
-def _parse_skill_metadata(raw: object, *, path: str) -> dict[str, Any] | None:
-    """Return skill metadata as a mapping, accepting OpenClaw JSON5 strings, or warn and return None."""
-    if raw is None or (isinstance(raw, str) and not raw.strip()):
-        return {}
-    if isinstance(raw, dict):
-        return cast("dict[str, Any]", raw)
-    if isinstance(raw, str):
-        try:
-            parsed = json5.loads(raw)
-        except Exception as exc:
-            logger.warning("Failed to parse skill metadata JSON5", path=path, error=str(exc))
-            return None
-        if isinstance(parsed, dict):
-            return parsed
-        logger.warning("Skill metadata JSON5 must be an object", path=path)
-        return None
-
-    logger.warning("Skill metadata must be a mapping or JSON5 string", path=path)
-    return None
-
-
-def _mindroom_flags(frontmatter: dict[str, object], *, path: str) -> dict[str, object]:
-    mindroom = (_parse_skill_metadata(frontmatter.get("metadata"), path=path) or {}).get("mindroom")
-    return mindroom if isinstance(mindroom, dict) else {}
-
-
-def _learner_owns(flags: dict[str, object], usage: SkillUsage) -> bool:
-    """Return whether the learner created or was handed this skill and nobody pinned it."""
-    return flags.get("pinned") is not True and (usage.created_by == "learner" or flags.get("learned") is True)
-
-
-def _validate_skill_name(name: str) -> None:
-    """Accept only lowercase hyphenated directory names."""
-    if len(name) > MAX_WORKSPACE_SKILL_NAME_CHARS or not _NAME.fullmatch(name):
-        msg = (
-            f"Invalid skill name {name!r}: use lowercase letters, digits and single hyphens, "
-            f"at most {MAX_WORKSPACE_SKILL_NAME_CHARS} characters."
-        )
-        raise SkillEditError(msg)
-
-
-def _parsed_markdown(content: str, *, operator_owned: bool = False) -> tuple[dict[str, Any], str]:
-    """Return an edited SKILL.md's frontmatter and body or a refusal suitable for the caller."""
-    try:
-        return parse_skill_markdown(content, require_frontmatter=not operator_owned, operator_owned=operator_owned)
-    except SkillMarkdownError as exc:
-        msg = f"SKILL.md frontmatter is not a valid YAML mapping: {exc}"
-        raise SkillEditError(msg) from exc
-
-
-def _validate_markdown_write_safety(content: str, *, learner: bool = False) -> None:
-    validate_skill_file_content(SKILL_FILENAME, content)
-    if not learner and len(content) > MAX_SKILL_FILE_CHARS:
-        msg = f"SKILL.md is {len(content)} characters; the limit is {MAX_SKILL_FILE_CHARS}. {_PRUNE}"
-        raise SkillEditError(msg)
-
-
-def validate_installed_skill_update(name: str, content: str, *, folder_name: str) -> None:
-    """Allow plain Markdown and frontmatter fallbacks while preserving the installed skill's identity."""
-    _validate_markdown_write_safety(content)
-    frontmatter, _ = _parsed_markdown(content, operator_owned=True)
-    if skill_frontmatter_name(frontmatter, folder_name=folder_name) != name:
-        msg = f"The skill's name must stay {name!r}."
-        raise SkillEditError(msg)
-
-
-def validate_skill_content(name: str, content: str, *, new: bool = False, learner: bool = False) -> None:
-    """Require a writable SKILL.md, explicitly marked learned when validating for the learner."""
-    _validate_skill_name(name)
-    _validate_workspace_markdown(name, content, new=new, learner=learner, require_learned=learner)
-
-
-def _validate_workspace_markdown(
-    name: str,
-    content: str,
-    *,
-    new: bool,
-    learner: bool,
-    require_learned: bool = False,
-) -> None:
-    """Validate the workspace format without imposing new-skill naming rules on adopted identities."""
-    _validate_markdown_write_safety(content, learner=learner)
-    frontmatter, body = _parsed_markdown(content)
-    description = frontmatter.get("description")
-    frontmatter_name = frontmatter.get("name")
-    if (
-        not isinstance(frontmatter_name, str)
-        or (frontmatter_name if new or require_learned else frontmatter_name.strip()) != name
-    ):
-        msg = f"Frontmatter name must be exactly {name!r}."
-        raise SkillEditError(msg)
-    if _parse_skill_metadata(frontmatter.get("metadata"), path=name) is None:
-        msg = "Frontmatter metadata must be a mapping or a JSON5 object string."
-        raise SkillEditError(msg)
-    if not isinstance(description, str) or not description.strip():
-        msg = "Frontmatter must include a non-empty description."
-        raise SkillEditError(msg)
-    if len(description) > MAX_WORKSPACE_SKILL_DESCRIPTION_CHARS or (
-        new and len(description.strip()) > _NEW_DESCRIPTION_CHARS
-    ):
-        limit = _NEW_DESCRIPTION_CHARS if new else MAX_WORKSPACE_SKILL_DESCRIPTION_CHARS
-        msg = f"Description exceeds {limit} characters; keep one trigger-first sentence and move detail into the body."
-        raise SkillEditError(msg)
-    if not body:
-        msg = "SKILL.md must contain instructions after the frontmatter."
-        raise SkillEditError(msg)
-    if require_learned and not _learner_owns(_mindroom_flags(frontmatter, path=name), SkillUsage()):
-        msg = "A learned skill needs `metadata: {mindroom: {learned: true}}` in its frontmatter."
-        raise SkillEditError(msg)
-
-
-def validate_skill_file_content(relative_path: str, content: str) -> None:
-    """Refuse binary, oversized, or likely credential-bearing skill text."""
-    if "\x00" in content:
-        msg = f"{relative_path} is binary; skill editing requires UTF-8 text."
-        raise SkillEditError(msg)
-    if len(content.encode()) > MAX_WORKSPACE_SKILL_FILE_BYTES:
-        msg = f"{relative_path} exceeds {MAX_WORKSPACE_SKILL_FILE_BYTES} bytes."
-        raise SkillEditError(msg)
-    if match := next(filter(None, (pattern.search(content) for pattern in _CREDENTIAL_PATTERNS)), None):
-        line = content.count("\n", 0, match.start()) + 1
-        msg = (
-            f"Line {line} of {relative_path} looks like a literal credential; replace it with a placeholder such as "
-            "<your token> and describe how to obtain it."
-        )
-        raise SkillEditError(msg)
 
 
 def skill_read_call(name: str, relative_path: str) -> str:
@@ -304,11 +148,11 @@ def read_skill_file_at(skill_fd: int, name: str, relative_path: str, usage: Skil
     except SkillMarkdownError:
         # A pin in frontmatter that cannot be parsed must still hold, so such a skill is never the learner's.
         return SkillFile(content=content, digest=content_digest(content), learned=False, name=name)
-    flags = _mindroom_flags(frontmatter, path=name)
+    flags = mindroom_flags(frontmatter, path=name)
     return SkillFile(
         content=content,
         digest=content_digest(content),
-        learned=_learner_owns(flags, usage),
+        learned=learner_owns(flags, usage),
         pinned=flags.get("pinned") is True,
         # An edit keeps the name the skill loads under, which may differ from its directory for an adopted skill.
         name=skill_frontmatter_name(frontmatter, folder_name=name) or name,
@@ -350,48 +194,23 @@ def skill_tree_stats(skills_root: Path, directory: str) -> tuple[int, int, int]:
 
 def _skill_tree_stats(skill_fd: int) -> tuple[int, int, int]:
     markdown_chars = len(_read_text(skill_fd, SKILL_FILENAME) or "")
-    support_files = total_bytes = 0
-    for path, status in walk_skill_tree(skill_fd):
-        if stat.S_ISREG(status.st_mode):
-            total_bytes += status.st_size
-            support_files += path != SKILL_FILENAME
-    return markdown_chars, support_files, total_bytes
-
-
-def walk_skill_tree(skill_fd: int, *, include_hidden: bool = False) -> Iterator[tuple[str, os.stat_result]]:
-    """Walk a bounded skill tree from a pinned directory; report links without following them."""
-    scanned = 0
-    pending = [""]
-    while pending:
-        parent = pending.pop()
-        with open_directory_within_root(skill_fd, parent) as directory_fd, os.scandir(directory_fd) as entries:
-            for entry in entries:
-                scanned += 1
-                if scanned > _MAX_TREE_ENTRIES:
-                    msg = f"Skill tree has too many entries to verify its budget. {_PRUNE}"
-                    raise SkillEditError(msg)
-                if not include_hidden and entry.name.startswith("."):
-                    continue
-                path = f"{parent}/{entry.name}" if parent else entry.name
-                status = entry.stat(follow_symlinks=False)
-                if stat.S_ISDIR(status.st_mode):
-                    pending.append(path)
-                yield path, status
+    tree = inventory_skill_tree(skill_fd)
+    return markdown_chars, tree.support_files, tree.total_bytes
 
 
 def _check_learner_budget(skill_fd: int, path: str, current: SkillFile | None, content: str) -> None:
     file_cap = MAX_LEARNED_SKILL_MD_CHARS if path == SKILL_FILENAME else MAX_LEARNED_SUPPORT_FILE_CHARS
     before = current.content if current is not None else ""
     if len(content) > (limit := max(file_cap, len(before))):
-        msg = f"{path} cannot exceed {limit} characters. {_PRUNE}"
+        msg = f"{path} cannot exceed {limit} characters. {PRUNE_GUIDANCE}"
         raise SkillEditError(msg)
     _, support_files, total_bytes = _skill_tree_stats(skill_fd)
     if current is None and (support_files >= MAX_LEARNED_SUPPORT_FILES or total_bytes > MAX_LEARNED_SKILL_TOTAL_BYTES):
-        msg = f"Cannot add a support file: the skill is at its support file limit or over its byte budget. {_PRUNE}"
+        msg = f"Cannot add a support file: the skill is at its support file limit or over its byte budget. {PRUNE_GUIDANCE}"
         raise SkillEditError(msg)
     after_bytes = total_bytes - len(before.encode()) + len(content.encode())
     if after_bytes > (limit := max(MAX_LEARNED_SKILL_TOTAL_BYTES, total_bytes)):
-        msg = f"The skill tree cannot exceed {limit} bytes. {_PRUNE}"
+        msg = f"The skill tree cannot exceed {limit} bytes. {PRUNE_GUIDANCE}"
         raise SkillEditError(msg)
 
 
@@ -406,7 +225,7 @@ def create_skill(skills_root: Path, name: str, content: str, *, reserved_names: 
     validate_skill_content(name, content, new=True, learner=learner)
     data = content.encode()
     if learner and (len(content) > MAX_LEARNED_SKILL_MD_CHARS or len(data) > MAX_LEARNED_SKILL_TOTAL_BYTES):
-        msg = f"New SKILL.md must fit {MAX_LEARNED_SKILL_MD_CHARS} characters and {MAX_LEARNED_SKILL_TOTAL_BYTES} bytes. {_PRUNE}"
+        msg = f"New SKILL.md must fit {MAX_LEARNED_SKILL_MD_CHARS} characters and {MAX_LEARNED_SKILL_TOTAL_BYTES} bytes. {PRUNE_GUIDANCE}"
         raise SkillEditError(msg)
     if name in reserved_names:
         msg = f"A skill named {name!r} already exists; update it or choose a class-level name."
@@ -453,7 +272,7 @@ def write_skill_file(
         current = _require_writable(root_fd, skill_fd, name, relative_path, expected_digest, learner=learner)
         if relative_path == SKILL_FILENAME:
             assert current is not None  # _require_writable already read SKILL.md.
-            _validate_workspace_markdown(current.name, content, new=False, learner=learner)
+            validate_workspace_markdown(current.name, content, learner=learner)
         if learner:
             _check_learner_budget(skill_fd, relative_path, current, content)
         if current is not None and current.content == content:

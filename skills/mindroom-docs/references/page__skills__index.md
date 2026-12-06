@@ -238,5 +238,7 @@ Compaction uses `--model`, then `skill_learning.model`, then the agent's configu
 The model reads bounded excerpts of the skill and its text support files plus the standing context index; it may miss rules in truncated evidence.
 
 To rewrite the skill, stop the instance or ensure nothing else is editing the workspace, then add `--apply`.
-This generates a fresh proposal, backs up the original directory under `skills/.backups/<UTC-timestamp>/<skill>/`, removes obsolete support files, and leaves the skill's usage history unchanged.
-To restore the original, replace the compacted directory with a copy of the printed backup; backups contain regular files and directories, not symlinks.
+This generates a fresh proposal, backs up the original directory under `skills/.backups/<UTC-timestamp>/<skill>/`, removes obsolete text support files, and leaves the skill's usage history unchanged.
+Binary assets stay unchanged and count toward the skill's byte and support-file caps.
+Apply refuses a skill that contains symlinks or other special files.
+To restore the original, replace the compacted directory with a copy of the printed backup.

@@ -14,7 +14,7 @@ from mindroom.api import config_lifecycle
 from mindroom.atomic_file import atomic_write_bytes_at, existing_file_mode
 from mindroom.logging_config import get_logger
 from mindroom.path_confinement import open_directory_within_root
-from mindroom.skill_learning.library import SkillEditError, validate_installed_skill_update, validate_skill_content
+from mindroom.skill_learning.validation import SkillEditError, validate_installed_skill_update, validate_skill_content
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.skills import (
     SKILL_FILENAME,

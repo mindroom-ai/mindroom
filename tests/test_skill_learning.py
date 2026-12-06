@@ -29,8 +29,9 @@ from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.config.runtime import validate_config_with_runtime
-from mindroom.constants import resolve_runtime_paths
+from mindroom.constants import TURN_INTENT_RUN_METADATA_KEY, resolve_runtime_paths
 from mindroom.custom_tools.skill_manage import SkillManageTools
+from mindroom.entity_resolution import entity_identity_registry, persist_offline_entity_accounts
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import (
     Capabilities,
@@ -45,6 +46,7 @@ from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.matrix.large_messages import calculate_event_size
 from mindroom.path_confinement import open_directory_within_root
+from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.providers.assistant_turn import _stamp_model
 from mindroom.providers.registry import build_model_provider
 from mindroom.providers.tool_policy import disables_tools
@@ -53,6 +55,7 @@ from mindroom.response_sources import ResponseSources
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.session_storage import summary_rows
 from mindroom.session_storage.agent_storage import create_session_storage
+from mindroom.session_storage.store import ConversationStore
 from mindroom.session_storage.types import ConversationSession
 from mindroom.skill_learning import library
 from mindroom.skill_learning import runner as runner_module
@@ -73,6 +76,7 @@ from mindroom.skill_learning.transcript import (
     run_called_skill_manage,
     unreviewed_runs,
 )
+from mindroom.skill_learning.validation import MAX_SKILL_FILE_CHARS, SkillEditError, validate_installed_skill_update
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.plugins import config_plugins
@@ -81,6 +85,7 @@ from mindroom.tool_system.skill_usage import load_skill_usage, update_skill_usag
 from mindroom.tool_system.tool_function import ToolGate
 from mindroom.tool_system.toolkits import adapt_toolkit
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+from mindroom.turn_origin import TurnIntent
 from mindroom.usage.stats import collect_admin_usage
 from tests.conftest import bind_runtime_paths, delete_runs, install_model_providers, request_envelope, seed_session
 from tests.fakes.request_sizing import PlainRequestSizing
@@ -317,8 +322,7 @@ async def _finish_turn(
         correlation_id=correlation_id,
     )
     key = runner_module._ReviewScope(agent_name, session_id, identity).key(config, runner.runtime_paths)
-    running = runner._reviews.get(key)
-    return running[1] if running is not None else None
+    return runner._reviews.get(key)
 
 
 @dataclass
@@ -350,8 +354,16 @@ async def _review_due(
     await task
 
 
-async def _review(config: Config, paths: RuntimePaths, *, after_run_id: str | None = None) -> None:
-    """Run one review of the seeded conversation outside the queue."""
+async def _review(
+    config: Config,
+    paths: RuntimePaths,
+    *,
+    after_run_id: str | None = None,
+    progress: ReviewProgress | None = None,
+) -> None:
+    """Exercise the editor directly with the seeded conversation, bypassing the scheduling gate."""
+    session = create_session_storage("mind", config, paths, execution_identity=None).load_session("session")
+    assert session is not None
     await review_conversation(
         config=config,
         runtime_paths=paths,
@@ -359,8 +371,8 @@ async def _review(config: Config, paths: RuntimePaths, *, after_run_id: str | No
         session_id="session",
         identity=None,
         skills_root=_skills_root(config, paths),
-        progress=ReviewProgress(),
-        after_run_id=after_run_id,
+        progress=progress or ReviewProgress(),
+        transcript=build_session_digest(unreviewed_runs(session, after_run_id=after_run_id)),
     )
 
 
@@ -380,7 +392,7 @@ async def _review(config: Config, paths: RuntimePaths, *, after_run_id: str | No
 )
 def test_create_rejects_invalid_or_shadowing_skills(tmp_path: Path, name: str, content: str, error: str) -> None:
     """New learned skills need Hermes' frontmatter shape, the marker, no secrets, and an unused name."""
-    with pytest.raises(library.SkillEditError, match=error):
+    with pytest.raises(SkillEditError, match=error):
         library.create_skill(
             tmp_path / "skills",
             name,
@@ -453,14 +465,14 @@ def test_writes_require_a_current_read_and_learner_ownership(tmp_path: Path) -> 
     root = tmp_path / "skills"
     library.create_skill(root, "deploy-checks", LEARNED, reserved_names=frozenset(), learner=True)
     changed = LEARNED + "2. Check the logs.\n"
-    with pytest.raises(library.SkillEditError, match="not the version this change is based on"):
+    with pytest.raises(SkillEditError, match="not the version this change is based on"):
         library.write_skill_file(root, "deploy-checks", "SKILL.md", changed, expected_digest=None, learner=True)
     current = library.read_skill_file(root, "deploy-checks")
     assert current is not None
     assert current.learned
     library.write_skill_file(root, "deploy-checks", "SKILL.md", changed, expected_digest=current.digest, learner=True)
     (root / "deploy-checks/SKILL.md").write_text(changed + "User note.\n")
-    with pytest.raises(library.SkillEditError, match="not the version this change is based on"):
+    with pytest.raises(SkillEditError, match="not the version this change is based on"):
         library.write_skill_file(
             root,
             "deploy-checks",
@@ -475,7 +487,7 @@ def test_writes_require_a_current_read_and_learner_ownership(tmp_path: Path) -> 
     loaded = library.read_skill_file(root, "handwritten")
     assert loaded is not None
     assert not loaded.learned
-    with pytest.raises(library.SkillEditError, match="not learner-owned"):
+    with pytest.raises(SkillEditError, match="not learner-owned"):
         library.write_skill_file(
             root,
             "handwritten",
@@ -506,7 +518,7 @@ def test_a_write_that_changes_nothing_is_refused(tmp_path: Path) -> None:
     library.create_skill(root, "deploy-checks", LEARNED, reserved_names=frozenset(), learner=True)
     current = library.read_skill_file(root, "deploy-checks")
     assert current is not None
-    with pytest.raises(library.SkillEditError, match="No change was made"):
+    with pytest.raises(SkillEditError, match="No change was made"):
         library.write_skill_file(
             root,
             "deploy-checks",
@@ -587,13 +599,13 @@ def test_learner_markdown_cap_and_legacy_non_growth(tmp_path: Path) -> None:
     root = tmp_path / "skills"
     cap = library.MAX_LEARNED_SKILL_MD_CHARS
     at_cap = LEARNED.ljust(cap, "x")
-    with pytest.raises(library.SkillEditError, match="Prune"):
+    with pytest.raises(SkillEditError, match="Prune"):
         library.create_skill(root, "deploy-checks", at_cap + "x", reserved_names=frozenset(), learner=True)
     library.create_skill(root, "deploy-checks", at_cap, reserved_names=frozenset(), learner=True)
     path = root / "deploy-checks/SKILL.md"
     legacy = at_cap + "yy"
     path.write_text(legacy)
-    with pytest.raises(library.SkillEditError, match="characters"):
+    with pytest.raises(SkillEditError, match="characters"):
         library.write_skill_file(
             root,
             "deploy-checks",
@@ -630,16 +642,16 @@ def test_learner_support_caps_and_legacy_tree_non_growth(tmp_path: Path) -> None
         )
 
     cap = library.MAX_LEARNED_SUPPORT_FILE_CHARS
-    with pytest.raises(library.SkillEditError, match="characters"):
+    with pytest.raises(SkillEditError, match="characters"):
         write("notes.md", "x" * (cap + 1))
     write("notes.md", "x" * cap)
-    with pytest.raises(library.SkillEditError, match="bytes"):
+    with pytest.raises(SkillEditError, match="bytes"):
         write("notes.md", "😀" * cap)
     notes = markdown.parent / "notes.md"
     notes.write_text("😀" * (cap + 1))  # Oversized legacy file and tree; bytes, not characters, count.
-    with pytest.raises(library.SkillEditError, match="bytes"):
+    with pytest.raises(SkillEditError, match="bytes"):
         write("SKILL.md", LEARNED + "More.")
-    with pytest.raises(library.SkillEditError, match="Cannot add a support file"):
+    with pytest.raises(SkillEditError, match="Cannot add a support file"):
         write("another.md", "short")
     write("notes.md", "😀" * cap)
     write("notes.md", "short")
@@ -647,7 +659,7 @@ def test_learner_support_caps_and_legacy_tree_non_growth(tmp_path: Path) -> None
         write(f"references/note-{index}.md", "short")
     (markdown.parent / ".hidden").write_text("ignored")
     (markdown.parent / "link.md").symlink_to(notes)
-    with pytest.raises(library.SkillEditError, match="support file limit"):
+    with pytest.raises(SkillEditError, match="support file limit"):
         write("extra.md", "short")
     assert library.skill_tree_stats(root, "deploy-checks") == (
         len(LEARNED),
@@ -664,7 +676,7 @@ def test_learner_workspace_ceiling_counts_adopted_skills_but_not_human_skills(tm
         name = f"learned-{index}"
         _write_skill(root, name, LEARNED.replace("deploy-checks", name))
     library.create_skill(root, "deploy-checks", LEARNED, reserved_names=frozenset(), learner=True)
-    with pytest.raises(library.SkillEditError, match="update an existing skill"):
+    with pytest.raises(SkillEditError, match="update an existing skill"):
         library.create_skill(
             root,
             "extra",
@@ -688,10 +700,10 @@ async def test_learner_skill_reads_report_budget_without_capping_human_writes(tm
     root = _skills_root(config, paths)
     _write_skill(root, "deploy-checks", LEARNED)
     human = SkillManageTools("mind", config, paths, root)
-    at_human_cap = LEARNED.ljust(library.MAX_SKILL_FILE_CHARS, "x")
-    library.validate_installed_skill_update("deploy-checks", at_human_cap, folder_name="deploy-checks")
-    with pytest.raises(library.SkillEditError, match="100000"):
-        library.validate_installed_skill_update("deploy-checks", at_human_cap + "x", folder_name="deploy-checks")
+    at_human_cap = LEARNED.ljust(MAX_SKILL_FILE_CHARS, "x")
+    validate_installed_skill_update("deploy-checks", at_human_cap, folder_name="deploy-checks")
+    with pytest.raises(SkillEditError, match="100000"):
+        validate_installed_skill_update("deploy-checks", at_human_cap + "x", folder_name="deploy-checks")
     assert json.loads(await human.skill_manage("edit", "deploy-checks", content=at_human_cap))["success"]
     assert not json.loads(await human.skill_manage("edit", "deploy-checks", content=at_human_cap + "x"))["success"]
 
@@ -699,9 +711,9 @@ async def test_learner_skill_reads_report_budget_without_capping_human_writes(tm
     learner = SkillTools(root, catalog.entries, catalog.reserved_names, ReviewProgress())
     read = json.loads(await learner.skill("deploy-checks"))
     assert read["budget"] == {
-        "file_chars": library.MAX_SKILL_FILE_CHARS,
+        "file_chars": MAX_SKILL_FILE_CHARS,
         "file_char_cap": library.MAX_LEARNED_SKILL_MD_CHARS,
-        "skill_total_bytes": library.MAX_SKILL_FILE_CHARS,
+        "skill_total_bytes": MAX_SKILL_FILE_CHARS,
         "skill_total_byte_cap": library.MAX_LEARNED_SKILL_TOTAL_BYTES,
         "support_files": 0,
         "support_file_cap": library.MAX_LEARNED_SUPPORT_FILES,
@@ -773,6 +785,33 @@ def test_p3_and_digest_prioritize_human_corrections_and_tool_recovery() -> None:
         assert evidence in digest
     assert "Never count this" not in digest
     assert len(build_session_digest([run], max_chars=170)) <= 170
+
+
+@pytest.mark.asyncio
+async def test_managed_messages_are_never_human_corrections(tmp_path: Path) -> None:
+    """Reject both managed turns and a managed speaker carried in a human turn's thread history."""
+    config, paths = _learner(tmp_path)
+    config.agents["other"] = AgentConfig(display_name="Other")
+    persist_offline_entity_accounts(config, paths)
+    sender = entity_identity_registry(config, paths).current_id("other").full_id
+    rule = "Always use the staged rollout"
+    managed = _run("r1", Message(role="user", content=rule))
+    managed.metadata = {TURN_INTENT_RUN_METADATA_KEY: TurnIntent.MANAGED_MESSAGE.value}
+    tagged = render_msg_tag(sender=sender, body="Never deploy another way")
+    thanks = render_msg_tag(sender=ALICE.requester_id, body="Thanks")
+    human = _run("r2", Message(role="user", content=f"{tagged}\n{thanks}"))
+    human.metadata = {TURN_INTENT_RUN_METADATA_KEY: TurnIntent.USER_MESSAGE.value}
+    runs = [managed, human]
+    assert p3_signals([managed]) == ()  # This message has no managed sender tag, so the intent must suffice.
+    assert p3_signals(runs, managed_senders={sender}) == ()
+    digest = build_session_digest(runs, managed_senders={sender})
+    assert "Thanks" in digest
+    assert rule not in digest
+    assert "Never deploy another way" not in digest
+    _seed(config, paths, *runs)
+    runner = _runner(paths)
+    assert await _finish_turn(runner, config, run_id="r1") is None
+    assert await _finish_turn(runner, config, run_id="r2") is None
 
 
 def test_review_digest_redacts_before_clipping() -> None:
@@ -899,6 +938,98 @@ async def test_turn_end_p3_gate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 
 
 @pytest.mark.asyncio
+async def test_only_background_candidates_load_session_history(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Routine, cooldown, and active-review handoffs read only their current run."""
+    config, paths = _learner(tmp_path)
+    runs = [_tool_turn("routine"), _correction("trigger"), _correction("while-active"), _correction("during-cooldown")]
+    _seed(config, paths, *runs)
+    loads: list[str] = []
+    load_session = ConversationStore.load_session
+    started, release = asyncio.Event(), asyncio.Event()
+
+    def load(storage: ConversationStore, session_id: str) -> ConversationSession | None:
+        loads.append(session_id)
+        return load_session(storage, session_id)
+
+    async def review(*, transcript: str, **_kwargs: object) -> None:
+        assert "Session: 2 turns." in transcript  # Don't review turns after the run that qualified.
+        started.set()
+        await release.wait()
+
+    monkeypatch.setattr(ConversationStore, "load_session", load)
+    monkeypatch.setattr(runner_module, "review_conversation", review)
+    runner = _runner(paths)
+    assert await _finish_turn(runner, config, run_id="routine") is None
+    assert not loads
+    task = await _finish_turn(runner, config, run_id="trigger")
+    assert task is not None
+    assert not loads  # The handoff has returned without waiting on the full load.
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        assert loads == ["session"]
+        assert await _finish_turn(runner, config, run_id="while-active") is task
+        assert loads == ["session"]
+    finally:
+        release.set()
+        await task
+    assert await _finish_turn(runner, config, run_id="during-cooldown") is None
+    assert loads == ["session"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [RunStatus.completed, RunStatus.cancelled, RunStatus.error])
+async def test_retry_cue_requires_an_interrupted_run_in_history(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    status: RunStatus,
+) -> None:
+    """A completed retry can qualify after an unsuccessful run that never reached the foreground hook."""
+    config, paths = _learner(tmp_path)
+    prior = replace(_tool_turn("r1"), status=status)
+    retry = _run("r2", Message(role="user", content="Try again, please."), _answered("OK."))
+    _seed(config, paths, prior, retry, _tool_turn("r3"))
+    review = AsyncMock()
+    monkeypatch.setattr(runner_module, "review_conversation", review)
+    runner = _runner(paths)
+    task = await _finish_turn(runner, config, run_id="r2")
+    assert task is not None
+    await task
+    if status != RunStatus.completed:
+        review.assert_awaited_once()
+        assert "Turn 1 (interrupted)" in review.await_args.kwargs["transcript"]
+        assert runner._watermarks == {"mind:session": "r2"}
+    else:
+        review.assert_not_awaited()
+        assert not runner._last_attempt_at
+        assert not runner._watermarks
+    assert await _finish_turn(runner, config, run_id="r3") is None
+
+
+@pytest.mark.asyncio
+async def test_separate_turn_errors_and_recovery_qualify_together(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bounded evidence for one error can combine with a later error and recovery before loading the session."""
+    config, paths = _learner(tmp_path)
+    failure = Message(role="tool", tool_name="check", tool_call_error=True, content="Not ready.")
+    success = Message(role="tool", tool_name="check", content="Recovered.")
+    first, second = _run("r1", failure), _run("r2", failure, success)
+    _seed(config, paths, first, second)
+    review = AsyncMock()
+    monkeypatch.setattr(runner_module, "review_conversation", review)
+    runner = _runner(paths)
+    assert await _finish_turn(runner, config, run_id="r1") is None
+    task = await _finish_turn(runner, config, run_id="r2")
+    assert task is not None
+    await task
+    review.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_a_chat_skill_manage_call_advances_the_watermark_without_starting_a_review(tmp_path: Path) -> None:
     """Evidence handled by the user's explicit skill write is not revisited by the learner."""
     config, paths = _learner(tmp_path)
@@ -950,7 +1081,7 @@ async def test_cooldown_survives_no_op_failure_and_timeout(
     assert task is not None
     await task
     assert review.await_count == 2
-    assert review.await_args.kwargs["after_run_id"] == "r1"
+    assert "Session: 2 turns." in review.await_args.kwargs["transcript"]
     assert runner._watermarks == {"mind:session": "r3"}
 
 
@@ -1026,15 +1157,7 @@ async def test_a_replayed_review_creates_views_and_patches_with_only_skill_tools
     )
     progress = ReviewProgress()
     install_model_providers(monkeypatch, {"default": model})
-    await review_conversation(
-        config=config,
-        runtime_paths=paths,
-        agent_name="mind",
-        session_id="session",
-        identity=None,
-        skills_root=root,
-        progress=progress,
-    )
+    await _review(config, paths, progress=progress)
     assert progress.changes == {"deploy-checks": "created", "older-lesson": "updated"}
     assert (root / "older-lesson/SKILL.md").read_text().endswith("2. Check logs.\n")
     assert (root / "deploy-checks/SKILL.md").read_text().endswith("2. Retry.\n")
@@ -1090,15 +1213,7 @@ async def test_reviewer_patches_and_support_files_refuse_literal_credentials(
     )
     progress = ReviewProgress()
     install_model_providers(monkeypatch, {"default": model})
-    await review_conversation(
-        config=config,
-        runtime_paths=paths,
-        agent_name="mind",
-        session_id="session",
-        identity=None,
-        skills_root=root,
-        progress=progress,
-    )
+    await _review(config, paths, progress=progress)
     patched, written = (json.loads(request[-1]) for request in model.requests[2:4])
     assert "Line 8 of SKILL.md looks like a literal credential" in patched["error"]
     assert "Line 2 of references/login.md looks like a literal credential" in written["error"]
@@ -1153,15 +1268,7 @@ async def test_a_review_never_runs_a_call_the_output_limit_cut_off(
     progress = ReviewProgress()
     install_model_providers(monkeypatch, {"default": model})
     with patch("mindroom.skill_learning.reviewer.record_helper_usage", AsyncMock()):
-        await review_conversation(
-            config=config,
-            runtime_paths=paths,
-            agent_name="mind",
-            session_id="session",
-            identity=None,
-            skills_root=_skills_root(config, paths),
-            progress=progress,
-        )
+        await _review(config, paths, progress=progress)
     assert model.requests[1][-1] == _CUT_OFF_TOOL_CALL_RESULT
     assert progress.changes == {"deploy-checks": "created"}
     assert (_skills_root(config, paths) / "deploy-checks/SKILL.md").read_text() == LEARNED
@@ -1424,15 +1531,7 @@ async def test_adopted_skills_can_be_patched_and_edited_without_changing_identit
     progress = ReviewProgress()
     install_model_providers(monkeypatch, {"default": model})
     with patch("mindroom.skill_learning.reviewer.record_helper_usage", AsyncMock()):
-        await review_conversation(
-            config=config,
-            runtime_paths=paths,
-            agent_name="mind",
-            session_id="session",
-            identity=None,
-            skills_root=root,
-            progress=progress,
-        )
+        await _review(config, paths, progress=progress)
     assert progress.changes == {name: "updated"}
     patched = adopted.replace(old_step, new_step)
     assert skill_file.read_text() == patched
@@ -1510,7 +1609,7 @@ def test_pinned_skills_are_left_alone_by_learner_and_curator(tmp_path: Path, des
     current = library.read_skill_file(root, "deploy-checks")
     assert current is not None
     assert not current.learned
-    with pytest.raises(library.SkillEditError, match="not learner-owned"):
+    with pytest.raises(SkillEditError, match="not learner-owned"):
         library.write_skill_file(root, "deploy-checks", "references/x.md", "x", expected_digest=None, learner=True)
     assert library.archive_unused_skills(root, archive_after_days=30, now=datetime.now(UTC)) == []
 
@@ -1522,7 +1621,7 @@ def test_edits_refuse_frontmatter_that_is_not_strict_yaml(tmp_path: Path) -> Non
     current = library.read_skill_file(root, "deploy-checks")
     assert current is not None
     loose = LEARNED.replace("Use when deploying the web service", "Use when: deploying")
-    with pytest.raises(library.SkillEditError, match="not a valid YAML mapping"):
+    with pytest.raises(SkillEditError, match="not a valid YAML mapping"):
         library.write_skill_file(root, "deploy-checks", "SKILL.md", loose, expected_digest=current.digest, learner=True)
     assert (root / "deploy-checks/SKILL.md").read_text() == LEARNED
 
@@ -1543,15 +1642,7 @@ async def test_skill_edits_sent_in_one_reply_both_land(tmp_path: Path, monkeypat
         ],
     )
     install_model_providers(monkeypatch, {"default": model})
-    await review_conversation(
-        config=config,
-        runtime_paths=paths,
-        agent_name="mind",
-        session_id="session",
-        identity=None,
-        skills_root=root,
-        progress=ReviewProgress(),
-    )
+    await _review(config, paths)
     content = (root / "deploy-checks/SKILL.md").read_text()
     assert "1. Run smoke." in content
     assert "the web app" in content
@@ -1928,7 +2019,7 @@ _WIRE_REQUEST_PARTS = {
 }
 
 
-def _review_reload_config(config: Config, change: str) -> Config:
+def _review_reload_config(config: Config, change: str) -> Config:  # noqa: C901 - one arm per tested input
     incoming = config.model_copy(deep=True)
     match change:
         case "disable":
@@ -1941,11 +2032,38 @@ def _review_reload_config(config: Config, change: str) -> Config:
             incoming.ai_policy = AIPolicyConfig(default="any", purposes={"memory": []})
         case "model":
             incoming.models["default"].id = "updated-model"
+        case "agent-private":
+            incoming.agents["mind"].private = AgentPrivateConfig(per="user")
+        case "inherited-agent-model":
+            incoming.agents["mind"].model = "alternative"
+        case "context-files":
+            incoming.agents["mind"].context_files = ["UPDATED.md"]
+        case "room-models":
+            incoming.room_models = {"!room:example.test": "alternative"}
+        case "defaults":
+            incoming.defaults.worker_scope = "user"
+        case "prompt":
+            incoming.prompts["SKILL_REVIEW_PROMPT"] = "Review only durable findings."
     return incoming
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["disable", "remove", "agent-zone", "policy", "model"])
+@pytest.mark.parametrize(
+    "change",
+    [
+        "disable",
+        "remove",
+        "agent-zone",
+        "agent-private",
+        "inherited-agent-model",
+        "context-files",
+        "policy",
+        "model",
+        "room-models",
+        "defaults",
+        "prompt",
+    ],
+)
 async def test_reload_invalidates_and_drains_affected_reviews_only(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1954,6 +2072,7 @@ async def test_reload_invalidates_and_drains_affected_reviews_only(
     """Reload waits for cancelled reviews to unwind and mutes their notices, but leaves unaffected edits alone."""
     config, paths = _learner(tmp_path)
     config.agents["other"] = config.agents["mind"].model_copy(deep=True)
+    config.models["alternative"] = config.models["default"].model_copy(update={"id": "alternative"})
     agents = ("mind", "other")
     started = {name: asyncio.Event() for name in agents}
     cancelled = {name: asyncio.Event() for name in agents}
@@ -1983,7 +2102,7 @@ async def test_reload_invalidates_and_drains_affected_reviews_only(
         await asyncio.wait_for(started[name].wait(), timeout=5)
     incoming = _review_reload_config(config, change)
 
-    affected = agents if change in {"policy", "model"} else ("mind",)
+    affected = agents if change in {"policy", "model", "room-models", "defaults", "prompt"} else ("mind",)
     reload = asyncio.create_task(runner.on_config_reload(config, incoming))
     try:
         for name in affected:
@@ -2009,18 +2128,18 @@ async def test_turn_read_started_before_reload_cannot_schedule_a_stale_review(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The reload generation also fences handoffs waiting on storage, before a task exists to cancel."""
+    """Reload also fences handoffs waiting on storage, before a task exists to cancel."""
     config, paths = _learner(tmp_path)
     runner = _runner(paths)
     reading, release = asyncio.Event(), Event()
     loop = asyncio.get_running_loop()
 
-    def load(*_args: object) -> ConversationSession:
+    def load(*_args: object) -> RunRecord:
         loop.call_soon_threadsafe(reading.set)
         assert release.wait(timeout=5)
-        return _stored("session", _correction("r1"))
+        return _correction("r1")
 
-    monkeypatch.setattr(runner_module, "_load_session", load)
+    monkeypatch.setattr(runner_module, "_load_run", load)
     handoff = asyncio.create_task(_finish_turn(runner, config))
     try:
         await asyncio.wait_for(reading.wait(), timeout=5)
@@ -2040,8 +2159,9 @@ async def test_no_review_starts_once_shutdown_began(tmp_path: Path) -> None:
     config, paths = _learner(tmp_path)
     _seed(config, paths, _correction("r1"))
     runner = _runner(paths)
-    await runner.stop()
+    runner.begin_shutdown()
     assert await _finish_turn(runner, config) is None
+    await runner.stop()
 
 
 @pytest.mark.asyncio
@@ -2103,6 +2223,65 @@ async def test_a_response_starting_while_the_notice_is_sent_never_stops_it(
         release.set()
         assert await wait_for_background_tasks(10)
     assert sent == ["💾 Skill review: created `deploy-checks`"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["notify-disabled", "bot-fenced", "shutdown"])
+async def test_invalidation_drains_earned_notices_before_they_send(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reason: str,
+) -> None:
+    """Even a thread lookup that takes time to unwind cannot send after its notice has been invalidated."""
+    config, paths = _learner(tmp_path)
+    _seed(config, paths, _correction("r1"))
+    waiting, cancelled, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def latest(_bot: _NoticeBot, _room_id: str, thread_id: str) -> str:
+        waiting.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            cancelled.set()
+            await release.wait()
+        return thread_id
+
+    async def review(*, progress: ReviewProgress, **_kwargs: object) -> None:
+        progress.changes["deploy-checks"] = "created"
+
+    runner = _runner(paths, object())
+    send = AsyncMock(return_value=object())
+    monkeypatch.setattr(_NoticeBot, "latest_thread_event_id_if_needed", latest)
+    monkeypatch.setattr(runner_module, "review_conversation", review)
+    monkeypatch.setattr(runner_module, "send_message_result", send)
+    task = await _finish_turn(runner, config, identity=ALICE)
+    assert task is not None
+    await task
+    await asyncio.wait_for(waiting.wait(), timeout=5)
+    [notice] = runner._notices
+
+    async def invalidate() -> None:
+        if reason == "shutdown":
+            await runner.stop()
+        elif reason == "bot-fenced":
+            async with runner.fence_agents({"mind"}):
+                assert await _finish_turn(runner, config, identity=ALICE) is None
+        else:
+            incoming = config.model_copy(deep=True)
+            incoming.agents["mind"].skill_learning.notify = False
+            await runner.on_config_reload(config, incoming)
+
+    invalidation = asyncio.create_task(invalidate())
+    try:
+        await asyncio.wait_for(cancelled.wait(), timeout=5)
+        assert not invalidation.done()
+        send.assert_not_awaited()
+    finally:
+        release.set()
+        await asyncio.wait_for(invalidation, timeout=5)
+    assert notice.done()
+    assert not runner._notices
+    send.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -2477,7 +2656,7 @@ async def test_review_caps_inline_configured_support_files(tmp_path: Path, monke
     )
     reference = skill_file.with_name("reference.txt")
 
-    content = "é" * library.MAX_SKILL_FILE_CHARS
+    content = "é" * MAX_SKILL_FILE_CHARS
     reference.write_text(content, encoding="utf-8")
     assert json.loads(await tools.skill("handwritten", reference.name))["content"] == content
 
@@ -2497,7 +2676,7 @@ async def test_review_caps_configured_skill_instructions_but_chat_can_read_them(
     config, paths = _learner(tmp_path)
     config.agents["mind"].skills = ["handwritten"]
     installed = tmp_path / "installed"
-    content = HANDWRITTEN.removesuffix("Body\n").ljust(library.MAX_SKILL_FILE_CHARS + 1, "é")
+    content = HANDWRITTEN.removesuffix("Body\n").ljust(MAX_SKILL_FILE_CHARS + 1, "é")
     _write_skill(installed, "handwritten", content)
     monkeypatch.setattr(skills_module, "default_skill_roots", lambda _plugin_skill_roots: [installed])
     root = _skills_root(config, paths)

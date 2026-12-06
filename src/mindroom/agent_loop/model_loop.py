@@ -218,7 +218,6 @@ type PlanToolBatchHook = Callable[[LoopState, ToolBatch], Awaitable[ToolBatch]]
 type BeforeDispatchHook = Callable[[LoopState, Sequence[PlannedCall]], Awaitable[None]]
 type AfterToolBatchHook = Callable[[list[Message], Sequence[Message]], Awaitable[bool | None]]
 type TurnProgressHook = Callable[[LoopState], None]
-type LoopEndHook = Callable[[LoopState, ModelRequest], None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -296,8 +295,6 @@ class LoopHooks:
       turn is accepted, after a tool batch is recorded, and after a cut-off request's usage is kept. Errors raised by
       this telemetry hook are logged and ignored so they never disrupt a run.
     - ``on_login_fallback``: reports the selected model once its login fallback actually completed a model turn.
-    - ``on_loop_end``: called once when the loop ends without an exception, with the final state and the last
-      request as sent, minus its run-local sink, when a request was sent.
     """
 
     before_request: tuple[BeforeRequestHook, ...] = ()
@@ -313,7 +310,6 @@ class LoopHooks:
     after_tool_batch: tuple[AfterToolBatchHook, ...] = ()
     on_resume_entry: tuple[AfterToolBatchHook, ...] = ()
     on_usage_updated: TurnProgressHook | None = None
-    on_loop_end: LoopEndHook | None = None
     on_login_fallback: Callable[[ModelSelected], None] | None = None
     model_call_budget: ModelCallBudget | None = None
     turn_control: TurnLoopControl | None = None
@@ -338,7 +334,6 @@ class _Progress:
     """What one loop accumulates across its iterations."""
 
     text_parts: list[str] = field(default_factory=list)
-    last_request: ModelRequest | None = None
     paused: bool = False
     stopped: bool = False
 
@@ -406,7 +401,6 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
                 stop_reason = decision.reason
                 break
             request = state.request()
-            progress.last_request = request
             tracker = StreamTracker(identity)
             turn: TurnCompleted | _SteeredBeforeOutput | _RetryEmptyOutput | None = None
             started_prose = False
@@ -447,8 +441,6 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
         async with closing_async_stream(batch_events):
             async for event in batch_events:
                 yield event
-    if hooks.on_loop_end is not None and progress.last_request is not None:
-        hooks.on_loop_end(state, replace(progress.last_request, provider_call_sink=None))
     if not progress.paused and _interrupted(hooks):
         stop_reason = "interrupted"
     if state.model_call_budget is not None:
@@ -1305,7 +1297,6 @@ __all__ = [
     "ContinueAfterTextHook",
     "ContinueText",
     "EndRun",
-    "LoopEndHook",
     "LoopEnded",
     "LoopEvent",
     "LoopHooks",

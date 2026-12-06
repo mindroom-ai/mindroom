@@ -6,23 +6,24 @@ import json
 import re
 from collections import Counter
 from contextlib import suppress
-from itertools import pairwise
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from mindroom.agent_loop.run import own_model_messages
-from mindroom.constants import REDACTION_MAX_TEXT_INPUT_CHARS
+from mindroom.constants import REDACTION_MAX_TEXT_INPUT_CHARS, TURN_INTENT_RUN_METADATA_KEY
 from mindroom.history.conversation_text import one_line, utterances
 from mindroom.history.interrupted_replay import is_interrupted_replay_run
 from mindroom.history.run_checkpoint import is_recovered_run
-from mindroom.history.run_visibility import replays_in_scope
+from mindroom.history.run_visibility import replays_in_scope, run_in_scope
 from mindroom.history.types import owner_scope
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.path_confinement import open_directory_within_root, read_regular_file_within_root
 from mindroom.redaction import redact_sensitive_text
+from mindroom.turn_origin import TurnIntent
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Collection, Sequence
 
     from mindroom.config.main import Config
     from mindroom.history.conversation_text import Utterance
@@ -30,10 +31,12 @@ if TYPE_CHECKING:
     from mindroom.session_storage.types import ConversationSession
 
 __all__ = [
+    "P3Evidence",
     "build_session_digest",
     "build_standing_context_index",
     "p3_signals",
     "run_called_skill_manage",
+    "turn_p3_evidence",
     "unreviewed_runs",
 ]
 
@@ -51,14 +54,25 @@ _RULE = re.compile(r"^(?:#+\s|[-*+]\s|\d+[.)]\s)|\b(?:must|only|require|avoid)\b
 _SKILL_READ_TOOLS = frozenset({"skill", "read_skill", "load_skill"})
 
 
-def unreviewed_runs(session: ConversationSession, *, after_run_id: str | None = None) -> list[RunRecord]:
-    """Return model-visible agent runs after a watermark, or the whole replay when the watermark is missing."""
+def unreviewed_runs(
+    session: ConversationSession,
+    *,
+    after_run_id: str | None = None,
+    include_interrupted: bool = False,
+) -> list[RunRecord]:
+    """Return scoped runs after a watermark, or the whole replay when the watermark is missing.
+
+    Include hidden interrupted runs only for retry detection; their messages are not model evidence.
+    """
     scope = owner_scope(session)
     runs: list[RunRecord] = []
     for run in session.runs:
         if run.run_id == after_run_id:
             runs.clear()
-        elif isinstance(run, RunRecord) and replays_in_scope(run, scope):
+        elif isinstance(run, RunRecord) and (
+            replays_in_scope(run, scope)
+            or (include_interrupted and run.parent_run_id is None and run_in_scope(run, scope) and _interrupted(run))
+        ):
             runs.append(run)
     return runs
 
@@ -75,8 +89,15 @@ def run_called_skill_manage(run: RunRecord | None) -> bool:
     )
 
 
-def _human(part: Utterance) -> bool:
-    return part.kind == "said" and not _AUTOMATED.search(part.unredacted)
+def _human_messages(run: RunRecord, parts: Sequence[Utterance], managed_senders: Collection[str]) -> list[str]:
+    intent = (run.metadata or {}).get(TURN_INTENT_RUN_METADATA_KEY)
+    if intent not in (None, TurnIntent.USER_MESSAGE, TurnIntent.ROUTER_HANDOFF):
+        return []
+    return [
+        part.unredacted
+        for part in parts
+        if part.kind == "said" and part.sender not in managed_senders and not _AUTOMATED.search(part.unredacted)
+    ]
 
 
 def _tool_results(parts: Sequence[Utterance]) -> list[Message]:
@@ -112,47 +133,86 @@ def _interrupted(run: RunRecord) -> bool:
     )
 
 
-def _retried(failed: RunRecord, following: RunRecord, before: Sequence[Utterance], after: Sequence[Utterance]) -> bool:
-    if not _interrupted(failed):
-        return False
-    earlier = {part.unredacted for part in before if _human(part)}
+@dataclass
+class P3Evidence:
+    """Bounded observations since the last review; a retry cue still needs a preceding interrupted run."""
+
+    error_count: int = 0
+    recovery: bool = False
+    repeated_error: bool = False
+    correction: bool = False
+    skill_error: bool = False
+    retry_candidate: bool = False
+
+    def merge(self, other: P3Evidence) -> None:
+        """Accumulate evidence across turns without retaining tool names, arguments, or messages."""
+        self.error_count = min(2, self.error_count + other.error_count)
+        self.recovery |= other.recovery
+        self.repeated_error |= other.repeated_error
+        self.correction |= other.correction
+        self.skill_error |= other.skill_error
+        self.retry_candidate |= other.retry_candidate
+
+    def signals(self, *, retried: bool = False) -> tuple[str, ...]:
+        """Return the qualifying signals, excluding an unconfirmed retry cue."""
+        return tuple(
+            name
+            for name, present in (
+                ("real_friction", retried or self.repeated_error or (self.error_count >= 2 and self.recovery)),
+                ("human_correction", self.correction),
+                ("loaded_skill_with_error", self.skill_error),
+            )
+            if present
+        )
+
+
+def _turn_evidence(parts: Sequence[Utterance], humans: Sequence[str]) -> P3Evidence:
+    tools = _tool_results(parts)
+    pairs = _recovery_pairs(tools)
+    loaded = skill_error = False
+    for tool in tools:
+        skill_error |= loaded and bool(tool.tool_call_error)
+        loaded |= _loaded_skill(tool) is not None
+    return P3Evidence(
+        error_count=min(2, len(pairs)),
+        recovery=any(recovery is not None for _, recovery in pairs),
+        repeated_error=any(count >= 2 for count in Counter(tool.tool_name for tool, _ in pairs).values()),
+        correction=any(_CUE.search(text) for text in humans),
+        skill_error=skill_error,
+        retry_candidate=any(_RETRY.search(text) for text in humans),
+    )
+
+
+def turn_p3_evidence(run: RunRecord, *, managed_senders: Collection[str] = ()) -> P3Evidence:
+    """Evaluate one completed run without reading the rest of the conversation."""
+    parts = utterances(run, agent_work=True)
+    return _turn_evidence(parts, _human_messages(run, parts, managed_senders))
+
+
+def _repeated_tool(failed: RunRecord, following: RunRecord) -> bool:
     return any(
-        _human(part) and (_RETRY.search(part.unredacted) or part.unredacted in earlier) for part in after
-    ) or any(
         (first.tool_name, first.tool_args) == (second.tool_name, second.tool_args)
         for first in failed.tools or ()
         for second in following.tools or ()
     )
 
 
-def p3_signals(runs: Sequence[RunRecord]) -> tuple[str, ...]:
+def p3_signals(runs: Sequence[RunRecord], *, managed_senders: Collection[str] = ()) -> tuple[str, ...]:
     """Find real friction, human correction, and an error after a successful skill load without a model call."""
-    turns = [utterances(run, agent_work=True) for run in runs]
-    friction = any(
-        _retried(*run_pair, *turn_pair) for run_pair, turn_pair in zip(pairwise(runs), pairwise(turns), strict=True)
-    )
-    correction = skill_error = recovery_found = False
-    error_count = 0
-    for parts in turns:
-        correction |= any(_human(part) and _CUE.search(part.unredacted) for part in parts)
-        tools = _tool_results(parts)
-        pairs = _recovery_pairs(tools)
-        error_count += len(pairs)
-        recovery_found |= any(recovery is not None for _, recovery in pairs)
-        friction |= any(count >= 2 for count in Counter(tool.tool_name for tool, _ in pairs).values())
-        loaded = False
-        for tool in tools:
-            skill_error |= loaded and bool(tool.tool_call_error)
-            loaded |= _loaded_skill(tool) is not None
-    return tuple(
-        name
-        for name, present in (
-            ("real_friction", friction or (error_count >= 2 and recovery_found)),
-            ("human_correction", correction),
-            ("loaded_skill_with_error", skill_error),
-        )
-        if present
-    )
+    evidence = P3Evidence()
+    interrupted: RunRecord | None = None
+    earlier: set[str] = set()
+    retried = False
+    for run in runs:
+        parts = utterances(run, agent_work=True)
+        humans = _human_messages(run, parts, managed_senders)
+        turn = _turn_evidence(parts, humans)
+        if interrupted is not None and not retried:
+            retried = turn.retry_candidate or bool(earlier.intersection(humans)) or _repeated_tool(interrupted, run)
+        evidence.merge(turn)
+        interrupted = run if _interrupted(run) else None
+        earlier = set(humans) if interrupted is not None else set()
+    return evidence.signals(retried=retried)
 
 
 def _preview(text: str, limit: int) -> str:
@@ -171,6 +231,7 @@ def build_session_digest(
     *,
     summary: str | None = None,
     max_chars: int = 12_000,
+    managed_senders: Collection[str] = (),
 ) -> str:
     """Render evidence, reserving space for corrections, tool failures and possible recovery, and outcomes."""
     humans: list[tuple[bool, str]] = []
@@ -180,9 +241,8 @@ def build_session_digest(
     for index, run in enumerate(runs, 1):
         parts = utterances(run, agent_work=True)
         humans.extend(
-            (bool(_CUE.search(part.unredacted)), f"- Turn {index}: {_preview(part.unredacted, 850)}")
-            for part in parts
-            if _human(part)
+            (bool(_CUE.search(text)), f"- Turn {index}: {_preview(text, 850)}")
+            for text in _human_messages(run, parts, managed_senders)
         )
         tools = _tool_results(parts)
         loaded.update(name for tool in tools if (name := _loaded_skill(tool)))

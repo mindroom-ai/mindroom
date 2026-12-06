@@ -1504,20 +1504,19 @@ async def test_every_hook_fires_at_its_documented_point() -> None:
     async def after_batch(messages: list[Message], results: Sequence[Message]) -> None:
         log.append(("after_tool_batch", [result.tool_call_id for result in results], messages[-1] is results[-1]))
 
-    def loop_end(state: LoopState, request: ModelRequest) -> None:
-        log.append(("on_loop_end", state.request_index, len(request.messages), state.messages[-1].content))
-
     hooks = LoopHooks(
         before_request=(first, second),
         before_dispatch=before_dispatch,
         tool_middleware=(middleware,),
         after_tool_batch=(after_batch,),
-        on_loop_end=loop_end,
     )
     model = ScriptedModel([calls(tool_call("echo", "c1", text="x"), metrics=usage(1, 1)), answer("done")])
 
-    await run_loop(spec(model, toolkit(echo)), _prompt(), hooks=hooks)
+    _, record = await run_loop(spec(model, toolkit(echo)), _prompt(), hooks=hooks)
 
+    assert len(model.requests) == 2
+    assert [message.role for message in model.requests[-1].messages] == ["system", "user", "assistant", "tool"]
+    assert record.content == "done"
     assert log == [
         ("before_request", "first", 0, 2, 1),
         ("before_request", "second", 0),
@@ -1526,7 +1525,6 @@ async def test_every_hook_fires_at_its_documented_point() -> None:
         ("after_tool_batch", ["c1"], True),
         ("before_request", "first", 1, 4, 1),
         ("before_request", "second", 1),
-        ("on_loop_end", 2, 4, "done"),
     ]
 
 

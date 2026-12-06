@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import errno
 import json
+import os
+import stat
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 from unittest.mock import Mock
@@ -17,14 +20,17 @@ from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.providers import registry
+from mindroom.providers.openai.schema import strict_response_schema
 from mindroom.runtime_resolution import resolve_agent_runtime
-from mindroom.skill_learning.compact import CompactedSkill, compact_skills
+from mindroom.skill_learning import compact as compaction
+from mindroom.skill_learning.compact import CompactedSkill, CompactedSupportFile, compact_skills
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.conftest import install_model_providers
 from tests.fakes.scripted_model import Await, ScriptedModel, answer
 
 if TYPE_CHECKING:
     from pathlib import Path
+    from typing import Any
 
     from mindroom.constants import RuntimePaths
 
@@ -74,13 +80,44 @@ def _snapshot(root: Path) -> dict[str, bytes | str | None]:
     }
 
 
+def _plan(skill_md: str | None = None, support_files: dict[str, str] | None = None) -> CompactedSkill:
+    return CompactedSkill(
+        skill_md=skill_md if skill_md is not None else _markdown(),
+        support_files=[
+            CompactedSupportFile(path=path, content=content) for path, content in (support_files or {}).items()
+        ],
+        summary="Kept the rollout marker.",
+    )
+
+
+def test_compaction_uses_a_strict_openai_output_schema() -> None:
+    """Both OpenAI wires share this schema converter; nested support file objects must also be closed and required."""
+
+    def check(node: Any) -> int:  # noqa: ANN401 - a JSON Schema node
+        if isinstance(node, list):
+            return sum(map(check, node))
+        if not isinstance(node, dict):
+            return 0
+        is_object = node.get("type") == "object"
+        if is_object:
+            assert node["additionalProperties"] is False
+            assert set(node["properties"]) == set(node["required"])
+            assert "default" not in node
+        return is_object + sum(map(check, node.values()))
+
+    assert check(strict_response_schema(CompactedSkill)) == 2
+    assert set(CompactedSkill.model_fields) == {
+        name for name, field in CompactedSkill.model_fields.items() if field.is_required()
+    }
+
+
 def _install(
     monkeypatch: pytest.MonkeyPatch,
     plan: CompactedSkill | None = None,
     *,
     alias: str = "default",
 ) -> ScriptedModel:
-    plan = plan or CompactedSkill(skill_md=_markdown(), summary="Kept the rollout marker.")
+    plan = plan or _plan()
     model = ScriptedModel([answer(plan.model_dump_json(), chunk=4096)])
     install_model_providers(monkeypatch, {alias: model})
     return model
@@ -147,9 +184,12 @@ async def test_apply_backs_up_tree_before_replacement(library: _Library, monkeyp
     (skill / "empty").mkdir()
     (skill / "binary.dat").write_bytes(b"\x00\xff")
     (skill / ".note").write_text("Local note.")
-    outside = library.root.parent / "outside.txt"
-    outside.write_text("Do not copy this file.")
-    (skill / "linked.md").symlink_to(outside)
+    (skill / "binary.dat").chmod(0o640)
+    (skill / "run.sh").write_text("#!/bin/sh\n# Old checks")
+    (skill / "run.sh").chmod(0o755)
+    (skill / ".protected").mkdir()
+    (skill / ".protected" / "note").write_text("Keep me private.")
+    (skill / ".note").chmod(0o600)
     usage = library.root / ".usage.json"
     usage.write_text(
         json.dumps(
@@ -163,7 +203,7 @@ async def test_apply_backs_up_tree_before_replacement(library: _Library, monkeyp
         ),
     )
     original, original_usage = _snapshot(skill), usage.read_bytes()
-    plan = CompactedSkill(skill_md=_markdown(), support_files={"guides/marker.md": "Staged marker format: YAML."})
+    plan = _plan(support_files={"guides/marker.md": "Staged marker format: YAML.", "run.sh": "#!/bin/sh\n# New checks"})
     model = _install(monkeypatch, plan)
 
     # An already-open file should still refer to the old inode, not an in-place rewrite.
@@ -176,19 +216,31 @@ async def test_apply_backs_up_tree_before_replacement(library: _Library, monkeyp
     assert result.backup_path.parent.parent == library.root / ".backups"
     assert result.backup_path.parent.name.endswith("Z")
     assert result.backup_path.name == skill.name
-    assert _snapshot(result.backup_path) == {path: data for path, data in original.items() if path != "linked.md"}
+    assert _snapshot(result.backup_path) == original
     assert _snapshot(skill) == {
         "SKILL.md": plan.skill_md.encode(),
         "guides": None,
-        "guides/marker.md": plan.support_files["guides/marker.md"].encode(),
+        "guides/marker.md": b"Staged marker format: YAML.",
         ".note": b"Local note.",
-        "linked.md": outside.as_posix(),
+        ".protected": None,
+        ".protected/note": b"Keep me private.",
+        "binary.dat": b"\x00\xff",
+        "run.sh": b"#!/bin/sh\n# New checks",
     }
     assert usage.read_bytes() == original_usage
-    assert outside.read_text() == "Do not copy this file."
+    assert stat.S_IMODE((skill / "run.sh").stat().st_mode) == 0o755
+    assert stat.S_IMODE((skill / "binary.dat").stat().st_mode) == 0o640
+    assert stat.S_IMODE((skill / ".note").stat().st_mode) == 0o600
+    assert stat.S_IMODE((skill / "guides/marker.md").stat().st_mode) == 0o644
+    assert result.after is not None
+    assert result.after.support_files == 3
+    assert (
+        result.after.total_bytes
+        == len(plan.skill_md.encode()) + sum(len(item.content.encode()) for item in plan.support_files) + 2
+    )
     prompt = model.requests[0].messages[-1].get_content_string()
-    assert "Do not copy this file." not in prompt
-    assert "[Non-text file omitted.]" in prompt
+    assert "Keep me private." not in prompt
+    assert "Opaque assets (preserved unchanged; 1 files, 2 bytes): 'binary.dat'" in prompt
     # A later scan does not discover the backups as skills.
     [skipped] = await compact_skills(library.config, library.paths, "helper")
     assert skipped.status == "skipped"
@@ -251,24 +303,26 @@ async def test_support_bloat_is_sufficient(library: _Library, monkeypatch: pytes
 @pytest.mark.parametrize(
     ("plan", "refusal"),
     [
-        (CompactedSkill(skill_md=_markdown(body="a" * 12_001)), "character cap"),
-        (CompactedSkill(skill_md=_markdown(), support_files={"text.txt": "🪴" * 16_000}), "byte cap"),
-        (CompactedSkill(skill_md=_markdown(), support_files={f"{i}.txt": "text" for i in range(7)}), "count cap"),
-        (CompactedSkill(skill_md=_markdown(), support_files={"text.txt": "a" * 16_001}), "oversized support"),
+        (_plan(skill_md=_markdown(body="a" * 12_001)), "character cap"),
+        (_plan(skill_md=_markdown(), support_files={"text.txt": "🪴" * 16_000}), "byte cap"),
+        (_plan(skill_md=_markdown(), support_files={f"{i}.txt": "text" for i in range(7)}), "count cap"),
+        (_plan(skill_md=_markdown(), support_files={"text.txt": "a" * 16_001}), "oversized support"),
         (
-            CompactedSkill(skill_md=_markdown(), support_files={"text.txt": "-----BEGIN PRIVATE KEY-----"}),
+            _plan(skill_md=_markdown(), support_files={"text.txt": "-----BEGIN PRIVATE KEY-----"}),
             "literal credential",
         ),
-        (CompactedSkill(skill_md=_markdown("wrong-name")), "name must be exactly"),
-        (CompactedSkill(skill_md=_markdown(flags="")), "learned: true"),
-        (CompactedSkill(skill_md=_markdown(flags="learned: true, pinned: true")), "learned: true"),
-        (CompactedSkill(skill_md=_markdown(), support_files={"../outside.txt": "wrong"}), "safe POSIX"),
-        (CompactedSkill(skill_md=_markdown(), support_files={"SKILL.md": "wrong"}), "reserved"),
+        (_plan(skill_md=_markdown("wrong-name")), "name must be exactly"),
+        (_plan(skill_md=_markdown(flags="")), "learned: true"),
+        (_plan(skill_md=_markdown(flags="learned: true, pinned: true")), "learned: true"),
+        (_plan(skill_md=_markdown(), support_files={"../outside.txt": "wrong"}), "safe POSIX"),
+        (_plan(skill_md=_markdown(), support_files={"SKILL.md": "wrong"}), "reserved"),
         (
-            CompactedSkill(skill_md=_markdown(), support_files={"notes": "file", "notes/checks.md": "nested"}),
+            _plan(skill_md=_markdown(), support_files={"notes": "file", "notes/checks.md": "nested"}),
             "conflicts",
         ),
-        (CompactedSkill(skill_md=_markdown(), support_files={"linked/notes.md": "wrong"}), "protected entry"),
+        (_plan(support_files={"assets/opaque.dat": "wrong"}), "protected entry"),
+        (_plan(support_files={"assets": "wrong"}), "protected entry"),
+        (_plan(support_files={"new/" + "é" * 128: "too long"}), "255 UTF-8 bytes"),
     ],
 )
 @pytest.mark.asyncio
@@ -280,9 +334,9 @@ async def test_invalid_output_never_writes(
 ) -> None:
     """Refuse malformed, oversized, or unsafe proposals before touching disk."""
     skill = _skill(library.root)
-    outside = library.root.parent / "outside"
-    outside.mkdir()
-    (skill / "linked").symlink_to(outside, target_is_directory=True)
+    (skill / "assets").mkdir()
+    (skill / "assets" / "opaque.dat").write_bytes(b"\xff")
+    (skill / "prior.txt").write_text("Keep intact on failure.")
     before = _snapshot(library.root.parent)
     _install(monkeypatch, plan)
 
@@ -292,6 +346,141 @@ async def test_invalid_output_never_writes(
     assert result.error is not None
     assert refusal in result.error
     assert _snapshot(library.root.parent) == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["write", "rename"])
+async def test_apply_rolls_back_failed_replacement(
+    library: _Library,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    """Neither a failed staging write nor a failed swap may change the original skill."""
+    skill = _skill(library.root)
+    (skill / "old.txt").write_text("Don't delete this until the replacement is committed.")
+    original = _snapshot(skill)
+    original_inode = skill.stat().st_ino
+    _install(monkeypatch, _plan(support_files={"new.txt": "replacement"}))
+    write, rename = compaction._write, os.rename
+
+    def refuse_write(root_fd: int, path: str, data: bytes, *, mode: int = 0o644) -> None:
+        if path == "new.txt":
+            raise OSError(errno.ENOSPC, "staging write failed")
+        write(root_fd, path, data, mode=mode)
+
+    def refuse_swap(src: str, dst: str, **kwargs: int) -> None:
+        if src.startswith(".compact-stage-") and dst == skill.name:
+            raise OSError(errno.EIO, "publishing staged skill failed")
+        rename(src, dst, **kwargs)
+
+    if failure == "write":
+        monkeypatch.setattr(compaction, "_write", refuse_write)
+    else:
+        monkeypatch.setattr(os, "rename", refuse_swap)
+    [result] = await compact_skills(library.config, library.paths, "helper", apply=True)
+
+    assert result.status == "error"
+    assert result.error is not None
+    assert "failed" in result.error
+    assert result.backup_path is not None
+    assert _snapshot(result.backup_path) == _snapshot(skill) == original
+    assert skill.stat().st_ino == original_inode
+    assert list(library.root.glob(".compact-*")) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["symlink", "fifo"])
+async def test_apply_refuses_special_entries_without_following_them(
+    library: _Library,
+    monkeypatch: pytest.MonkeyPatch,
+    entry: str,
+) -> None:
+    """Special entries, including hidden ones, cannot be opened or silently lost during apply."""
+    skill = _skill(library.root)
+    special = skill / ".special"
+    if entry == "symlink":
+        special.symlink_to(skill.parent / "not-there")
+    else:
+        os.mkfifo(special)
+    original = (skill / "SKILL.md").read_bytes(), special.lstat()
+    model = _install(monkeypatch)
+    [result] = await compact_skills(library.config, library.paths, "helper", apply=True)
+
+    assert result.status == "error"
+    assert result.error is not None
+    assert "unsupported entries" in result.error
+    assert ((skill / "SKILL.md").read_bytes(), special.lstat()) == original
+    assert not model.requests
+    assert not (library.root / ".backups").exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("apply", [False, True])
+@pytest.mark.parametrize("cap", ["byte", "count"])
+async def test_preserved_opaque_assets_count_toward_caps(
+    library: _Library,
+    monkeypatch: pytest.MonkeyPatch,
+    apply: bool,
+    cap: str,
+) -> None:
+    """The combined replacement and preserved assets may exceed caps even if each separately fits."""
+    skill = _skill(library.root)
+    if cap == "byte":
+        (skill / "asset").write_bytes(b"\0" * 63_990)
+        plan = _plan()
+    else:
+        for index in range(6):
+            (skill / f"asset-{index}").write_bytes(b"\xff")
+        plan = _plan(support_files={"extra.txt": "one too many"})
+    before = _snapshot(library.root)
+    _install(monkeypatch, plan)
+    [result] = await compact_skills(library.config, library.paths, "helper", apply=apply)
+
+    assert result.status == "error"
+    assert result.error is not None
+    assert f"{cap} cap" in result.error
+    assert _snapshot(library.root) == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lookahead_exhausted", [False, True])
+async def test_evidence_redacts_credentials_before_clipping(
+    library: _Library,
+    monkeypatch: pytest.MonkeyPatch,
+    lookahead_exhausted: bool,
+) -> None:
+    """A URL's password cannot escape when its @ is past either the excerpt or its lookahead."""
+    skill = _skill(library.root)
+    credential = "https://user:supersecret"
+    boundary = 24_000 - len(credential)
+    url = credential + ("x" * 900 if lookahead_exhausted else "") + "@example.com/path"
+    (skill / "setup.txt").write_text("Safe observation.".ljust(boundary) + url + "\n")
+    model = _install(monkeypatch)
+    [result] = await compact_skills(library.config, library.paths, "helper")
+
+    assert result.status == "dry_run"
+    prompt = model.requests[0].messages[-1].get_content_string()
+    assert "Safe observation." in prompt
+    assert "supersecret" not in prompt
+    assert "https://user:" not in prompt
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["deploy_check", "Transcribe"])
+async def test_apply_preserves_adopted_skill_names(
+    library: _Library,
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+) -> None:
+    """Adopted skills retain the exact existing name, regardless of the creation slug rules."""
+    skill = _skill(library.root, markdown=_markdown(name, body="Old guidance.\n" * 1_000))
+    plan = _plan(_markdown(name))
+    _install(monkeypatch, plan)
+    [result] = await compact_skills(library.config, library.paths, "helper", skill_names=[name], apply=True)
+
+    assert result.name == name
+    assert result.status == "applied"
+    assert (skill / "SKILL.md").read_text() == plan.skill_md
 
 
 @pytest.mark.asyncio
@@ -305,7 +494,7 @@ async def test_apply_refuses_a_changed_tree(library: _Library, monkeypatch: pyte
     async def edit_reference() -> None:
         reference.write_text("Someone else just edited this rule.")
 
-    out = CompactedSkill(skill_md=_markdown())
+    out = _plan()
     model = ScriptedModel([[Await(edit_reference), *answer(out.model_dump_json())]])
     install_model_providers(monkeypatch, {"default": model})
 

@@ -59,6 +59,7 @@ from mindroom.memory.auto_flush import _extract_memory_summary
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.skill_learning.reviewer import review_conversation
 from mindroom.skill_learning.tools import ReviewProgress
+from mindroom.skill_learning.transcript import build_session_digest
 from mindroom.teams.formation import select_ad_hoc_team_mode
 from mindroom.thread_summary.generation import generate_summary
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
@@ -346,6 +347,7 @@ async def _skill_learning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Pa
         identity=None,
         skills_root=tmp_path / "skills",
         progress=ReviewProgress(),
+        transcript=build_session_digest([run]),
     )
     return paths.storage_root
 

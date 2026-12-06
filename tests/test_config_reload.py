@@ -7,7 +7,7 @@ import json
 import os
 import sys
 import tempfile
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from copy import deepcopy
 from dataclasses import replace
 from datetime import date
@@ -61,6 +61,7 @@ from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_admission import ResponseAdmissionRefusedError
 from mindroom.response_sources import Owned, ResponseSources, SourceFate
 from mindroom.runtime_shutdown import CONFIG_RELOAD_SHUTDOWN, ENTITY_REMOVED_SHUTDOWN, SYNC_RESTART_SHUTDOWN
+from mindroom.skill_learning.runner import SkillReviewRunner
 from mindroom.startup_errors import PermanentStartupError
 from mindroom.tool_system.plugins import PluginGeneration, PluginReloadResult, config_plugins, dispose_plugins
 from tests.bot_helpers import make_test_agent_bot
@@ -86,7 +87,7 @@ from tests.test_personal_agents_config import _entry as personal_agent_entry
 from tests.test_plugins import _write_import_task_plugin
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterable
+    from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterable
     from collections.abc import Set as AbstractSet
 
     from mindroom.constants import RuntimePaths
@@ -3546,6 +3547,35 @@ async def test_knowledge_reindex_waits_for_publication_before_using_looser_polic
         assert refresh.await_args.kwargs["config"] is incoming
     finally:
         await scheduler.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_skill_reviews_are_fenced_before_replaced_and_removed_bots_stop(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The runner's drain must complete, and the fence must stay raised throughout bot teardown."""
+    old = _owner_reload_config(["lobby"])
+    new = _owner_reload_config(["lobby"], display_name="Generalist")
+    del new.agents["other"]
+    fenced: set[str] = set()
+    fence_agents = SkillReviewRunner.fence_agents
+
+    @asynccontextmanager
+    async def record_fence(runner: SkillReviewRunner, names: Collection[str]) -> AsyncIterator[None]:
+        async with fence_agents(runner, names):
+            fenced.update(names)
+            try:
+                yield
+            finally:
+                fenced.difference_update(names)
+
+    def assert_fenced(runtime: _MultiAgentOrchestrator) -> None:
+        assert runtime.config is old
+        assert fenced == {"general", "other"}
+
+    monkeypatch.setattr(SkillReviewRunner, "fence_agents", record_fence)
+    _, bots, _ = await _reload_with_bots(old, new, (ROUTER_AGENT_NAME, "general", "other"), on_bot_stop=assert_fenced)
+    bots["general"].stop.assert_awaited_once_with(shutdown_intent=CONFIG_RELOAD_SHUTDOWN)
+    bots["other"].stop.assert_awaited_once_with(shutdown_intent=ENTITY_REMOVED_SHUTDOWN)
+    assert not fenced
 
 
 @pytest.mark.asyncio

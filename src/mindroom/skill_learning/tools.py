@@ -21,8 +21,6 @@ from mindroom.skill_learning.library import (
     MAX_LEARNED_SKILL_TOTAL_BYTES,
     MAX_LEARNED_SUPPORT_FILE_CHARS,
     MAX_LEARNED_SUPPORT_FILES,
-    MAX_SKILL_FILE_CHARS,
-    SkillEditError,
     SkillFile,
     content_digest,
     create_skill,
@@ -34,6 +32,7 @@ from mindroom.skill_learning.library import (
     support_file_paths,
     write_skill_file,
 )
+from mindroom.skill_learning.validation import MAX_SKILL_FILE_CHARS, SkillEditError
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.skills import (
     SKILL_FILENAME,
