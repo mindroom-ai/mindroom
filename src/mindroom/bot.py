@@ -139,6 +139,7 @@ if TYPE_CHECKING:
 
     import structlog
     from nio.durable import DurableSync, SyncRecord
+    from nio.durable.transport import HttpError
 
     from mindroom.config.main import Config
     from mindroom.event_journal.approval_signals import EndedApproval
@@ -1341,6 +1342,7 @@ class AgentBot:
         target_membership: str,
         *,
         is_authorized: Callable[[], bool] | None = None,
+        on_http_error: Callable[[HttpError], None] | None = None,
     ) -> bool:
         """Serialize one local membership command while ingestion keeps draining.
 
@@ -1361,6 +1363,7 @@ class AgentBot:
                 admission_progress=self._ingestion_admission_progress,
                 subscribe_awaited_rooms=lambda: subscribe_sliding_rooms(session, self.config, self.rooms),
                 is_authorized=is_authorized,
+                on_http_error=on_http_error,
             )
         if changed and target_membership == "join":
             await self._publish_server_state(room_id)
