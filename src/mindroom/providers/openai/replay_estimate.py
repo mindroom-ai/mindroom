@@ -14,7 +14,7 @@ import math
 import struct
 from typing import TYPE_CHECKING, Any
 
-from mindroom.model_defaults import OPENAI_IMAGE_ORIGINAL_NO_PATCH_BUDGET_PREFIXES, OPENAI_IMAGE_PATCH_MODEL_PREFIXES
+from mindroom.providers.model_families import parse_openai_gpt_version
 from mindroom.providers.openai.response_replay import recorded_output
 from mindroom.token_counting.counts import opaque_tokens
 
@@ -28,11 +28,13 @@ __all__ = ["responses_body_parts", "responses_replay_uses_visual_tokens"]
 
 # Header bytes read from an inline image; longer metadata before the frame falls back to the patch ceiling.
 _HEADER_SCAN_BYTES = 64 * 1024
+_FIRST_PATCH_VERSION = (5, 4)
 
 
 def responses_replay_uses_visual_tokens(model_id: str) -> bool:
     """Return whether images are priced by their visual patches, which only models with known patch budgets allow."""
-    return model_id.startswith(OPENAI_IMAGE_PATCH_MODEL_PREFIXES)
+    version = parse_openai_gpt_version(model_id)
+    return version is not None and version >= _FIRST_PATCH_VERSION
 
 
 def responses_body_parts(
@@ -61,8 +63,9 @@ def responses_body_parts(
     )
     parts.cost(opaque_tokens(ciphertext))
     formatted = [_without_ciphertext(item) for item in items]
-    if responses_replay_uses_visual_tokens(model_id):
-        formatted, image_tokens = _without_image_transport(formatted, model_id)
+    version = parse_openai_gpt_version(model_id)
+    if version is not None and version >= _FIRST_PATCH_VERSION:
+        formatted, image_tokens = _without_image_transport(formatted, version)
         parts.cost(image_tokens)
     parts.value(formatted)
     replayed = _replayed_reasoning_ids(items)
@@ -88,7 +91,7 @@ def _replayed_reasoning_ids(items: Sequence[Any]) -> set[object]:
     }
 
 
-def _without_image_transport(items: list[Any], model_id: str) -> tuple[list[Any], int]:
+def _without_image_transport(items: list[Any], version: tuple[int, int]) -> tuple[list[Any], int]:
     """Return the items without image transport fields, and the visual patches their images cost."""
     projected_items: list[Any] = []
     image_tokens = 0
@@ -101,7 +104,7 @@ def _without_image_transport(items: list[Any], model_id: str) -> tuple[list[Any]
             blocks: list[Any] = []
             for block in content:
                 if isinstance(block, dict) and block.get("type") == "input_image":
-                    image_tokens += _image_tokens(block, model_id)
+                    image_tokens += _image_tokens(block, version)
                     blocks.append({key: value for key, value in block.items() if key not in {"image_url", "file_id"}})
                 else:
                     blocks.append(block)
@@ -122,20 +125,20 @@ def _reasoning_ids(message: Message) -> set[object]:
     return {item.get("id") for item in recorded_output(message) or () if item.get("type") == "reasoning"}
 
 
-def _image_tokens(block: dict[str, Any], model_id: str) -> int:
+def _image_tokens(block: dict[str, Any], version: tuple[int, int]) -> int:
     """Estimate one image's visual patches; unknown dimensions use the model and detail ceiling.
 
     Current patch-model sizing: https://developers.openai.com/api/docs/guides/images-vision
     """
     detail = block.get("detail", "auto")
-    recent = model_id.startswith(OPENAI_IMAGE_ORIGINAL_NO_PATCH_BUDGET_PREFIXES)
+    recent = version >= (5, 6)
     if detail == "auto":
-        detail = "high" if model_id.startswith("gpt-5.4") else "original"
+        detail = "high" if version == (5, 4) else "original"
     max_dimension, patch_limit = 65_535, 30_000
     if detail == "low":
-        max_dimension, patch_limit = (2048, 6144) if model_id.startswith("gpt-5.4") else (512, 256)
+        max_dimension, patch_limit = (2048, 6144) if version == (5, 4) else (512, 256)
     elif detail == "high":
-        max_dimension, patch_limit = (65_535 if model_id.startswith("gpt-6") else 2048), 2500
+        max_dimension, patch_limit = (65_535 if version >= (6, 0) else 2048), 2500
     elif not recent:
         max_dimension, patch_limit = 6000, 10_000
 

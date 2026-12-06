@@ -365,6 +365,8 @@ def test_responses_unknown_image_dimensions_use_documented_allowance(
         ("gpt-6-astra", (2048, 2048), "high", 3000),
         ("gpt-6-astra", (2048, 2048), "original", 4916),
         ("gpt-6-astra", (4096, 512), "high", 2458),
+        ("openai/gpt-6.2-sol", (4096, 512), "high", 2458),
+        ("gpt-7", (4096, 512), "high", 2458),
         ("gpt-5.6-sol", (2048, 2048), "auto", 4916),
         ("gpt-5.5", (2048, 2048), "auto", 4916),
         ("gpt-5.4", (2048, 2048), "auto", 3000),
@@ -378,8 +380,9 @@ def test_responses_image_budget_obeys_documented_patch_bounds(
     visual_tokens: int,
 ) -> None:
     """Documented patch examples and default detail policies constrain image sizing."""
+    route = {"base_url": "https://openrouter.ai/api/v1"} if model_id.startswith("openai/") else {}
     tokens = _sized(
-        responses_adapter(tmp_path, model_id),
+        responses_adapter(tmp_path, model_id, **route),
         Message(role="user", content="Describe.", images=[Image(content=_png(size), format="png", detail=detail)]),
     )
     assert visual_tokens <= tokens < visual_tokens + 100

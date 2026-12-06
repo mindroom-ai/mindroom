@@ -1173,9 +1173,28 @@ async def test_gemini_resumes_its_own_signed_history_after_a_gemini_fallback(
 
 
 @pytest.mark.asyncio
-async def test_gemini_default_sampling_models_omit_sampling_controls(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("model_id", "defaults"),
+    [
+        ("gemini-3.8-flash", True),
+        ("gemini-3.6-flash-preview", True),
+        ("models/gemini-3.5-flash-lite-001", True),
+        ("gemini-4-neon-preview", True),
+        ("gemini-5-pro", True),
+        ("gemini-3.5-flash", False),
+        ("gemini-3.6-flash-lite", False),
+        ("gemini-3.1-pro-preview", False),
+        ("gemini-flash-latest", False),
+    ],
+)
+async def test_gemini_default_sampling_models_omit_sampling_controls(
+    tmp_path: Path,
+    model_id: str,
+    *,
+    defaults: bool,
+) -> None:
     """Models that require their provider's sampling defaults never receive temperature, top_p, or top_k."""
-    model = {**GEMINI, "id": "gemini-3.8-flash"}
+    model = {**GEMINI, "id": model_id}
     dedicated = _config(model, temperature=0.2, top_p=0.9, top_k=40, seed=7)
     authored = _config(model, generation_config={"temperature": 0.2, "top_p": 0.9, "top_k": 40, "seed": 7})
 
@@ -1187,7 +1206,8 @@ async def test_gemini_default_sampling_models_omit_sampling_controls(tmp_path: P
             gemini_sse(_gemini_chunk({"text": "ok"})),
         )
 
-        assert request["body"]["generationConfig"] == {"seed": 7}
+        expected = {"seed": 7} if defaults else {"seed": 7, "temperature": 0.5, "topP": 0.9, "topK": 40}
+        assert request["body"]["generationConfig"] == expected
 
 
 @pytest.mark.asyncio
@@ -1323,6 +1343,7 @@ _SEARCH_ALONE = ([{"googleSearch": {}}], None)
         (GEMINI, [WEATHER], _COMBINED_SEARCH),
         ({**GEMINI, "id": "gemini-3.8-flash"}, [WEATHER], _COMBINED_SEARCH),
         ({**GEMINI, "id": "models/gemini-4-pro"}, [WEATHER], _COMBINED_SEARCH),
+        ({**GEMINI, "id": "gemini-5-pro"}, [WEATHER], _COMBINED_SEARCH),
         ({**GEMINI, "id": "gemini-2.5-flash"}, [WEATHER], _SEARCH_ALONE),
         ({**GEMINI, "id": "gemini-flash-latest"}, [WEATHER], _SEARCH_ALONE),
         ({**GEMINI, "id": "tunedModels/travel-helper"}, [WEATHER], _SEARCH_ALONE),
@@ -1333,6 +1354,7 @@ _SEARCH_ALONE = ([{"googleSearch": {}}], None)
         "gemini-3-1-with-tools",
         "gemini-3-8-with-tools",
         "gemini-4-with-tools",
+        "gemini-5-with-tools",
         "gemini-2-5-with-tools",
         "alias-with-tools",
         "tuned-model-with-tools",

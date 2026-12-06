@@ -115,6 +115,7 @@ from mindroom.providers.errors import (
 from mindroom.providers.extra_kwargs import sdk_request_body, settings_params
 from mindroom.providers.google_adc import load_ambient_google_credentials, with_runtime_application_credentials
 from mindroom.providers.identity import model_identity
+from mindroom.providers.model_families import has_claude_model_marker, parse_claude_model
 from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
 from mindroom.providers.names import provider_route
 from mindroom.providers.prompt_cache_policy import configured_prompt_cache_policy
@@ -160,6 +161,7 @@ _VERTEX_ENDPOINTS = {
 _SAMPLING_CONTROL_NAMES = ("temperature", "top_p", "top_k")
 # The models whose dropped sampling controls were already logged, once each.
 _SAMPLING_WARNED: set[tuple[str, str]] = set()
+_UNKNOWN_CLAUDE_WARNED: set[tuple[str, str]] = set()
 # The SDK's ``messages.stream`` arguments that are request options or headers, not body fields. The SDK adds its own
 # ``stream`` flag to the body, and its Vertex AI and Bedrock clients rewrite the body for their platform.
 _SDK_OPTION_KEYS = ("extra_headers", "extra_query", "extra_body", "timeout", "betas", "workspace_id")
@@ -258,9 +260,13 @@ class ClaudeProvider:
         return self
 
     @property
+    def _sent_model_id(self) -> str:
+        return self.settings.sent_model_id(self.identity.id)
+
+    @property
     def keeps_legacy_api_version(self) -> bool:
         """Return whether the model is a Claude older than 4.7 on Bedrock, which sends API version 2023-06-01."""
-        return self.settings.keeps_legacy_api_version(self.route, self.identity.id)
+        return self.settings.keeps_legacy_api_version(self.route, self._sent_model_id)
 
     @property
     def model_params(self) -> dict[str, Any]:
@@ -479,7 +485,7 @@ class ClaudeProvider:
         if (
             self.route not in _THINKING_BINDING_ROUTES
             or request.overrides.omit_thinking_setting
-            or not checks_thinking_prefix(self.identity.id, self.route)
+            or not checks_thinking_prefix(self._sent_model_id, self.route)
         ):
             return params
         owner = _thinking_owner(params)
@@ -491,8 +497,7 @@ class ClaudeProvider:
 
     def _has_strict_thinking_prefix(self, request: ModelRequest) -> bool:
         """Return whether rewriting earlier in-turn messages would invalidate active signed thinking blocks."""
-        sent_model_id = self.settings.sent_model_id(self.identity.id)
-        if not checks_thinking_prefix(sent_model_id, self.route):
+        if not checks_thinking_prefix(self._sent_model_id, self.route):
             return False
         params = self._with_thinking_binding(self._authored_params(request), request)
         thinking = _thinking_owner(params).get("thinking")
@@ -511,7 +516,7 @@ class ClaudeProvider:
         fails the request, so earlier turns replay without thinking, which is always valid. An authored binding,
         ``"error"`` included, is the operator's choice and keeps every block.
         """
-        return not checks_thinking_prefix(self.identity.id, self.route) or _sends_thinking_binding(params)
+        return not checks_thinking_prefix(self._sent_model_id, self.route) or _sends_thinking_binding(params)
 
     def _request_params(
         self,
@@ -636,7 +641,9 @@ class ClaudeProvider:
         strict_tools = strict_allowed and any(tool.strict for tool in request.tools)
         params = self._request_params(request, output_format, strict_tools=strict_tools)
         authors_thinking = settings.authors_thinking() and not overrides.omit_thinking_setting
-        trailing_user = not request.compact_on_demand and (not supports_prefill(self.identity.id) or authors_thinking)
+        trailing_user = not request.compact_on_demand and (
+            not supports_prefill(self._sent_model_id) or authors_thinking
+        )
         earlier_thinking = self._replays_earlier_thinking(params)
         conversation = format_claude_messages(
             projected,
@@ -1005,25 +1012,25 @@ def _claude_capabilities(
     model_config: ModelConfig,
     settings: ClaudeSettings,
     endpoint: str | None,
+    sent_model_id: str,
 ) -> Capabilities:
     """Return what one Claude route offers for this model."""
-    model_id = model_config.id
     protocol = managed_native_compaction_protocol(
         route=route,
-        model_id=settings.sent_model_id(model_id),
+        model_id=sent_model_id,
         settings=settings,
         endpoint=endpoint,
     )
     on_demand = protocol == ON_DEMAND_COMPACTION_BETA
     return Capabilities(
-        structured_output=_structured_output(route, model_id, settings),
+        structured_output=_structured_output(route, sent_model_id, settings),
         omitted_media=frozenset({"audio", "video"}),
-        native_tool_search=native_tool_search_supported(route, model_id),
+        native_tool_search=native_tool_search_supported(route, sent_model_id),
         native_compaction=protocol is not None,
         native_compaction_on_demand=on_demand,
         native_compaction_client_triggered=on_demand,
         # Only a model that keeps API version 2023-06-01 sends sampling controls (``_SAMPLING_CONTROL_NAMES``).
-        provider_default_sampling=not settings.keeps_legacy_api_version(route, model_id),
+        provider_default_sampling=not settings.keeps_legacy_api_version(route, sent_model_id),
         prompt_cache=configured_prompt_cache_policy(model_config),
     )
 
@@ -1138,16 +1145,34 @@ def build_provider(model_config: ModelConfig, runtime_paths: RuntimePaths) -> Cl
     settings = parse_claude_settings(route, model_config.id, authored)
     endpoint = _route_endpoint(route, settings)
     identity = model_identity(model_config, endpoint=endpoint)
-    capabilities = _claude_capabilities(route, model_config, settings, endpoint)
+    sent_model_id = settings.sent_model_id(identity.id)
+    _warn_unrecognized_claude(route, sent_model_id)
+    capabilities = _claude_capabilities(route, model_config, settings, endpoint, sent_model_id)
     if capabilities.provider_default_sampling:
-        _warn_dropped_sampling(route, model_config.id, settings)
+        _warn_dropped_sampling(route, sent_model_id, settings)
     provider = ClaudeProvider(identity=identity, capabilities=capabilities, route=route, settings=settings)
-    if not checks_thinking_prefix(settings.sent_model_id(model_config.id), route):
+    if not checks_thinking_prefix(sent_model_id, route):
         return provider
     return replace(
         provider,
         capabilities=replace(provider.capabilities, strict_thinking_prefix=provider._has_strict_thinking_prefix),
     )
+
+
+def _warn_unrecognized_claude(route: ClaudeRouteKind, model_id: str) -> None:
+    key = (route, model_id)
+    if (
+        key not in _UNKNOWN_CLAUDE_WARNED
+        and (route != "anthropic" or has_claude_model_marker(model_id))
+        and parse_claude_model(model_id) is None
+    ):
+        _UNKNOWN_CLAUDE_WARNED.add(key)
+        logger.warning(
+            "claude_model_capabilities_unrecognized",
+            route=route,
+            model=model_id,
+            defaults="Current Messages API, checked thinking prefixes, no managed native compaction",
+        )
 
 
 def _warn_dropped_sampling(route: ClaudeRouteKind, model_id: str, settings: ClaudeSettings) -> None:

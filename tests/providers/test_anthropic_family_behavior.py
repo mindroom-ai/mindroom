@@ -108,6 +108,8 @@ if TYPE_CHECKING:
 _THINKING_BINDING_BETA = "thinking-binding-controls-2026-08-01"
 _DROP_STALE = {"prefix_mismatch_behavior": "drop_block"}
 
+_OPAQUE_BEDROCK_ARN = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/claude-haiku-4-5"
+
 
 def _user(text: str = "Hello") -> list[Message]:
     return [Message(role="system", content="Be brief."), Message(role="user", content=text)]
@@ -703,6 +705,8 @@ async def test_default_sampling_models_lose_sampling_controls_everywhere(
         ("anthropic", "claude-sonnet-4-5", "2026-10-21", {}),
         ("vertexai_claude", "claude-sonnet-4-5", "2026-10-21", {}),
         ("bedrock_claude", "anthropic.claude-haiku-5-5", "2026-10-21", {}),
+        ("bedrock_claude", "anthropic.claude-mythos-preview-v1:0", "2026-10-21", {}),
+        ("bedrock_claude", _OPAQUE_BEDROCK_ARN, "2026-10-21", {}),
         # Bedrock serves 2026-10-21 for Claude 4.7 and later only, so an older model keeps 2023-06-01 and sampling.
         ("bedrock_claude", "anthropic.claude-haiku-4-5", "2023-06-01", {"temperature": 0.2, "top_k": 3, "top_p": 0.9}),
     ],
@@ -794,11 +798,43 @@ async def test_dropped_sampling_controls_are_logged_once_per_model(
     assert [(log["route"], log["names"]) for log in warnings] == [("anthropic", ["temperature", "top_k"])]
 
 
+def test_unrecognized_claude_capabilities_warn_once_for_the_sent_id(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only ambiguous Claude IDs warn, with the effective ID even when the config overrides it."""
+    monkeypatch.setattr(claude_messages, "_UNKNOWN_CLAUDE_WARNED", set())
+    with capture_logs() as logs:
+        for _ in range(2):
+            route_provider("bedrock_claude", tmp_path, Wire(), id=_OPAQUE_BEDROCK_ARN)
+            route_provider(
+                "anthropic",
+                tmp_path,
+                Wire(),
+                extra_kwargs={"request_params": {"model": "claude-sonnet-latest"}},
+            )
+            route_provider("anthropic", tmp_path, Wire(), id="minimax-m3")
+            route_provider("anthropic", tmp_path, Wire(), id="claude-fable-5-9")
+    warnings = [log for log in logs if log["event"] == "claude_model_capabilities_unrecognized"]
+    assert [(log["route"], log["model"], log["log_level"]) for log in warnings] == [
+        ("bedrock_claude", _OPAQUE_BEDROCK_ARN, "warning"),
+        ("anthropic", "claude-sonnet-latest", "warning"),
+    ]
+
+
 @pytest.mark.asyncio
-async def test_history_ending_with_an_assistant_turn_gets_a_trailing_user_turn(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("route", "model_id"),
+    [("anthropic", "claude-sonnet-5-5"), ("bedrock_claude", _OPAQUE_BEDROCK_ARN)],
+)
+async def test_history_ending_with_an_assistant_turn_gets_a_trailing_user_turn(
+    tmp_path: Path,
+    route: str,
+    model_id: str,
+) -> None:
     """Models without prefill, and any model with thinking on, need the request to end with a user turn."""
     wire = Wire(sse_reply([{"type": "text", "text": "More."}]))
-    provider = route_provider("anthropic", tmp_path, wire)
+    provider = route_provider(route, tmp_path, wire, id=model_id)
     stored = {
         "claude_blocks": [{"type": "thinking", "thinking": "t", "signature": "s"}, {"type": "text", "text": "A"}],
     }
@@ -837,6 +873,7 @@ async def test_an_assistant_turn_with_nothing_to_replay_is_left_out(tmp_path: Pa
         ("us.anthropic.claude-sonnet-4-5-20250929-v1:0", True),
         ("global.anthropic.claude-opus-4-6-v1:0", False),
         ("claude-sonnet-4@20250514", True),
+        ("anthropic/claude-opus-4.5", True),
         ("anthropic/claude-opus-4-6", False),
         ("claude-sonnet-4-6", False),
     ],
@@ -987,6 +1024,7 @@ async def test_documents_ask_for_no_citations(tmp_path: Path, *, structured: boo
     ("route", "model_id"),
     [
         ("bedrock_claude", "anthropic.claude-haiku-4-5"),
+        ("bedrock_claude", "anthropic.claude-haiku-5-5"),
         ("vertexai_claude", "claude-opus-4-6"),
         ("anthropic", "claude-3-5-haiku-latest"),
     ],
@@ -1020,9 +1058,11 @@ async def test_a_route_without_native_structured_output_forces_the_answer_tool(
         ("bedrock_claude", "anthropic.claude-opus-5-5", {}),
         ("vertexai_claude", "claude-fable-5-2", {}),
         ("vertexai_claude", "claude-mythos-5-2", {}),
+        ("bedrock_claude", "anthropic.claude-fable-5-9-v1:0", {}),
+        ("bedrock_claude", "anthropic.claude-haiku-6-0", {}),
+        ("bedrock_claude", _OPAQUE_BEDROCK_ARN, {}),
         ("bedrock_claude", "anthropic.claude-haiku-4-5", {"thinking": {"type": "enabled", "budget_tokens": 2048}}),
     ],
-    ids=["sonnet-5-5", "opus-5-5", "fable-5-2", "mythos-5-2", "manual-thinking"],
 )
 def test_a_model_that_rejects_forced_tool_use_answers_in_json_mode(
     tmp_path: Path,
@@ -1540,6 +1580,11 @@ def _two_turns_with_a_tool_loop() -> list[Message]:
         ),
         pytest.param("bedrock_claude", "anthropic.claude-sonnet-5-5", {}, False, False, id="bedrock"),
         pytest.param("bedrock_claude", "anthropic.claude-mythos-5-1", {}, False, True, id="bedrock-mythos-5-1"),
+        pytest.param("bedrock_claude", "anthropic.claude-mythos-5-10", {}, False, False, id="bedrock-mythos-5-10"),
+        pytest.param("bedrock_claude", "anthropic.claude-fable-5-9-v1:0", {}, False, False, id="bedrock-fable-5-9"),
+        pytest.param("bedrock_claude", _OPAQUE_BEDROCK_ARN, {}, False, False, id="bedrock-opaque"),
+        pytest.param("anthropic", "claude-fable-5-9", {}, True, True, id="direct-fable-5-9"),
+        pytest.param("anthropic", "minimax-m3", {}, False, True, id="third-party"),
         pytest.param(
             "bedrock_claude",
             "anthropic.claude-sonnet-5-5",
@@ -1748,6 +1793,9 @@ async def test_a_reply_that_dropped_replayed_thinking_says_so_in_the_log(tmp_pat
         ("anthropic", "anthropic/claude-haiku-5-5", True),
         ("bedrock_claude", "anthropic.claude-mythos-5-1", False),
         ("anthropic", "claude-fable-5", False),
+        ("anthropic", "claude-mythos-preview", False),
+        ("anthropic", "claude-nova-5-1", True),
+        ("vertexai_claude", "publisher/opaque-model", True),
         ("anthropic", "claude-sonnet-4-5", False),
     ],
 )
@@ -1776,6 +1824,9 @@ def test_the_thinking_prefix_check_reads_the_model_behind_route_decorated_ids(
         ("claude-fable-5", True),
         ("claude-opus-5", True),
         ("claude-haiku-5-5", True),
+        ("claude-opus-6-0", False),
+        ("claude-sonnet-6-0", False),
+        ("claude-nova-5-1", False),
     ],
 )
 def test_forced_tool_use_is_left_out_for_models_that_reject_it(model_id: str, *, forced: bool) -> None:
@@ -2359,6 +2410,48 @@ def test_null_model_override_keeps_the_configured_checkpoint_id(tmp_path: Path) 
     override = route_provider("anthropic", tmp_path, wire, extra_kwargs={"request_params": {"model": None}})
     assert native_settings(direct) is not None
     assert native_settings(override) == native_settings(direct)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("configured", "sent", "prefill", "compaction", "max_tokens", "output", "search"),
+    [
+        ("claude-opus-4-0", "claude-opus-6-0", False, True, 128_000, "native", True),
+        ("claude-sonnet-6-0", "anthropic/claude-opus-4.0", True, False, 8192, "forced_tool", False),
+        ("claude-sonnet-6-0", "anthropic/claude-opus-4.1", True, False, 8192, "native", False),
+    ],
+)
+async def test_sent_model_controls_claude_capabilities_and_wire_defaults(
+    tmp_path: Path,
+    configured: str,
+    sent: str,
+    *,
+    prefill: bool,
+    compaction: bool,
+    max_tokens: int,
+    output: str,
+    search: bool,
+) -> None:
+    """A body-level model change applies the new release's capability and wire rules together."""
+    wire = Wire(sse_reply([{"type": "text", "text": "Hi."}]))
+    provider = route_provider(
+        "anthropic",
+        tmp_path,
+        wire,
+        id=configured,
+        extra_kwargs={"request_params": {"model": sent}},
+    )
+    request = ModelRequest(messages=[*_user(), Message(role="assistant", content="First answer.")])
+    await claude_turn(provider, request)
+    body = wire.body()
+    assert body["model"] == sent
+    assert body["max_tokens"] == max_tokens
+    assert body["messages"][-1]["role"] == ("assistant" if prefill else "user")
+    assert (wire.requests[0].headers.get("anthropic-beta") == _THINKING_BINDING_BETA) is compaction
+    assert provider.capabilities.native_compaction is compaction
+    assert provider.capabilities.structured_output == output
+    assert provider.capabilities.native_tool_search is search
+    assert (provider.capabilities.strict_thinking_prefix is not None) is compaction
 
 
 @pytest.mark.asyncio

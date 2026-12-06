@@ -11,6 +11,7 @@ import yaml
 
 from mindroom import model_defaults
 from mindroom.config.main import Config
+from mindroom.config.models import ModelConfig
 from mindroom.config.personal_agents import PersonalAgentRosterEntry, expand_personal_agents
 from mindroom.config.resolution import resolve_scope
 from mindroom.config.runtime import validate_config_with_runtime
@@ -18,7 +19,9 @@ from mindroom.constants import resolve_runtime_paths
 from mindroom.history.native import configure_native_history
 from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.matrix_identifiers import agent_username_localpart
+from mindroom.providers.anthropic.messages import build_provider as build_claude_provider
 from mindroom.providers.anthropic.wire import checks_thinking_prefix
+from mindroom.providers.model_families import parse_claude_model, parse_gemini_version, parse_openai_gpt_version
 from mindroom.providers.openai.build import build_provider
 from mindroom.providers.openai.responses import ResponsesAdapter
 from tests.conftest import test_runtime_paths
@@ -273,17 +276,28 @@ def test_anthropic_frontier_presets_use_current_models() -> None:
     )
 
 
-def test_native_compaction_covers_current_claude_models() -> None:
-    """Every current Claude default must take the native compaction path."""
-    for model_id in (
-        "claude-opus-5-5",
-        "claude-sonnet-5-5",
-        "claude-haiku-5-5",
-        "claude-fable-5-2",
-        "claude-opus-5",
-        "claude-sonnet-5",
-    ):
-        assert model_id.startswith(model_defaults.CLAUDE_NATIVE_COMPACTION_MODEL_PREFIXES)
+@pytest.mark.parametrize(
+    ("model_id", "supported"),
+    [
+        ("claude-opus-5-5", True),
+        ("claude-sonnet-5-5", True),
+        ("claude-haiku-5-5", True),
+        ("claude-fable-5-2", True),
+        ("claude-opus-5", True),
+        ("claude-sonnet-5", True),
+        ("claude-haiku-5", False),
+        ("claude-mythos-preview", True),
+        ("claude-fable-5-9", True),
+        ("claude-opus-6-0", True),
+        ("claude-sonnet-6-0", True),
+        ("claude-haiku-6-0", True),
+        ("claude-nova-5-0", True),
+    ],
+)
+def test_native_compaction_on_direct_claude_tracks_release(tmp_path: Path, model_id: str, *, supported: bool) -> None:
+    """Established and future Claude releases get compaction at their tier's documented floor."""
+    model = ModelConfig(provider="anthropic", id=model_id)
+    assert build_claude_provider(model, test_runtime_paths(tmp_path)).capabilities.native_compaction is supported
 
 
 def _current_presets() -> list[model_defaults.ModelPreset]:
@@ -298,6 +312,19 @@ def _current_presets() -> list[model_defaults.ModelPreset]:
         *(preset for additions in model_defaults.CONFIG_INIT_ADDITIONAL_MODELS.values() for _, preset in additions),
         *model_defaults._SAAS_MODEL_PRESETS.values(),
     ]
+
+
+def test_shipped_model_presets_name_parseable_releases() -> None:
+    """The provider capabilities can identify the release behind each Claude, GPT, and Gemini default."""
+    for preset in _current_presets():
+        namespace = preset.id.partition("/")[0] if preset.provider == "openrouter" else preset.provider
+        if namespace in {"anthropic", "bedrock_claude", "vertexai_claude", "claude_code"}:
+            parsed = parse_claude_model(preset.id)
+            assert parsed is not None, preset
+        elif namespace in {"openai", "codex"}:
+            assert parse_openai_gpt_version(preset.id) is not None, preset
+        elif namespace in {"google", "gemini"}:
+            assert parse_gemini_version(preset.id) is not None, preset
 
 
 def test_thinking_prefix_check_covers_current_claude_models() -> None:
@@ -328,28 +355,6 @@ def test_current_google_and_openrouter_specialist_models() -> None:
 
     assert model_defaults.GOOGLE_IMAGE == "gemini-nano-banana-2.1"
     assert model_defaults.GOOGLE_VEO == "veo-3.1-generate-001"
-    assert model_defaults.GOOGLE_PROVIDER_DEFAULT_SAMPLING_MODEL_SUFFIXES == (
-        "gemini-4-carbon",
-        "gemini-4-neon",
-        "gemini-4-argon",
-        "gemini-4-hydrogen",
-        "gemini-3.8-flash",
-        "gemini-3.6-flash",
-        "gemini-3.5-flash-lite",
-    )
-    assert model_defaults._CLAUDE_PROVIDER_DEFAULT_SAMPLING_MODELS == (
-        "claude-fable-5",
-        "claude-mythos-5",
-        "claude-mythos-preview",
-        "claude-opus-5",
-        "claude-opus-4-8",
-        "claude-opus-4.8",
-        "claude-opus-4-7",
-        "claude-opus-4.7",
-        "claude-sonnet-5",
-        "claude-haiku-5-5",
-        "claude-haiku-5.5",
-    )
     assert openrouter_alternatives["gemini_hydrogen"] == model_defaults.ModelPreset(
         "openrouter",
         "google/gemini-4-hydrogen",
@@ -509,6 +514,10 @@ def test_config_init_openrouter_alternatives_cover_saas_openrouter_models() -> N
         ("claude-opus-5-5-20261001", True),
         ("bedrock/us.anthropic.claude-sonnet-4-5-20250929-v1:0", False),
         ("databricks-claude-sonnet-5-5", True),
+        ("anthropic/claude-fable-5.9", True),
+        ("claude-opus-6-0", True),
+        ("claude-nova-5-0", True),
+        ("foreign/claude-fable-5.9", False),
     ],
 )
 def test_claude_sampling_rule_reads_the_model_behind_any_route_spelling(model_id: str, *, rejects: bool) -> None:
@@ -520,6 +529,7 @@ def test_claude_sampling_rule_reads_the_model_behind_any_route_spelling(model_id
     ("model_id", "rejects"),
     [
         ("gpt-6-luna", True),
+        ("openai/gpt-7", True),
         ("gpt-6.1-sol", True),
         ("gpt-5-mini", True),
         ("gpt-5.5", True),

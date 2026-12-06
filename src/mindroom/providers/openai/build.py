@@ -40,6 +40,7 @@ from mindroom.providers.credentials import model_api_key, own_api_key, uses_alte
 from mindroom.providers.errors import CliLoginError, missing_api_key_error, provider_failure
 from mindroom.providers.extra_kwargs import settings_from_extra_kwargs, settings_keys
 from mindroom.providers.identity import model_identity
+from mindroom.providers.model_families import parse_openai_gpt_version
 from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
 from mindroom.providers.names import provider_route
 from mindroom.providers.openai.adapter_common import SDKClients, uses_openai_local_tokenizer
@@ -97,14 +98,12 @@ logger = get_logger(__name__)
 
 # Routes whose public endpoint and model ids support Responses native compaction.
 _NATIVE_COMPACTION_ENDPOINTS = frozenset({OPENAI_BASE_URL_DEFAULT, CODEX_BASE_URL})
-_NATIVE_COMPACTION_MODEL_PREFIXES = ("gpt-5.3-codex", "gpt-5.4", "gpt-6")
+_GPT_53_CODEX = re.compile(r"gpt-5\.3-codex(?=[-:@]|$)")
 _NATIVE_COMPACTION_AUTHORED_KEYS = frozenset({"context_management", "previous_response_id", "background", "store"})
 # Request fields that let OpenRouter answer with another model than the configured id names.
 _MODEL_REROUTING_KEYS = frozenset({"model", "models", "route", "preset"})
 # Request fields that let OpenRouter answer with another model or upstream provider than the configured id names.
 _REROUTING_KEYS = (*_MODEL_REROUTING_KEYS, "provider")
-# Explicit prompt-cache breakpoints exist on the public API from GPT-5.6.
-_BREAKPOINT_MODEL = re.compile(r"gpt-(\d+)(?:\.(\d+))?(?:-|$)")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -531,10 +530,8 @@ def _build_chat(route_key: str, model_config: ModelConfig, runtime: ProviderRunt
 
 
 def _supports_explicit_breakpoint(model_id: str, endpoint: str) -> bool:
-    version = _BREAKPOINT_MODEL.match(model_id)
-    if version is None or (int(version[1]), int(version[2] or 0)) < (5, 6):
-        return False
-    return endpoint == OPENAI_BASE_URL_DEFAULT
+    version = parse_openai_gpt_version(model_id)
+    return endpoint == OPENAI_BASE_URL_DEFAULT and version is not None and version >= (5, 6)
 
 
 def _native_compaction_supported(
@@ -550,9 +547,13 @@ def _native_compaction_supported(
     OpenRouter's endpoint serves the same models under ``openai/`` IDs unless a field the request sends lets it
     answer with another model; ``request_params.extra_body`` replaces ``extra_body`` there.
     """
+    version = parse_openai_gpt_version(model_id)
+    name = model_id.lower()
     return (
         store is not True
-        and (model_id.removeprefix("openai/") if openrouter else model_id).startswith(_NATIVE_COMPACTION_MODEL_PREFIXES)
+        and (openrouter or not name.startswith("openai/"))
+        and version is not None
+        and (version == (5, 4) or version >= (6, 0) or _GPT_53_CODEX.match(name.removeprefix("openai/")) is not None)
         and (openrouter or endpoint in _NATIVE_COMPACTION_ENDPOINTS)
         and not settings.has_body_overrides(_NATIVE_COMPACTION_AUTHORED_KEYS)
         and not (openrouter and ("@preset/" in model_id or settings.has_body_overrides(_MODEL_REROUTING_KEYS)))

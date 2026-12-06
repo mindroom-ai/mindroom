@@ -100,7 +100,6 @@ from mindroom.providers.prompt_cache_policy import configured_prompt_cache_polic
 from mindroom.providers.registry import check_extra_kwargs, configured_model
 from mindroom.redaction import redact_sensitive_data
 from mindroom.token_counting.counts import count
-from mindroom.token_counting.requests import MEDIA_ALLOWANCE_TOKENS
 from tests.agent_loop.helpers import run_loop, spec
 from tests.history_helpers import stamp_request_identity
 from tests.providers.bare_adapter import patch_turn_clock
@@ -2771,6 +2770,9 @@ async def test_openrouter_provider_responses_sends_low_effort(
         ("openai/gpt-6.2-sol", "https://openrouter.ai/api/v1", {"store": True}, False),
         ("openai/gpt-6.2-sol", "https://api.openai.com/v1", {}, False),
         ("gpt-6.2-sol", "https://api.openai.com/v1", {}, True),
+        ("gpt-5.5", "https://api.openai.com/v1", {}, False),
+        ("gpt-5.6", "https://api.openai.com/v1", {}, False),
+        ("openai/gpt-7", "https://openrouter.ai/api/v1", {}, True),
         # ``request_params.extra_body`` replaces ``extra_body``, so its ``models`` is never sent and cannot reroute.
         (
             "openai/gpt-6.2-sol",
@@ -3423,7 +3425,10 @@ async def test_openrouter_responses_request_after_recovery_is_sized_as_the_wire_
     assert early_text in json.dumps(third_input)
     assert any(part.get("type") == "input_image" for part in third_input[0]["content"])
     assert not size.reported
-    assert size.tokens >= count(adapter.token_counter, early_text) + MEDIA_ALLOWANCE_TOKENS
+    assert size.tokens >= count(adapter.token_counter, early_text)
+    without_image = replace(follow_up, messages=[replace(history[0], images=[]), *follow_up.messages[1:]])
+    # The recovered request prices the 1x1 PNG by its visual patch and small wire descriptor, not a flat allowance.
+    assert 2 <= size.tokens - sizer.size(without_image).tokens < 100
     assert size.tokens == provider.request_tokens(follow_up)
 
 
@@ -5227,29 +5232,37 @@ def test_openrouter_responses_custom_proxy_keeps_generic_responses_capabilities(
     assert adapter.capabilities.replay_reset_scope is None
 
 
-def test_responses_capabilities_follow_model_and_endpoint(tmp_path: Path) -> None:
+@pytest.mark.parametrize("model_id", ["gpt-6-astra", "gpt-7"])
+def test_responses_capabilities_follow_model_and_endpoint(tmp_path: Path, model_id: str) -> None:
     runtime = _runtime(tmp_path)
-    gpt6 = build_provider(ModelConfig(provider="openai", id="gpt-6-astra"), runtime).capabilities
+    recent = build_provider(ModelConfig(provider="openai", id=model_id), runtime)
     gpt5 = build_provider(ModelConfig(provider="openai", id="gpt-5", api="responses"), runtime).capabilities
     stored = build_provider(
-        ModelConfig(provider="openai", id="gpt-6-astra", extra_kwargs={"store": True}),
+        ModelConfig(provider="openai", id=model_id, extra_kwargs={"store": True}),
         runtime,
     ).capabilities
     proxied = build_provider(
         ModelConfig(
             provider="openai",
-            id="gpt-6-astra",
+            id=model_id,
             api="responses",
             extra_kwargs={"client_params": {"base_url": "http://localhost:4000/v1"}},
         ),
         runtime,
-    ).capabilities
+    )
 
-    assert (gpt6.native_tool_search, gpt6.native_compaction) == (True, True)
+    assert isinstance(recent, ResponsesAdapter)
+    assert isinstance(proxied, ResponsesAdapter)
+    assert recent.capabilities.native_tool_search
+    assert recent.capabilities.native_compaction
+    assert recent.wire.explicit_breakpoint
+    assert not proxied.wire.explicit_breakpoint
+    assert recent.capabilities.provider_default_sampling
+    assert proxied.capabilities.provider_default_sampling
     assert (gpt5.native_tool_search, gpt5.native_compaction) == (False, False)
     assert stored.native_compaction is False
-    assert (proxied.native_tool_search, proxied.native_compaction) == (False, False)
-    assert gpt6.omitted_media == frozenset({"audio", "video"})
+    assert (proxied.capabilities.native_tool_search, proxied.capabilities.native_compaction) == (False, False)
+    assert recent.capabilities.omitted_media == frozenset({"audio", "video"})
 
 
 def test_non_openai_family_provider_is_rejected(tmp_path: Path) -> None:
