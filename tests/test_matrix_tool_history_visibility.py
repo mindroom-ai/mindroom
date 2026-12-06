@@ -640,6 +640,56 @@ async def test_thread_summary_notices_require_visibility_of_the_underlying_histo
     assert bool(context["events_after"]) is allowed
 
 
+@pytest.mark.parametrize("root_timestamp", [20, 40], ids=["hidden-history", "visible-history"])
+async def test_raw_summary_edit_uses_the_original_notices_thread(root_timestamp: int) -> None:
+    """A summary edit names its original notice, not the thread whose history it summarizes."""
+    ctx = _make_context()
+    ctx.client.room_get_state.return_value = nio.RoomGetStateResponse(
+        [_CREATE, _visibility("joined"), _member(_USER, 30)],
+        ctx.room_id,
+    )
+    original = _summary_notice("$title", "Original title", ts=50)
+    revised = _summary_notice("$edit", "Revised title", ts=60)
+    edit = _raw_event(
+        event_id=revised.event_id,
+        sender=revised.sender,
+        origin_server_ts=60,
+        content={
+            "msgtype": "m.notice",
+            "body": "* Revised title",
+            "m.new_content": revised.content,
+            "m.relates_to": {"rel_type": "m.replace", "event_id": original.event_id},
+        },
+    )
+    notice = _raw_event(
+        event_id=original.event_id,
+        sender=original.sender,
+        origin_server_ts=50,
+        content={**original.content, "m.relates_to": {"rel_type": "m.thread", "event_id": "$root"}},
+    )
+    notice["unsigned"] = {"m.relations": {"m.replace": edit}}
+    root = _raw_event(event_id="$root", origin_server_ts=root_timestamp)
+    events = {"$root": root, "$title": notice, "$edit": edit}
+    ctx.client.room_get_event.side_effect = lambda _, event_id: nio.RoomGetEventResponse.from_dict(events[event_id])
+    serve_conversation_reader(
+        ctx.conversation_reader,
+        [make_visible_message(event_id="$root", timestamp=root_timestamp), original],
+        room_id=ctx.room_id,
+        thread_id="$root",
+    )
+
+    api = MatrixApiTools()
+    with tool_runtime_context(ctx):
+        edited = json.loads(await api.matrix_api_read("get_event", event_id="$edit"))
+        bundled = json.loads(await api.matrix_api_read("get_event", event_id="$title"))
+
+    visible = root_timestamp >= 30
+    assert edited["found"] is visible
+    assert bundled["found"] is visible
+    if visible:
+        assert bundled["event"]["unsigned"]["m.relations"]["m.replace"] == edit
+
+
 @pytest.mark.parametrize(
     ("hits", "expected", "has_more"),
     [

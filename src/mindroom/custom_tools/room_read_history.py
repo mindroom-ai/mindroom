@@ -218,6 +218,10 @@ class RoomReadHistoryWindow:
             target = relation.get("event_id")
             if not isinstance(target, str) or not await self.allows_event(target):
                 return False
+            if _summary_content(content):
+                original = await self._read_readable_event_source(target)
+                return original is not None and await self._allows_summary(_summary_thread(original.get("content")))
+            return True
         return not _summary_content(content) or await self._allows_summary(_summary_thread(content))
 
     async def _allows_summary(
