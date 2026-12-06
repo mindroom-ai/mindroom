@@ -581,7 +581,7 @@ def test_minimal_persona_reads_its_skills_as_context_documents(tmp_path: Path) -
     documents = _minimal(build).context_documents
     read_scripted = documents["skill:scripted"]
     assert callable(read_scripted)
-    assert read_scripted().endswith("scripted body")
+    assert read_scripted().endswith("---\nname: scripted\ndescription: The scripted skill\n---\n\nscripted body\n")
     assert "skill:other" not in documents
 
 
