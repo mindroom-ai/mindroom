@@ -3929,7 +3929,8 @@ class TestMultiAgentOrchestrator:
         async def _wait_for_homeserver(*_args: object, **_kwargs: object) -> None:
             call_order.append("wait_for_homeserver")
 
-        async def _initialize() -> None:
+        async def _initialize(*, sync_mcp: bool = True) -> None:
+            assert not sync_mcp
             call_order.append("initialize")
             bot = MagicMock()
             bot.agent_name = "router"
@@ -5854,7 +5855,7 @@ async def test_shutdown_must_stop_startup_before_releasing_resources(
         homeserver_wait_started.set()
         await homeserver_available.wait()
 
-    async def initialize() -> None:
+    async def initialize(**_kwargs: object) -> None:
         # Production initialize acquires its journal and MCP manager at this seam.
         acquired_after_teardown.append(teardown_started)
         await asyncio.Event().wait()
@@ -6149,6 +6150,71 @@ async def test_failed_startup_drains_both_parallel_tasks(
             await asyncio.wait_for(startup, SETTLE_TIMEOUT_SECONDS)
 
     assert cleaned == entered.keys()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_startup", [False, True], ids=["mcp-fails", "startup-cancelled"])
+async def test_parallel_startup_waits_for_every_bot_to_finish_cancellation(
+    tmp_path: Path,
+    *,
+    cancel_startup: bool,
+) -> None:
+    """A fast bot's cancellation must not let startup leave a sibling's session cleanup running."""
+    orchestrator = _MultiAgentOrchestrator(runtime_paths=TestAgentBot._runtime_paths(tmp_path), config=Config())
+    fast_started, slow_started, discovering = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    fail_mcp, cleaning, release_cleanup, cleaned = (asyncio.Event() for _ in range(4))
+    slow_task: asyncio.Task | None = None
+
+    async def start_fast() -> None:
+        fast_started.set()
+        await asyncio.Event().wait()
+
+    async def start_slow() -> None:
+        nonlocal slow_task
+        slow_task = asyncio.current_task()
+        slow_started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleaning.set()
+            await release_cleanup.wait()
+            cleaned.set()
+
+    async def sync_mcp(_config: Config) -> None:
+        discovering.set()
+        await fail_mcp.wait()
+        msg = "MCP discovery failed"
+        raise RuntimeError(msg)
+
+    for name, start in (("fast", start_fast), ("slow", start_slow)):
+        orchestrator.fleet.add(name, _startable_bot(name, start=AsyncMock(side_effect=start)))
+
+    with patch.object(orchestrator, "_sync_mcp_manager", side_effect=sync_mcp):
+        startup = asyncio.create_task(orchestrator._sync_mcp_and_start_bots())
+        try:
+            async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+                await discovering.wait()
+                await fast_started.wait()
+                await slow_started.wait()
+                if cancel_startup:
+                    startup.cancel()
+                else:
+                    fail_mcp.set()
+                await cleaning.wait()
+            done, _ = await asyncio.wait({startup}, timeout=0.05)
+            assert not done
+            release_cleanup.set()
+            with pytest.raises(
+                asyncio.CancelledError if cancel_startup else RuntimeError,
+                match=None if cancel_startup else "MCP discovery failed",
+            ):
+                await asyncio.wait_for(startup, SETTLE_TIMEOUT_SECONDS)
+            assert cleaned.is_set()
+        finally:
+            release_cleanup.set()
+            if not startup.done() and not startup.cancelling():
+                startup.cancel()
+            await asyncio.gather(startup, *([slow_task] if slow_task is not None else []), return_exceptions=True)
 
 
 @pytest.mark.asyncio

@@ -154,7 +154,16 @@ class EntityFleet:
         results.retryable_entities.extend(sorted(blocked))
         slots = [(name, slot) for name, slot in slots if name not in blocked]
         before_start = self._hooks.before_start
-        outcomes = await asyncio.gather(*(_start_once(name, slot, before_start) for name, slot in slots))
+        tasks = [asyncio.create_task(_start_once(name, slot, before_start)) for name, slot in slots]
+        try:
+            outcomes = await asyncio.gather(*tasks)
+        except BaseException:
+            # A cancelled gather has already asked its children to cancel; do not interrupt their cleanup.
+            for task in tasks:
+                if not task.done() and not task.cancelling():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
         for (name, slot), outcome in zip(slots, outcomes, strict=True):
             slot.disabled = outcome is None
             if outcome is None:

@@ -511,13 +511,16 @@ def _imported_from_root(
         resolved_files = {}
     if dir_cache is None:
         dir_cache = {}
+    root_path = os.path.normcase(str(root))
+    # Require a path boundary, keeping the separator when root is the filesystem root.
+    root_prefix = root_path.rstrip(os.sep) + os.sep
     return {
         module_name: module
         for module_name, module in tuple(sys.modules.items())
         if module is not None
         and module_name not in loaded_before
         and not module_name.startswith(PLUGIN_MODULE_PREFIX)
-        and _module_within(module, root, resolved_files, dir_cache)
+        and _module_within(module, root_path, root_prefix, resolved_files, dir_cache)
     }
 
 
@@ -800,6 +803,7 @@ def candidate_tool_registry(
         unresolved = {plugin.path for plugin in skipped}
         plugin_tools: dict[str, tuple[str, ToolMetadata]] = {}
         unavailable: dict[str, ToolMetadata] = {}
+        # These caches assume symlinks are not retargeted during candidate validation.
         resolved_files: dict[str, str] = {}
         dir_cache: dict[str, str] = {}
         for plugin_base, plugin_entry in plugin_bases:
@@ -881,7 +885,8 @@ def _execute_candidate_plugin(
 
 def _module_within(
     module: ModuleType,
-    root: Path,
+    root_path: str,
+    root_prefix: str,
     resolved_files: dict[str, str],
     dir_cache: dict[str, str],
 ) -> bool:
@@ -897,9 +902,7 @@ def _module_within(
         if base in ("", ".", "..") or os.path.islink(candidate):  # noqa: PTH114
             candidate = os.path.realpath(module_file)
         resolved_files[module_file] = resolved = os.path.normcase(candidate)
-    # Both paths are resolved; require a path boundary and retain the separator for the filesystem root.
-    root_path = os.path.normcase(str(root))
-    return resolved == root_path or resolved.startswith(root_path.rstrip(os.sep) + os.sep)
+    return resolved == root_path or resolved.startswith(root_prefix)
 
 
 def _skipped_plugin(

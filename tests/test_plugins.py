@@ -1484,6 +1484,7 @@ def test_removing_a_package_plugin_drops_its_modules_package_names(
 ) -> None:
     """Once a config no longer loads the plugin, neither its package name nor the loader holds its modules."""
     plugin_root, config = _write_package_state_plugin(tmp_path, monkeypatch)
+    resolved_root = plugin_root.resolve()
     runtime_paths = runtime_paths_for(config)
 
     with _forgetting_modules("state_pkg"):
@@ -1495,7 +1496,8 @@ def test_removing_a_package_plugin_drops_its_modules_package_names(
         assert [
             entry
             for entry in plugin_module.MODULE_IMPORT_CACHE.values()
-            if plugins_module._module_within(entry.module, plugin_root, {}, {})
+            if (module_file := entry.module.__file__) is not None
+            and Path(module_file).resolve().is_relative_to(resolved_root)
         ] == []
 
 

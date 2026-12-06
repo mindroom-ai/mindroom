@@ -775,7 +775,7 @@ async def test_orchestrator_binds_approval_decisions_at_startup_publication(
         await _assert_approval_decisions_unbound()
         phases.append(phase)
 
-    async def initialize() -> None:
+    async def initialize(**_kwargs: object) -> None:
         orchestrator._configure_approval_store_transport()
         await check_starting("transport")
         bot = _startable_bot("code", start=AsyncMock(side_effect=partial(check_starting, "bot start")))

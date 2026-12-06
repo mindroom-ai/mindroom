@@ -325,7 +325,6 @@ class _MultiAgentOrchestrator:
     _incoming_reload_config: Config | None = field(default=None, init=False, repr=False)
     _mcp_manager: MCPServerManager | None = field(default=None, init=False)
     _config_update_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
-    _defer_startup_mcp_sync: bool = field(default=False, init=False, repr=False)
     turn_recovery: TurnJournalRecovery = field(init=False, repr=False)
     response_admission_gate: ResponseAdmissionGate = field(default_factory=ResponseAdmissionGate, init=False)
     _mcp_catalog_change_task_owner: object = field(default_factory=object, init=False, repr=False)
@@ -1082,8 +1081,8 @@ class _MultiAgentOrchestrator:
         watch = self.plugin_watch.capture(plan.new_config)
         return _StagedPlugins(prepare_plugins(plan.new_config, self.runtime_paths), watch)
 
-    async def initialize(self) -> None:
-        """Initialize all managed bots from the config startup loaded."""
+    async def initialize(self, *, sync_mcp: bool = True) -> None:
+        """Initialize all managed bots, syncing MCP unless startup will do so in parallel."""
         set_runtime_starting("Preparing agents")
         logger.info("Initializing multi-agent system...")
 
@@ -1114,7 +1113,7 @@ class _MultiAgentOrchestrator:
         self._commit_plugins(generation, config, watch)
         await self._plugin_lifespans.apply_published()
         warn_about_config_risks(config, self.runtime_paths)
-        if not self._defer_startup_mcp_sync:
+        if sync_mcp:
             await self._sync_mcp_manager(config)
         self._configure_approval_store_transport()
         for entity_name in entity_names:
@@ -1264,21 +1263,15 @@ class _MultiAgentOrchestrator:
         initializing = not self.agent_bots
         if initializing:
             phase_started = log_startup_phase_started("initialize_runtime")
-            # Direct initialize() callers still get a fully synced MCP manager on return.
-            self._defer_startup_mcp_sync = True
-            try:
-                await self.initialize()
-            finally:
-                self._defer_startup_mcp_sync = False
+            await self.initialize(sync_mcp=False)
             log_startup_phase_finished("initialize_runtime", phase_started)
 
         set_runtime_starting("Starting Matrix bot accounts")
-        phase = "sync_mcp_and_start_bots" if initializing else "start_bots"
-        phase_started = log_startup_phase_started(phase)
+        phase_started = log_startup_phase_started("start_bots")
         start_results = await (
             self._sync_mcp_and_start_bots() if initializing else self.fleet.try_start(self.fleet.names)
         )
-        log_startup_phase_finished(phase, phase_started)
+        log_startup_phase_finished("start_bots", phase_started)
 
         started_bots = start_results.started_bots
         self._log_degraded_startup(
