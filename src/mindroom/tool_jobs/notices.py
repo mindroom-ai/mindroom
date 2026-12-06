@@ -173,7 +173,7 @@ def running_job_continuation_hook(entity_name: str) -> ContinueAfterTextHook:
         jobs = await runtime.waitable_running_jobs(key, context.execution_identity, reply_id=reply_id)
         if follow_up:
             jobs = await unheld_jobs(jobs, span.runtime.store.replies, current_reply_id=span.reply_id)
-        # A new wait misses blockers already present when it starts. Let the normal follow-up deliver them instead.
+        # A wait only delivers its own blockers; nudging could still postpone a visible sibling's blocker.
         if not jobs or any(job_visible_to_current_follow_up(job) for job in await runtime.active_blocker_jobs(key)):
             return PassText()
         # Even messages that the queue policy lets wait should take precedence over this optional continuation.

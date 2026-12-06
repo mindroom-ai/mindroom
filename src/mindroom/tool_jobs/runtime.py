@@ -29,7 +29,6 @@ from mindroom.delegation.parent_updates import (
     can_wake_for_blocker,
     grant_parent_attachments,
     has_unseen_blocker,
-    latest_blocker_seq,
     mark_blocker_woke,
     mark_delivered,
     parse_parent_channel,
@@ -1824,7 +1823,8 @@ class ToolJobRuntime:
         ``approval_timeout`` bounds how long the wait lasts once the job awaits approval, from when this wait sees it
         ask, however long the job ran before; ``work_timeout`` bounds the time the job spends not awaiting approval
         during this wait; ``timeout`` bounds it all. ``while_waiting_on`` returns early if the live reason for an
-        ongoing human wait does not match the supplied reason.
+        ongoing human wait does not match the supplied reason. An unread blocker releases the wait even if the
+        child sent it before this call started.
         """
         timeout = validate_wait_seconds(timeout, argument="wait_timeout")
         started = asyncio.get_running_loop().time()
@@ -1832,15 +1832,12 @@ class ToolJobRuntime:
         approval_deadline: float | None = None
         work = None if work_timeout is None else _WorkAllowance(work_timeout, started)
         retained = False
-        already_claimed = claim is not None
         async with self._lock:
             entry, readable = await self._waited_entry(job_id, owner, depth)
             job_id = entry.job.job_id
             claim = self._claim_waited_entry(entry, readable=readable, claim=claim)
             if claim is None:
                 return await self._unclaimed_wait(entry, readable=readable)
-            # A starting call owns its claim before entering this loop, so a blocker in that gap also releases it.
-            start_blocker_seq = 0 if already_claimed else latest_blocker_seq(parent_channel(entry.job))
         # A newer human message in the waiting reply's own conversation releases the wait unless the mid-turn judge
         # lets it wait; the job runs on.
         human = current_pending_human_messages()
@@ -1861,7 +1858,7 @@ class ToolJobRuntime:
                         retained = claim is not None
                         return _JobWait(snapshot, claim)
                     state = parent_channel(entry.job)
-                    if has_unseen_blocker(state, after_seq=start_blocker_seq):
+                    if has_unseen_blocker(state):
                         snapshot = await self._snapshot(entry)
                         await self._publish(entry, entry.job, parent_channel=mark_delivered(state, state.next_seq - 1))
                         return _JobWait(snapshot)

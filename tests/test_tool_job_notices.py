@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Never
@@ -297,12 +298,15 @@ async def test_prose_gets_one_chance_to_wait_for_its_background_job(
 
 
 @pytest.mark.asyncio
-async def test_blocker_during_final_prose_leaves_the_reply_free_to_end(
+@pytest.mark.parametrize("during_nudge", [False, True], ids=["during-prose", "during-nudge"])
+async def test_late_blocker_does_not_get_stuck_behind_a_nudge(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     nudge_runtime: ProcessRuntime,
+    *,
+    during_nudge: bool,
 ) -> None:
-    """A late blocker should still be able to wake the parent, not get stuck behind a wait."""
+    """Let a pending blocker wake the parent, or return it from a wait when it arrives after the nudge."""
 
     async def send_blocker() -> None:
         update = await nudge_runtime.record_parent_update(
@@ -315,7 +319,11 @@ async def test_blocker_during_final_prose_leaves_the_reply_free_to_end(
         assert update is not None
 
     prose = answer("Still working.")
-    turns = [[*prose[:-1], Await(send_blocker), prose[-1]], answer("Unexpected continuation.")]
+    if during_nudge:
+        wait = calls(tool_call("job", "read", action="wait", job_id="running"))
+        turns = [prose, [Await(send_blocker), *wait], answer("Where should the report go?")]
+    else:
+        turns = [[*prose[:-1], Await(send_blocker), prose[-1]], answer("Unexpected continuation.")]
     reply = _reply(tmp_path, monkeypatch, turns, tools=(), background_jobs=True)
     async with _nudge_span(reply, nudge_runtime) as span:
         await start_job(
@@ -329,11 +337,26 @@ async def test_blocker_during_final_prose_leaves_the_reply_free_to_end(
             operation=_stay_running,
             reply_id=span.reply_id,
         )
-        await _stream(reply)
-    assert len(reply.model.requests) == 1
-    assert _stored(reply).content == "Still working."
+        if not during_nudge:
+            # Waiting on this sibling would still hide the child's blocker until another request or the reply ends.
+            await _seed_running_job(nudge_runtime, reply.identity, span.reply_id, job_id="sibling")
+        async with asyncio.timeout(5):
+            await _stream(reply)
     key = ConversationKey("assistant", ROOM_ID, THREAD_ID, REQUESTER_ID, silent=False)
-    assert key in nudge_runtime.blocker_follow_up_candidate_keys()
+    record = _stored(reply)
+    if during_nudge:
+        assert len(reply.model.requests) == 3
+        [result] = _tool_results(record)
+        handle = json.loads(result)
+        assert handle["status"] == "running"
+        assert [update["message"] for update in handle["parent_updates"]] == ["Need the report destination."]
+        assert record.content == "Still working.\n\nWhere should the report go?"
+        assert not await nudge_runtime.active_blocker_jobs(key)
+        assert key not in nudge_runtime.blocker_follow_up_candidate_keys()
+    else:
+        assert len(reply.model.requests) == 1
+        assert record.content == "Still working."
+        assert key in nudge_runtime.blocker_follow_up_candidate_keys()
 
 
 @pytest.mark.asyncio
