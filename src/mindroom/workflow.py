@@ -594,17 +594,16 @@ def _parallel_calls(
         if not callable(fns):
             raise WorkflowError(not_functions)
         calls = [fns, *extra]
+    elif callable(fns):
+        calls = [fns]
     elif isinstance(fns, (str, bytes, bytearray)):
         raise WorkflowError(not_functions)
     else:
         try:
-            iterator = iter(cast("Iterable[Callable[[], object]]", fns))
+            iterator = iter(fns)
         except TypeError:
-            if not callable(fns):
-                raise WorkflowError(not_functions) from None
-            calls = [fns]
-        else:
-            calls = list(iterator)
+            raise WorkflowError(not_functions) from None
+        calls = list(iterator)
     if not all(callable(call) for call in calls):
         raise WorkflowError(not_functions)
     return calls
@@ -900,8 +899,8 @@ def tool(
     if mode == "inline":
         return _inline_backend().tool(toolkit, function, arguments)
     if function is None:
-        kit, dot, fn = toolkit.partition(".")
-        if not (dot and kit and fn and "." not in fn):
+        kit, dot, fn = toolkit.rpartition(".")
+        if not (dot and kit and fn):
             msg = 'tool() requires "toolkit.function" or separate toolkit and function arguments outside inline Python'
             raise TypeError(msg)
         toolkit, function = kit, fn

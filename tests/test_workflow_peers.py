@@ -1103,7 +1103,7 @@ async def test_blind_authoring_harness_smoke_without_live_models(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The harness gives authors the workflow help and checks their scripts for peer exchange."""
+    """The harness gives authors the tool description and workflow help, then checks for peer exchange."""
     slot_dir = tmp_path / "slot-9"
     storage_dir = slot_dir / "storage"
     (storage_dir / "agents" / "helper" / "workspace").mkdir(parents=True)
@@ -1139,6 +1139,7 @@ agents:
     )
 
     config, runtime_paths, guide = await blind_authoring._load_authoring_guide(deployment)
+    assert "MindRoom calls main(args)." in guide
     assert "send(to, text)" in guide
     assert "read_peer_messages" in guide
     assert "Models: default." in guide

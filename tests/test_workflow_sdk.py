@@ -204,12 +204,14 @@ def test_dotted_tool_calls_match_split_calls(
         monkeypatch.setattr(sdk, "MindRoomTools", lambda **_: SimpleNamespace(call=receive))
     sdk.tool("files.read", path="a.txt")
     sdk.tool("files", "read", path="a.txt")
-    for malformed in ("files", "files.", ".read", "files.read.extra"):
+    sdk.tool("acme.tools.read", path="a.txt")
+    for malformed in ("files", "files.", ".read"):
         with pytest.raises(TypeError, match="outside inline Python"):
             sdk.tool(malformed)
     if not background:
         calls = [node["args"] for node in gateway.nodes]
-    assert calls == [{"toolkit": "files", "function": "read", "arguments": {"path": "a.txt"}}] * 2
+    assert calls[:2] == [{"toolkit": "files", "function": "read", "arguments": {"path": "a.txt"}}] * 2
+    assert calls[2:] == [{"toolkit": "acme.tools", "function": "read", "arguments": {"path": "a.txt"}}]
 
 
 def test_inline_shell_ignores_display_label(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -980,8 +982,13 @@ def test_parallel_accepts_one_callable_or_several(
     def two() -> int:
         return 2
 
+    class CallableIterable:
+        __call__ = staticmethod(one)
+        __iter__ = staticmethod(lambda: iter((two,)))
+
     assert sdk.parallel(one, two) == sdk.parallel([one, two]) == [1, 2]
     assert sdk.parallel(one) == [1]
+    assert sdk.parallel(CallableIterable()) == [1]
     for invalid in ("ab", b"ab", [one, 2]):
         with pytest.raises(sdk.WorkflowError, match=r"parallel\(\) takes"):
             sdk.parallel(invalid)
