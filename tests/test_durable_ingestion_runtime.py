@@ -679,10 +679,22 @@ async def test_invite_authorization_is_rechecked_after_membership_waits(
     reached = asyncio.Event()
     release = asyncio.Event()
 
-    async def change(room_id: str, target: str, *, is_authorized: Callable[[], bool] | None = None) -> bool:
+    async def change(
+        room_id: str,
+        target: str,
+        *,
+        is_authorized: Callable[[], bool] | None = None,
+        on_http_error: Callable[[HttpError], None] | None = None,
+    ) -> bool:
         if wait_at == "lock":
             reached.set()
-        return await AgentBot.change_local_membership(bot, room_id, target, is_authorized=is_authorized)
+        return await AgentBot.change_local_membership(
+            bot,
+            room_id,
+            target,
+            is_authorized=is_authorized,
+            on_http_error=on_http_error,
+        )
 
     bot._room_lifecycle.deps = replace(bot._room_lifecycle.deps, change_membership=change)
     async with _owned_session(bot) as session:

@@ -54,6 +54,7 @@ import pytest_asyncio
 import structlog
 import yaml
 from aioresponses import aioresponses
+from nio.durable.transport import HttpError
 from openai import AsyncOpenAI, OpenAI
 from structlog.testing import ReturnLoggerFactory
 from structlog.typing import BindableLogger, Context, Processor, WrappedLogger
@@ -2441,6 +2442,7 @@ def install_runtime_journal_support(bot: RuntimeBot) -> RuntimeBot:
         target_membership: str,
         *,
         is_authorized: Callable[[], bool] | None = None,
+        on_http_error: Callable[[HttpError], None] | None = None,  # noqa: ARG001 - fake only returns an outcome
     ) -> bool:
         client = bot.client
         if client is None:

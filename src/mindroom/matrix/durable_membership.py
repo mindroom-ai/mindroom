@@ -52,6 +52,25 @@ async def _try_change_membership(
     return applied, None
 
 
+def _report_http_failure(
+    account_id: str,
+    room_id: str,
+    target_membership: str,
+    error: HttpError,
+    on_http_error: Callable[[HttpError], None] | None,
+) -> None:
+    logger.warning(
+        "matrix_membership_change_failed",
+        account_id=account_id,
+        room_id=room_id,
+        target_membership=target_membership,
+        http_status=error.status,
+        errcode=error.errcode,
+    )
+    if on_http_error is not None:
+        on_http_error(error)
+
+
 async def change_local_membership(
     session: DurableSync,
     *,
@@ -62,6 +81,7 @@ async def change_local_membership(
     admission_progress: asyncio.Event,
     subscribe_awaited_rooms: Callable[[], Awaitable[None]],
     is_authorized: Callable[[], bool] | None = None,
+    on_http_error: Callable[[HttpError], None] | None = None,
 ) -> bool:
     """Wait for retained source work and retry commands whose position changed.
 
@@ -79,6 +99,8 @@ async def change_local_membership(
     ``subscribe_awaited_rooms``: a Sliding source reports a room only through
     its room list or a subscription, and the room a join resets, or one whose
     join a restart left unobserved, may be in neither.
+
+    ``on_http_error`` receives only the HTTP error that settles the command as failed.
     """
     _require_command(room_id, target_membership)
     while True:
@@ -116,13 +138,7 @@ async def change_local_membership(
         # failure at the same settled position remains a failure for the caller.
         if await read_position(room_id) == admitted and await session.next_batch() is None:
             if http_error is not None:
-                logger.warning(
-                    "matrix_membership_change_failed",
-                    room_id=room_id,
-                    target_membership=target_membership,
-                    http_status=http_error.status,
-                    errcode=http_error.errcode,
-                )
+                _report_http_failure(account_id, room_id, target_membership, http_error, on_http_error)
             return False
     if target_membership == "leave":
         return True

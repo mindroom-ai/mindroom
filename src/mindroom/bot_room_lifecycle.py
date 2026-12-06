@@ -51,6 +51,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     import structlog
+    from nio.durable.transport import HttpError
 
     from mindroom.bot import AgentBot
     from mindroom.config.main import Config
@@ -92,6 +93,7 @@ class _ChangeRoomMembership(Protocol):
         target_membership: str,
         *,
         is_authorized: Callable[[], bool] | None = None,
+        on_http_error: Callable[[HttpError], None] | None = None,
     ) -> Awaitable[bool]:
         """Join or leave through the owned ingestion gateway."""
         ...
@@ -231,10 +233,12 @@ class BotRoomLifecycle:
     async def _join_room_with_decrypt_notice_fence(
         self,
         room_id: str,
+        *,
+        on_http_error: Callable[[HttpError], None] | None = None,
     ) -> bool:
         """Fence decrypt callbacks before a live join can race its first sync."""
         await self._add_join_decrypt_notice_fence(room_id)
-        return await self.deps.change_membership(room_id, "join")
+        return await self.deps.change_membership(room_id, "join", on_http_error=on_http_error)
 
     async def _add_join_decrypt_notice_fence(self, room_id: str) -> None:
         """Persist the decrypt-notice fence required before one Matrix join."""
@@ -436,10 +440,10 @@ class BotRoomLifecycle:
         client = self._client()
         joined_rooms = await get_joined_rooms(client)
         current_rooms = set(joined_rooms or ())
-        desired_rooms = set(self.deps.get_configured_rooms())
-        desired_rooms.update(self.deps.get_retained_room_ids())
-        if self._should_accept_invite():
-            desired_rooms.update(invited_rooms)
+        configured_and_retained = set(self.deps.get_configured_rooms()) | self.deps.get_retained_room_ids()
+        desired_rooms = (
+            configured_and_retained | invited_rooms if self._should_accept_invite() else configured_and_retained
+        )
         # A room saved for an account that accepts no invite is never joined; one it is in is restored as joined.
         for room_id in sorted(invited_rooms & current_rooms - desired_rooms):
             await self.deps.publish_server_state(room_id)
@@ -452,11 +456,18 @@ class BotRoomLifecycle:
                 if not await self.deps.change_membership(room_id, "join"):
                     self._logger().warning("Failed to reconcile joined room", room_id=room_id)
                     continue
-            elif await self._join_room_with_decrypt_notice_fence(room_id):
-                self._logger().info("Joined room", room_id=room_id)
             else:
-                self._logger().warning("Failed to join room", room_id=room_id)
-                continue
+                http_errors: list[HttpError] = []
+                if not await self._join_room_with_decrypt_notice_fence(room_id, on_http_error=http_errors.append):
+                    if not (
+                        room_id in invited_rooms
+                        and room_id not in configured_and_retained
+                        and http_errors
+                        and await self._forget_unreachable_invited_room(room_id, http_errors[0])
+                    ):
+                        self._logger().warning("Failed to join room", room_id=room_id)
+                    continue
+                self._logger().info("Joined room", room_id=room_id)
             await self._room_joined(room_id)
             await self.deps.on_configured_room_joined(room_id)
         # Membership of a contact room with another deployment's agent can change while no live event reaches it.
@@ -466,6 +477,38 @@ class BotRoomLifecycle:
             self.deps.agent_name,
             self.deps.get_agent_bot,
         )
+
+    async def _forget_unreachable_invited_room(self, room_id: str, error: HttpError) -> bool:
+        """Remove a stale saved room, without dropping its pending invite or racing a new join."""
+        if (error.status, error.errcode) not in {(403, "M_FORBIDDEN"), (404, "M_NOT_FOUND")}:
+            return False
+        # Serialize persistence and fence cleanup with invite/listed joins, but never wait for one in progress.
+        lock = self._lock_for_room(self._invite_join_locks, room_id)
+        try:
+            async with asyncio.timeout(0):
+                await lock.acquire()
+        except TimeoutError:
+            return False
+        try:
+            if (
+                room_id in self._pending_room_invites
+                or room_id in self._client().invited_rooms
+                or self._client_has_joined_room(room_id)
+            ):
+                return False
+            if self._should_persist_invited_rooms():
+                await asyncio.to_thread(forget_invited_room, self._invited_rooms_file_path(), room_id)
+            self._welcomed_room_ids.discard(room_id)
+            await self._clear_join_decrypt_notice_fence(room_id)
+        finally:
+            lock.release()
+        self._logger().info(
+            "Forgot unreachable invited room",
+            room_id=room_id,
+            http_status=error.status,
+            errcode=error.errcode,
+        )
+        return True
 
     async def leave_unconfigured_rooms(self) -> None:
         """Leave any rooms this bot is no longer configured for.
