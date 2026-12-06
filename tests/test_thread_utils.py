@@ -12,6 +12,7 @@ from mindroom.config.main import Config
 from mindroom.config.matrix import MindRoomUserConfig
 from mindroom.constants import (
     NON_TURN_META_NOTICE_CONTENT_KEYS,
+    ROUTER_AGENT_NAME,
     SOURCE_KIND_KEY,
     TEAM_MEMBERS_CONTENT_KEY,
     THREAD_SUMMARY_CONTENT_KEY,
@@ -35,9 +36,12 @@ from tests.conftest import (
     runtime_paths_for,
     test_runtime_paths,
 )
+from tests.identity_helpers import entity_ids
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    from pytest_mock import MockerFixture
 
     from mindroom.entity_resolution import EntityIdentityRegistry
 
@@ -138,6 +142,91 @@ def test_internal_account_excludes_persisted_and_configured_identity(config: Con
         [make_visible_message(sender=sender)],
         config,
         runtime_paths_for(config),
+        current_sender_id="@alice:localhost",
+    )
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        {"body": "/model fast"},
+        {"body": "!help"},
+        {"body": "/compact"},
+        {"body": "!unknown_cmd"},
+        {"body": "@helper /model fast", "m.mentions": {"user_ids": ["@mindroom_helper:localhost"]}},
+        {"body": "🎤 /help", "msgtype": "m.emote"},
+        {"body": "/goal"},
+        {"body": "!goal"},
+        {"body": "/model fast", SOURCE_KIND_KEY: "schedule"},
+    ],
+)
+def test_command_only_sender_does_not_make_a_thread_multi_human(config: Config, content: dict[str, object]) -> None:
+    """Commands, including bare goal usage and commands with forged provenance, are not conversation."""
+    history = [make_visible_message(sender="@bob:localhost", content=content)]
+
+    assert not has_multiple_non_agent_users_in_thread(
+        history,
+        config,
+        runtime_paths_for(config),
+        current_sender_id="@alice:localhost",
+    )
+
+
+@pytest.mark.parametrize("follow_up", ["The handbook is up to date.", "/goal investigate issue"])
+def test_command_sender_counts_once_they_contribute_to_conversation(
+    config: Config,
+    mocker: MockerFixture,
+    follow_up: str,
+) -> None:
+    """Skipping commands does not discard later conversation or reclassify the sender."""
+    classify = mocker.spy(mindroom.thread_utils, "is_human_requester_id")
+    resolve_alias = mocker.spy(mindroom.thread_utils, "resolve_human_requester_alias")
+    history = [
+        make_visible_message(sender="@bridge_bob:localhost", body=body) for body in ("/model fast", "!help", follow_up)
+    ]
+
+    assert has_multiple_non_agent_users_in_thread(
+        history,
+        config,
+        runtime_paths_for(config),
+        current_sender_id="@alice:localhost",
+    )
+    assert [call.args[0] for call in classify.call_args_list] == ["@alice:localhost", "@bridge_bob:localhost"]
+    assert [call.args[0] for call in resolve_alias.call_args_list] == ["@alice:localhost", "@bridge_bob:localhost"]
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        {"body": "/help.png", "msgtype": "m.image"},
+        {"body": "/help", "msgtype": "m.image"},
+        {"body": "/help", "msgtype": "m.notice"},
+        {"body": "/unknown_cmd"},
+    ],
+)
+def test_messages_ingress_does_not_parse_as_commands_count_as_conversation(
+    config: Config,
+    content: dict[str, object],
+) -> None:
+    """Media, notices, and unknown slash text count even when they look like commands."""
+    assert has_multiple_non_agent_users_in_thread(
+        [make_visible_message(sender="@bob:localhost", content=content)],
+        config,
+        runtime_paths_for(config),
+        current_sender_id="@alice:localhost",
+    )
+
+
+def test_message_aimed_only_at_the_owner_counts_as_conversation(config: Config) -> None:
+    """Command text addressed only to the owner is not a command for the agents."""
+    paths = runtime_paths_for(config)
+    owner = entity_ids(config, paths)[ROUTER_AGENT_NAME].full_id
+    content = {"body": "/model fast", "m.mentions": {"user_ids": [owner]}}
+
+    assert has_multiple_non_agent_users_in_thread(
+        [make_visible_message(sender="@bob:localhost", content=content)],
+        config,
+        paths,
         current_sender_id="@alice:localhost",
     )
 

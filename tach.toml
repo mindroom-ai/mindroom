@@ -7119,7 +7119,6 @@ depends_on = [
     "mindroom.commands.desktop_commands",
     "mindroom.commands.parsing",
     "mindroom.dispatch_handoff",
-    "mindroom.matrix.visible_body",
     "mindroom.constants",
     "mindroom.contacts.turns",
     "mindroom.entity_resolution",
@@ -7885,7 +7884,6 @@ depends_on = [
     "mindroom.constants",
 ]
 visibility = [
-    "mindroom.ingress_validation",
     "mindroom.dispatch_handoff",
     "mindroom.approval.inbound",
     "mindroom.custom_tools.matrix_user_reads",
@@ -20155,6 +20153,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.thread_utils"
 depends_on = [
+    "mindroom.commands.parsing",
     "mindroom.contacts.turns",
     "mindroom.dispatch_source",
     "mindroom.authorization",

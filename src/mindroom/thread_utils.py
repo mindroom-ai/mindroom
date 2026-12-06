@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from functools import cache
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from mindroom import authorization
+from mindroom.commands.parsing import command_input, command_parser, goal_has_task
 from mindroom.constants import (
     COPIED_MENTIONS_KEY,
     EXACT_MENTIONS_KEY,
@@ -43,8 +45,8 @@ __all__ = [
     "AgentResponseDecision",
     "RoomMentionAnalysis",
     "analyze_message_mentions",
+    "command_mention_names",
     "decide_agent_response",
-    "explicit_mentioned_user_ids",
     "explicit_team_request_members",
     "get_agents_in_thread",
     "get_last_thread_responder",
@@ -155,14 +157,14 @@ def _listed_or_found_user_ids(
     content marks it exact. Otherwise, when that field is absent or empty, falls
     back to Matrix HTML pills and finally raw visible-body mention tokens.
     """
-    explicit = explicit_mentioned_user_ids(content)
+    explicit = _explicit_mentioned_user_ids(content)
     if explicit is not None:
         return explicit
     body = content.get("body")
     return resolve_mentioned_user_ids_from_text(body, config, runtime_paths) if isinstance(body, str) else []
 
 
-def explicit_mentioned_user_ids(content: Mapping[str, object]) -> list[str] | None:
+def _explicit_mentioned_user_ids(content: Mapping[str, object]) -> list[str] | None:
     """Read Matrix mention metadata or HTML pills from visible content, never from plain text."""
     mentions = content.get("m.mentions")
     raw_user_ids = cast("dict[str, object]", mentions).get("user_ids") if isinstance(mentions, dict) else None
@@ -173,6 +175,23 @@ def explicit_mentioned_user_ids(content: Mapping[str, object]) -> list[str] | No
     if isinstance(formatted_body, str) and (pills := _MATRIX_PILL_RE.findall(formatted_body)):
         return pills[:_MAX_MENTIONED_USER_IDS]
     return None
+
+
+def command_mention_names(
+    content: Mapping[str, object],
+    config: Config,
+    runtime_paths: RuntimePaths,
+) -> tuple[str, ...]:
+    """Return the names and Matrix IDs of agents and teams a message's pills can use to aim a command."""
+    if not (user_ids := _explicit_mentioned_user_ids(visible_content_from_content(content))):
+        return ()
+    registry = entity_identity_registry(config, runtime_paths)
+    return tuple(
+        name
+        for user_id in user_ids
+        if (entity := registry.current_entity_name_for_user_id(user_id, include_router=False)) is not None
+        for name in (config.entity_display_name(entity), entity, user_id[1:], user_id[1:].partition(":")[0])
+    )
 
 
 def _split_room_mentioned_agents(
@@ -431,6 +450,20 @@ def _agents_from_user_ids(user_ids: Iterable[str], registry: EntityIdentityRegis
     return agents
 
 
+def _is_command_message(msg: ResolvedVisibleMessage, config: Config, runtime_paths: RuntimePaths) -> bool:
+    visible = visible_content_from_content(msg.content)
+    if visible.get("msgtype") not in (None, "m.text", "m.emote"):
+        return False
+    visible_body = visible.get("body")
+    body = visible_body if isinstance(visible_body, str) else msg.body
+    mention_names = command_mention_names(msg.content, config, runtime_paths)
+    is_command = (
+        command_parser.parse(body, mention_names) is not None
+        or goal_has_task(command_input(body, mention_names)) is False
+    )
+    return is_command and not mentions_owner_alone(msg.content, config, runtime_paths)
+
+
 def has_multiple_non_agent_users_in_thread(
     thread_history: Sequence[ResolvedVisibleMessage],
     config: Config,
@@ -439,23 +472,34 @@ def has_multiple_non_agent_users_in_thread(
     current_sender_id: str | None = None,
     room_id: str | None = None,
 ) -> bool:
-    """Return True when more than one non-agent user has posted in the thread.
+    """Return True when more than one human has contributed to the conversation in the thread.
 
     Senders that are MindRoom agents or listed in ``config.bot_accounts`` are
     excluded from the count. Human bridge aliases count as their canonical
     identity, without changing the original message sender. Cross-room fork
     prefix messages (whose ``room_id`` differs from ``room_id``) are ignored so
-    destination-local participation governs routing.
+    destination-local participation governs routing. MindRoom commands and
+    bare ``/goal`` usage do not count as conversational participation.
     Each distinct sender is classified once: long threads repeat a few
     senders, and classifying one is far costlier than reading a message.
     """
-    non_agent_senders: set[str] = set()
-    local_senders = (msg.sender for msg in _local_thread_history(thread_history, room_id))
-    for sender in dict.fromkeys((current_sender_id, *local_senders)):
+
+    @cache
+    def canonical_human_id(sender: str) -> str | None:
         if sender and is_human_requester_id(sender, config, runtime_paths):
-            non_agent_senders.add(resolve_human_requester_alias(sender, config, runtime_paths))
-            if len(non_agent_senders) > 1:
-                return True
+            return resolve_human_requester_alias(sender, config, runtime_paths)
+        return None
+
+    non_agent_senders: set[str] = set()
+    if current_sender_id is not None and (current_human := canonical_human_id(current_sender_id)) is not None:
+        non_agent_senders.add(current_human)
+    for msg in _local_thread_history(thread_history, room_id):
+        canonical_id = canonical_human_id(msg.sender)
+        if canonical_id is None or canonical_id in non_agent_senders or _is_command_message(msg, config, runtime_paths):
+            continue
+        non_agent_senders.add(canonical_id)
+        if len(non_agent_senders) > 1:
+            return True
     return False
 
 

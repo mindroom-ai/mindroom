@@ -307,7 +307,9 @@ async def test_a_goal_notice_replays_to_the_model_but_not_as_conversation_text()
 
     public_record = replace(record, messages=messages)
     assert [item.unredacted for item in utterances(public_record, agent_work=True)] == [_GOAL, "Checking."]
-    assert _external_decision_messages(messages) == (
+    projected, compacted_without_assistant_reply = _external_decision_messages(messages)
+    assert not compacted_without_assistant_reply
+    assert projected == (
         JudgmentMessage("user", _GOAL),
         JudgmentMessage("assistant", "Checking."),
     )
