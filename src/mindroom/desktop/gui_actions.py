@@ -238,9 +238,9 @@ async def execute_batch_step(
 ) -> None:
     """Run one pre-validated batch step: semantic action, fallback input, wait_for, or bounded wait."""
     if step_action == "wait":
-        if is_interrupted is not None and is_interrupted():
-            raise UserInterruptedError(input_sent=False)
+        _raise_if_interrupted(is_interrupted)
         await sleep(cast("int", step_parameters["ms"]) / 1000)
+        _raise_if_interrupted(is_interrupted)
         return
     if step_action == "wait_for":
         await _execute_batch_wait_for(
