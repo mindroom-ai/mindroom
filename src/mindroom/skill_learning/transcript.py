@@ -23,7 +23,7 @@ from mindroom.redaction import redact_sensitive_text
 from mindroom.turn_origin import TurnIntent
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Sequence
+    from collections.abc import Callable, Sequence
 
     from mindroom.config.main import Config
     from mindroom.history.conversation_text import Utterance
@@ -89,14 +89,20 @@ def run_called_skill_manage(run: RunRecord | None) -> bool:
     )
 
 
-def _human_messages(run: RunRecord, parts: Sequence[Utterance], managed_senders: Collection[str]) -> list[str]:
+def _human_messages(
+    run: RunRecord,
+    parts: Sequence[Utterance],
+    is_human_sender: Callable[[str], bool] | None,
+) -> list[str]:
     intent = (run.metadata or {}).get(TURN_INTENT_RUN_METADATA_KEY)
     if intent not in (None, TurnIntent.USER_MESSAGE, TurnIntent.ROUTER_HANDOFF):
         return []
     return [
         part.unredacted
         for part in parts
-        if part.kind == "said" and part.sender not in managed_senders and not _AUTOMATED.search(part.unredacted)
+        if part.kind == "said"
+        and (part.sender is None or is_human_sender is None or is_human_sender(part.sender))
+        and not _AUTOMATED.search(part.unredacted)
     ]
 
 
@@ -183,10 +189,19 @@ def _turn_evidence(parts: Sequence[Utterance], humans: Sequence[str]) -> P3Evide
     )
 
 
-def turn_p3_evidence(run: RunRecord, *, managed_senders: Collection[str] = ()) -> P3Evidence:
-    """Evaluate one completed run without reading the rest of the conversation."""
+def turn_p3_evidence(
+    run: RunRecord,
+    *,
+    previous: RunRecord | None = None,
+    is_human_sender: Callable[[str], bool] | None = None,
+) -> P3Evidence:
+    """Evaluate a completed run and check its predecessor for a possible retry."""
     parts = utterances(run, agent_work=True)
-    return _turn_evidence(parts, _human_messages(run, parts, managed_senders))
+    humans = _human_messages(run, parts, is_human_sender)
+    evidence = _turn_evidence(parts, humans)
+    if not evidence.retry_candidate:
+        evidence.retry_candidate = _retried(previous, run, humans, is_human_sender)
+    return evidence
 
 
 def _repeated_tool(failed: RunRecord, following: RunRecord) -> bool:
@@ -197,21 +212,35 @@ def _repeated_tool(failed: RunRecord, following: RunRecord) -> bool:
     )
 
 
-def p3_signals(runs: Sequence[RunRecord], *, managed_senders: Collection[str] = ()) -> tuple[str, ...]:
+def _retried(
+    previous: RunRecord | None,
+    run: RunRecord,
+    humans: Sequence[str],
+    is_human_sender: Callable[[str], bool] | None,
+) -> bool:
+    if previous is None or not _interrupted(previous):
+        return False
+    earlier = _human_messages(previous, utterances(previous, agent_work=True), is_human_sender)
+    return bool(set(earlier).intersection(humans)) or _repeated_tool(previous, run)
+
+
+def p3_signals(
+    runs: Sequence[RunRecord],
+    *,
+    is_human_sender: Callable[[str], bool] | None = None,
+) -> tuple[str, ...]:
     """Find real friction, human correction, and an error after a successful skill load without a model call."""
     evidence = P3Evidence()
     interrupted: RunRecord | None = None
-    earlier: set[str] = set()
     retried = False
     for run in runs:
         parts = utterances(run, agent_work=True)
-        humans = _human_messages(run, parts, managed_senders)
+        humans = _human_messages(run, parts, is_human_sender)
         turn = _turn_evidence(parts, humans)
         if interrupted is not None and not retried:
-            retried = turn.retry_candidate or bool(earlier.intersection(humans)) or _repeated_tool(interrupted, run)
+            retried = turn.retry_candidate or _retried(interrupted, run, humans, is_human_sender)
         evidence.merge(turn)
         interrupted = run if _interrupted(run) else None
-        earlier = set(humans) if interrupted is not None else set()
     return evidence.signals(retried=retried)
 
 
@@ -231,7 +260,7 @@ def build_session_digest(
     *,
     summary: str | None = None,
     max_chars: int = 12_000,
-    managed_senders: Collection[str] = (),
+    is_human_sender: Callable[[str], bool] | None = None,
 ) -> str:
     """Render evidence, reserving space for corrections, tool failures and possible recovery, and outcomes."""
     humans: list[tuple[bool, str]] = []
@@ -242,7 +271,7 @@ def build_session_digest(
         parts = utterances(run, agent_work=True)
         humans.extend(
             (bool(_CUE.search(text)), f"- Turn {index}: {_preview(text, 850)}")
-            for text in _human_messages(run, parts, managed_senders)
+            for text in _human_messages(run, parts, is_human_sender)
         )
         tools = _tool_results(parts)
         loaded.update(name for tool in tools if (name := _loaded_skill(tool)))

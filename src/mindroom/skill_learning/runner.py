@@ -17,15 +17,14 @@ from typing import TYPE_CHECKING, Protocol
 
 from mindroom.background_tasks import create_background_task, run_blocking_until_complete
 from mindroom.constants import SKILL_REVIEW_NOTICE_CONTENT_KEY, SKIP_MENTIONS_KEY
-from mindroom.entity_resolution import prepared_entity_names_by_user_id
+from mindroom.entity_resolution import persisted_bot_user_ids
 from mindroom.history.run_visibility import is_model_history_visible_run
 from mindroom.llm.request_context import bind_llm_request_log_context
-from mindroom.llm.runs import RunRecord
 from mindroom.logging_config import bound_log_context, get_logger
 from mindroom.matrix.client_delivery import send_message_result
 from mindroom.matrix.message_builder import build_message_content
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
-from mindroom.requester_identity import mindroom_user_id
+from mindroom.requester_identity import is_human_requester_id
 from mindroom.runtime_resolution import resolve_agent_execution, resolve_agent_storage
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.skill_learning.library import archive_unused_skills
@@ -49,6 +48,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.llm.runs import RunRecord
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 __all__ = ["SkillReviewRunner"]
@@ -84,23 +84,10 @@ class _ReviewScope:
         return f"{self.agent}:{worker}{self.session}"
 
 
-def _managed_senders(config: Config, runtime_paths: RuntimePaths) -> frozenset[str]:
-    ids = frozenset(prepared_entity_names_by_user_id(config, runtime_paths))
-    internal_user = mindroom_user_id(config, runtime_paths)
-    return ids if internal_user is None else ids | {internal_user}
-
-
-def _load_run(config: Config, runtime_paths: RuntimePaths, scope: _ReviewScope, run_id: str) -> RunRecord | None:
+def _load_turn_runs(config: Config, runtime_paths: RuntimePaths, scope: _ReviewScope, run_id: str) -> list[RunRecord]:
     storage = create_session_storage(scope.agent, config, runtime_paths, execution_identity=scope.identity)
-    run = storage.get_run(run_id)
-    if (
-        isinstance(run, RunRecord)
-        and run.agent_id == scope.agent
-        and run.session_id == scope.session
-        and is_model_history_visible_run(run)
-    ):
-        return run
-    return None
+    runs = storage.agent_run_with_predecessor(scope.session, scope.agent, run_id)
+    return runs if runs and is_model_history_visible_run(runs[0]) else []
 
 
 def _qualified_transcript(
@@ -109,7 +96,7 @@ def _qualified_transcript(
     scope: _ReviewScope,
     after_run_id: str | None,
     through_run_id: str,
-    managed_senders: Collection[str],
+    is_human_sender: Callable[[str], bool],
 ) -> str | None:
     storage = create_session_storage(scope.agent, config, runtime_paths, execution_identity=scope.identity)
     session = storage.load_session(scope.session)
@@ -118,10 +105,10 @@ def _qualified_transcript(
     runs = unreviewed_runs(session, after_run_id=after_run_id, include_interrupted=True)
     end = next((i for i, run in enumerate(runs, 1) if run.run_id == through_run_id), 0)
     runs = runs[:end]
-    if not p3_signals(runs, managed_senders=managed_senders):
+    if not p3_signals(runs, is_human_sender=is_human_sender):
         return None
     summary = session.summary.text if session.summary is not None else None
-    return build_session_digest(runs, summary=summary, managed_senders=managed_senders)
+    return build_session_digest(runs, summary=summary, is_human_sender=is_human_sender)
 
 
 def _shared_review_inputs(config: Config) -> tuple[object, ...]:
@@ -134,7 +121,11 @@ def _shared_review_inputs(config: Config) -> tuple[object, ...]:
         config.plugins,
         config.debug,
         config.budgets,
+        # The account roster affects whether historical messages count as human.
         config.bot_accounts,
+        config.mindroom_user,
+        config.agents.keys(),
+        config.teams.keys(),
         config.get_prompt("SKILL_REVIEW_PROMPT"),
         config.get_prompt("SKILL_TRIAGE_PROMPT"),
         config.get_prompt("CODEX_DEFAULT_INSTRUCTIONS"),
@@ -229,7 +220,7 @@ class SkillReviewRunner:
         run_id: str,
         correlation_id: str,
     ) -> None:
-        """Read only the just-finished run; check the conversation in the background if evidence qualifies."""
+        """Read the just-finished run and its predecessor; check qualifying evidence in the background."""
         if self._stopped or agent_name in self._fenced_agents or (agent := config.agents.get(agent_name)) is None:
             return
         settings = agent.skill_learning
@@ -238,15 +229,22 @@ class SkillReviewRunner:
         scope = _ReviewScope(agent_name, session_id, identity)
         key = scope.key(config, self.runtime_paths)
         lifetime = self._lifetimes.setdefault(agent_name, object())
-        run = await asyncio.to_thread(_load_run, config, self.runtime_paths, scope, run_id)
-        if not self._is_current(agent_name, lifetime) or run is None:
+        runs = await asyncio.to_thread(_load_turn_runs, config, self.runtime_paths, scope, run_id)
+        if not self._is_current(agent_name, lifetime) or not runs:
             return
+        run, *previous = runs
         if run_called_skill_manage(run):
             self._watermarks[key] = run_id
             self._pending.pop(key, None)
             return
-        managed = _managed_senders(config, self.runtime_paths)
-        evidence = self._remember(key, turn_p3_evidence(run, managed_senders=managed))
+        historical_bots = persisted_bot_user_ids(self.runtime_paths)
+
+        def is_human_sender(sender: str) -> bool:
+            return sender not in historical_bots and is_human_requester_id(sender, config, self.runtime_paths)
+
+        after_run_id = self._watermarks.get(key)
+        predecessor = next((prior for prior in previous if prior.run_id != after_run_id), None)
+        evidence = self._remember(key, turn_p3_evidence(run, previous=predecessor, is_human_sender=is_human_sender))
         running = self._reviews.get(key)
         if (
             (running is not None and not running.done())
@@ -257,7 +255,7 @@ class SkillReviewRunner:
         # Later turns accumulate independently while this candidate is being checked.
         self._pending.pop(key, None)
         task = create_background_task(
-            self._review(config, scope, correlation_id, key, run_id, evidence, lifetime, managed),
+            self._review(config, scope, correlation_id, key, run_id, after_run_id, evidence, lifetime, is_human_sender),
             name=f"skill_review:{agent_name}",
             # Keep the response's turn state, such as queued messages, out of the review.
             context=contextvars.Context(),
@@ -267,6 +265,14 @@ class SkillReviewRunner:
         def forget(done: asyncio.Task[None]) -> None:
             if self._reviews.get(key) is done:
                 del self._reviews[key]
+            # The task owns this window of pending evidence until it advances the watermark. Restore it even if
+            # cancellation arrived before the coroutine started or the agent's lifetime was retired by a reload.
+            if (
+                not self._stopped
+                and self._watermarks.get(key) == after_run_id
+                and (done.cancelled() or done.exception() is not None or not self._is_current(agent_name, lifetime))
+            ):
+                self._remember(key, evidence)
 
         task.add_done_callback(forget, context=contextvars.Context())
 
@@ -283,19 +289,27 @@ class SkillReviewRunner:
 
     async def on_config_reload(self, previous_config: Config, new_config: Config) -> None:
         """Invalidate and drain the work that relied on inputs changed by config publication."""
-        if not self._lifetimes:
-            return
-        # A managed account roster change can change which historical messages count as human.
-        shared_changed = _shared_review_inputs(previous_config) != _shared_review_inputs(new_config) or (
-            _managed_senders(previous_config, self.runtime_paths) != _managed_senders(new_config, self.runtime_paths)
-        )
-        affected = {
-            name
-            for name in self._lifetimes
-            if shared_changed or _agent_review_inputs(previous_config, name) != _agent_review_inputs(new_config, name)
-        }
-        if affected:
-            await self._invalidate(affected)
+        if self._lifetimes:
+            shared_changed = _shared_review_inputs(previous_config) != _shared_review_inputs(new_config)
+            affected = {
+                name
+                for name in self._lifetimes
+                if shared_changed
+                or _agent_review_inputs(previous_config, name) != _agent_review_inputs(new_config, name)
+            }
+            if affected:
+                await self._invalidate(affected)
+        # A bot restart retires in-flight work, not its evidence. Only drop scopes no longer in this config.
+        retired = previous_config.agents.keys() - new_config.agents.keys()
+        for name in previous_config.agents.keys() & new_config.agents.keys():
+            previous, current = previous_config.agents[name].private, new_config.agents[name].private
+            if (previous.per if previous else None) != (current.per if current else None):
+                retired.add(name)
+        if retired:
+            for scopes in (self._pending, self._watermarks, self._last_attempt_at):
+                for key in list(scopes):
+                    if key.partition(":")[0] in retired:
+                        del scopes[key]
 
     def begin_shutdown(self) -> None:
         """Fence new reviews and notice sends before the first shutdown await."""
@@ -309,12 +323,10 @@ class SkillReviewRunner:
     async def _invalidate(self, agents: Collection[str] | None) -> None:
         if agents is None:
             self._lifetimes.clear()
+            self._pending.clear()
         else:
             for name in agents:
                 self._lifetimes.pop(name, None)
-        for key in list(self._pending):
-            if agents is None or key.partition(":")[0] in agents:
-                del self._pending[key]
         tasks = [task for key, task in self._reviews.items() if agents is None or key.partition(":")[0] in agents]
         tasks.extend(task for task, name in self._notices.items() if agents is None or name in agents)
         for task in tasks:
@@ -329,37 +341,31 @@ class SkillReviewRunner:
         correlation_id: str,
         key: str,
         run_id: str,
+        after_run_id: str | None,
         evidence: P3Evidence,
         lifetime: object,
-        managed_senders: Collection[str],
+        is_human_sender: Callable[[str], bool],
     ) -> None:
-        after_run_id = self._watermarks.get(key)
-        try:
-            transcript = await asyncio.to_thread(
-                _qualified_transcript,
-                config,
-                self.runtime_paths,
-                scope,
-                after_run_id,
-                run_id,
-                managed_senders,
-            )
-            if not self._is_current(scope.agent, lifetime) or self._watermarks.get(key) != after_run_id:
-                return
-            if transcript is None:
-                # A retry phrase alone isn't enough. Keep partial friction evidence, not the unconfirmed cue.
-                if not evidence.signals():
-                    evidence.retry_candidate = False
-                    self._remember(key, evidence)
-                return
-            self._last_attempt_at[key] = time.monotonic()
-            log_context = _review_log_context(scope, correlation_id)
-            with bound_log_context(**log_context), bind_llm_request_log_context(**log_context):
-                await self._run_review(config, scope, transcript, lifetime)
-        except asyncio.CancelledError:
-            if self._is_current(scope.agent, lifetime) and self._watermarks.get(key) == after_run_id:
-                self._remember(key, evidence)
-            raise
+        transcript = await asyncio.to_thread(
+            _qualified_transcript,
+            config,
+            self.runtime_paths,
+            scope,
+            after_run_id,
+            run_id,
+            is_human_sender,
+        )
+        if not self._is_current(scope.agent, lifetime) or self._watermarks.get(key) != after_run_id:
+            return
+        if transcript is None:
+            # A retry phrase alone isn't enough. Keep partial friction evidence, not the unconfirmed cue.
+            if not evidence.signals():
+                self._remember(key, P3Evidence(error_count=evidence.error_count, recovery=evidence.recovery))
+            return
+        self._last_attempt_at[key] = time.monotonic()
+        log_context = _review_log_context(scope, correlation_id)
+        with bound_log_context(**log_context), bind_llm_request_log_context(**log_context):
+            await self._run_review(config, scope, transcript, lifetime)
         # A later chat skill_manage call may have moved this watermark while the review ran.
         if self._is_current(scope.agent, lifetime) and self._watermarks.get(key) == after_run_id:
             self._watermarks[key] = run_id
@@ -430,7 +436,11 @@ class SkillReviewRunner:
         thread_id = identity.resolved_thread_id
         # Like approval events, the reply fallback names the thread's newest event for clients without threads.
         latest = await bot.latest_thread_event_id_if_needed(identity.room_id, thread_id) if thread_id else None
-        if not self._is_current(scope.agent, lifetime) or not bot.running or bot.client is not client:
+
+        def write_allowed() -> bool:
+            return self._is_current(scope.agent, lifetime) and bot.running and bot.client is client
+
+        if not write_allowed():
             return
         content = build_message_content(
             body,
@@ -443,7 +453,14 @@ class SkillReviewRunner:
                 SKIP_MENTIONS_KEY: True,
             },
         )
-        if await send_message_result(client, identity.room_id, content, provenance=UNRESTRICTED_OUTPUT) is None:
+        sent = await send_message_result(
+            client,
+            identity.room_id,
+            content,
+            provenance=UNRESTRICTED_OUTPUT,
+            write_allowed=write_allowed,
+        )
+        if sent is None and write_allowed():
             logger.warning("Could not post skill review notice")
 
 

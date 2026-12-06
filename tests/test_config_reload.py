@@ -49,6 +49,7 @@ from mindroom.orchestration.config_updates import (
     ConfigUpdatePlan,
     build_config_update_plan,
 )
+from mindroom.orchestration.entity_fleet import EntityStartResults
 from mindroom.orchestration.plugin_watch import (
     _collect_plugin_root_changes,
     _drop_unconfigured_plugin_root_snapshots,
@@ -1817,6 +1818,62 @@ async def test_config_update_serializes_manual_plugin_reload_and_mcp_catalog_cha
         await mcp_task
 
     prepare_plugins_mock.assert_called_once_with(replacement_config, orchestrator.runtime_paths)
+
+
+@pytest.mark.asyncio
+async def test_deferred_mcp_catalog_restart_drains_skill_reviews_and_notices_before_replacing_bots(
+    tmp_path: Path,
+) -> None:
+    """A catalog-triggered replacement must wait for the old bot's reviews and notices to unwind."""
+    config = _runtime_bound_config(
+        Config(
+            agents={"agent1": AgentConfig(display_name="Agent 1", tools=["mcp_demo"])},
+            mcp_servers={"demo": {"transport": "stdio", "command": "npx"}},
+        ),
+        tmp_path,
+    )
+    runtime = _MultiAgentOrchestrator(runtime_paths_for(config), config=config)
+    runtime.running = True
+    install_bots(runtime, {"agent1": MagicMock(spec=AgentBot, running=True)})
+    started = [asyncio.Event(), asyncio.Event()]
+    cancelled = [asyncio.Event(), asyncio.Event()]
+    release = asyncio.Event()
+
+    async def active(ready: asyncio.Event, unwinding: asyncio.Event) -> None:
+        ready.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            unwinding.set()
+            await release.wait()
+            raise
+
+    review, notice = [
+        asyncio.create_task(active(ready, unwind)) for ready, unwind in zip(started, cancelled, strict=True)
+    ]
+    runtime.skill_reviews._reviews["agent1:session"] = review
+    runtime.skill_reviews._notices[notice] = "agent1"
+    await asyncio.wait_for(asyncio.gather(*(event.wait() for event in started)), timeout=5)
+
+    async def replace_fleet(names: set[str]) -> EntityStartResults:
+        assert names == runtime.skill_reviews._fenced_agents == {"agent1"}
+        assert review.cancelled()
+        assert notice.cancelled()
+        return EntityStartResults()
+
+    with (
+        patch.object(runtime.fleet, "replace", side_effect=replace_fleet) as replace_bots,
+        patch.object(runtime, "_set_up_rooms_then_bind", new=AsyncMock()),
+    ):
+        restart = asyncio.create_task(runtime._apply_mcp_catalog_change("demo"))
+        try:
+            await asyncio.wait_for(asyncio.gather(*(event.wait() for event in cancelled)), timeout=5)
+            replace_bots.assert_not_awaited()
+        finally:
+            release.set()
+            await asyncio.wait_for(restart, timeout=5)
+        replace_bots.assert_awaited_once_with({"agent1"})
+    assert not runtime.skill_reviews._fenced_agents
 
 
 def _reply_request(agent_name: str) -> ResponseRequest:

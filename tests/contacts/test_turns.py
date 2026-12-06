@@ -1415,11 +1415,11 @@ async def test_a_contact_turn_writes_no_memory_and_teaches_no_skill(tmp_path: Pa
     _contact(paths)
     bot = _bot(config, paths)
     store_memory = AsyncMock()
-    count_review = AsyncMock()
+    maybe_review = AsyncMock()
 
     with (
         patch("mindroom.reply_turn.locked_turn.store_conversation_memory", new=store_memory),
-        patch.object(SkillReviewRunner, "count", new=count_review),
+        patch.object(SkillReviewRunner, "maybe_review", new=maybe_review),
         patch_response_runner_module(
             should_use_streaming=AsyncMock(return_value=False),
             stream_agent_response=streamed_answer(AsyncMock(return_value="Friday works.")),
@@ -1430,7 +1430,7 @@ async def test_a_contact_turn_writes_no_memory_and_teaches_no_skill(tmp_path: Pa
 
     expected = room_id == OTHER_ROOM
     assert store_memory.called is expected
-    assert count_review.called is expected
+    assert maybe_review.called is expected
 
 
 @pytest.mark.asyncio

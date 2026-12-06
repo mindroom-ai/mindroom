@@ -1466,7 +1466,8 @@ class _MultiAgentOrchestrator:
                 entities=sorted(changed_entities),
             )
             async with self._paused_startup_maintenance():
-                start_results = await self.fleet.replace(changed_entities)
+                async with self._skill_reviews.fence_agents(changed_entities):
+                    start_results = await self.fleet.replace(changed_entities)
                 await self._set_up_rooms_then_bind(start_results.started_bots)
                 if start_results.permanently_failed_entities:
                     logger.warning(

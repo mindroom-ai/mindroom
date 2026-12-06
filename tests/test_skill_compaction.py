@@ -179,6 +179,10 @@ async def test_apply_backs_up_tree_before_replacement(library: _Library, monkeyp
     """Snapshot the real tree, replace files atomically, and retain activity records."""
     # Usage alone also makes a skill eligible, even after a human has rewritten its frontmatter.
     skill = _skill(library.root, markdown=_markdown(body="Generic advice.\n" * 950, flags=""))
+    skill.chmod(0o750)
+    (skill / "guides").mkdir()
+    (skill / "guides/marker.md").write_text("Staged marker format: INI.")
+    (skill / "guides").chmod(0o700)
     (skill / "references" / "nested").mkdir(parents=True)
     (skill / "references" / "nested" / "old.md").write_text("An obsolete reference.")
     (skill / "empty").mkdir()
@@ -189,6 +193,7 @@ async def test_apply_backs_up_tree_before_replacement(library: _Library, monkeyp
     (skill / "run.sh").chmod(0o755)
     (skill / ".protected").mkdir()
     (skill / ".protected" / "note").write_text("Keep me private.")
+    (skill / ".protected").chmod(0o700)
     (skill / ".note").chmod(0o600)
     usage = library.root / ".usage.json"
     usage.write_text(
@@ -232,6 +237,10 @@ async def test_apply_backs_up_tree_before_replacement(library: _Library, monkeyp
     assert stat.S_IMODE((skill / "binary.dat").stat().st_mode) == 0o640
     assert stat.S_IMODE((skill / ".note").stat().st_mode) == 0o600
     assert stat.S_IMODE((skill / "guides/marker.md").stat().st_mode) == 0o644
+    for tree in (skill, result.backup_path):
+        assert stat.S_IMODE(tree.stat().st_mode) == 0o750
+        assert stat.S_IMODE((tree / "guides").stat().st_mode) == 0o700
+        assert stat.S_IMODE((tree / ".protected").stat().st_mode) == 0o700
     assert result.after is not None
     assert result.after.support_files == 3
     assert (
@@ -279,13 +288,15 @@ async def test_force_only_selects_learner_owned_and_reports_unmatched(
     assert len(provider.requests) == 1
 
 
-@pytest.mark.parametrize("trigger", ["bytes", "count"])
+@pytest.mark.parametrize("trigger", ["bytes", "chars", "count"])
 @pytest.mark.asyncio
 async def test_support_bloat_is_sufficient(library: _Library, monkeypatch: pytest.MonkeyPatch, trigger: str) -> None:
-    """Consider the bytes and count of support files independently of SKILL.md length."""
+    """Each support-file cap can independently cause compaction of a short SKILL.md."""
     skill = _skill(library.root, markdown=_markdown())
     if trigger == "bytes":
         (skill / "details.txt").write_text("repeated text\n" * 10_000)
+    elif trigger == "chars":
+        (skill / "details.txt").write_text("x" * 17_000)
     else:
         for number in range(7):
             (skill / f"note-{number}.txt").write_text("One rule.")
@@ -298,6 +309,24 @@ async def test_support_bloat_is_sufficient(library: _Library, monkeypatch: pytes
     assert len(prompt) < 64_100
     if trigger == "bytes":
         assert "[File truncated: evidence limit.]" in prompt
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("data", ["é".encode() * 9_000, b"x" * 17_000 + b"\0", b"x" * 17_000 + b"\xff"])
+async def test_support_file_character_cap_is_for_utf8_text(
+    library: _Library,
+    monkeypatch: pytest.MonkeyPatch,
+    data: bytes,
+) -> None:
+    """Opaque files and multibyte text under the character cap do not trigger compaction."""
+    skill = _skill(library.root, markdown=_markdown())
+    (skill / "details").write_bytes(data)
+    model = _install(monkeypatch)
+
+    [result] = await compact_skills(library.config, library.paths, "helper")
+
+    assert result.status == "skipped"
+    assert not model.requests
 
 
 @pytest.mark.parametrize(

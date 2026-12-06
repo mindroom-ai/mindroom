@@ -200,6 +200,26 @@ def _copy_entries(src_fd: int, dst_fd: int, tree: SkillTree, paths: Iterable[str
             _write(dst_fd, path, data, mode=stat.S_IMODE(entry.st_mode) & 0o777)
 
 
+def _directory_modes(tree: SkillTree, paths: Iterable[str]) -> dict[str, int]:
+    """Find original modes of both copied directories and parents recreated by file writes."""
+    directories: dict[str, int] = {}
+    for file_path in paths:
+        path = file_path
+        while path and path not in directories:
+            entry = tree.entries.get(path)
+            if entry is not None and stat.S_ISDIR(entry.st_mode):
+                directories[path] = stat.S_IMODE(entry.st_mode) & 0o777
+            path = path.rpartition("/")[0]
+    return directories
+
+
+def _chmod_directories(root_fd: int, modes: dict[str, int]) -> None:
+    # Children come before parents, and no subsequent file write needs permission from these directories.
+    for path in sorted(modes, reverse=True):
+        with open_directory_within_root(root_fd, path) as directory_fd:
+            os.fchmod(directory_fd, modes[path])
+
+
 def _backup(root_fd: int, skill_fd: int, directory: str, tree: SkillTree) -> str:
     if sum(entry.st_size for entry in tree.entries.values() if stat.S_ISREG(entry.st_mode)) > MAX_READ_BYTES:
         msg = "Skill is too large to back up (64 MiB limit)."
@@ -212,7 +232,14 @@ def _backup(root_fd: int, skill_fd: int, directory: str, tree: SkillTree) -> str
             with open_directory_within_root(backups_fd, f"{staging}/{directory}", create=True) as backup_fd:
                 _copy_entries(skill_fd, backup_fd, tree, tree.entries)
                 read_regular_file_within_root(backup_fd, SKILL_FILENAME)
-            os.rename(staging, stamp, src_dir_fd=backups_fd, dst_dir_fd=backups_fd)
+                modes = _directory_modes(tree, tree.entries)
+                modes[""] = stat.S_IMODE(os.fstat(skill_fd).st_mode) & 0o777
+                try:
+                    _chmod_directories(backup_fd, modes)
+                    os.rename(staging, stamp, src_dir_fd=backups_fd, dst_dir_fd=backups_fd)
+                except OSError:
+                    _chmod_directories(backup_fd, dict.fromkeys(modes, 0o700))
+                    raise
             os.fsync(backups_fd)
         finally:
             with suppress(FileNotFoundError):
@@ -247,11 +274,13 @@ def _replace(
             if not os.path.samestat(live, current) or _revision(live_tree) != _revision(tree):
                 msg = "Skill changed during compaction; retry against its current contents."
                 raise SkillEditError(msg)
-            os.fchmod(staged_fd, stat.S_IMODE(live.st_mode) & 0o777)
+            modes = _directory_modes(tree, preserved | files.keys())
+            modes[""] = stat.S_IMODE(live.st_mode) & 0o777
             try:
+                _chmod_directories(staged_fd, modes)
                 _swap(root_fd, directory, staging, old)
             except OSError:
-                os.fchmod(staged_fd, 0o700)  # Leave the staging directory removable even after a failed swap.
+                _chmod_directories(staged_fd, dict.fromkeys(modes, 0o700))
                 raise
     finally:
         with suppress(FileNotFoundError):
@@ -337,7 +366,7 @@ async def compact_skills(
         nonlocal standing
         tree = inventory_skill_tree(skill_fd, include_hidden=True)
         before = result.before = SkillSize(len(markdown.content), tree.total_bytes, tree.support_files)
-        if not force and _within_caps(before):
+        if not force and _within_caps(before, skill_fd, tree):
             result.summary = "Within learner caps (use --force to compact)."
             return
         if apply and tree.special:
@@ -386,12 +415,22 @@ async def compact_skills(
     return await _compact_library(skills_root, set(skill_names or ()), rewrite)
 
 
-def _within_caps(size: SkillSize) -> bool:
-    return (
+def _within_caps(size: SkillSize, skill_fd: int, tree: SkillTree) -> bool:
+    if not (
         size.markdown_chars <= MAX_LEARNED_SKILL_MD_CHARS
         and size.total_bytes <= MAX_LEARNED_SKILL_TOTAL_BYTES
         and size.support_files <= MAX_LEARNED_SUPPORT_FILES
-    )
+    ):
+        return False
+    for path, entry in tree.active_files.items():
+        # Only files large enough in bytes could exceed the character cap; opaque assets have no character cap.
+        if path == SKILL_FILENAME or entry.st_size <= MAX_LEARNED_SUPPORT_FILE_CHARS:
+            continue
+        data = read_regular_file_within_root(skill_fd, path, max_bytes=entry.st_size)
+        with suppress(UnicodeDecodeError):
+            if b"\0" not in data and len(data.decode()) > MAX_LEARNED_SUPPORT_FILE_CHARS:
+                return False
+    return True
 
 
 def _diff(before: str, after: str) -> str:

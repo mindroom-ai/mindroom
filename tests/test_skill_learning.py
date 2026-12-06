@@ -14,6 +14,7 @@ from threading import Event
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import nio
 import pytest
 import structlog
 
@@ -32,6 +33,7 @@ from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import TURN_INTENT_RUN_METADATA_KEY, resolve_runtime_paths
 from mindroom.custom_tools.skill_manage import SkillManageTools
 from mindroom.entity_resolution import entity_identity_registry, persist_offline_entity_accounts
+from mindroom.history.interrupted_replay import InterruptedReplaySnapshot, _build_interrupted_replay_run
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import (
     Capabilities,
@@ -42,8 +44,9 @@ from mindroom.llm.provider import (
     UsageReported,
 )
 from mindroom.llm.request_context import current_llm_request_log_context
-from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
+from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution
 from mindroom.llm.usage import MessageMetrics, TokenCounts
+from mindroom.matrix import client_delivery
 from mindroom.matrix.large_messages import calculate_event_size
 from mindroom.path_confinement import open_directory_within_root
 from mindroom.prompt_message_tags import render_msg_tag
@@ -788,30 +791,45 @@ def test_p3_and_digest_prioritize_human_corrections_and_tool_recovery() -> None:
 
 
 @pytest.mark.asyncio
-async def test_managed_messages_are_never_human_corrections(tmp_path: Path) -> None:
-    """Reject both managed turns and a managed speaker carried in a human turn's thread history."""
+@pytest.mark.parametrize("account", ["managed", "removed", "integration"])
+async def test_bot_messages_are_never_human_corrections(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    account: str,
+) -> None:
+    """Exclude direct bot turns and bot-authored messages carried in a human turn's thread history."""
     config, paths = _learner(tmp_path)
-    config.agents["other"] = AgentConfig(display_name="Other")
-    persist_offline_entity_accounts(config, paths)
-    sender = entity_identity_registry(config, paths).current_id("other").full_id
+    if account == "integration":
+        sender = "@integration:example.test"
+        config.bot_accounts = [sender]
+    else:
+        config.agents["other"] = AgentConfig(display_name="Other")
+        persist_offline_entity_accounts(config, paths)
+        sender = entity_identity_registry(config, paths).current_id("other").full_id
+        if account == "removed":
+            del config.agents["other"]
     rule = "Always use the staged rollout"
-    managed = _run("r1", Message(role="user", content=rule))
+    managed = _run("r1", Message(role="user", content="Never count managed turns"))
     managed.metadata = {TURN_INTENT_RUN_METADATA_KEY: TurnIntent.MANAGED_MESSAGE.value}
-    tagged = render_msg_tag(sender=sender, body="Never deploy another way")
+    tagged = render_msg_tag(sender=sender, body=rule)
     thanks = render_msg_tag(sender=ALICE.requester_id, body="Thanks")
     human = _run("r2", Message(role="user", content=f"{tagged}\n{thanks}"))
     human.metadata = {TURN_INTENT_RUN_METADATA_KEY: TurnIntent.USER_MESSAGE.value}
-    runs = [managed, human]
     assert p3_signals([managed]) == ()  # This message has no managed sender tag, so the intent must suffice.
-    assert p3_signals(runs, managed_senders={sender}) == ()
-    digest = build_session_digest(runs, managed_senders={sender})
-    assert "Thanks" in digest
-    assert rule not in digest
-    assert "Never deploy another way" not in digest
-    _seed(config, paths, *runs)
+    assert p3_signals([human]) == ("human_correction",)  # The sender filter is what makes the difference.
+    _seed(config, paths, managed, human, _correction("r3"))
     runner = _runner(paths)
     assert await _finish_turn(runner, config, run_id="r1") is None
     assert await _finish_turn(runner, config, run_id="r2") is None
+    review = AsyncMock()
+    monkeypatch.setattr(runner_module, "review_conversation", review)
+    task = await _finish_turn(runner, config, run_id="r3")
+    assert task is not None
+    await task
+    digest = review.await_args.kwargs["transcript"]
+    assert "Thanks" in digest
+    assert rule not in digest
+    assert "Never count managed turns" not in digest
 
 
 def test_review_digest_redacts_before_clipping() -> None:
@@ -942,7 +960,7 @@ async def test_only_background_candidates_load_session_history(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Routine, cooldown, and active-review handoffs read only their current run."""
+    """Routine, cooldown, and active-review handoffs never load full history."""
     config, paths = _learner(tmp_path)
     runs = [_tool_turn("routine"), _correction("trigger"), _correction("while-active"), _correction("during-cooldown")]
     _seed(config, paths, *runs)
@@ -1006,6 +1024,46 @@ async def test_retry_cue_requires_an_interrupted_run_in_history(
         assert not runner._last_attempt_at
         assert not runner._watermarks
     assert await _finish_turn(runner, config, run_id="r3") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry", ["request", "tool"])
+async def test_repetition_after_interruption_schedules_review_without_a_foreground_session_load(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    retry: str,
+) -> None:
+    """An ordinary repeated request or tool call is a retry even without explicit retry language."""
+    config, paths = _learner(tmp_path)
+    prompt = "Check the build" if retry == "request" else "Is the build green?"
+    current = _run("r2", Message(role="user", content=prompt), _answered("The build passed."))
+    if retry == "request":
+        prior = _build_interrupted_replay_run(
+            snapshot=InterruptedReplaySnapshot("Check the build", "", (), ()),
+            run_id="r1",
+            session=_stored("session"),
+        )
+        assert isinstance(prior, RunRecord)
+    else:
+        tool = ToolExecution(tool_call_id="prior", tool_name="check_build", tool_args={"branch": "main"})
+        prior = replace(_run("r1"), status=RunStatus.cancelled, tools=[tool])
+        current.tools = [replace(tool, tool_call_id="current", result="passed")]
+    assert p3_signals([current]) == ()
+    assert p3_signals([prior, current]) == ("real_friction",)
+    _seed(config, paths, prior, current, _tool_turn("later"))
+    load = MagicMock(side_effect=ConversationStore.load_session)
+    monkeypatch.setattr(ConversationStore, "load_session", lambda storage, session_id: load(storage, session_id))
+    review = AsyncMock()
+    monkeypatch.setattr(runner_module, "review_conversation", review)
+
+    task = await _finish_turn(_runner(paths), config, run_id="r2")
+
+    assert task is not None
+    load.assert_not_called()
+    await task
+    load.assert_called_once()
+    review.assert_awaited_once()
+    assert "Turn 1 (interrupted)" in review.await_args.kwargs["transcript"]
 
 
 @pytest.mark.asyncio
@@ -2048,6 +2106,92 @@ def _review_reload_config(config: Config, change: str) -> Config:  # noqa: C901 
 
 
 @pytest.mark.asyncio
+async def test_correction_during_cooldown_survives_notify_reload(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A plain turn after cooldown hands the previous correction to the reviewer under the new config."""
+    config, paths = _learner(tmp_path)
+    settings = config.agents["mind"].skill_learning
+    clock = MagicMock()
+    clock.monotonic.return_value = 100.0
+    monkeypatch.setattr(runner_module, "time", clock)
+
+    async def track_change(*, progress: ReviewProgress, **_kwargs: object) -> None:
+        progress.changes["deploy-checks"] = "created"
+
+    review = AsyncMock(side_effect=track_change)
+    send = AsyncMock(return_value=object())
+    monkeypatch.setattr(runner_module, "review_conversation", review)
+    monkeypatch.setattr(runner_module, "send_message_result", send)
+    _seed(config, paths, _correction("r1"), _correction("r2"), _run("r3", Message(role="user", content="Thanks")))
+    runner = _runner(paths, object())
+    task = await _finish_turn(runner, config)
+    assert task is not None
+    await task
+    assert await _finish_turn(runner, config, identity=ALICE, run_id="r2") is None
+
+    incoming = config.model_copy(deep=True)
+    incoming.agents["mind"].skill_learning.notify = False
+    await runner.on_config_reload(config, incoming)
+    clock.monotonic.return_value += settings.cooldown_seconds
+    task = await _finish_turn(runner, incoming, identity=ALICE, run_id="r3")
+
+    assert task is not None
+    await task
+    assert await wait_for_background_tasks(5)
+    assert review.await_count == 2
+    assert review.await_args.kwargs["config"] is incoming
+    assert "Always use the canary mode." in review.await_args.kwargs["transcript"]
+    assert runner._watermarks == {"mind:session": "r3"}
+    send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reload_while_running", [False, True])
+async def test_cancelled_review_leaves_its_evidence_for_the_next_turn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reload_while_running: bool,
+) -> None:
+    """Cancellation before the first await or during a review retains its unreviewed evidence."""
+    config, paths = _learner(tmp_path)
+    config.agents["mind"].skill_learning.cooldown_seconds = 0
+    _seed(config, paths, _correction("r1"), _run("r2", Message(role="user", content="Thanks")))
+    started = asyncio.Event()
+
+    async def block_first_review(**_kwargs: object) -> None:
+        started.set()
+        await asyncio.Future()
+
+    review = AsyncMock(side_effect=block_first_review if reload_while_running else None)
+    monkeypatch.setattr(runner_module, "review_conversation", review)
+    runner = _runner(paths)
+    task = await _finish_turn(runner, config)
+    assert task is not None
+    if reload_while_running:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        incoming = config.model_copy(deep=True)
+        incoming.agents["mind"].skill_learning.notify = False
+        await runner.on_config_reload(config, incoming)
+        config = incoming
+    else:
+        runner.cancel(config, agent_name="mind", session_id="session", identity=None)
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert review.await_count == int(reload_while_running)
+    review.reset_mock(side_effect=True)
+    assert not runner._watermarks
+
+    next_review = await _finish_turn(runner, config, run_id="r2")
+
+    assert next_review is not None
+    await next_review
+    review.assert_awaited_once()
+    assert runner._watermarks == {"mind:session": "r2"}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "change",
     [
@@ -2102,7 +2246,7 @@ async def test_reload_invalidates_and_drains_affected_reviews_only(
         await asyncio.wait_for(started[name].wait(), timeout=5)
     incoming = _review_reload_config(config, change)
 
-    affected = agents if change in {"policy", "model", "room-models", "defaults", "prompt"} else ("mind",)
+    affected = agents if change in {"remove", "policy", "model", "room-models", "defaults", "prompt"} else ("mind",)
     reload = asyncio.create_task(runner.on_config_reload(config, incoming))
     try:
         for name in affected:
@@ -2134,12 +2278,12 @@ async def test_turn_read_started_before_reload_cannot_schedule_a_stale_review(
     reading, release = asyncio.Event(), Event()
     loop = asyncio.get_running_loop()
 
-    def load(*_args: object) -> RunRecord:
+    def load(*_args: object) -> list[RunRecord]:
         loop.call_soon_threadsafe(reading.set)
         assert release.wait(timeout=5)
-        return _correction("r1")
+        return [_correction("r1")]
 
-    monkeypatch.setattr(runner_module, "_load_run", load)
+    monkeypatch.setattr(runner_module, "_load_turn_runs", load)
     handoff = asyncio.create_task(_finish_turn(runner, config))
     try:
         await asyncio.wait_for(reading.wait(), timeout=5)
@@ -2282,6 +2426,44 @@ async def test_invalidation_drains_earned_notices_before_they_send(
     assert notice.done()
     assert not runner._notices
     send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_notice_send_guard_rechecks_lifetime_after_matrix_preparation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Shutdown can invalidate a notice between its thread lookup and the final room write."""
+    config, paths = _learner(tmp_path)
+    _seed(config, paths, _correction("r1"))
+    client = MagicMock(spec=nio.AsyncClient)
+    client.user_id = "@mindroom_mind:example.test"
+    room_id = ALICE.room_id
+    assert room_id is not None
+    client.rooms = {room_id: nio.MatrixRoom(room_id, client.user_id)}
+    runner = _runner(paths, client)
+    preparing, release = asyncio.Event(), asyncio.Event()
+
+    async def review(*, progress: ReviewProgress, **_kwargs: object) -> None:
+        progress.changes["deploy-checks"] = "created"
+
+    async def prepare(_client: object, _room_id: str, content: dict[str, Any], **_kwargs: object) -> dict[str, Any]:
+        preparing.set()
+        await release.wait()
+        return content
+
+    monkeypatch.setattr(runner_module, "review_conversation", review)
+    monkeypatch.setattr(client_delivery, "prepare_large_message", prepare)
+    task = await _finish_turn(runner, config, identity=ALICE)
+    assert task is not None
+    await task
+    try:
+        await asyncio.wait_for(preparing.wait(), timeout=5)
+        runner.begin_shutdown()  # Retire the notice without cancelling its task.
+    finally:
+        release.set()
+        assert await wait_for_background_tasks(5)
+    client.room_send.assert_not_awaited()
 
 
 @pytest.mark.asyncio

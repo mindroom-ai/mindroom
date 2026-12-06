@@ -8763,17 +8763,16 @@ async def test_stop_while_progress_drains_lands_no_progress_edit_after_settlemen
 class _RecordedSkillReviews:
     """The orchestrator's skill-review runner as a response sees it, recording what the response asked of it."""
 
-    cancelled: list[dict[str, object]] = field(default_factory=list)
-    counted: list[dict[str, object]] = field(default_factory=list)
+    calls: list[tuple[str, dict[str, object]]] = field(default_factory=list)
     fail: bool = False
 
     def cancel(self, _config: object, **scope: object) -> None:
-        self.cancelled.append(scope)
+        self.calls.append(("cancel", scope))
 
-    async def count(self, _config: object, **counted: object) -> None:
-        self.counted.append(counted)
+    async def maybe_review(self, _config: object, **handoff: object) -> None:
+        self.calls.append(("maybe_review", handoff))
         if self.fail:
-            msg = "count failed"
+            msg = "review handoff failed"
             raise OSError(msg)
 
 
@@ -8784,7 +8783,7 @@ async def _respond_with_skill_learning(
     *,
     streaming: bool = False,
     fail: bool = False,
-) -> tuple[_RecordedSkillReviews, ScriptedModel, AsyncMock]:
+) -> tuple[_RecordedSkillReviews, list[RunRecord | TeamRunRecord], AsyncMock]:
     bot = _bot(tmp_path)
     coordinator = unwrap_extracted_collaborator(bot._response_runner)
     assert bot.client is not None
@@ -8794,42 +8793,41 @@ async def _respond_with_skill_learning(
     monkeypatch.setattr(bot.orchestrator, "_skill_reviews", reviews)
     model = ScriptedModel([answer("The scripted answer to the request.")])
     install_model_providers(monkeypatch, {"default": model})
+    request = request_update(_plain_request(_target()))
     with patch_response_runner_module(
         typing_indicator=_noop_typing,
         should_use_streaming=AsyncMock(return_value=streaming),
     ):
-        await coordinator.generate_response(request_update(_plain_request(_target())))
+        await coordinator.generate_response(request)
         assert await wait_for_background_tasks(SETTLE_TIMEOUT_SECONDS, owner=coordinator.deps.runtime)
-    return reviews, model, bot.client.room_send
+    session_id = request.response_envelope.target.session_id
+    runs = stored_runs(coordinator.deps.runtime.config, coordinator.deps.runtime_paths, session_id)
+    return reviews, runs, bot.client.room_send
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("streaming", [False, True])
-async def test_a_completed_response_hands_its_run_and_final_request_to_the_skill_reviews(
+async def test_skill_review_receives_only_the_completed_runs_identifiers(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     streaming: bool,
 ) -> None:
-    """Both response drivers stop the conversation's review, then count the completed run with its final request."""
-    reviews, model, _send = await _respond_with_skill_learning(
+    """Both response drivers cancel on turn start and hand off the stored run without a model request."""
+    reviews, runs, _send = await _respond_with_skill_learning(
         tmp_path,
         monkeypatch,
         lambda request: replace(request, correlation_id="$correlation"),
         streaming=streaming,
     )
-    (counted,) = reviews.counted
-    scope = {key: counted[key] for key in ("agent_name", "session_id", "identity")}
-    assert reviews.cancelled == [scope]
-    assert counted["agent_name"] == "general"
-    assert counted["identity"].requester_id == "@user:localhost"
-    assert counted["correlation_id"] == "$correlation"
-    captured = counted["captured"]
-    assert captured is not None
-    assert captured.model is model
-    assert captured.run_id == counted["run_id"]
-    final = captured.request.messages[-1]
-    assert (final.role, final.content, final.tool_calls) == ("assistant", "The scripted answer to the request.", None)
-    assert "skill_manage" in {tool.name for tool in captured.request.tools}
+    [run] = runs
+    identity = reviews.calls[0][1]["identity"]
+    assert isinstance(identity, ToolExecutionIdentity)
+    assert identity.requester_id == "@user:localhost"
+    scope = {"agent_name": "general", "session_id": _target().session_id, "identity": identity}
+    assert reviews.calls == [
+        ("cancel", scope),
+        ("maybe_review", {**scope, "run_id": run.run_id, "correlation_id": "$correlation"}),
+    ]
 
 
 @pytest.mark.asyncio
@@ -8860,7 +8858,7 @@ async def test_a_completed_response_links_its_reply_event_onto_its_stored_run(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("requested_by", ["a schedule", "a hook", "another agent", "a job follow-up"])
-async def test_turns_no_person_asked_for_never_count_toward_skill_review(
+async def test_turns_no_person_asked_for_never_schedule_a_skill_review(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     requested_by: str,
@@ -8902,18 +8900,19 @@ async def test_turns_no_person_asked_for_never_count_toward_skill_review(
         )
         return replace(request, response_envelope=replace(envelope, origin=origin))
 
-    reviews, _model, send = await _respond_with_skill_learning(tmp_path, monkeypatch, update)
+    reviews, _runs, send = await _respond_with_skill_learning(tmp_path, monkeypatch, update)
     send.assert_awaited()
-    assert reviews.counted == []
+    assert [name for name, _ in reviews.calls] == ["cancel"]
 
 
 @pytest.mark.asyncio
-async def test_a_failing_skill_review_count_never_fails_the_reply(
+async def test_a_failing_skill_review_handoff_never_fails_the_reply(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Skill learning is background bookkeeping, so a failed count must not cost the user their answer."""
-    _reviews, _model, send = await _respond_with_skill_learning(tmp_path, monkeypatch, fail=True)
+    """Skill learning is background bookkeeping, so a failed handoff must not cost the user their answer."""
+    reviews, _runs, send = await _respond_with_skill_learning(tmp_path, monkeypatch, fail=True)
+    assert [name for name, _ in reviews.calls] == ["cancel", "maybe_review"]
     send.assert_awaited()
 
 

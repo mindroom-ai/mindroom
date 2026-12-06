@@ -42,7 +42,7 @@ from mindroom.delegation.cost import receipts_metadata, received_delegation_ids,
 from mindroom.history.types import HistoryScope, ScopeSummary, history_scope_state_from_metadata, owner_scope
 from mindroom.llm.message_meta import ModelProvenance
 from mindroom.llm.messages import Message
-from mindroom.llm.runs import RunStatus, TeamRunRecord, ToolExecution, provider_calls_from_dicts
+from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution, provider_calls_from_dicts
 from mindroom.llm.usage import HelperUsage, RequestUsage, RunMetrics
 from mindroom.session_storage.codec import RunColumns, decode_json, run_columns, run_kind, run_record
 from mindroom.session_storage.lanes import run_session_storage_operation
@@ -64,7 +64,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.llm.provider import ModelIdentity
-    from mindroom.llm.runs import AnyRunRecord, RunRecord
+    from mindroom.llm.runs import AnyRunRecord
     from mindroom.llm.usage import MessageMetrics, ProviderCall
     from mindroom.session_storage.types import SessionKind
     from mindroom.usage.storage import IndependentUsageKind
@@ -507,6 +507,27 @@ class ConversationStore:
         """Return one stored run, in whatever session, in its replay view; a paused team run comes with its members."""
         with self.transaction(write=False) as connection:
             return next(iter(_read_runs(connection, self.names, "run.run_id = ?", (run_id,))), None)
+
+    def agent_run_with_predecessor(self, session_id: str, agent_id: str, run_id: str) -> list[RunRecord]:
+        """Read a top-level agent run and at most one preceding non-paused run, newest first.
+
+        Cancelled and errored predecessors can supply retry evidence, even when they do not replay as model history.
+        The caller checks evidence against the full replay only if this pair makes it worth loading.
+        """
+        runs = quote_identifier(self.names.log_runs)
+        scope = HistoryScope(kind="agent", scope_id=agent_id)
+        with self.transaction(write=False) as connection:
+            records = _decoded_runs(
+                connection,
+                self.names,
+                "run.session_id = ? AND run.scope_key = ? AND run.kind = 'agent' AND run.parent_run_id IS NULL "  # noqa: S608
+                f"AND run.status != ? AND run.seq <= (SELECT seq FROM {runs} WHERE run_id = ?) "
+                "ORDER BY run.seq DESC LIMIT 2",
+                (session_id, scope.key, RunStatus.paused.value, run_id),
+            )
+        if not records or records[0].run_id != run_id:
+            return []
+        return [record for record in records if isinstance(record, RunRecord)]
 
     def run_provider_calls(
         self,
