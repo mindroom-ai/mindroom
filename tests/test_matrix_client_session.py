@@ -65,22 +65,25 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
-@pytest.mark.parametrize("timestamp", [None, True, "42"])
-def test_malformed_history_visibility_flags_the_room_state_read(timestamp: object) -> None:
+@pytest.mark.parametrize(
+    ("visibility", "timestamp"),
+    [("joined", None), ("joined", True), ("joined", "42"), (None, 42), ("", 42), ([], 42)],
+)
+def test_malformed_history_visibility_flags_the_room_state_read(visibility: object, timestamp: object) -> None:
     """Losing a malformed history policy must not turn it into default shared history."""
     event = {
         "type": "m.room.history_visibility",
         "state_key": "",
         "sender": "@admin:localhost",
         "event_id": "$policy",
-        "content": {"history_visibility": "joined"},
+        "content": {"history_visibility": visibility},
     }
     if timestamp is not None:
         event["origin_server_ts"] = timestamp
     result = client_session._RoomStateResponse.from_dict([event], "!room:localhost")
     assert isinstance(result, client_session._RoomStateResponse)
     assert result.has_invalid_history_state
-    assert result.events == []
+    assert result.events == ([event] if timestamp == 42 else [])
     assert result.room_id == "!room:localhost"
 
 

@@ -152,10 +152,11 @@ async def test_a_caller_no_longer_joined_when_the_history_is_read_gets_403(visib
         (None, "shared", None),
         ("invited", "invited", INVITED_AT),
         ("joined", "joined", JOINED_AT),
+        ("org.example.custom", "org.example.custom", JOINED_AT),
     ],
 )
 async def test_since_follows_the_visibility(visibility: object, read_as: str, since: int | None) -> None:
-    """None for full history; the invite under `invited`; the join under `joined`.
+    """None for full history; the invite under `invited`; the join under `joined` or an unknown string.
 
     Display name and avatar changes after joining leave the start at the join.
     """
@@ -164,7 +165,7 @@ async def test_since_follows_the_visibility(visibility: object, read_as: str, si
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("visibility", ["org.example.custom", ["shared"]])
+@pytest.mark.parametrize("visibility", ["", ["shared"]])
 async def test_a_malformed_current_policy_fails_the_history_read(visibility: object) -> None:
     """An invalid live policy cannot grant access, unlike a stricter recorded-under fallback."""
     assert await _answer(_history(_client(visibility, _chain(BOB, *BOB_INVITED_JOINED_RENAMED)))) == READ_FAILED

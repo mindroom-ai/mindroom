@@ -87,8 +87,10 @@ def _valid_room_policy(event_type: str, state_key: str, content: Mapping[str, An
                 isinstance(replacement := content.get("replacement_room"), str) and bool(replacement)
             )
         case "m.room.history_visibility":
-            return content.get("history_visibility") in ("joined", "invited", "shared", "world_readable") and (
-                is_valid_history_timestamp(timestamp)
+            return (
+                isinstance(visibility := content.get("history_visibility"), str)
+                and bool(visibility)
+                and is_valid_history_timestamp(timestamp)
             )
         case _:
             return True

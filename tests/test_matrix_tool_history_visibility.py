@@ -53,7 +53,7 @@ def _member(user: str, ts: object, *, membership: str = "join", replaces: str | 
     }
 
 
-def _visibility(visibility: str, ts: object = 10) -> dict[str, object]:
+def _visibility(visibility: object, ts: object = 10) -> dict[str, object]:
     return {
         **_raw_event(event_id="$visibility", event_type="m.room.history_visibility"),
         "state_key": "",
@@ -601,6 +601,20 @@ async def test_redacted_or_malformed_policy_is_not_proven_initial(unsigned: obje
     assert await window.allows_timestamp(50)
 
 
+@pytest.mark.parametrize("visibility", [None, "", ["joined"], "org.example.custom"])
+async def test_unknown_policy_uses_join_cutoff_but_malformed_policy_denies_all(visibility: object) -> None:
+    """A custom history policy is conservative, while an invalid value is not a policy."""
+    ctx = _make_context()
+    response = _RoomStateResponse.from_dict([_CREATE, _visibility(visibility), _member(_USER, 30)], ctx.room_id)
+    assert isinstance(response, nio.RoomGetStateResponse)
+    unknown = visibility == "org.example.custom"
+    assert response.has_invalid_history_state is (not unknown)
+    window = await read_room_history_window(ctx, ctx.room_id, state_response=response)
+    assert not window.is_unrestricted
+    assert not await window.allows_timestamp(20)
+    assert await window.allows_timestamp(40) is unknown
+
+
 async def test_default_visibility_without_a_create_event_is_not_proven_unrestricted() -> None:
     """An incomplete snapshot cannot justify bypassing a target lookup."""
     ctx = _make_context()
@@ -702,14 +716,15 @@ async def test_thread_summary_notices_require_visibility_of_the_underlying_histo
 
 @pytest.mark.parametrize("root_timestamp", [20, 40], ids=["hidden-history", "visible-history"])
 @pytest.mark.parametrize("body_only", [False, True], ids=["summary-marker", "body-only"])
-async def test_raw_summary_edit_uses_the_original_notices_thread(root_timestamp: int, *, body_only: bool) -> None:
+async def test_summary_edit_uses_the_original_notices_thread(root_timestamp: int, *, body_only: bool) -> None:
     """A summary edit names its original notice, not the thread whose history it summarizes."""
-    ctx = _make_context()
+    ctx = _make_context(room_id=f"!summary-edit-{root_timestamp}-{body_only}:localhost")
     ctx.client.room_get_state.return_value = _joined_state(ctx.room_id)
     original = _summary_notice("$title", "Original title", ts=50)
     revised = _summary_notice("$edit", "Revised title", ts=60)
     edit = _raw_event(
         event_id=revised.event_id,
+        room_id=ctx.room_id,
         sender=revised.sender,
         origin_server_ts=60,
         content={
@@ -721,31 +736,74 @@ async def test_raw_summary_edit_uses_the_original_notices_thread(root_timestamp:
     )
     notice = _raw_event(
         event_id=original.event_id,
+        room_id=ctx.room_id,
         sender=original.sender,
         origin_server_ts=50,
         content={**original.content, "m.relates_to": {"rel_type": "m.thread", "event_id": "$root"}},
     )
     notice["unsigned"] = {"m.relations": {"m.replace": edit}}
-    root = _raw_event(event_id="$root", origin_server_ts=root_timestamp)
-    events = {"$root": root, "$title": notice, "$edit": edit}
+    root = _raw_event(event_id="$root", origin_server_ts=root_timestamp, room_id=ctx.room_id)
+    reply = _raw_event(event_id="$reply", origin_server_ts=45, room_id=ctx.room_id)
+    events = {"$root": root, "$reply": reply, "$title": notice, "$edit": edit}
     ctx.client.room_get_event.side_effect = lambda _, event_id: nio.RoomGetEventResponse.from_dict(events[event_id])
+    ctx.client.room_messages.return_value = nio.RoomMessagesResponse(
+        ctx.room_id,
+        [nio.Event.parse_event(event) for event in (edit, notice, reply, root)],
+        "",
+        None,
+    )
+    projected = replace(original, thread_id="$root", content=notice["content"])
+    projected.apply_edit(
+        body=revised.body,
+        timestamp=60,
+        latest_event_id="$edit",
+        content=edit["content"]["m.new_content"],
+    )
     serve_conversation_reader(
         ctx.conversation_reader,
-        [make_visible_message(event_id="$root", timestamp=root_timestamp), original],
+        [
+            make_visible_message(event_id="$root", timestamp=root_timestamp),
+            make_visible_message(event_id="$reply", timestamp=45),
+            projected,
+        ],
         room_id=ctx.room_id,
         thread_id="$root",
     )
 
     api = MatrixApiTools()
     with tool_runtime_context(ctx):
+        messages = MatrixMessageTools()
+        timeline = json.loads(await messages.matrix_message("read", thread_id="room"))
+        thread = json.loads(await messages.matrix_message("read", thread_id="$root"))
         edited = json.loads(await api.matrix_api_read("get_event", event_id="$edit"))
         bundled = json.loads(await api.matrix_api_read("get_event", event_id="$title"))
 
     visible = root_timestamp >= 30
+    for payload in (timeline, thread):
+        assert payload["status"] == "ok", payload
+        by_id = {row["event_id"]: row["body"] for row in payload["messages"]}
+        assert "$reply" in by_id
+        assert by_id.get("$title") == ("Revised title" if visible else None)
     assert edited["found"] is visible
     assert bundled["found"] is visible
     if visible:
         assert bundled["event"]["unsigned"]["m.relations"]["m.replace"] == edit
+
+
+async def test_restricted_read_checks_originals_only_for_edited_messages() -> None:
+    """Unedited rows need no lookup; ordinary edits remain visible when the original is readable."""
+    ctx = _make_context()
+    ctx.client.room_get_event.return_value = nio.RoomGetEventResponse.from_dict(
+        _raw_event(event_id="$message", origin_server_ts=40),
+    )
+    window = await read_room_history_window(ctx, ctx.room_id, state_response=_joined_state(ctx.room_id))
+    message = make_visible_message(event_id="$message", timestamp=40)
+    assert await window.allows_message(message)
+    ctx.client.room_get_event.assert_not_awaited()
+    message.apply_edit(body="Corrected", timestamp=50, latest_event_id="$edit", content={"body": "Corrected"})
+    assert await window.allows_message(message)
+    assert await window.allows_message(message)
+    ctx.client.room_get_event.assert_awaited_once_with(ctx.room_id, "$message")
 
 
 @pytest.mark.parametrize(
@@ -1396,7 +1454,8 @@ async def test_fork_summary_requires_readable_same_room_ancestry(
 
     assert thread["status"] == "ok", thread
     visible_ids = {item["event_id"] for item in thread["messages"]}
-    assert {"$fork", "$reply"} <= visible_ids
+    assert "$reply" in visible_ids
+    assert ("$fork" in visible_ids) is (revision != "undecryptable")
     assert ("$title" in visible_ids) is allowed
     (row,) = listing["threads"]
     assert row["thread_id"] == "$fork"

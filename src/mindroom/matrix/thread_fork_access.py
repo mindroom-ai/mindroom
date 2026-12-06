@@ -105,7 +105,7 @@ async def _room_state_events(client: nio.AsyncClient, room_id: str) -> list[dict
         response = await client.room_get_state(room_id)
     except Exception:
         return None
-    if not isinstance(response, nio.RoomGetStateResponse):
+    if not isinstance(response, nio.RoomGetStateResponse) or getattr(response, "has_invalid_history_state", False):
         return None
     return [event for event in response.events if isinstance(event, dict)]
 

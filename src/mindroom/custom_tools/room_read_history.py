@@ -235,9 +235,7 @@ class RoomReadHistoryWindow:
             target = relation.get("event_id")
             if not allow_replacement or not isinstance(target, str):
                 return False
-            if target not in self._replacement_originals:
-                self._replacement_originals[target] = await self._read_readable_event_source(target)
-            original = self._replacement_originals[target]
+            original = await self._read_replacement_original(target)
             if original is None or not await self._allows_raw_event(original, allow_replacement=False):
                 return False
             # The outer replacement relates to the original notice, not to the thread itself.
@@ -246,6 +244,11 @@ class RoomReadHistoryWindow:
                 and (not (root := _summary_thread(content.get("m.new_content"))) or await self._allows_summary(root))
             )
         return not _summary_content(content) or await self._allows_summary(_summary_thread(content))
+
+    async def _read_replacement_original(self, event_id: str) -> dict[str, Any] | None:
+        if event_id not in self._replacement_originals:
+            self._replacement_originals[event_id] = await self._read_readable_event_source(event_id)
+        return self._replacement_originals[event_id]
 
     async def _allows_summary(
         self,
@@ -411,14 +414,23 @@ class RoomReadHistoryWindow:
         thread_history: ThreadHistoryResult | None = None,
     ) -> bool:
         """Allow the original and replacement, and the source history of any summary notice."""
-        return await self._allows_message_source(message) and (
-            self.is_unrestricted
-            or not _summary_content(message.content)
-            or await self._allows_summary(
-                message.thread_id or _summary_thread(message.content),
+        if not await self._allows_message_source(message):
+            return False
+        if self.is_unrestricted:
+            return True
+        contents = [message.content]
+        if message.edited_timestamp is not None:
+            original = await self._read_replacement_original(message.event_id)
+            if original is None:
+                return False
+            contents.append(original.get("content"))
+        for content in contents:
+            if _summary_content(content) and not await self._allows_summary(
+                message.thread_id or _summary_thread(content),
                 thread_history,
-            )
-        )
+            ):
+                return False
+        return True
 
     async def _allows_message_source(self, message: ResolvedVisibleMessage) -> bool:
         return (
