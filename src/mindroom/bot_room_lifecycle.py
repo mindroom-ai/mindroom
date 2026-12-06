@@ -441,14 +441,17 @@ class BotRoomLifecycle:
         joined_rooms = await get_joined_rooms(client)
         current_rooms = set(joined_rooms or ())
         configured_and_retained = set(self.deps.get_configured_rooms()) | self.deps.get_retained_room_ids()
-        desired_rooms = (
-            configured_and_retained | invited_rooms if self._should_accept_invite() else configured_and_retained
-        )
-        # A room saved for an account that accepts no invite is never joined; one it is in is restored as joined.
-        for room_id in sorted(invited_rooms & current_rooms - desired_rooms):
-            await self.deps.publish_server_state(room_id)
-            await self._room_joined(room_id)
-            await self.deps.on_configured_room_joined(room_id)
+        invited_only = invited_rooms - configured_and_retained
+        desired_rooms = sorted(configured_and_retained)
+        if self._should_accept_invite():
+            # A restricted invited room can require membership in a configured or retained room.
+            desired_rooms.extend(sorted(invited_only))
+        else:
+            # An account that accepts no invite only restores saved rooms it is already in.
+            for room_id in sorted(invited_only & current_rooms):
+                await self.deps.publish_server_state(room_id)
+                await self._room_joined(room_id)
+                await self.deps.on_configured_room_joined(room_id)
 
         for room_id in desired_rooms:
             if room_id in current_rooms:
@@ -460,8 +463,7 @@ class BotRoomLifecycle:
                 http_errors: list[HttpError] = []
                 if not await self._join_room_with_decrypt_notice_fence(room_id, on_http_error=http_errors.append):
                     if not (
-                        room_id in invited_rooms
-                        and room_id not in configured_and_retained
+                        room_id in invited_only
                         and http_errors
                         and await self._forget_unreachable_invited_room(room_id, http_errors[0])
                     ):
@@ -496,10 +498,14 @@ class BotRoomLifecycle:
                 or self._client_has_joined_room(room_id)
             ):
                 return False
+            # Leave the saved room in place if we cannot clear its fence.
+            await self._clear_join_decrypt_notice_fence(room_id)
             if self._should_persist_invited_rooms():
                 await asyncio.to_thread(forget_invited_room, self._invited_rooms_file_path(), room_id)
             self._welcomed_room_ids.discard(room_id)
-            await self._clear_join_decrypt_notice_fence(room_id)
+        except OSError:
+            self._logger().warning("Failed to forget unreachable invited room", room_id=room_id, exc_info=True)
+            return False
         finally:
             lock.release()
         self._logger().info(
