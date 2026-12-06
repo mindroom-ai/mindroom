@@ -1564,12 +1564,24 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
         )
         if peer_adapted.functions:
             entries.append(_ToolkitEntry(adapted=peer_adapted, toolkit=peer_tools))
-    # Prefer Bash for skill paths; without it, use the workspace-path tools' placement.
-    skills_in_worker = (
-        agent_tools.runs_in_worker("shell", placement)
-        if "shell" in resolved_tool_configs or "shell" in deferred_configs
-        else workspace_in_worker
-    )
+    # Wire-deferred tools are built in entries; minimal mode must bind its CLI-deferred shell before it can run.
+    discoverable = _discoverable_functions(entries, portable_deferred_tools=portable_deferred_tools)
+    # A writable terminal already resolved a worker shell, independently of whether the shell itself is offered.
+    if any(
+        function.registered_toolkit == "terminal" and function.name == "terminal_write" for function in discoverable
+    ):
+        skills_in_worker = True
+    elif "shell" in deferred_configs or any(function.registered_toolkit == "shell" for function in discoverable):
+        skills_in_worker = agent_tools.runs_in_worker("shell", placement)
+    else:
+        # Include built workspace tools without top-level schemas: Code Mode can call them too.
+        workspace_tools = {
+            name
+            for entry in entries
+            for function in entry.adapted.functions
+            if (name := function.registered_toolkit) is not None and name != "shell"
+        }
+        skills_in_worker = agent_tools.workspace_in_worker(workspace_tools | deferred_configs.keys(), placement)
     skills = load_skills(skills_in_worker) if load_skills is not None else None
     built = [
         *entries,

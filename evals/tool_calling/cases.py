@@ -8,6 +8,7 @@ import subprocess
 import sys
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -187,6 +188,14 @@ def _v_cfg(ws: Path, c: Sequence[CallTrace]) -> bool:
     return "LEGACY_PORT = 9090" in (text := cfg.read_text(encoding="utf-8")) and "8080" not in text
 
 
+def _v_skill_support(_ws: Path, c: Sequence[CallTrace], *, path: str) -> bool:
+    return not any(call.resolved_name == "run_shell_command" for call in c) and _ok(
+        c,
+        "skill",
+        lambda a: a.get("name") == "deploy-check" and a.get("path") in (path, f"./{path}"),
+    )
+
+
 def _v_attach(_ws: Path, c: Sequence[CallTrace]) -> bool:
     listed = _ok(c, "attachment", lambda a: a.get("action") == "list")
     reg = _ok(c, "attachment", lambda a: a.get("action") == "register" and _ends(a.get("path"), "reports/summary.txt"))
@@ -280,11 +289,7 @@ CASES: tuple[EvalCase, ...] = (
         EvalCase(
             f"skill_support_{label}",
             f"Read `{path}` from the `deploy-check` skill using its skill tool and report what it says. Do not run it.",
-            lambda _w, c, path=path: _ok(
-                c,
-                "skill",
-                lambda a: a.get("name") == "deploy-check" and a.get("path") in (path, f"./{path}"),
-            ),
+            partial(_v_skill_support, path=path),
             {f"skills/deploy-check/{path}": text},
         )
         for label, path, text in (
