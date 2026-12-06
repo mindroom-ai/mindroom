@@ -22,6 +22,7 @@ _CODE_RUNNING_JOBS = (
     ("dashboard-tests.yml", "dashboard"),
     ("docs.yml", "build"),
     ("logo.yml", "verify"),
+    ("macos-tests.yml", "desktop-macos-tests"),
     ("macos-tests.yml", "packaging"),
     ("macos-tests.yml", "swift-tests"),
     ("markdown-code-runner.yml", "markdown-code-runner"),
