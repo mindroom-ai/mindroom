@@ -139,6 +139,7 @@ class SkillsToolkit(Toolkit):
         workspace_roots: Mapping[str, Path],
         output_file_policy: ToolOutputFilePolicy | None = None,
         worker_isolated: bool = False,
+        worker_mounts_workspace: bool = False,
     ) -> None:
         super().__init__(name="skills")
         self._skills = dict(skills)
@@ -146,6 +147,7 @@ class SkillsToolkit(Toolkit):
         self._workspace_roots = dict(workspace_roots)
         self._output_file_policy = output_file_policy
         self._worker_isolated = worker_isolated
+        self._worker_mounts_workspace = worker_mounts_workspace
 
     def offered_function(self, function: ToolFunction) -> ToolFunction:
         """Expose the reserved output argument only when this toolkit can honor it."""
@@ -265,7 +267,7 @@ class SkillsToolkit(Toolkit):
     def _runnable_directory(self, skill: Skill) -> str | None:
         if not self._worker_isolated:
             return skill.source_path.as_posix()
-        if (workspace := self._workspace_roots.get(skill.name)) is not None:
+        if self._worker_mounts_workspace and (workspace := self._workspace_roots.get(skill.name)) is not None:
             return skill.source_path.relative_to(workspace).as_posix()
         return None
 
@@ -384,6 +386,7 @@ def build_skills_toolkit(
     plugin_skill_roots: Sequence[Path],
     output_file_policy: ToolOutputFilePolicy | None = None,
     worker_isolated: bool = False,
+    worker_mounts_workspace: bool = False,
     only: Collection[str] | None = None,
     refused: list[RefusedWorkspaceSkill] | None = None,
 ) -> SkillsToolkit | None:
@@ -417,6 +420,7 @@ def build_skills_toolkit(
         workspace_roots=workspace_roots,
         output_file_policy=output_file_policy,
         worker_isolated=worker_isolated,
+        worker_mounts_workspace=worker_mounts_workspace,
     )
 
 

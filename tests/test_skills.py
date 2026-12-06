@@ -650,6 +650,7 @@ def test_skill_paths_use_execution_placement_not_output_policy(tmp_path: Path, w
         workspace_root=workspace,
         output_file_policy=ToolOutputFilePolicy(workspace_root=workspace),
         worker_isolated=worker_isolated,
+        worker_mounts_workspace=worker_isolated,
     )
     assert skills is not None
     workspace_directory = "skills/local-guide" if worker_isolated else workspace_skill.as_posix()

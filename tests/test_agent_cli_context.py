@@ -149,8 +149,13 @@ def test_the_knowledge_document_lists_each_base_the_agent_s_search_reaches(tmp_p
 
 
 def _build_with_skill_placement(runtime: ToolRuntimeContext, placement: str) -> AgentBuild:
-    """Offer local Bash with a worker-routed filesystem in the mixed case."""
-    process_env = {"MINDROOM_SANDBOX_EXECUTION_MODE": "all" if placement == "worker" else "local"}
+    """Offer local Bash or use a static worker, with or without the workspace mounted."""
+    process_env = {
+        "MINDROOM_WORKER_BACKEND": "static_runner",
+        "MINDROOM_SANDBOX_EXECUTION_MODE": "all" if placement in {"worker", "scratch"} else "local",
+    }
+    if placement == "worker":
+        process_env["MINDROOM_STATIC_RUNNER_AGENT_STORAGE"] = "true"
     if placement == "mixed":
         process_env["MINDROOM_SANDBOX_PROXY_URL"] = "http://runner.invalid"
     runtime = replace(runtime, runtime_paths=replace(runtime.runtime_paths, process_env=process_env))
@@ -163,7 +168,7 @@ def _build_with_skill_placement(runtime: ToolRuntimeContext, placement: str) -> 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("placement", ["local", "worker", "mixed"])
+@pytest.mark.parametrize("placement", ["local", "worker", "scratch", "mixed"])
 async def test_live_context_reads_workspace_and_operator_skills(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -179,7 +184,7 @@ async def test_live_context_reads_workspace_and_operator_skills(
         (folder / "SKILL.md").write_text(content)
     monkeypatch.setattr(skills_module, "default_skill_roots", lambda _roots: [tdd])
     build = _build_with_skill_placement(runtime, placement)
-    worker_isolated = placement == "worker"
+    worker_isolated = placement in {"worker", "scratch"}
     assert build.surface.output_file_policy is not None
     assert not build.surface.output_file_policy.tools_use_workdir
     turn = minimal_turn(build, session_preamble="", transient_memory="", system_enrichment=(), transient_enrichment=())
@@ -222,8 +227,11 @@ async def test_live_context_reads_workspace_and_operator_skills(
         )
     await owner.close()
     assert "last_used_at" in json.loads(usage.read_text())["code-review"]
-    review_directory = "skills/code-review" if worker_isolated else review.as_posix()
-    assert review_doc["text"].startswith(f"code-review\nDirectory: {review_directory}\nFiles: 'checklist.md'")
+    directory_line = {"worker": "Directory: skills/code-review\n", "scratch": ""}.get(
+        placement,
+        f"Directory: {review.as_posix()}\n",
+    )
+    assert review_doc["text"].startswith(f"code-review\n{directory_line}Files: 'checklist.md'")
     assert review_doc["text"].endswith("Read the whole diff first.")
     if worker_isolated:
         assert operator_doc["text"].startswith("tdd\nFiles: 'templates/unit.txt'")
@@ -244,13 +252,22 @@ def _assert_skill_file_hint(document: str) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mounts_workspace", [False, True], ids=["scratch-only", "workspace-mounted"])
 async def test_skills_use_worker_filesystem_paths_without_shell(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    mounts_workspace: bool,
 ) -> None:
-    """When the agent only has a worker filesystem, skill output must not name primary paths."""
+    """Worker tools can read skill content through the reader even if their filesystem mounts only scratch."""
     runtime = _runtime_context(tmp_path)
-    paths = replace(runtime.runtime_paths, process_env={"MINDROOM_SANDBOX_PROXY_URL": "http://runner.invalid"})
+    paths = replace(
+        runtime.runtime_paths,
+        process_env={
+            "MINDROOM_WORKER_BACKEND": "static_runner",
+            "MINDROOM_SANDBOX_PROXY_URL": "http://runner.invalid",
+            "MINDROOM_STATIC_RUNNER_AGENT_STORAGE": "true" if mounts_workspace else "false",
+        },
+    )
     runtime.config.agents["helper"] = AgentConfig(
         display_name="Helper",
         tools=["filesystem"],
@@ -286,10 +303,17 @@ async def test_skills_use_worker_filesystem_paths_without_shell(
 
     instructions = await call_entrypoint(skill, name="code-review")
     assert isinstance(instructions, str)
-    assert json.loads(instructions)["directory"] == "skills/code-review"
     binary = await call_entrypoint(skill, name="code-review", path="checklist.bin")
     assert isinstance(binary, str)
-    assert json.loads(binary)["runnable_path"] == "skills/code-review/checklist.bin"
+    workspace_skill, binary_file = json.loads(instructions), json.loads(binary)
+    assert workspace_skill["content"] == "Read the checklist.\n"
+    assert binary_file["binary"] is True
+    if mounts_workspace:
+        assert workspace_skill["directory"] == "skills/code-review"
+        assert binary_file["runnable_path"] == "skills/code-review/checklist.bin"
+    else:
+        assert "directory" not in workspace_skill
+        assert "runnable_path" not in binary_file
 
 
 def test_minimal_mode_does_not_offer_approval_hidden_skills(tmp_path: Path) -> None:

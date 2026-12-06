@@ -2524,6 +2524,7 @@ def create_agent(
             plugin_skill_roots=plugins.skill_roots,
             output_file_policy=output_file_policy,
             worker_isolated=worker_isolated,
+            worker_mounts_workspace=worker_isolated and worker_mounts_agent_workspace(runtime_paths),
             only=kept_skills,
             refused=refused_skills,
         )
