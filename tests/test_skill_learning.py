@@ -68,6 +68,7 @@ from mindroom.session_storage.store import ConversationStore
 from mindroom.session_storage.types import ConversationSession
 from mindroom.skill_learning import library
 from mindroom.skill_learning import runner as runner_module
+from mindroom.skill_learning.compact import AutoCompactionOutcome
 from mindroom.skill_learning.reviewer import review_conversation
 from mindroom.skill_learning.runner import SkillReviewRunner, _notice_files
 from mindroom.skill_learning.tools import (
@@ -87,6 +88,7 @@ from mindroom.skill_learning.transcript import (
     unreviewed_runs,
 )
 from mindroom.skill_learning.validation import MAX_SKILL_FILE_CHARS, SkillEditError, validate_installed_skill_update
+from mindroom.thread_models import set_thread_model_override
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry
@@ -1384,11 +1386,15 @@ async def test_cooldown_survives_no_op_failure_and_timeout(
     monkeypatch.setattr(runner_module, "time", clock)
     review = AsyncMock(side_effect=outcome)
     monkeypatch.setattr(runner_module, "review_conversation", review)
+    compaction = AsyncMock(return_value=AutoCompactionOutcome("none", {}))
+    monkeypatch.setattr(runner_module, "compact_recent_oversized_skill", compaction)
     _seed(config, paths, _correction("r1"))
     task = await _finish_turn(runner, config)
     assert task is not None
     await task
     assert runner._watermarks == {"mind:session": "r1"}
+    await asyncio.gather(*(task for _, task in runner._compactions.values()))
+    assert compaction.await_count == (1 if outcome is None else 0)
 
     _seed(config, paths, _correction("r1"), _correction("r2"), _tool_turn("r3"))
     clock.monotonic.return_value = 1899.0
@@ -1404,6 +1410,7 @@ async def test_cooldown_survives_no_op_failure_and_timeout(
     assert review.await_count == 2
     assert "Session: 2 turns." in review.await_args.kwargs["transcript"]
     assert runner._watermarks == {"mind:session": "r3"}
+    await runner.stop()
 
 
 @pytest.mark.asyncio
@@ -3061,3 +3068,110 @@ async def test_chat_skill_create_reserves_only_the_agents_configured_skills(tmp_
     result = json.loads(await manage_skill_in_chat(config, paths, "mind", root, SkillChange("create", name, content)))
     assert result["success"] is not allowlisted
     assert (root / name / "SKILL.md").exists() is not allowlisted
+
+
+@pytest.mark.asyncio
+async def test_post_review_compaction_shares_workspace_cooldown_and_clears_backoff_on_reload(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Completed reviews in separate conversations share one workspace throttle and editor routing."""
+    config, paths = _learner(tmp_path)
+    config.agents["mind"].skill_learning.cooldown_seconds = 60
+    config.models["editor"] = ModelConfig(provider="openai", id="test-editor")
+    set_thread_model_override(paths, thread_id="$thread", model_name="editor", entity_names=["mind"], config=config)
+    runner = _runner(paths, client=object())
+    clock = MagicMock()
+    monkeypatch.setattr(runner_module, "time", clock)
+    monkeypatch.setattr(runner_module, "review_conversation", AsyncMock())
+    notice = AsyncMock()
+    monkeypatch.setattr(runner_module, "send_message_result", notice)
+    compact = AsyncMock(
+        side_effect=[
+            AutoCompactionOutcome("applied", {"too-large": "revision"}),
+            AutoCompactionOutcome("error", {"too-large": "revision"}),
+            AutoCompactionOutcome("error", {"too-large": "revision"}),
+            AutoCompactionOutcome("none", {}),
+        ],
+    )
+    monkeypatch.setattr(runner_module, "compact_recent_oversized_skill", compact)
+
+    async def review(at: float, session: str) -> None:
+        clock.monotonic.return_value = at
+        _seed(config, paths, _correction(session), session_id=session)
+        review_task = await _finish_turn(runner, config, session, run_id=session, identity=ALICE)
+        assert review_task is not None
+        await review_task
+        await asyncio.gather(*(task for _, task in runner._compactions.values()))
+
+    await review(100, "first")
+    [state] = runner._compaction_state.values()
+    assert state.next_at == 160
+    assert state.skipped_revisions == {"too-large": "revision"}
+    assert compact.await_args.kwargs["model_name"] == "editor"
+    await runner.on_config_reload(config, config)
+    assert not state.skipped_revisions
+    await review(159, "second")
+    assert compact.await_count == 1
+    await review(160, "third")
+    assert state.failures == 1
+    assert state.next_at == 460
+    await review(459, "fourth")
+    assert compact.await_count == 2
+    await review(460, "fifth")
+    assert state.failures == 2
+    assert state.next_at == 1060
+    await runner.on_config_reload(config, config)
+    await review(461, "sixth")
+    assert compact.await_count == 4
+    assert state.failures == 0
+    assert compact.await_args.kwargs["skipped_revisions"] == {}
+    notice.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalidation", ["fence", "reload", "stop"])
+async def test_invalidation_cancels_and_drains_compaction_but_a_new_turn_does_not(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    invalidation: str,
+) -> None:
+    """One task per workspace survives turn cancellation but not the agent lifetime that scheduled it."""
+    config, paths = _learner(tmp_path)
+    runner = _runner(paths)
+    entered, drained = asyncio.Event(), asyncio.Event()
+
+    async def blocked(*_args: object, can_apply: Callable[[], bool], **_kwargs: object) -> AutoCompactionOutcome:
+        entered.set()
+        try:
+            await asyncio.Future()
+        finally:
+            assert not can_apply()
+            await asyncio.sleep(0)
+            drained.set()
+        pytest.fail("Compaction was not cancelled")
+
+    compact = AsyncMock(side_effect=blocked)
+    monkeypatch.setattr(runner_module, "review_conversation", AsyncMock())
+    monkeypatch.setattr(runner_module, "compact_recent_oversized_skill", compact)
+    for session in ("first", "second"):
+        _seed(config, paths, _correction(session), session_id=session)
+        review_task = await _finish_turn(runner, config, session, run_id=session)
+        assert review_task is not None
+        await review_task
+        await asyncio.wait_for(entered.wait(), 2)
+    [(_, task)] = runner._compactions.values()
+    compact.assert_awaited_once()
+    runner.cancel(config, agent_name="mind", session_id="first", identity=None)
+    assert not task.cancelling()
+
+    if invalidation == "fence":
+        async with runner.fence_agents({"mind"}):
+            assert drained.is_set()
+    elif invalidation == "reload":
+        await runner.on_config_reload(config, config)
+    else:
+        await runner.stop()
+    assert task.cancelled()
+    assert drained.is_set()
+    assert not runner._compactions

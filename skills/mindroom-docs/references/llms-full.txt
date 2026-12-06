@@ -5524,6 +5524,10 @@ Review log lines carry `kind: skill_learning`, so you can filter logs for them.
 
 ## Compacting learned skills
 
+After a skill review completes, MindRoom can compact one oversized, unpinned learner-owned skill per workspace per `skill_learning.cooldown_seconds`.
+It considers skills actually used in the past 14 days, newest use first, and skips any skill whose evidence would be truncated.
+Automatic compaction uses the review's editor model, logs its result without posting to chat, and keeps up to five text backups per skill under `skills/.backups/auto/`, separate from CLI backups.
+
 Use `mindroom skills compact` to review and shrink oversized learner-owned skills without editing pinned, human-owned, or installed skills.
 Start with one skill and inspect the proposed change:
 

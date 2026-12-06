@@ -27,8 +27,9 @@ from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.requester_identity import is_human_requester_id
 from mindroom.runtime_resolution import resolve_agent_execution, resolve_agent_storage
 from mindroom.session_storage.agent_storage import create_session_storage
+from mindroom.skill_learning.compact import compact_recent_oversized_skill
 from mindroom.skill_learning.library import archive_unused_skills
-from mindroom.skill_learning.reviewer import review_conversation
+from mindroom.skill_learning.reviewer import editor_model_name, review_conversation
 from mindroom.skill_learning.tools import ReviewFile, ReviewProgress, library_turn
 from mindroom.skill_learning.transcript import (
     P3Evidence,
@@ -58,9 +59,10 @@ logger = get_logger(__name__)
 _NOTICE_FILE_DIFF_CHARS = 4_000
 _NOTICE_DIFF_CHARS = 12_000
 _MAX_PENDING_CONVERSATIONS = 1024
+_MIN_COMPACTION_ERROR_BACKOFF_SECONDS = 300
 
 
-def _store_recent[T](entries: OrderedDict[str, T], key: str, value: T) -> None:
+def _store_recent[K, T](entries: OrderedDict[K, T], key: K, value: T) -> None:
     entries[key] = value
     entries.move_to_end(key)
     if len(entries) > _MAX_PENDING_CONVERSATIONS:
@@ -141,8 +143,16 @@ def _skills_root(config: Config, runtime_paths: RuntimePaths, scope: _ReviewScop
 
 
 @dataclass
+class _WorkspaceCompactionState:
+    agent: str
+    next_at: float = float("-inf")
+    failures: int = 0
+    skipped_revisions: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
 class SkillReviewRunner:
-    """Own per-conversation review gating and the lifecycle of reviews and earned notices."""
+    """Own skill review, compaction, and earned notice lifecycles."""
 
     runtime_paths: RuntimePaths
     bot_provider: Callable[[str], _NoticeBot | None]
@@ -151,7 +161,9 @@ class SkillReviewRunner:
     _pending: OrderedDict[str, P3Evidence] = field(default_factory=OrderedDict, init=False)
     _reviews: dict[str, asyncio.Task[None]] = field(default_factory=dict, init=False)
     _notices: dict[asyncio.Task[None], str] = field(default_factory=dict, init=False)
-    # A handoff, review and its notice share one agent lifetime. Invalidation retires the token before draining.
+    _compactions: dict[Path, tuple[str, asyncio.Task[None]]] = field(default_factory=dict, init=False)
+    _compaction_state: OrderedDict[Path, _WorkspaceCompactionState] = field(default_factory=OrderedDict, init=False)
+    # Work from a review shares one agent lifetime. Invalidation retires the token before draining.
     _lifetimes: dict[str, object] = field(default_factory=dict, init=False)
     _fenced_agents: set[str] = field(default_factory=set, init=False)
     _stopped: bool = field(default=False, init=False)
@@ -164,7 +176,7 @@ class SkillReviewRunner:
         session_id: str,
         identity: ToolExecutionIdentity | None,
     ) -> None:
-        """Stop the review a new reply supersedes, without cancelling its earned notice."""
+        """Stop the superseded review, without cancelling its notice or workspace compaction."""
         key = _ReviewScope(agent_name, session_id, identity).key(config, self.runtime_paths)
         if (task := self._reviews.get(key)) is not None and not task.cancelling():
             task.cancel()
@@ -277,13 +289,20 @@ class SkillReviewRunner:
                 for key in list(scopes):
                     if key.partition(":")[0] in retired:
                         del scopes[key]
+        for root, state in list(self._compaction_state.items()):
+            if state.agent in retired:
+                del self._compaction_state[root]
+                continue
+            state.skipped_revisions.clear()
+            state.next_at = float("-inf") if state.failures else state.next_at
+            state.failures = 0
 
     def begin_shutdown(self) -> None:
         """Fence new reviews and notice sends before the first shutdown await."""
         self._stopped = True
 
     async def stop(self) -> None:
-        """Fence and drain both reviews and notices before their bots stop."""
+        """Fence and drain skill maintenance and notices before their bots stop."""
         self.begin_shutdown()
         await self._invalidate(None)
 
@@ -296,6 +315,7 @@ class SkillReviewRunner:
                 self._lifetimes.pop(name, None)
         tasks = [task for key, task in self._reviews.items() if agents is None or key.partition(":")[0] in agents]
         tasks.extend(task for task, name in self._notices.items() if agents is None or name in agents)
+        tasks.extend(task for name, task in self._compactions.values() if agents is None or name in agents)
         for task in tasks:
             if not task.cancelling():
                 task.cancel()
@@ -336,7 +356,7 @@ class SkillReviewRunner:
         log_context = _review_log_context(scope, correlation_id)
         try:
             with bound_log_context(**log_context), bind_llm_request_log_context(**log_context):
-                await self._run_review(config, scope, transcript, lifetime, progress)
+                skills_root = await self._run_review(config, scope, transcript, lifetime, progress)
         except asyncio.CancelledError:
             if not progress.changes and self._last_attempt_at.get(key) == attempt_at:
                 if previous_attempt is None:
@@ -347,6 +367,90 @@ class SkillReviewRunner:
         # A later chat skill_manage call may have moved this watermark while the review ran.
         if self._is_current(scope.agent, lifetime) and self._watermarks.get(key) == after_run_id:
             _store_recent(self._watermarks, key, run_id)
+            if skills_root is not None:
+                self._maybe_schedule_compaction(config, scope, skills_root, correlation_id, lifetime)
+
+    def _maybe_schedule_compaction(
+        self,
+        config: Config,
+        scope: _ReviewScope,
+        skills_root: Path,
+        correlation_id: str,
+        lifetime: object,
+    ) -> None:
+        if scope.agent in self._fenced_agents or not self._is_current(scope.agent, lifetime):
+            return
+        if (running := self._compactions.get(skills_root)) is not None and not running[1].done():
+            return
+        state = self._compaction_state.get(skills_root) or _WorkspaceCompactionState(scope.agent)
+        if time.monotonic() < state.next_at:
+            return
+        task = create_background_task(
+            self._compact(config, scope, skills_root, correlation_id, lifetime, state),
+            name=f"skill_compact:{scope.agent}",
+            context=contextvars.Context(),
+        )
+        self._compactions[skills_root] = (scope.agent, task)
+
+        def forget(done: asyncio.Task[None]) -> None:
+            if self._compactions.get(skills_root) == (scope.agent, done):
+                del self._compactions[skills_root]
+
+        task.add_done_callback(forget, context=contextvars.Context())
+
+    async def _compact(
+        self,
+        config: Config,
+        scope: _ReviewScope,
+        skills_root: Path,
+        correlation_id: str,
+        lifetime: object,
+        state: _WorkspaceCompactionState,
+    ) -> None:
+        settings = config.agents[scope.agent].skill_learning
+        log_context = _review_log_context(scope, correlation_id)
+        with bound_log_context(**log_context), bind_llm_request_log_context(**log_context):
+            outcome = await compact_recent_oversized_skill(
+                config,
+                self.runtime_paths,
+                scope.agent,
+                skills_root=skills_root,
+                model_name=editor_model_name(config, self.runtime_paths, scope.agent, scope.identity),
+                session_id=scope.session,
+                identity=scope.identity,
+                skipped_revisions=state.skipped_revisions,
+                can_apply=lambda: self._is_current(scope.agent, lifetime),
+                timeout_seconds=settings.timeout_seconds,
+            )
+            if not self._is_current(scope.agent, lifetime):
+                return
+            state.agent, state.skipped_revisions = scope.agent, outcome.skipped_revisions
+            _store_recent(self._compaction_state, skills_root, state)
+            if outcome.status in ("applied", "changed"):
+                state.failures = 0
+                state.next_at = time.monotonic() + settings.cooldown_seconds
+                if outcome.status == "applied":
+                    logger.info(
+                        "Automatically compacted learned skill",
+                        skill=outcome.name,
+                        before=outcome.before,
+                        after=outcome.after,
+                        backup_path=outcome.backup_path,
+                        summary=outcome.summary,
+                    )
+                else:
+                    logger.info("Skill changed during automatic compaction; leaving it alone", skill=outcome.name)
+            elif outcome.status == "error":
+                state.failures += 1
+                base = max(settings.cooldown_seconds, _MIN_COMPACTION_ERROR_BACKOFF_SECONDS)
+                backoff = min(86_400, base * 2 ** min(state.failures - 1, 6))
+                state.next_at = time.monotonic() + backoff
+                logger.warning(
+                    "Automatic skill compaction failed",
+                    skill=outcome.name,
+                    error=outcome.error,
+                    backoff=backoff,
+                )
 
     async def _run_review(
         self,
@@ -355,7 +459,7 @@ class SkillReviewRunner:
         transcript: str,
         lifetime: object,
         progress: ReviewProgress,
-    ) -> None:
+    ) -> Path | None:
         settings = config.agents[scope.agent].skill_learning
         try:
             skills_root = await asyncio.to_thread(_skills_root, config, self.runtime_paths, scope)
@@ -386,8 +490,10 @@ class SkillReviewRunner:
             )
         except TimeoutError:
             logger.info("Skill review reached its timeout")
+            return None
         except Exception:
             logger.exception("Skill review failed")
+            return None
         finally:
             # The notice runs on its own, so a new response that stops the review after its writes landed cannot stop
             # the notice too; shutdown and config invalidation send none.
@@ -399,6 +505,7 @@ class SkillReviewRunner:
                 self._notices[task] = scope.agent
                 task.add_done_callback(lambda done: self._notices.pop(done, None))
         logger.info("Skill review finished", changed=sorted(progress.changes))
+        return skills_root
 
     async def _notify(self, scope: _ReviewScope, progress: ReviewProgress, lifetime: object) -> None:
         """Tell the conversation which skills its review changed, like Hermes' self-improvement summary."""

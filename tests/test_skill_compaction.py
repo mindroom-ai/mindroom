@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import stat
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 from unittest.mock import Mock
 
@@ -21,18 +23,32 @@ from mindroom.constants import resolve_runtime_paths
 from mindroom.providers import registry
 from mindroom.providers.openai.schema import strict_response_schema
 from mindroom.runtime_resolution import resolve_agent_runtime
+from mindroom.session_storage.agent_storage import create_session_storage
+from mindroom.session_storage.types import ConversationSession
 from mindroom.skill_learning import compact as compaction
-from mindroom.skill_learning.compact import CompactedSkill, CompactedSupportFile, compact_skills
+from mindroom.skill_learning.compact import (
+    AutoCompactionOutcome,
+    CompactedSkill,
+    CompactedSupportFile,
+    compact_recent_oversized_skill,
+    compact_skills,
+)
 from mindroom.skill_learning.library import MAX_LEARNED_SKILL_TOTAL_BYTES, MAX_LEARNED_SUPPORT_FILE_CHARS
+from mindroom.skill_learning.tools import SkillChange, manage_skill_in_chat
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, build_requester_execution_identity
-from tests.conftest import install_model_providers
-from tests.fakes.scripted_model import Await, ScriptedModel, answer
+from mindroom.usage.stats import collect_admin_usage
+from tests.conftest import install_model_providers, seed_session_row
+from tests.fakes.scripted_model import Await, ScriptedModel, answer, usage
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
     from typing import Any
 
     from mindroom.constants import RuntimePaths
+
+_NOW = datetime(2026, 12, 1, tzinfo=UTC)
+_IDENTITY = ToolExecutionIdentity("matrix", "helper", "@user:example.test", "!room:example.test", None, None, "session")
 
 
 @dataclass(frozen=True)
@@ -673,3 +689,197 @@ def test_compact_cli_resolves_only_the_requested_private_workspace(
     if routing:
         assert (unscoped_skill / "SKILL.md").read_bytes() == unscoped_original
     assert not library.root.exists()
+
+
+@pytest.fixture
+def used_library(library: _Library) -> _Library:
+    """Seed the conversation that owns automatic compaction's usage."""
+    storage = create_session_storage("helper", library.config, library.paths, execution_identity=_IDENTITY)
+    seed_session_row(storage, ConversationSession(session_id="session", kind="agent", owner_id="helper"))
+    return library
+
+
+def _use(root: Path, **ages: int | None) -> None:
+    records = {name: {"created_at": _NOW.isoformat()} for name in ages}
+    for name, age in ages.items():
+        if age is not None:
+            records[name]["last_used_at"] = (_NOW - timedelta(days=age)).isoformat()
+    (root / ".usage.json").write_text(json.dumps(records))
+
+
+async def _auto(
+    library: _Library,
+    skipped: dict[str, str] | None = None,
+    *,
+    timeout_seconds: float = 5,
+    can_apply: Callable[[], bool] = lambda: True,
+) -> AutoCompactionOutcome:
+    return await compact_recent_oversized_skill(
+        library.config,
+        library.paths,
+        "helper",
+        skills_root=library.root,
+        model_name="default",
+        session_id="session",
+        identity=_IDENTITY,
+        skipped_revisions=skipped or {},
+        can_apply=can_apply,
+        timeout_seconds=timeout_seconds,
+        now=_NOW,
+    )
+
+
+@pytest.mark.asyncio
+async def test_auto_compacts_only_the_hottest_eligible_skill_and_prunes_its_backups(
+    used_library: _Library,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A recent load, ownership, and bloat are all necessary; automatic backups stay isolated."""
+    root = used_library.root
+    for name, flags in [
+        ("deploy-checks", "learned: true"),
+        ("tied", "learned: true"),
+        ("older", "learned: true"),
+        ("cold", "learned: true"),
+        ("unused", "learned: true"),
+        ("pinned", "learned: true, pinned: true"),
+        ("human", "learned: false"),
+    ]:
+        _skill(root, directory=name, markdown=_markdown(name, "Advice.\n" * 2000, flags=flags))
+    _skill(root, directory="small", markdown=_markdown("small"))
+    _use(root, **{"deploy-checks": 2}, tied=2, older=3, cold=15, unused=None, pinned=0, human=0, small=0)
+    backup_root = root / ".backups"
+    auto_backups = backup_root / "auto" / "deploy-checks"
+    operator = backup_root / "20200101T000000000000Z" / "deploy-checks"
+    operator.mkdir(parents=True)
+    (operator / "SKILL.md").write_text("Operator backup.")
+    for day in range(1, 8):
+        old = auto_backups / f"202001{day:02d}T000000000000Z" / "references"
+        old.mkdir(parents=True)
+        (old / "rule.md").write_text("Old notes.")
+    (auto_backups / "20200101T000000000000Z" / "link").symlink_to(operator, target_is_directory=True)
+    before = {path: data for path, data in _snapshot(root).items() if not path.startswith(".backups")}
+    model = _install(monkeypatch)
+
+    result = await _auto(used_library)
+
+    assert result.status == "applied", result.error
+    assert result.directory == "deploy-checks"
+    assert len(model.requests) == 1
+    assert result.backup_path is not None
+    assert result.backup_path.parent == auto_backups
+    assert (result.backup_path / "SKILL.md").read_bytes() == before["deploy-checks/SKILL.md"]
+    assert sorted(p.name for p in auto_backups.iterdir()) == [
+        *(f"202001{day:02d}T000000000000Z" for day in range(4, 8)),
+        result.backup_path.name,
+    ]
+    assert (operator / "SKILL.md").read_text() == "Operator backup."
+    before["deploy-checks/SKILL.md"] = _markdown().encode()
+    assert {path: data for path, data in _snapshot(root).items() if not path.startswith(".backups")} == before
+
+
+@pytest.mark.asyncio
+async def test_auto_skips_incomplete_or_impossible_evidence_until_the_revision_changes(
+    used_library: _Library,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Don't pay for truncated evidence or leave other eligible skills waiting behind an oversize asset."""
+    root = used_library.root
+    _skill(root)
+    long_skill = _skill(root, directory="long", markdown=_markdown("long", "Detailed evidence.\n" * 4000))
+    opaque = _skill(root, directory="opaque", markdown=_markdown("opaque"))
+    (opaque / "asset.bin").write_bytes(b"\0" * (MAX_LEARNED_SKILL_TOTAL_BYTES + 1))
+    _use(root, **{"deploy-checks": 2}, long=0, opaque=1)
+    evidence = Mock(wraps=compaction._evidence)
+    monkeypatch.setattr(compaction, "_evidence", evidence)
+    model = _install(monkeypatch)
+
+    first = await _auto(used_library)
+    assert first.status == "applied"
+    assert first.directory == "deploy-checks"
+    assert first.skipped_revisions.keys() == {"long", "opaque"}
+    assert len(model.requests) == 1
+    assert evidence.call_count == 2
+    unchanged = await _auto(used_library, first.skipped_revisions)
+    assert unchanged.status == "none"
+    assert unchanged.skipped_revisions == first.skipped_revisions
+    assert evidence.call_count == 2
+
+    opaque.rename(root.parent / "gone")
+    (long_skill / "SKILL.md").write_text(_markdown("long", "Advice.\n" * 2000))
+    _install(monkeypatch, _plan(_markdown("long")))
+    retried = await _auto(used_library, unchanged.skipped_revisions)
+    assert retried.status == "applied"
+    assert retried.directory == "long"
+    assert not retried.skipped_revisions
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid_plan", [False, True], ids=["conflict", "invalid-plan"])
+async def test_auto_releases_library_during_inference_and_bills_a_lost_write(
+    used_library: _Library,
+    monkeypatch: pytest.MonkeyPatch,
+    invalid_plan: bool,
+) -> None:
+    """A chat edit can land during inference; bill the result even when validation or apply refuses it."""
+    skill = _skill(used_library.root)
+    support = skill / "rules.md"
+    support.write_text("Original rule.")
+    _use(used_library.root, **{"deploy-checks": 0})
+
+    async def edit_during_inference() -> None:
+        result = await manage_skill_in_chat(
+            used_library.config,
+            used_library.paths,
+            "helper",
+            used_library.root,
+            SkillChange("patch", "deploy-checks", file_path="rules.md", old_string="Original", new_string="Better"),
+        )
+        assert json.loads(result)["success"]
+
+    plan = _plan(_markdown("wrong-name")) if invalid_plan else _plan()
+    model = ScriptedModel([[Await(edit_during_inference), *answer(plan.model_dump_json(), usage(100, 10))]])
+    install_model_providers(monkeypatch, {"default": model})
+    result = await _auto(used_library)
+
+    assert result.status == ("error" if invalid_plan else "changed"), result.error
+    assert support.read_text() == "Better rule."
+    assert not (used_library.root / ".backups").exists()
+    report = collect_admin_usage(config=used_library.config, runtime_paths=used_library.paths, include_requests=True)
+    [row] = report.request_breakdown
+    assert row.kind == "skill_learning"
+    assert row.user_id == _IDENTITY.requester_id
+
+
+@pytest.mark.asyncio
+async def test_auto_honors_memory_policy_timeout_and_apply_fence(
+    used_library: _Library,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Deny the memory destination and refuse writes on either timeout or retirement during inference."""
+    _skill(used_library.root)
+    _use(used_library.root, **{"deploy-checks": 0})
+    before = _snapshot(used_library.root)
+    used_library.config.ai_policy = AIPolicyConfig(default="any", purposes={"memory": []})
+    builder = Mock(side_effect=AssertionError("Built a disallowed adapter"))
+    monkeypatch.setattr(registry, "_build_adapter", builder)
+    denied = await _auto(used_library)
+    assert denied.status == "error"
+    assert "blocked for memory" in (denied.error or "")
+    builder.assert_not_called()
+    used_library.config.ai_policy = None
+
+    install_model_providers(monkeypatch, {"default": ScriptedModel([[Await(asyncio.Event().wait)]])})
+    timeout = await _auto(used_library, timeout_seconds=0.05)
+    assert timeout.status == "error"
+    assert timeout.error == "TimeoutError"
+    retired = False
+
+    async def retire() -> None:
+        nonlocal retired
+        retired = True
+
+    model = ScriptedModel([[Await(retire), *answer(_plan().model_dump_json())]])
+    install_model_providers(monkeypatch, {"default": model})
+    assert (await _auto(used_library, can_apply=lambda: not retired)).status == "cancelled"
+    assert _snapshot(used_library.root) == before

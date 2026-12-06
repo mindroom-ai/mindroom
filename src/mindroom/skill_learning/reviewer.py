@@ -47,7 +47,7 @@ if TYPE_CHECKING:
     from mindroom.skill_learning.tools import ReviewProgress
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
-__all__ = ["review_conversation"]
+__all__ = ["editor_model_name", "review_conversation"]
 
 logger = get_logger(__name__)
 
@@ -62,7 +62,7 @@ class _TriageDecision(BaseModel):
     proposed_rule: str
 
 
-def _editor_model_name(
+def editor_model_name(
     config: Config,
     runtime_paths: RuntimePaths,
     agent_name: str,
@@ -292,7 +292,7 @@ async def review_conversation(
         )
         sections.insert(1, ("Unverified Stage 1 hypothesis", proposed))
 
-    model_name = _editor_model_name(config, runtime_paths, agent_name, identity)
+    model_name = editor_model_name(config, runtime_paths, agent_name, identity)
     model = provider_registry.build_model_provider(
         config,
         runtime_paths,
