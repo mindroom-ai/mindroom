@@ -29,7 +29,7 @@ from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call
 from mindroom.tool_system.output_files import tool_workdir
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry
-from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT
+from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT, ToolGate
 from mindroom.tool_system.toolkits import adapt_toolkit
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, agent_workspace_root_path
 from tests.conftest import bind_runtime_paths, install_model_providers
@@ -720,6 +720,38 @@ async def test_skill_paths_follow_the_shell_only_if_it_is_offered(
     assert json.loads(str(result.content))["directory"] == (
         "skills/release-check" if expected_in_worker else skill_dir.as_posix()
     )
+
+
+@pytest.mark.asyncio
+async def test_skill_paths_follow_an_approval_gated_host_shell_without_the_sandboxed_command(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The offered host shell needs host skill paths even when filesystem tools are worker-routed."""
+    skill_dir = _write_skill(_runtime_paths(tmp_path), "release-check")
+    host_shell = "run_unsandboxed_shell_command"
+    build, _ = _build(
+        tmp_path,
+        monkeypatch,
+        agent_cfg={
+            "tools": [{"shell": {"local_sandbox": "read_only", "include_tools": [host_shell]}}, "filesystem"],
+            "worker_tools": ["filesystem"],
+        },
+        defaults={"allow_shell_without_worker": True},
+        process_env={"MINDROOM_WORKER_BACKEND": "kubernetes", "MINDROOM_SANDBOX_PROXY_TOKEN": "test-token"},
+    )
+
+    assert "read_file" in build.spec.model_functions
+    assert "run_shell_command" not in build.spec.functions
+    assert build.spec.model_functions[host_shell].gate is ToolGate.CONFIRM
+    result = await execute_tool_call(
+        build.spec.functions["skill"],
+        {"name": "release-check"},
+        ToolCallContext(run_id="run", session_id="session", user_id="@alice:localhost", call_id="call-1"),
+        middleware=build.tool_policy,
+    )
+    assert not result.is_error
+    assert json.loads(str(result.content))["directory"] == skill_dir.as_posix()
 
 
 def test_skills_deduplication_diagnostics_overrides_and_cache_stability(

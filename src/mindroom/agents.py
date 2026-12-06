@@ -1566,12 +1566,12 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
             entries.append(_ToolkitEntry(adapted=peer_adapted, toolkit=peer_tools))
     # Wire-deferred tools are built in entries; minimal mode must bind its CLI-deferred shell before it can run.
     if "shell" in deferred_configs or any(
-        function.registered_toolkit == "shell" and function.name == "run_shell_command"
+        function.registered_toolkit == "shell"
         for function in _discoverable_functions(entries, portable_deferred_tools=portable_deferred_tools)
     ):
         skills_in_worker = agent_tools.runs_in_worker("shell", placement)
     else:
-        # Unlike the build-time attachment placement, skill paths can follow the workspace tools that survived.
+        # Include built workspace tools without top-level schemas: Code Mode can call them too.
         workspace_tools = {
             name
             for entry in entries
