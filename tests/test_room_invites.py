@@ -1064,18 +1064,22 @@ async def test_startup_joins_configured_and_retained_before_invited_only_rooms(t
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failed_write", ["invited-rooms", "join-fences"])
-async def test_startup_continues_when_forgetting_an_unreachable_invited_room_fails(
+@pytest.mark.parametrize(
+    "prune_blocker",
+    ["configured-join-failed", "configured-reconcile-failed", "invited-room-joined", "unknown-membership"],
+)
+async def test_startup_keeps_denied_invited_rooms_when_other_memberships_are_unsettled(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    failed_write: str,
+    prune_blocker: str,
 ) -> None:
-    """A prune write failure preserves the saved room without blocking the next join."""
+    """An invited room may be reachable once its prerequisite membership settles."""
     config = _invitee_config(tmp_path)
-    stale, reachable = "!a-stale:localhost", "!b-reachable:localhost"
+    restricted, other = "!a-restricted:localhost", "!b-prerequisite:localhost"
     invited_path = _invited_rooms_path(config, _INVITEE)
-    for room_id in (stale, reachable):
-        remember_invited_room(invited_path, room_id)
+    remember_invited_room(invited_path, restricted)
+    if prune_blocker == "invited-room-joined":
+        remember_invited_room(invited_path, other)
 
     async def join(
         room_id: str,
@@ -1084,25 +1088,90 @@ async def test_startup_continues_when_forgetting_an_unreachable_invited_room_fai
         on_http_error: Callable[[HttpError], None] | None = None,
     ) -> bool:
         assert target_membership == "join"
-        if room_id == stale:
-            assert on_http_error is not None
-            on_http_error(HttpError(404, "M_NOT_FOUND"))
-            return False
-        return True
+        if room_id == other and prune_blocker == "invited-room-joined":
+            return True
+        if on_http_error is not None:
+            on_http_error(HttpError(403, "M_FORBIDDEN") if room_id == restricted else HttpError(503))
+        return False
+
+    change_membership = AsyncMock(side_effect=join)
+    lifecycle = _invitee_room_lifecycle(config, change_membership)
+    if prune_blocker.startswith("configured-"):
+        lifecycle.deps = replace(lifecycle.deps, get_configured_rooms=lambda: [other])
+    if prune_blocker == "configured-reconcile-failed":
+        monkeypatch.setattr(bot_room_lifecycle, "get_joined_rooms", AsyncMock(return_value=[other]))
+    elif prune_blocker == "unknown-membership":
+        monkeypatch.setattr(bot_room_lifecycle, "get_joined_rooms", AsyncMock(return_value=None))
+
+    with capture_logs() as logs:
+        await lifecycle.join_configured_rooms()
+
+    attempts = [args[0] for args, _ in change_membership.await_args_list]
+    expected = {
+        "configured-join-failed": [other, restricted],
+        "configured-reconcile-failed": [other, restricted],
+        "invited-room-joined": [restricted, other],
+        "unknown-membership": [restricted],
+    }
+    assert attempts == expected[prune_blocker]
+    assert restricted in lifecycle.invited_room_ids()
+    assert lifecycle.decrypt_notice_is_fenced(restricted)
+    assert any(
+        entry["event"] == "Failed to join room" and entry["room_id"] == restricted and entry["log_level"] == "warning"
+        for entry in logs
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed_write", ["invited-rooms", "join-fences"])
+async def test_startup_continues_when_forgetting_an_unreachable_invited_room_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failed_write: str,
+) -> None:
+    """A prune write failure preserves the saved room without blocking other cleanup."""
+    config = _invitee_config(tmp_path)
+    stale, other = "!a-stale:localhost", "!b-stale:localhost"
+    invited_path = _invited_rooms_path(config, _INVITEE)
+    for room_id in (stale, other):
+        remember_invited_room(invited_path, room_id)
+
+    async def join(
+        _room_id: str,
+        target_membership: str,
+        *,
+        on_http_error: Callable[[HttpError], None] | None = None,
+    ) -> bool:
+        assert target_membership == "join"
+        assert on_http_error is not None
+        on_http_error(HttpError(404, "M_NOT_FOUND"))
+        return False
 
     change_membership = AsyncMock(side_effect=join)
     lifecycle = _invitee_room_lifecycle(config, change_membership)
     if failed_write == "invited-rooms":
-        monkeypatch.setattr(invited_rooms_store, "_save_invited_rooms", lambda *_args: False)
+        save = invited_rooms_store._save_invited_rooms
+        monkeypatch.setattr(
+            invited_rooms_store,
+            "_save_invited_rooms",
+            lambda path, rooms: stale in rooms and save(path, rooms),
+        )
     else:
-        clear_fence = AsyncMock(side_effect=OSError("read-only fence store"))
+        clear = lifecycle._clear_join_decrypt_notice_fence
+
+        async def clear_fence(room_id: str) -> None:
+            if room_id == stale:
+                msg = "read-only fence store"
+                raise OSError(msg)
+            await clear(room_id)
+
         monkeypatch.setattr(lifecycle, "_clear_join_decrypt_notice_fence", clear_fence)
 
     with capture_logs() as logs:
         await lifecycle.join_configured_rooms()
 
-    assert [args[0] for args, _ in change_membership.await_args_list] == [stale, reachable]
-    assert lifecycle.invited_room_ids() == {stale, reachable}
+    assert [args[0] for args, _ in change_membership.await_args_list] == [stale, other]
+    assert lifecycle.invited_room_ids() == {stale}
     assert [
         (entry["log_level"], entry["room_id"], entry["exc_info"])
         for entry in logs

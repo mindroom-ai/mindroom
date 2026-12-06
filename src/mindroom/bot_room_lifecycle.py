@@ -453,25 +453,41 @@ class BotRoomLifecycle:
                 await self._room_joined(room_id)
                 await self.deps.on_configured_room_joined(room_id)
 
+        configured_join_failed = False
+        joined_any_invited = False
+        denied_invited: list[tuple[str, HttpError]] = []
         for room_id in desired_rooms:
             if room_id in current_rooms:
                 self._logger().debug("Already joined room", room_id=room_id)
                 if not await self.deps.change_membership(room_id, "join"):
+                    configured_join_failed |= room_id in configured_and_retained
                     self._logger().warning("Failed to reconcile joined room", room_id=room_id)
                     continue
             else:
                 http_errors: list[HttpError] = []
                 if not await self._join_room_with_decrypt_notice_fence(room_id, on_http_error=http_errors.append):
-                    if not (
+                    configured_join_failed |= room_id in configured_and_retained
+                    error = http_errors[0] if http_errors else None
+                    if (
                         room_id in invited_only
-                        and http_errors
-                        and await self._forget_unreachable_invited_room(room_id, http_errors[0])
+                        and error is not None
+                        and (error.status, error.errcode) in {(403, "M_FORBIDDEN"), (404, "M_NOT_FOUND")}
                     ):
+                        denied_invited.append((room_id, error))
+                    else:
                         self._logger().warning("Failed to join room", room_id=room_id)
                     continue
+                joined_any_invited |= room_id in invited_only
                 self._logger().info("Joined room", room_id=room_id)
             await self._room_joined(room_id)
             await self.deps.on_configured_room_joined(room_id)
+
+        # A missing or newly joined prerequisite can make a denied room reachable on the next pass.
+        can_prune = joined_rooms is not None and not configured_join_failed and not joined_any_invited
+        for room_id, error in denied_invited:
+            if not can_prune or not await self._forget_unreachable_invited_room(room_id, error):
+                self._logger().warning("Failed to join room", room_id=room_id)
+
         # Membership of a contact room with another deployment's agent can change while no live event reaches it.
         await reconcile_remote_contacts(
             self._config(),
@@ -482,8 +498,6 @@ class BotRoomLifecycle:
 
     async def _forget_unreachable_invited_room(self, room_id: str, error: HttpError) -> bool:
         """Remove a stale saved room, without dropping its pending invite or racing a new join."""
-        if (error.status, error.errcode) not in {(403, "M_FORBIDDEN"), (404, "M_NOT_FOUND")}:
-            return False
         # Serialize persistence and fence cleanup with invite/listed joins, but never wait for one in progress.
         lock = self._lock_for_room(self._invite_join_locks, room_id)
         try:
