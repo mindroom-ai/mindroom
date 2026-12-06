@@ -581,11 +581,15 @@ def parse_skill_markdown(content: str, *, require_frontmatter: bool = True) -> t
             return {}, content.strip()
         msg = "Skill missing frontmatter"
         raise SkillMarkdownError(msg)
+    preamble = _frontmatter_yaml(content, match)
     try:
-        frontmatter = yaml_io.safe_load_without_aliases(_frontmatter_yaml(content, match))
+        frontmatter = yaml_io.safe_load_without_aliases(preamble)
     except Exception as exc:
         msg = f"Failed to parse skill frontmatter: {exc}"
         raise SkillMarkdownError(msg) from exc
+    # YAML returns None for both an empty document and a null scalar; only the former means no fields.
+    if frontmatter is None and all(not line.strip() or line.lstrip().startswith("#") for line in preamble.splitlines()):
+        frontmatter = {}
     if not isinstance(frontmatter, dict):
         msg = "Skill frontmatter must be a mapping"
         raise SkillMarkdownError(msg)

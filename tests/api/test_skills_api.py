@@ -131,8 +131,14 @@ def test_update_skill(
 
 @pytest.mark.parametrize(
     "frontmatter",
-    ["", "---\nname: deploy-check\n---\n\n", "---\ndescription: ''\n---\n\n"],
-    ids=["plain-markdown", "missing-description", "fallback-name-and-description"],
+    [
+        "",
+        "---\nname: deploy-check\n---\n\n",
+        "---\ndescription: ''\n---\n\n",
+        "---\n---\n\n",
+        "---\n# Handwritten skill\n---\n\n",
+    ],
+    ids=["plain-markdown", "missing-description", "fallback-name-and-description", "empty", "comment-only"],
 )
 def test_can_edit_installed_skills_with_discovery_fallbacks(
     test_client: TestClient,
@@ -319,11 +325,12 @@ def test_delete_skill_forbidden(
         "---\nname: test-skill\ndescription: Use when: broken YAML\n---\nBody.\n",
         "---\n- not a mapping\n---\nBody.\n",
         "---\nnull\n---\nBody.\n",
+        "---\nfalse\n---\nBody.\n",
         "password = '" + "x" * 24 + "'\n",
         "Body with NUL bytes\x00",
         "x" * 100_001,
     ],
-    ids=["rename", "blank-name", "malformed-yaml", "non-mapping", "null", "credential", "binary", "oversized"],
+    ids=["rename", "blank-name", "malformed-yaml", "non-mapping", "null", "false", "credential", "binary", "oversized"],
 )
 def test_update_rejects_invalid_frontmatter_renames_and_unsafe_writes(
     test_client: TestClient,

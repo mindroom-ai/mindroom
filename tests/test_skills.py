@@ -1148,10 +1148,19 @@ async def test_workspace_skill_loads_on_the_event_loop_record_usage_in_a_thread(
     assert "last_used_at" in json.loads((workspace_skills / ".usage.json").read_text(encoding="utf-8"))["local"]
 
 
-def test_workspace_discovery_fills_missing_frontmatter_fields(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("yaml_preamble", "description"),
+    [("description: Check it\r\n", "Check it"), ("", "bare"), ("# Handwritten skill\r\n", "bare")],
+    ids=["missing-name", "empty", "comment-only"],
+)
+def test_workspace_discovery_fills_missing_frontmatter_fields(
+    tmp_path: Path,
+    yaml_preamble: str,
+    description: str,
+) -> None:
     """Handwritten skills need not use the stricter format required by skill_manage."""
     storage, root = _workspace_skills(tmp_path)
-    raw = "---\r\ndescription: Check it\r\n---\r\n# Body\r\n"
+    raw = f"---\r\n{yaml_preamble}---\r\n# Body\r\n"
     child = root / "bare"
     child.mkdir()
     (child / "SKILL.md").write_bytes(raw.encode())
@@ -1159,8 +1168,9 @@ def test_workspace_discovery_fills_missing_frontmatter_fields(tmp_path: Path) ->
     assert skills is not None
     for path in ((), ("",), ("SKILL.md",), ("./SKILL.md",)):
         payload = _call(skills, "skill", "bare", *path)
+        assert payload["skill_name"] == "bare"
         assert payload["content"] == raw
-        assert payload["description"] == "Check it"
+        assert payload["description"] == description
 
 
 def test_lazy_listing_bounds_do_not_authorize_reads(tmp_path: Path) -> None:
