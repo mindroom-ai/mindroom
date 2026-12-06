@@ -86,6 +86,22 @@ def _create_mouse_event(api: Any, kind: int, point: tuple[int, int], button: int
     return event
 
 
+def _create_scroll_event(api: Any, *, clicks: int, horizontal: bool) -> Any:  # noqa: ANN401
+    # Callers pass +clicks for up/right and -clicks for down/left.
+    # Quartz uses +up/-down on wheel1 and +left/-right on wheel2.
+    event = api.CGEventCreateScrollWheelEvent(
+        None,
+        api.kCGScrollEventUnitLine,
+        2,
+        0 if horizontal else clicks,
+        -clicks if horizontal else 0,
+    )
+    if event is None:
+        msg = "macOS could not create a scroll event."
+        raise RuntimeError(msg)
+    return event
+
+
 def _modifier_flags(api: Any, modifiers: Sequence[str]) -> int:  # noqa: ANN401
     masks = {
         "cmd": int(getattr(api, "kCGEventFlagMaskCommand", _CMD_FLAG_MASK)) | _CMD_DEVICE_MASK,
@@ -340,16 +356,7 @@ def scroll(
     api = _quartz()
     move(x, y, check=check)
     _run_check(check, (x, y))
-    event = api.CGEventCreateScrollWheelEvent(
-        None,
-        api.kCGScrollEventUnitLine,
-        2,
-        0 if horizontal else clicks,
-        clicks if horizontal else 0,
-    )
-    if event is None:
-        msg = "macOS could not create a scroll event."
-        raise RuntimeError(msg)
+    event = _create_scroll_event(api, clicks=clicks, horizontal=horizontal)
     api.CGEventPost(api.kCGHIDEventTap, event)
 
 
@@ -482,16 +489,7 @@ def scroll_background(
     check((x, y))
     _settle_pointer(_PidTarget(pid, window_id, window_rect, next(_CLICK_GROUP_IDS)), (x, y), on_post)
     check((x, y))
-    event = api.CGEventCreateScrollWheelEvent(
-        None,
-        api.kCGScrollEventUnitLine,
-        2,
-        0 if horizontal else clicks,
-        clicks if horizontal else 0,
-    )
-    if event is None:
-        msg = "macOS could not create a scroll event."
-        raise RuntimeError(msg)
+    event = _create_scroll_event(api, clicks=clicks, horizontal=horizontal)
     api.CGEventSetLocation(event, (x, y))
     # Unlike mouse events, AppKit always reads wheel window locations as window-local, top-left coordinates.
     loc_x, loc_y = (x, y) if window_rect is None else (x - window_rect.x, y - window_rect.y)

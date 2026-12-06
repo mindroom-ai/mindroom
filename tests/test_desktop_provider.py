@@ -863,7 +863,10 @@ def _install_occluded_background_quartz(
         CGEventSetIntegerValueField=lambda _event, _field, _value: None,
         CGEventSetFlags=lambda _event, _flags: None,
         CGEventSetLocation=lambda event, point: event.update(point=point),
-        CGEventCreateScrollWheelEvent=lambda *_args: {"kind": "wheel"},
+        CGEventCreateScrollWheelEvent=lambda _source, _unit, _axes, wheel1, wheel2: {
+            "kind": "wheel",
+            "wheel": (wheel1, wheel2),
+        },
         CGEventPost=lambda _tap, event: state.hid_posted.append(event),
         CGEventPostToPid=lambda pid, event: state.pid_posted.append((pid, dict(event))),
         CGWindowListCopyWindowInfo=copy_windows,
@@ -871,6 +874,24 @@ def _install_occluded_background_quartz(
     )
     monkeypatch.setitem(sys.modules, "Quartz", quartz)
     return quartz
+
+
+@pytest.mark.parametrize(
+    ("direction", "expected_wheel"),
+    [("up", (6, 0)), ("down", (-6, 0)), ("left", (0, 6)), ("right", (0, -6))],
+)
+def test_macos_background_scroll_maps_directions_to_quartz(
+    monkeypatch: pytest.MonkeyPatch,
+    direction: str,
+    expected_wheel: tuple[int, int],
+) -> None:
+    """The app-scoped scroll preserves direction from the provider through the Quartz wheel event."""
+    provider, _, accessibility = _provider()
+    quartz = _install_occluded_background_quartz(monkeypatch, accessibility.window)
+
+    provider.scroll(app_id=APP_ID, state_id="state-1", direction=direction, pages=2)
+
+    assert [event["wheel"] for _, event in quartz.state.pid_posted if "wheel" in event] == [expected_wheel]
 
 
 @pytest.mark.asyncio
