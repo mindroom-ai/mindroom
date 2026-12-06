@@ -1066,7 +1066,13 @@ async def test_startup_joins_configured_and_retained_before_invited_only_rooms(t
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "prune_blocker",
-    ["configured-join-failed", "configured-reconcile-failed", "invited-room-joined", "unknown-membership"],
+    [
+        "configured-join-failed",
+        "configured-reconcile-failed",
+        "invited-room-joined",
+        "invited-join-failed",
+        "unknown-membership",
+    ],
 )
 async def test_startup_keeps_denied_invited_rooms_when_other_memberships_are_unsettled(
     tmp_path: Path,
@@ -1078,7 +1084,7 @@ async def test_startup_keeps_denied_invited_rooms_when_other_memberships_are_uns
     restricted, other = "!a-restricted:localhost", "!b-prerequisite:localhost"
     invited_path = _invited_rooms_path(config, _INVITEE)
     remember_invited_room(invited_path, restricted)
-    if prune_blocker == "invited-room-joined":
+    if prune_blocker in {"invited-room-joined", "invited-join-failed"}:
         remember_invited_room(invited_path, other)
 
     async def join(
@@ -1111,6 +1117,7 @@ async def test_startup_keeps_denied_invited_rooms_when_other_memberships_are_uns
         "configured-join-failed": [other, restricted],
         "configured-reconcile-failed": [other, restricted],
         "invited-room-joined": [restricted, other],
+        "invited-join-failed": [restricted, other],
         "unknown-membership": [restricted],
     }
     assert attempts == expected[prune_blocker]

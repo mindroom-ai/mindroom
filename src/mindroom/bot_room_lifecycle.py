@@ -453,20 +453,19 @@ class BotRoomLifecycle:
                 await self._room_joined(room_id)
                 await self.deps.on_configured_room_joined(room_id)
 
-        configured_join_failed = False
-        joined_any_invited = False
+        # A missing or newly joined prerequisite can make a denied room reachable on the next pass.
+        can_prune = joined_rooms is not None
         denied_invited: list[tuple[str, HttpError]] = []
         for room_id in desired_rooms:
             if room_id in current_rooms:
                 self._logger().debug("Already joined room", room_id=room_id)
                 if not await self.deps.change_membership(room_id, "join"):
-                    configured_join_failed |= room_id in configured_and_retained
+                    can_prune = False
                     self._logger().warning("Failed to reconcile joined room", room_id=room_id)
                     continue
             else:
                 http_errors: list[HttpError] = []
                 if not await self._join_room_with_decrypt_notice_fence(room_id, on_http_error=http_errors.append):
-                    configured_join_failed |= room_id in configured_and_retained
                     error = http_errors[0] if http_errors else None
                     if (
                         room_id in invited_only
@@ -475,15 +474,14 @@ class BotRoomLifecycle:
                     ):
                         denied_invited.append((room_id, error))
                     else:
+                        can_prune = False
                         self._logger().warning("Failed to join room", room_id=room_id)
                     continue
-                joined_any_invited |= room_id in invited_only
+                can_prune = can_prune and room_id not in invited_only
                 self._logger().info("Joined room", room_id=room_id)
             await self._room_joined(room_id)
             await self.deps.on_configured_room_joined(room_id)
 
-        # A missing or newly joined prerequisite can make a denied room reachable on the next pass.
-        can_prune = joined_rooms is not None and not configured_join_failed and not joined_any_invited
         for room_id, error in denied_invited:
             if not can_prune or not await self._forget_unreachable_invited_room(room_id, error):
                 self._logger().warning("Failed to join room", room_id=room_id)
