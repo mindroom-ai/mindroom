@@ -22,7 +22,7 @@ from mindroom.history.summary_message import is_compaction_summary
 from mindroom.history.types import HistoryScope, ResolvedReplayPlan
 from mindroom.hooks.enrichment import runtime_enrichment_message
 from mindroom.llm.errors import ModelSafeguardRefusal
-from mindroom.llm.messages import Message
+from mindroom.llm.messages import Message, is_context_gauge_message
 from mindroom.llm.provider import DeferredTools, ModelRequest, NativeCompactionReplay, TurnCompleted
 from mindroom.llm.usage import MessageMetrics
 from mindroom.prompt_message_tags import render_msg_tag
@@ -58,7 +58,6 @@ if TYPE_CHECKING:
     from mindroom.history.context_gauge import CompactContextHint
     from mindroom.history.summarizer import Summarizer, SummaryModel
     from mindroom.history.types import HistoryPreparationInputs
-    from mindroom.llm.prompt_cache import PromptCacheState
     from mindroom.llm.provider import ModelProvider, StreamEvent
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
@@ -578,27 +577,35 @@ def test_omitted_gauge_suppresses_a_new_notice_only_after_the_active_native_chec
 
 
 @pytest.mark.asyncio
-async def test_auto_disabled_meter_only_sizes_the_delta_when_periodic_is_due(
+@pytest.mark.parametrize("reported", [True, False], ids=["anchor", "no-anchor"])
+async def test_auto_disabled_meter_requires_an_anchor_and_reports_the_budget_counter(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    reported: bool,
 ) -> None:
-    """The fourth request carries anchored usage and active time, without a full scan for sizing."""
+    """Only the fourth request tries anchoring; if it can, the meter shows the tool admission counter."""
     config, paths = _make_config(tmp_path, defaults_compaction=CompactionConfig(enabled=False))
     configured = config.models["default"]
     configured.pricing = ModelPricing(input=10, output=0)
-    turns = [calls(tool_call("probe", f"call-{i}"), metrics=usage(1000, 1)) for i in range(3)]
+    metrics = usage(1000, 1) if reported else None
+    turns = [calls(tool_call("probe", f"call-{i}"), metrics=metrics) for i in range(3)]
     model = ScriptedModel([*turns, answer("done")], identity=model_identity(configured))
     sized_steps = []
     size_from_anchor = RequestSizer.size_from_anchor
 
-    def anchor(sizer: RequestSizer, request: ModelRequest) -> tuple[RequestSize | None, PromptCacheState]:
+    def anchor(sizer: RequestSizer, request: ModelRequest) -> RequestSize | None:
         sized_steps.append(sum(m.role == "assistant" for m in request.messages) + 1)
         return size_from_anchor(sizer, request)
 
     def full_size(*_args: object) -> RequestSize:
         pytest.fail("disabled compaction cannot size the whole request")
 
-    async def elapsed(state: LoopState) -> RequestDecision:
+    async def seed_telemetry(state: LoopState) -> RequestDecision:
+        if state.request_index == 3:
+            # The three recorded entries include one uncounted refusal; four nested calls count too.
+            state.record.uncounted_tool_calls = 1
+            state.record.nested_tool_calls = 4
         started = state.started_monotonic
         assert started is not None
         monkeypatch.setattr(mid_turn_compaction, "time", SimpleNamespace(monotonic=lambda: started + 72))
@@ -608,10 +615,10 @@ async def test_auto_disabled_meter_only_sizes_the_delta_when_periodic_is_due(
     monkeypatch.setattr(RequestSizer, "size_from_anchor", anchor)
     await collect(
         run_agent(
-            spec(model, toolkit(probe)),
+            replace(spec(model, toolkit(probe)), max_tool_calls_per_turn=10),
             [Message(role="user", content="Do the task")],
             ctx=context(),
-            hooks=LoopHooks(before_request=(elapsed, _run_local_hook(config, paths, model))),
+            hooks=LoopHooks(before_request=(seed_telemetry, _run_local_hook(config, paths, model))),
             persist=None,
             request_template=EMPTY_REQUEST,
         ),
@@ -620,9 +627,13 @@ async def test_auto_disabled_meter_only_sizes_the_delta_when_periodic_is_due(
     assert sized_steps == [4]
     final = model.requests[-1].messages
     assert final[: len(model.requests[-2].messages)] == model.requests[-2].messages
+    assert is_context_gauge_message(final[-1]) == reported
+    if not reported:
+        assert final[-1].role == "tool"
+        return
     text = final[-1].get_content_string()
     assert "[meter] ctx " in text
-    assert " | step 4, 3 tools | 1.2m | $0.03" in text
+    assert " | step 4, 6/10 tools | 1.2m | $0.03" in text
     assert "Threshold" not in text
 
 

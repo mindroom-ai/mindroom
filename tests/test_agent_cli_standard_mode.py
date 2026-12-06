@@ -719,9 +719,7 @@ async def test_the_builtin_completion_tool_is_native_only_not_callable_via_the_s
     assert '"function":"calculate"' in listing.replace(" ", ""), listing
     assert "complete_goal" not in listing
     assert "No toolkit 'agent'" in refused or "Toolkit 'agent' has no function 'complete_goal'" in refused
-    continuation, meter = provider.requests[3].messages[-2:]
-    assert is_continuation_notice(continuation)
-    assert 'key="context_budget"' in meter.get_content_string()
+    assert is_continuation_notice(provider.requests[3].messages[-1])
 
 
 def test_the_model_switch_is_not_offered_to_the_cli() -> None:

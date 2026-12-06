@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from mindroom.history.context_gauge import CompactContextHint
 
 _MODEL = ScriptedModel([])
+_SIZE = RequestSize(100, reported=True)
 _TELEMETRY = ContextMeterTelemetry(step=4)
 _USER = Message(role="user", content="Continue the work.")
 _ANSWER = Message(role="assistant", content="Still working.")
@@ -35,14 +36,13 @@ def _old(text: str) -> Message:
 
 def _meter(
     *messages: Message,
-    size: RequestSize | None = None,
+    size: RequestSize = _SIZE,
     warn: int | None = None,
     limit: int | None = 48_000,
     fold: int | None = None,
     telemetry: ContextMeterTelemetry = _TELEMETRY,
     model: ScriptedModel = _MODEL,
     native: NativeCompactionReplay | None = None,
-    cache: PromptCacheState | None = None,
 ) -> Message | None:
     return context_gauge(
         ModelRequest(messages=messages, native_compaction=native),
@@ -53,7 +53,6 @@ def _meter(
         limit=limit,
         session=None,
         telemetry=telemetry,
-        cache_state=cache,
     )
 
 
@@ -153,7 +152,6 @@ def test_cache_uses_only_the_latest_request_and_never_claims_a_hit_when_cold(
     parts = ["ctx 1k", *([expected] if expected else []), "step 7"]
     telemetry = ContextMeterTelemetry(step=7)
     assert _lines(_meter(*messages, size=size, limit=None, telemetry=telemetry)) == ["[meter] " + " | ".join(parts)]
-    assert _lines(_meter(*messages, cache=state, telemetry=telemetry))[0].endswith("step 7")
 
 
 @pytest.mark.parametrize(
@@ -230,7 +228,7 @@ def test_compaction_rearms_threshold_and_cadence(boundary: str) -> None:
     assert _lines(_meter(*messages, native=native, size=RequestSize(500, True), warn=1000))[1].startswith(
         "Threshold 50%:",
     )
-    assert _lines(_meter(*messages, *_PERIODIC, native=native)) == ["[meter] step 4"]
+    assert _lines(_meter(*messages, *_PERIODIC, native=native, limit=None)) == ["[meter] ctx 100 | step 4"]
 
 
 @pytest.mark.parametrize("tail", ["empty", "assistant", "gauge", "tool", "media", "tool then notice", "staged"])

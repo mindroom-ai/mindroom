@@ -73,7 +73,7 @@ from mindroom.hooks.types import EVENT_COMPACTION_AFTER, EVENT_COMPACTION_BEFORE
 from mindroom.llm.events import RunFinished
 from mindroom.llm.media import File, Image
 from mindroom.llm.message_meta import EMPTY_META, MessageMeta
-from mindroom.llm.messages import Message, is_consumable_runtime_event
+from mindroom.llm.messages import Message, is_consumable_runtime_event, is_context_gauge_message
 from mindroom.llm.prompt_cache import (
     ELASTIC_PROMPT_CACHE,
     FIXED_5M_PROMPT_CACHE,
@@ -3069,6 +3069,16 @@ async def test_mid_turn_tier1_prunes_only_stored_results_and_skips_guarded_turns
         assert stored.content == raw
 
 
+def _stored_responses_body(request: ModelRequest) -> dict[str, Any]:
+    return responses_request_kwargs(
+        model_id="test-model",
+        request=replace(request, portable_replay=False),
+        settings=ResponsesSettings(),
+        wire=ResponsesWire(route="openai", store=True, explicit_breakpoint=False, default_instructions=""),
+        provider="OpenAI Responses",
+    )
+
+
 async def _assert_meter_wire_prefix(first: ModelRequest, second: ModelRequest, notice: Message) -> None:
     wire = format_claude_messages(
         second.messages,
@@ -3081,13 +3091,7 @@ async def _assert_meter_wire_prefix(first: ModelRequest, second: ModelRequest, n
     assert "cache_control" in marked[-1]["content"][0]
     assert "cache_control" not in marked[-1]["content"][1]
 
-    response = responses_request_kwargs(
-        model_id="test-model",
-        request=replace(second, portable_replay=False),
-        settings=ResponsesSettings(),
-        wire=ResponsesWire(route="openai", store=True, explicit_breakpoint=False, default_instructions=""),
-        provider="OpenAI Responses",
-    )
+    response = _stored_responses_body(second)
     assert response["previous_response_id"] == "resp_first"
     assert response["input"][-2]["type"] == "function_call_output"
     assert response["input"][-1]["content"] == notice.content
@@ -3265,7 +3269,7 @@ async def test_gauge_does_not_repeat_when_message_limit_omits_the_old_notice(
     assert config.defaults.compaction is not None
     config.defaults.compaction.threshold_tokens = 20_000
     config.memory.backend = "none"
-    config.agents["test_agent"].num_history_messages = 100
+    config.agents["test_agent"].num_history_messages = 2
     config.agents["test_agent"].tools = ["compact_context"]
     model = ScriptedModel(
         [
@@ -3291,11 +3295,62 @@ async def test_gauge_does_not_repeat_when_message_limit_omits_the_old_notice(
 
     assert len(summary_calls.inputs) == 1
     gauges = [
-        [message.id for message in request.messages if 'key="context_budget"' in message.get_content_string()]
-        for request in model.requests
+        [message.id for message in request.messages if is_context_gauge_message(message)] for request in model.requests
     ]
-    assert [len(ids) for ids in gauges] == [1, 0, 0, 0, 1]
+    assert [len(ids) for ids in gauges] == [1, 1, 0, 0, 1]
+    assert gauges[0] == gauges[1]
+    assert all("Turn 1" not in message.get_content_string() for message in model.requests[2].messages)
     assert gauges[0] != gauges[-1]
+
+
+@pytest.mark.asyncio
+async def test_gauge_inside_message_limit_replays_in_the_responses_prefix(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config, paths = _config(tmp_path, context_window=48_000)
+    assert config.defaults.compaction is not None
+    config.defaults.compaction.threshold_tokens = 20_000
+    config.memory.backend = "none"
+    agent = config.agents["test_agent"]
+    agent.num_history_messages = 50
+    agent.tools = [ToolConfigEntry(name="calculator")]
+    reply = answer("Three.")
+    completed = reply[-1]
+    assert isinstance(completed, TurnCompleted)
+
+    async def store_answer() -> None:
+        completed.message.provider_data = {
+            "response_id": "resp_three",
+            "mindroom_conversation_sha256": conversation_digest(model.requests[-1].messages),
+        }
+
+    model = ScriptedModel(
+        [
+            calls(tool_call("calculate", "calc", action="add", a=1, b=2)),
+            [Await(store_answer), *reply],
+            answer("Done."),
+        ],
+    )
+    install_model_providers(monkeypatch, {"default": model})
+
+    def size(_self: RequestSizer, request: ModelRequest, **_kwargs: object) -> RequestSize:
+        return RequestSize(12_000 if request.messages[-1].role == "tool" else 9_999, reported=False)
+
+    monkeypatch.setattr(RequestSizer, "size", size)
+    turn = make_turn_context("test_agent")
+    await ai_response(replace(turn, prompt="Calculate."), paths, config)
+    await ai_response(replace(turn, prompt="Finish."), paths, config)
+
+    _, metered, followup = model.requests
+    prefix = followup.messages[: len(metered.messages)]
+    assert conversation_digest(prefix) == conversation_digest(metered.messages)
+    assert prefix[-1].id == metered.messages[-1].id
+    assert prefix[-1].from_history
+    assert is_context_gauge_message(prefix[-1])
+    wire = _stored_responses_body(followup)
+    assert wire["previous_response_id"] == "resp_three"
+    assert wire["input"] == [{"role": "user", "content": "Finish."}]
 
 
 @pytest.mark.asyncio

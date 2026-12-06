@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Literal
 from mindroom.history.replay import scope_visible_runs
 from mindroom.history.summary_message import is_compaction_summary, is_scope_summary
 from mindroom.hooks.enrichment import runtime_enrichment_message
-from mindroom.llm.messages import is_media_follow_up
+from mindroom.llm.messages import is_context_gauge_message, is_media_follow_up
 from mindroom.llm.prompt_cache import PromptCacheStatus
 from mindroom.native_compaction import checkpoint_items, native_replay
 from mindroom.token_counting.counts import count
@@ -16,7 +16,6 @@ from mindroom.token_counting.counts import count
 if TYPE_CHECKING:
     from mindroom.history.request_size import RequestSize
     from mindroom.llm.messages import Message
-    from mindroom.llm.prompt_cache import PromptCacheState
     from mindroom.llm.provider import ModelProvider, ModelRequest
     from mindroom.session_storage.types import ConversationSession
 
@@ -52,14 +51,13 @@ class ContextMeterTelemetry:
 
 def context_gauge(
     request: ModelRequest,
-    request_size: RequestSize | None,
+    request_size: RequestSize,
     model: ModelProvider,
     *,
     warn_trigger: int | None,
     fold_trigger: int | None,
     limit: int | None,
     session: ConversationSession | None,
-    cache_state: PromptCacheState | None = None,
     telemetry: ContextMeterTelemetry | None = None,
 ) -> Message | None:
     """Return an append-only notice on a new threshold or after three more answers, if it fits."""
@@ -74,10 +72,9 @@ def context_gauge(
     if new_tier is None and (telemetry.step == 1 or answers < PERIODIC_ANSWER_INTERVAL):
         return None
 
-    cache = request_size.cache if request_size is not None else cache_state
     parts = (
         _context_part(request_size, warn_trigger, limit, new_tier),
-        _cache_part(cache, request_size),
+        _cache_part(request_size),
         _step_part(telemetry),
         _elapsed_part(telemetry.elapsed_seconds),
         _spend_part(telemetry),
@@ -88,8 +85,7 @@ def context_gauge(
     notice = runtime_enrichment_message(key=_GAUGE_KEY, text=text, event="notice")
     ceiling = fold_trigger if fold_trigger is not None else limit
     if (
-        request_size is not None
-        and ceiling is not None
+        ceiling is not None
         and request_size.tokens + count(model.token_counter, notice.get_content_string(), upper_bound=True) > ceiling
     ):
         return None
@@ -107,7 +103,7 @@ def should_emit_periodic_meter(request: ModelRequest, model: ModelProvider, *, s
 def _can_append(request: ModelRequest, model: ModelProvider, *, staged_input: bool) -> bool:
     messages = request.messages
     # Appending a user notice after an assistant would replace Claude's synthetic trailing "continue".
-    if staged_input or not messages or messages[-1].role == "assistant" or _is_context_gauge(messages[-1]):
+    if staged_input or not messages or messages[-1].role == "assistant" or is_context_gauge_message(messages[-1]):
         return False
     if model.capabilities.strict_tool_continuation:
         # A runtime notice can already follow a tool result or its media; it does not open a new user turn.
@@ -133,7 +129,7 @@ def _meter_history(request: ModelRequest, model: ModelProvider) -> tuple[int, se
             # The scope summary is rebuilt for each request. The loaded runs already follow that fold.
             boundary = None if is_scope_summary(message) else message
             break
-        if _is_context_gauge(message):
+        if is_context_gauge_message(message):
             metered = True
             seen.update(_notice_tiers(message.get_content_string()))
         elif not metered and message.role == "assistant" and not message.from_history:
@@ -150,13 +146,9 @@ def _stored_tiers(session: ConversationSession | None, boundary: Message | None)
         for message in reversed(run.messages):
             if is_compaction_summary(message) or (boundary is not None and message.id == boundary.id):
                 return seen
-            if _is_context_gauge(message):
+            if is_context_gauge_message(message):
                 seen.update(_notice_tiers(message.get_content_string()))
     return seen
-
-
-def _is_context_gauge(message: Message) -> bool:
-    return message.meta.runtime_event == "notice" and f'key="{_GAUGE_KEY}"' in message.get_content_string()
 
 
 def _notice_tiers(text: str) -> set[_Tier]:
@@ -167,8 +159,8 @@ def _notice_tiers(text: str) -> set[_Tier]:
     return set()
 
 
-def _threshold(size: RequestSize | None, trigger: int | None) -> _Tier | None:
-    if size is not None and trigger is not None and trigger > 0:
+def _threshold(size: RequestSize, trigger: int | None) -> _Tier | None:
+    if trigger is not None and trigger > 0:
         if size.tokens * 5 >= trigger * 4:
             return "high"
         if size.tokens * 2 >= trigger:
@@ -185,9 +177,7 @@ def _format_tokens(tokens: int) -> str:
     return f"{round(tokens / 1000)}k"
 
 
-def _context_part(size: RequestSize | None, trigger: int | None, limit: int | None, new_tier: _Tier | None) -> str:
-    if size is None:
-        return ""
+def _context_part(size: RequestSize, trigger: int | None, limit: int | None, new_tier: _Tier | None) -> str:
     target = trigger if trigger is not None and trigger > 0 else limit
     part = f"ctx {'' if size.reported else '~'}{_format_tokens(size.tokens)}"
     if target is not None and target > 0:
@@ -197,11 +187,12 @@ def _context_part(size: RequestSize | None, trigger: int | None, limit: int | No
     return part
 
 
-def _cache_part(cache: PromptCacheState | None, size: RequestSize | None) -> str:
-    if cache is None or cache.reason == "no_history":
+def _cache_part(size: RequestSize) -> str:
+    cache = size.cache
+    if cache.reason == "no_history":
         return ""
     part = f"cache {cache.status.value}"
-    anchor = size.anchor_context if size is not None else None
+    anchor = size.anchor_context
     if (
         cache.status in (PromptCacheStatus.WARM, PromptCacheStatus.EXPIRING)
         and anchor is not None

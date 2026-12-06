@@ -77,6 +77,11 @@ def is_continuation_notice(message: Message) -> bool:
     return message.meta.runtime_event == "continuation"
 
 
+def is_context_gauge_message(message: Message) -> bool:
+    """Return whether this runtime notice is an appended context budget meter."""
+    return message.meta.runtime_event == "notice" and 'key="context_budget"' in message.get_content_string()
+
+
 def is_consumable_runtime_event(message: Message) -> bool:
     """Return whether the runtime sent a one-shot event, rather than standing context or live queue state."""
     return message.meta.runtime_event is not None or is_parent_steering_message(message)
@@ -420,6 +425,7 @@ __all__ = [
     "ToolResultView",
     "included_in_summary_input",
     "is_consumable_runtime_event",
+    "is_context_gauge_message",
     "is_continuation_notice",
     "is_media_follow_up",
     "is_own_model_message",

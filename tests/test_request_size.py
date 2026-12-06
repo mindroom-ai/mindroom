@@ -90,21 +90,19 @@ def test_anchor_only_sizing_never_tokenizes_a_full_request(tmp_path: Path, monke
         return request_tokens(request, start=start)
 
     monkeypatch.setattr(model, "request_tokens", count_delta)
-    size, cache = sizer.size_from_anchor(first)
-    assert size is None
-    assert cache.reason == "no_history"
+    assert sizer.size_from_anchor(first) is None
     assert not starts
 
-    anchored, cache = sizer.size_from_anchor(later)
+    anchored = sizer.size_from_anchor(later)
     assert anchored is not None
     assert anchored == expected
     assert anchored.anchor_index == index
     assert anchored.anchor_context == ContextTokens(_REPORTED)
-    assert anchored.cache is cache
     assert starts == [index]
     sized = sizer.size(later)
     assert sized == anchored
     assert sized.anchor_context == anchored.anchor_context
+    assert sized.cache == anchored.cache
 
 
 def test_reported_usage_from_a_different_dispatch_route_is_not_an_anchor(tmp_path: Path) -> None:

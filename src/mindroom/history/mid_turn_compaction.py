@@ -95,7 +95,6 @@ if TYPE_CHECKING:
         ResolvedReplayPlan,
     )
     from mindroom.llm.messages import Message
-    from mindroom.llm.prompt_cache import PromptCacheState
     from mindroom.llm.provider import ModelProvider, ModelRequest
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.run_storage import RunStorage
@@ -213,7 +212,7 @@ class _MidTurnCompaction:
         return ContextMeterTelemetry(
             step=(record.model_calls or 0) + 1,
             max_steps=state.model_call_budget.limit if state.model_call_budget is not None else None,
-            tool_calls=len(record.tools or ()),
+            tool_calls=record.counted_tool_calls,
             max_tool_calls=state.max_tool_calls_per_turn,
             elapsed_seconds=max(0.0, time.monotonic() - started) if started is not None else None,
             cost_usd=cost,
@@ -228,12 +227,11 @@ class _MidTurnCompaction:
         self,
         state: LoopState,
         request: ModelRequest,
-        size: RequestSize | None,
+        size: RequestSize,
         *,
         warn_trigger: int | None = None,
         fold_trigger: int | None = None,
         limit: int | None,
-        cache_state: PromptCacheState | None = None,
     ) -> None:
         notice = context_gauge(
             request,
@@ -243,7 +241,6 @@ class _MidTurnCompaction:
             fold_trigger=fold_trigger,
             limit=limit,
             session=scope_fold[1] if (scope_fold := self.scope_fold) is not None else None,
-            cache_state=cache_state,
             telemetry=self._meter_telemetry(state),
         )
         if notice is not None:
@@ -457,14 +454,16 @@ async def _maybe_emit_meter_without_full_size(
         staged_input=bool(state.staged_message_ids),
     ):
         return
-    size, cache = await asyncio.to_thread(compaction._sizer.size_from_anchor, request)
+    size = await asyncio.to_thread(compaction._sizer.size_from_anchor, request)
+    if size is None:
+        return
     plan = compaction.initial_inputs.execution_plan
     limit = (
         policy.limit
         if policy is not None and policy.limit is not None
         else (plan.limit_tokens or plan.active_context_window)
     )
-    compaction.maybe_emit_gauge(state, request, size, limit=limit, cache_state=cache)
+    compaction.maybe_emit_gauge(state, request, size, limit=limit)
 
 
 async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> None:
