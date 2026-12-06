@@ -297,6 +297,46 @@ async def test_prose_gets_one_chance_to_wait_for_its_background_job(
 
 
 @pytest.mark.asyncio
+async def test_blocker_during_final_prose_leaves_the_reply_free_to_end(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    nudge_runtime: ProcessRuntime,
+) -> None:
+    """A late blocker should still be able to wake the parent, not get stuck behind a wait."""
+
+    async def send_blocker() -> None:
+        update = await nudge_runtime.record_parent_update(
+            "running",
+            delegation_id="child",
+            message="Need the report destination.",
+            attachment_ids=(),
+            kind="blocker",
+        )
+        assert update is not None
+
+    prose = answer("Still working.")
+    turns = [[*prose[:-1], Await(send_blocker), prose[-1]], answer("Unexpected continuation.")]
+    reply = _reply(tmp_path, monkeypatch, turns, tools=(), background_jobs=True)
+    async with _nudge_span(reply, nudge_runtime) as span:
+        await start_job(
+            nudge_runtime,
+            "running",
+            owner=reply.identity,
+            depth=0,
+            kind="delegation",
+            tool_name="helper",
+            adapter={"child": {"delegation_id": "child", "subagent_id": "helper-id"}},
+            operation=_stay_running,
+            reply_id=span.reply_id,
+        )
+        await _stream(reply)
+    assert len(reply.model.requests) == 1
+    assert _stored(reply).content == "Still working."
+    key = ConversationKey("assistant", ROOM_ID, THREAD_ID, REQUESTER_ID, silent=False)
+    assert key in nudge_runtime.blocker_follow_up_candidate_keys()
+
+
+@pytest.mark.asyncio
 async def test_unwaitable_jobs_do_not_extend_the_reply(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
