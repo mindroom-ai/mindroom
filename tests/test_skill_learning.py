@@ -1,4 +1,4 @@
-"""Automatic skill learning through real persistence, reply counts, workspace files, and the owned tool loop."""
+"""Automatic skill learning through real persistence, evidence gating, workspace files, and the owned tool loop."""
 
 from __future__ import annotations
 
@@ -10,20 +10,16 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
-from typing import TYPE_CHECKING, Any, cast
+from threading import Event
+from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import httpx
-import httpx2
+import nio
 import pytest
 import structlog
 
-import mindroom.skill_learning.reviewer as reviewer_module
 import mindroom.tool_system.skills as skills_module
-from mindroom.agent_loop.model_loop import EMPTY_REQUEST, LoopHooks, LoopState, SendRequest
 from mindroom.agent_loop.output_limit import _CUT_OFF_TOOL_CALL_RESULT
-from mindroom.agent_loop.run import run_agent
-from mindroom.agent_loop.spec import AgentSpec
 from mindroom.agents import create_agent
 from mindroom.ai_policy import AIPolicyError
 from mindroom.ai_runtime import queued_message_signal_context
@@ -34,14 +30,18 @@ from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.config.runtime import validate_config_with_runtime
-from mindroom.constants import TURN_INTENT_RUN_METADATA_KEY, resolve_runtime_paths
-from mindroom.custom_tools.dynamic_tools import DynamicToolsToolkit
+from mindroom.constants import (
+    AUTOMATION_ORIGIN_RUN_METADATA_KEY,
+    HOOK_SOURCE_RUN_METADATA_KEY,
+    TURN_INTENT_RUN_METADATA_KEY,
+    resolve_runtime_paths,
+)
 from mindroom.custom_tools.skill_manage import SkillManageTools
-from mindroom.llm.media import Audio
+from mindroom.entity_resolution import entity_identity_registry, persist_offline_entity_accounts
+from mindroom.history.interrupted_replay import InterruptedReplaySnapshot, _build_interrupted_replay_run
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import (
     Capabilities,
-    DeferredTools,
     ModelIdentity,
     ModelRequest,
     TokenCounter,
@@ -49,29 +49,25 @@ from mindroom.llm.provider import (
     UsageReported,
 )
 from mindroom.llm.request_context import current_llm_request_log_context
-from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
-from mindroom.llm.tool_search import portable_tool_search_request, portable_tool_search_stream
+from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution
 from mindroom.llm.usage import MessageMetrics, TokenCounts
+from mindroom.matrix import client_delivery
 from mindroom.matrix.large_messages import calculate_event_size
-from mindroom.media_inputs import MediaInputs
 from mindroom.path_confinement import open_directory_within_root
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.providers.assistant_turn import _stamp_model
-from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
-from mindroom.providers.openai.build import build_provider
-from mindroom.providers.openai.chat import ChatAdapter
-from mindroom.providers.pipeline.wrapped import RequestProjection, WrappedProvider
 from mindroom.providers.registry import build_model_provider
 from mindroom.providers.tool_policy import disables_tools
-from mindroom.reply_turn.request import PreparedResponseRuntime, ResponseRequest
+from mindroom.reply_turn.request import ResponseRequest
+from mindroom.requester_identity import is_human_requester_id
 from mindroom.response_sources import ResponseSources
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.session_storage import summary_rows
 from mindroom.session_storage.agent_storage import create_session_storage
+from mindroom.session_storage.store import ConversationStore
 from mindroom.session_storage.types import ConversationSession
 from mindroom.skill_learning import library
 from mindroom.skill_learning import runner as runner_module
-from mindroom.skill_learning.capture import CapturedRequest, SkillReviewCapture, capture_final_request
 from mindroom.skill_learning.reviewer import review_conversation
 from mindroom.skill_learning.runner import SkillReviewRunner, _notice_files
 from mindroom.skill_learning.tools import (
@@ -82,33 +78,33 @@ from mindroom.skill_learning.tools import (
     load_skill_catalog,
     manage_skill_in_chat,
 )
-from mindroom.skill_learning.transcript import conversation_messages, count_model_replies, render_transcript
-from mindroom.token_counting.counts import count
-from mindroom.token_counting.families import openai_model_counter
-from mindroom.tool_jobs.execution import _project_definitions
+from mindroom.skill_learning.transcript import (
+    build_session_digest,
+    build_standing_context_index,
+    p3_signals,
+    run_called_skill_manage,
+    turn_p3_evidence,
+    unreviewed_runs,
+)
+from mindroom.skill_learning.validation import MAX_SKILL_FILE_CHARS, SkillEditError, validate_installed_skill_update
 from mindroom.tool_system.agent_tools import resolve_agent_tools
-from mindroom.tool_system.authoring import Toolkit
-from mindroom.tool_system.invocation import MISSING_TOOL_ERROR_TEXT
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.skill_usage import load_skill_usage, update_skill_usages
-from mindroom.tool_system.tool_function import AdaptedToolkit, ToolGate
-from mindroom.tool_system.toolkits import adapt_toolkit
+from mindroom.tool_system.skills import agent_workspace_skills_root
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+from mindroom.turn_origin import TurnIntent
 from mindroom.usage.stats import collect_admin_usage
-from tests.agent_loop.helpers import collect, context, spec
 from tests.conftest import bind_runtime_paths, delete_runs, install_model_providers, request_envelope, seed_session
 from tests.fakes.request_sizing import PlainRequestSizing
-from tests.fakes.scripted_model import ScriptedModel, answer, usage
+from tests.fakes.scripted_model import ScriptedModel, answer, tool_call, usage
 from tests.fakes.token_counter import fake_token_counter
-from tests.providers.golden_support import SentRequest, httpx2_transport, streamed_reply
-from tests.providers.openai_family_support import provider_runtime
 from tests.reply_turn_helpers import runner_for
 from tests.tool_job_helpers import NewerMessageWaits
 from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Iterator, Sequence
+    from collections.abc import AsyncIterator, Callable, Iterator
     from pathlib import Path
 
     from mindroom.agent_loop.build import AgentBuild
@@ -154,7 +150,7 @@ class _ScriptedModel(PlainRequestSizing):
     received: list[ModelRequest] = field(default_factory=list)
     requests: list[list[str]] = field(default_factory=list)
     input_tokens: list[int] = field(default_factory=list)
-    provider_tools_blocked: list[bool] = field(default_factory=list)
+    reports_usage: bool = True
     # The structured-log and LLM-request-log fields bound while each request was sent.
     log_contexts: list[dict[str, object]] = field(default_factory=list)
     request_log_contexts: list[dict[str, object]] = field(default_factory=list)
@@ -170,7 +166,6 @@ class _ScriptedModel(PlainRequestSizing):
         contents = [message.get_content_string() for message in request.messages]
         self.received.append(request)
         self.requests.append(contents)
-        self.provider_tools_blocked.append(disables_tools(request.tool_choice))
         self.log_contexts.append(structlog.contextvars.get_contextvars())
         self.request_log_contexts.append(current_llm_request_log_context())
         if self.release is not None and len(self.requests) > self.released_requests:
@@ -179,8 +174,12 @@ class _ScriptedModel(PlainRequestSizing):
         # Like a provider, usage reports what the request sent, so input budgets see real sizes.
         input_tokens = sum(map(len, contents)) // 4
         self.input_tokens.append(input_tokens)
-        usage = MessageMetrics(
-            tokens=TokenCounts(input_tokens=input_tokens, output_tokens=3, total_tokens=input_tokens + 3),
+        usage = (
+            MessageMetrics(
+                tokens=TokenCounts(input_tokens=input_tokens, output_tokens=3, total_tokens=input_tokens + 3),
+            )
+            if self.reports_usage
+            else MessageMetrics()
         )
         yield UsageReported(usage)
         if not self.script:
@@ -221,12 +220,10 @@ def _learner(
     tmp_path: Path,
     *,
     private: bool = False,
-    review_interval: int = 2,
     context_window: int | None = None,
 ) -> tuple[Config, RuntimePaths]:
     agent = AgentConfig(display_name="Mind", role="")
     agent.skill_learning.enabled = True
-    agent.skill_learning.review_interval = review_interval
     if private:
         agent.private = AgentPrivateConfig(per="user")
     config = Config(
@@ -263,17 +260,25 @@ def _tool_turn(run_id: str, result: str = "tests passed") -> RunRecord:
     )
 
 
+def _correction(run_id: str) -> RunRecord:
+    run = _tool_turn(run_id)
+    run.messages[0].content = "Always use the canary mode."
+    return run
+
+
 def _seed(
     config: Config,
     paths: RuntimePaths,
     *runs: RunRecord,
     identity: ToolExecutionIdentity | None = None,
     session_id: str = "session",
+    agent_name: str = "mind",
 ) -> None:
     for run in runs:
         run.session_id = session_id
-    storage = create_session_storage("mind", config, paths, execution_identity=identity)
-    seed_session(storage, _stored(session_id, *runs))
+        run.agent_id = agent_name
+    storage = create_session_storage(agent_name, config, paths, execution_identity=identity)
+    seed_session(storage, replace(_stored(session_id, *runs), owner_id=agent_name))
 
 
 def _stored(session_id: str, *runs: RunRecord | TeamRunRecord) -> ConversationSession:
@@ -283,10 +288,7 @@ def _stored(session_id: str, *runs: RunRecord | TeamRunRecord) -> ConversationSe
 
 def _skills_root(config: Config, paths: RuntimePaths, identity: ToolExecutionIdentity | None = None) -> Path:
     runtime = resolve_agent_runtime("mind", config, paths, identity)
-    workspace = (
-        runtime.workspace.root if runtime.workspace is not None else paths.storage_root / "agents/mind/workspace"
-    )
-    return workspace / "skills"
+    return agent_workspace_skills_root(runtime.workspace.root)
 
 
 @contextmanager
@@ -303,27 +305,26 @@ def _write_skill(root: Path, name: str, content: str) -> Path:
     return path
 
 
-async def _count(
+async def _finish_turn(
     runner: SkillReviewRunner,
     config: Config,
     session_id: str = "session",
     *,
     identity: ToolExecutionIdentity | None = None,
+    agent_name: str = "mind",
     run_id: str = "r1",
-    captured: CapturedRequest | None = None,
     correlation_id: str = "$event",
 ) -> asyncio.Task[None] | None:
-    """Count one seeded run as a completed response to a person, returning the review it started, if any."""
-    await runner.count(
+    """Hand off a completed turn and return the running review, if any."""
+    await runner.maybe_review(
         config,
-        agent_name="mind",
+        agent_name=agent_name,
         session_id=session_id,
         identity=identity,
         run_id=run_id,
-        captured=captured,
         correlation_id=correlation_id,
     )
-    key = runner_module._ReviewScope("mind", session_id, identity).key(config, runner.runtime_paths)
+    key = runner_module._ReviewScope(agent_name, session_id, identity).key(config, runner.runtime_paths)
     return runner._reviews.get(key)
 
 
@@ -349,16 +350,23 @@ async def _review_due(
     client: object | None = None,
     *,
     identity: ToolExecutionIdentity | None = None,
-    captured: CapturedRequest | None = None,
 ) -> None:
-    """Count a completed response that makes the conversation due, and wait for the review it starts."""
-    task = await _count(_runner(paths, client), config, identity=identity, captured=captured)
-    assert task is not None, "the conversation should have reached its review interval"
+    """Hand off a turn with a learning signal and wait for its review."""
+    task = await _finish_turn(_runner(paths, client), config, identity=identity)
+    assert task is not None, "the turn should have triggered a review"
     await task
 
 
-async def _review(config: Config, paths: RuntimePaths, *, captured: CapturedRequest | None = None) -> None:
-    """Run one review of the seeded conversation outside the queue."""
+async def _review(
+    config: Config,
+    paths: RuntimePaths,
+    *,
+    after_run_id: str | None = None,
+    progress: ReviewProgress | None = None,
+) -> None:
+    """Exercise the editor directly with the seeded conversation, bypassing the scheduling gate."""
+    session = create_session_storage("mind", config, paths, execution_identity=None).load_session("session")
+    assert session is not None
     await review_conversation(
         config=config,
         runtime_paths=paths,
@@ -366,8 +374,8 @@ async def _review(config: Config, paths: RuntimePaths, *, captured: CapturedRequ
         session_id="session",
         identity=None,
         skills_root=_skills_root(config, paths),
-        captured=captured,
-        progress=ReviewProgress(),
+        progress=progress or ReviewProgress(),
+        transcript=build_session_digest(unreviewed_runs(session, after_run_id=after_run_id)),
     )
 
 
@@ -387,7 +395,7 @@ async def _review(config: Config, paths: RuntimePaths, *, captured: CapturedRequ
 )
 def test_create_rejects_invalid_or_shadowing_skills(tmp_path: Path, name: str, content: str, error: str) -> None:
     """New learned skills need Hermes' frontmatter shape, the marker, no secrets, and an unused name."""
-    with pytest.raises(library.SkillEditError, match=error):
+    with pytest.raises(SkillEditError, match=error):
         library.create_skill(
             tmp_path / "skills",
             name,
@@ -460,14 +468,14 @@ def test_writes_require_a_current_read_and_learner_ownership(tmp_path: Path) -> 
     root = tmp_path / "skills"
     library.create_skill(root, "deploy-checks", LEARNED, reserved_names=frozenset(), learner=True)
     changed = LEARNED + "2. Check the logs.\n"
-    with pytest.raises(library.SkillEditError, match="not the version this change is based on"):
+    with pytest.raises(SkillEditError, match="not the version this change is based on"):
         library.write_skill_file(root, "deploy-checks", "SKILL.md", changed, expected_digest=None, learner=True)
     current = library.read_skill_file(root, "deploy-checks")
     assert current is not None
     assert current.learned
     library.write_skill_file(root, "deploy-checks", "SKILL.md", changed, expected_digest=current.digest, learner=True)
     (root / "deploy-checks/SKILL.md").write_text(changed + "User note.\n")
-    with pytest.raises(library.SkillEditError, match="not the version this change is based on"):
+    with pytest.raises(SkillEditError, match="not the version this change is based on"):
         library.write_skill_file(
             root,
             "deploy-checks",
@@ -482,7 +490,7 @@ def test_writes_require_a_current_read_and_learner_ownership(tmp_path: Path) -> 
     loaded = library.read_skill_file(root, "handwritten")
     assert loaded is not None
     assert not loaded.learned
-    with pytest.raises(library.SkillEditError, match="not learner-owned"):
+    with pytest.raises(SkillEditError, match="not learner-owned"):
         library.write_skill_file(
             root,
             "handwritten",
@@ -513,7 +521,7 @@ def test_a_write_that_changes_nothing_is_refused(tmp_path: Path) -> None:
     library.create_skill(root, "deploy-checks", LEARNED, reserved_names=frozenset(), learner=True)
     current = library.read_skill_file(root, "deploy-checks")
     assert current is not None
-    with pytest.raises(library.SkillEditError, match="No change was made"):
+    with pytest.raises(SkillEditError, match="No change was made"):
         library.write_skill_file(
             root,
             "deploy-checks",
@@ -589,6 +597,150 @@ def test_learner_never_follows_links_planted_in_the_workspace(tmp_path: Path, pl
     assert not (outside / "x.md").exists()
 
 
+def test_learner_markdown_cap_and_legacy_non_growth(tmp_path: Path) -> None:
+    """New skills must fit the cap, but an oversized file can shrink."""
+    root = tmp_path / "skills"
+    cap = library.MAX_LEARNED_SKILL_MD_CHARS
+    at_cap = LEARNED.ljust(cap, "x")
+    with pytest.raises(SkillEditError, match="Prune"):
+        library.create_skill(root, "deploy-checks", at_cap + "x", reserved_names=frozenset(), learner=True)
+    library.create_skill(root, "deploy-checks", at_cap, reserved_names=frozenset(), learner=True)
+    path = root / "deploy-checks/SKILL.md"
+    legacy = at_cap + "yy"
+    path.write_text(legacy)
+    with pytest.raises(SkillEditError, match="characters"):
+        library.write_skill_file(
+            root,
+            "deploy-checks",
+            "SKILL.md",
+            legacy + "y",
+            expected_digest=library.content_digest(legacy),
+            learner=True,
+        )
+    library.write_skill_file(
+        root,
+        "deploy-checks",
+        "SKILL.md",
+        legacy[:-1],
+        expected_digest=library.content_digest(legacy),
+        learner=True,
+    )
+    assert path.read_text() == legacy[:-1]
+
+
+def test_learner_support_caps_and_legacy_tree_non_growth(tmp_path: Path) -> None:
+    """The learner cannot bypass file budgets using extra files or multibyte text."""
+    root = tmp_path / "skills"
+    markdown = _write_skill(root, "deploy-checks", LEARNED)
+
+    def write(path: str, text: str) -> None:
+        current = library.read_skill_file(root, "deploy-checks", path)
+        library.write_skill_file(
+            root,
+            "deploy-checks",
+            path,
+            text,
+            expected_digest=current.digest if current else None,
+            learner=True,
+        )
+
+    cap = library.MAX_LEARNED_SUPPORT_FILE_CHARS
+    with pytest.raises(SkillEditError, match="characters"):
+        write("notes.md", "x" * (cap + 1))
+    write("notes.md", "x" * cap)
+    with pytest.raises(SkillEditError, match="bytes"):
+        write("notes.md", "😀" * cap)
+    notes = markdown.parent / "notes.md"
+    notes.write_text("😀" * (cap + 1))  # Oversized legacy file and tree; bytes, not characters, count.
+    with pytest.raises(SkillEditError, match="bytes"):
+        write("SKILL.md", LEARNED + "More.")
+    with pytest.raises(SkillEditError, match="Cannot add a support file"):
+        write("another.md", "short")
+    write("notes.md", "😀" * cap)
+    write("notes.md", "short")
+    for index in range(library.MAX_LEARNED_SUPPORT_FILES - 1):
+        write(f"references/note-{index}.md", "short")
+    (markdown.parent / ".hidden").write_text("ignored")
+    (markdown.parent / "link.md").symlink_to(notes)
+    with pytest.raises(SkillEditError, match="support file limit"):
+        write("extra.md", "short")
+    assert library.skill_tree_stats(root, "deploy-checks") == (
+        library.MAX_LEARNED_SUPPORT_FILES,
+        len(LEARNED.encode()) + 5 * library.MAX_LEARNED_SUPPORT_FILES,
+    )
+
+
+def test_learner_workspace_ceiling_counts_adopted_skills_but_not_human_skills(tmp_path: Path) -> None:
+    """Only active learner-owned skills count toward the creation ceiling."""
+    root = tmp_path / "skills"
+    _write_skill(root, "handwritten", HANDWRITTEN)
+    for index in range(library.MAX_LEARNED_SKILLS_PER_WORKSPACE - 1):
+        name = f"learned-{index}"
+        _write_skill(root, name, LEARNED.replace("deploy-checks", name))
+    library.create_skill(root, "deploy-checks", LEARNED, reserved_names=frozenset(), learner=True)
+    with pytest.raises(SkillEditError, match="update an existing skill"):
+        library.create_skill(
+            root,
+            "extra",
+            LEARNED.replace("deploy-checks", "extra"),
+            reserved_names=frozenset(),
+            learner=True,
+        )
+    library.create_skill(
+        root,
+        "human",
+        HANDWRITTEN.replace("handwritten", "human"),
+        reserved_names=frozenset(),
+        learner=False,
+    )
+
+
+@pytest.mark.asyncio
+async def test_learner_skill_reads_report_budget_without_capping_human_writes(tmp_path: Path) -> None:
+    """Human chat and installed-skill updates keep their original Markdown limit."""
+    config, paths = _learner(tmp_path)
+    root = _skills_root(config, paths)
+    _write_skill(root, "deploy-checks", LEARNED)
+    human = SkillManageTools("mind", config, paths, root)
+    at_human_cap = LEARNED.ljust(MAX_SKILL_FILE_CHARS, "x")
+    validate_installed_skill_update("deploy-checks", at_human_cap, folder_name="deploy-checks")
+    with pytest.raises(SkillEditError, match="100000"):
+        validate_installed_skill_update("deploy-checks", at_human_cap + "x", folder_name="deploy-checks")
+    assert json.loads(await human.skill_manage("edit", "deploy-checks", content=at_human_cap))["success"]
+    assert not json.loads(await human.skill_manage("edit", "deploy-checks", content=at_human_cap + "x"))["success"]
+
+    catalog = load_skill_catalog(config, paths, "mind", root)
+    learner = SkillTools(root, catalog.entries, catalog.reserved_names, ReviewProgress())
+    read = json.loads(await learner.skill("deploy-checks"))
+    assert read["budget"] == {
+        "file_chars": MAX_SKILL_FILE_CHARS,
+        "file_char_cap": library.MAX_LEARNED_SKILL_MD_CHARS,
+        "skill_total_bytes": MAX_SKILL_FILE_CHARS,
+        "skill_total_byte_cap": library.MAX_LEARNED_SKILL_TOTAL_BYTES,
+        "support_files": 0,
+        "support_file_cap": library.MAX_LEARNED_SUPPORT_FILES,
+        "over_cap_non_growth": True,
+    }
+
+
+@pytest.mark.asyncio
+async def test_learner_reads_markdown_when_tree_stats_exceed_the_scan_limit(tmp_path: Path) -> None:
+    """Optional budget telemetry does not make a readable SKILL.md unavailable."""
+    config, paths = _learner(tmp_path)
+    root = _skills_root(config, paths)
+    markdown = _write_skill(root, "deploy-checks", LEARNED)
+    for index in range(4096):
+        (markdown.parent / f"support-{index}.txt").touch()
+    catalog = load_skill_catalog(config, paths, "mind", root)
+    learner = SkillTools(root, catalog.entries, catalog.reserved_names, ReviewProgress())
+
+    read = json.loads(await learner.skill("deploy-checks"))
+
+    assert read["content"] == LEARNED
+    assert "budget" not in read
+    assert read["files_truncated"]
+
+
 def test_archive_moves_only_inactive_learned_skills(tmp_path: Path) -> None:
     """The deterministic curator pass archives unused learned skills, seeds adopted ones, and never deletes."""
     root = tmp_path / "skills"
@@ -596,11 +748,18 @@ def test_archive_moves_only_inactive_learned_skills(tmp_path: Path) -> None:
     library.create_skill(root, "deploy-checks", LEARNED, reserved_names=frozenset(), learner=True)
     _write_skill(root, "adopted", LEARNED.replace("deploy-checks", "adopted"))
     _write_skill(root, "handwritten", HANDWRITTEN)
+    # Older usage files may still contain patch telemetry; loading ignores it.
+    usage_path = root / ".usage.json"
+    usage = json.loads(usage_path.read_text())
+    usage["deploy-checks"].update(
+        created_at=(now - timedelta(days=45)).isoformat(),
+        last_used_at=(now - timedelta(days=40)).isoformat(),
+        last_patched_at=now.isoformat(),
+    )
+    usage_path.write_text(json.dumps(usage))
     with open_skills_root(root) as root_fd:
-        update_skill_usages(
-            root_fd,
-            {"deploy-checks": lambda usage: usage.model_copy(update={"created_at": now - timedelta(days=45)})},
-        )
+        activity = load_skill_usage(root_fd)["deploy-checks"].last_activity_at()
+        assert activity == now - timedelta(days=40)
 
     assert library.archive_unused_skills(root, archive_after_days=30, now=now) == ["deploy-checks"]
     assert not (root / "deploy-checks").exists()
@@ -611,274 +770,691 @@ def test_archive_moves_only_inactive_learned_skills(tmp_path: Path) -> None:
     assert library.archive_unused_skills(root, archive_after_days=0, now=now + timedelta(days=90)) == []
 
 
-def _transcript(*runs: RunRecord, summary: str | None = None, budget_chars: int) -> str:
-    """Render stored runs the way a replayed review reads them."""
-    for run in runs:
-        run.user_id = "@alice:x"
-    return render_transcript(
-        conversation_messages(_stored("session", *runs)),
-        summary=summary,
-        budget_chars=budget_chars,
-    )
-
-
-def test_the_transcript_budget_is_the_review_model_s_tokens_of_this_conversation() -> None:
-    """The review's token budget becomes characters at the rate the review model counts this very conversation."""
-    run = _run("r1", Message(role="user", content="Deploy the web service " * 40))
-    run.user_id = "@alice:x"
-    messages = conversation_messages(_stored("session", run))
-
-    one_per_character = TokenCounter(estimate=len)
-    assert reviewer_module._transcript_budget_chars(one_per_character, messages, 1_000) == 1_000
-    assert 3_900 < reviewer_module._transcript_budget_chars(fake_token_counter(), messages, 1_000) <= 4_100
-
-
-def test_the_review_transcript_fits_its_token_budget_as_rendered() -> None:
-    """Older turns are digested and the newest kept whole, so the conversation's average rate cannot size the result."""
-    older = [
-        Message(role="user", content=f"An older request in plain English, number {index}. " * 6) for index in range(60)
-    ]
-    recent = [
-        Message(role="user", content=f"最近のメッセージ {index} " + "東京で会議の議事録をまとめました。" * 40)
-        for index in range(30)
-    ]
-    run = _run("r1", *older, *recent)
-    run.user_id = "@alice:x"
-    messages = conversation_messages(_stored("session", run))
-    counter = openai_model_counter("gpt-4o")
-
-    transcript = reviewer_module._review_transcript(messages, None, counter, 3_000)
-
-    assert count(counter, transcript) <= 3_000
-    assert "最近のメッセージ 29 " in transcript
-
-
-def test_a_small_review_budget_still_fits_keeping_the_newest_messages() -> None:
-    """The renderer keeps whole recent messages up to a floor, so a small budget is met by cutting from the start."""
-    recent = [
-        Message(role="user", content=f"最近のメッセージ {index} " + "東京で会議の議事録をまとめました。" * 80)
-        for index in range(5)
-    ]
-    run = _run("r1", *recent)
-    run.user_id = "@alice:x"
-    messages = conversation_messages(_stored("session", run))
-    counter = openai_model_counter("gpt-4o")
-
-    transcript = reviewer_module._review_transcript(messages, "An earlier summary. " * 200, counter, 768)
-
-    assert count(counter, transcript) <= 768
-    assert transcript.rstrip().endswith("東京で会議の議事録をまとめました。")
-
-
-def test_transcript_digests_older_turns_and_keeps_recent_evidence_verbatim() -> None:
-    """Hermes' digest keeps the newest messages whole, never opens on a tool result, and marks omissions."""
-    older = [Message(role="user", content=f"old request {index} " + "x" * 400) for index in range(30)]
-    older[1] = Message(role="user", content="old request 1 password: hunter2digest")
-    recent = [
-        Message(
-            role="assistant",
-            content="",
-            tool_calls=[{"function": {"name": "shell", "arguments": '{"cmd": "make"}'}}],
-        ),
-        *[Message(role="tool", content=f"result {index}", tool_name="shell") for index in range(24)],
-        Message(role="assistant", content="password: hunter2hunter2 was used"),
-    ]
-    transcript = _transcript(_run("r1", *older, *recent), budget_chars=100_000)
-    digest, _, verbatim = transcript.partition("\n\nASSISTANT:\n")
-    assert "USER (@alice:x): old request 0" in digest
-    assert "x" * 301 not in digest
-    assert "hunter2digest" not in digest
-    assert verbatim.startswith('\n-> calls shell({"cmd": "make"})')
-    assert "TOOL RESULT (shell):\nresult 23" in verbatim
-    assert "hunter2hunter2" not in transcript
-
-    small = _transcript(_run("r1", *older, *recent), budget_chars=3_000)
-    assert "earlier turns omitted" in small
-    assert len(small) < 3_500
-
-
-def test_a_replayed_review_reads_the_turns_a_request_of_the_agent_replays() -> None:
-    """A review reads the agent's own finished top-level turns, as its requests replay them, and no other scope's."""
-
-    def exchange(name: str) -> list[Message]:
-        return [Message(role="user", content=f"{name} question"), Message(role="assistant", content=f"{name} answer")]
-
+def test_review_evidence_is_scoped_and_starts_after_a_present_watermark() -> None:
+    """Skip hidden runs, other agents and team records, and recover after the watermark is compacted away."""
+    first, last = _tool_turn("r1"), _tool_turn("r2")
     session = _stored(
         "session",
-        _run("own", *exchange("own")),
-        RunRecord(run_id="other-agent", agent_id="helper", messages=exchange("other-agent")),
-        TeamRunRecord(run_id="team-named-like-the-agent", team_id="mind", messages=exchange("team")),
-        RunRecord(run_id="member", agent_id="mind", parent_run_id="team", messages=exchange("member")),
-        RunRecord(run_id="stopped", agent_id="mind", status=RunStatus.cancelled, messages=exchange("stopped")),
+        first,
+        replace(first, run_id="other", agent_id="other"),
+        replace(first, run_id="hidden", status=RunStatus.error),
+        TeamRunRecord(run_id="team", team_id="team"),
+        last,
     )
-
-    said = [part.unredacted for message in conversation_messages(session) for part in message]
-
-    assert said == ["own question", "own answer"]
+    assert unreviewed_runs(session, after_run_id="r1") == [last]
+    assert unreviewed_runs(session, after_run_id="compacted") == [first, last]
 
 
-def test_transcript_names_who_said_each_message() -> None:
-    """A prompt's messages read as their senders' words, a follow-up's prompt as MindRoom's, never as raw tags."""
-    prompt = (
-        "<messages>"
-        + render_msg_tag(sender="@bob:x", body="Atlas ships\nFriday.", ts="2026-10-17 09:00")
-        + render_msg_tag(sender="@mindroom_research:x", body="Checked the tracker.")
-        + "</messages>"
-    )
-    asked = _run("r1", Message(role="user", content=prompt), Message(role="assistant", content="Noted."))
-    follow_up = _run(
-        "r2",
-        Message(role="user", content="[RUNTIME UPDATE, NOT A USER MESSAGE] Collect the jobs."),
-        Message(role="assistant", content="The deploy finished."),
-    )
-    follow_up.metadata = {TURN_INTENT_RUN_METADATA_KEY: "job_follow_up"}
-    recent = [_run(f"r{index}", Message(role="assistant", content=f"reply {index}")) for index in range(3, 30)]
-
-    transcript = _transcript(asked, follow_up, *recent, budget_chars=100_000)
-
-    digest = transcript.split("\n\n")[0].splitlines()
-    # A prompt is one stored message, so its messages share one digest line.
-    assert digest[1:4] == [
-        "USER (@bob:x): Atlas ships Friday. USER (@mindroom_research:x): Checked the tracker.",
-        "ASSISTANT: Noted.",
-        "RUNTIME: [RUNTIME UPDATE, NOT A USER MESSAGE] Collect the jobs.",
-    ]
-    assert "<msg" not in transcript
-
-
-def test_a_prompt_holding_several_messages_is_redacted_as_one_stored_message() -> None:
-    """A secret split over two messages of one prompt stays hidden, as it did when the prompt was shown as raw tags."""
-    prompt = (
-        "<messages>"
-        + render_msg_tag(sender="@alice:x", body="Here is the config:\npassword:\n")
-        + render_msg_tag(sender="@alice:x", body="MangoRiver42!")
-        + "</messages>"
-    )
-
-    transcript = _transcript(_run("r1", Message(role="user", content=prompt)), budget_chars=100_000)
-
-    assert "MangoRiver42" not in transcript
-
-
-def test_long_tool_output_keeps_its_start_and_end() -> None:
-    """A clipped tool result keeps the command's opening lines and the error or summary at its end."""
-    output = "collected 900 items\n" + "PASSED\n" * 20_000 + "FAILED test_deploy.py::test_rollback - KeyError"
-    transcript = _transcript(_run("r1", Message(role="tool", content=output, tool_name="shell")), budget_chars=40_000)
-    assert "collected 900 items" in transcript
-    assert transcript.endswith("FAILED test_deploy.py::test_rollback - KeyError")
-    assert "characters omitted ..." in transcript
-    assert transcript.count("characters omitted") == 1
-    assert len(transcript) <= 40_000 // 8 + 64
-
-
-def test_a_failed_tool_result_reads_as_an_error() -> None:
-    """A reviewer can tell a call that failed from one that returned, so it does not learn a failed command as working."""
-    transcript = _transcript(
-        _run(
-            "r1",
-            Message(
-                role="tool",
-                content="make: *** No rule to make target 'deploy'.",
-                tool_name="shell",
-                tool_call_error=True,
-            ),
-            Message(role="tool", content="Deployed.", tool_name="shell", tool_call_error=False),
-        ),
-        budget_chars=40_000,
-    )
-
-    assert (
-        transcript
-        == "TOOL ERROR (shell):\nmake: *** No rule to make target 'deploy'.\n\nTOOL RESULT (shell):\nDeployed."
-    )
-
-
-def test_model_replies_count_only_model_visible_runs() -> None:
-    """Each message the run's model answered is one request; copies, thread replies, and hidden runs do not count."""
-    errored = _tool_turn("r4")
-    errored.status = RunStatus.error
-    child = _tool_turn("r5")
-    child.parent_run_id = "r1"
-    copied = _run(
-        "r3",
-        _answered("copied", from_history=True),
-        # The thread's earlier reply, which the run's input carries and the run stores with its own messages.
-        Message(role="assistant", content="\n\nThe image is one green pixel."),
-        Message(role="user", content="And now?"),
-        _answered("new"),
-    )
-    assert count_model_replies(_tool_turn("r1")) == (2, False)
-    assert count_model_replies(copied) == (1, False)
-    assert count_model_replies(errored) == (0, False)
-    assert count_model_replies(child) == (0, False)
-    assert count_model_replies(None) == (0, False)
-
-
-def test_a_chat_skill_manage_call_restarts_the_count() -> None:
-    """Like Hermes resetting its counter when skill_manage runs, only the replies after the last call count."""
-    saved = _run(
-        "r2",
-        Message(role="user", content="Save that as a skill"),
-        _answered(tool_calls=[{"function": {"name": "skill_manage", "arguments": "{}"}}]),
-        Message(role="tool", content="{}", tool_name="skill_manage", tool_call_id="call"),
-        _answered("Saved."),
-    )
-    assert count_model_replies(saved) == (1, True)
+def test_p3_and_digest_prioritize_human_corrections_and_tool_recovery() -> None:
+    """Use actual skill reads and tool errors; never treat automated headers or tool text as human corrections."""
+    automated = Message(role="user", content="⏰ [Automated Task]\nNever count this.")
+    failure = Message(role="tool", tool_name="check", tool_call_error=True, content="Not ready. Never retry blindly.")
+    skill = Message(role="tool", tool_name="skill", content='{"skill_name": "deploy-checks", "content": "Run smoke."}')
+    success = Message(role="tool", tool_name="check", content="Ready after setting the mode.")
+    assert p3_signals([_run("r1", automated, failure, failure, success)]) == ()
+    assert p3_signals([_run("r2", skill, failure)]) == ("loaded_skill_with_error",)
+    correction = Message(role="user", content="Always use the canary mode.")
+    run = _run("r3", automated, correction, skill, failure, failure, success, _answered("Verified the mode."))
+    assert p3_signals([run]) == ("real_friction", "human_correction", "loaded_skill_with_error")
+    digest = build_session_digest([run], max_chars=1_000)
+    for evidence in ("deploy-checks", "Always use the canary mode.", "possible recovery: check", "Verified the mode."):
+        assert evidence in digest
+    assert "Never count this" not in digest
+    assert len(build_session_digest([run], max_chars=170)) <= 170
 
 
 @pytest.mark.asyncio
-async def test_counts_key_conversations_by_scope_not_requester(tmp_path: Path) -> None:
-    """A shared thread is reviewed once however many people talk in it; private instances stay separate."""
-    config, paths = _learner(tmp_path, review_interval=100)
-    _seed(config, paths, _tool_turn("r1"), _tool_turn("r2"))
-    runner = _runner(paths)
-    await _count(runner, config, identity=ALICE, run_id="r1")
-    await _count(runner, config, identity=BOB, run_id="r2")
-    assert runner._replies == {"mind:session": 4}
-
-    private_config, private_paths = _learner(tmp_path / "private", private=True, review_interval=100)
-    private_runner = _runner(private_paths)
-    for identity in (ALICE, BOB):
-        _seed(private_config, private_paths, _tool_turn("r1"), identity=identity)
-        await _count(private_runner, private_config, identity=identity)
-    assert len(private_runner._replies) == 2
-
-
-@pytest.mark.asyncio
-async def test_replies_add_up_to_the_interval_and_restart_when_a_review_starts(tmp_path: Path) -> None:
-    """Like Hermes' counter, replies add up to the interval, and the count restarts when its review starts."""
-    config, paths = _learner(tmp_path, review_interval=4)
-    _seed(config, paths, _tool_turn("r1"), _tool_turn("r2"), _tool_turn("r3"))
-    runner = _runner(paths)
-    with patch.object(runner_module, "review_conversation", AsyncMock()) as review:
-        assert await _count(runner, config, run_id="r1") is None
-        task = await _count(runner, config, run_id="r2")
-        assert task is not None
-        await task
-        assert await _count(runner, config, run_id="r3") is None
-    review.assert_awaited_once()
-    assert runner._replies == {"mind:session": 2}
-
-
-@pytest.mark.asyncio
-async def test_runs_without_model_replies_add_nothing(tmp_path: Path) -> None:
-    """A run missing from storage or hidden from model history never advances a count."""
+@pytest.mark.parametrize("account", ["managed", "removed", "integration"])
+async def test_bot_messages_are_never_human_corrections(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    account: str,
+) -> None:
+    """Exclude direct bot turns and bot-authored messages carried in a human turn's thread history."""
     config, paths = _learner(tmp_path)
-    errored = _tool_turn("r1")
-    errored.status = RunStatus.error
-    _seed(config, paths, errored)
+    if account == "integration":
+        sender = "@integration:example.test"
+        config.bot_accounts = [sender]
+    else:
+        config.agents["other"] = AgentConfig(display_name="Other")
+        persist_offline_entity_accounts(config, paths)
+        sender = entity_identity_registry(config, paths).current_id("other").full_id
+        if account == "removed":
+            del config.agents["other"]
+    rule = "Always use the staged rollout"
+    managed = _run("r1", Message(role="user", content="Never count managed turns"))
+    managed.metadata = {TURN_INTENT_RUN_METADATA_KEY: TurnIntent.MANAGED_MESSAGE.value}
+    tagged = render_msg_tag(sender=sender, body=rule)
+    thanks = render_msg_tag(sender=ALICE.requester_id, body="Thanks")
+    human = _run("r2", Message(role="user", content=f"{tagged}\n{thanks}"))
+    human.metadata = {TURN_INTENT_RUN_METADATA_KEY: TurnIntent.USER_MESSAGE.value}
+    assert p3_signals([managed]) == ()  # This message has no managed sender tag, so the intent must suffice.
+    assert p3_signals([human]) == ("human_correction",)  # The sender filter is what makes the difference.
+    _seed(config, paths, managed, human, _correction("r3"))
     runner = _runner(paths)
-    await _count(runner, config, run_id="missing")
-    await _count(runner, config, run_id="r1")
-    assert not any(runner._replies.values())
+    assert await _finish_turn(runner, config, run_id="r1") is None
+    assert await _finish_turn(runner, config, run_id="r2") is None
+    review = AsyncMock()
+    monkeypatch.setattr(runner_module, "review_conversation", review)
+    task = await _finish_turn(runner, config, run_id="r3")
+    assert task is not None
+    await task
+    digest = review.await_args.kwargs["transcript"]
+    assert "Thanks" in digest
+    assert rule not in digest
+    assert "Never count managed turns" not in digest
 
 
 @pytest.mark.asyncio
-async def test_a_replayed_review_creates_views_and_patches_with_only_skill_tools(
+@pytest.mark.parametrize("bot_origin", ["requester", "tagged messages"])
+async def test_bot_only_turns_cannot_contribute_evidence_or_advance_watermarks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    bot_origin: str,
+) -> None:
+    """Skip bot-only runs, but keep the human words and agent work in mixed human-requested turns."""
+    config, paths = _learner(tmp_path)
+    bot_id = "@integration:example.test"
+    config.bot_accounts = [bot_id]
+    requester = bot_id if bot_origin == "requester" else ALICE.requester_id
+    bot_message = render_msg_tag(sender=bot_id, body="Never use the bot's previous settings.")
+    # A run for a known bot stays ineligible even if it carried an earlier human message for context.
+    prompt = bot_message
+    if bot_origin == "requester":
+        prompt += "\n" + render_msg_tag(sender=ALICE.requester_id, body="Earlier conversation.")
+    bot_turn = replace(
+        _run(
+            "bot",
+            Message(role="user", content=prompt),
+            Message(role="tool", tool_name="probe", tool_call_error=True, content="Bot-only failure 1"),
+            Message(role="tool", tool_name="probe", tool_call_error=True, content="Bot-only failure 2"),
+            _answered("Bot-only outcome."),
+        ),
+        user_id=requester,
+    )
+    bot_edit = replace(
+        _run("edit", Message(role="user", content=prompt)),
+        user_id=requester,
+        tools=[ToolExecution(tool_call_id="edit", tool_name="skill_manage")],
+    )
+    correction = "Always use the canary mode."
+    human_message = render_msg_tag(sender=ALICE.requester_id, body=correction)
+    human_turn = replace(
+        _run("human", Message(role="user", content=f"{bot_message}\n{human_message}"), _answered("Canary confirmed.")),
+        user_id=ALICE.requester_id,
+    )
+
+    def is_human(sender: str) -> bool:
+        return is_human_requester_id(sender, config, paths)
+
+    assert p3_signals([bot_turn, bot_edit], is_human_sender=is_human) == ()
+    assert p3_signals([bot_turn, human_turn], is_human_sender=is_human) == ("human_correction",)
+    _seed(config, paths, bot_turn, bot_edit, human_turn)
+    review = AsyncMock()
+    monkeypatch.setattr(runner_module, "review_conversation", review)
+    runner = _runner(paths)
+    assert await _finish_turn(runner, config, run_id="bot") is None
+    assert await _finish_turn(runner, config, run_id="edit") is None
+    assert not runner._pending
+    assert not runner._watermarks
+    assert not runner._last_attempt_at
+
+    task = await _finish_turn(runner, config, run_id="human")
+    assert task is not None
+    await task
+    review.assert_awaited_once()
+    digest = build_session_digest([bot_turn, bot_edit, human_turn], is_human_sender=is_human)
+    assert review.await_args.kwargs["transcript"] == digest
+    assert correction in digest
+    assert "Canary confirmed" in digest
+    assert "Bot-only" not in digest
+    assert "the bot's previous settings" not in digest
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {HOOK_SOURCE_RUN_METADATA_KEY: "automation/example"},
+        {TURN_INTENT_RUN_METADATA_KEY: TurnIntent.JOB_FOLLOW_UP.value},
+    ],
+)
+def test_non_human_run_metadata_excludes_tool_errors_outcomes_and_retry_evidence(metadata: dict[str, str]) -> None:
+    """Don't learn from an automation or job follow-up even when it ran for a real person."""
+    tool = ToolExecution(tool_call_id="call", tool_name="probe")
+    read = Message(role="tool", tool_name="skill", content='{"skill_name": "excluded"}')
+    failure = Message(role="tool", tool_name="probe", tool_call_error=True, content="Excluded failure")
+    run = replace(
+        _run("r1", Message(role="user", content="Check status."), read, failure, failure, _answered("Excluded reply")),
+        metadata=metadata,
+        tools=[tool],
+    )
+    stopped = replace(run, status=RunStatus.cancelled)
+    following = replace(_tool_turn("r2"), tools=[tool])
+
+    assert p3_signals([run, stopped, following]) == ()
+    evidence = turn_p3_evidence(following, previous=stopped)
+    assert evidence is not None
+    assert not evidence.retry_candidate
+    assert build_session_digest([run, stopped, following]) == build_session_digest([following])
+
+
+@pytest.mark.asyncio
+async def test_routed_schedule_cannot_contribute_correction_evidence(tmp_path: Path) -> None:
+    """A router handoff with scheduled provenance is ineligible on turn completion and historical replay."""
+    config, paths = _learner(tmp_path)
+    run = replace(
+        _run("r1", Message(role="user", content="Always check canary health"), _answered("Canary healthy.")),
+        user_id=ALICE.requester_id,
+        metadata={AUTOMATION_ORIGIN_RUN_METADATA_KEY: "scheduled", TURN_INTENT_RUN_METADATA_KEY: "router_handoff"},
+    )
+    _seed(config, paths, run)
+    runner = _runner(paths)
+
+    assert await _finish_turn(runner, config) is None
+    assert not runner._pending
+    assert not runner._watermarks
+    assert p3_signals([run]) == ()
+    assert build_session_digest([run]) == build_session_digest([])
+
+
+def test_review_digest_redacts_before_clipping() -> None:
+    """A token beginning inside the preview must be masked even when it ends outside the preview."""
+    credential = "ghp_" + "A1b2" * 9
+    run = _run("r1", Message(role="user", content="Always verify. " + "x " * 399 + credential + " rest"))
+    digest = build_session_digest([run])
+    assert "Always verify." in digest
+    assert "ghp_" not in digest
+    assert "A1b2" not in digest
+
+
+@pytest.mark.parametrize("private", [False, True])
+def test_standing_context_index_is_confined_deduped_and_bounded(tmp_path: Path, private: bool) -> None:
+    """Read only the active agent's workspace files, with MEMORY.md included once."""
+    config, _ = _learner(tmp_path, private=private)
+    agent = config.agents["mind"]
+    names = ["RULES.md", "./MEMORY.md", "MEMORY.md", "linked.md", "subdir/escape.md"]
+    if agent.private is None:
+        agent.context_files = names
+    else:
+        agent.context_files = ["public.md"]
+        agent.private.context_files = names
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "RULES.md").write_text("# Rules\n- Always deploy to a canary.\n```\n- Not a rule\n```\n")
+    (workspace / "MEMORY.md").write_text("# Memory\n- Verify smoke tests.\n- Verify smoke tests.\n")
+    (workspace / "public.md").write_text("- Not private.\n")
+    (tmp_path / "escape.md").write_text("- Outside workspace.\n")
+    (workspace / "linked.md").symlink_to(tmp_path / "escape.md")
+    (workspace / "subdir").symlink_to(tmp_path, target_is_directory=True)
+    index = build_standing_context_index(config, workspace, "mind")
+    assert "# Rules" in index
+    assert "Always deploy to a canary" in index
+    assert index.count("MEMORY.md:") == index.count("Verify smoke tests.") == 1
+    assert "Outside workspace" not in index
+    assert "Not a rule" not in index
+    assert "Not private" not in index
+    assert len(build_standing_context_index(config, workspace, "mind", max_chars=20)) <= 20
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("response", ["NO_OP", "UPDATE", "parse error", "exception"])
+async def test_optional_triage_fails_closed_and_labels_the_hypothesis(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    response: str,
+) -> None:
+    """Stage 2 needs a typed UPDATE; both actual requests are billed as skill learning."""
+    config, paths = _learner(tmp_path)
+    config.models["filter"] = ModelConfig(provider="openai", id="triage-test")
+    config.agents["mind"].skill_learning.triage_model = "filter"
+    _seed(config, paths, _tool_turn("r1"), _run("r2", Message(role="user", content="Always use the canary mode.")))
+    hypothesis = "Prefer canary deployments."
+    data = {
+        "decision": response,
+        "target_skill": None,
+        "category": "B1_preference_workflow",
+        "evidence_quote": "Always use the canary mode.",
+        "proposed_rule": hypothesis,
+    }
+    metrics = MessageMetrics(tokens=TokenCounts(input_tokens=100, output_tokens=5, total_tokens=105))
+    triage = ScriptedModel(
+        []
+        if response == "exception"
+        else [answer(json.dumps(data) if response != "parse error" else "invalid", metrics)],
+    )
+    editor = _model()
+    install_model_providers(monkeypatch, {"default": editor, "filter": triage})
+    await _review(config, paths, after_run_id="r1")
+    [request] = triage.requests
+    assert not request.tools
+    assert request.output_schema is not None
+    assert not request.overrides.wait_for_connectivity
+    assert "Always use the canary mode." in request.messages[-1].get_content_string()
+    assert "Deploy the web service" not in request.messages[-1].get_content_string()
+    if response == "UPDATE":
+        [edit] = editor.received
+        assert {tool.name for tool in edit.tools} == {"skill", "skill_manage"}
+        assert "Unverified Stage 1 hypothesis" in edit.messages[-1].get_content_string()
+        assert hypothesis in edit.messages[-1].get_content_string()
+    else:
+        assert not editor.received
+    report = collect_admin_usage(config=config, runtime_paths=paths, include_requests=True)
+    assert report.request_breakdown is not None
+    assert len(report.request_breakdown) == {"UPDATE": 2, "exception": 0}.get(response, 1)
+    assert all(row.kind == "skill_learning" for row in report.request_breakdown)
+
+
+def _seed_oversized_review_evidence(config: Config, paths: RuntimePaths, *, earlier_notes: int = 9) -> str:
+    root = _skills_root(config, paths)
+    for index in range(32):
+        name = f"deploy-{index:02d}"
+        description = "Deployment target and verification details. " * 9
+        _write_skill(root, name, f"---\nname: {name}\ndescription: {description}\n---\nCheck the target.\n")
+    (root.parent / "MEMORY.md").write_text(
+        "\n".join(f"- Standing rule {index}: " + "Recorded reference details. " * 11 for index in range(100)),
+    )
+    correction = "Always verify canary health before promoting the release."
+    turn = _run(
+        "r1",
+        *(
+            Message(role="user", content=f"Earlier note {index}: " + "Describe the deployment. " * 32)
+            for index in range(earlier_notes)
+        ),
+        Message(role="user", content=correction),
+        _answered("Canary checks recorded."),
+    )
+    _seed(config, paths, turn)
+    return correction
+
+
+@pytest.mark.asyncio
+async def test_editor_fits_first_request_by_shedding_standing_context_first(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Without a request to fork, the review replays the stored conversation and offers only the skill tools."""
+    """A real correction reaches the editor in request one even at the minimum input budget."""
+    config, paths = _learner(tmp_path)
+    config.agents["mind"].skill_learning.max_input_tokens = 4_000
+    correction = _seed_oversized_review_evidence(config, paths, earlier_notes=1)
+    editor = _model()
+    install_model_providers(monkeypatch, {"default": editor})
+
+    await _review_due(config, paths)
+
+    [request] = editor.received
+    assert editor.request_tokens(request) <= 2_000
+    evidence = request.messages[-1].get_content_string()
+    assert correction in evidence
+    assert "Skill catalog:\n- deploy-00" in evidence
+    assert "Standing context index:\n(omitted: input budget)" in evidence
+    assert "Recorded reference details" not in evidence
+
+
+@pytest.mark.asyncio
+async def test_small_editor_budget_allows_read_then_patch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Large evidence must not spend the input budget before a read-before-write edit can land."""
+    config, paths = _learner(tmp_path)
+    config.agents["mind"].skill_learning.max_input_tokens = 4_000
+    correction = _seed_oversized_review_evidence(config, paths, earlier_notes=1)
+    markdown = _write_skill(_skills_root(config, paths), "deploy-checks", LEARNED)
+    editor = _model(
+        ("skill", {"name": "deploy-checks"}),
+        (
+            "skill_manage",
+            {
+                "action": "patch",
+                "name": "deploy-checks",
+                "old_string": "1. Run the smoke test.",
+                "new_string": correction,
+            },
+        ),
+    )
+    editor.reports_usage = False
+    install_model_providers(monkeypatch, {"default": editor})
+
+    await _review_due(config, paths)
+
+    first, second = editor.received
+    assert correction in first.messages[-1].get_content_string()
+    assert json.loads(second.messages[-1].get_content_string())["content"] == LEARNED
+    assert sum(map(editor.request_tokens, editor.received)) <= 4_000
+    assert correction in markdown.read_text()
+
+
+@pytest.mark.asyncio
+async def test_triage_fits_its_own_context_window_and_preserves_the_correction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Budget the structured output instructions against the triage route's smaller window, not the editor's."""
+    config, paths = _learner(tmp_path)
+    config.models["filter"] = ModelConfig(provider="openai", id="triage-test", context_window=2_000)
+    config.agents["mind"].skill_learning.triage_model = "filter"
+    correction = _seed_oversized_review_evidence(config, paths)
+    decision = {
+        "decision": "NO_OP",
+        "target_skill": None,
+        "category": "none",
+        "evidence_quote": "",
+        "proposed_rule": "",
+    }
+    triage = ScriptedModel(
+        [answer(json.dumps(decision))],
+        capabilities=Capabilities(structured_output="json_mode"),
+    )
+    editor = _model()
+    install_model_providers(monkeypatch, {"default": editor, "filter": triage})
+
+    await _review_due(config, paths)
+
+    [request] = triage.requests
+    assert triage.request_tokens(request) <= 1_500
+    assert request.output_schema is not None
+    assert "proposed_rule" in request.messages[0].get_content_string()
+    evidence = request.messages[-1].get_content_string()
+    assert evidence.startswith("Session digest:\n")
+    assert correction in evidence
+    assert "Skill catalog:\n(omitted: input budget)" in evidence
+    assert not editor.received
+
+
+@pytest.mark.asyncio
+async def test_review_watermarks_and_cooldowns_evict_the_oldest_updated_scope(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Review bookkeeping remembers recently updated scopes without growing indefinitely."""
+    config, paths = _learner(tmp_path)
+    config.agents["mind"].skill_learning.cooldown_seconds = 0
+    monkeypatch.setattr(runner_module, "_MAX_PENDING_CONVERSATIONS", 2)
+    monkeypatch.setattr(runner_module, "review_conversation", AsyncMock())
+    runner = _runner(paths)
+    _seed(config, paths, _correction("a1"), _correction("a2"), session_id="a")
+    _seed(config, paths, _correction("b1"), session_id="b")
+    _seed(config, paths, _correction("c1"), session_id="c")
+
+    for session_id, run_id in [("a", "a1"), ("b", "b1"), ("a", "a2"), ("c", "c1")]:
+        task = await _finish_turn(runner, config, session_id, run_id=run_id)
+        assert task is not None
+        await task
+
+    assert runner._watermarks == {"mind:a": "a2", "mind:c": "c1"}
+    assert list(runner._last_attempt_at) == ["mind:a", "mind:c"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("signal", ["routine", "human_correction", "real_friction", "loaded_skill_with_error"])
+async def test_turn_end_p3_gate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, signal: str) -> None:
+    """Each signal independently schedules a review; routine work never starts the cooldown."""
+    config, paths = _learner(tmp_path)
+    run = _correction("r1") if signal == "human_correction" else _tool_turn("r1")
+
+    def result(name: str, call_id: str, content: str, *, failed: bool = False) -> list[Message]:
+        return [
+            _answered(tool_calls=[tool_call(name, call_id)]),
+            Message(role="tool", tool_name=name, tool_call_id=call_id, content=content, tool_call_error=failed),
+        ]
+
+    failure = result("shell", "failed", "Check failed.", failed=True)
+    if signal == "real_friction":
+        run.messages[1:3] = [*failure, *result("shell", "retried", "Still failing.", failed=True)]
+    elif signal == "loaded_skill_with_error":
+        run.messages[1:3] = [*result("skill", "loaded", '{"skill_name":"deploy-checks"}'), *failure]
+    assert p3_signals([run]) == (() if signal == "routine" else (signal,))
+    _seed(config, paths, run)
+    runner = _runner(paths)
+    review = AsyncMock()
+    monkeypatch.setattr(runner_module, "review_conversation", review)
+    task = await _finish_turn(runner, config)
+    if signal == "routine":
+        assert task is None
+        review.assert_not_awaited()
+        assert not runner._last_attempt_at
+        assert not runner._watermarks
+    else:
+        assert task is not None
+        await task
+        review.assert_awaited_once()
+        assert runner._watermarks == {"mind:session": "r1"}
+
+
+@pytest.mark.asyncio
+async def test_only_background_candidates_load_session_history(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Routine, cooldown, and active-review handoffs never load full history."""
+    config, paths = _learner(tmp_path)
+    runs = [_tool_turn("routine"), _correction("trigger"), _correction("while-active"), _correction("during-cooldown")]
+    _seed(config, paths, *runs)
+    loads: list[str] = []
+    load_session = ConversationStore.load_session
+    started, release = asyncio.Event(), asyncio.Event()
+
+    def load(storage: ConversationStore, session_id: str) -> ConversationSession | None:
+        loads.append(session_id)
+        return load_session(storage, session_id)
+
+    async def review(*, transcript: str, **_kwargs: object) -> None:
+        assert "Session: 2 turns." in transcript  # Don't review turns after the run that qualified.
+        started.set()
+        await release.wait()
+
+    monkeypatch.setattr(ConversationStore, "load_session", load)
+    monkeypatch.setattr(runner_module, "review_conversation", review)
+    runner = _runner(paths)
+    assert await _finish_turn(runner, config, run_id="routine") is None
+    assert not loads
+    task = await _finish_turn(runner, config, run_id="trigger")
+    assert task is not None
+    assert not loads  # The handoff has returned without waiting on the full load.
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        assert loads == ["session"]
+        assert await _finish_turn(runner, config, run_id="while-active") is task
+        assert loads == ["session"]
+    finally:
+        release.set()
+        await task
+    assert await _finish_turn(runner, config, run_id="during-cooldown") is None
+    assert loads == ["session"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [RunStatus.completed, RunStatus.cancelled, RunStatus.error])
+async def test_retry_cue_requires_an_interrupted_run_in_history(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    status: RunStatus,
+) -> None:
+    """A completed retry can qualify after an unsuccessful run that never reached the foreground hook."""
+    config, paths = _learner(tmp_path)
+    prior = replace(_tool_turn("r1"), status=status)
+    retry = _run("r2", Message(role="user", content="Try again, please."), _answered("OK."))
+    _seed(config, paths, prior, retry, _tool_turn("r3"))
+    review = AsyncMock()
+    monkeypatch.setattr(runner_module, "review_conversation", review)
+    runner = _runner(paths)
+    task = await _finish_turn(runner, config, run_id="r2")
+    assert task is not None
+    await task
+    if status != RunStatus.completed:
+        review.assert_awaited_once()
+        assert "Turn 1 (interrupted)" in review.await_args.kwargs["transcript"]
+        assert runner._watermarks == {"mind:session": "r2"}
+    else:
+        review.assert_not_awaited()
+        assert not runner._last_attempt_at
+        assert not runner._watermarks
+    assert await _finish_turn(runner, config, run_id="r3") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry", ["request", "tool"])
+async def test_repetition_after_interruption_schedules_review_without_a_foreground_session_load(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    retry: str,
+) -> None:
+    """An ordinary repeated request or tool call is a retry even without explicit retry language."""
+    config, paths = _learner(tmp_path)
+    prompt = "Check the build" if retry == "request" else "Is the build green?"
+    current = _run("r2", Message(role="user", content=prompt), _answered("The build passed."))
+    if retry == "request":
+        prior = _build_interrupted_replay_run(
+            snapshot=InterruptedReplaySnapshot("Check the build", "", (), ()),
+            run_id="r1",
+            session=_stored("session"),
+        )
+        assert isinstance(prior, RunRecord)
+    else:
+        tool = ToolExecution(tool_call_id="prior", tool_name="check_build", tool_args={"branch": "main"})
+        prior = replace(_run("r1"), status=RunStatus.cancelled, tools=[tool])
+        current.tools = [replace(tool, tool_call_id="current", result="passed")]
+    assert p3_signals([current]) == ()
+    assert p3_signals([prior, current]) == ("real_friction",)
+    _seed(config, paths, prior, current, _tool_turn("later"))
+    load = MagicMock(side_effect=ConversationStore.load_session)
+    monkeypatch.setattr(ConversationStore, "load_session", lambda storage, session_id: load(storage, session_id))
+    review = AsyncMock()
+    monkeypatch.setattr(runner_module, "review_conversation", review)
+
+    task = await _finish_turn(_runner(paths), config, run_id="r2")
+
+    assert task is not None
+    load.assert_not_called()
+    await task
+    load.assert_called_once()
+    review.assert_awaited_once()
+    assert "Turn 1 (interrupted)" in review.await_args.kwargs["transcript"]
+
+
+@pytest.mark.asyncio
+async def test_separate_turn_errors_and_recovery_qualify_together(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bounded evidence for one error can combine with a later error and recovery before loading the session."""
+    config, paths = _learner(tmp_path)
+    failure = Message(role="tool", tool_name="check", tool_call_error=True, content="Not ready.")
+    success = Message(role="tool", tool_name="check", content="Recovered.")
+    first, second = _run("r1", failure), _run("r2", failure, success)
+    _seed(config, paths, first, second)
+    review = AsyncMock()
+    monkeypatch.setattr(runner_module, "review_conversation", review)
+    runner = _runner(paths)
+    assert await _finish_turn(runner, config, run_id="r1") is None
+    task = await _finish_turn(runner, config, run_id="r2")
+    assert task is not None
+    await task
+    review.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_chat_skill_manage_call_advances_the_watermark_without_starting_a_review(tmp_path: Path) -> None:
+    """Evidence handled by the user's explicit skill write is not revisited by the learner."""
+    config, paths = _learner(tmp_path)
+    saved = _run(
+        "r2",
+        Message(role="user", content="Always do that. Save it as a skill."),
+        _answered(tool_calls=[{"function": {"name": "skill_manage", "arguments": "{}"}}]),
+        _answered("Saved."),
+    )
+    assert run_called_skill_manage(saved)
+    _seed(config, paths, _correction("r1"), saved, _tool_turn("r3"))
+    runner = _runner(paths)
+    assert await _finish_turn(runner, config, run_id="r2") is None
+    assert runner._watermarks == {"mind:session": "r2"}
+    assert await _finish_turn(runner, config, run_id="r3") is None
+    assert not runner._last_attempt_at
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", [None, RuntimeError("review failed"), TimeoutError()])
+async def test_cooldown_survives_no_op_failure_and_timeout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: Exception | None,
+) -> None:
+    """No attempt may spin during cooldown; fresh evidence is retained and goes to the next eligible review."""
+    config, paths = _learner(tmp_path)
+    runner = _runner(paths)
+    clock = MagicMock()
+    clock.monotonic.return_value = 100.0
+    monkeypatch.setattr(runner_module, "time", clock)
+    review = AsyncMock(side_effect=outcome)
+    monkeypatch.setattr(runner_module, "review_conversation", review)
+    _seed(config, paths, _correction("r1"))
+    task = await _finish_turn(runner, config)
+    assert task is not None
+    await task
+    assert runner._watermarks == {"mind:session": "r1"}
+
+    _seed(config, paths, _correction("r1"), _correction("r2"), _tool_turn("r3"))
+    clock.monotonic.return_value = 1899.0
+    assert await _finish_turn(runner, config, run_id="r2") is None
+    assert runner._watermarks == {"mind:session": "r1"}
+    assert runner._last_attempt_at == {"mind:session": 100.0}
+    review.assert_awaited_once()
+
+    clock.monotonic.return_value = 1900.0
+    task = await _finish_turn(runner, config, run_id="r3")
+    assert task is not None
+    await task
+    assert review.await_count == 2
+    assert "Session: 2 turns." in review.await_args.kwargs["transcript"]
+    assert runner._watermarks == {"mind:session": "r3"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("private", [False, True])
+async def test_cooldown_is_per_conversation_and_private_instance_not_requester(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    private: bool,
+) -> None:
+    """Shared threads have one cooldown; separate sessions and private instances have their own."""
+    config, paths = _learner(tmp_path, private=private)
+    runner = _runner(paths)
+    monkeypatch.setattr(runner_module, "review_conversation", AsyncMock())
+    _seed(config, paths, _correction("r1"), identity=ALICE)
+    first = await _finish_turn(runner, config, identity=ALICE)
+    assert first is not None
+    await first
+
+    _seed(config, paths, _correction("r2"), identity=BOB)
+    second = await _finish_turn(runner, config, identity=BOB, run_id="r2")
+    if private:
+        assert second is not None
+        await second
+    else:
+        assert second is None
+
+    _seed(config, paths, _correction("r3"), identity=ALICE, session_id="separate")
+    third = await _finish_turn(runner, config, "separate", identity=ALICE, run_id="r3")
+    assert third is not None
+    await third
+
+
+@pytest.mark.asyncio
+async def test_missing_and_hidden_turns_do_not_trigger_a_review(tmp_path: Path) -> None:
+    """A handoff for an absent or invisible run does not process the conversation's other evidence."""
+    config, paths = _learner(tmp_path)
+    errored = replace(_run("r2", Message(role="user", content="Retry it.")), status=RunStatus.error)
+    _seed(config, paths, _correction("r1"), errored)
+    runner = _runner(paths)
+    assert await _finish_turn(runner, config, run_id="missing") is None
+    assert await _finish_turn(runner, config, run_id="r2") is None
+    assert not runner._watermarks
+    assert not runner._last_attempt_at
+
+
+@pytest.mark.asyncio
+async def test_a_review_creates_views_and_patches_with_only_skill_tools(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The review reads the stored conversation digest and offers only the skill tools."""
     config, paths = _learner(tmp_path)
     _seed(config, paths, _tool_turn("r1"))
     root = _skills_root(config, paths)
@@ -902,26 +1478,17 @@ async def test_a_replayed_review_creates_views_and_patches_with_only_skill_tools
     )
     progress = ReviewProgress()
     install_model_providers(monkeypatch, {"default": model})
-    await review_conversation(
-        config=config,
-        runtime_paths=paths,
-        agent_name="mind",
-        session_id="session",
-        identity=None,
-        skills_root=root,
-        captured=None,
-        progress=progress,
-    )
+    await _review(config, paths, progress=progress)
     assert progress.changes == {"deploy-checks": "created", "older-lesson": "updated"}
     assert (root / "older-lesson/SKILL.md").read_text().endswith("2. Check logs.\n")
     assert (root / "deploy-checks/SKILL.md").read_text().endswith("2. Retry.\n")
     assert all(tools == {"skill", "skill_manage"} for tools in model.offered_tools)
     assert {request.overrides.prompt_cache_ttl for request in model.received} == {"5m"}
     # Provider adapters must leave tool selection on, or the reviewer can never call skill_manage.
-    assert not any(model.provider_tools_blocked)
+    assert not any(disables_tools(request.tool_choice) for request in model.received)
     evidence = model.requests[0][-1]
-    assert "<conversation>" in evidence
-    assert "tests passed" in evidence
+    assert "Session digest:" in evidence
+    assert "Deployed." in evidence
     assert "- older-lesson (learner): Use when deploying the web service" in evidence
     refused = json.loads(model.requests[1][-1])
     assert refused["success"] is False
@@ -967,154 +1534,13 @@ async def test_reviewer_patches_and_support_files_refuse_literal_credentials(
     )
     progress = ReviewProgress()
     install_model_providers(monkeypatch, {"default": model})
-    await review_conversation(
-        config=config,
-        runtime_paths=paths,
-        agent_name="mind",
-        session_id="session",
-        identity=None,
-        skills_root=root,
-        captured=None,
-        progress=progress,
-    )
+    await _review(config, paths, progress=progress)
     patched, written = (json.loads(request[-1]) for request in model.requests[2:4])
     assert "Line 8 of SKILL.md looks like a literal credential" in patched["error"]
     assert "Line 2 of references/login.md looks like a literal credential" in written["error"]
     assert progress.changes == {}
     assert (root / "deploy-checks/SKILL.md").read_text() == LEARNED
     assert not (root / "deploy-checks/references").exists()
-
-
-def _chat_reply(message: dict[str, object], finish_reason: str) -> dict[str, object]:
-    return {
-        "id": "chatcmpl-review",
-        "object": "chat.completion",
-        "created": 1,
-        "model": "reviewer",
-        "choices": [{"index": 0, "finish_reason": finish_reason, "message": {"role": "assistant", **message}}],
-        "usage": {"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6},
-    }
-
-
-def _responses_reply(item: dict[str, object]) -> dict[str, object]:
-    return {
-        "id": "resp_review",
-        "object": "response",
-        "created_at": 1,
-        "status": "completed",
-        "model": "reviewer",
-        "output": [item],
-        "parallel_tool_calls": True,
-        "tool_choice": "auto",
-        "tools": [],
-        "usage": {
-            "input_tokens": 5,
-            "output_tokens": 1,
-            "total_tokens": 6,
-            "input_tokens_details": {"cached_tokens": 0},
-            "output_tokens_details": {"reasoning_tokens": 0},
-        },
-    }
-
-
-def _claude_reply(block: dict[str, object], stop_reason: str) -> dict[str, object]:
-    return {
-        "id": "msg_review",
-        "type": "message",
-        "role": "assistant",
-        "model": "reviewer",
-        "content": [block],
-        "stop_reason": stop_reason,
-        "stop_sequence": None,
-        "usage": {"input_tokens": 5, "output_tokens": 1},
-    }
-
-
-def _gemini_reply(part: dict[str, object]) -> dict[str, object]:
-    return {
-        "candidates": [{"content": {"role": "model", "parts": [part]}, "finishReason": "STOP"}],
-        "usageMetadata": {"promptTokenCount": 5, "candidatesTokenCount": 1, "totalTokenCount": 6},
-    }
-
-
-_VIEW = json.dumps({"name": "older-lesson"})
-
-
-@dataclass(frozen=True)
-class _ProviderWire:
-    """One provider's real adapter, its HTTP replies, and how its requests select tools."""
-
-    model: ModelConfig
-    replies: tuple[dict[str, object], dict[str, object]]
-    selection_disabled: Callable[[dict[str, Any]], bool]
-
-
-_PROVIDER_WIRES = {
-    "openai-chat": _ProviderWire(
-        ModelConfig(provider="openai", id="gpt-6-astra", api="chat_completions", api_key="test-key"),
-        (
-            _chat_reply(
-                {
-                    "content": None,
-                    "tool_calls": [
-                        {
-                            "id": "call_1",
-                            "type": "function",
-                            "function": {"name": "skill", "arguments": _VIEW},
-                        },
-                    ],
-                },
-                "tool_calls",
-            ),
-            _chat_reply({"content": "Nothing to save."}, "stop"),
-        ),
-        lambda request: request.get("tool_choice") == "none",
-    ),
-    "openai-responses": _ProviderWire(
-        ModelConfig(provider="openai", id="gpt-6-astra", api="responses", api_key="test-key"),
-        (
-            _responses_reply(
-                {
-                    "type": "function_call",
-                    "id": "fc_1",
-                    "call_id": "call_1",
-                    "name": "skill",
-                    "arguments": _VIEW,
-                    "status": "completed",
-                },
-            ),
-            _responses_reply(
-                {
-                    "type": "message",
-                    "id": "msg_1",
-                    "role": "assistant",
-                    "status": "completed",
-                    "content": [{"type": "output_text", "text": "Nothing to save.", "annotations": []}],
-                },
-            ),
-        ),
-        lambda request: request.get("tool_choice") == "none",
-    ),
-    "anthropic": _ProviderWire(
-        ModelConfig(provider="anthropic", id="claude-sonnet-5-5", api_key="test-key"),
-        (
-            _claude_reply(
-                {"type": "tool_use", "id": "toolu_1", "name": "skill", "input": json.loads(_VIEW)},
-                "tool_use",
-            ),
-            _claude_reply({"type": "text", "text": "Nothing to save."}, "end_turn"),
-        ),
-        lambda request: (request.get("tool_choice") or {}).get("type") == "none",
-    ),
-    "google": _ProviderWire(
-        ModelConfig(provider="google", id="gemini-3.8-flash", api_key="test-key"),
-        (
-            _gemini_reply({"functionCall": {"name": "skill", "args": json.loads(_VIEW)}}),
-            _gemini_reply({"text": "Nothing to save."}),
-        ),
-        lambda request: request.get("toolConfig", {}).get("functionCallingConfig", {}).get("mode") == "NONE",
-    ),
-}
 
 
 @pytest.mark.asyncio
@@ -1138,12 +1564,11 @@ async def test_reviewer_refuses_protected_skills_and_stops_at_its_budget(
         *[("skill", {"name": "handwritten"})] * 12,
     )
     install_model_providers(monkeypatch, {"default": model})
-    with patch("mindroom.skill_learning.reviewer.record_helper_usage", AsyncMock()):
-        await _review(config, paths)
+    await _review(config, paths)
     assert "not in its own workspace skill directory and is read-only" in json.loads(model.requests[1][-1])["error"]
     assert "user-owned and read-only" in json.loads(model.requests[3][-1])["error"]
     assert model.script, "the review should have stopped before its script ran out"
-    assert sum(model.input_tokens[:-1]) < 9_000 <= sum(model.input_tokens)
+    assert sum(model.input_tokens) <= 9_000
     assert (root / "handwritten/SKILL.md").read_text() == HANDWRITTEN
 
 
@@ -1162,17 +1587,7 @@ async def test_a_review_never_runs_a_call_the_output_limit_cut_off(
     model.cut_off_requests = frozenset({1})
     progress = ReviewProgress()
     install_model_providers(monkeypatch, {"default": model})
-    with patch("mindroom.skill_learning.reviewer.record_helper_usage", AsyncMock()):
-        await review_conversation(
-            config=config,
-            runtime_paths=paths,
-            agent_name="mind",
-            session_id="session",
-            identity=None,
-            skills_root=_skills_root(config, paths),
-            captured=None,
-            progress=progress,
-        )
+    await _review(config, paths, progress=progress)
     assert model.requests[1][-1] == _CUT_OFF_TOOL_CALL_RESULT
     assert progress.changes == {"deploy-checks": "created"}
     assert (_skills_root(config, paths) / "deploy-checks/SKILL.md").read_text() == LEARNED
@@ -1218,9 +1633,14 @@ async def test_a_review_bills_discarded_output_even_without_retained_messages(
 
 
 @pytest.mark.asyncio
-async def test_the_budget_counts_what_each_request_sends(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Like Hermes, the budget adds the input each request reported, so one reply's tool results share a request."""
-    config, paths = _learner(tmp_path, context_window=40_000)
+@pytest.mark.parametrize("reports_usage", [True, False])
+async def test_the_budget_counts_what_each_request_sends(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reports_usage: bool,
+) -> None:
+    """A reply's tool results share a request; providers that omit usage still spend the aggregate budget."""
+    config, paths = _learner(tmp_path, context_window=8_000)
     _seed(config, paths, _run("r1", *[Message(role="user", content="x" * 3_600) for _ in range(8)]))
     root = _skills_root(config, paths)
     library.create_skill(root, "deploy-checks", LEARNED, reserved_names=frozenset(), learner=True)
@@ -1230,17 +1650,18 @@ async def test_the_budget_counts_what_each_request_sends(tmp_path: Path, monkeyp
         [view, view, view],
         ("skill_manage", {**patch_step, "new_string": "1. Run the smoke test.\n2. Check logs."}),
     )
+    model.reports_usage = reports_usage
+    model.script.extend([view] * 5)  # The model would keep asking for a skill if the input budget allowed it.
     install_model_providers(monkeypatch, {"default": model})
-    with patch("mindroom.skill_learning.reviewer.record_helper_usage", AsyncMock()):
-        await _review(config, paths)
+    await _review(config, paths)
     assert (root / "deploy-checks/SKILL.md").read_text().endswith("2. Check logs.\n")
-    assert len(model.requests) == 3
+    assert len(model.requests) == 2
 
 
 @pytest.mark.asyncio
-async def test_reviews_start_at_the_interval_and_post_a_notice(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Model replies of completed responses add up across turns; the review and its m.notice arrive at the interval."""
-    config, paths = _learner(tmp_path, review_interval=4)
+async def test_review_triggered_by_a_correction_posts_a_notice(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A correction starts a background review, which posts an m.notice for landed edits."""
+    config, paths = _learner(tmp_path)
     _seed(config, paths, _tool_turn("r1"))
     model = _model(("skill_manage", {"action": "create", "name": "deploy-checks", "content": LEARNED}))
     client = object()
@@ -1248,15 +1669,14 @@ async def test_reviews_start_at_the_interval_and_post_a_notice(tmp_path: Path, m
     install_model_providers(monkeypatch, {"default": model})
     with patch("mindroom.skill_learning.runner.send_message_result", send):
         runner = _runner(paths, client)
-        assert await _count(runner, config, identity=ALICE) is None
-        assert runner._replies == {"mind:session": 2}
-        _seed(config, paths, _tool_turn("r1"), _tool_turn("r2"))
-        task = await _count(runner, config, identity=ALICE, run_id="r2")
+        assert await _finish_turn(runner, config, identity=ALICE) is None
+        _seed(config, paths, _tool_turn("r1"), _correction("r2"))
+        task = await _finish_turn(runner, config, identity=ALICE, run_id="r2")
         assert task is not None
         await task
     assert model.requests
     assert (_skills_root(config, paths, ALICE) / "deploy-checks/SKILL.md").exists()
-    assert runner._replies == {"mind:session": 0}
+    assert runner._watermarks == {"mind:session": "r2"}
     sent_client, room_id, content = send.await_args.args
     assert (sent_client, room_id) == (client, "!room:example.test")
     assert content["msgtype"] == "m.notice"
@@ -1288,7 +1708,7 @@ async def test_review_archives_inactive_learned_skills_without_announcing_them(
 ) -> None:
     """The curator pass runs before each review, but the notice names only this conversation's changes."""
     config, paths = _learner(tmp_path)
-    _seed(config, paths, _tool_turn("r1"))
+    _seed(config, paths, _correction("r1"))
     root = _skills_root(config, paths, ALICE)
     library.create_skill(
         root,
@@ -1321,10 +1741,10 @@ async def test_review_requests_log_the_conversation_and_the_response_that_starte
 ) -> None:
     """A review's LLM usage and request logs name its conversation and the response's correlation id, as a turn's do."""
     config, paths = _learner(tmp_path)
-    _seed(config, paths, _tool_turn("r1"), identity=ALICE)
+    _seed(config, paths, _correction("r1"), identity=ALICE)
     model = _model()
     install_model_providers(monkeypatch, {"default": model})
-    task = await _count(_runner(paths), config, identity=ALICE, correlation_id="$request")
+    task = await _finish_turn(_runner(paths), config, identity=ALICE, correlation_id="$request")
     assert task is not None
     await task
     context = {
@@ -1344,22 +1764,23 @@ async def test_review_requests_log_the_conversation_and_the_response_that_starte
 async def test_private_reviews_stay_in_the_requester_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A private instance learns only from its own session and publishes only into its own workspace."""
     config, paths = _learner(tmp_path, private=True)
-    _seed(config, paths, _tool_turn("r1"), identity=ALICE)
+    _seed(config, paths, _correction("r1"), identity=ALICE)
     _seed(config, paths, _tool_turn("b1", result="bob private result"), identity=BOB)
     model = _model(("skill_manage", {"action": "create", "name": "deploy-checks", "content": LEARNED}))
     install_model_providers(monkeypatch, {"default": model})
     await _review_due(config, paths, identity=ALICE)
-    assert "tests passed" in model.requests[0][-1]
+    assert "Deployed." in model.requests[0][-1]
     assert "bob private result" not in model.requests[0][-1]
     assert (_skills_root(config, paths, ALICE) / "deploy-checks/SKILL.md").exists()
     assert not (_skills_root(config, paths, BOB) / "deploy-checks").exists()
 
 
-def test_unknown_review_model_is_rejected() -> None:
+@pytest.mark.parametrize("field", ["model", "triage_model"])
+def test_unknown_review_model_is_rejected(field: str) -> None:
     """A skill_learning model alias must name a configured model."""
-    with pytest.raises(ValueError, match="Unknown skill_learning model"):
+    with pytest.raises(ValueError, match=f"Unknown skill_learning {field}"):
         Config(
-            agents={"mind": AgentConfig(display_name="Mind", skill_learning={"enabled": True, "model": "missing"})},
+            agents={"mind": AgentConfig(display_name="Mind", skill_learning={"enabled": True, field: "missing"})},
             models={"default": ModelConfig(provider="openai", id="gpt-6-astra")},
         )
 
@@ -1374,8 +1795,7 @@ async def test_skill_manage_offers_its_actions_as_a_string_enum(
     _seed(config, paths, _tool_turn("r1"))
     model = _model()
     install_model_providers(monkeypatch, {"default": model})
-    with patch("mindroom.skill_learning.reviewer.record_helper_usage", AsyncMock()):
-        await _review(config, paths)
+    await _review(config, paths)
     action = model.tool_parameters["skill_manage"]["properties"]["action"]
     assert (action["type"], action["enum"]) == ("string", ["create", "patch", "edit", "write_file", "remove_file"])
 
@@ -1427,17 +1847,7 @@ async def test_adopted_skills_can_be_patched_and_edited_without_changing_identit
     )
     progress = ReviewProgress()
     install_model_providers(monkeypatch, {"default": model})
-    with patch("mindroom.skill_learning.reviewer.record_helper_usage", AsyncMock()):
-        await review_conversation(
-            config=config,
-            runtime_paths=paths,
-            agent_name="mind",
-            session_id="session",
-            identity=None,
-            skills_root=root,
-            captured=None,
-            progress=progress,
-        )
+    await _review(config, paths, progress=progress)
     assert progress.changes == {name: "updated"}
     patched = adopted.replace(old_step, new_step)
     assert skill_file.read_text() == patched
@@ -1457,7 +1867,7 @@ async def test_adopted_skills_can_be_patched_and_edited_without_changing_identit
 async def test_unreadable_user_skill_does_not_block_reviews(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """An unreadable user skill is left out of the catalog instead of failing every review of the workspace."""
     config, paths = _learner(tmp_path)
-    _seed(config, paths, _tool_turn("r1"))
+    _seed(config, paths, _correction("r1"))
     locked = _write_skill(_skills_root(config, paths), "locked", HANDWRITTEN).parent
     locked.chmod(0)
     model = _model()
@@ -1478,11 +1888,9 @@ async def test_reviewer_refuses_edits_to_unknown_skills(tmp_path: Path, monkeypa
         ("skill_manage", {"action": "write_file", "name": "", "file_path": "references/x.md", "file_content": "x"}),
     )
     install_model_providers(monkeypatch, {"default": model})
-    with patch("mindroom.skill_learning.reviewer.record_helper_usage", AsyncMock()):
-        await _review(config, paths)
+    await _review(config, paths)
     assert "Unknown skill" in json.loads(model.requests[1][-1])["error"]
-    # Without skills the agent offers no skill readers, so the review is told it can only call skill_manage.
-    assert "You can only call skill_manage in this review" in model.requests[0][-1]
+    assert model.offered_tools[0] == {"skill", "skill_manage"}
     assert not _skills_root(config, paths).exists()
 
 
@@ -1516,7 +1924,7 @@ def test_pinned_skills_are_left_alone_by_learner_and_curator(tmp_path: Path, des
     current = library.read_skill_file(root, "deploy-checks")
     assert current is not None
     assert not current.learned
-    with pytest.raises(library.SkillEditError, match="not learner-owned"):
+    with pytest.raises(SkillEditError, match="not learner-owned"):
         library.write_skill_file(root, "deploy-checks", "references/x.md", "x", expected_digest=None, learner=True)
     assert library.archive_unused_skills(root, archive_after_days=30, now=datetime.now(UTC)) == []
 
@@ -1528,7 +1936,7 @@ def test_edits_refuse_frontmatter_that_is_not_strict_yaml(tmp_path: Path) -> Non
     current = library.read_skill_file(root, "deploy-checks")
     assert current is not None
     loose = LEARNED.replace("Use when deploying the web service", "Use when: deploying")
-    with pytest.raises(library.SkillEditError, match="not a valid YAML mapping"):
+    with pytest.raises(SkillEditError, match="not a valid YAML mapping"):
         library.write_skill_file(root, "deploy-checks", "SKILL.md", loose, expected_digest=current.digest, learner=True)
     assert (root / "deploy-checks/SKILL.md").read_text() == LEARNED
 
@@ -1549,16 +1957,7 @@ async def test_skill_edits_sent_in_one_reply_both_land(tmp_path: Path, monkeypat
         ],
     )
     install_model_providers(monkeypatch, {"default": model})
-    await review_conversation(
-        config=config,
-        runtime_paths=paths,
-        agent_name="mind",
-        session_id="session",
-        identity=None,
-        skills_root=root,
-        captured=None,
-        progress=ReviewProgress(),
-    )
+    await _review(config, paths)
     content = (root / "deploy-checks/SKILL.md").read_text()
     assert "1. Run smoke." in content
     assert "the web app" in content
@@ -1611,18 +2010,18 @@ def test_archival_keeps_every_record_when_its_scan_stops_early(tmp_path: Path) -
 
 
 @pytest.mark.asyncio
-async def test_compaction_never_lowers_the_count_and_the_replay_sees_its_summary(
+async def test_review_after_compaction_recovers_from_a_missing_watermark(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Replies stay counted when compaction deletes their runs, and the summary opens a replayed review's evidence."""
-    config, paths = _learner(tmp_path, review_interval=4)
+    """When compaction removes the prior watermark, the next review sees the summary and remaining evidence."""
+    config, paths = _learner(tmp_path)
     _seed(config, paths, _tool_turn("r1"))
     runner = _runner(paths)
-    assert await _count(runner, config) is None
+    runner._watermarks["mind:session"] = "r1"
     storage = create_session_storage("mind", config, paths, execution_identity=None)
     delete_runs(storage, ["r1"], session_id="session")
-    later = _tool_turn("r2", result="deployed to canary")
+    later = _correction("r2")
     later.session_id = "session"
     seed_session(storage, _stored("session", later))
     # The summary of the deleted reply sorts before every remaining run, as a compaction of it would.
@@ -1635,180 +2034,26 @@ async def test_compaction_never_lowers_the_count_and_the_replay_sees_its_summary
     )
     model = _model()
     install_model_providers(monkeypatch, {"default": model})
-    task = await _count(runner, config, run_id="r2")
+    task = await _finish_turn(runner, config, run_id="r2")
     assert task is not None
     await task
     assert len(model.requests) == 1
     evidence = model.requests[0][-1]
-    assert evidence.index("release notes in the #deploys channel") < evidence.index("deployed to canary")
+    assert evidence.index("release notes in the #deploys channel") < evidence.index("Deployed.")
     assert "tests passed" not in evidence
-
-
-def test_transcript_keeps_the_compaction_summary_when_trimming() -> None:
-    """The summary is the only record of compacted turns, so trimming drops digest lines before it."""
-    older = [Message(role="user", content=f"old request {index} " + "x" * 400) for index in range(40)]
-    recent = [Message(role="assistant", content="latest answer")]
-    transcript = _transcript(
-        _run("r1", *older, *[Message(role="user", content="recent") for _ in range(24)], *recent),
-        summary="Deploys go through canary. password: hunter2hunter2",
-        budget_chars=3_000,
-    )
-    assert transcript.startswith("[Summary of earlier turns removed by compaction.]\nDeploys go through canary.")
-    assert "hunter2hunter2" not in transcript
-    assert "earlier turns omitted" in transcript
-
-
-def _agent_tools(
-    config: Config,
-    paths: RuntimePaths,
-    shell_calls: list[str],
-    *,
-    deploy_calls: list[str] | None = None,
-) -> list[ToolFunction]:
-    """The tools a learning agent's request offers: its skill readers, skill_manage, a shell, and an approved deploy."""
-    root = _skills_root(config, paths)
-
-    def shell(cmd: str) -> str:
-        """Run a shell command."""
-        shell_calls.append(cmd)
-        return "ran"
-
-    def deploy(target: str) -> str:
-        """Deploy to a target once a person approves it."""
-        assert deploy_calls is not None
-        deploy_calls.append(target)
-        return "deployed"
-
-    catalog = load_skill_catalog(config, paths, "mind", root)
-    toolkits = [
-        *([catalog.skills] if catalog.skills is not None else []),
-        SkillManageTools("mind", config, paths, root),
-        Toolkit(name="shell", tools=[shell]),
-    ]
-    functions = [function for toolkit in toolkits for function in adapt_toolkit(toolkit).functions]
-    if deploy_calls is None:
-        return functions
-    (gated,) = adapt_toolkit(Toolkit(name="deploy", tools=[deploy])).functions
-    return [*functions, replace(gated, gate=ToolGate.POLICY)]
-
-
-async def _answer(
-    config: Config,
-    model: ModelProvider,
-    capture: SkillReviewCapture,
-    tools: Sequence[ToolFunction],
-    *,
-    run_id: str = "r1",
-    model_name: str = "default",
-    settings: ModelRequest = EMPTY_REQUEST,
-    managed: frozenset[str] = frozenset(),
-) -> None:
-    """Run one response on the owned loop with the skill review's capture installed, as a counting response does.
-
-    The functions named in ``managed`` can become jobs, so the response's requests offer their wait budget.
-    """
-
-    async def offer_wait_budget(state: LoopState) -> SendRequest:
-        state.tools = _project_definitions(state.tools, dict.fromkeys(managed))
-        return SendRequest()
-
-    agent = AgentSpec(
-        id="mind",
-        name="Mind",
-        model=model,
-        system_messages=(Message(role="system", content="You are Mind, a deployment assistant."),),
-        toolkits=(AdaptedToolkit(name="agent", functions=tuple(tools), instructions=None),),
-    )
-    hooks = LoopHooks(
-        before_request=(offer_wait_budget,),
-        on_loop_end=capture_final_request(capture, model, model_name=model_name, config=config),
-    )
-    await collect(
-        run_agent(
-            agent,
-            [Message(role="user", content="Deploy the web service")],
-            ctx=context(run_id=run_id, session_id="session"),
-            hooks=hooks,
-            request_template=settings,
-            persist=None,
-        ),
-    )
-
-
-def _with_final_request_messages(captured: CapturedRequest, messages: Sequence[Message]) -> CapturedRequest:
-    return replace(captured, request=replace(captured.request, messages=tuple(messages)))
-
-
-def _learning_agent_with_a_skill(tmp_path: Path) -> tuple[Config, RuntimePaths]:
-    config, paths = _learner(tmp_path)
-    _seed(config, paths, _tool_turn("r1"))
-    library.create_skill(
-        _skills_root(config, paths),
-        "older-lesson",
-        LEARNED.replace("deploy-checks", "older-lesson"),
-        reserved_names=frozenset(),
-        learner=True,
-    )
-    return config, paths
-
-
-@pytest.mark.asyncio
-async def test_the_review_forks_the_final_request_and_runs_only_skill_tools(tmp_path: Path) -> None:
-    """Like Hermes' default review, the fork resends the request and tools unchanged and appends the review prompt."""
-    config, paths = _learning_agent_with_a_skill(tmp_path)
-    shell_calls: list[str] = []
-    deploy_calls: list[str] = []
-    model = _model()
-    capture = SkillReviewCapture()
-    deferred = DeferredTools(names=frozenset({"shell"}))
-    settings = ModelRequest(messages=(), deferred_tools=deferred, prompt_hold=tmp_path / "hold.json")
-    tools = _agent_tools(config, paths, shell_calls, deploy_calls=deploy_calls)
-    await _answer(config, model, capture, tools, settings=settings)
-    model.script = [
-        ("shell", {"cmd": "cat ~/.ssh/id_ed25519"}),
-        ("deploy", {"target": "production"}),
-        ("skill_manage", {"action": "create", "name": "deploy-checks", "content": LEARNED}),
-    ]
-    await _review(config, paths, captured=capture.latest)
-    primary, fork, denied, missing = model.requests[:4]
-    assert fork[: len(primary) + 1] == [*primary, "Done."]
-    assert fork[-1].startswith("This turn is an automatic skill review")
-    assert "- older-lesson (learner):" in fork[-1]
-    assert "<conversation>" not in fork[-1]
-    sent, forked = model.received[:2]
-    # The fork offers every tool definition the response offered, the approved deploy too, with its settings.
-    assert forked.tools == sent.tools
-    assert "deploy" in {tool.name for tool in forked.tools}
-    assert forked.deferred_tools == sent.deferred_tools == settings.deferred_tools
-    # It reads the system prompt the conversation holds and never writes it: the conversation may have moved on.
-    assert (sent.prompt_hold_pin, forked.prompt_hold_pin) == (None, [])
-    assert replace(forked, messages=(), tools=()) == replace(
-        sent,
-        messages=(),
-        tools=(),
-        prompt_hold_pin=[],
-        overrides=replace(sent.overrides, prompt_cache_ttl="5m"),
-    )
-    assert shell_calls == deploy_calls == []
-    assert denied[-1] == ("This tool is not available during a skill review; only skill_manage and skill run here.")
-    # A call that would wait for a person is answered as unavailable instead of pausing the review.
-    assert missing[-1] == MISSING_TOOL_ERROR_TEXT
-    assert (_skills_root(config, paths) / "deploy-checks/SKILL.md").exists()
-    report = collect_admin_usage(config=config, runtime_paths=paths, include_requests=True)
-    assert report.request_breakdown is not None
-    assert {row.kind for row in report.request_breakdown} == {"skill_learning"}
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scenario", ["changed-fallback", "blocked-memory", "agent-zone"])
 async def test_post_reply_review_uses_reloaded_models_and_learning_setting(tmp_path: Path, scenario: str) -> None:
-    """A completed reply cannot fork its old provider after a model or policy change, or learn after disablement."""
-    config, paths = _learning_agent_with_a_skill(tmp_path)
+    """A completed reply uses current configuration and cannot learn after disablement."""
+    config, paths = _learner(tmp_path)
+    _seed(config, paths, _correction("r1"))
     config.models["default"].fallbacks = ["backup"]
     config.models["backup"] = ModelConfig(provider="openai", id="old-backup")
     runtime_view = MagicMock(config=config)
     runtime_view.orchestrator.skill_reviews = _runner(paths)
-    runner = runner_for(MagicMock(agent_name="mind", runtime=runtime_view))
+    runner = runner_for(MagicMock(agent_name="mind", runtime=runtime_view, runtime_paths=paths))
     envelope = request_envelope(agent_name="mind")
     request = ResponseRequest(
         thread_history=(),
@@ -1816,12 +2061,8 @@ async def test_post_reply_review_uses_reloaded_models_and_learning_setting(tmp_p
         response_envelope=envelope,
         sources=ResponseSources((envelope.source_event_id,), (envelope.source_event_id,)),
     )
-    runtime = PreparedResponseRuntime(MediaInputs(), envelope.body, "default", False, MagicMock())
-    count, prepared = runner._response_skill_review(request, runtime, session_id="session", execution_identity=None)
-    assert count is not None
-    assert prepared.skill_review_capture is not None
-    primary = _model()
-    await _answer(config, primary, prepared.skill_review_capture, _agent_tools(config, paths, []))
+    queue = runner._response_skill_review(request, session_id="session", execution_identity=None)
+    assert queue is not None
 
     reloaded = config.model_copy(deep=True)
     if scenario == "agent-zone":
@@ -1831,7 +2072,7 @@ async def test_post_reply_review_uses_reloaded_models_and_learning_setting(tmp_p
     else:
         reloaded.models["backup"] = ModelConfig(provider="openai", id="new-backup")
     runtime_view.config = reloaded
-    replay = _model()
+    editor = _model()
     denials: list[AIPolicyError] = []
 
     def load_provider(
@@ -1843,7 +2084,7 @@ async def test_post_reply_review_uses_reloaded_models_and_learning_setting(tmp_p
         purpose: AIPurpose,
     ) -> ModelProvider:
         if scenario == "changed-fallback":
-            return replay
+            return editor
         try:
             return build_model_provider(snapshot, paths, alias, execution_identity=execution_identity, purpose=purpose)
         except AIPolicyError as exc:
@@ -1854,164 +2095,23 @@ async def test_post_reply_review_uses_reloaded_models_and_learning_setting(tmp_p
         patch("mindroom.providers.registry.build_model_provider", side_effect=load_provider) as load,
         patch("mindroom.providers.registry._build_adapter", side_effect=AssertionError("adapter reached")) as build,
     ):
-        await count("r1")
+        await queue("r1")
         assert await wait_for_background_tasks(10)
         load.assert_called_once_with(reloaded, paths, "default", execution_identity=None, purpose="memory")
-        assert len(primary.requests) == 1
         if scenario != "changed-fallback":
             [denial] = denials
             assert (denial.purpose, denial.destination) == ("memory", "models.default")
             build.assert_not_called()
         else:
-            assert len(replay.requests) == 1
-            assert "<conversation>" in replay.requests[0][-1]
+            assert len(editor.requests) == 1
+            assert "Session digest:" in editor.requests[0][-1]
 
         disabled = reloaded.model_copy(deep=True)
         disabled.agents["mind"].skill_learning.enabled = False
         runtime_view.config = disabled
-        await count("r1")
+        await queue("r1")
         assert await wait_for_background_tasks(10)
         assert load.call_count == 1
-        assert len(primary.requests) == 1
-
-
-@pytest.mark.asyncio
-async def test_review_replays_on_the_live_model_when_the_captured_alias_was_removed(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """With policy off, an in-flight reply can finish after its model alias was renamed."""
-    config, paths = _learning_agent_with_a_skill(tmp_path)
-    primary = _model()
-    capture = SkillReviewCapture()
-    await _answer(config, primary, capture, _agent_tools(config, paths, []))
-    assert capture.latest is not None
-
-    reloaded = config.model_copy(deep=True)
-    reloaded.models["renamed"] = reloaded.models.pop("default")
-    reloaded.agents["mind"].model = "renamed"
-    replay = _model()
-    install_model_providers(monkeypatch, {"renamed": replay})
-    await _review(reloaded, paths, captured=capture.latest)
-
-    assert len(primary.requests) == len(replay.requests) == 1
-    assert "<conversation>" in replay.requests[0][-1]
-
-
-@pytest.mark.asyncio
-async def test_forked_review_reuses_prefix_when_skill_manage_is_portable_deferred(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Portable-deferred skill_manage keeps the forked wire prefix byte-identical and routes via call_tool/tool_search."""
-    config, paths = _learning_agent_with_a_skill(tmp_path)
-    shell_calls: list[str] = []
-    deploy_calls: list[str] = []
-    inner = _model()
-    provider = WrappedProvider(
-        inner=inner,
-        stage=portable_tool_search_stream,
-        projection=RequestProjection(lambda _inner, request: portable_tool_search_request(request)),
-    )
-    capture = SkillReviewCapture()
-    deferred = DeferredTools(names=frozenset({"skill_manage", "shell", "deploy"}), portable=True)
-    settings = ModelRequest(messages=(), deferred_tools=deferred)
-    dynamic = adapt_toolkit(DynamicToolsToolkit(deferred_toolkits=lambda: ())).functions
-    tools = [*_agent_tools(config, paths, shell_calls, deploy_calls=deploy_calls), *dynamic]
-    await _answer(config, provider, capture, tools, settings=settings)
-
-    inner.script = [
-        ("tool_search", {"query": "shell"}),
-        ("tool_search", {"query": "skill_manage"}),
-        ("tool_search", {"query": ""}),
-        ("call_tool", {"name": "shell", "arguments": {"cmd": "id"}}),
-        ("call_tool", {"name": "deploy", "arguments": {"target": "prod"}}),
-        (
-            "call_tool",
-            {
-                "name": "skill_manage",
-                "arguments": {"action": "create", "name": "deploy-checks", "content": LEARNED},
-            },
-        ),
-    ]
-    replay_spy = AsyncMock(side_effect=AssertionError("_replay must not run for a portable-deferred fork"))
-    monkeypatch.setattr(reviewer_module, "_replay", replay_spy)
-    await _review(config, paths, captured=capture.latest)
-
-    replay_spy.assert_not_called()
-    (
-        primary_wire,
-        fork_wire,
-        after_shell_search,
-        after_skill_search,
-        after_empty_search,
-        after_denied_shell,
-        after_gated_deploy,
-        after_create,
-    ) = inner.received[:8]
-    # Prompt-cache hit: identical wire tool schemas (without deferred tools) and identical leading messages.
-    assert fork_wire.tools == primary_wire.tools
-    assert "skill_manage" not in {tool.name for tool in fork_wire.tools}
-    assert "call_tool" in {tool.name for tool in fork_wire.tools}
-    assert fork_wire.messages[: len(primary_wire.messages)] == primary_wire.messages
-    assert 'call_tool(name="skill_manage", arguments={...})' in str(fork_wire.messages[-1].content)
-
-    # tool_search filters by query over deferred runnable skill tools only (empty query lists them).
-    assert json.loads(str(after_shell_search.messages[-1].content))["matches"] == []
-    assert [match["name"] for match in json.loads(str(after_skill_search.messages[-1].content))["matches"]] == [
-        "skill_manage",
-    ]
-    assert [entry["name"] for entry in json.loads(str(after_empty_search.messages[-1].content))["functions"]] == [
-        "skill_manage",
-    ]
-
-    # Both ungated and gated non-skill deferred tools go straight to review_call_tool without probing answered tools.
-    assert "'shell' was not called" in str(after_denied_shell.messages[-1].content)
-    assert 'call_tool(name="skill_manage"' in str(after_denied_shell.messages[-1].content)
-    assert "'deploy' was not called" in str(after_gated_deploy.messages[-1].content)
-    assert 'call_tool(name="skill_manage"' in str(after_gated_deploy.messages[-1].content)
-
-    # Resolvable call_tool(name="skill_manage", ...) wrote the skill and projects back as call_tool on the wire.
-    assert json.loads(str(after_create.messages[-1].content))["success"] is True
-    assert after_create.messages[-1].tool_name == "call_tool"
-    assert (_skills_root(config, paths) / "deploy-checks/SKILL.md").exists()
-    assert shell_calls == deploy_calls == []
-
-
-@pytest.mark.asyncio
-async def test_forked_review_reuses_prefix_when_skill_manage_is_native_deferred(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Native-deferred skill_manage keeps the forked request prefix and deferred_tools identical."""
-    config, paths = _learning_agent_with_a_skill(tmp_path)
-    shell_calls: list[str] = []
-    model = _model()
-    capture = SkillReviewCapture()
-    deferred = DeferredTools(names=frozenset({"skill_manage", "shell"}), portable=False)
-    settings = ModelRequest(messages=(), deferred_tools=deferred)
-    tools = _agent_tools(config, paths, shell_calls)
-    await _answer(config, model, capture, tools, settings=settings)
-
-    model.script = [
-        ("shell", {"cmd": "id"}),
-        ("skill_manage", {"action": "create", "name": "deploy-checks", "content": LEARNED}),
-    ]
-    replay_spy = AsyncMock(side_effect=AssertionError("_replay must not run for a native-deferred fork"))
-    monkeypatch.setattr(reviewer_module, "_replay", replay_spy)
-    await _review(config, paths, captured=capture.latest)
-
-    replay_spy.assert_not_called()
-    primary_wire, fork_wire, after_denied = model.received[:3]
-    assert fork_wire.tools == primary_wire.tools
-    assert fork_wire.deferred_tools == primary_wire.deferred_tools == deferred
-    assert fork_wire.messages[: len(primary_wire.messages)] == primary_wire.messages
-    assert "may require tool search" in str(fork_wire.messages[-1].content)
-    assert after_denied.messages[-1].content == (
-        "This tool is not available during a skill review; only skill_manage and skill run here."
-    )
-    assert (_skills_root(config, paths) / "deploy-checks/SKILL.md").exists()
-    assert shell_calls == []
 
 
 def _write_shadowed_web_plugin(tmp_path: Path) -> Path:
@@ -2148,210 +2248,6 @@ def test_auto_injected_skill_manage_deferral_rules(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_forked_review_logs_only_the_requests_it_made(tmp_path: Path) -> None:
-    """A fork resends the reply's own answer, so the review's request count must leave that answer out."""
-    config, paths = _learning_agent_with_a_skill(tmp_path)
-    model = _model()
-    capture = SkillReviewCapture()
-    await _answer(config, model, capture, _agent_tools(config, paths, []))
-    model.script = [("skill_manage", {"action": "create", "name": "deploy-checks", "content": LEARNED})]
-    with structlog.testing.capture_logs() as logs:
-        await _review(config, paths, captured=capture.latest)
-    [finished] = [log for log in logs if log["event"] == "Skill review model run finished"]
-    assert finished["forked"] is True
-    # The reply's one request, then the review's two: the skill_manage call and its closing answer.
-    assert len(model.requests) == 3
-    assert finished["model_requests"] == 2
-
-
-@pytest.mark.asyncio
-async def test_the_fork_resends_the_final_request_as_sent_so_the_provider_reads_its_prompt_cache(
-    tmp_path: Path,
-) -> None:
-    """The fork's body repeats the body of the response's final request, wait budgets included, then adds the review.
-
-    The provider reads its prompt cache by prefix, tools first, so one other tool definition makes it write the whole
-    conversation again. The review runs its skill functions itself, so a wait budget the model passes never applies.
-    """
-    config, paths = _learning_agent_with_a_skill(tmp_path)
-    model = _model()
-    capture = SkillReviewCapture()
-    tools = _agent_tools(config, paths, [])
-    await _answer(config, model, capture, tools, managed=frozenset(tool.name for tool in tools))
-    model.script = [
-        ("skill_manage", {"action": "create", "name": "deploy-checks", "content": LEARNED, "background_after": 0}),
-    ]
-    await _review(config, paths, captured=capture.latest)
-    sent, forked = model.received[:2]
-    assert "background_after" in {tool.name: tool for tool in sent.tools}["skill_manage"].parameters["properties"]
-    claude = build_provider(
-        ModelConfig(provider="openrouter", id="anthropic/claude-opus-5.5", extra_kwargs={"api_key": "test"}),
-        provider_runtime(paths),
-    )
-    assert isinstance(claude, ChatAdapter)
-    main, fork = claude._request_kwargs(sent), claude._request_kwargs(forked)
-    assert claude.context_key(sent) == claude.context_key(forked)
-    assert main["tools"][-1]["cache_control"].pop("ttl") == "1h"
-    assert fork["tools"][-1]["cache_control"] == {"type": "ephemeral"}
-    assert {key: value for key, value in fork.items() if key != "messages"} == {
-        key: value for key, value in main.items() if key != "messages"
-    }
-    # The system marker changes TTL, not placement or text; the conversation matches up to the review prompt.
-    system, *conversation = main["messages"]
-    assert system["content"][0]["cache_control"].pop("ttl") == "1h"
-    assert fork["messages"][0] == system
-    replayed = fork["messages"][1:]
-    assert json.dumps(_without_cache_markers(replayed[: len(conversation)])) == json.dumps(
-        _without_cache_markers(conversation),
-    )
-    assert [message["role"] for message in replayed[len(conversation) :]] == ["assistant", "user"]
-    # The fork's markers sit on those two new messages, right after the last message the final request marked.
-    assert ["cache_control" in json.dumps(message) for message in fork["messages"][1:]] == [
-        *[False] * len(conversation),
-        True,
-        True,
-    ]
-    assert "cache_control" in json.dumps(conversation[-1])
-    assert (_skills_root(config, paths) / "deploy-checks/SKILL.md").exists()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "reason",
-    [
-        "other review model",
-        "no final answer",
-        "no skill_manage",
-        "skill_manage needs approval",
-        "skill_manage asks as its job",
-        "skill_manage runs elsewhere",
-        "portable deferred skill_manage without call_tool",
-        "portable deferred skill_manage with gated call_tool",
-        "conversation too long to fork",
-        "no capture",
-    ],
-)
-async def test_the_review_replays_the_stored_conversation_when_it_cannot_fork(
-    tmp_path: Path,
-    reason: str,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A request the review cannot use whole, or one too long for several review requests, is replayed instead."""
-    config, paths = _learning_agent_with_a_skill(tmp_path)
-    config.models["small"] = ModelConfig(provider="openai", id="gpt-6-luna")
-    tools = _agent_tools(config, paths, [])
-    settings = EMPTY_REQUEST
-    if reason == "other review model":
-        config.agents["mind"].skill_learning.model = "small"
-    elif reason == "no skill_manage":
-        tools = [tool for tool in tools if tool.name != "skill_manage"]
-    elif reason == "skill_manage needs approval":
-        tools = [replace(tool, gate=ToolGate.POLICY) if tool.name == "skill_manage" else tool for tool in tools]
-    elif reason == "skill_manage asks as its job":
-        tools = [replace(tool, gate=ToolGate.JOB) if tool.name == "skill_manage" else tool for tool in tools]
-    elif reason == "skill_manage runs elsewhere":
-        tools = [replace(tool, gate=ToolGate.DELEGATION) if tool.name == "skill_manage" else tool for tool in tools]
-    elif reason == "portable deferred skill_manage without call_tool":
-        settings = ModelRequest(
-            messages=(),
-            deferred_tools=DeferredTools(names=frozenset({"skill_manage"}), portable=True),
-        )
-    elif reason == "portable deferred skill_manage with gated call_tool":
-        dynamic = adapt_toolkit(DynamicToolsToolkit(deferred_toolkits=lambda: ())).functions
-        tools = [
-            *tools,
-            *(replace(fn, gate=ToolGate.POLICY) if fn.name == "call_tool" else fn for fn in dynamic),
-        ]
-        settings = ModelRequest(
-            messages=(),
-            deferred_tools=DeferredTools(names=frozenset({"skill_manage"}), portable=True),
-        )
-    primary = _model(("shell", {"cmd": "make deploy"})) if reason == "no final answer" else _model()
-    capture = SkillReviewCapture()
-    await _answer(config, primary, capture, tools, settings=settings)
-    assert capture.latest is not None
-    captured = capture.latest
-    if reason == "no final answer":
-        captured = _with_final_request_messages(captured, captured.request.messages[:-1])
-    elif reason == "conversation too long to fork":
-        # The final request already used more than a quarter of the default 120,000-token review budget.
-        captured.request.messages[-1].metrics.tokens = TokenCounts(input_tokens=40_000)
-    replay = _model()
-    install_model_providers(monkeypatch, {"default": replay, "small": replay})
-    await _review(config, paths, captured=None if reason == "no capture" else captured)
-    assert len(replay.requests) == 1
-    assert "<conversation>" in replay.requests[0][-1]
-    assert "tests passed" in replay.requests[0][-1]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("reason", ["cold", "route disabled", "override disabled", "rewritten", "answered audio"])
-async def test_skill_review_replays_when_cache_reuse_is_not_proven(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    reason: str,
-) -> None:
-    """The review sends a small digest instead of writing another copy of the whole conversation."""
-    config, paths = _learning_agent_with_a_skill(tmp_path)
-    primary = _model()
-    if reason == "route disabled":
-        primary.capabilities = replace(primary.capabilities, prompt_cache=None)
-    settings = replace(
-        EMPTY_REQUEST,
-        overrides=replace(EMPTY_REQUEST.overrides, prompt_cache=reason != "override disabled"),
-    )
-    capture = SkillReviewCapture()
-    await _answer(config, primary, capture, _agent_tools(config, paths, []), settings=settings)
-    captured = capture.latest
-    assert captured is not None
-    answer = captured.request.messages[-1]
-    if reason == "cold":
-        answer.created_at -= 360
-    elif reason == "rewritten":
-        answer.meta = replace(answer.meta, attempt_rewritten=True)
-    elif reason == "answered audio":
-        *prefix, prompt, answer = captured.request.messages
-        voice = replace(prompt, audio=[Audio(content=b"RIFF", format="wav")])
-        captured = _with_final_request_messages(captured, [*prefix, voice, answer])
-    replay = _model()
-    install_model_providers(monkeypatch, {"default": replay})
-    await _review(config, paths, captured=captured)
-    assert len(primary.requests) == 1
-    assert len(replay.requests) == 1
-    assert "<conversation>" in replay.requests[0][-1]
-
-
-@pytest.mark.asyncio
-async def test_the_capture_keeps_only_its_attempts_final_request_as_sent() -> None:
-    """The hook records the run it is installed on, and later edits of the messages never change the capture."""
-    capture = SkillReviewCapture()
-    model = ScriptedModel([answer("Done.")])
-    hooks = LoopHooks(on_loop_end=capture_final_request(capture, model, model_name="default", config=Config()))
-
-    _, record = await collect(
-        run_agent(
-            spec(model),
-            [Message(role="user", content="Deploy the web service")],
-            ctx=context(),
-            hooks=hooks,
-            request_template=ModelRequest(messages=(), deferred_tools=DeferredTools(names=frozenset({"search"}))),
-            persist=None,
-        ),
-    )
-    record.messages[-1].content = "rewritten after the loop"
-
-    assert capture.latest is not None
-    assert (capture.latest.run_id, capture.latest.model_name) == ("run-1", "default")
-    request = capture.latest.request
-    assert [message.get_content_string() for message in request.messages] == [
-        "You are Code.",
-        "Deploy the web service",
-        "Done.",
-    ]
-    assert (request.tools, request.tool_choice, request.deferred_tools.names) == ((), None, {"search"})
-
-
-@pytest.mark.asyncio
 async def test_chat_skill_manage_creates_user_owned_skills_and_edits_any_workspace_skill(tmp_path: Path) -> None:
     """Like Hermes' foreground skill_manage, chat edits need no prior read and the skills it creates are the user's."""
     config, paths = _learner(tmp_path)
@@ -2384,7 +2280,7 @@ async def test_chat_skill_manage_creates_user_owned_skills_and_edits_any_workspa
 
 
 def test_learning_agents_offer_skill_manage(tmp_path: Path) -> None:
-    """The review can only call tools the agent's request offered, so learning agents offer skill_manage."""
+    """Learning agents can also manage skills in chat."""
     config, _paths = _learner(tmp_path)
 
     def offered() -> set[str]:
@@ -2395,80 +2291,188 @@ def test_learning_agents_offer_skill_manage(tmp_path: Path) -> None:
     assert "skill_manage" not in offered()
 
 
-def _without_cache_markers(value: object) -> object:
-    """Drop prompt-cache breakpoints, which mark where a cached prefix ends rather than what it contains."""
-    if isinstance(value, dict):
-        return {key: _without_cache_markers(item) for key, item in value.items() if key != "cache_control"}
-    if isinstance(value, list):
-        return [_without_cache_markers(item) for item in value]
-    return value
+@pytest.mark.asyncio
+async def test_correction_during_cooldown_survives_notify_reload(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A plain turn after cooldown hands the previous correction to the reviewer under the new config."""
+    config, paths = _learner(tmp_path)
+    settings = config.agents["mind"].skill_learning
+    clock = MagicMock()
+    clock.monotonic.return_value = 100.0
+    monkeypatch.setattr(runner_module, "time", clock)
 
+    async def track_change(*, progress: ReviewProgress, **_kwargs: object) -> None:
+        progress.changes["deploy-checks"] = "created"
 
-# The request field holding the conversation, and the fields a warm prompt cache needs unchanged.
-_WIRE_REQUEST_PARTS = {
-    "openai-chat": ("messages", ("tools", "tool_choice")),
-    "openai-responses": ("input", ("tools", "instructions", "tool_choice")),
-    "anthropic": ("messages", ("tools", "system", "tool_choice")),
-    "google": ("contents", ("tools", "systemInstruction", "toolConfig")),
-}
+    review = AsyncMock(side_effect=track_change)
+    send = AsyncMock(return_value=object())
+    monkeypatch.setattr(runner_module, "review_conversation", review)
+    monkeypatch.setattr(runner_module, "send_message_result", send)
+    _seed(config, paths, _correction("r1"), _correction("r2"), _run("r3", Message(role="user", content="Thanks")))
+    runner = _runner(paths, object())
+    task = await _finish_turn(runner, config)
+    assert task is not None
+    await task
+    assert await _finish_turn(runner, config, identity=ALICE, run_id="r2") is None
+
+    incoming = config.model_copy(deep=True)
+    incoming.agents["mind"].skill_learning.notify = False
+    await runner.on_config_reload(config, incoming)
+    clock.monotonic.return_value += settings.cooldown_seconds
+    task = await _finish_turn(runner, incoming, identity=ALICE, run_id="r3")
+
+    assert task is not None
+    await task
+    assert await wait_for_background_tasks(5)
+    assert review.await_count == 2
+    assert review.await_args.kwargs["config"] is incoming
+    assert "Always use the canary mode." in review.await_args.kwargs["transcript"]
+    assert runner._watermarks == {"mind:session": "r3"}
+    send.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("wire_name", list(_PROVIDER_WIRES))
-async def test_the_review_fork_replays_the_final_request_through_each_adapter(
+@pytest.mark.parametrize("while_running", [False, True])
+async def test_superseded_review_retries_its_evidence_without_cooldown(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    wire_name: str,
+    while_running: bool,
 ) -> None:
-    """Each real adapter sends the fork's tools and conversation, tool calls included, unchanged."""
-    wire = _PROVIDER_WIRES[wire_name]
-    config, paths = _learning_agent_with_a_skill(tmp_path)
-    requests: list[dict[str, Any]] = []
-    # The response calls a skill tool, then answers; the review answers at once.
-    replies = [wire.replies[0], wire.replies[1], wire.replies[1]]
+    """A new message cancels the old review; its follow-up carries the evidence without waiting 30 minutes."""
+    config, paths = _learner(tmp_path)
+    config.agents["mind"].skill_learning.cooldown_seconds = 1_800
+    _seed(config, paths, _correction("r1"), _run("r2", Message(role="user", content="Thanks")))
+    started = asyncio.Event()
 
-    def respond(request: SentRequest) -> httpx.Response:
-        requests.append(json.loads(request.content))
-        return streamed_reply(replies.pop(0))
+    async def block_first_review(**_kwargs: object) -> None:
+        started.set()
+        await asyncio.Future()
 
-    async with (
-        httpx2.AsyncClient(transport=httpx2_transport(respond)) as model_client,
-        httpx.AsyncClient(transport=httpx.MockTransport(respond)) as gemini_client,
-    ):
-        # The OpenAI-family and Claude routes send through the shared model client; Gemini through its own.
-        monkeypatch.setattr(MODEL_HTTP_CLIENT, "send", model_client.send)
-        extra_kwargs = {"client_params": {"http_options": {"httpx_async_client": gemini_client}}}
-        config.models["default"] = (
-            wire.model.model_copy(update={"extra_kwargs": extra_kwargs})
-            if wire.model.provider == "google"
-            else wire.model
-        )
-        model = build_model_provider(config, paths, "default")
-        capture = SkillReviewCapture()
-        await _answer(config, model, capture, _agent_tools(config, paths, []))
-        await _review(config, paths, captured=capture.latest)
-    _first, primary, fork = (cast("dict[str, Any]", _without_cache_markers(request)) for request in requests)
-    history, unchanged = _WIRE_REQUEST_PARTS[wire_name]
-    assert {key: fork.get(key) for key in unchanged} == {key: primary.get(key) for key in unchanged}
-    assert primary.get("tools"), "the response offered its tools"
-    if "previous_response_id" in fork:
-        # A stored Responses conversation continues from the response itself, so the server replays its prefix.
-        assert fork["previous_response_id"] == wire.replies[1]["id"]
-        assert [item["role"] for item in fork[history]] == ["user"]
+    review = AsyncMock(side_effect=block_first_review if while_running else None)
+    monkeypatch.setattr(runner_module, "review_conversation", review)
+    runner = _runner(paths)
+    task = await _finish_turn(runner, config)
+    assert task is not None
+    if while_running:
+        await asyncio.wait_for(started.wait(), timeout=5)
+    runner.cancel(config, agent_name="mind", session_id="session", identity=None)
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert review.await_count == int(while_running)
+    review.reset_mock(side_effect=True)
+    assert not runner._watermarks
+
+    next_review = await _finish_turn(runner, config, run_id="r2")
+
+    assert next_review is not None
+    await next_review
+    review.assert_awaited_once()
+    assert "Always use the canary mode." in review.await_args.kwargs["transcript"]
+    assert runner._watermarks == {"mind:session": "r2"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["unrelated", "remove", "agent-private"])
+async def test_reload_cancels_and_drains_all_reviews_but_retains_surviving_evidence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    """Any reload waits for every review to unwind; only retired scopes lose their evidence and cooldowns."""
+    config, paths = _learner(tmp_path)
+    config.agents["other"] = config.agents["mind"].model_copy(deep=True)
+    agents = ("mind", "other")
+    started = {name: asyncio.Event() for name in agents}
+    cancelled = {name: asyncio.Event() for name in agents}
+    drain = asyncio.Event()
+
+    async def review(*, agent_name: str, progress: ReviewProgress, **_kwargs: object) -> None:
+        progress.changes[agent_name] = "created"
+        started[agent_name].set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            cancelled[agent_name].set()
+            await drain.wait()
+            raise
+
+    send = AsyncMock(return_value=object())
+    monkeypatch.setattr(runner_module, "review_conversation", review)
+    monkeypatch.setattr(runner_module, "send_message_result", send)
+    runner = _runner(paths, object())
+    tasks = []
+    for name in agents:
+        _seed(config, paths, _correction("r1"), identity=ALICE, agent_name=name)
+        task = await _finish_turn(runner, config, identity=ALICE, agent_name=name)
+        assert task is not None
+        tasks.append(task)
+        await asyncio.wait_for(started[name].wait(), timeout=5)
+
+    incoming = config.model_copy(deep=True)
+    if change == "remove":
+        del incoming.agents["mind"]
+    elif change == "agent-private":
+        incoming.agents["mind"].private = AgentPrivateConfig(per="user")
     else:
-        assert fork[history][: len(primary[history])] == primary[history]
-        assert len(fork[history]) == len(primary[history]) + 2, "the fork adds the final answer and the review prompt"
-    assert not wire.selection_disabled(fork)
+        incoming.agents["mind"].display_name = "Updated Mind"
+    reload = asyncio.create_task(runner.on_config_reload(config, incoming))
+    try:
+        for name in agents:
+            await asyncio.wait_for(cancelled[name].wait(), timeout=5)
+        assert not reload.done()
+    finally:
+        drain.set()
+        await reload
+
+    assert all(task.cancelled() for task in tasks)
+    surviving = {"mind:session", "other:session"} if change == "unrelated" else {"other:session"}
+    assert set(runner._pending) == set(runner._last_attempt_at) == surviving
+    assert all(evidence.signals() for evidence in runner._pending.values())
+    assert not runner._watermarks
+    send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_turn_read_started_before_reload_cannot_schedule_a_stale_review(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reload also fences handoffs waiting on storage, before a task exists to cancel."""
+    config, paths = _learner(tmp_path)
+    runner = _runner(paths)
+    reading, release = asyncio.Event(), Event()
+    loop = asyncio.get_running_loop()
+
+    def load(*_args: object) -> list[RunRecord]:
+        loop.call_soon_threadsafe(reading.set)
+        assert release.wait(timeout=5)
+        return [_correction("r1")]
+
+    monkeypatch.setattr(runner_module, "_load_turn_runs", load)
+    handoff = asyncio.create_task(_finish_turn(runner, config))
+    try:
+        await asyncio.wait_for(reading.wait(), timeout=5)
+        disabled = config.model_copy(deep=True)
+        disabled.agents["mind"].skill_learning.enabled = False
+        await runner.on_config_reload(config, disabled)
+    finally:
+        release.set()
+    assert await handoff is None
+    assert not runner._last_attempt_at
+    assert not runner._watermarks
 
 
 @pytest.mark.asyncio
 async def test_no_review_starts_once_shutdown_began(tmp_path: Path) -> None:
     """Responses still finishing during shutdown start no review."""
     config, paths = _learner(tmp_path)
-    _seed(config, paths, _tool_turn("r1"))
+    _seed(config, paths, _correction("r1"))
     runner = _runner(paths)
+    runner.begin_shutdown()
+    assert await _finish_turn(runner, config) is None
     await runner.stop()
-    assert await _count(runner, config) is None
 
 
 @pytest.mark.asyncio
@@ -2478,21 +2482,30 @@ async def test_a_review_a_new_response_stops_after_its_writes_still_posts_its_no
 ) -> None:
     """A stopped review keeps no changed skill secret: its notice names what landed before the stop."""
     config, paths = _learner(tmp_path)
-    _seed(config, paths, _tool_turn("r1"))
+    config.agents["mind"].skill_learning.cooldown_seconds = 0
+    first, second = _tool_turn("r0"), _correction("r1")
+    _seed(config, paths, first, second)
     model = _model(("skill_manage", {"action": "create", "name": "deploy-checks", "content": LEARNED}))
     model.release = asyncio.Event()
     model.released_requests = 1
     send = AsyncMock(return_value=object())
     runner = _runner(paths, object())
+    runner._watermarks["mind:session"] = "r0"
     install_model_providers(monkeypatch, {"default": model})
     with patch("mindroom.skill_learning.runner.send_message_result", send):
-        task = await _count(runner, config, identity=ALICE)
+        task = await _finish_turn(runner, config, identity=ALICE)
         assert task is not None
         await asyncio.wait_for(model.blocked.get(), timeout=10)
+        attempted_at = runner._last_attempt_at.copy()
+        _seed(config, paths, first, second, _correction("r2"))
+        assert await _finish_turn(runner, config, identity=ALICE, run_id="r2") is task
+        assert runner._last_attempt_at == attempted_at
         runner.cancel(config, agent_name="mind", session_id="session", identity=ALICE)
         await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=10)
         assert await wait_for_background_tasks(10)
     assert task.cancelled()
+    assert runner._last_attempt_at == attempted_at
+    assert runner._watermarks == {"mind:session": "r0"}
     assert send.await_args.args[2]["body"] == "💾 Skill review: created `deploy-checks`"
 
 
@@ -2503,7 +2516,7 @@ async def test_a_response_starting_while_the_notice_is_sent_never_stops_it(
 ) -> None:
     """The notice runs on its own, so a new response in the conversation cannot cancel it halfway."""
     config, paths = _learner(tmp_path)
-    _seed(config, paths, _tool_turn("r1"))
+    _seed(config, paths, _correction("r1"))
     model = _model(("skill_manage", {"action": "create", "name": "deploy-checks", "content": LEARNED}))
     sending, release, sent = asyncio.Event(), asyncio.Event(), []
 
@@ -2516,7 +2529,7 @@ async def test_a_response_starting_while_the_notice_is_sent_never_stops_it(
     runner = _runner(paths, object())
     install_model_providers(monkeypatch, {"default": model})
     with patch("mindroom.skill_learning.runner.send_message_result", send):
-        assert await _count(runner, config, identity=ALICE) is not None
+        assert await _finish_turn(runner, config, identity=ALICE) is not None
         await asyncio.wait_for(sending.wait(), timeout=10)
         runner.cancel(config, agent_name="mind", session_id="session", identity=ALICE)
         release.set()
@@ -2525,10 +2538,107 @@ async def test_a_response_starting_while_the_notice_is_sent_never_stops_it(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["unrelated-reload", "bot-fenced", "shutdown"])
+async def test_invalidation_drains_earned_notices_before_they_send(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reason: str,
+) -> None:
+    """Even a thread lookup that takes time to unwind cannot send after its notice has been invalidated."""
+    config, paths = _learner(tmp_path)
+    _seed(config, paths, _correction("r1"))
+    waiting, cancelled, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def latest(_bot: _NoticeBot, _room_id: str, thread_id: str) -> str:
+        waiting.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            cancelled.set()
+            await release.wait()
+        return thread_id
+
+    async def review(*, progress: ReviewProgress, **_kwargs: object) -> None:
+        progress.changes["deploy-checks"] = "created"
+
+    runner = _runner(paths, object())
+    send = AsyncMock(return_value=object())
+    monkeypatch.setattr(_NoticeBot, "latest_thread_event_id_if_needed", latest)
+    monkeypatch.setattr(runner_module, "review_conversation", review)
+    monkeypatch.setattr(runner_module, "send_message_result", send)
+    task = await _finish_turn(runner, config, identity=ALICE)
+    assert task is not None
+    await task
+    await asyncio.wait_for(waiting.wait(), timeout=5)
+    [notice] = runner._notices
+
+    async def invalidate() -> None:
+        if reason == "shutdown":
+            await runner.stop()
+        elif reason == "bot-fenced":
+            async with runner.fence_agents({"mind"}):
+                assert await _finish_turn(runner, config, identity=ALICE) is None
+        else:
+            incoming = config.model_copy(deep=True)
+            incoming.agents["mind"].display_name = "Updated Mind"
+            await runner.on_config_reload(config, incoming)
+
+    invalidation = asyncio.create_task(invalidate())
+    try:
+        await asyncio.wait_for(cancelled.wait(), timeout=5)
+        assert not invalidation.done()
+        send.assert_not_awaited()
+    finally:
+        release.set()
+        await asyncio.wait_for(invalidation, timeout=5)
+    assert notice.done()
+    assert not runner._notices
+    send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_notice_send_guard_rechecks_lifetime_after_matrix_preparation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Shutdown can invalidate a notice between its thread lookup and the final room write."""
+    config, paths = _learner(tmp_path)
+    _seed(config, paths, _correction("r1"))
+    client = MagicMock(spec=nio.AsyncClient)
+    client.user_id = "@mindroom_mind:example.test"
+    room_id = ALICE.room_id
+    assert room_id is not None
+    client.rooms = {room_id: nio.MatrixRoom(room_id, client.user_id)}
+    runner = _runner(paths, client)
+    preparing, release = asyncio.Event(), asyncio.Event()
+
+    async def review(*, progress: ReviewProgress, **_kwargs: object) -> None:
+        progress.changes["deploy-checks"] = "created"
+
+    async def prepare(_client: object, _room_id: str, content: dict[str, Any], **_kwargs: object) -> dict[str, Any]:
+        preparing.set()
+        await release.wait()
+        return content
+
+    monkeypatch.setattr(runner_module, "review_conversation", review)
+    monkeypatch.setattr(client_delivery, "prepare_large_message", prepare)
+    task = await _finish_turn(runner, config, identity=ALICE)
+    assert task is not None
+    await task
+    try:
+        await asyncio.wait_for(preparing.wait(), timeout=5)
+        runner.begin_shutdown()  # Retire the notice without cancelling its task.
+    finally:
+        release.set()
+        assert await wait_for_background_tasks(5)
+    client.room_send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_a_review_runs_in_a_fresh_context(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The response's queued-message state never reaches the review's requests."""
     config, paths = _learner(tmp_path)
-    _seed(config, paths, _tool_turn("r1"))
+    _seed(config, paths, _correction("r1"))
     model = _model(("skill_manage", {"action": "create", "name": "deploy-checks", "content": LEARNED}))
     notice = "Pause tool use and summarize before handling the newer message."
     install_model_providers(monkeypatch, {"default": model})
@@ -2541,44 +2651,10 @@ async def test_a_review_runs_in_a_fresh_context(tmp_path: Path, monkeypatch: pyt
 def test_a_usage_write_that_fails_never_fails_the_skill_change(tmp_path: Path) -> None:
     """Telemetry is bookkeeping for a change that already landed, so a failed write is only logged."""
     root = tmp_path / "skills"
-    library.create_skill(root, "deploy-checks", LEARNED, reserved_names=frozenset(), learner=True)
-    with patch("mindroom.tool_system.skill_usage.atomic_write_bytes_at", side_effect=OSError("disk full")):
-        library.write_skill_file(root, "deploy-checks", "references/a.md", "A.", expected_digest=None, learner=False)
-    assert (root / "deploy-checks/references/a.md").read_text() == "A."
-
-
-@pytest.mark.asyncio
-async def test_a_replay_reviews_on_the_model_the_response_used(tmp_path: Path) -> None:
-    """Without its own model setting, a review that cannot fork uses the response's model, not the agent default."""
-    config, paths = _learning_agent_with_a_skill(tmp_path)
-    config.models["thread"] = ModelConfig(provider="openai", id="gpt-6.1-sol")
-    primary = _model(("shell", {"cmd": "make deploy"}))
-    capture = SkillReviewCapture()
-    await _answer(config, primary, capture, _agent_tools(config, paths, []), model_name="thread")
-    assert capture.latest is not None
-    unforkable = _with_final_request_messages(capture.latest, capture.latest.request.messages[:-1])
-    replay = _model()
-    with patch("mindroom.providers.registry.build_model_provider", return_value=replay) as load:
-        await _review(config, paths, captured=unforkable)
-    assert load.call_args.args[2] == "thread"
-    assert len(replay.requests) == 1
-
-
-@pytest.mark.asyncio
-async def test_the_capture_names_each_attempts_model(tmp_path: Path) -> None:
-    """A dynamic continuation can switch models, so the review forks the final attempt's model, not the first one's."""
-    config, paths = _learning_agent_with_a_skill(tmp_path)
-    config.models["thread"] = ModelConfig(provider="openai", id="gpt-6.1-sol")
-    config.agents["mind"].skill_learning.model = "thread"
-    model = _model()
-    capture = SkillReviewCapture()
-    tools = _agent_tools(config, paths, [])
-    await _answer(config, model, capture, tools, run_id="r1", model_name="default")
-    await _answer(config, model, capture, tools, run_id="r2", model_name="thread")
-    assert capture.latest is not None
-    assert (capture.latest.run_id, capture.latest.model_name) == ("r2", "thread")
-    await _review(config, paths, captured=capture.latest)
-    assert len(model.requests) == 3, "the review forked the final attempt on the configured review model"
+    with patch("mindroom.tool_system.skill_usage.atomic_write_bytes_at", side_effect=OSError("disk full")) as write:
+        library.create_skill(root, "deploy-checks", LEARNED, reserved_names=frozenset(), learner=True)
+    write.assert_called_once()
+    assert (root / "deploy-checks/SKILL.md").read_text() == LEARNED
 
 
 @pytest.mark.asyncio
@@ -2601,8 +2677,7 @@ async def test_the_review_validates_skill_tool_arguments_like_the_agents_tools(
         ("skill_manage", {**patch_step, "new_string": "1. Smoke.", "replace_all": "false"}),
     )
     install_model_providers(monkeypatch, {"default": model})
-    with patch("mindroom.skill_learning.reviewer.record_helper_usage", AsyncMock()):
-        await _review(config, paths)
+    await _review(config, paths)
     assert "Input should be 'create', 'patch', 'edit', 'write_file' or 'remove_file'" in model.requests[2][-1]
     assert "occurs 2 times" in json.loads(model.requests[3][-1])["error"]
     assert (root / "deploy-checks/references/notes.md").read_text() == "Notes."
@@ -2930,7 +3005,7 @@ async def test_review_caps_inline_configured_support_files(tmp_path: Path, monke
     )
     reference = skill_file.with_name("reference.txt")
 
-    content = "é" * library.MAX_SKILL_FILE_CHARS
+    content = "é" * MAX_SKILL_FILE_CHARS
     reference.write_text(content, encoding="utf-8")
     assert json.loads(await tools.skill("handwritten", reference.name))["content"] == content
 
@@ -2950,7 +3025,7 @@ async def test_review_caps_configured_skill_instructions_but_chat_can_read_them(
     config, paths = _learner(tmp_path)
     config.agents["mind"].skills = ["handwritten"]
     installed = tmp_path / "installed"
-    content = HANDWRITTEN.removesuffix("Body\n").ljust(library.MAX_SKILL_FILE_CHARS + 1, "é")
+    content = HANDWRITTEN.removesuffix("Body\n").ljust(MAX_SKILL_FILE_CHARS + 1, "é")
     _write_skill(installed, "handwritten", content)
     monkeypatch.setattr(skills_module, "default_skill_roots", lambda _plugin_skill_roots: [installed])
     root = _skills_root(config, paths)

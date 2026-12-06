@@ -508,6 +508,27 @@ class ConversationStore:
         with self.transaction(write=False) as connection:
             return next(iter(_read_runs(connection, self.names, "run.run_id = ?", (run_id,))), None)
 
+    def agent_run_with_predecessor(self, session_id: str, agent_id: str, run_id: str) -> list[RunRecord]:
+        """Read a top-level agent run and at most one preceding non-paused run, newest first.
+
+        Cancelled and errored predecessors can supply retry evidence, even when they do not replay as model history.
+        The caller checks evidence against the full replay only if this pair makes it worth loading.
+        """
+        runs = quote_identifier(self.names.log_runs)
+        scope = HistoryScope(kind="agent", scope_id=agent_id)
+        with self.transaction(write=False) as connection:
+            records = _decoded_runs(
+                connection,
+                self.names,
+                "run.session_id = ? AND run.scope_key = ? AND run.kind = 'agent' AND run.parent_run_id IS NULL "  # noqa: S608
+                f"AND run.status != ? AND run.seq <= (SELECT seq FROM {runs} WHERE run_id = ?) "
+                "ORDER BY run.seq DESC LIMIT 2",
+                (session_id, scope.key, RunStatus.paused.value, run_id),
+            )
+        if not records or records[0].run_id != run_id:
+            return []
+        return cast("list[RunRecord]", records)
+
     def run_provider_calls(
         self,
         session_id: str,

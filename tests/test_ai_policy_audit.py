@@ -31,7 +31,6 @@ from mindroom.embeddings.embedder_health import embedder_in_use
 from mindroom.knowledge import utils as knowledge_utils
 from mindroom.knowledge.file_memory_knowledge import resolve_agent_file_memory_knowledge
 from mindroom.knowledge.utils import _agent_knowledge_base_ids, resolve_agent_knowledge_access
-from mindroom.llm.provider import ModelRequest
 from mindroom.matrix_rtc.call_backends import resolve_voice_backend
 from mindroom.orchestration.config_warnings import warn_about_config_risks
 from mindroom.origins import normalized_origin
@@ -46,8 +45,7 @@ from mindroom.reactive_triggers.models import (
     TriggerTargetSpec,
 )
 from mindroom.reactive_triggers.store import ReactiveTriggerStore
-from mindroom.skill_learning.capture import CapturedRequest
-from mindroom.skill_learning.reviewer import _replay_model_name
+from mindroom.skill_learning.reviewer import _editor_model_name
 from mindroom.tool_system import plugins
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.declarations import _BUILTIN_AI_SERVICE_TOOLS
@@ -559,6 +557,20 @@ def test_audit_warns_about_opaque_room_overrides_for_inherited_skill_reviews(
         assert warnings == []
 
 
+@pytest.mark.parametrize("explicit_model", [False, True])
+def test_audit_manual_skill_compaction_model_when_learning_is_disabled(explicit_model: bool) -> None:
+    """Manual skill compaction uses the explicit memory model even when automatic learning is off."""
+    source = _audit_source(primary_blocked=True)
+    source["ai_policy"] = {"default": "any", "purposes": {"memory": ["local"]}}
+    source["room_models"] = {"lobby": "cloud"}
+    learning = {"enabled": False, "model": "cloud"} if explicit_model else {"enabled": False}
+    source["agents"]["mind"].update(rooms=["lobby"], skill_learning=learning)
+
+    blocked = [row for row in audit_ai_policy(Config.model_validate(source))["entries"] if row["verdict"] == "BLOCK"]
+    expected = [("agents.mind.skill_learning.model", "memory", "models.cloud")] if explicit_model else []
+    assert [(row["site"], row["purpose"], row["destination"]) for row in blocked] == expected
+
+
 @pytest.mark.parametrize("primary_blocked", [False, True])
 def test_ai_policy_cli(tmp_path: Path, primary_blocked: bool) -> None:
     """Strict fails only on blocked primary calls; filters work in JSON and human mode."""
@@ -859,21 +871,8 @@ def test_strict_skill_review_can_inherit_its_rooms_model(
     assert {(row["site"], row["purpose"], row["destination"]) for row in blocked} == expected
 
 
-@pytest.mark.parametrize(
-    ("cold_cache", "review_model", "blocked"),
-    [
-        (True, None, {"cheap_model", "budgets.fallback_model"}),
-        (False, None, {"budgets.fallback_model"}),
-        (True, "default", set()),
-    ],
-)
-def test_strict_skill_review_can_inherit_cheap_or_budget_model(
-    tmp_path: Path,
-    cold_cache: bool,
-    review_model: str | None,
-    blocked: set[str],
-) -> None:
-    """A captured response can use either substitute, even when the agent's primary model is memory-allowed."""
+def test_strict_skill_review_does_not_inherit_cheap_or_budget_model(tmp_path: Path) -> None:
+    """Chat-only fallback destinations are not memory readers, even if both are configured."""
     source = _audit_source()
     source["ai_policy"] = {"default": "any", "purposes": {"memory": ["local"]}}
     source["models"]["default"]["context_window"] = 100_000
@@ -881,15 +880,10 @@ def test_strict_skill_review_can_inherit_cheap_or_budget_model(
     source["budgets"] = {"fallback_model": "budget"}
     source["agents"]["mind"].update(
         cheap_model="cloud",
-        cold_cache={"enabled": cold_cache},
-        skill_learning={"enabled": True, "model": review_model},
+        cold_cache={},
+        skill_learning={"enabled": True},
     )
-    path = _write_config(tmp_path, source)
-
-    entries = _strict_report(path, exit_code=int(bool(blocked)))["entries"]
-    assert {row["site"] for row in entries if row["verdict"] == "BLOCK"} == {
-        f"agents.mind.skill_learning.{site}" for site in blocked
-    }
+    assert all(row["verdict"] != "BLOCK" for row in _strict_report(_write_config(tmp_path, source))["entries"])
 
 
 @pytest.mark.parametrize(
@@ -1123,22 +1117,29 @@ def test_parity_participation_fallback(tmp_path: Path, has_judge: bool) -> None:
 
 
 @pytest.mark.parametrize("review_model", [None, "team"])
-def test_parity_skill_learning_review_fallback(tmp_path: Path, review_model: str | None) -> None:
-    """Replay inherits a live or captured turn's route only if review has no pinned model."""
+@pytest.mark.parametrize("triage_model", [None, "cheap"])
+def test_parity_skill_learning_review_fallback(
+    tmp_path: Path,
+    review_model: str | None,
+    triage_model: str | None,
+) -> None:
+    """Audit both independently configured memory stages and only live inherited editor routes."""
     source = _parity_source()
-    source["agents"]["mind"]["skill_learning"] = {"enabled": True, "model": review_model}
+    source["agents"]["mind"]["skill_learning"] = {"enabled": True, "model": review_model, "triage_model": triage_model}
     config, paths = Config.model_validate(source), test_runtime_paths(tmp_path)
-    default, room, budget, cheap = _reply_models(config, paths)
-    resolved = [_replay_model_name(config, paths, "mind", context, None) for context in (None, _IDENTITY)]
-    for name in (cheap, budget):
-        model = registry.build_model_provider(config, paths, name)
-        captured = CapturedRequest(model, name, config, "run", ModelRequest(messages=()), frozenset())
-        resolved.append(_replay_model_name(config, paths, "mind", _IDENTITY, captured))
-    assert resolved == ([review_model] * 4 if review_model else [default, room, cheap, budget])
+    default, room, _, _ = _reply_models(config, paths)
+    resolved = [_editor_model_name(config, paths, "mind", context) for context in (None, _IDENTITY)]
+    assert resolved == ([review_model] * 2 if review_model else [default, room])
+    expected = {("model", "memory", f"models.{resolved[0]}")}
+    if review_model is None:
+        expected.add((f"room_models.{_WORK}", "memory", f"models.{resolved[1]}"))
+    if triage_model is not None:
+        expected.add(("triage_model", "memory", f"models.{triage_model}"))
+    prefix = "agents.mind.skill_learning."
     rows = audit_ai_policy(config)["entries"]
-    assert {(r["purpose"], r["destination"]) for r in rows if r["site"].startswith("agents.mind.skill_learning")} == {
-        ("memory", f"models.{name}") for name in resolved
-    }
+    assert {
+        (r["site"].removeprefix(prefix), r["purpose"], r["destination"]) for r in rows if r["site"].startswith(prefix)
+    } == expected
 
 
 @pytest.mark.parametrize(

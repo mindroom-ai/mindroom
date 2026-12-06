@@ -49,6 +49,7 @@ from mindroom.orchestration.config_updates import (
     ConfigUpdatePlan,
     build_config_update_plan,
 )
+from mindroom.orchestration.entity_fleet import EntityStartResults
 from mindroom.orchestration.plugin_watch import (
     _collect_plugin_root_changes,
     _drop_unconfigured_plugin_root_snapshots,
@@ -1818,6 +1819,62 @@ async def test_config_update_serializes_manual_plugin_reload_and_mcp_catalog_cha
     prepare_plugins_mock.assert_called_once_with(replacement_config, orchestrator.runtime_paths)
 
 
+@pytest.mark.asyncio
+async def test_deferred_mcp_catalog_restart_drains_skill_reviews_and_notices_before_replacing_bots(
+    tmp_path: Path,
+) -> None:
+    """A catalog-triggered replacement must wait for the old bot's reviews and notices to unwind."""
+    config = _runtime_bound_config(
+        Config(
+            agents={"agent1": AgentConfig(display_name="Agent 1", tools=["mcp_demo"])},
+            mcp_servers={"demo": {"transport": "stdio", "command": "npx"}},
+        ),
+        tmp_path,
+    )
+    runtime = _MultiAgentOrchestrator(runtime_paths_for(config), config=config)
+    runtime.running = True
+    install_bots(runtime, {"agent1": MagicMock(spec=AgentBot, running=True)})
+    started = [asyncio.Event(), asyncio.Event()]
+    cancelled = [asyncio.Event(), asyncio.Event()]
+    release = asyncio.Event()
+
+    async def active(ready: asyncio.Event, unwinding: asyncio.Event) -> None:
+        ready.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            unwinding.set()
+            await release.wait()
+            raise
+
+    review, notice = [
+        asyncio.create_task(active(ready, unwind)) for ready, unwind in zip(started, cancelled, strict=True)
+    ]
+    runtime.skill_reviews._reviews["agent1:session"] = review
+    runtime.skill_reviews._notices[notice] = "agent1"
+    await asyncio.wait_for(asyncio.gather(*(event.wait() for event in started)), timeout=5)
+
+    async def replace_fleet(names: set[str]) -> EntityStartResults:
+        assert names == runtime.skill_reviews._fenced_agents == {"agent1"}
+        assert review.cancelled()
+        assert notice.cancelled()
+        return EntityStartResults()
+
+    with (
+        patch.object(runtime.fleet, "replace", side_effect=replace_fleet) as replace_bots,
+        patch.object(runtime, "_set_up_rooms_then_bind", new=AsyncMock()),
+    ):
+        restart = asyncio.create_task(runtime._apply_mcp_catalog_change("demo"))
+        try:
+            await asyncio.wait_for(asyncio.gather(*(event.wait() for event in cancelled)), timeout=5)
+            replace_bots.assert_not_awaited()
+        finally:
+            release.set()
+            await asyncio.wait_for(restart, timeout=5)
+        replace_bots.assert_awaited_once_with({"agent1"})
+    assert not runtime.skill_reviews._fenced_agents
+
+
 def _reply_request(agent_name: str) -> ResponseRequest:
     """Return one request for ``agent_name`` to answer ``$reply`` in ``!room:localhost``."""
     return ResponseRequest(
@@ -3546,6 +3603,54 @@ async def test_knowledge_reindex_waits_for_publication_before_using_looser_polic
         assert refresh.await_args.kwargs["config"] is incoming
     finally:
         await scheduler.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_skill_reviews_are_fenced_before_replaced_and_removed_bots_stop() -> None:
+    """The runner's drain must complete, and the fence must stay raised throughout bot teardown."""
+    old = _owner_reload_config(["lobby"])
+    new = _owner_reload_config(["lobby"], display_name="Generalist")
+    del new.agents["other"]
+
+    def assert_fenced(runtime: _MultiAgentOrchestrator) -> None:
+        assert runtime.config is old
+        assert runtime.skill_reviews._fenced_agents == {"general", "other"}
+
+    runtime, bots, _ = await _reload_with_bots(
+        old,
+        new,
+        (ROUTER_AGENT_NAME, "general", "other"),
+        on_bot_stop=assert_fenced,
+    )
+    bots["general"].stop.assert_awaited_once_with(shutdown_intent=CONFIG_RELOAD_SHUTDOWN)
+    bots["other"].stop.assert_awaited_once_with(shutdown_intent=ENTITY_REMOVED_SHUTDOWN)
+    assert not runtime.skill_reviews._fenced_agents
+
+
+@pytest.mark.asyncio
+async def test_skill_review_invalidation_runs_immediately_after_config_publish(tmp_path: Path) -> None:
+    """The runtime drains stale skill reviewers on the new config before applying other published services."""
+    previous = _runtime_bound_config(_owner_reload_config([]), tmp_path)
+    previous.agents["general"].skill_learning.enabled = True
+    incoming = previous.model_copy(deep=True)
+    incoming.agents["general"].skill_learning.enabled = False
+    runtime = _MultiAgentOrchestrator(runtime_paths_for(previous), config=previous)
+    apply_plugins = AsyncMock()
+
+    async def reload(old: Config, new: Config) -> None:
+        assert old is previous
+        assert new is incoming
+        assert runtime.config is new
+        apply_plugins.assert_not_awaited()
+
+    with (
+        patch.object(runtime.skill_reviews, "on_config_reload", side_effect=reload) as reviews,
+        patch.object(runtime._plugin_lifespans, "apply_published", new=apply_plugins),
+        patch.object(runtime, "_sync_runtime_support_services", new=AsyncMock()),
+    ):
+        await runtime._apply_config_update_plan(previous, ConfigUpdatePlan(new_config=incoming))
+    reviews.assert_awaited_once_with(previous, incoming)
+    apply_plugins.assert_awaited_once()
 
 
 @pytest.mark.asyncio

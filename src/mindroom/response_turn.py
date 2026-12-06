@@ -96,7 +96,6 @@ if TYPE_CHECKING:
     from mindroom.participation import ParticipationGate
     from mindroom.providers.login_notices import FallbackLoginNotice
     from mindroom.reply_ai_run_progress import ReplyAiRunProgress
-    from mindroom.skill_learning.capture import SkillReviewCapture
     from mindroom.timing import DispatchPipelineTiming
     from mindroom.tool_system.events import StreamInputChunk, ToolTraceEntry
     from mindroom.tool_system.tool_function import ToolFunction
@@ -365,8 +364,7 @@ class ResponseTurnContext:
     reads the result. For agent turns ``entity_label`` is the configured agent
     name; team turns arrive named by the entity whose bot runs them, whose
     timezone dates the turn, and refine it to the materialized team label.
-    What the turn writes back (its recorder and collectors) crosses in ``TurnSinks`` instead, except
-    ``skill_review_capture``, which the run fills with its final request for the skill review.
+    What the turn writes back (its recorder and collectors) crosses in ``TurnSinks`` instead.
     """
 
     entity_label: str
@@ -411,8 +409,6 @@ class ResponseTurnContext:
     # Set only for a turn no requester asked for, such as a silent listening turn: it is no conversation turn, so it
     # keeps none of its runs, only their usage, which counts as this helper.
     usage_kind: IndependentUsageKind | None = None
-    # Set only for responses that count toward skill learning, so the review can fork their final request.
-    skill_review_capture: SkillReviewCapture | None = None
     # Which events this turn's history derives from are redacted, each with the source a legacy summary consumed
     # it through; set for Matrix replies so their history drops them first.
     redacted_history_events: Callable[[tuple[str, ...]], Awaitable[Mapping[str, str | None]]] | None = None

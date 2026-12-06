@@ -1504,6 +1504,7 @@ visibility = [
     "mindroom.history.replay",
     "mindroom.history.storage",
     "mindroom.skill_learning.transcript",
+    "mindroom.skill_learning.runner",
     "mindroom.history.conversation_text",
     "mindroom.history.request_messages",
     "mindroom.history.run_checkpoint",
@@ -1727,7 +1728,6 @@ depends_on = [
     "mindroom.llm",
     "mindroom.participation_hook",
     "mindroom.providers.registry",
-    "mindroom.skill_learning.capture",
     "mindroom.tool_jobs.consumption",
     "mindroom.tool_jobs.execution",
     "mindroom.tool_jobs.notices",
@@ -4376,7 +4376,7 @@ depends_on = [
     "mindroom.logging_config",
     "mindroom.path_confinement",
     "mindroom.tool_system.skills",
-    "mindroom.skill_learning.library",
+    "mindroom.skill_learning.validation",
     "mindroom.api.config_lifecycle",
     "mindroom.tool_system.plugins",
 ]
@@ -5389,6 +5389,7 @@ depends_on = [
     "mindroom.redaction",
 ]
 visibility = [
+    "mindroom.skill_learning.transcript",
     "mindroom.approval.execution",
     "mindroom.history.run_checkpoint",
     "mindroom.agent_cli.cli_approval_recovery",
@@ -6099,6 +6100,7 @@ depends_on = [
     "mindroom.reply_presentation",
     "mindroom.reply_scope",
     "mindroom.reply_turn.enrichment",
+    "mindroom.requester_identity",
     "mindroom.response_activity",
     "mindroom.response_admission",
     "mindroom.response_sources",
@@ -6106,7 +6108,6 @@ depends_on = [
     "mindroom.room_activity.note",
     "mindroom.room_tree.note",
     "mindroom.runtime_resolution",
-    "mindroom.skill_learning.capture",
     "mindroom.teams",
     "mindroom.teams.spec",
     "mindroom.thread_models",
@@ -6934,6 +6935,7 @@ expose = [
     "SECRET_TOOLS_PROMPT",
     "SKILLS_TOOL_USAGE_PROMPT",
     "SKILL_REVIEW_PROMPT",
+    "SKILL_TRIAGE_PROMPT",
     "SUBAGENT_IDENTITY_CONTEXT_TEMPLATE",
     "SUBAGENT_RESTART_CONTINUATION_PROMPT",
     "SUBAGENT_UPDATE_FOLLOW_UP_PROMPT",
@@ -8886,6 +8888,7 @@ depends_on = [
     "mindroom.cli.migrate",
     "mindroom.cli.plugins",
     "mindroom.cli.service",
+    "mindroom.cli.skills",
     "mindroom.cli.trigger",
     "mindroom.config.main",
     "mindroom.constants",
@@ -10125,7 +10128,12 @@ depends_on = [
 [[modules]]
 path = "mindroom.tool_system.skill_usage"
 depends_on = ["mindroom.atomic_file", "mindroom.path_confinement", "mindroom.logging_config"]
-visibility = ["mindroom.tool_system.skills", "mindroom.skill_learning.library"]
+visibility = [
+    "mindroom.tool_system.skills",
+    "mindroom.skill_learning.library",
+    "mindroom.skill_learning.compact",
+    "mindroom.skill_learning.validation",
+]
 
 [[modules]]
 path = "mindroom.tool_system.google_workspaces"
@@ -15283,7 +15291,6 @@ visibility = [
     "mindroom.tool_jobs.runtime",
     "mindroom.tool_jobs.execution",
     "mindroom.delegation.execution",
-    "mindroom.skill_learning.reviewer",
 ]
 
 [[modules]]
@@ -15774,6 +15781,7 @@ visibility = [
     "mindroom.history.conversation_text",
     "mindroom.reply_turn.locked_turn",
     "mindroom.plugin_api",
+    "mindroom.skill_learning.transcript",
 ]
 
 [[modules]]
@@ -15891,33 +15899,77 @@ visibility = ["mindroom.orchestrator"]
 path = "mindroom.skill_learning.library"
 depends_on = [
     "mindroom.atomic_file",
+    "mindroom.skill_learning.tree",
+    "mindroom.skill_learning.validation",
     "mindroom.path_confinement",
     "mindroom.tool_system.skill_usage",
     "mindroom.tool_system.skills",
     "mindroom.logging_config",
 ]
-visibility = ["mindroom.api.skills", "mindroom.skill_learning.runner", "mindroom.skill_learning.tools"]
+visibility = ["mindroom.skill_learning.compact", "mindroom.skill_learning.runner", "mindroom.skill_learning.tools"]
+
+[[interfaces]]
+from = ["mindroom.skill_learning.library"]
+expose = [
+    "MAX_LEARNED_SKILLS_PER_WORKSPACE",
+    "MAX_LEARNED_SKILL_MD_CHARS",
+    "MAX_LEARNED_SKILL_TOTAL_BYTES",
+    "MAX_LEARNED_SUPPORT_FILES",
+    "MAX_LEARNED_SUPPORT_FILE_CHARS",
+    "NEW_SKILL_FILE_MODE",
+    "SkillFile",
+    "archive_unused_skills",
+    "content_digest",
+    "create_skill",
+    "learned_skill_directories",
+    "read_skill_file",
+    "read_skill_file_at",
+    "remove_skill_file",
+    "skill_read_call",
+    "skill_tree_stats",
+    "support_file_paths",
+    "write_skill_file",
+]
+
+[[modules]]
+path = "mindroom.skill_learning.tree"
+depends_on = ["mindroom.path_confinement", "mindroom.skill_learning.validation", "mindroom.tool_system.skills"]
+visibility = ["mindroom.skill_learning.compact", "mindroom.skill_learning.library"]
+
+[[modules]]
+path = "mindroom.skill_learning.validation"
+depends_on = ["mindroom.logging_config", "mindroom.tool_system.skill_usage", "mindroom.tool_system.skills"]
+visibility = [
+    "mindroom.api.skills",
+    "mindroom.skill_learning.compact",
+    "mindroom.skill_learning.library",
+    "mindroom.skill_learning.tools",
+    "mindroom.skill_learning.tree",
+]
 
 [[modules]]
 path = "mindroom.skill_learning.transcript"
 depends_on = [
     "mindroom.agent_loop",
+    "mindroom.automations.steps",
     "mindroom.history.conversation_text",
     "mindroom.history.run_visibility",
     "mindroom.history.types",
     "mindroom.redaction",
+    "mindroom.constants",
+    "mindroom.history.interrupted_replay",
+    "mindroom.history.run_checkpoint",
+    "mindroom.turn_origin",
+    "mindroom.llm",
+    "mindroom.path_confinement",
 ]
-visibility = ["mindroom.skill_learning.reviewer", "mindroom.skill_learning.runner"]
-
-[[modules]]
-path = "mindroom.skill_learning.capture"
-depends_on = []
-visibility = ["mindroom.loop_hooks", "mindroom.response_runner"]
+visibility = ["mindroom.skill_learning.compact", "mindroom.skill_learning.reviewer", "mindroom.skill_learning.runner"]
 
 [[modules]]
 path = "mindroom.skill_learning.tools"
 depends_on = [
     "mindroom.skill_learning.library",
+    "mindroom.skill_learning.validation",
     "mindroom.tool_system.skills",
     "mindroom.tool_system.plugins",
     "mindroom.background_tasks",
@@ -15929,11 +15981,47 @@ visibility = [
 ]
 
 [[modules]]
+path = "mindroom.skill_learning.compact"
+depends_on = [
+    "mindroom.agent_loop.helper",
+    "mindroom.ai_policy",
+    "mindroom.atomic_file",
+    "mindroom.constants",
+    "mindroom.skill_learning.tree",
+    "mindroom.skill_learning.validation",
+    "mindroom.llm",
+    "mindroom.path_confinement",
+    "mindroom.providers.registry",
+    "mindroom.redaction",
+    "mindroom.runtime_resolution",
+    "mindroom.skill_learning.library",
+    "mindroom.skill_learning.transcript",
+    "mindroom.tool_system.skill_usage",
+    "mindroom.tool_system.skills",
+]
+visibility = ["mindroom.cli.skills"]
+
+[[modules]]
+path = "mindroom.cli.skills"
+depends_on = [
+    "mindroom.cli.config",
+    "mindroom.config.main",
+    "mindroom.matrix.identity",
+    "mindroom.skill_learning.compact",
+    "mindroom.tool_system.worker_routing",
+]
+visibility = ["mindroom.cli.main"]
+
+[[modules]]
 path = "mindroom.skill_learning.reviewer"
 depends_on = [
     "mindroom.ai_policy",
-    "mindroom.config.models",
     "mindroom.agent_loop",
+    "mindroom.agent_loop.helper",
+    "mindroom.agent_loop.prompt",
+    "mindroom.agent_loop.structured",
+    "mindroom.tool_system.skills",
+    "mindroom.redaction",
     "mindroom.session_storage.agent_storage",
     "mindroom.helper_usage",
     "mindroom.llm",
@@ -15941,15 +16029,10 @@ depends_on = [
     "mindroom.providers.registry",
     "mindroom.skill_learning.tools",
     "mindroom.skill_learning.transcript",
-    "mindroom.tool_jobs.background_after",
-    "mindroom.tool_system.dynamic_toolkits",
     "mindroom.tool_system.toolkits",
-    "mindroom.tool_system.tool_function",
     "mindroom.tool_system.tool_schema",
     "mindroom.turn_model",
-    "mindroom.custom_tools.dynamic_tools",
     "mindroom.custom_tools.skill_manage",
-    "mindroom.token_counting.counts",
     "mindroom.logging_config",
 ]
 visibility = ["mindroom.skill_learning.runner"]
@@ -15958,6 +16041,9 @@ visibility = ["mindroom.skill_learning.runner"]
 path = "mindroom.skill_learning.runner"
 depends_on = [
     "mindroom.llm",
+    "mindroom.entity_resolution",
+    "mindroom.history.run_visibility",
+    "mindroom.requester_identity",
     "mindroom.matrix.provenance",
     "mindroom.session_storage.agent_storage",
     "mindroom.constants",
@@ -16247,6 +16333,7 @@ depends_on = [
     "mindroom.logging_config",
 ]
 visibility = [
+    "mindroom.skill_learning.transcript",
     "mindroom.agent_cli.checkpoint",
     "mindroom.conversation_state_writer",
     "mindroom.delegation.recovery",

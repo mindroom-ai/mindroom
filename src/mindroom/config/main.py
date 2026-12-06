@@ -1678,10 +1678,11 @@ class Config(BaseModel):
             if agent.listen is not None and agent.listen.model is not None and agent.listen.model not in self.models:
                 msg = self._unknown_model_message(f"listen model for agent {agent_name!r}", agent.listen.model)
                 raise ValueError(msg)
-            review_model = agent.skill_learning.model
-            if review_model is not None and review_model not in self.models:
-                msg = self._unknown_model_message(f"skill_learning model for agent {agent_name!r}", review_model)
-                raise ValueError(msg)
+            learning = agent.skill_learning
+            for field, review_model in (("model", learning.model), ("triage_model", learning.triage_model)):
+                if review_model is not None and review_model not in self.models:
+                    msg = self._unknown_model_message(f"skill_learning {field} for agent {agent_name!r}", review_model)
+                    raise ValueError(msg)
         return self
 
     def _validate_cheap_model(self, agent_name: str, cheap_model: str) -> None:

@@ -59,6 +59,7 @@ from mindroom.memory.auto_flush import _extract_memory_summary
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.skill_learning.reviewer import review_conversation
 from mindroom.skill_learning.tools import ReviewProgress
+from mindroom.skill_learning.transcript import build_session_digest
 from mindroom.teams.formation import select_ad_hoc_team_mode
 from mindroom.thread_summary.generation import generate_summary
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
@@ -328,6 +329,15 @@ async def _claude_agent(tmp_path: Path, _monkeypatch: pytest.MonkeyPatch) -> Pat
 
 async def _skill_learning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     config, paths, _owner, _context = _conversation(tmp_path)
+    storage = create_session_storage("test_agent", config, paths, execution_identity=None)
+    run = RunRecord(
+        run_id="run-1",
+        agent_id="test_agent",
+        session_id="session",
+        status=RunStatus.completed,
+        messages=[Message(role="user", content="Always run the smoke checks first.")],
+    )
+    seed_session(storage, _session("session", runs=[run]))
     _scripted(monkeypatch, "Nothing worth keeping as a skill.")
     await review_conversation(
         config=config,
@@ -336,8 +346,8 @@ async def _skill_learning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Pa
         session_id="session",
         identity=None,
         skills_root=tmp_path / "skills",
-        captured=None,
         progress=ReviewProgress(),
+        transcript=build_session_digest([run]),
     )
     return paths.storage_root
 

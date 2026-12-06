@@ -704,7 +704,11 @@
             "enabled": false,
             "model": null,
             "review_interval": 10,
-            "timeout_seconds": 120,
+            "cooldown_seconds": 1800,
+            "triage_model": null,
+            "max_input_tokens": 100000,
+            "max_tool_calls": 6,
+            "timeout_seconds": 90,
             "notify": true,
             "archive_after_days": 30
           },
@@ -6007,7 +6011,7 @@
     },
     "SkillLearningConfig": {
       "additionalProperties": false,
-      "description": "Periodically review standalone agent conversations and maintain learned workspace skills.",
+      "description": "Review standalone agent conversations for durable improvements to learned workspace skills.",
       "properties": {
         "enabled": {
           "default": false,
@@ -6025,7 +6029,7 @@
             }
           ],
           "default": null,
-          "description": "Review model alias; defaults to the model of the reviewed response",
+          "description": "Editor model alias; defaults to the agent's resolved room or thread model",
           "title": "Model",
           "x-mindroom": {
             "reference": "model"
@@ -6033,14 +6037,55 @@
         },
         "review_interval": {
           "default": 10,
-          "description": "Model replies, counting each tool-calling step, between reviews of one conversation",
+          "deprecated": true,
+          "description": "Deprecated compatibility field; evidence-based skill learning ignores this value",
           "maximum": 1000,
           "minimum": 1,
           "title": "Review Interval",
           "type": "integer"
         },
+        "cooldown_seconds": {
+          "default": 1800,
+          "description": "Minimum seconds between review attempts in one conversation",
+          "maximum": 86400,
+          "minimum": 0,
+          "title": "Cooldown Seconds",
+          "type": "integer"
+        },
+        "triage_model": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional candidate-filter model alias; omit to review in one stage",
+          "title": "Triage Model",
+          "x-mindroom": {
+            "reference": "model"
+          }
+        },
+        "max_input_tokens": {
+          "default": 100000,
+          "description": "Aggregate input token budget for the editor",
+          "maximum": 600000,
+          "minimum": 4000,
+          "title": "Max Input Tokens",
+          "type": "integer"
+        },
+        "max_tool_calls": {
+          "default": 6,
+          "description": "Maximum tool calls per review",
+          "maximum": 32,
+          "minimum": 1,
+          "title": "Max Tool Calls",
+          "type": "integer"
+        },
         "timeout_seconds": {
-          "default": 120,
+          "default": 90,
           "description": "Maximum seconds per review",
           "maximum": 900,
           "minimum": 10,
@@ -6055,7 +6100,7 @@
         },
         "archive_after_days": {
           "default": 30,
-          "description": "Archive learned skills with no use, creation, or skill_manage edit for this many days; 0 keeps them indefinitely",
+          "description": "Archive learned skills this many days after creation or last use; 0 keeps them indefinitely",
           "maximum": 3650,
           "minimum": 0,
           "title": "Archive After Days",

@@ -3,8 +3,7 @@
 In chat, ``skill_manage`` changes any workspace skill and the skills it creates belong to their human owner, like
 Hermes' foreground ``skill_manage``. In a review, the learner changes only learner-owned skills, must load a file in the
 same review before changing it, and records each change as it lands, like Hermes' background-review guards. The review's
-read tools take the names and arguments of the agent's skill tools, so a review can serve the schemas the agent's own
-request advertised.
+read tools take the names and arguments of the agent's skill tools, so a review can serve the same schemas.
 """
 
 from __future__ import annotations
@@ -12,14 +11,17 @@ from __future__ import annotations
 import asyncio
 import json
 import weakref
+from contextlib import suppress
 from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Literal, assert_never
 
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.skill_learning.library import (
-    MAX_SKILL_FILE_CHARS,
-    SkillEditError,
+    MAX_LEARNED_SKILL_MD_CHARS,
+    MAX_LEARNED_SKILL_TOTAL_BYTES,
+    MAX_LEARNED_SUPPORT_FILE_CHARS,
+    MAX_LEARNED_SUPPORT_FILES,
     SkillFile,
     content_digest,
     create_skill,
@@ -27,9 +29,11 @@ from mindroom.skill_learning.library import (
     read_skill_file,
     remove_skill_file,
     skill_read_call,
+    skill_tree_stats,
     support_file_paths,
     write_skill_file,
 )
+from mindroom.skill_learning.validation import MAX_SKILL_FILE_CHARS, SkillEditError
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.skills import (
     SKILL_FILENAME,
@@ -227,11 +231,36 @@ class SkillTools:
             msg = f"{relative_path} does not exist in {entry.name!r}."
             raise SkillEditError(msg)
         self._reads[entry.directory, relative_path] = loaded
-        payload = {
+        payload: dict[str, object] = {
             "skill_name": entry.name,
             "owner": "learner" if loaded.learned else "user",
             "content": loaded.content,
         }
+        if self.learner:
+            with suppress(SkillEditError, OSError):
+                support_files, total_bytes = await asyncio.to_thread(
+                    skill_tree_stats,
+                    self.skills_root,
+                    entry.directory,
+                )
+                file_cap = (
+                    MAX_LEARNED_SKILL_MD_CHARS if relative_path == SKILL_FILENAME else MAX_LEARNED_SUPPORT_FILE_CHARS
+                )
+                budget = {
+                    "file_chars": len(loaded.content),
+                    "file_char_cap": file_cap,
+                    "skill_total_bytes": total_bytes,
+                    "skill_total_byte_cap": MAX_LEARNED_SKILL_TOTAL_BYTES,
+                    "support_files": support_files,
+                    "support_file_cap": MAX_LEARNED_SUPPORT_FILES,
+                }
+                if (
+                    len(loaded.content) > file_cap
+                    or total_bytes > MAX_LEARNED_SKILL_TOTAL_BYTES
+                    or support_files > MAX_LEARNED_SUPPORT_FILES
+                ):
+                    budget["over_cap_non_growth"] = True
+                payload["budget"] = budget
         if relative_path == SKILL_FILENAME:
             files, truncated = await asyncio.to_thread(support_file_paths, self.skills_root, entry.directory)
             payload.update(description=entry.description, files=files)

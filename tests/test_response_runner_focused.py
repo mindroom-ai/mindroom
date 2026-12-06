@@ -53,6 +53,7 @@ from mindroom.config.main import Config
 from mindroom.config.mid_turn import MidTurnConfig
 from mindroom.config.models import ModelConfig
 from mindroom.constants import (
+    AUTOMATION_ORIGIN_RUN_METADATA_KEY,
     CONTINUED_RUNS_METADATA_KEY,
     MATRIX_RESPONSE_EVENT_ID_METADATA_KEY,
     STREAM_STATUS_APPROVAL_PENDING,
@@ -62,6 +63,7 @@ from mindroom.constants import (
     STREAM_STATUS_KEY,
     STREAM_STATUS_PENDING,
     STREAM_STATUS_STREAMING,
+    TURN_INTENT_RUN_METADATA_KEY,
 )
 from mindroom.conversation_resolver import ConversationResolver, MessageContext
 from mindroom.delivery_gateway import (
@@ -73,6 +75,7 @@ from mindroom.dispatch_source import (
     HOOK_SOURCE_KIND,
     SCHEDULED_SOURCE_KIND,
     SILENT_SCHEDULE_SOURCE_KIND,
+    TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
     ScheduledHistoryBudget,
 )
 from mindroom.entity_resolution import current_internal_sender_ids
@@ -178,7 +181,7 @@ from mindroom.tool_system.tool_function import ToolGate
 from mindroom.tool_system.toolkits import adapt_callable
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.turn_model import TurnModel
-from mindroom.turn_origin import SenderKind, TurnIntent
+from mindroom.turn_origin import SenderKind, TurnIntent, classify_turn_origin
 from mindroom.turn_policy import PreparedDispatch
 from mindroom.turn_record import TurnRecord
 from mindroom.turn_store import SourcePreparation
@@ -8763,17 +8766,16 @@ async def test_stop_while_progress_drains_lands_no_progress_edit_after_settlemen
 class _RecordedSkillReviews:
     """The orchestrator's skill-review runner as a response sees it, recording what the response asked of it."""
 
-    cancelled: list[dict[str, object]] = field(default_factory=list)
-    counted: list[dict[str, object]] = field(default_factory=list)
+    calls: list[tuple[str, dict[str, object]]] = field(default_factory=list)
     fail: bool = False
 
     def cancel(self, _config: object, **scope: object) -> None:
-        self.cancelled.append(scope)
+        self.calls.append(("cancel", scope))
 
-    async def count(self, _config: object, **counted: object) -> None:
-        self.counted.append(counted)
+    async def maybe_review(self, _config: object, **handoff: object) -> None:
+        self.calls.append(("maybe_review", handoff))
         if self.fail:
-            msg = "count failed"
+            msg = "review handoff failed"
             raise OSError(msg)
 
 
@@ -8784,52 +8786,56 @@ async def _respond_with_skill_learning(
     *,
     streaming: bool = False,
     fail: bool = False,
-) -> tuple[_RecordedSkillReviews, ScriptedModel, AsyncMock]:
+    bot_account: str | None = None,
+) -> tuple[_RecordedSkillReviews, list[RunRecord | TeamRunRecord], AsyncMock]:
     bot = _bot(tmp_path)
     coordinator = unwrap_extracted_collaborator(bot._response_runner)
     assert bot.client is not None
     bot.client.room_send.return_value = nio.RoomSendResponse(event_id="$response", room_id="!room:localhost")
     coordinator.deps.runtime.config.agents["general"].skill_learning.enabled = True
+    if bot_account is not None:
+        coordinator.deps.runtime.config.bot_accounts = [bot_account]
     reviews = _RecordedSkillReviews(fail=fail)
     monkeypatch.setattr(bot.orchestrator, "_skill_reviews", reviews)
     model = ScriptedModel([answer("The scripted answer to the request.")])
     install_model_providers(monkeypatch, {"default": model})
+    request = request_update(_plain_request(_target()))
     with patch_response_runner_module(
         typing_indicator=_noop_typing,
         should_use_streaming=AsyncMock(return_value=streaming),
     ):
-        await coordinator.generate_response(request_update(_plain_request(_target())))
+        await coordinator.generate_response(request)
         assert await wait_for_background_tasks(SETTLE_TIMEOUT_SECONDS, owner=coordinator.deps.runtime)
-    return reviews, model, bot.client.room_send
+    session_id = request.response_envelope.target.session_id
+    runs = stored_runs(coordinator.deps.runtime.config, coordinator.deps.runtime_paths, session_id)
+    return reviews, runs, bot.client.room_send
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("streaming", [False, True])
-async def test_a_completed_response_hands_its_run_and_final_request_to_the_skill_reviews(
+async def test_skill_review_receives_only_the_completed_runs_identifiers(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     streaming: bool,
 ) -> None:
-    """Both response drivers stop the conversation's review, then count the completed run with its final request."""
-    reviews, model, _send = await _respond_with_skill_learning(
+    """Both response drivers cancel on turn start and hand off the stored run without a model request."""
+    reviews, runs, _send = await _respond_with_skill_learning(
         tmp_path,
         monkeypatch,
         lambda request: replace(request, correlation_id="$correlation"),
         streaming=streaming,
     )
-    (counted,) = reviews.counted
-    scope = {key: counted[key] for key in ("agent_name", "session_id", "identity")}
-    assert reviews.cancelled == [scope]
-    assert counted["agent_name"] == "general"
-    assert counted["identity"].requester_id == "@user:localhost"
-    assert counted["correlation_id"] == "$correlation"
-    captured = counted["captured"]
-    assert captured is not None
-    assert captured.model is model
-    assert captured.run_id == counted["run_id"]
-    final = captured.request.messages[-1]
-    assert (final.role, final.content, final.tool_calls) == ("assistant", "The scripted answer to the request.", None)
-    assert "skill_manage" in {tool.name for tool in captured.request.tools}
+    [run] = runs
+    assert run.metadata is not None
+    assert AUTOMATION_ORIGIN_RUN_METADATA_KEY not in run.metadata
+    identity = reviews.calls[0][1]["identity"]
+    assert isinstance(identity, ToolExecutionIdentity)
+    assert identity.requester_id == "@user:localhost"
+    scope = {"agent_name": "general", "session_id": _target().session_id, "identity": identity}
+    assert reviews.calls == [
+        ("cancel", scope),
+        ("maybe_review", {**scope, "run_id": run.run_id, "correlation_id": "$correlation"}),
+    ]
 
 
 @pytest.mark.asyncio
@@ -8859,13 +8865,17 @@ async def test_a_completed_response_links_its_reply_event_onto_its_stored_run(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("requested_by", ["a schedule", "a hook", "another agent", "a job follow-up"])
-async def test_turns_no_person_asked_for_never_count_toward_skill_review(
+@pytest.mark.parametrize(
+    "requested_by",
+    ["a schedule", "a hook", "another agent", "a job follow-up", "an external bot"],
+)
+async def test_turns_no_person_asked_for_never_schedule_a_skill_review(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     requested_by: str,
 ) -> None:
-    """Like cron runs in Hermes, automation, agent requests, and job follow-ups have no person to learn from."""
+    """Automation, bots, and job follow-ups have no person to learn from."""
+    bot_account = "@integration:localhost" if requested_by == "an external bot" else None
 
     def update(request: ResponseRequest) -> ResponseRequest:
         envelope = request.response_envelope
@@ -8895,6 +8905,12 @@ async def test_turns_no_person_asked_for_never_count_toward_skill_review(
                     source_kind=source_kind,
                 ),
             )
+        if bot_account is not None:
+            return replace(
+                request,
+                user_id=bot_account,
+                response_envelope=replace(envelope, origin=message_origin(sender_id=bot_account)),
+            )
         origin = message_origin(
             sender_id="@mindroom_helper:localhost",
             sender_entity_name="helper",
@@ -8902,18 +8918,54 @@ async def test_turns_no_person_asked_for_never_count_toward_skill_review(
         )
         return replace(request, response_envelope=replace(envelope, origin=origin))
 
-    reviews, _model, send = await _respond_with_skill_learning(tmp_path, monkeypatch, update)
+    reviews, _runs, send = await _respond_with_skill_learning(tmp_path, monkeypatch, update, bot_account=bot_account)
     send.assert_awaited()
-    assert reviews.counted == []
+    assert [name for name, _ in reviews.calls] == ["cancel"]
 
 
 @pytest.mark.asyncio
-async def test_a_failing_skill_review_count_never_fails_the_reply(
+async def test_routed_schedule_records_automation_provenance_without_handing_off_a_review(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Skill learning is background bookkeeping, so a failed count must not cost the user their answer."""
-    _reviews, _model, send = await _respond_with_skill_learning(tmp_path, monkeypatch, fail=True)
+    """A user-owned schedule relayed by the router is still automation, not a human request."""
+
+    def routed_schedule(request: ResponseRequest) -> ResponseRequest:
+        envelope = request.response_envelope
+        requester = envelope.origin.requester_id
+        origin = classify_turn_origin(
+            transport_sender_id="@mindroom_router:localhost",
+            requester_id=requester,
+            sender_entity_name="router",
+            requester_entity_name=None,
+            source_kind=TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
+            original_sender=requester,
+            trusted_user_relay=True,
+            routed=True,
+            automation_origin=SCHEDULED_SOURCE_KIND,
+        )
+        assert origin.intent is TurnIntent.ROUTER_HANDOFF
+        assert origin.requester_kind is SenderKind.USER
+        return replace(request, response_envelope=replace(envelope, origin=origin))
+
+    reviews, runs, send = await _respond_with_skill_learning(tmp_path, monkeypatch, routed_schedule)
+
+    send.assert_awaited()
+    assert [name for name, _ in reviews.calls] == ["cancel"]
+    [run] = runs
+    assert run.metadata is not None
+    assert run.metadata[TURN_INTENT_RUN_METADATA_KEY] == TurnIntent.ROUTER_HANDOFF.value
+    assert run.metadata[AUTOMATION_ORIGIN_RUN_METADATA_KEY] == SCHEDULED_SOURCE_KIND
+
+
+@pytest.mark.asyncio
+async def test_a_failing_skill_review_handoff_never_fails_the_reply(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Skill learning is background bookkeeping, so a failed handoff must not cost the user their answer."""
+    reviews, _runs, send = await _respond_with_skill_learning(tmp_path, monkeypatch, fail=True)
+    assert [name for name, _ in reviews.calls] == ["cancel", "maybe_review"]
     send.assert_awaited()
 
 

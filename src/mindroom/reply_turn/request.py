@@ -39,7 +39,6 @@ if TYPE_CHECKING:
     from mindroom.participation import ParticipationGate
     from mindroom.response_lifecycle import QueuedHumanNoticeReservation
     from mindroom.response_payload_preparation import ResponsePayloadPreparation
-    from mindroom.skill_learning.capture import SkillReviewCapture
     from mindroom.timing import DispatchPipelineTiming
     from mindroom.tool_jobs.conversation_key import ConversationKey
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
@@ -329,6 +328,5 @@ class PreparedResponseRuntime:
     tool_context: ToolRuntimeContext
     participation: ParticipationGate | None = None
     budget_fallback_from: str | None = None
-    skill_review_capture: SkillReviewCapture | None = None
     planned_agent_mode: AgentMode | None = None
     routing_metadata: dict[str, Any] | None = None

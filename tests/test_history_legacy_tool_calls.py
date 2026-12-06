@@ -15,13 +15,14 @@ import pytest
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST, NO_HOOKS
 from mindroom.agent_loop.run import resume_agent, run_agent
 from mindroom.event_journal.approval_calls import ApprovalCall, approval_arguments_digest
+from mindroom.history.conversation_text import utterances
 from mindroom.history.request_messages import build_resume_request, scope_history_messages
 from mindroom.history.summary_input import build_summary_input
 from mindroom.history.types import HistoryScope
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.session_storage.schema import TableNames
-from mindroom.skill_learning.transcript import conversation_messages
+from mindroom.skill_learning.transcript import unreviewed_runs
 from tests.agent_loop.helpers import collect, context, gated, spec
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.fakes.token_counter import quarter_tokens
@@ -250,7 +251,7 @@ def test_a_turns_transcript_reads_converted_calls_as_replay_does(tmp_path: Path)
     session = store.load_session(SESSION_ID)
     assert session is not None
 
-    said = [utterance for parts in conversation_messages(session) for utterance in parts]
+    said = [part for run in unreviewed_runs(session) for part in utterances(run, agent_work=True)]
 
     assert [utterance.unredacted for utterance in said if utterance.kind == "tool_result"] == ["[]", "sunny"]
     reply = next(utterance.message for utterance in said if utterance.kind == "reply")

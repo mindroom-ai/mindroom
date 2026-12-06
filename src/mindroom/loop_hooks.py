@@ -3,8 +3,8 @@
 An agent turn, an approval resume, a delegated child's resume, a team member's run or resume, and a team leader's
 turn or resume install the hooks ``_loop_hooks`` composes once: the wait budget of managed tool-job calls, the
 participation gate, the approval receipt, mid-turn compaction, the run's checkpoints, the output-limit answer,
-portable tool search, the tool-call middleware, the queued-message and tool-job notices, and the skill-review capture. Which of those a run
-has is an input: ``agent_loop_hooks`` and ``leader_loop_hooks`` name what an agent's and a leader's run differ by,
+portable tool search, the tool-call middleware, and the queued-message and tool-job notices. Which of those a run has
+is an input: ``agent_loop_hooks`` and ``leader_loop_hooks`` name what an agent's and a leader's run differ by,
 and ``HookTurn`` holds what every run takes from its turn. Every run has the approval receipt hook; the hook adds
 the receipt only to the runs the bound approval continuation names (``mindroom.approval.receipt``). Every agent run
 likewise has the hook that publishes a delegated child's usage, which does nothing in any other run
@@ -50,7 +50,6 @@ from mindroom.llm.tool_search import resolve_call_tool_calls
 from mindroom.memory.entrypoint_snapshots import stamp_entrypoint_snapshot
 from mindroom.participation_hook import participation_hook
 from mindroom.providers import registry as provider_registry
-from mindroom.skill_learning.capture import capture_final_request
 from mindroom.tool_jobs.consumption import acknowledge_saved_run
 from mindroom.tool_jobs.execution import agent_tool_middleware, job_definitions_hook
 from mindroom.tool_jobs.notices import clear_turn_start_job_notes, job_notice_hook
@@ -89,7 +88,6 @@ if TYPE_CHECKING:
     from mindroom.llm.provider import ModelProvider, ModelRequest, ModelSelected, StopReason
     from mindroom.participation import ParticipationGate
     from mindroom.run_storage import RunStorage
-    from mindroom.skill_learning.capture import SkillReviewCapture
     from mindroom.teams.members import BuiltTeam
     from mindroom.tool_jobs.execution import JobActor
     from mindroom.tool_system.invocation import ToolMiddleware
@@ -145,7 +143,6 @@ def agent_loop_hooks(
     turn: HookTurn,
     *,
     participation: ParticipationGate | None = None,
-    skill_review_capture: SkillReviewCapture | None = None,
     queued_notices: bool = True,
     steering: bool = False,
 ) -> LoopHooks:
@@ -153,10 +150,9 @@ def agent_loop_hooks(
 
     The run compacts as its build's agent, and a top-level agent hears of its ended jobs. ``queued_notices`` is off
     for a team member, whose leader owns the turn's notices; ``steering`` is on for a run that owns its reply, which a
-    requester Steer can end before a request commits or after a completed batch. A delegated child leaves that to
-    its owner.
-    ``skill_review_capture`` records the run's final request. A completed request that sent the conversation's
-    MEMORY.md copy (``turn.memory_copy``) restarts the idle time before the conversation loads the file again.
+    requester Steer can end before a request commits or after a completed batch. A delegated child leaves that to its
+    owner. A completed request that sent the conversation's MEMORY.md copy (``turn.memory_copy``) restarts the idle
+    time before the conversation loads the file again.
     """
     jobs = build.tool_jobs
     agent_name = build.spec.id
@@ -177,7 +173,6 @@ def agent_loop_hooks(
         job_notices_for=jobs.name if jobs is not None and jobs.depth == 0 and not jobs.inline_only else None,
         queued_notices=queued_notices,
         steering=steering,
-        skill_review_capture=skill_review_capture,
         before_compaction=(child_steering_before_request_hook(),),
         continue_after_text=(child_steering_continue_hook(),),
     )
@@ -201,9 +196,8 @@ def agent_loop_hooks(
 def leader_loop_hooks(built: BuiltTeam, turn: HookTurn) -> LoopHooks:
     """Return the hooks of one team leader's turn or resume, from the built team's model, history settings, and jobs.
 
-    The leader compacts in the team's scope. It has no participation gate, deferred tools, job definitions, or
-    skill-review capture; it owns the turn's queued-message notices and its reply's steering, and hears of its
-    team's ended jobs.
+    The leader compacts in the team's scope. It has no participation gate, deferred tools, or job definitions.
+    It owns the turn's queued-message notices and reply steering, and hears of its team's ended jobs.
     """
     jobs = built.leader_jobs
     # A rebuilt leader can resume without prepared history; its current surface bounds new marks too.
@@ -225,7 +219,6 @@ def leader_loop_hooks(built: BuiltTeam, turn: HookTurn) -> LoopHooks:
         job_notices_for=jobs.name if jobs is not None else None,
         queued_notices=True,
         steering=True,
-        skill_review_capture=None,
     )
 
 
@@ -259,7 +252,6 @@ def _loop_hooks(
     job_notices_for: str | None,
     queued_notices: bool,
     steering: bool,
-    skill_review_capture: SkillReviewCapture | None,
     tool_hook_registry: HookRegistry | None = None,
     batch_hook_agent_name: str | None = None,
     before_compaction: tuple[BeforeRequestHook, ...] = (),
@@ -278,7 +270,7 @@ def _loop_hooks(
     saves the run as that request finds it, and again before each tool batch runs. Queued-message notices
     follow every tool batch and a resume's entry when ``queued_notices`` is on. A ``steering`` run can end at such a
     batch or before a model request commits; the run hears of the ended jobs of
-    ``job_notices_for`` after each batch; ``skill_review_capture`` records the run's final request.
+    ``job_notices_for`` after each batch.
     """
     before_request: list[BeforeRequestHook] = []
     if job_definitions is not None:
@@ -377,11 +369,6 @@ def _loop_hooks(
         ),
         on_usage_updated=turn.on_usage_updated,
         on_login_fallback=turn.on_login_fallback,
-        on_loop_end=(
-            capture_final_request(skill_review_capture, model, model_name=turn.model_name, config=turn.config)
-            if skill_review_capture is not None
-            else None
-        ),
     )
 
 

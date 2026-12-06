@@ -1466,7 +1466,8 @@ class _MultiAgentOrchestrator:
                 entities=sorted(changed_entities),
             )
             async with self._paused_startup_maintenance():
-                start_results = await self.fleet.replace(changed_entities)
+                async with self._skill_reviews.fence_agents(changed_entities):
+                    start_results = await self.fleet.replace(changed_entities)
                 await self._set_up_rooms_then_bind(start_results.started_bots)
                 if start_results.permanently_failed_entities:
                     logger.warning(
@@ -1510,7 +1511,7 @@ class _MultiAgentOrchestrator:
         self._bind_trigger_runtimes()
         await self._emit_config_reloaded(plan, changed_entities)
 
-    async def _apply_config_update_plan(self, current_config: Config, plan: ConfigUpdatePlan) -> bool:
+    async def _apply_config_update_plan(self, current_config: Config, plan: ConfigUpdatePlan) -> bool:  # noqa: PLR0915
         """Apply one computed config update plan: stop what changes, publish the new config, then start."""
         # Accounts are ready, and their names checked, before anything stops or the config publishes.
         if plan.start or plan.restart or plan.mindroom_user_changed:
@@ -1527,14 +1528,16 @@ class _MultiAgentOrchestrator:
                 staged = self._stage_plugins(plan)
                 try:
                     with self._use_incoming_reload_config(plan.new_config):
-                        # Remove first, while these bots can still edit approval cards and before the owner can kick them.
-                        unsettled_removals = await self.fleet.remove(plan.remove)
-                        await self.fleet.stop(plan.restart | plan.stop, intent=CONFIG_RELOAD_SHUTDOWN)
+                        async with self._skill_reviews.fence_agents(plan.remove | plan.restart | plan.stop):
+                            # Remove first, while these bots can still edit approval cards and before the owner can kick them.
+                            unsettled_removals = await self.fleet.remove(plan.remove)
+                            await self.fleet.stop(plan.restart | plan.stop, intent=CONFIG_RELOAD_SHUTDOWN)
                 except BaseException:
                     if staged is not None:
                         dispose_plugins(staged.generation)
                     raise
                 self._publish_config(plan, staged)
+                await self._skill_reviews.on_config_reload(current_config, plan.new_config)
                 await self._plugin_lifespans.apply_published()
                 # Now that the removal is published, recovery can judge the removed owners as gone.
                 await self._approval_recovery.reconcile_unavailable_entities(unsettled_removals)
@@ -1557,7 +1560,8 @@ class _MultiAgentOrchestrator:
                 for deferred_server_id in deferred_catalog_servers:
                     # Replies may still be running, so these dependents restart behind their own drain.
                     await self._notify_mcp_catalog_change(deferred_server_id)
-                await self.fleet.stop(catalog_restarts)
+                async with self._skill_reviews.fence_agents(catalog_restarts):
+                    await self.fleet.stop(catalog_restarts)
                 await self._refresh_running_bots(current_config)
 
                 changed_entities = set(plan.restart | plan.start | catalog_restarts)
@@ -1683,6 +1687,7 @@ class _MultiAgentOrchestrator:
         integration_runtimes = self._unbind_integrations()
         bind_tool_approval_decisions(None)
         self.fleet.begin_process_shutdown()
+        self._skill_reviews.begin_shutdown()
         self.agent_cli_registry.close()
         # The runtime's own hooks end now; each bot's end with its stop, after its agent:stopped hooks ran.
         self._hook_lifetime.end()

@@ -172,13 +172,14 @@ def _inherited_reply_models(
     site: _Site,
     *,
     context: str,
-    cheap_model: str | None,
+    cheap_model: str | None = None,
+    include_budget: bool = True,
     primary_suffix: str = "",
 ) -> Iterator[_Site | _Warning]:
     yield site._replace(name=f"{site.name}{primary_suffix}", target=agent.model)
     if cheap_model is not None:
         yield site._replace(name=f"{site.name}.cheap_model", target=cheap_model)
-    if config.budgets:
+    if include_budget and config.budgets:
         yield site._replace(name=f"{site.name}.budgets.fallback_model", target=config.budgets.fallback_model)
     unresolved_room_id = False
     for room, ref in config.room_models.items():
@@ -197,23 +198,25 @@ def _skill_review_sites(
     config: Config,
     agent: AgentConfig,
     site: str,
-    cheap: str | None,
     *,
     owner: str,
 ) -> Iterator[_Site | _Warning]:
     learning = agent.skill_learning
-    if not learning.enabled:
-        return
     review = f"{site}.skill_learning"
+    if learning.enabled and learning.triage_model is not None:
+        yield _Site(f"{review}.triage_model", "memory", learning.triage_model, owner=owner)
+    # Manual skill compaction uses the explicit model even when automatic learning is off.
     if learning.model is not None:
         yield _Site(f"{review}.model", "memory", learning.model, owner=owner)
+        return
+    if not learning.enabled:
         return
     yield from _inherited_reply_models(
         config,
         agent,
         _Site(review, "memory", None, owner=owner),
         context="skill-review",
-        cheap_model=cheap,
+        include_budget=False,
         primary_suffix=".model",
     )
 
@@ -274,7 +277,7 @@ def _agent_sites(config: Config) -> Iterator[_Site | _Warning | tuple[str, str]]
         yield _Site(f"{site}.listen.model", "chat", agent.listen.model if agent.listen else None, owner=name)
         for automation in resolved.automations:
             yield _Site(f"{site}.automations.{automation.name}.model", "chat", automation.model, owner=name)
-        yield from _skill_review_sites(config, agent, site, cheap, owner=name)
+        yield from _skill_review_sites(config, agent, site, owner=name)
         if auto_flush.enabled and resolved.memory_backend == "file" and (auto_flush.extractor.model is None or zoned):
             yield _Site(f"{site}.memory.auto_flush", "memory", auto_flush.extractor.model or agent.model, owner=name)
         yield _Site(f"{site}.cheap_model", "chat", cheap, owner=name)

@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import contextvars
 import json
 import re
 from contextlib import asynccontextmanager, contextmanager
@@ -56,9 +55,6 @@ from mindroom.routing_judgment import ResponderSelection
 from mindroom.runtime_state import clear_api_server_address, set_api_server_address
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession
-from mindroom.skill_learning.capture import SkillReviewCapture
-from mindroom.skill_learning.reviewer import review_conversation
-from mindroom.skill_learning.tools import ReviewProgress
 from mindroom.teams.envelope import TeamTurnSpec, team_response_stream
 from mindroom.teams.formation import select_ad_hoc_team_mode
 from mindroom.teams.spec import TeamMode
@@ -66,7 +62,6 @@ from mindroom.thread_summary.generation import GeneratedSummary, generate_summar
 from mindroom.tool_system.runtime_context import (
     tool_runtime_context,
 )
-from mindroom.tool_system.skills import agent_workspace_skills_root
 from mindroom.tool_system.tool_access import tool_definition
 from mindroom.tool_system.worker_routing import agent_workspace_root_path
 from mindroom.topic_generator import generate_room_topic_ai
@@ -392,7 +387,6 @@ def reply_runtime(turn: AgentTurn) -> Iterator[ToolRuntimeContext]:
 async def _agent_turn(
     turn: AgentTurn,
     *,
-    skill_review_capture: SkillReviewCapture | None = None,
     participation: ParticipationGate | None = None,
 ) -> ToolExecutionIdentity:
     """Stream one Matrix reply through ``ai.stream_agent_response`` with the arguments the response runner passes."""
@@ -410,7 +404,6 @@ async def _agent_turn(
             system_enrichment_items=turn.system_enrichment,
         ),
         agent_mode=turn.agent_mode,
-        skill_review_capture=skill_review_capture,
         participation=participation,
     )
     recorder = TurnRecorder(user_message=turn.prompt)
@@ -943,64 +936,6 @@ async def _run_voice_cascaded(root: Path) -> ScenarioOutput:
     )
 
 
-def _skill_learning_config() -> dict[str, Any]:
-    return {
-        "agents": {
-            "assistant": {
-                "display_name": "Assistant",
-                "role": "Answer questions about the team handbook.",
-                "tools": ["calculator"],
-                "skill_learning": {"enabled": True},
-            },
-        },
-        "memory": {"backend": "none"},
-        "models": {"default": _ANTHROPIC},
-        "timezone": "UTC",
-    }
-
-
-def _skill_review_turn(root: Path) -> AgentTurn:
-    authored = _skill_learning_config()
-    config, runtime_paths = _bound_config(root, authored)
-    _write_workspace_files(runtime_paths, "assistant")
-    prompt = "How do I file an expense report?"
-    return AgentTurn(
-        config=config,
-        runtime_paths=runtime_paths,
-        agent_name="assistant",
-        prompt=prompt,
-        input={
-            "config": authored,
-            "workspace_files": _WORKSPACE_FILES,
-            "turn": _turn_input(prompt),
-            "review_entry_point": "mindroom.skill_learning.reviewer.review_conversation",
-        },
-    )
-
-
-async def _run_skill_review_fork(root: Path) -> ScenarioOutput:
-    turn = _skill_review_turn(root)
-    capture = SkillReviewCapture()
-    identity = await _agent_turn(turn, skill_review_capture=capture)
-    assert capture.latest is not None
-    skills_root = agent_workspace_skills_root(
-        agent_workspace_root_path(turn.runtime_paths.storage_root, turn.agent_name),
-    )
-    review = review_conversation(
-        config=turn.config,
-        runtime_paths=turn.runtime_paths,
-        agent_name=turn.agent_name,
-        session_id=_SESSION_ID,
-        identity=identity,
-        skills_root=skills_root,
-        captured=capture.latest,
-        progress=ReviewProgress(),
-    )
-    # The review runner starts each review in a fresh context, apart from the response's turn state.
-    await asyncio.create_task(review, context=contextvars.Context())
-    return ScenarioOutput(turn.input)
-
-
 def _assistant_config(*, model: dict[str, Any] = _ANTHROPIC, **agent: object) -> dict[str, Any]:
     """Return a one-agent config without default tools, which keeps the scenario's requests small."""
     return {
@@ -1280,12 +1215,6 @@ SCENARIOS: dict[str, Scenario] = {
     "voice_call_cascaded": Scenario(
         "Cascaded voice call: the Live model's system prompt and one transcript answered by the call's reused agent.",
         _run_voice_cascaded,
-    ),
-    "skill_review_fork": Scenario(
-        "Skill review forking a response's final request: the response's request, then the review's request with "
-        "the same messages, the review prompt appended, and the agent's tools.",
-        _run_skill_review_fork,
-        turn=_skill_review_turn,
     ),
     **_structured_helper(
         "routing",
