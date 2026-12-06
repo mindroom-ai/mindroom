@@ -256,7 +256,7 @@ def _load_profile(workspace_root: Path, name: str) -> _PersonaProfile:
 
 
 def render_profile_listing(entries: Sequence[_PersonaProfile | _InvalidPersonaProfile]) -> str:
-    """Render profiles for the `run_subagent` description, bounded to 2,000 characters."""
+    """Render profiles for the `run_subagent` profile parameter, bounded to 2,000 characters."""
     # Each entry stays on one line, so a description or parse error cannot add entries of its own.
     lines = [
         " ".join(

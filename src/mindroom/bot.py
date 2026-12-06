@@ -2200,7 +2200,6 @@ class AgentBot:
                 await self._release("ingestion session", self._ingestion_session.close(), failures)
             if self.client is not None:
                 self._mark_deferred_stop_phase(DeferredStopPhase.MATRIX_CLIENT)
-                self.logger.warning("Client is not None in stop()")
                 await self._release("matrix client", self.client.close(), failures)
         finally:
             self._deferred_stop_phase = None
