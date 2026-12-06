@@ -1685,7 +1685,7 @@ async def test_agents_of_a_run_that_a_subagent_started_are_one_level_below_it(st
 
 
 @pytest.mark.asyncio
-async def test_name_that_is_an_agent_logs_that_it_only_labels(stack: WorkflowStack) -> None:
+async def test_name_that_is_an_agent_logs_that_it_does_not_select_an_agent(stack: WorkflowStack) -> None:
     """`name="watcher"` runs a copy of the owner under that label, and the run says how to pick an agent."""
     stack.child_script(answer("a"), answer("b"))
 
@@ -1693,7 +1693,8 @@ async def test_name_that_is_an_agent_logs_that_it_only_labels(stack: WorkflowSta
     await stack.result("@1", "agent", _PROMPT | {"name": "notes"}, {"name": "notes"})
 
     assert stack.store.log(stack.run_id) == [
-        'name="watcher" only labels the node. Use agent_name="watcher" to run that agent.',
+        'name="watcher" only labels or addresses the node; it does not select an agent. '
+        'Use agent_name="watcher" to run that agent.',
     ]
     assert (_node(stack).label, _node(stack, "@1").label) == ("watcher", "notes")
 

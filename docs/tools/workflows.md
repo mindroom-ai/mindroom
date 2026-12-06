@@ -186,7 +186,9 @@ agent(task, *, agent_name=None, title=None, name=None, model=None, system_prompt
 `agent(task)` runs a fresh copy of the run's agent with its tools and no memory of the conversation, so the task must hold everything the turn needs.
 Pass the task as the first argument or as `task=`.
 The turn runs as a [subagent](agent-orchestration.md) of the run's agent, with the same rules as `run_subagent`: its tools, hooks, approval rules, budgets, and the limit on nested subagents.
-Existing saved workflows can still use `prompt`, `agent`, `system`, and `mindroom_output_path`; switching to the canonical spellings preserves replay, but do not pass both spellings for an option.
+Existing saved workflows can still use `prompt`, `agent`, `system`, and `mindroom_output_path`; do not pass both spellings for an option.
+Switching to the canonical spellings preserves the `agent()` or `spawn()` node digest on resume.
+Editing a saved workflow file still changes its `run()` source digest; see [Saved Workflows](#saved-workflows).
 
 | Option | Meaning |
 |--------|---------|
@@ -220,7 +222,7 @@ A call made while that access cannot be answered yet, for example while the bot 
 A turn that fails raises `AgentError`, whose `kind` says how: `failed`, `cancelled`, `timeout`, `schema`, `refused`, `interrupted`, or `indeterminate`.
 A turn that may not start, for example because the model name is unknown or the agent may not reply to the requester, is `refused` with the sentence `run_subagent` gives.
 `tools`, `skills` or `knowledge` without `system_prompt` is refused with `tools, skills and knowledge narrow a copy only together with system_prompt=.`
-If `name="reviewer"` is a configured agent but `agent_name` is omitted, the run logs `name="reviewer" only labels the node. Use agent_name="reviewer" to run that agent.`
+If `name="reviewer"` is a configured agent but `agent_name` is omitted, the run logs `name="reviewer" only labels or addresses the node; it does not select an agent. Use agent_name="reviewer" to run that agent.`
 Stopping one agent from the Sub-agents panel fails only that call with kind `cancelled`; the run goes on.
 An agent that had started a tool call ends `indeterminate` instead, however its turn ended: it failed, it ran out of its `timeout`, or it was stopped, alone or with its run.
 No resume runs it again without `rerun`.

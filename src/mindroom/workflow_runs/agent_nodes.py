@@ -145,7 +145,10 @@ _SCHEMA_WITH_OUTPUT_PATH = "schema and output_path cannot be used together: retu
 _INTERRUPTED = "The agent was stopped before it started a tool call. A resume runs it again."
 _NO_ANSWER = "The agent's turn left no record of how it ended."
 _NODE_ENDED = "The call ended before its agent started."
-_NAME_LABELS = 'name="{name}" only labels the node. Use agent_name="{name}" to run that agent.'
+_NAME_LABELS = (
+    'name="{name}" only labels or addresses the node; it does not select an agent. '
+    'Use agent_name="{name}" to run that agent.'
+)
 _CORRECTION = "Your answer did not match the schema: {error}. Reply with only the corrected fenced json block."
 _NO_MATCH = "Agent '{name}' did not return JSON matching the schema after {turns} attempts. Last error: {error}."
 _CORRECTING = "The agent of this call is correcting its answer. Try again in a moment."

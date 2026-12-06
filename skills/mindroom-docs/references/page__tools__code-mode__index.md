@@ -155,7 +155,8 @@ Background scripts and durable workflows import the shared helpers they use expl
 | `agent()`, `spawn()`, `ask_user()`, `sleep()`, `sleep_until()`, `phase()`, `log()`, `now()`, `random()`, `send()`, `inbox()`, `state`, `run()` | No | No | Yes, see the [workflow helper reference](https://docs.mindroom.chat/tools/workflows/#what-the-script-can-call) |
 | Error classes | `ToolError`, `PartialFailure`, `WorkflowError` | Same | Same, plus `AgentError` for agent calls |
 
-Use `tool(toolkit, function, **arguments)` in all three modes or `tool("toolkit.function", **arguments)` in CLI Code Mode.
+Both `tool(toolkit, function, **arguments)` and `tool("toolkit.function", **arguments)` work in all three modes.
+A bare single-function toolkit name works only in CLI Code Mode.
 The `cached=` keyword controls durable replay; pass a literal tool parameter named `cached` in a third positional mapping, as in `tool(toolkit, function, {"cached": False})`.
 For inline tool errors, `ToolError.call_id` and `ToolError.status` identify the call and its execution status when known, not whether the result was delivered.
 `shell()` returns a command's final nonzero exit code without raising for that exit, but can raise `ToolError` if the shell call fails or does not report a final exit status.

@@ -1914,7 +1914,17 @@ async def test_workflow_help_teaches_the_sdk_and_lists_available_agents_models_a
             "random",
         )
     )
-    assert "workdir=None" in guide
+    assert all(
+        option in guide
+        for option in (
+            "timeout=3600",
+            "tail=2000",
+            "sandbox=True",
+            "mount_dir=",
+            "name labels the command",
+            "workdir=None",
+        )
+    )
     assert "[a-z0-9][a-z0-9_-]{0,63}" in guide
     assert "3-6 word" in guide
     assert "Models: haiku, opus (add an effort as in opus@high)." in guide

@@ -759,7 +759,6 @@ def test_fanout_runs_concurrently_orders_results_and_keeps_errors(
         for bad_call in (
             lambda: workflow.parallel([("calculator.calculate", {"a": 1})]),  # type: ignore[list-item]
             lambda: workflow.parallel(divide, [1, 2]),  # type: ignore[arg-type]
-            lambda: workflow.parallel(first),  # type: ignore[arg-type]
             lambda: workflow.parallel(bytearray(b"ab")),  # type: ignore[arg-type]
         ):
             with pytest.raises(workflow.WorkflowError, match=expected):

@@ -126,6 +126,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator, Mapping
     from pathlib import Path
 
+    from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.workers.protocol import ExecuteRequest
     from tests.workflow_helpers import WorkflowStack
 
@@ -1723,14 +1724,15 @@ async def test_non_matrix_and_detached_delegate_hides_and_refuses_minimal_while_
         "---\ndescription: minimal sandbox profile\nmode: minimal\ntools: [shell]\n---\nRun bash.\n",
     )
 
-    def offered_fn(identity: ToolExecutionIdentity | None) -> object:
+    def offered_fn(identity: ToolExecutionIdentity | None) -> ToolFunction:
         toolkit = DelegateTools("leader", paths, cfg, ws, identity, delegation_depth=0)
         return next(fn for fn in adapt_toolkit(toolkit, key="delegate").functions if fn.name == "run_subagent")
 
     # Sandbox minimal mode is available to Matrix callers even without regular minimal targets.
     matrix_fn = offered_fn(_identity("leader"))
-    assert {"minimal", "sandbox", "mount_dir", "mount_read_only"} <= set(matrix_fn.parameters["properties"])  # type: ignore[attr-defined]
-    assert "sandbox=true with minimal=true" in (matrix_fn.description or "")  # type: ignore[attr-defined]
+    matrix_properties = matrix_fn.parameters["properties"]
+    assert {"minimal", "sandbox", "mount_dir", "mount_read_only"} <= matrix_properties.keys()
+    assert "sandbox=true: Bash-only sandbox" in matrix_properties["minimal"]["description"]
 
     # Non-Matrix (OpenAI-compat) and identity-less DelegateTools hide minimal, while still advertising sandbox.
     openai_identity = replace(
@@ -1742,9 +1744,9 @@ async def test_non_matrix_and_detached_delegate_hides_and_refuses_minimal_while_
     )
     for caller_identity in (openai_identity, None):
         fn = offered_fn(caller_identity)
-        assert "minimal" not in fn.parameters["properties"]  # type: ignore[attr-defined]
-        assert "minimal=true" not in (fn.description or "")  # type: ignore[attr-defined]
-        assert {"sandbox", "mount_dir", "mount_read_only"} <= set(fn.parameters["properties"])  # type: ignore[attr-defined]
+        assert "minimal" not in fn.parameters["properties"]
+        assert "minimal=true" not in (fn.description or "")
+        assert {"sandbox", "mount_dir", "mount_read_only"} <= fn.parameters["properties"].keys()
 
     # Detached / OpenAI-compat execution refuses minimal=True and mode:minimal profiles BEFORE creating any child.
     helper_model = ScriptedModel([answer("standard sandbox ok")])
