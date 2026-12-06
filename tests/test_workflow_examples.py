@@ -1,10 +1,9 @@
-"""Run every numbered example workflow from the spec on LocalWorkflowStack with a scripted model."""
+"""Run every numbered example workflow on LocalWorkflowStack with a scripted model."""
 
 from __future__ import annotations
 
 import asyncio
 import json
-import re
 import socket
 import sys
 from contextlib import closing
@@ -39,7 +38,6 @@ if TYPE_CHECKING:
     from mindroom.llm.provider import ModelRequest, StreamEvent
 
 _EXAMPLES_DIR = Path("tests/workflow_examples")
-_SPEC_PATH = Path("docs/baspowers/specs/2026-11-19-agent-graphs-design.md")
 _ROOM = "!room:example.test"
 _THREAD = "$thread:example.test"
 _ALICE = "@alice:example.test"
@@ -293,8 +291,8 @@ _SCENARIOS: dict[str, Callable[[], _Scenario]] = {
 @pytest.mark.skipif(sys.platform != "linux", reason="Local workflow runs are Linux only.")
 @pytest.mark.parametrize("example", sorted(_EXAMPLES_DIR.glob("*.py")), ids=lambda p: p.stem)
 @pytest.mark.asyncio
-async def test_spec_example_runs(local_stack: LocalWorkflowStack, example: Path) -> None:
-    """Every numbered example script from the spec completes cleanly on LocalWorkflowStack."""
+async def test_workflow_example_runs(local_stack: LocalWorkflowStack, example: Path) -> None:
+    """Every numbered example script completes cleanly on LocalWorkflowStack."""
     args, handler, check = _SCENARIOS[example.stem]()
     local_stack.models["watcher"] = _RoutingModel(handler)
     ended = await _run_to_end(local_stack, example.read_text(encoding="utf-8"), args)
@@ -387,13 +385,6 @@ async def test_team_example_finishes_at_max_concurrent_one(local_stack: LocalWor
     check(ended.result)
 
 
-def test_examples_in_the_spec_and_in_tests_are_the_same_text() -> None:
-    """The numbered fenced Python blocks under `## Example workflows` in the spec match tests/workflow_examples/*.py."""
-    spec = _SPEC_PATH.read_text(encoding="utf-8")
-    section = spec.split("## Example workflows\n", 1)[1].split("\n## ", 1)[0]
-    numbered = section.split("\n### Agents that edit", 1)[0]
-    spec_blocks = re.findall(r"```python\n(.*?)```", numbered, re.DOTALL)
-    files = sorted(_EXAMPLES_DIR.glob("*.py"))
-    assert len(files) == len(spec_blocks) == 7
-    for path, expected in zip(files, spec_blocks, strict=True):
-        assert path.read_text(encoding="utf-8") == expected, f"{path} drifted from spec"
+def test_workflow_examples_match_the_scripted_scenarios() -> None:
+    """The runnable examples match the test cases, not the syntax in the historical design spec."""
+    assert {path.stem for path in _EXAMPLES_DIR.glob("*.py")} == _SCENARIOS.keys()

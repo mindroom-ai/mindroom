@@ -274,7 +274,7 @@ def test_agent_and_spawn_forward_explicit_nondedicated_sandbox_options(
 @pytest.mark.usefixtures("in_main")
 def test_agent_sends_an_empty_list_as_none_of_them(gateway: FakeWorkflowGateway, sdk: ModuleType) -> None:
     """`tools=[]` asks for a copy without tools: only an option that was not given is left out of the call."""
-    sdk.agent("Summarize", system="Only summarize.", tools=[], skills=[], knowledge=[], minimal=False)
+    sdk.agent("Summarize", system_prompt="Only summarize.", tools=[], skills=[], knowledge=[], minimal=False)
 
     assert gateway.nodes[0]["args"] == {
         "prompt": "Summarize",
@@ -297,67 +297,73 @@ def test_sdk_agent_raises_agent_error_with_kind(gateway: FakeWorkflowGateway, sd
 
 
 @pytest.mark.usefixtures("in_main")
-def test_agent_and_spawn_normalize_to_the_existing_replay_contract(
+def test_canonical_agent_and_spawn_options_preserve_the_wire_contract(
     gateway: FakeWorkflowGateway,
     sdk: ModuleType,
 ) -> None:
-    """Both spellings emit identical wire calls, and an agent's title is metadata only."""
-    legacy = {"agent": "coder", "system": "Be brief.", "mindroom_output_path": "answer.md"}
+    """Canonical names preserve the wire keys; a title and explicit defaults do not change replay digests."""
     canonical = {"agent_name": "coder", "system_prompt": "Be brief.", "output_path": "answer.md"}
-    omitted = {"dedicated_worker": False, "minimal": False}
-    sdk.agent(prompt="Say hi", name="be", **legacy)
-    sdk.agent(task="Say hi", name="be", title=" Backend API ", **canonical, **omitted)
+    sdk.agent("Say hi", name="be", **canonical)
+    sdk.agent(task="Say hi", name="be", title=" Backend API ", dedicated_worker=False, minimal=False, **canonical)
     sdk.agent("Say hi", title="Review")
-    sdk.spawn("editor", **legacy)
-    sdk.spawn(title="editor", sandbox=False, **canonical)
-    old_agent, new_agent, title_only, old_session, new_session = gateway.nodes
-    options = {"agent": "coder", "system": "Be brief.", "output_path": "answer.md"}
-    assert old_agent["args"] == new_agent["args"] == {"prompt": "Say hi", "name": "be", **options}
-    assert old_session["args"] == new_session["args"] == {"name": "editor", **options}
-    assert old_session["meta"] == new_session["meta"] == {"cached": True, "name": "editor"}
-    assert new_agent["meta"] == {**old_agent["meta"], "name": "be", "label": "Backend API"}
+    sdk.spawn("editor", **canonical)
+    sdk.spawn(name="editor", sandbox=False, **canonical)
+    agent_node, titled_agent, title_only, session, session_with_defaults = gateway.nodes
+    wire = {"agent": "coder", "system": "Be brief.", "output_path": "answer.md"}
+    assert agent_node["args"] == titled_agent["args"] == {"prompt": "Say hi", "name": "be", **wire}
+    assert session["args"] == session_with_defaults["args"] == {"name": "editor", **wire}
+    assert session["meta"] == session_with_defaults["meta"] == {"cached": True, "name": "editor"}
+    assert titled_agent["meta"] == {**agent_node["meta"], "name": "be", "label": "Backend API"}
     assert title_only["args"] == {"prompt": "Say hi"}
     assert title_only["meta"] == {"cached": True, "label": "Review"}
-    for old, new in ((old_agent, new_agent), (old_session, new_session)):
-        assert node_digest(old["kind"], old["args"]) == node_digest(new["kind"], new["args"])
+    for default, explicit in ((agent_node, titled_agent), (session, session_with_defaults)):
+        assert node_digest(default["kind"], default["args"]) == node_digest(explicit["kind"], explicit["args"])
 
 
 @pytest.mark.usefixtures("in_main")
-def test_agent_and_spawn_report_all_conflicts_and_typos_before_any_node(
+@pytest.mark.parametrize(
+    ("function", "option", "hint"),
+    [
+        ("agent", "prompt", "task"),
+        ("agent", "agent", "agent_name"),
+        ("agent", "system", "system_prompt"),
+        ("agent", "mindroom_output_path", "output_path"),
+        ("spawn", "agent", "agent_name"),
+        ("spawn", "system", "system_prompt"),
+        ("spawn", "mindroom_output_path", "output_path"),
+        ("spawn", "prompt", None),
+        ("spawn", "title", None),
+    ],
+)
+def test_agent_and_spawn_reject_legacy_options_before_any_node(
     gateway: FakeWorkflowGateway,
     sdk: ModuleType,
+    function: str,
+    option: str,
+    hint: str | None,
 ) -> None:
-    """Explicit None counts as supplying an alias, and unknown keys are reported with the conflicts."""
-    conflicts = {
-        "agent_name": None,
-        "agent": "coder",
-        "system_prompt": "x",
-        "system": "y",
-        "output_path": "x.md",
-        "mindroom_output_path": "y.md",
-    }
-    with pytest.raises(sdk.WorkflowError) as agent_error:
-        sdk.agent("Say hi", prompt="duplicate", timout=5, zzz=42, **conflicts)
-    with pytest.raises(sdk.WorkflowError) as spawn_error:
-        sdk.spawn("editor", title="duplicate", sytem_prompt="x", **conflicts)
-    for error in (agent_error, spawn_error):
-        assert "not both 'agent_name' and 'agent'" in str(error.value)
-        assert "not both 'system_prompt' and 'system'" in str(error.value)
-        assert "not both 'output_path' and 'mindroom_output_path'" in str(error.value)
-    assert "not both 'task' and 'prompt'" in str(agent_error.value)
-    assert "unknown option 'timout'. Did you mean timeout?" in str(agent_error.value)
-    assert "unknown option 'zzz'" in str(agent_error.value)
-    assert "pass only one session address: name or title" in str(spawn_error.value)
-    assert "unknown option 'sytem_prompt'. Did you mean system_prompt?" in str(spawn_error.value)
+    """Only suggest aliases whose canonical option exists on this function."""
+    with pytest.raises(sdk.WorkflowError) as error:
+        getattr(sdk, function)("example", **{option: "wrong"})
+    message = str(error.value)
+    assert message.startswith(f"{function}() has no option '{option}'.")
+    if hint is not None:
+        assert message.endswith(f"Did you mean {hint}?")
+    else:
+        assert "Did you mean task?" not in message
     assert gateway.nodes == []
 
 
-@pytest.mark.usefixtures("in_main")
-@pytest.mark.parametrize("kwargs", [{}, {"name": None}, {"title": None}])
-def test_spawn_requires_a_non_none_address(sdk: ModuleType, kwargs: dict[str, object]) -> None:
-    """An omitted or None address cannot create a session."""
-    with pytest.raises(sdk.WorkflowError, match="pass a session name or title"):
-        sdk.spawn(**kwargs)
+@pytest.mark.parametrize(("function", "required", "legacy"), [("agent", "task", "prompt"), ("spawn", "name", "title")])
+def test_legacy_options_cannot_supply_a_required_argument(
+    sdk: ModuleType,
+    function: str,
+    required: str,
+    legacy: str,
+) -> None:
+    """Providing only an old option does not satisfy the required Python argument."""
+    with pytest.raises(TypeError, match=rf"required positional argument: '{required}'"):
+        getattr(sdk, function)(**{legacy: "wrong"})
 
 
 @pytest.mark.usefixtures("in_main")
@@ -497,10 +503,10 @@ def test_call_from_a_raw_thread_says_to_use_foreach(gateway: FakeWorkflowGateway
 
 
 @pytest.mark.usefixtures("in_main")
-def test_missing_agent_task_is_reported_with_other_errors(sdk: ModuleType) -> None:
-    """Missing required options do not hide the rest of the repair hints."""
-    with pytest.raises(sdk.WorkflowError, match=r"pass the task .* unknown option 'timout'. Did you mean timeout\?"):
-        sdk.agent(timout=5)
+def test_agent_suggests_a_close_option_for_a_typo(sdk: ModuleType) -> None:
+    """An option that is not an alias can still get a correction."""
+    with pytest.raises(sdk.WorkflowError, match=r"agent\(\) has no option 'timout'\. Did you mean timeout\?"):
+        sdk.agent("Say hi", timout=5)
 
 
 @pytest.mark.usefixtures("in_main")

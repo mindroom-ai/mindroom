@@ -23,9 +23,8 @@ import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
-from enum import Enum, auto
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, Self, cast
+from typing import TYPE_CHECKING, Self, cast
 
 from mindroom.script_runs.launch_contract import ENTRY_ENV, RUN_ID_ENV
 from mindroom.script_runs.transport import (
@@ -82,7 +81,12 @@ _MAX_SERVER_FAULTS = 5
 _SUPERSEDED_EXIT_CODE = 3
 _ERROR_BYTES = 4096
 _SETTLED_STATES = frozenset({"completed", "failed", "cancelled", "indeterminate"})
-_AGENT_ALIASES = {"agent_name": "agent", "system_prompt": "system", "output_path": "mindroom_output_path"}
+_OPTION_ALIASES = {
+    "prompt": "task",
+    "agent": "agent_name",
+    "system": "system_prompt",
+    "mindroom_output_path": "output_path",
+}
 _MODULE_LEVEL_CALL = "Call agent() inside main(args). MindRoom calls main; remove your own call."
 _RAW_THREAD_CALL = (
     "Call agent() from main or inside foreach()/parallel(). "
@@ -356,55 +360,26 @@ def _failure(receipt: dict[str, object], error_type: type[WorkflowError]) -> Wor
     return error_type(message, kind=str(details.get("kind") or receipt["state"]))
 
 
-class _Missing(Enum):
-    VALUE = auto()
-
-
-def _normalize_agent_options(
-    function: Literal["agent", "spawn"],
-    values: dict[str, object],
-    unknown: dict[str, object],
-) -> dict[str, object]:
-    """Normalize public spellings to the original replay keys, reporting all bad options at once."""
-    aliases = {"task": "prompt", **_AGENT_ALIASES} if function == "agent" else _AGENT_ALIASES
-    errors: list[str] = []
-    allowed = sorted(values.keys() - {"unknown"})
-    for canonical, legacy in aliases.items():
-        value = values[canonical]
-        if legacy in unknown:
-            if value is not _Missing.VALUE:
-                errors.append(f"pass only {canonical!r}, not both {canonical!r} and {legacy!r}")
-            else:
-                value = unknown[legacy]
-        if canonical == "task" and value is _Missing.VALUE:
-            errors.append("pass the task (positional or task=)")
-        wire_key = canonical if canonical == "output_path" else legacy
-        values[wire_key] = None if value is _Missing.VALUE else value
-    if function == "spawn":
-        name, title = values["name"], values["title"]
-        if name is not _Missing.VALUE and title is not _Missing.VALUE:
-            errors.append("pass only one session address: name or title")
-        values["name"] = name if name is not _Missing.VALUE else title
-        if values["name"] is _Missing.VALUE or values["name"] is None:
-            errors.append("pass a session name or title")
-    for option in sorted(unknown.keys() - aliases.values()):
-        guesses = difflib.get_close_matches(option, allowed, n=1)
-        hint = f". Did you mean {guesses[0]}?" if guesses else ""
-        errors.append(f"unknown option {option!r}{hint}")
-    if errors:
-        msg = f"{function}(): " + "; ".join(errors)
+def _check_options(function: str, given: Iterable[str], allowed: frozenset[str]) -> None:
+    """Refuse an option *function* does not take, naming the one the caller most likely meant."""
+    for option in given:
+        if option in allowed:
+            continue
+        alias = _OPTION_ALIASES.get(option)
+        guesses = [alias] if alias in allowed else difflib.get_close_matches(option, sorted(allowed), n=1)
+        hint = f" Did you mean {guesses[0]}?" if guesses else ""
+        msg = f"{function}() has no option '{option}'.{hint}"
         raise WorkflowError(msg)
-    return values
 
 
 def agent(
-    task: str | _Missing = _Missing.VALUE,
+    task: str,
     *,
-    agent_name: str | None | _Missing = _Missing.VALUE,
+    agent_name: str | None = None,
     title: str | None = None,
     name: str | None = None,
     model: str | None = None,
-    system_prompt: str | None | _Missing = _Missing.VALUE,
+    system_prompt: str | None = None,
     schema: object = None,
     tools: list[str] | None = None,
     skills: list[str] | None = None,
@@ -412,7 +387,7 @@ def agent(
     profile: str | None = None,
     minimal: bool = False,
     timeout: float | None = None,
-    output_path: str | None | _Missing = _Missing.VALUE,
+    output_path: str | None = None,
     dedicated_worker: bool | None = None,
     resource_profile: str | None = None,
     sandbox: bool | None = None,
@@ -433,9 +408,9 @@ def agent(
     `dedicated_worker`, `resource_profile`, `sandbox`, `mount_dir`, and `mount_read_only` match run_subagent.
     Raises AgentError when the turn fails, is cancelled, is denied, or times out after `timeout` seconds.
     """
-    values = _normalize_agent_options("agent", locals(), unknown)
+    _check_options("agent", unknown, _AGENT_OPTIONS)
     lane = _current_lane("agent")
-    call = {"prompt": str(values["prompt"]), **_agent_options(values, named=True)}
+    call = {"prompt": str(task), **_agent_options(locals(), named=True)}
     label = (_clean_label(str(title)) if title is not None else None) or (lane.branch_label if name is None else None)
     if schema is None:
         return str(_call("agent", call, label=label, name=name, timeout=timeout))
@@ -443,9 +418,9 @@ def agent(
 
 
 _SHARED_OPTIONS = (
-    "agent",
+    "agent_name",
     "model",
-    "system",
+    "system_prompt",
     "tools",
     "skills",
     "knowledge",
@@ -458,6 +433,10 @@ _SHARED_OPTIONS = (
     "mount_dir",
     "mount_read_only",
 )
+
+_SPAWN_OPTIONS = frozenset((*_SHARED_OPTIONS, "name"))
+_AGENT_OPTIONS = _SPAWN_OPTIONS | {"task", "title", "schema", "timeout"}
+_WIRE_OPTION_NAMES = {"agent_name": "agent", "system_prompt": "system"}
 
 
 def _agent_options(
@@ -485,7 +464,7 @@ def _agent_options(
     for key in keys:
         value = values[key]
         if value is not None and (value is not False or keep_false.get(key, True)):
-            out[key] = value
+            out[_WIRE_OPTION_NAMES.get(key, key)] = value
     return out
 
 
@@ -508,18 +487,17 @@ class Session:
 
 
 def spawn(
-    name: str | None | _Missing = _Missing.VALUE,
+    name: str,
     *,
-    title: str | None | _Missing = _Missing.VALUE,
-    agent_name: str | None | _Missing = _Missing.VALUE,
+    agent_name: str | None = None,
     model: str | None = None,
-    system_prompt: str | None | _Missing = _Missing.VALUE,
+    system_prompt: str | None = None,
     tools: list[str] | None = None,
     skills: list[str] | None = None,
     knowledge: list[str] | None = None,
     profile: str | None = None,
     minimal: bool = False,
-    output_path: str | None | _Missing = _Missing.VALUE,
+    output_path: str | None = None,
     dedicated_worker: bool | None = None,
     resource_profile: str | None = None,
     sandbox: bool | None = None,
@@ -529,13 +507,13 @@ def spawn(
 ) -> Session:
     """Create a session that remembers its conversation across `ask()` turns.
 
-    Supply either `name` (positional or keyword) or `title` as the session's peer address and label.
-    Other options match `agent()`, except `task`, `schema` and `timeout`, which belong to individual turns.
+    `name` is the session's peer address and label. The agent, persona, output and worker options
+    match `agent()`; supply the message, schema and timeout to individual `ask()` turns.
     """
-    values = _normalize_agent_options("spawn", locals(), unknown)
+    _check_options("spawn", unknown, _SPAWN_OPTIONS)
     _current_lane("spawn")
-    given = _agent_options(values)
-    label, key = str(values["name"]), _next_key()
+    given = _agent_options(locals())
+    label, key = str(name), _next_key()
     _call("session", {"name": label, **given}, key=key, name=label)
     return Session(key, label)
 

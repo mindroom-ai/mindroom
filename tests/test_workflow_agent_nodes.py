@@ -1384,7 +1384,7 @@ async def test_narrowed_copy_is_offered_the_tools_its_call_lists_and_no_other(
     tools: list[str],
     offered: list[str],
 ) -> None:
-    """`tools=[...]` with `system=` narrows the copy, and an empty list leaves it no tool at all."""
+    """`tools=[...]` with `system_prompt=` narrows the copy, and an empty list leaves it no tool at all."""
     model = stack.child_script(answer("done"))
 
     await stack.result("@0", "agent", _PROMPT | {"system": "Only summarize.", "tools": tools})
@@ -1441,7 +1441,7 @@ async def test_another_agent_runs_as_configured_when_the_run_may_run_it(
     monkeypatch: pytest.MonkeyPatch,
     target: str,
 ) -> None:
-    """`agent=` runs an agent the owner may delegate to, or one whose bot is in the run's room, with its own tools."""
+    """`agent_name=` runs an agent the owner may delegate to, or one whose bot is in the run's room, with its own tools."""
     names = ("helper", "roommate")
     with workflow_stack(tmp_path, extra_tools=("workflow",), other_agents=names, delegate_to=("helper",)) as stack:
         stack.bot_rooms = {"roommate": (stack.context.room_id,)}
