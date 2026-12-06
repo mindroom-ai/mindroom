@@ -306,10 +306,27 @@ class RoomReadHistoryWindow:
         root = next((message for message in messages if message.event_id == thread_id), None)
         if root is None:
             return False
-        reference = thread_fork_reference(root.content)
+        content = root.content if root.edited_timestamp is None else await self._original_root_content(thread_id)
+        if content is None:
+            return False
+        reference = thread_fork_reference(content)
         if reference is not None and reference.resolved_room_id(self._room_id) == self._room_id:
             return await self._allows_summary(reference.thread_id, seen=seen | {thread_id})
         return True
+
+    async def _original_root_content(self, thread_id: str) -> dict[str, Any] | None:
+        """An edit can omit the fork marker; only readable original content can prove it was absent."""
+        try:
+            response = await self._context.client.room_get_event(self._room_id, thread_id)
+        except Exception:
+            return None
+        if not isinstance(response, nio.RoomGetEventResponse) or isinstance(response.event, nio.RedactedEvent):
+            return None
+        source = response.event.source
+        if not isinstance(source, dict) or source.get("type") != "m.room.message":
+            return None
+        content = source.get("content")
+        return content if isinstance(content, dict) and content else None
 
     async def allows_message(
         self,

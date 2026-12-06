@@ -1042,22 +1042,24 @@ async def test_cursorless_ranked_search_widens_full_pages_with_hidden_hits(
 
 
 @pytest.mark.parametrize(
-    ("roots", "allowed"),
+    ("roots", "allowed", "edited"),
     [
-        ([("$parent", 20, None), ("$fork", 45, "$parent")], False),
-        ([("$parent", 35, None), ("$fork", 45, "$parent")], True),
-        ([("$parent", 20, None), ("$child", 40, "$parent"), ("$fork", 45, "$child")], False),
-        ([("$fork", 45, "$fork")], False),
+        ([("$parent", 20, None), ("$fork", 45, "$parent")], False, False),
+        ([("$parent", 20, None), ("$fork", 45, "$parent")], False, True),
+        ([("$parent", 35, None), ("$fork", 45, "$parent")], True, False),
+        ([("$parent", 20, None), ("$child", 40, "$parent"), ("$fork", 45, "$child")], False, False),
+        ([("$fork", 45, "$fork")], False, False),
     ],
-    ids=["hidden-parent", "visible-parent", "hidden-grandparent", "cycle"],
+    ids=["hidden-parent", "edited-fork", "visible-parent", "hidden-grandparent", "cycle"],
 )
 async def test_fork_summary_requires_readable_same_room_ancestry(
     roots: list[tuple[str, int, str | None]],
     *,
     allowed: bool,
+    edited: bool,
 ) -> None:
     """A fork can contain only post-join messages yet inherit its title from hidden history."""
-    ctx = _make_context(room_id=f"!fork-{roots[0][1]}-{len(roots)}:localhost", threads={"$fork": "$fork"})
+    ctx = _make_context(room_id=f"!fork-{roots[0][1]}-{len(roots)}-{edited}:localhost", threads={"$fork": "$fork"})
     client = ctx.client
     client.access_token = "testing"  # noqa: S105
     client.room_get_state.return_value = nio.RoomGetStateResponse(
@@ -1083,6 +1085,13 @@ async def test_fork_summary_requires_readable_same_room_ancestry(
         events[root] = _raw_event(event_id=root, room_id=ctx.room_id, origin_server_ts=timestamp, content=content)
         messages = [make_visible_message(event_id=root, timestamp=timestamp, content=content)]
         if root == "$fork":
+            if edited:
+                messages[0].apply_edit(
+                    body="Edited fork",
+                    timestamp=58,
+                    latest_event_id="$root-edit",
+                    content={"msgtype": "m.text", "body": "Edited fork"},
+                )
             messages.extend([make_visible_message(event_id="$reply", timestamp=50, body="New reply"), notice])
         serve_conversation_reader(ctx.conversation_reader, messages, room_id=ctx.room_id, thread_id=root)
         pages[root] = ctx.conversation_reader.read_strict.return_value
@@ -1114,7 +1123,10 @@ async def test_fork_summary_requires_readable_same_room_ancestry(
 
 async def test_thread_targets_do_not_resolve_hidden_replies() -> None:
     """Hidden and missing replies cannot disclose a root; visible replies in an old thread still work."""
-    ctx = _make_context(room_id="!reply-visibility:localhost", threads={"$old_root": "$old_root"})
+    ctx = _make_context(
+        room_id="!reply-visibility:localhost",
+        threads=dict.fromkeys(("$old_root", "$pre_join_reply", "$post_join_plain"), "$old_root"),
+    )
     client = ctx.client
     client.room_get_state.return_value = nio.RoomGetStateResponse(
         [_CREATE, _visibility("joined"), _member(_USER, 30)],
@@ -1132,6 +1144,23 @@ async def test_thread_targets_do_not_resolve_hidden_replies() -> None:
         )
         for event_id, timestamp in timestamps.items()
     }
+    derived_relations = {
+        "$post_join_edit": {"rel_type": "m.replace", "event_id": "$pre_join_reply"},
+        "$post_join_plain": {"m.in_reply_to": {"event_id": "$pre_join_reply"}},
+        "$post_join_nested": {"m.in_reply_to": {"event_id": "$post_join_plain"}},
+    }
+    for event_id, relates_to in derived_relations.items():
+        content = {"msgtype": "m.text", "body": "Related message"}
+        events[event_id] = _raw_event(
+            event_id=event_id,
+            room_id=ctx.room_id,
+            origin_server_ts=50,
+            content={
+                **content,
+                "m.relates_to": relates_to,
+                **({"m.new_content": content} if event_id == "$post_join_edit" else {}),
+            },
+        )
     client.room_get_event.side_effect = lambda _, event_id: (
         nio.RoomGetEventResponse.from_dict(events[event_id])
         if event_id in events
@@ -1154,6 +1183,7 @@ async def test_thread_targets_do_not_resolve_hidden_replies() -> None:
             ("$missing", "$missing", []),
             ("$old_root", "$old_root", ["$post_join_reply"]),
             ("$post_join_reply", "$old_root", ["$post_join_reply"]),
+            *((event_id, event_id, []) for event_id in derived_relations),
         ):
             read = json.loads(await messages.matrix_message("read", thread_id=event_id))
             assert read["status"] == "ok", read
@@ -1166,6 +1196,10 @@ async def test_thread_targets_do_not_resolve_hidden_replies() -> None:
             assert hidden["thread_id"] == "$pre_join_reply"
             assert missing["status"] == "error"
             assert {**hidden, "thread_id": "$missing"} == missing
+            if action == "list":
+                for event_id in derived_relations:
+                    hidden_hop = json.loads(await tags.thread_tags("list", tag="topic", thread_id=event_id))
+                    assert hidden_hop == {**missing, "thread_id": event_id}
 
         hidden = json.loads(await summaries.set_thread_summary("New title", thread_id="$pre_join_reply"))
         missing = json.loads(await summaries.set_thread_summary("New title", thread_id="$missing"))
@@ -1216,3 +1250,28 @@ async def test_redaction_dry_run_cannot_distinguish_hidden_from_missing_targets(
             assert result["target_event_id"] == event_id
             assert {**result, "target_event_id": "$missing"} == missing
     client.room_redact.assert_not_awaited()
+
+
+@pytest.mark.parametrize("edited", [False, True])
+async def test_summary_requires_the_original_content_of_an_edited_root(*, edited: bool) -> None:
+    """An unreadable original cannot prove a title's ancestry; unedited roots need no point read."""
+    ctx = _make_context()
+    ctx.client.room_get_event.return_value = nio.RoomGetEventError("Missing", status_code="M_NOT_FOUND")
+    window = await read_room_history_window(ctx, ctx.room_id, state_events=[_visibility("joined"), _member(_USER, 30)])
+    root = replace(make_visible_message(event_id="$root", timestamp=40), edited_timestamp=45 if edited else None)
+
+    assert await window.allows_thread("$root", [root]) is (not edited)
+    if edited:
+        ctx.client.room_get_event.assert_awaited_once_with(ctx.room_id, "$root")
+    else:
+        ctx.client.room_get_event.assert_not_awaited()
+
+
+async def test_explicit_message_read_reuses_history_window() -> None:
+    """Normalization and the subsequent read use the same room-state snapshot."""
+    ctx = _make_context(room_id="!single-history-snapshot:localhost")
+    with tool_runtime_context(ctx):
+        result = json.loads(await MatrixMessageTools().matrix_message("read", thread_id="$root"))
+
+    assert result["status"] == "ok", result
+    ctx.client.room_get_state.assert_awaited_once_with(ctx.room_id)

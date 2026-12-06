@@ -36,6 +36,7 @@ def projected_thread_membership_access(
     reader: ConversationReader,
     relations: RelationLookup,
     *,
+    lookup_thread_id: Callable[[str, str], Awaitable[str | None]] | None = None,
     fetch_event_info: Callable[[str, str], Awaitable[EventInfo | None]] | None = None,
 ) -> ThreadMembershipAccess:
     """Build membership access whose root proofs read the candidate's thread strictly.
@@ -48,7 +49,7 @@ def projected_thread_membership_access(
     of those is an unavailable proof, never "no thread".
     """
     return thread_messages_thread_membership_access(
-        lookup_thread_id=relations.strict_thread_id,
+        lookup_thread_id=lookup_thread_id or relations.strict_thread_id,
         fetch_event_info=fetch_event_info or relations.event_info,
         fetch_thread_messages=lambda room_id, thread_id: _thread_history_for_root_proof(reader, room_id, thread_id),
         absence_needs_full_history=True,
@@ -95,7 +96,7 @@ async def _degradable_event_info(
         return await relations.event_info(room_id, event_id)
     except Exception:
         logger.warning(
-            "Failed to resolve an event's relations for thread normalization; falling back to local state",
+            "Failed to resolve an event's relations for thread normalization",
             room_id=room_id,
             event_id=event_id,
             exc_info=True,
@@ -110,17 +111,27 @@ async def resolve_thread_root_event_id(
     event_id: str,
     *,
     allow_standalone_root: bool = False,
+    allows_event: Callable[[str], Awaitable[bool]] | None = None,
 ) -> str | None:
     """Resolve one event ID into a canonical thread root when thread membership can prove one."""
     normalized_event_id = event_id.strip()
     if not normalized_event_id:
         return None
 
-    event_info = await _degradable_event_info(relations, room_id, normalized_event_id)
+    async def fetch_event_info(lookup_room_id: str, lookup_event_id: str) -> EventInfo | None:
+        if allows_event is not None and not await allows_event(lookup_event_id):
+            return None
+        return await _degradable_event_info(relations, lookup_room_id, lookup_event_id)
+
+    async def lookup_thread_id(lookup_room_id: str, lookup_event_id: str) -> str | None:
+        # A journal entry for a visible reply may already have skipped one or more hidden ancestors.
+        return None if allows_event is not None else await relations.strict_thread_id(lookup_room_id, lookup_event_id)
+
+    event_info = await fetch_event_info(room_id, normalized_event_id)
     if event_info is None:
         # Local state only. The homeserver was just asked for this exact
         # event and could not answer; asking it again resolves nothing.
-        return await relations.admitted_thread_id(room_id, normalized_event_id)
+        return None if allows_event is not None else await relations.admitted_thread_id(room_id, normalized_event_id)
     if allow_standalone_root and event_info.can_be_thread_root and event_info.event_type == "m.room.message":
         return normalized_event_id
 
@@ -131,11 +142,8 @@ async def resolve_thread_root_event_id(
         access=projected_thread_membership_access(
             reader,
             relations,
-            fetch_event_info=lambda lookup_room_id, lookup_event_id: _degradable_event_info(
-                relations,
-                lookup_room_id,
-                lookup_event_id,
-            ),
+            lookup_thread_id=lookup_thread_id,
+            fetch_event_info=fetch_event_info,
         ),
     )
     return resolution.thread_id

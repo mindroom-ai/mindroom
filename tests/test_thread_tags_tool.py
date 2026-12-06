@@ -182,6 +182,7 @@ async def test_tag_thread_defaults_to_context_thread_id(repeat_room_id: bool) ->
         context.room_id,
         "$ctx-thread:localhost",
         allow_standalone_root=True,
+        allows_event=None,
     )
     mock_set.assert_awaited_once_with(
         context.client,
@@ -253,6 +254,7 @@ async def test_tag_thread_explicit_thread_id_overrides_same_room_context() -> No
         context.room_id,
         "$explicit-event:localhost",
         allow_standalone_root=True,
+        allows_event=None,
     )
     mock_set.assert_awaited_once_with(
         context.client,
@@ -296,6 +298,7 @@ async def test_untag_thread_defaults_to_context_thread_id(repeat_room_id: bool) 
         context.room_id,
         "$ctx-thread:localhost",
         allow_standalone_root=True,
+        allows_event=None,
     )
     mock_remove.assert_awaited_once_with(
         context.client,
@@ -395,6 +398,7 @@ async def test_untag_thread_explicit_thread_id_overrides_same_room_context() -> 
         context.room_id,
         "$explicit-event:localhost",
         allow_standalone_root=True,
+        allows_event=None,
     )
     mock_remove.assert_awaited_once_with(
         context.client,
@@ -438,6 +442,7 @@ async def test_list_thread_tags_defaults_to_context_thread_id() -> None:
         context.room_id,
         "$ctx-thread:localhost",
         allow_standalone_root=True,
+        allows_event=None,
     )
     mock_list.assert_awaited_once_with(
         context.client,
@@ -484,6 +489,7 @@ async def test_list_thread_tags_explicit_thread_id_overrides_same_room_context()
         context.room_id,
         "$explicit-event:localhost",
         allow_standalone_root=True,
+        allows_event=None,
     )
     mock_list.assert_awaited_once_with(
         context.client,
@@ -614,6 +620,7 @@ async def test_tag_thread_normalizes_explicit_thread_id_before_write() -> None:
         context.room_id,
         "$reply-event:localhost",
         allow_standalone_root=True,
+        allows_event=None,
     )
     mock_set.assert_awaited_once_with(
         context.client,

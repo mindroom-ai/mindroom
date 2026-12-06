@@ -260,19 +260,19 @@ async def resolve_canonical_tool_thread_target(
             error="thread_id is required when no active thread context is available for the target room.",
         )
 
-    canonical_thread_id = None
-    if allows_event is None or await allows_event(requested_thread_id):
-        try:
-            canonical_thread_id = await resolve_thread_root_event_id(
-                context.conversation_reader,
-                context.relations,
-                room_id,
-                requested_thread_id,
-                allow_standalone_root=allow_standalone_root,
-            )
-        except Exception:
-            if not fail_closed_on_normalization_error:
-                raise
+    try:
+        canonical_thread_id = await resolve_thread_root_event_id(
+            context.conversation_reader,
+            context.relations,
+            room_id,
+            requested_thread_id,
+            allow_standalone_root=allow_standalone_root,
+            allows_event=allows_event,
+        )
+    except Exception:
+        if not fail_closed_on_normalization_error:
+            raise
+        canonical_thread_id = None
     if canonical_thread_id is None:
         return _CanonicalToolThreadTarget(
             requested_thread_id=requested_thread_id,
