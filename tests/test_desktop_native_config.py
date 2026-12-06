@@ -19,6 +19,7 @@ import pytest
 from mindroom.desktop.command_journal import controller_journal_key
 from mindroom.desktop.native_config import (
     NativeBrowserConfig,
+    NativeCaptureConfig,
     NativeConfigError,
     NativeControllerEntry,
     NativeDesktopConfig,
@@ -98,6 +99,51 @@ def test_old_config_loads_disabled_local_access_and_saves_complete_extended_payl
 def test_native_config_rejects_reserved_bundle_ids(app_id: str) -> None:
     with pytest.raises(NativeConfigError, match="control MindRoom itself"):
         NativeDesktopConfig.from_payload(_payload(allowed_app_ids=["com.example.Editor", app_id]))
+
+
+@pytest.mark.parametrize(
+    ("app_ids", "message"),
+    [
+        (("chat.mindroom.control-hud",), "control MindRoom itself"),
+        (("CHAT.MINDROOM.CONTROL-HUD",), "control MindRoom itself"),
+        (("",), "non-empty text"),
+        (("com.example.Editor", "com.example.Editor"), "must not contain duplicates"),
+    ],
+)
+def test_native_config_constructor_validates_allowed_apps(app_ids: tuple[str, ...], message: str) -> None:
+    with pytest.raises(NativeConfigError, match=message) as caught:
+        NativeDesktopConfig(
+            revision=0,
+            enabled=False,
+            allowed_app_ids=app_ids,
+            capture=NativeCaptureConfig(),
+            browser=NativeBrowserConfig(),
+        )
+    assert caught.value.code == "invalid_request"
+
+
+def test_native_config_replace_rejects_reserved_bundle_ids() -> None:
+    config = NativeDesktopConfig.from_payload(_payload())
+    with pytest.raises(NativeConfigError, match="control MindRoom itself") as caught:
+        replace(config, allowed_app_ids=("CHAT.MINDROOM.CONTROL-HUD",))
+    assert caught.value.code == "invalid_request"
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_save_rejects_reserved_bundle_ids_without_writing(tmp_path: Path, existing: bool) -> None:
+    path = native_config_path(tmp_path)
+    config = NativeDesktopConfig.from_payload(_payload())
+    if existing:
+        config = save_native_config(path, config, expected_revision=0)
+    before = path.read_bytes() if existing else None
+
+    # Simulate an invalid config that bypassed the frozen dataclass initializer.
+    object.__setattr__(config, "allowed_app_ids", ("CHAT.MINDROOM.CONTROL-HUD",))
+    with pytest.raises(NativeConfigError, match="control MindRoom itself") as caught:
+        save_native_config(path, config, expected_revision=config.revision)
+    assert caught.value.code == "invalid_request"
+    assert path.parent.exists() is existing
+    assert (path.read_bytes() if path.exists() else None) == before
 
 
 def test_saved_config_that_allows_mindroom_itself_loads_and_saves_without_it(tmp_path: Path) -> None:
