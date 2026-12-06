@@ -46,6 +46,7 @@ from mindroom.desktop.native_messaging_framing import (
     _MAX_CONCURRENT_CHUNK_STREAMS,
     MAX_FRAME_BYTES,
     MINDROOM_BROWSER_EXTENSION_ID,
+    MINDROOM_CHROME_WEB_STORE_URL,
     NATIVE_MESSAGING_HOST_NAME,
     ChunkReassembler,
     _allowed_browser_extension_ids,
@@ -233,6 +234,8 @@ def test_store_and_unpacked_origins(monkeypatch: pytest.MonkeyPatch, capsys: pyt
     """The installer and shim agree on both IDs, and the shim still accepts exactly one origin."""
     store_id = native_messaging_framing._MINDROOM_CHROME_WEB_STORE_EXTENSION_ID
     assert store_id == "fhemaejefdfpeohidegklmbpbnbbinij"
+    store_url = f"https://chromewebstore.google.com/detail/mindroom-browser-control/{store_id}"
+    assert store_url == MINDROOM_CHROME_WEB_STORE_URL
     monkeypatch.setattr(native_entry, "run_native_messaging_shim", lambda: 0)
     assert _allowed_browser_extension_ids() == (store_id, MINDROOM_BROWSER_EXTENSION_ID)
     unpacked_origin = f"chrome-extension://{MINDROOM_BROWSER_EXTENSION_ID}/"
@@ -949,6 +952,7 @@ def test_installer_atomic_sync_manifests_and_cli_command(tmp_path: Path, monkeyp
     cli_result = CliRunner().invoke(desktop_app, ["install-browser-extension"])
     assert cli_result.exit_code == 0, cli_result.output
     assert MINDROOM_BROWSER_EXTENSION_ID in cli_result.output
+    assert f"Chrome Web Store: {MINDROOM_CHROME_WEB_STORE_URL}" in cli_result.output.splitlines()
     assert "Chromium" in cli_result.output
     assert "Vivaldi" in cli_result.output
     assert "Chrome Dev" in cli_result.output

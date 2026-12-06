@@ -11992,11 +11992,12 @@ See [Local Approval](#local-approval) for what each choice covers.
 The `browser` tool's desktop target uses **MindRoom Browser Control** to work in your signed-in Chromium profile.
 The extension connects to the MindRoom Desktop bridge on the same computer using Native Messaging.
 
-1. **Set up the local host and extension files.** In MindRoom Chat for macOS, open **Settings → This Mac → Browser Control**, turn on **Allow desktop browser control**, and select **Browser extension** mode.
-   The app prepares the local host and extension files. Use **Copy Path** to get the extension folder path.
-   From a terminal, run `mindroom desktop install-browser-extension` to sync the extension folder, print its path, and register the host for detected browsers.
-2. **Load the extension in the profile you want to use.** Open the browser's extensions page (for example, `chrome://extensions` or `brave://extensions`), turn on **Developer mode**, click **Load unpacked**, and select the synced folder.
-   Once the Chrome Web Store listing is available, you can install from the store instead if your version of MindRoom Desktop supports the listing. You still need the local host.
+1. **Set up the local host.** In MindRoom Chat for macOS, open **Settings → This Mac → Browser Control**, turn on **Allow desktop browser control**, and select **Browser extension** mode.
+   The app registers the local Native Messaging host and syncs the unpacked extension folder.
+   From a terminal, run `mindroom desktop install-browser-extension` to register the host for detected browsers and sync the local extension folder.
+2. **Install the extension in the profile you want to use.** Install [MindRoom Browser Control](https://chromewebstore.google.com/detail/mindroom-browser-control/fhemaejefdfpeohidegklmbpbnbbinij) from the Chrome Web Store (or click **Install from Chrome Web Store** in MindRoom Chat).
+   For a manual unpacked install, find the synced folder using **Open Extension Folder** or **Copy Path** in MindRoom Chat (under **Manual / developer install (unpacked)** if shown, otherwise directly in the extension card), or use the directory printed by `mindroom desktop install-browser-extension`.
+   Open the browser's extensions page (`chrome://extensions` or `brave://extensions`), turn on **Developer mode**, click **Load unpacked**, and select that folder.
    Enable **Allow access to file URLs** on the extension's details page only if you want agents to access `file://` pages or upload local files through the browser.
 3. **Start the bridge.** Start computer access in the macOS app, or run `mindroom desktop run --browser-extension` from a terminal.
    The flag sets `browser.enabled` to `true` for that run; it does not switch a saved `profile` or `cdp` mode to `extension`.
