@@ -14,6 +14,8 @@ from mindroom.native_compaction import checkpoint_items, native_replay
 from mindroom.token_counting.counts import count
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from mindroom.history.request_size import RequestSize
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelProvider, ModelRequest
@@ -45,6 +47,7 @@ class ContextMeterTelemetry:
     cost_usd: float | None = None
     cost_partial: bool = False
     subagents_usd: float | None = None
+    subagents_partial: bool = False
     compact_context_hint: CompactContextHint = "none"
     staged_input: bool = False
 
@@ -58,38 +61,60 @@ def context_gauge(
     fold_trigger: int | None,
     limit: int | None,
     session: ConversationSession | None,
-    telemetry: ContextMeterTelemetry | None = None,
+    telemetry: ContextMeterTelemetry | Callable[[], ContextMeterTelemetry] | None = None,
+    staged_input: bool = False,
 ) -> Message | None:
     """Return an append-only notice on a new threshold or after three more answers, if it fits."""
-    telemetry = telemetry or ContextMeterTelemetry()
-    if not _can_append(request, model, staged_input=telemetry.staged_input):
+    if isinstance(telemetry, ContextMeterTelemetry):
+        staged_input |= telemetry.staged_input
+    if not _can_append(request, model, staged_input=staged_input):
         return None
     answers, seen, boundary = _meter_history(request, model)
     tier = _threshold(request_size, warn_trigger)
     if tier is not None and tier not in seen:
         seen.update(_stored_tiers(session, boundary))
     new_tier = tier if tier not in seen else None
-    if new_tier is None and (telemetry.step == 1 or answers < PERIODIC_ANSWER_INTERVAL):
+    if new_tier is None and answers < PERIODIC_ANSWER_INTERVAL:
+        return None
+    ceiling = _append_ceiling(request, model, fold_trigger if fold_trigger is not None else limit)
+    if ceiling is not None and request_size.tokens >= ceiling:
+        return None
+    if telemetry is None or isinstance(telemetry, ContextMeterTelemetry):
+        snapshot = telemetry or ContextMeterTelemetry()
+    else:
+        snapshot = telemetry()
+    if snapshot.staged_input or (new_tier is None and snapshot.step == 1):
         return None
 
     parts = (
         _context_part(request_size, warn_trigger, limit, new_tier),
         _cache_part(request_size),
-        _step_part(telemetry),
-        _elapsed_part(telemetry.elapsed_seconds),
-        _spend_part(telemetry),
+        _step_part(snapshot),
+        _elapsed_part(snapshot.elapsed_seconds),
+        _spend_part(snapshot),
     )
     text = "[meter] " + " | ".join(filter(None, parts))
     if new_tier is not None:
-        text += "\n" + _threshold_hint(new_tier, telemetry.compact_context_hint)
+        text += "\n" + _threshold_hint(new_tier, snapshot.compact_context_hint)
     notice = runtime_enrichment_message(key=_GAUGE_KEY, text=text, event="notice")
-    ceiling = fold_trigger if fold_trigger is not None else limit
     if (
         ceiling is not None
         and request_size.tokens + count(model.token_counter, notice.get_content_string(), upper_bound=True) > ceiling
     ):
         return None
     return notice
+
+
+def _append_ceiling(request: ModelRequest, model: ModelProvider, ceiling: int | None) -> int | None:
+    native = request.native_compaction
+    # A notice must not itself trip server-side compaction. Portable thresholds are advisory.
+    if (
+        native is not None
+        and native.threshold is not None
+        and not model.capabilities.native_compaction_client_triggered
+    ):
+        return min(ceiling, native.threshold) if ceiling is not None else native.threshold
+    return ceiling
 
 
 def should_emit_periodic_meter(request: ModelRequest, model: ModelProvider, *, staged_input: bool = False) -> bool:
@@ -238,10 +263,11 @@ def _format_usd(value: float) -> str:
 
 def _spend_part(telemetry: ContextMeterTelemetry) -> str:
     sub = telemetry.subagents_usd or 0.0
+    sub_label = _format_usd(sub) + ("+" if telemetry.subagents_partial else "") if sub > 0 else ""
     if telemetry.cost_usd is None:
-        return f"{_format_usd(sub)} sub" if sub > 0 else ""
+        return f"{sub_label} sub" if sub_label else ""
     own = _format_usd(telemetry.cost_usd) + ("+" if telemetry.cost_partial else "")
-    return f"{own} (+{_format_usd(sub)} sub)" if sub > 0 else own
+    return f"{own} (+{sub_label} sub)" if sub_label else own
 
 
 def _threshold_hint(tier: _Tier, hint: CompactContextHint) -> str:

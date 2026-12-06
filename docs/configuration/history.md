@@ -174,7 +174,8 @@ The default idle threshold is half the foreground trigger. Set either `threshold
 
 Add the `compact_context` tool to an agent's `tools` to let it request compaction itself.
 Its optional `focus` tells the summary what to emphasize or omit, for example `compact_context(focus="Keep the benchmark results; drop the setup attempts")`.
-When automatic compaction is on, an agent with this tool receives a one-time estimate of context usage and cache warmth at half the compaction trigger; a fold re-arms the notice.
+With automatic compaction, the model sees notices at 50% and 80% of the trigger; a fold re-arms them. The notices suggest `compact_context` when available, including through the CLI in minimal mode.
+During multi-step turns, the meter can appear after three completed model answers since the start of the turn or the last notice. It reports context usage, cache warmth, step and tool counts, active time, and known spend. With automatic compaction off, the meter appears only when a prior usage report can size the next request.
 When called inside a running turn, it triggers immediate mid-turn compaction before the next model request of that turn (for a team member, before the team leader's next request in the team scope) and always uses text compaction, even when automatic compaction is disabled.
 When called outside a running turn, it falls back to scheduling compaction before the next reply in the same conversation.
 It requires a summary model with a `context_window` and the same 2,000-token summary input budget; otherwise the tool returns `Error: Compaction is unavailable for this scope because ...` with the reason.

@@ -20,6 +20,8 @@ from tests.fakes.scripted_model import ScriptedModel
 from tests.history_helpers import record_native_checkpoint
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from mindroom.history.context_gauge import CompactContextHint
 
 _MODEL = ScriptedModel([])
@@ -40,7 +42,8 @@ def _meter(
     warn: int | None = None,
     limit: int | None = 48_000,
     fold: int | None = None,
-    telemetry: ContextMeterTelemetry = _TELEMETRY,
+    telemetry: ContextMeterTelemetry | Callable[[], ContextMeterTelemetry] = _TELEMETRY,
+    staged_input: bool = False,
     model: ScriptedModel = _MODEL,
     native: NativeCompactionReplay | None = None,
 ) -> Message | None:
@@ -53,6 +56,7 @@ def _meter(
         limit=limit,
         session=None,
         telemetry=telemetry,
+        staged_input=staged_input,
     )
 
 
@@ -79,10 +83,11 @@ def test_reported_context_cache_and_usage_share_one_compact_line() -> None:
         cost_usd=0.031,
         cost_partial=True,
         subagents_usd=0.006,
+        subagents_partial=True,
         compact_context_hint="tool",
     )
     assert _lines(_meter(_USER, size=size, warn=8000, telemetry=telemetry)) == [
-        "[meter] ctx 4.2k/8k 52% (lim 48k) | cache warm 95% 5m | step 4/9, 3/8 tools | 1.2m | $0.03+ (+$0.006 sub)",
+        "[meter] ctx 4.2k/8k 52% (lim 48k) | cache warm 95% 5m | step 4/9, 3/8 tools | 1.2m | $0.03+ (+$0.006+ sub)",
         "Threshold 50%: call compact_context(focus=...) at a natural boundary if older detail is unneeded.",
     ]
 
@@ -92,7 +97,7 @@ def test_reported_context_cache_and_usage_share_one_compact_line() -> None:
     [
         (840, None, 0.9, None, None, "ctx ~840 | step 4, 1 tool"),
         (4000, 200_000, 59.8, 0.003, None, "ctx ~4k/200k 2% | step 4, 1 tool | 59s | $0.003"),
-        (9950, 10_000, 601, None, 0.12, "ctx ~10k/10k 100% | step 4, 1 tool | 10m | $0.12 sub"),
+        (9950, 10_000, 601, None, 0.12, "ctx ~10k/10k 100% | step 4, 1 tool | 10m | $0.12+ sub"),
         (48_000, None, 5400, 10.5, 0, "ctx ~48k | step 4, 1 tool | 1.5h | $10.5"),
     ],
 )
@@ -104,7 +109,14 @@ def test_periodic_context_time_and_spend_omit_absent_segments(
     sub: float | None,
     expected: str,
 ) -> None:
-    telemetry = ContextMeterTelemetry(step=4, tool_calls=1, elapsed_seconds=elapsed, cost_usd=cost, subagents_usd=sub)
+    telemetry = ContextMeterTelemetry(
+        step=4,
+        tool_calls=1,
+        elapsed_seconds=elapsed,
+        cost_usd=cost,
+        subagents_usd=sub,
+        subagents_partial=cost is None,
+    )
     size = RequestSize(tokens, reported=False)
     notice = _meter(*_PERIODIC, size=size, warn=0, limit=target, fold=200_000, telemetry=telemetry)
     assert _lines(notice) == [f"[meter] {expected}"]
@@ -262,3 +274,40 @@ def test_notice_must_fit_under_fold_trigger_or_limit(fold: int | None) -> None:
     assert (
         _meter(_USER, size=RequestSize(1000, False), warn=2000, fold=fold, limit=1001 if fold is None else 4000) is None
     )
+
+
+@pytest.mark.parametrize("route", ["server", "client", "portable"])
+def test_append_cannot_trip_server_side_native_compaction(route: str) -> None:
+    native = None if route == "portable" else NativeCompactionReplay(route="test", threshold=100_000)
+    model = ScriptedModel([], capabilities=Capabilities(native_compaction_client_triggered=route == "client"))
+    for warn in (None, 100_000):  # Anchor-only and threshold-aware paths share the headroom check.
+        notice = _meter(
+            _old("Threshold 80%: already seen"),
+            *_PERIODIC,
+            size=RequestSize(99_999, True),
+            native=native,
+            model=model,
+            warn=warn,
+            limit=120_000,
+            fold=120_000 if warn is not None else None,
+        )
+        assert (notice is None) == (route == "server")
+
+
+def test_usage_projection_is_lazy_until_a_meter_is_due() -> None:
+    projections = []
+
+    def telemetry() -> ContextMeterTelemetry:
+        projections.append(True)
+        return _TELEMETRY
+
+    assert _meter(_USER, telemetry=telemetry) is None
+    assert _meter(*_PERIODIC, telemetry=telemetry, staged_input=True) is None
+    assert _meter(*_PERIODIC, _ANSWER, telemetry=telemetry) is None
+    assert (
+        _meter(_old("Threshold 50%: already seen"), _USER, size=RequestSize(500, True), warn=1000, telemetry=telemetry)
+        is None
+    )
+    assert not projections
+    assert _meter(*_PERIODIC, telemetry=telemetry) is not None
+    assert projections == [True]

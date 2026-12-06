@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
 from math import isfinite
+from time import monotonic
 from typing import TYPE_CHECKING, Any
 
 from mindroom.ai_run_metadata import ReplyUsage, prior_usage_by_run, turn_usage
@@ -21,7 +22,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.llm.runs import AnyRunRecord
-    from mindroom.llm.usage import ProviderCall
+    from mindroom.llm.usage import ProviderCall, RunMetrics
     from mindroom.session_storage.store import ConversationStore
     from mindroom.workflow_runs.store import WorkflowRunStore
 
@@ -31,6 +32,7 @@ __all__ = [
     "prior_approval_provider_calls",
     "prior_provider_calls",
     "project_run_telemetry",
+    "project_turn_usage",
     "workflow_reply_summary",
 ]
 
@@ -99,6 +101,56 @@ async def prior_provider_calls(
         return ()
 
 
+@dataclass(frozen=True, slots=True)
+class _TurnUsage:
+    """The usage and pricing shared by live meters and terminal telemetry."""
+
+    metrics: RunMetrics | None
+    elapsed_seconds: float | None
+    cost_usd: float | None
+    cost_unknown: bool
+    provider_calls: tuple[ProviderCall, ...]
+    subagents_usd: float | None
+    subagents_cost_unknown: bool
+
+
+def project_turn_usage(
+    record: AnyRunRecord,
+    config: Config,
+    *,
+    model_provider: str | None,
+    model_id: str | None,
+    earlier_calls: tuple[ProviderCall, ...] = (),
+    started_monotonic: float | None = None,
+    include_subagents: bool = False,
+) -> _TurnUsage:
+    """Price the turn's own usage and project its duration, live when a start time is supplied."""
+    members = record.ended_member_runs if isinstance(record, TeamRunRecord) else ()
+    prior = tuple(prior_usage_by_run(record.metadata).values())
+    metrics = turn_usage(prior, team_run_usage(record.metrics, (member.metrics for member in members)))
+    cost, unknown, calls = price_run_usage(
+        metrics,
+        (*earlier_calls, *(call for run in (*members, record) for call in run.provider_calls)),
+        model_provider=record.model_provider or model_provider,
+        model_id=record.model or model_id,
+        prices=model_prices(config),
+        zero_when_known_empty=False,
+    )
+    elapsed = metrics.duration if metrics is not None else None
+    if started_monotonic is not None:
+        # The live start already carries paused legs of this record, but not earlier attempts.
+        elapsed = max(0.0, monotonic() - started_monotonic) + sum(m.duration or 0.0 for m in prior)
+    return _TurnUsage(
+        metrics=metrics,
+        elapsed_seconds=elapsed,
+        cost_usd=cost,
+        cost_unknown=unknown,
+        provider_calls=calls,
+        subagents_usd=received_subagent_cost_usd() if include_subagents else None,
+        subagents_cost_unknown=received_subagent_cost_unknown() if include_subagents else False,
+    )
+
+
 def project_run_telemetry(
     record: AnyRunRecord,
     config: Config,
@@ -106,29 +158,24 @@ def project_run_telemetry(
     model_name: str | None,
     budget_fallback_from: str | None,
     earlier_calls: tuple[ProviderCall, ...] = (),
-    subagents_usd: float | None = None,
-    subagents_cost_unknown: bool = False,
+    include_subagents: bool = False,
 ) -> RunTelemetry:
     """Summarize a root run, including its team's members and any usage carried from spent attempts."""
-    members = record.ended_member_runs if isinstance(record, TeamRunRecord) else ()
-    metrics = turn_usage(
-        tuple(prior_usage_by_run(record.metadata).values()),
-        team_run_usage(record.metrics, (member.metrics for member in members)),
-    )
     resolved_name = record.model_name or model_name
     configured = config.models.get(resolved_name) if resolved_name is not None else None
     model_id = record.model or (configured.id if configured is not None else None)
     provider = record.model_provider
     subagents = SubagentCost.from_metadata(record.metadata)
     tools = run_tool_executions(record)
-    cost, usage_unknown, provider_calls = price_run_usage(
-        metrics,
-        (*earlier_calls, *(call for run in (*members, record) for call in run.provider_calls)),
+    usage = project_turn_usage(
+        record,
+        config,
         model_provider=provider,
         model_id=model_id,
-        prices=model_prices(config),
-        zero_when_known_empty=False,
+        earlier_calls=earlier_calls,
+        include_subagents=include_subagents,
     )
+    metrics = usage.metrics
     workflow_run_id = (record.metadata or {}).get("workflow_run_id")
     return RunTelemetry(
         run_id=record.run_id,
@@ -141,13 +188,13 @@ def project_run_telemetry(
         budget_fallback_from=budget_fallback_from,
         tokens=metrics.tokens if metrics is not None and metrics.reported else None,
         time_to_first_token_ms=_milliseconds(metrics.time_to_first_token) if metrics is not None else None,
-        duration_ms=_milliseconds(metrics.duration) if metrics is not None else None,
-        cost_usd=_usd(cost),
-        cost_unknown=usage_unknown or subagents_cost_unknown or subagents.unknown,
-        subagents_cost_usd=_usd(subagents_usd if subagents_usd is not None else subagents.usd),
+        duration_ms=_milliseconds(usage.elapsed_seconds),
+        cost_usd=_usd(usage.cost_usd),
+        cost_unknown=usage.cost_unknown or usage.subagents_cost_unknown or subagents.unknown,
+        subagents_cost_usd=_usd(usage.subagents_usd if usage.subagents_usd is not None else subagents.usd),
         tool_count=len(tools),
         tool_error_count=sum(tool.is_error is True for tool in tools),
-        provider_calls=tuple(sorted(provider_calls, key=_dispatch_order)),
+        provider_calls=tuple(sorted(usage.provider_calls, key=_dispatch_order)),
     )
 
 
@@ -255,8 +302,7 @@ class TurnTelemetry:
                 model_name=self.model_name,
                 budget_fallback_from=self.budget_fallback_from,
                 earlier_calls=self.run.provider_calls if self.run is not None else self.earlier_calls,
-                subagents_usd=received_subagent_cost_usd(),
-                subagents_cost_unknown=received_subagent_cost_unknown(),
+                include_subagents=True,
             )
         except Exception:
             logger.exception("run_telemetry_projection_failed", run_id=record.run_id)
