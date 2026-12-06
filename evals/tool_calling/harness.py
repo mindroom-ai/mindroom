@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any
 
 from mindroom.agent_loop.build import prompt_for_turn
 from mindroom.agent_loop.model_loop import EndRun, LoopHooks, LoopState, RequestDecision, SendRequest
-from mindroom.agent_loop.output_limit import _CUT_OFF_TOOL_CALL_RESULT, output_limit_policy
+from mindroom.agent_loop.output_limit import _CUT_OFF_TOOL_CALL_RESULT, OutputLimitPolicy
 from mindroom.agent_loop.run import own_model_messages, run_agent
 from mindroom.agent_loop.spec import RunContext, UnstoredSession
 from mindroom.agents import create_agent
@@ -460,9 +460,11 @@ async def evaluate_case(case: EvalCase, provider: ModelProvider, *, max_turns: i
             is_real = call.function.toolkit in _REAL_TOOLKITS or call.function.name == "view_file"
             return await call_next(call.arguments) if is_real else _validate_and_stub(call, workspace, stub_state)
 
+        output_limit = OutputLimitPolicy()
         hooks = LoopHooks(
             before_request=(before_req,),
-            answer_tool_calls=output_limit_policy(),
+            answer_tool_calls=output_limit.answer_tool_calls,
+            retry_empty_output=output_limit.retry_empty_output,
             rewrite_tool_calls=rewrite_calls,
             tool_middleware=(middleware,),
         )

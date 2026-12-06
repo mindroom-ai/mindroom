@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST, LoopHooks
+from mindroom.agent_loop.output_limit import OutputLimitPolicy
 from mindroom.agent_loop.run import resume_agent, run_agent
 from mindroom.ai_runtime import (
     queued_message_signal_context,
@@ -92,7 +93,7 @@ async def test_approved_batch_notifies_next_real_model_request() -> None:
 
     model = ScriptedModel([calls(*_tool_calls()), calls(tool_call("read_item", "call-3", item=3))])
     agent = spec(model, gated(read_item))
-    hooks = replace(_hooks(), answer_tool_calls=_answer_tool_calls())
+    hooks = replace(_hooks(), answer_tool_calls=_answer_tool_calls(OutputLimitPolicy().answer_tool_calls))
     approved = [
         ApprovalCall(
             tool_call_id=f"call-{item}",

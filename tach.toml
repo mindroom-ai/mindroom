@@ -10880,6 +10880,7 @@ depends_on = [
     "mindroom.tool_system.context_scope",
     "mindroom.turn_restrictions",
     "mindroom.tool_system.progress",
+    "mindroom.usage.storage",
 ]
 
 [[modules]]
@@ -15325,6 +15326,7 @@ depends_on = [
 path = "mindroom.usage.storage"
 depends_on = ["mindroom.history.types", "mindroom.llm"]
 visibility = [
+    "mindroom.agent_loop",
     "mindroom.response_turn",
     "mindroom.session_storage.legacy_agno3_conversion",
     "mindroom.session_storage.legacy_usage_ledger",

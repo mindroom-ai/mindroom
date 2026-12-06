@@ -18,6 +18,7 @@ from mindroom.llm.errors import (
     TRANSPORT_TIMEOUT,
     AuthenticationFailed,
     ContextWindowExceeded,
+    ModelOutputLimitError,
     ModelSafeguardRefusal,
     ProviderError,
     ProviderUnavailable,
@@ -345,6 +346,13 @@ def describe_reply_error(
             title="Blocked by AI policy",
             summary=safe_summary,
             code="ai_policy_blocked",
+        )
+    if isinstance(error, ModelOutputLimitError):
+        return _ReplyErrorInfo(
+            kind="runtime_error",
+            title="Output token limit reached",
+            summary=safe_summary,
+            code="output_limit",
         )
     provider_error = error if isinstance(error, ProviderError) else None
     resolved_model = model_label.strip() if model_label and model_label.strip() else None

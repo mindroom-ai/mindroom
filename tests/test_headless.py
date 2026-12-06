@@ -23,7 +23,8 @@ import structlog
 
 from mindroom import headless, logging_config
 from mindroom.constants import resolve_runtime_paths
-from mindroom.headless import HeadlessConfigError, HeadlessRun, run_turn, validate_config
+from mindroom.headless import HeadlessConfigError, HeadlessRun, HeadlessSession, run_turn, validate_config
+from mindroom.history.run_checkpoint import FAILED_TURN_NOTE
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.media import File
 from mindroom.llm.messages import Message
@@ -1016,6 +1017,71 @@ def _model_server(monkeypatch: pytest.MonkeyPatch, route: str, *replies: _Reply 
     wire = Wire(respond)
     monkeypatch.setattr(model_http_client, "_loop_client", lambda: wire.client)
     return wire
+
+
+@pytest.mark.asyncio
+async def test_a_headless_failure_replays_the_exact_claude_prefix(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An error after a corrective request keeps that request's wire prefix, including its earlier signed thought."""
+    completed_call = claude_message(
+        [
+            {"type": "thinking", "thinking": "Check first.", "signature": "test-signature"},
+            {"type": "tool_use", "id": "toolu_check", "name": "run_shell_command", "input": {"args": "printf ready"}},
+        ],
+        stop_reason="tool_use",
+    )
+    cut_off = claude_message(
+        [
+            {"type": "thinking", "thinking": "Too long.", "signature": "discarded-signature"},
+        ],
+        stop_reason="max_tokens",
+    )
+    failed = sse_response(
+        [
+            {"type": "message_start", "message": claude_message([]) | {"stop_reason": None}},
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Still checking."}},
+            {"type": "error", "error": {"type": "api_error", "message": "Server failed"}},
+        ],
+        named=True,
+    )
+    wire = Wire(
+        streamed_reply(completed_call),
+        streamed_reply(cut_off),
+        failed,
+        _wire_reply("anthropic", "Continued.", 4),
+    )
+    monkeypatch.setattr(model_http_client, "_loop_client", lambda: wire.client)
+    config = _config()
+    model = _HEADER_ROUTES["anthropic"]
+    # Cache breakpoint placement changes with the request; compare the wire prompt without those hints.
+    config["models"]["default"] = {
+        **model,
+        "extra_kwargs": {**model["extra_kwargs"], "cache_system_prompt": False},
+    }
+
+    async with HeadlessSession(config, agent="coder", storage=tmp_path / "storage", workdir=tmp_path) as session:
+        first = await session.send("Check the result.")
+        second = await session.send("Continue.")
+
+    assert first.failed
+    assert not first.completed
+    assert first.stop_reason == "error"
+    assert first.run_metadata["io.mindroom.ai_run"]["status"] == "error"
+    assert first.run_metadata["io.mindroom.ai_run"]["usage"]["input_tokens"] == 120
+    assert first.error is not None
+    assert first.error.type == "provider_unavailable"
+    assert second.text == "Continued."
+    assert len(wire.requests) == 4
+    sent, replayed = wire.body(2)["messages"], wire.body(3)["messages"]
+    assert "test-signature" in json.dumps(sent)
+    assert "discarded-signature" not in json.dumps(sent)
+    assert "Keep reasoning brief" in json.dumps(sent)
+    assert json.dumps(replayed[: len(sent)]) == json.dumps(sent)
+    assert [turn["role"] for turn in replayed[len(sent) :]] == ["assistant", "user"]
+    assert FAILED_TURN_NOTE in json.dumps(replayed[-2])
 
 
 def _continue_first_subagent(body: str) -> _Reply:

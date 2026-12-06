@@ -16,22 +16,30 @@ import pytest
 from mindroom import loop_hooks
 from mindroom import reply_lifecycle as rl
 from mindroom.agent_loop.model_loop import ContinueText, LoopHooks, SendRequest, StopText
-from mindroom.ai import ai_response
+from mindroom.ai import TurnResult, ai_response
+from mindroom.ai_policy import AIPolicyError
 from mindroom.cancellation import request_task_cancel
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
-from mindroom.constants import CONTINUED_RUNS_METADATA_KEY, MATRIX_RESPONSE_EVENT_ID_METADATA_KEY, resolve_runtime_paths
+from mindroom.constants import (
+    AI_RUN_METADATA_KEY,
+    CONTINUED_RUNS_METADATA_KEY,
+    MATRIX_RESPONSE_EVENT_ID_METADATA_KEY,
+    resolve_runtime_paths,
+)
 from mindroom.dispatch_source import ScheduledHistoryBudget
 from mindroom.goal_mode import GOAL_CONTINUATION_NOTICE_TEXT
 from mindroom.history.conversation_text import utterances
 from mindroom.history.interrupted_replay import is_interrupted_replay_run
 from mindroom.history.run_checkpoint import (
+    FAILED_TURN_NOTE,
     INTERRUPTED_CALL_RESULT,
     STOPPED_BY_USER_NOTE,
     checkpoint_hooks,
     is_recovered_run,
     link_response_event,
+    recover_failed_run,
     recover_interrupted_run,
     recover_interrupted_turn,
     save_run_checkpoint,
@@ -41,15 +49,28 @@ from mindroom.history.types import HistoryScope
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.enrichment import continuation_notice_message
 from mindroom.hooks.types import EVENT_TOOL_BEFORE_BATCH
+from mindroom.llm.errors import (
+    QUOTA_EXHAUSTED,
+    STREAM_STALLED,
+    TRANSPORT_TIMEOUT,
+    AuthenticationFailed,
+    ContextWindowExceeded,
+    ModelOutputLimitError,
+    ModelSafeguardRefusal,
+    ProviderError,
+    ProviderUnavailable,
+    RateLimited,
+)
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
 from mindroom.llm.messages import Message, is_continuation_notice
 from mindroom.llm.provider import TextDelta, ToolCallReady, TurnCompleted, UsageReported
 from mindroom.llm.request_identity import request_prefixes
-from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
-from mindroom.llm.usage import RunMetrics
+from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution
+from mindroom.llm.usage import MessageMetrics, RunMetrics
 from mindroom.owner_run_options import OwnerRun, OwnerRunOption, restore_owner_run
 from mindroom.providers.anthropic.wire import format_claude_messages
 from mindroom.providers.claude_wire_blocks import CLAUDE_BLOCKS_KEY
+from mindroom.providers.gemini.wire import MediaRoute, format_contents
 from mindroom.reply_turn.enrichment import interrupted_attempt_model_prompt
 from mindroom.response_turn import TurnSinks, build_matrix_run_metadata
 from mindroom.run_storage import RunStorage
@@ -115,7 +136,7 @@ async def _respond(
     scheduled_history_budget: ScheduledHistoryBudget | None = None,
     sinks: TurnSinks | None = None,
     owner_run: OwnerRun | None = None,
-) -> None:
+) -> TurnResult:
     ctx = replace(
         make_turn_context(
             "general",
@@ -127,7 +148,7 @@ async def _respond(
         model_prompt=model_prompt,
         owner_run=owner_run,
     )
-    await ai_response(ctx, runtime_paths_for(config), config, sinks=sinks)
+    return await ai_response(ctx, runtime_paths_for(config), config, sinks=sinks)
 
 
 def _thinking_call(call: dict[str, Any], *, signature: str) -> list[Any]:
@@ -203,6 +224,136 @@ def _wire(request: ModelRequest) -> list[str]:
         provider="anthropic",
     )
     return [json.dumps(turn, sort_keys=True) for turn in formatted.messages]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "native"),
+    [
+        (ProviderUnavailable("Gateway failure", provider="Synthetic", status_code=500), True),
+        (ProviderUnavailable("Stream stalled", provider="Synthetic", code=STREAM_STALLED), True),
+        (ProviderUnavailable("Transport timed out", provider="Synthetic", code=TRANSPORT_TIMEOUT), True),
+        (RateLimited("Slow down", provider="Synthetic"), True),
+        (TimeoutError("Timed out"), True),
+        (ModelOutputLimitError("Output limit reached"), True),
+        (ProviderUnavailable("Out of credit", provider="Synthetic", code=QUOTA_EXHAUSTED), False),
+        (ContextWindowExceeded("Too many tokens", provider="Synthetic"), False),
+        (AuthenticationFailed("Invalid credentials", provider="Synthetic"), False),
+        (ModelSafeguardRefusal(provider="Synthetic", usage=MessageMetrics()), False),
+        (AIPolicyError("chat", "Synthetic", (), frozenset(), None), False),
+        (ProviderError("Bad request", provider="Synthetic", status_code=400), False),
+        (RuntimeError("Internal error"), False),
+    ],
+    ids=lambda value: type(value).__name__ if isinstance(value, Exception) else None,
+)
+async def test_only_safe_failures_replay_native_messages(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    error: Exception,
+    *,
+    native: bool,
+) -> None:
+    """The reply still fails; safe failures preserve its signed wire prefix and bill each request once."""
+
+    async def fail() -> None:
+        raise error
+
+    config = _config(tmp_path)
+    model = ScriptedModel(
+        [
+            _thinking_call(tool_call("read_file", "read", path="a"), signature="test-signature"),
+            [TextDelta("Partial answer."), UsageReported(usage(11, 2)), Await(fail)],
+            answer("Follow-up."),
+        ],
+    )
+    install_model_providers(monkeypatch, {"default": model})
+    result = await _respond(config, sinks=TurnSinks(response_event_id=lambda: "$error-reply"))
+
+    assert result.stop_reason == "error"
+    assert result.failed is not None
+    assert result.failed.reply.error is error
+    metadata = result.run_metadata[AI_RUN_METADATA_KEY]
+    assert metadata["status"] == "error"
+    assert metadata["error"].get("kind")
+    run = _only_run(config)
+    assert (run.metadata or {})[MATRIX_RESPONSE_EVENT_ID_METADATA_KEY] == "$error-reply"
+    assert is_recovered_run(run) is native
+    assert is_interrupted_replay_run(run) is not native
+    if not native:
+        return
+
+    assert (run.status, run.error, run.messages[-1].content) == (
+        RunStatus.completed,
+        None,
+        f"Partial answer.\n\n{FAILED_TURN_NOTE}",
+    )
+    assert [line.unredacted for line in utterances(run)] == ["Do the work", "Partial answer."]
+    assert utterances(run, agent_work=True)[-1].unredacted.endswith(FAILED_TURN_NOTE)
+    with sqlite3.connect(tmp_path / "agents/general/sessions/general.db") as connection:
+        [(row,)] = connection.execute("SELECT usage_data FROM general_sessions_usage").fetchall()
+    ledger = json.loads(row)
+    assert ledger["metrics"]["total_tokens"] == 28
+    assert [entry["metrics"]["total_tokens"] for entry in ledger["requests"]] == [13, 15]
+
+    await _respond(config, prompt="Continue", event_id="$next")
+    sent, replayed = _wire(model.requests[1]), _wire(model.requests[2])
+    assert "test-signature" in sent[1]
+    assert replayed[: len(sent)] == sent
+    assert [json.loads(turn)["role"] for turn in replayed] == ["user", "assistant", "user", "assistant", "user"]
+    assert FAILED_TURN_NOTE in replayed[-2]
+    gemini = MediaRoute(provider="gemini", upload=None)
+    sent_parts, _ = await format_contents(model.requests[1].messages, gemini, server_tool_parts=False)
+    replayed_parts, _ = await format_contents(model.requests[2].messages, gemini, server_tool_parts=False)
+    assert replayed_parts[: len(sent_parts)] == sent_parts
+    assert [turn["role"] for turn in replayed_parts] == ["user", "model", "user", "model", "user"]
+
+    async def redacted(event_ids: Collection[str]) -> dict[str, None]:
+        return {"$error-reply": None} if "$error-reply" in event_ids else {}
+
+    store = _store(config)
+    session = store.load_session(_SESSION)
+    assert session is not None
+    assert await remove_history_of_redacted_events(store, session, redacted) == ["$error-reply"]
+    assert store.get_run(run.run_id) is None
+
+
+@pytest.mark.asyncio
+async def test_a_first_request_failure_without_accepted_work_still_uses_the_snapshot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Partial streamed text is not accepted work; the first request alone has no native prefix to keep."""
+
+    async def fail() -> None:
+        msg = "Gateway failure"
+        raise ProviderUnavailable(msg, provider="Synthetic", status_code=500)
+
+    config = _config(tmp_path)
+    model = ScriptedModel([[TextDelta("Partial answer."), UsageReported(usage(11, 2)), Await(fail)]])
+    install_model_providers(monkeypatch, {"default": model})
+    await _respond(config)
+
+    run = _only_run(config)
+    assert is_interrupted_replay_run(run)
+    assert not is_recovered_run(run)
+    assert run.content == f"Partial answer.\n\n{FAILED_TURN_NOTE}"
+
+
+def test_a_failed_team_run_is_never_recovered(tmp_path: Path) -> None:
+    """The team replay snapshot, not its leader's wire messages, owns its visible answer."""
+    config = _config(tmp_path)
+    store = _store(config)
+    session = new_scope_session(session_id=_SESSION, scope=HistoryScope(kind="team", scope_id="general"))
+    run = TeamRunRecord(
+        run_id="team-error",
+        team_id="general",
+        session_id=_SESSION,
+        status=RunStatus.error,
+        content="Work",
+    )
+    assert store.save_run(session, run, record_usage=False) == "written"
+    assert not recover_failed_run(store, session, run.run_id, "$error-reply")
+    assert store.get_run(run.run_id).status is RunStatus.error
 
 
 @pytest.mark.asyncio

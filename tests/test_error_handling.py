@@ -30,6 +30,7 @@ from mindroom.llm.errors import (
     AuthenticationFailed,
     ContextWindowExceeded,
     InvalidRequest,
+    ModelOutputLimitError,
     ModelSafeguardRefusal,
     ProviderError,
     ProviderUnavailable,
@@ -56,6 +57,19 @@ from mindroom.tool_system.worker_routing import build_tool_execution_identity
 def test_an_error_that_is_not_a_provider_error_shows_its_own_text(text: str) -> None:
     """Only a provider error's type reads as a provider failure; any other error's wording is shown, not classified."""
     assert describe_reply_error(RuntimeError(text)).plain_text == f"⚠️ {text}"
+
+
+def test_output_limit_has_a_machine_readable_code() -> None:
+    """Keep the runtime error kind while giving clients a specific, non-retryable code."""
+    info = describe_reply_error(ModelOutputLimitError("The model hit its output token limit while reasoning."))
+    assert info.to_wire() == {
+        "kind": "runtime_error",
+        "title": "Output token limit reached",
+        "summary": "The model hit its output token limit while reasoning.",
+        "code": "output_limit",
+        "retryable": False,
+        "fallback": "⚠️ The model hit its output token limit while reasoning.",
+    }
 
 
 def test_an_error_reply_redacts_secrets() -> None:

@@ -2,7 +2,7 @@
 
 A run stores its terminal record once, when it ends. Its hooks also save its progress before follow-up requests
 and tool dispatch as a cancelled row, which history never replays until recovery.
-Recovery turns such a row, or the cancelled row a stop or an orderly shutdown left, into a finished turn that holds the
+Recovery turns such a row, or one a stop or a recoverable failure left, into a finished turn that holds the
 stored messages as the run sent them. Later requests replay them unchanged, so they extend the interrupted run's
 requests and a provider's prompt cache still matches them. A run a restart cut short is recovered once it produced
 prose or called a tool; a run its user stopped, once a response of it had begun.
@@ -52,6 +52,7 @@ INTERRUPTED_CALL_RESULT = (
 # What a run its user stopped ends with, after the text of the response the stop cut off, so the model reads why its
 # work ends there. It follows everything the run's requests sent, so they still match a provider's prompt cache.
 STOPPED_BY_USER_NOTE = "(turn stopped by the user before completion)"
+FAILED_TURN_NOTE = "(turn failed before completion)"
 # Set in the metadata of a run recovery finished, which did not end on its own.
 _RECOVERED_RUN_KEY = "mindroom_recovered_run"
 _CRASH_LOOP_ERROR = "Left out of history: the turn kept being interrupted while it continued from this run."
@@ -143,6 +144,24 @@ def recover_interrupted_run(
     """
     if run.status is not RunStatus.cancelled or run.parent_run_id is not None:
         return False
+    return _recover_run_tail(
+        store,
+        session,
+        run,
+        ending_note=STOPPED_BY_USER_NOTE if stopped else None,
+        keep_cut_off_only=stopped,
+    )
+
+
+def _recover_run_tail(
+    store: ConversationStore,
+    session: ConversationSession,
+    run: AnyRunRecord,
+    *,
+    ending_note: str | None,
+    keep_cut_off_only: bool = False,
+) -> bool:
+    """Keep the sent prefix, finish its last batch without dispatch, and optionally add an ending."""
     messages = list(run.messages)
     cut_off: list[Message] = []
     while (
@@ -153,7 +172,7 @@ def recover_interrupted_run(
     if (
         calling is None
         and not (run.content or "").strip()
-        and not (stopped and cut_off)
+        and not (keep_cut_off_only and cut_off)
         and not folded_tool_call_ids(store, session_id=session.session_id, run_id=run.run_id)
     ):
         return False
@@ -187,9 +206,9 @@ def recover_interrupted_run(
             )
         results.append(tool_result_message(execution))
     ending = []
-    if stopped:
+    if ending_note is not None:
         shown = "".join(message.meta.cut_off_text or "" for message in reversed(cut_off))
-        ending = [Message(role="assistant", content=f"{shown.strip()}\n\n{STOPPED_BY_USER_NOTE}".lstrip())]
+        ending = [Message(role="assistant", content=f"{shown.strip()}\n\n{ending_note}".lstrip())]
     recovered = replace(
         run,
         messages=[*messages[:end], *results, *messages[end:], *ending],
@@ -221,6 +240,26 @@ def recover_stopped_run(
         return False
     finished = run.status is RunStatus.completed and run.parent_run_id is None
     if not finished and not recover_interrupted_run(store, session, run, stopped=True):
+        return False
+    if response_event_id is not None:
+        link_response_event(store, session.session_id, run_id, response_event_id)
+    return True
+
+
+def recover_failed_run(
+    store: ConversationStore,
+    session: ConversationSession,
+    run_id: str,
+    response_event_id: str | None,
+) -> bool:
+    """Keep the native messages of a failed agent turn that produced work, and link its error reply.
+
+    The caller decides which failures are safe to replay. Only history becomes completed; the reply still failed.
+    """
+    run = store.get_run(run_id)
+    if not isinstance(run, RunRecord) or run.parent_run_id is not None or run.status is not RunStatus.error:
+        return False
+    if not _recover_run_tail(store, session, run, ending_note=FAILED_TURN_NOTE):
         return False
     if response_event_id is not None:
         link_response_event(store, session.session_id, run_id, response_event_id)
@@ -327,6 +366,7 @@ def link_response_event(store: ConversationStore, session_id: str, run_id: str, 
 
 
 __all__ = [
+    "FAILED_TURN_NOTE",
     "INTERRUPTED_CALL_RESULT",
     "STOPPED_BY_USER_NOTE",
     "CheckpointHooks",
@@ -334,6 +374,7 @@ __all__ = [
     "checkpoint_hooks",
     "is_recovered_run",
     "link_response_event",
+    "recover_failed_run",
     "recover_interrupted_run",
     "recover_interrupted_turn",
     "recover_stopped_run",

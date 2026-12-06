@@ -484,6 +484,27 @@ async def test_shell_syntax_plural_validation_raw_preview_trace_matching_and_ver
 
 
 @pytest.mark.asyncio
+async def test_eval_recovers_from_reasoning_only_output_limit() -> None:
+    """Send the correction notice through the eval harness and finish the case."""
+    provider = _ScriptedProvider(
+        [
+            TurnCompleted(
+                message=Message(role="assistant", reasoning_content="Thinking..."),
+                stop_reason="output_limit",
+            ),
+            *_SCRIPTS["workflow_runs_check"],
+            "Done.",
+        ],
+    )
+
+    result = await evaluate_case(CASES_BY_ID["workflow_runs_check"], provider)
+
+    assert result.first_try_passed
+    assert len(provider.requests) == 4
+    assert provider.requests[1].messages[-1].meta.runtime_event == "notice"
+
+
+@pytest.mark.asyncio
 async def test_run_cli_end_to_end_and_output_limit_resilience(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
@@ -497,8 +518,13 @@ async def test_run_cli_end_to_end_and_output_limit_resilience(
         elif model == "oom":
             tok = MessageMetrics(tokens=TokenCounts(input_tokens=100, output_tokens=200, total_tokens=300))
             meta = MessageMeta(model=ModelProvenance("oom", "openai"))
-            msg = Message(role="assistant", content="", reasoning_content="x", metrics=tok, meta=meta)
-            turns = [TurnCompleted(message=msg, stop_reason="output_limit")]
+            turns = [
+                TurnCompleted(
+                    message=Message(role="assistant", reasoning_content="x", metrics=tok, meta=meta),
+                    stop_reason="output_limit",
+                )
+                for _ in range(3)
+            ]
         else:
             turns = [
                 [_tc("call_tool", {"arguments": {"name": "show_canvas", "title": "Deploy", "html": "<div>ok</div>"}})],

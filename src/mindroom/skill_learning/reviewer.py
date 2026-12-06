@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST, EndRun, LoopHooks, SendRequest, run_model_loop
-from mindroom.agent_loop.output_limit import output_limit_policy
+from mindroom.agent_loop.output_limit import OutputLimitPolicy
 from mindroom.agent_loop.run import own_model_messages
 from mindroom.agent_loop.spec import RunContext, UnstoredSession
 from mindroom.agent_loop.tools import PreparedTools
@@ -516,9 +516,11 @@ def _review_hooks(config: Config, review: _ReviewRequest, metrics: RunMetrics) -
         state.tools = review.definitions
         return SendRequest()
 
+    output_limit = OutputLimitPolicy()
     return LoopHooks(
         before_request=(within_budget, offer_definitions),
-        answer_tool_calls=output_limit_policy(),
+        answer_tool_calls=output_limit.answer_tool_calls,
+        retry_empty_output=output_limit.retry_empty_output,
         rewrite_tool_calls=(
             (lambda calls, _names: resolve_call_tool_calls(calls, review.deferred_runnable))
             if review.deferred_runnable

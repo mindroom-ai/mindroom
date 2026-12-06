@@ -38,6 +38,7 @@ from mindroom.entity_resolution import entity_identity_registry
 from mindroom.final_delivery import AwaitingApproval, Cancelled, Completed, FinalDeliveryOutcome
 from mindroom.history.interrupted_replay import is_interrupted_replay_run, persist_interrupted_replay_snapshot
 from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
+from mindroom.history.run_checkpoint import FAILED_TURN_NOTE, INTERRUPTED_CALL_RESULT, is_recovered_run
 from mindroom.history.storage import new_scope_session, read_scope_state
 from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.history.types import CompactionOutcome, HistoryScope
@@ -50,7 +51,12 @@ from mindroom.hooks.context import (
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.registry import HookRegistry
 from mindroom.hooks.types import EVENT_TOOL_AFTER_CALL, EVENT_TOOL_BEFORE_CALL
-from mindroom.llm.errors import _MODEL_SAFEGUARD_REFUSAL_MESSAGE, ModelSafeguardRefusal, RateLimited
+from mindroom.llm.errors import (
+    _MODEL_SAFEGUARD_REFUSAL_MESSAGE,
+    ModelOutputLimitError,
+    ModelSafeguardRefusal,
+    RateLimited,
+)
 from mindroom.llm.events import RunFinished
 from mindroom.llm.messages import Message, is_queued_notice_message, system_text
 from mindroom.llm.provider import (
@@ -1079,12 +1085,19 @@ async def test_a_model_switch_continuation_keeps_the_one_notice_the_run_it_conti
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("probe")
-async def test_a_failed_reply_stores_no_notice(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The failed run the loop stored with its notice is replaced by the turn's interrupted record, which holds none."""
+@pytest.mark.parametrize("native", [True, False], ids=["rate-limited", "unknown-error"])
+async def test_a_failed_reply_keeps_its_sent_queue_notice_only_in_native_replay(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    native: bool,
+) -> None:
+    """A notice in the sent prefix stays in native replay but does not become prose in the fallback snapshot."""
+    error = RateLimited("slow down", provider="openai") if native else RuntimeError("unknown error")
     reply = _reply(
         tmp_path,
         monkeypatch,
-        [calls(tool_call("touch", "call_1", label="a")), [_raising(RateLimited("slow down", provider="openai"))]],
+        [calls(tool_call("touch", "call_1", label="a")), [_raising(error)]],
     )
 
     replaced = _runs_under_interrupted_records(monkeypatch, reply.storage)
@@ -1092,10 +1105,13 @@ async def test_a_failed_reply_stores_no_notice(tmp_path: Path, monkeypatch: pyte
     with queued_message_signal_context(_QueuedState(pending=True)):
         await _respond(reply)
 
-    [failed] = replaced
-    assert failed.status == RunStatus.error
-    assert _notice_markers(failed.messages) == [True]
-    assert _notice_markers(_stored(reply).messages) == []
+    stored = _stored(reply)
+    assert is_recovered_run(stored) is native
+    assert _notice_markers(stored.messages) == ([True] if native else [])
+    if not native:
+        [failed] = replaced
+        assert failed.status is RunStatus.error
+        assert _notice_markers(failed.messages) == [True]
 
 
 @pytest.mark.asyncio
@@ -1869,16 +1885,21 @@ async def test_a_third_cut_off_response_fails_the_run(
         monkeypatch,
         [_cut_off(tool_call("touch", f"call_{index}", label="huge")) for index in range(3)],
     )
-    replaced = _runs_under_interrupted_records(monkeypatch, reply.storage)
-
     chunks = await _stream(reply)
 
     assert probe.calls == []
     assert len(reply.model.requests) == 3
-    assert streamed_text(chunks)
-    [failed] = replaced
-    assert failed.status is RunStatus.error
-    assert "output limit" in str(failed.error)
+    [failed] = [chunk for chunk in chunks if isinstance(chunk, FailedReply)]
+    assert isinstance(failed.error, ModelOutputLimitError)
+    assert "output limit" in failed.text
+    run = _stored(reply)
+    assert is_recovered_run(run)
+    assert [(message.tool_call_id, message.content) for message in run.messages if message.role == "tool"] == [
+        ("call_0", _CUT_OFF_TOOL_CALL_RESULT),
+        ("call_1", _CUT_OFF_TOOL_CALL_RESULT),
+        ("call_2", INTERRUPTED_CALL_RESULT),
+    ]
+    assert run.messages[-1].content == FAILED_TURN_NOTE
 
 
 @pytest.mark.asyncio

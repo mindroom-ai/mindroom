@@ -20,10 +20,11 @@ from mindroom.agent_loop.model_loop import (
     LoopEnded,
     LoopHooks,
     LoopState,
+    ModelCallBudget,
     SendRequest,
     StreamSteerHook,
 )
-from mindroom.agent_loop.output_limit import _CUT_OFF_TOOL_CALL_RESULT, output_limit_policy
+from mindroom.agent_loop.output_limit import _CUT_OFF_TOOL_CALL_RESULT, OutputLimitPolicy
 from mindroom.agent_loop.run import resume_agent, resumed_record, run_agent
 from mindroom.agent_loop.tools import MAX_CONSECUTIVE_TOOL_FAILURES
 from mindroom.config.agent import AgentConfig
@@ -44,7 +45,7 @@ from mindroom.llm.errors import (
 from mindroom.llm.events import ToolCompleted, ToolStarted
 from mindroom.llm.media import Image
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
-from mindroom.llm.messages import MEDIA_FOLLOW_UP_TEXT, Message
+from mindroom.llm.messages import MEDIA_FOLLOW_UP_TEXT, Message, included_in_summary_input
 from mindroom.llm.provider import (
     DeferredTools,
     ModelRequest,
@@ -65,6 +66,7 @@ from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.tool_function import BoundToolRun, ToolGate, ToolValue
 from mindroom.tool_system.toolkits import adapt_toolkit
+from mindroom.usage.storage import run_usage_snapshot
 from tests.agent_loop.helpers import (
     add,
     boom,
@@ -564,7 +566,7 @@ async def test_a_cut_off_response_records_and_announces_its_calls_without_runnin
     events, record = await run_loop(
         spec(model, toolkit(add, echo)),
         messages,
-        hooks=LoopHooks(answer_tool_calls=output_limit_policy()),
+        hooks=LoopHooks(answer_tool_calls=OutputLimitPolicy().answer_tool_calls),
     )
 
     tool_messages = [message for message in messages if message.role == "tool"]
@@ -1933,6 +1935,131 @@ async def test_empty_or_reasoning_only_output_limit_raises_while_partial_text_co
     ]
     _, record = await run_loop(spec(ScriptedModel([partial_text])), _prompt())
     assert record.content == "Partial answer"
+
+
+def _empty_output_limit(*, reasoning: bool = True) -> list[ScriptStep]:
+    thought = "Thinking..." if reasoning else None
+    metrics = usage(7, 11)
+    return [
+        *([ReasoningEvent(thought)] if thought else []),
+        UsageReported(metrics),
+        TurnCompleted(
+            message=Message(role="assistant", reasoning_content=thought, metrics=metrics),
+            stop_reason="output_limit",
+        ),
+    ]
+
+
+@pytest.mark.parametrize("reasoning", [True, False], ids=["reasoning", "empty"])
+@pytest.mark.parametrize("can_retry", [True, False], ids=["corrects", "budget-stop"])
+async def test_empty_output_limit_correction_uses_the_normal_request_boundary(
+    *,
+    reasoning: bool,
+    can_retry: bool,
+) -> None:
+    model = ScriptedModel([_empty_output_limit(reasoning=reasoning), answer("Done", usage(9, 2))])
+    messages = _prompt()
+    prompt = tuple(messages)
+    budget = ModelCallBudget(limit=2 if can_retry else 1)
+    prepared = []
+    notifications = []
+
+    async def before_request(state: LoopState) -> SendRequest:
+        assert tuple(state.history_messages) == prompt
+        prepared.append(state.request_index)
+        return SendRequest()
+
+    def on_usage(state: LoopState) -> None:
+        assert state.record.metrics is not None
+        notifications.append(state.record.metrics.tokens.output_tokens)
+
+    policy = OutputLimitPolicy()
+    events, record = await run_loop(
+        spec(model),
+        messages,
+        hooks=LoopHooks(
+            retry_empty_output=policy.retry_empty_output,
+            before_request=(before_request,),
+            model_call_budget=budget,
+            on_usage_updated=on_usage,
+        ),
+    )
+
+    assert prepared == ([0, 1] if can_retry else [0])
+    assert budget.started == record.model_calls == len(model.requests) == len(prepared)
+    assert notifications == ([11, 11, 13, 13] if can_retry else [11, 11])
+    assert record.metrics is not None
+    assert record.metrics.tokens.total_tokens == (29 if can_retry else 18)
+    record.messages = messages
+    assert [entry["metrics"]["total_tokens"] for entry in run_usage_snapshot(record)["requests"]] == (
+        [18, 11] if can_retry else [18]
+    )
+    assert any(isinstance(event, ReasoningDelta) for event in events) is reasoning
+    if not can_retry:
+        assert tuple(messages) == prompt
+        assert events[-1] == LoopEnded(paused=False, stop_reason="max_model_calls")
+        return
+    assert model.requests[1].messages == (*prompt, messages[-2])
+    notice = messages[-2]
+    assert notice.role == "user"
+    assert notice.meta.runtime_event == "notice"
+    assert "Keep reasoning brief" in notice.get_content_string()
+    assert not included_in_summary_input(notice)
+    assert record.content == "Done"
+
+
+@pytest.mark.parametrize("last_has_calls", [False, True])
+async def test_empty_and_truncated_tool_responses_exhaust_one_retry_budget(*, last_has_calls: bool) -> None:
+    cut_off = calls(tool_call("echo", "one", text="truncated"))
+    cut_off[-1] = replace(cut_off[-1], stop_reason="output_limit")
+    steps = (
+        [_empty_output_limit(), _empty_output_limit(), cut_off]
+        if last_has_calls
+        else [
+            cut_off,
+            _empty_output_limit(),
+            _empty_output_limit(),
+        ]
+    )
+    model = ScriptedModel([*steps, answer("should not run")])
+    policy = OutputLimitPolicy()
+    error = "cut off 3" if last_has_calls else "while reasoning"
+
+    with pytest.raises(ModelOutputLimitError, match=error):
+        await run_loop(
+            spec(model, toolkit(echo)),
+            _prompt(),
+            hooks=LoopHooks(answer_tool_calls=policy.answer_tool_calls, retry_empty_output=policy.retry_empty_output),
+        )
+
+    assert len(model.requests) == 3
+
+
+@pytest.mark.parametrize(
+    "message",
+    [Message(role="assistant"), Message(role="assistant", tool_calls=[tool_call("echo", "one")])],
+)
+async def test_context_window_output_limit_is_not_corrected(message: Message) -> None:
+    model = ScriptedModel(
+        [
+            [
+                TurnCompleted(
+                    message=message,
+                    stop_reason="output_limit",
+                    raw_stop_reason="model_context_window_exceeded",
+                ),
+            ],
+        ],
+    )
+
+    with pytest.raises(ContextWindowExceeded, match="model_context_window_exceeded"):
+        await run_loop(
+            spec(model),
+            _prompt(),
+            hooks=LoopHooks(retry_empty_output=OutputLimitPolicy().retry_empty_output),
+        )
+
+    assert len(model.requests) == 1
 
 
 async def test_abnormal_stop_reasons_and_partial_tool_calls_fail_without_running_tools() -> None:

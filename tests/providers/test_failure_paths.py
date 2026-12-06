@@ -27,7 +27,7 @@ from structlog.testing import capture_logs
 
 from mindroom.agent_loop.helper import complete_prompt
 from mindroom.agent_loop.model_loop import LoopHooks
-from mindroom.agent_loop.output_limit import _CUT_OFF_TOOL_CALL_RESULT, output_limit_policy
+from mindroom.agent_loop.output_limit import _CUT_OFF_TOOL_CALL_RESULT, OutputLimitPolicy
 from mindroom.agent_loop.run import run_agent
 from mindroom.error_handling import describe_reply_error
 from mindroom.history.summary_call import generate_compaction_summary
@@ -1754,7 +1754,7 @@ async def test_a_call_the_output_limit_cut_off_is_answered_without_running_it(ro
                 ctx=context(),
                 persist=None,
                 request_template=ModelRequest(messages=()),
-                hooks=LoopHooks(answer_tool_calls=output_limit_policy()),
+                hooks=LoopHooks(answer_tool_calls=OutputLimitPolicy().answer_tool_calls),
             ),
         )
 
