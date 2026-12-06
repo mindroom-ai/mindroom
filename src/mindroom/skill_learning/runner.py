@@ -1,12 +1,4 @@
-"""Reply counts and the skill reviews they start.
-
-Like Hermes' counter, each completed response to a person adds its model replies, one per tool-calling step plus the
-final answer, to its conversation's count, and a ``skill_manage`` call restarts the count. Once the count reaches the
-review interval it restarts and a review starts in the background, so it never delays a reply; a response starting in
-the same conversation cancels the running review. Counts live in memory, like Hermes', so a restart forgets them.
-Conversations are keyed by agent, private worker scope, and session, never by requester, so a shared thread is
-reviewed once however many people talk in it.
-"""
+"""Schedule evidence-gated skill reviews per agent, private instance, and conversation."""
 
 from __future__ import annotations
 
@@ -15,6 +7,7 @@ import contextvars
 import difflib
 import json
 import re
+import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import partial
@@ -23,7 +16,6 @@ from typing import TYPE_CHECKING, Protocol
 from mindroom.background_tasks import create_background_task, run_blocking_until_complete
 from mindroom.constants import SKILL_REVIEW_NOTICE_CONTENT_KEY, SKIP_MENTIONS_KEY
 from mindroom.llm.request_context import bind_llm_request_log_context
-from mindroom.llm.runs import RunRecord
 from mindroom.logging_config import bound_log_context, get_logger
 from mindroom.matrix.client_delivery import send_message_result
 from mindroom.matrix.message_builder import build_message_content
@@ -33,7 +25,7 @@ from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.skill_learning.library import archive_unused_skills
 from mindroom.skill_learning.reviewer import review_conversation
 from mindroom.skill_learning.tools import ReviewFile, ReviewProgress, library_turn
-from mindroom.skill_learning.transcript import count_model_replies
+from mindroom.skill_learning.transcript import p3_signals, run_called_skill_manage, unreviewed_runs
 from mindroom.tool_system.skills import agent_workspace_skills_root
 
 if TYPE_CHECKING:
@@ -44,6 +36,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.session_storage.types import ConversationSession
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 __all__ = ["SkillReviewRunner"]
@@ -65,7 +58,7 @@ class _NoticeBot(Protocol):
 
 @dataclass(frozen=True)
 class _ReviewScope:
-    """One conversation a review covers, with the scope of the latest person whose response counted in it."""
+    """A conversation and the execution identity of the turn that triggered its review."""
 
     agent: str
     session: str
@@ -78,15 +71,18 @@ class _ReviewScope:
         return f"{self.agent}:{worker}{self.session}"
 
 
-def _response_replies(
-    config: Config,
-    runtime_paths: RuntimePaths,
-    scope: _ReviewScope,
-    run_id: str,
-) -> tuple[int, bool]:
+@dataclass
+class _ReviewAttempt:
+    """A review's config generation (None after invalidation) and the runs it covers."""
+
+    generation: int | None
+    agent: str
+    latest_run_id: str
+
+
+def _load_session(config: Config, runtime_paths: RuntimePaths, scope: _ReviewScope) -> ConversationSession | None:
     storage = create_session_storage(scope.agent, config, runtime_paths, execution_identity=scope.identity)
-    run = storage.get_run(run_id)
-    return count_model_replies(run if isinstance(run, RunRecord) else None)
+    return storage.load_session(scope.session)
 
 
 def _review_log_context(scope: _ReviewScope, correlation_id: str) -> dict[str, str]:
@@ -113,12 +109,14 @@ def _skills_root(config: Config, runtime_paths: RuntimePaths, scope: _ReviewScop
 
 @dataclass
 class SkillReviewRunner:
-    """Own the process's reply counts and running skill reviews, at most one per conversation."""
+    """Own the process's watermarks, cooldowns, and running reviews, at most one per conversation."""
 
     runtime_paths: RuntimePaths
     bot_provider: Callable[[str], _NoticeBot | None]
-    _replies: dict[str, int] = field(default_factory=dict, init=False)
-    _reviews: dict[str, asyncio.Task[None]] = field(default_factory=dict, init=False)
+    _watermarks: dict[str, str] = field(default_factory=dict, init=False)
+    _last_attempt_at: dict[str, float] = field(default_factory=dict, init=False)
+    _reviews: dict[str, tuple[_ReviewAttempt, asyncio.Task[None]]] = field(default_factory=dict, init=False)
+    _generation: int = field(default=0, init=False)
     _stopped: bool = field(default=False, init=False)
 
     def cancel(
@@ -131,10 +129,10 @@ class SkillReviewRunner:
     ) -> None:
         """Stop a conversation's review because a response starts in it."""
         key = _ReviewScope(agent_name, session_id, identity).key(config, self.runtime_paths)
-        if (task := self._reviews.get(key)) is not None:
-            task.cancel()
+        if (running := self._reviews.get(key)) is not None and not running[1].cancelling():
+            running[1].cancel()
 
-    async def count(
+    async def maybe_review(
         self,
         config: Config,
         *,
@@ -144,44 +142,80 @@ class SkillReviewRunner:
         run_id: str,
         correlation_id: str,
     ) -> None:
-        """Add a person's completed response to its conversation's count, and start a review once the count is due.
-
-        ``correlation_id`` is the response's, which the review's logs carry.
-        """
+        """Check unreviewed evidence on turn completion and schedule a review only if qualified."""
+        settings = config.agents[agent_name].skill_learning
+        if self._stopped or not settings.enabled:
+            return
         scope = _ReviewScope(agent_name, session_id, identity)
-        replies, restarted = await asyncio.to_thread(_response_replies, config, self.runtime_paths, scope, run_id)
         key = scope.key(config, self.runtime_paths)
-        replies += 0 if restarted else self._replies.get(key, 0)
+        generation = self._generation
+        session = await asyncio.to_thread(_load_session, config, self.runtime_paths, scope)
+        if self._stopped or generation != self._generation or session is None:
+            return
+        after_run_id = self._watermarks.get(key)
+        runs = unreviewed_runs(session, after_run_id=after_run_id)
+        end = next((i for i, run in enumerate(runs, 1) if run.run_id == run_id), 0)
+        if not end:
+            return
+        if run_called_skill_manage(runs[end - 1]):
+            self._watermarks[key] = run_id
+            return
+        now = time.monotonic()
         running = self._reviews.get(key)
         if (
-            replies < config.agents[scope.agent].skill_learning.review_interval
-            or self._stopped
-            or (running is not None and not running.done())
+            (running is not None and not running[1].done())
+            or now - self._last_attempt_at.get(key, float("-inf")) < settings.cooldown_seconds
+            or not p3_signals(runs[:end])
         ):
-            self._replies[key] = replies
             return
-        # Like Hermes, the count restarts when a review starts.
-        self._replies[key] = 0
+        self._last_attempt_at[key] = now
+        attempt = _ReviewAttempt(generation, agent_name, run_id)
         task = create_background_task(
-            self._review(
-                config,
-                scope,
-                correlation_id,
-            ),
-            name=f"skill_review:{scope.agent}",
-            # A fresh context keeps the response's turn state, such as its log fields and queued messages, out of
-            # the review.
+            self._review(config, scope, correlation_id, key, after_run_id, attempt),
+            name=f"skill_review:{agent_name}",
+            # Keep the response's turn state, such as queued messages, out of the review.
             context=contextvars.Context(),
         )
-        self._reviews[key] = task
-        task.add_done_callback(lambda done: self._reviews.pop(key) if self._reviews.get(key) is done else None)
+        self._reviews[key] = (attempt, task)
+
+        def forget(done: asyncio.Task[None]) -> None:
+            if self._reviews.get(key) == (attempt, done):
+                del self._reviews[key]
+
+        task.add_done_callback(forget, context=contextvars.Context())
+
+    async def on_config_reload(self, previous_config: Config, new_config: Config) -> None:
+        """Invalidate and drain running reviews that relied on settings that have changed."""
+        self._generation += 1
+        all_changed = previous_config.ai_policy != new_config.ai_policy or previous_config.models != new_config.models
+        cancelled = []
+        for attempt, task in self._reviews.values():
+            name = attempt.agent
+            previous, current = previous_config.agents.get(name), new_config.agents.get(name)
+            if (
+                all_changed
+                or current is None
+                or (
+                    previous is not None
+                    and (
+                        previous.skill_learning != current.skill_learning
+                        or previous.allow_ai_tags != current.allow_ai_tags
+                    )
+                )
+            ):
+                attempt.generation = None
+                if not task.cancelling():
+                    task.cancel()
+                cancelled.append(task)
+        await asyncio.gather(*cancelled, return_exceptions=True)
 
     async def stop(self) -> None:
         """Stop every running review."""
         self._stopped = True
-        tasks = list(self._reviews.values())
+        tasks = [task for _, task in self._reviews.values()]
         for task in tasks:
-            task.cancel()
+            if not task.cancelling():
+                task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _review(
@@ -189,14 +223,26 @@ class SkillReviewRunner:
         config: Config,
         scope: _ReviewScope,
         correlation_id: str,
+        key: str,
+        after_run_id: str | None,
+        attempt: _ReviewAttempt,
     ) -> None:
         # The review runs in a fresh context, so it binds its conversation's fields, as the response's turn did, for
         # its LLM usage, request, and notice logs.
         log_context = _review_log_context(scope, correlation_id)
         with bound_log_context(**log_context), bind_llm_request_log_context(**log_context):
-            await self._run_review(config, scope)
+            await self._run_review(config, scope, after_run_id, attempt)
+        # A later chat skill_manage call may have moved this watermark while the review ran.
+        if attempt.generation is not None and not self._stopped and self._watermarks.get(key) == after_run_id:
+            self._watermarks[key] = attempt.latest_run_id
 
-    async def _run_review(self, config: Config, scope: _ReviewScope) -> None:
+    async def _run_review(
+        self,
+        config: Config,
+        scope: _ReviewScope,
+        after_run_id: str | None,
+        attempt: _ReviewAttempt,
+    ) -> None:
         settings = config.agents[scope.agent].skill_learning
         progress = ReviewProgress()
         try:
@@ -222,6 +268,7 @@ class SkillReviewRunner:
                     identity=scope.identity,
                     skills_root=skills_root,
                     progress=progress,
+                    after_run_id=after_run_id,
                 ),
                 timeout=settings.timeout_seconds,
             )
@@ -231,8 +278,8 @@ class SkillReviewRunner:
             logger.exception("Skill review failed")
         finally:
             # The notice runs on its own, so a new response that stops the review after its writes landed cannot stop
-            # the notice too; shutdown sends none.
-            if settings.notify and progress.changes and not self._stopped:
+            # the notice too; shutdown and config invalidation send none.
+            if settings.notify and progress.changes and not self._stopped and attempt.generation is not None:
                 create_background_task(self._notify(scope, progress), name=f"skill_notice:{scope.agent}")
         logger.info("Skill review finished", changed=sorted(progress.changes))
 

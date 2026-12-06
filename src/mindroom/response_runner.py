@@ -456,11 +456,7 @@ def _skill_learning_enabled(config: Config, agent_name: str) -> bool:
 
 
 def _requested_by_a_person(origin: TurnOrigin) -> bool:
-    """Whether a turn counts toward skill learning.
-
-    Like Hermes skipping cron reviews, automated runs, job follow-ups, and replies to other agents never count toward a
-    review; they have no human to learn from.
-    """
+    """Whether this turn can trigger a skill review: not a job follow-up, automation, or another agent's request."""
     return (
         origin.requester_kind == SenderKind.USER
         and origin.intent is not TurnIntent.JOB_FOLLOW_UP
@@ -579,11 +575,11 @@ class ResponseRunner:
         if not _requested_by_a_person(request.response_envelope.origin):
             return None
 
-        async def count(run_id: str) -> None:
+        async def maybe_review(run_id: str) -> None:
             current = self.deps.runtime.config
             if not _skill_learning_enabled(current, agent_name):
                 return
-            await reviews.count(
+            await reviews.maybe_review(
                 current,
                 agent_name=agent_name,
                 session_id=session_id,
@@ -592,7 +588,7 @@ class ResponseRunner:
                 correlation_id=correlation_id_for_request(request),
             )
 
-        return count
+        return maybe_review
 
     def _note_final_delivery_timing(self, request: ResponseRequest, delivery: FinalDeliveryOutcome) -> None:
         """Mark the terminal visible reply and response completion for one delivery."""

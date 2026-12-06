@@ -3549,6 +3549,32 @@ async def test_knowledge_reindex_waits_for_publication_before_using_looser_polic
 
 
 @pytest.mark.asyncio
+async def test_skill_review_invalidation_runs_immediately_after_config_publish(tmp_path: Path) -> None:
+    """The runtime drains stale skill reviewers on the new config before applying other published services."""
+    previous = _runtime_bound_config(_owner_reload_config([]), tmp_path)
+    previous.agents["general"].skill_learning.enabled = True
+    incoming = previous.model_copy(deep=True)
+    incoming.agents["general"].skill_learning.enabled = False
+    runtime = _MultiAgentOrchestrator(runtime_paths_for(previous), config=previous)
+    apply_plugins = AsyncMock()
+
+    async def reload(old: Config, new: Config) -> None:
+        assert old is previous
+        assert new is incoming
+        assert runtime.config is new
+        apply_plugins.assert_not_awaited()
+
+    with (
+        patch.object(runtime.skill_reviews, "on_config_reload", side_effect=reload) as reviews,
+        patch.object(runtime._plugin_lifespans, "apply_published", new=apply_plugins),
+        patch.object(runtime, "_sync_runtime_support_services", new=AsyncMock()),
+    ):
+        await runtime._apply_config_update_plan(previous, ConfigUpdatePlan(new_config=incoming))
+    reviews.assert_awaited_once_with(previous, incoming)
+    apply_plugins.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_config_risk_warning_failure_does_not_abort_reload() -> None:
     """The new config finishes applying even if an advisory check fails after the old bot stops."""
     new_config = _owner_reload_config(["lobby"], display_name="Generalist")

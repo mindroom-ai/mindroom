@@ -3,8 +3,8 @@
 An agent turn, an approval resume, a delegated child's resume, a team member's run or resume, and a team leader's
 turn or resume install the hooks ``_loop_hooks`` composes once: the wait budget of managed tool-job calls, the
 participation gate, the approval receipt, mid-turn compaction, the run's checkpoints, the output-limit answer,
-portable tool search, the tool-call middleware, the queued-message and tool-job notices, and the skill-review capture. Which of those a run
-has is an input: ``agent_loop_hooks`` and ``leader_loop_hooks`` name what an agent's and a leader's run differ by,
+portable tool search, the tool-call middleware, and the queued-message and tool-job notices. Which of those a run has
+is an input: ``agent_loop_hooks`` and ``leader_loop_hooks`` name what an agent's and a leader's run differ by,
 and ``HookTurn`` holds what every run takes from its turn. Every run has the approval receipt hook; the hook adds
 the receipt only to the runs the bound approval continuation names (``mindroom.approval.receipt``). Every agent run
 likewise has the hook that publishes a delegated child's usage, which does nothing in any other run
@@ -206,9 +206,8 @@ def agent_loop_hooks(
 def leader_loop_hooks(built: BuiltTeam, turn: HookTurn) -> LoopHooks:
     """Return the hooks of one team leader's turn or resume, from the built team's model, history settings, and jobs.
 
-    The leader compacts in the team's scope. It has no participation gate, deferred tools, job definitions, or
-    skill-review capture; it owns the turn's queued-message notices and its reply's steering, and hears of its
-    team's ended jobs.
+    The leader compacts in the team's scope. It has no participation gate, deferred tools, or job definitions.
+    It owns the turn's queued-message notices and reply steering, and hears of its team's ended jobs.
     """
     jobs = built.leader_jobs
     # A rebuilt leader can resume without prepared history; its current surface bounds new marks too.

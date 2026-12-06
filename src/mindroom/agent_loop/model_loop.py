@@ -127,8 +127,7 @@ class LoopState:
 
     ``messages`` is the live list the loop sends and appends to, so a hook rewrites it in place; ``offered`` holds the
     functions that answer the run's calls; ``tools`` are the definitions this request offers, which start as the
-    offered functions' own and which a hook may extend (the wait budget job admission accepts) or replace (a skill
-    review offering the definitions of the request it forks); ``record`` is the running run, whose tool executions,
+    offered functions' own and which a hook may extend (the wait budget job admission accepts) or replace; ``record`` is the running run, whose tool executions,
     paused ones included, the loop fills as it goes; ``request_template`` carries the per-run request settings, which a
     hook may replace for the rest of the run (mid-turn compaction turning the provider's compaction off after it
     compacted as text).
@@ -298,7 +297,7 @@ class LoopHooks:
       this telemetry hook are logged and ignored so they never disrupt a run.
     - ``on_login_fallback``: reports the selected model once its login fallback actually completed a model turn.
     - ``on_loop_end``: called once when the loop ends without an exception, with the final state and the last
-      request as sent, minus its run-local sink, when any was (the skill review's capture).
+      request as sent, minus its run-local sink, when a request was sent.
     """
 
     before_request: tuple[BeforeRequestHook, ...] = ()

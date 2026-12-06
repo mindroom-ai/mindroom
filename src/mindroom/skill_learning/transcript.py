@@ -15,7 +15,7 @@ from mindroom.constants import REDACTION_MAX_TEXT_INPUT_CHARS
 from mindroom.history.conversation_text import one_line, utterances
 from mindroom.history.interrupted_replay import is_interrupted_replay_run
 from mindroom.history.run_checkpoint import is_recovered_run
-from mindroom.history.run_visibility import is_model_history_visible_run, replays_in_scope
+from mindroom.history.run_visibility import replays_in_scope
 from mindroom.history.types import owner_scope
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.path_confinement import open_directory_within_root, read_regular_file_within_root
@@ -32,7 +32,6 @@ if TYPE_CHECKING:
 __all__ = [
     "build_session_digest",
     "build_standing_context_index",
-    "count_model_replies",
     "p3_signals",
     "run_called_skill_manage",
     "unreviewed_runs",
@@ -62,19 +61,6 @@ def unreviewed_runs(session: ConversationSession, *, after_run_id: str | None = 
         elif isinstance(run, RunRecord) and replays_in_scope(run, scope):
             runs.append(run)
     return runs
-
-
-def count_model_replies(run: RunRecord | None) -> tuple[int, bool]:
-    """Count model replies after the last skill_manage call for the interval-based runner."""
-    replies, restarted = 0, False
-    if run is None or not is_model_history_visible_run(run):
-        return replies, restarted
-    for message in own_model_messages(run):
-        if _called_skill_manage(message):
-            replies, restarted = 0, True
-        else:
-            replies += 1
-    return replies, restarted
 
 
 def _called_skill_manage(message: Message) -> bool:

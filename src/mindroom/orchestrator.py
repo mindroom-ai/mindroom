@@ -1510,7 +1510,7 @@ class _MultiAgentOrchestrator:
         self._bind_trigger_runtimes()
         await self._emit_config_reloaded(plan, changed_entities)
 
-    async def _apply_config_update_plan(self, current_config: Config, plan: ConfigUpdatePlan) -> bool:
+    async def _apply_config_update_plan(self, current_config: Config, plan: ConfigUpdatePlan) -> bool:  # noqa: PLR0915
         """Apply one computed config update plan: stop what changes, publish the new config, then start."""
         # Accounts are ready, and their names checked, before anything stops or the config publishes.
         if plan.start or plan.restart or plan.mindroom_user_changed:
@@ -1535,6 +1535,7 @@ class _MultiAgentOrchestrator:
                         dispose_plugins(staged.generation)
                     raise
                 self._publish_config(plan, staged)
+                await self._skill_reviews.on_config_reload(current_config, plan.new_config)
                 await self._plugin_lifespans.apply_published()
                 # Now that the removal is published, recovery can judge the removed owners as gone.
                 await self._approval_recovery.reconcile_unavailable_entities(unsettled_removals)

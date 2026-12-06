@@ -6902,6 +6902,7 @@ expose = [
     "SECRET_TOOLS_PROMPT",
     "SKILLS_TOOL_USAGE_PROMPT",
     "SKILL_REVIEW_PROMPT",
+    "SKILL_TRIAGE_PROMPT",
     "SUBAGENT_IDENTITY_CONTEXT_TEMPLATE",
     "SUBAGENT_RESTART_CONTINUATION_PROMPT",
     "SUBAGENT_UPDATE_FOLLOW_UP_PROMPT",
@@ -15858,6 +15859,31 @@ depends_on = [
     "mindroom.logging_config",
 ]
 visibility = ["mindroom.api.skills", "mindroom.skill_learning.runner", "mindroom.skill_learning.tools"]
+
+[[interfaces]]
+from = ["mindroom.skill_learning.library"]
+expose = [
+    "MAX_LEARNED_SKILLS_PER_WORKSPACE",
+    "MAX_LEARNED_SKILL_MD_CHARS",
+    "MAX_LEARNED_SKILL_TOTAL_BYTES",
+    "MAX_LEARNED_SUPPORT_FILES",
+    "MAX_LEARNED_SUPPORT_FILE_CHARS",
+    "MAX_SKILL_FILE_CHARS",
+    "SkillEditError",
+    "SkillFile",
+    "archive_unused_skills",
+    "content_digest",
+    "create_skill",
+    "learned_skill_directories",
+    "read_skill_file",
+    "remove_skill_file",
+    "skill_read_call",
+    "skill_tree_stats",
+    "support_file_paths",
+    "validate_installed_skill_update",
+    "validate_skill_content",
+    "write_skill_file",
+]
 
 [[modules]]
 path = "mindroom.skill_learning.transcript"

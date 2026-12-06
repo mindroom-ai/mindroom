@@ -78,7 +78,7 @@ MAX_LEARNED_SKILL_MD_CHARS = 12_000
 MAX_LEARNED_SUPPORT_FILE_CHARS = 16_000
 MAX_LEARNED_SUPPORT_FILES = 6
 MAX_LEARNED_SKILL_TOTAL_BYTES = 64_000
-MAX_LEARNED_SKILLS_PER_WORKSPACE = 32  # privata: ignore — public learner limit.
+MAX_LEARNED_SKILLS_PER_WORKSPACE = 32
 # A worker can fill the tree; fail closed rather than calculating a partial budget.
 _MAX_TREE_ENTRIES = 4096
 _PRUNE = "Prune stale or redundant lines in place."

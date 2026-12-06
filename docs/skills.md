@@ -122,7 +122,7 @@ A workspace skill created during a turn becomes available on the next agent run,
 ## Automatic skill learning
 
 Automatic skill learning follows the self-improvement loop of [Hermes Agent](https://github.com/NousResearch/hermes-agent).
-After enough work in a conversation, a background review maintains a small library of class-level skills in the agent's workspace, and unused learned skills are archived.
+At the end of a turn with evidence worth reviewing, a background learner can maintain a small library of reusable skills in the agent's workspace and archive inactive learned skills.
 It is opt-in for each agent:
 
 ```yaml
@@ -148,10 +148,11 @@ All `agents.<name>.skill_learning` fields are optional, and unknown fields are r
 
 | Field | Type | Default | Bounds and behavior |
 |---|---|---|---|
-| `enabled` | boolean | `false` | Count completed standalone responses, review conversations that reach the interval, and offer the `skill_manage` tool. |
+| `enabled` | boolean | `false` | Check eligible completed turns for learning signals and offer the `skill_manage` tool. |
 | `model` | string or null | `null` | Editor model alias from `models`. With `null`, use the agent's current conversation model without chat-only budget or cheap-model substitutions. |
 | `triage_model` | string or null | `null` | Optional model alias for a candidate filter before the editor. With `null`, run the editor directly. |
-| `review_interval` | integer | `10` | 1–1000 model replies per conversation between reviews. |
+| `cooldown_seconds` | integer | `1800` | 0–86400 seconds between review attempts in the same conversation. |
+| `review_interval` | integer | `10` | Deprecated; accepted for compatibility but ignored. |
 | `timeout_seconds` | integer | `90` | 10–900 seconds for the model review, including triage if configured. |
 | `max_input_tokens` | integer | `100000` | 4000–600000 editor input tokens across requests, capped at 75% of the model's `context_window` if configured. |
 | `max_tool_calls` | integer | `6` | 1–32 editor tool calls per review. |
@@ -160,14 +161,11 @@ All `agents.<name>.skill_learning` fields are optional, and unknown fields are r
 
 ### When reviews run
 
-Each conversation keeps a count of model replies: one for each tool-calling step and one for the final answer.
-Only successful standalone-agent responses to a person in Matrix count.
-Team responses, responses another agent asked for, scheduled, hook, and external-trigger responses, responses that resume after an approval, and runs resumed after a restart never count.
-A response that calls `skill_manage` restarts the count from its last call, except in minimal mode, where `skill_manage` runs through the command line.
-Once the count reaches `review_interval`, it restarts and the review starts in the background, so it never delays a reply.
-A new response in the same conversation stops a running review.
-Counts are per agent or private instance and conversation, not per requester, so a thread shared by several people is reviewed once.
-Counts live in memory, so a restart starts every count over, and a review that fails or is stopped is not retried.
+Successful standalone agent turns in response to a person check unreviewed conversation evidence. Team turns, contact turns, automations, job follow-ups, and approval resumes do not trigger reviews. A review starts in the background only when the evidence contains a human correction cue, significant tool friction, or a tool error after a successful skill load.
+
+A completed turn that calls `skill_manage` marks the evidence through that turn as handled instead of starting a review. After any attempt, including one that makes no edits, fails, or times out, the conversation waits `cooldown_seconds` before another attempt. Unreviewed evidence retains its place during the cooldown; there is no timer that starts a review on its own.
+
+A new turn in the same conversation stops the running review without marking its evidence as reviewed. On reload, removing an agent, changing its skill-learning or AI policy settings, or changing the global AI policy or model definitions stops the affected reviews. Cooldowns and review watermarks live in memory per agent or private instance and conversation, not per requester, and reset on process restart.
 
 ### What a review sees
 

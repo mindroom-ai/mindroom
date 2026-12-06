@@ -151,9 +151,16 @@ def _context_tokens(config: Config, model: ModelProvider, model_name: str, metri
 
 
 def _review_hooks(config: Config, model: ModelProvider, model_name: str, metrics: RunMetrics, limit: int) -> LoopHooks:
+    spent = last_reported = last_estimate = 0
+
     async def within_budget(state: LoopState) -> RequestDecision:
-        spent = _context_tokens(config, model, model_name, metrics)
-        if spent + model.request_tokens(state.request()) <= limit:
+        nonlocal spent, last_reported, last_estimate
+        reported = _context_tokens(config, model, model_name, metrics)
+        # Charge an estimate for requests whose provider omitted input usage.
+        spent += (reported - last_reported) or last_estimate
+        last_reported = reported
+        last_estimate = model.request_tokens(state.request())
+        if spent + last_estimate <= limit:
             return SendRequest()
         logger.info("Skill review reached its input budget", budget_tokens=limit, spent_tokens=spent)
         return EndRun()
