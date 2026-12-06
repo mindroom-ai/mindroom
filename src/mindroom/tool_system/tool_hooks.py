@@ -17,6 +17,7 @@ from dataclasses import dataclass, field, replace
 from functools import reduce
 from itertools import islice
 from typing import TYPE_CHECKING, Any, cast
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from mindroom.ai_policy import (
@@ -52,7 +53,7 @@ from mindroom.oauth.providers import (
     is_oauth_connection_required_result,
     oauth_connection_required_payload,
 )
-from mindroom.redaction import REDACTED, redact_agent_cli_tokens
+from mindroom.redaction import REDACTED, redact_issued_tokens
 from mindroom.secret_requests import secret_holder, temporary_secrets
 from mindroom.timing import elapsed_ms_since, emit_timing_event
 from mindroom.tool_jobs.control import job_checkpoint
@@ -913,7 +914,9 @@ async def _execute_bridge(  # noqa: C901, PLR0915
         await finish("blocked_before_body", timing.result_ready(), error=stopped, blocked=True)
         raise
 
-    masked_text = _given_secret_masker(given)
+    # The broker puts its token in the proxy URL's username; its other environment values are not credentials.
+    broker_token = urlsplit(broker_env.values.get("HTTPS_PROXY") or "").username
+    masked_text = _given_secret_masker(given, broker_token=broker_token)
     masked = _without_given_secrets(func, masked_text, mask_structured=bool(given))
 
     async def tool(**kwargs: Any) -> _ToolHookResult:  # noqa: ANN401 - the tool's own arguments
@@ -991,21 +994,21 @@ async def _given_secrets(identity: ToolExecutionIdentity | None, runtime_paths: 
     return given
 
 
-def _given_secret_masker(given: Mapping[str, str]) -> Callable[[str], str]:
-    if not given:
-        return redact_agent_cli_tokens
+def _given_secret_masker(given: Mapping[str, str], *, broker_token: str | None = None) -> Callable[[str], str]:
     # Longest first, so a value that holds another leaves no tail beside the shorter one's mask.
-    values = sorted((value for value in given.values() if value), key=len, reverse=True)
+    values = sorted((value for value in (*given.values(), broker_token) if value), key=len, reverse=True)
+    if not values:
+        return redact_issued_tokens
 
     def masked_text(text: str) -> str:
-        # Recognize CLI capabilities before an exact temporary value can break up a token's spelling.
-        return reduce(lambda current, value: current.replace(value, REDACTED), values, redact_agent_cli_tokens(text))
+        # Recognize issued capabilities before an exact value can break up a token's spelling.
+        return reduce(lambda current, value: current.replace(value, REDACTED), values, redact_issued_tokens(text))
 
     return masked_text
 
 
 async def mask_given_secret_text(text: str, identity: ToolExecutionIdentity, runtime_paths: RuntimePaths) -> str:
-    """Mask prefixed CLI credentials and exact copies of active secrets."""
+    """Mask issued CLI and broker tokens and exact copies of active conversation secrets."""
     return _given_secret_masker(await _given_secrets(identity, runtime_paths))(text)
 
 
@@ -1036,7 +1039,7 @@ def _mask_tool_mapping(
     mask_structured: bool,
 ) -> dict[object, object]:
     # Copy only after the first change; clean JSON results keep their original containers.
-    masked_key = mask if structured else redact_agent_cli_tokens
+    masked_key = mask if structured else redact_issued_tokens
     updated = None
     for index, (key, item) in enumerate(result.items()):
         safe_key = masked_key(key) if isinstance(key, str) else masked_key(str(key)) if structured else key
@@ -1107,7 +1110,7 @@ def _without_given_secrets(
     *,
     mask_structured: bool,
 ) -> Callable[..., Awaitable[_ToolHookResult]]:
-    """Mask the conversation's secrets and CLI credentials in what the tool shows, even across replies.
+    """Mask the conversation's secrets and issued tokens in what the tool shows, even across replies.
 
     Every call in the conversation is covered, since a later call may read what a command wrote. The call record,
     tool trace, hooks, and callers see masked text and results. Explicit structured results also mask keys and

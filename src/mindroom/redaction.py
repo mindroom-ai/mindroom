@@ -29,10 +29,11 @@ __all__ = [
     "MAX_CANONICAL_JSON_INTEGER",
     "REDACTED",
     "REDACTION_FAILED",
+    "REPORT_VIEW_LINK_SEGMENT",
     "URL_PATTERN",
     "nests_beyond_redaction_depth",
-    "redact_agent_cli_tokens",
     "redact_config_text",
+    "redact_issued_tokens",
     "redact_log_event",
     "redact_private_keys",
     "redact_sensitive_data",
@@ -43,6 +44,7 @@ __all__ = [
 _TRUNCATED = "... [truncated]"
 _MAX_LOG_COLLECTION_ITEMS = 100
 _MAX_DEPTH = 32
+REPORT_VIEW_LINK_SEGMENT = re.compile(r"~(\d{1,12})\.([0-9a-f]{64})")
 # Any scheme, not just the web ones. Userinfo credentials are a property of the
 # URI grammar rather than of HTTP, and the schemes that carry the most damaging
 # ones here are database URLs: `postgresql://user:password@host/db` reaches logs
@@ -114,7 +116,7 @@ _PRIVATE_KEY_PATTERN = re.compile(
 # and a 43-character HMAC-SHA256, so dotted names such as `mrb1.example.com` stay visible.
 _BROKER_TOKEN_PATTERN = r"mrb1\.[A-Za-z0-9_-]{100,}+\.[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])"  # noqa: S105
 _CLI_TOKEN_PATTERN = r"(?:mrcli_[A-Za-z0-9_-]{32,}+|mrwin_[A-Za-z0-9_-]{24,}+)"  # noqa: S105
-_CLI_TOKEN_RE = re.compile(_CLI_TOKEN_PATTERN)
+_ISSUED_TOKEN_RE = re.compile(rf"{_CLI_TOKEN_PATTERN}|{_BROKER_TOKEN_PATTERN}")
 _TOKEN_LIKE_PATTERN = re.compile(
     r"(?<![A-Za-z0-9])(?P<token>("
     r"(?:sk|pk)-[A-Za-z0-9._-]+"
@@ -123,7 +125,6 @@ _TOKEN_LIKE_PATTERN = re.compile(
     r"|gh(?:p|o|u|s|r)_[A-Za-z0-9_]+"
     r"|github_pat_[A-Za-z0-9_]+"
     r"|AIza[0-9A-Za-z_-]+"
-    rf"|{_BROKER_TOKEN_PATTERN}"
     r"))(?![A-Za-z0-9])",
 )
 _TOKEN_LIKE_MARKERS = (
@@ -147,7 +148,6 @@ _TOKEN_LIKE_MARKERS = (
     "ghr_",
     "github_pat_",
     "AIza",
-    "mrb1.",
 )
 # Reviewer-facing copies hide only credentials in known token formats with realistic lengths, so hosts,
 # paths, and short names such as `sk-deploy.sh` stay visible; a token may end a sentence but not a file
@@ -765,7 +765,7 @@ def _redact_sensitive_text(value: str, *, max_length: int | None, prose: bool = 
         redacted = _BEARER_TOKEN_PATTERN.sub(redact_phrase_token, redacted)
     if has_api_key_message:
         redacted = _API_KEY_MESSAGE_PATTERN.sub(redact_phrase_token, redacted)
-    redacted = redact_agent_cli_tokens(redacted)
+    redacted = redact_issued_tokens(redacted)
     if has_token:
         redacted = _TOKEN_LIKE_PATTERN.sub(redact_token, redacted)
     if has_assignment:
@@ -816,11 +816,11 @@ def _redact_sensitive_text_fail_closed(value: str, *, max_length: int | None, pr
         return _truncate_text(REDACTION_FAILED, max_length)
 
 
-def redact_agent_cli_tokens(text: str) -> str:
-    """Mask CLI capabilities even when their issuing response is not in scope."""
-    if "mrcli_" not in text and "mrwin_" not in text:
+def redact_issued_tokens(text: str) -> str:
+    """Mask CLI and broker capabilities even when the call that received them is no longer in scope."""
+    if "mrcli_" not in text and "mrwin_" not in text and "mrb1." not in text:
         return text
-    return _CLI_TOKEN_RE.sub(REDACTED, text)
+    return _ISSUED_TOKEN_RE.sub(REDACTED, text)
 
 
 def redact_sensitive_text(value: str, *, max_length: int | None = None) -> str:

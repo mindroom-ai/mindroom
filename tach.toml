@@ -2977,6 +2977,7 @@ depends_on = [
     "mindroom.api.config_lifecycle",
     "mindroom.api.report_headers",
     "mindroom.origins",
+    "mindroom.redaction",
     "mindroom.report_publishing",
 ]
 
