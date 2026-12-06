@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import ctypes
 import sys
+from importlib import import_module
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 
 import pytest
 
+from mindroom.desktop import macos_skylight
 from mindroom.desktop.accessibility import AccessibilityError, DesktopRect
 from mindroom.desktop.macos_input import (
     click,
@@ -20,8 +24,16 @@ from mindroom.desktop.macos_input import (
     type_text_background,
 )
 from mindroom.desktop.os_safety import _MINDROOM_SYNTHETIC_EVENT_USER_DATA, UserInterruptedError
+from mindroom.desktop.provider import PyAutoGuiDesktopProvider, _scroll_clicks
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 WINDOW_RECT = DesktopRect(100, 200, 800, 600)
+_SCROLL_PID = 42
+_SCROLL_WINDOW_ID = 99
+
+type _SendScroll = Callable[[str, tuple[int, int], int | None], object]
 
 
 @pytest.fixture
@@ -305,6 +317,106 @@ def test_scroll_background_uses_window_local_wheel_coordinates(
     [wheel] = [event for _, event, _ in skylight.posts if "wheel" in event]
     assert wheel["point"] == point
     assert wheel["win_loc"] == expected_win_loc
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Requires macOS Quartz/AppKit")
+class TestNativeMacOSScroll:
+    """Inspect native events without opening a window or sending input to the session."""
+
+    @pytest.fixture
+    def send_scroll(self, monkeypatch: pytest.MonkeyPatch) -> _SendScroll:
+        """Substitute the window list and intercept final delivery; build all events with Quartz and SkyLight."""
+        quartz = import_module("Quartz")
+        posted: list[tuple[int | None, object]] = []
+
+        def capture_hid(tap: int, event: object) -> None:
+            assert tap == quartz.kCGHIDEventTap
+            posted.append((None, event))
+
+        def capture_pid(pid: int, event: object, *, attach_auth_message: bool = False) -> bool:
+            assert not attach_auth_message
+            posted.append((pid, event))
+            return True
+
+        window = {
+            quartz.kCGWindowOwnerPID: _SCROLL_PID,
+            quartz.kCGWindowNumber: _SCROLL_WINDOW_ID,
+            quartz.kCGWindowLayer: 0,
+            quartz.kCGWindowBounds: quartz.CGRectCreateDictionaryRepresentation(
+                ((WINDOW_RECT.x, WINDOW_RECT.y), (WINDOW_RECT.width, WINDOW_RECT.height)),
+            ),
+        }
+        monkeypatch.setattr(quartz, "CGWindowListCopyWindowInfo", lambda *_args: [window])
+        monkeypatch.setattr(quartz, "CGEventPost", capture_hid)
+        monkeypatch.setattr(quartz, "CGEventPostToPid", capture_pid)
+        monkeypatch.setattr(macos_skylight, "post_to_pid", capture_pid)
+        # _scroll_input needs no instance state on Darwin. Avoid PyAutoGUI and AX initialization.
+        provider = PyAutoGuiDesktopProvider.__new__(PyAutoGuiDesktopProvider)
+
+        def send(direction: str, point: tuple[int, int], pid: int | None) -> object:
+            posted.clear()
+            provider._scroll_input(
+                direction,
+                _scroll_clicks(direction, pages=1),
+                *point,
+                process_id=pid,
+                window_rect=WINDOW_RECT,
+                window_id=_SCROLL_WINDOW_ID if pid is not None else None,
+            )
+            # The move/settle events are captured too, so neither path can move the cursor.
+            [(recipient, event)] = [
+                post for post in posted if quartz.CGEventGetType(post[1]) == quartz.kCGEventScrollWheel
+            ]
+            assert recipient == pid
+            return event
+
+        return send
+
+    @pytest.mark.parametrize("pid", [pytest.param(None, id="hid"), pytest.param(_SCROLL_PID, id="background")])
+    @pytest.mark.parametrize(
+        ("direction", "expected_delta"),
+        [("down", (0.0, -3.0)), ("up", (0.0, 3.0)), ("right", (-3.0, 0.0)), ("left", (3.0, 0.0))],
+        ids=["down", "up", "right", "left"],
+    )
+    def test_appkit_wheel_direction_and_location(
+        self,
+        send_scroll: _SendScroll,
+        pid: int | None,
+        direction: str,
+        expected_delta: tuple[float, float],
+    ) -> None:
+        """Wheel payloads preserve line units, direction, and the requested screen point."""
+        appkit, quartz = import_module("AppKit"), import_module("Quartz")
+        point = (250, 375)
+        event = send_scroll(direction, point, pid)
+        ns_event = appkit.NSEvent.eventWithCGEvent_(event)
+        assert ns_event.type() == appkit.NSEventTypeScrollWheel
+        assert ns_event.hasPreciseScrollingDeltas() is False
+        assert (ns_event.scrollingDeltaX(), ns_event.scrollingDeltaY()) == expected_delta
+        location = quartz.CGEventGetLocation(event)
+        assert (location.x, location.y) == point
+        if pid is not None:
+            assert ns_event.windowNumber() == _SCROLL_WINDOW_ID
+
+    def test_background_wheel_window_coordinates(self, send_scroll: _SendScroll) -> None:
+        """Read the wheel's actual stored local coordinates, even without an NSWindow."""
+        appkit, objc = import_module("AppKit"), import_module("objc")
+
+        class CGPoint(ctypes.Structure):
+            _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
+
+        get_window_location = ctypes.CDLL(macos_skylight._CG).CGEventGetWindowLocation
+        get_window_location.argtypes = [ctypes.c_void_p]
+        get_window_location.restype = CGPoint
+
+        first = send_scroll("down", (250, 375), _SCROLL_PID)
+        second = send_scroll("down", (290, 400), _SCROLL_PID)
+        local_points = [get_window_location(objc.pyobjc_id(event)) for event in (first, second)]
+        assert [(point.x, point.y) for point in local_points] == [(150.0, 175.0), (190.0, 200.0)]
+
+        # With no registered NSWindow, AppKit reports flipped screen coordinates instead of the stored local point.
+        a, b = [appkit.NSEvent.eventWithCGEvent_(event).locationInWindow() for event in (first, second)]
+        assert (b.x - a.x, b.y - a.y) == (40.0, -25.0)
 
 
 @pytest.mark.parametrize(
