@@ -1211,11 +1211,11 @@ def _validate_completed_turn(turn: TurnCompleted | None, *, provider: str) -> Tu
     msg = turn.message
     has_text = bool(msg.get_content_string().strip())
     has_calls = bool(msg.tool_calls)
+    if not has_calls and has_text:
+        return turn
     if stop == "output_limit" and turn.raw_stop_reason == "model_context_window_exceeded":
         error_msg = "Model stopped with model_context_window_exceeded before completing the response"
         raise ContextWindowExceeded(error_msg, provider=provider, provider_code=turn.raw_stop_reason)
-    if not has_calls and has_text:
-        return turn
     detail = f" ({turn.raw_stop_reason})" if turn.raw_stop_reason else ""
     if stop == "tool_use" and not has_calls:
         error_msg = f"Model stopped with tool_use{detail} but returned no tool calls"

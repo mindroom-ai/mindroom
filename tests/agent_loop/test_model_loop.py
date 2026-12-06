@@ -2061,9 +2061,39 @@ async def test_empty_and_truncated_tool_responses_exhaust_one_retry_budget(*, la
     assert len(model.requests) == 3
 
 
+async def test_context_window_output_limit_preserves_partial_prose() -> None:
+    text = "Partial answer"
+    model = ScriptedModel(
+        [
+            [
+                TextDelta(text),
+                TurnCompleted(
+                    message=Message(role="assistant", content=text),
+                    stop_reason="output_limit",
+                    raw_stop_reason="model_context_window_exceeded",
+                ),
+            ],
+        ],
+    )
+
+    _, record = await run_loop(
+        spec(model),
+        _prompt(),
+        hooks=LoopHooks(retry_empty_output=OutputLimitPolicy().retry_empty_output),
+    )
+
+    assert record.content == text
+    assert len(model.requests) == 1
+
+
 @pytest.mark.parametrize(
     "message",
-    [Message(role="assistant"), Message(role="assistant", tool_calls=[tool_call("echo", "one")])],
+    [
+        Message(role="assistant"),
+        Message(role="assistant", reasoning_content="Still thinking."),
+        Message(role="assistant", tool_calls=[tool_call("echo", "one")]),
+    ],
+    ids=["empty", "reasoning", "tool-call"],
 )
 async def test_context_window_output_limit_is_not_corrected(message: Message) -> None:
     model = ScriptedModel(

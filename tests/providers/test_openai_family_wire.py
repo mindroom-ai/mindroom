@@ -357,6 +357,38 @@ async def test_chat_empty_output_limit_retries_only_read_only_hosted_work(
     assert len(wire.requests) == (2 if retry else 1)
 
 
+_GROQ_EXECUTED_TOOLS = [{"index": 0, "type": "search", "output": "Rain tomorrow."}]
+
+
+def test_groq_compound_executed_tools_mark_hosted_work() -> None:
+    stream = ChatStream(ChatWire(route="groq", system_role="system"))
+    payload = _chunk(
+        {"executed_tools": _GROQ_EXECUTED_TOOLS},
+        finish_reason="length",
+        x_groq={"usage": {**_USAGE, "server_tool_use": {"tool_search_requests": 1}}},
+    )
+
+    events = stream.add(ChatCompletionChunk.model_validate(payload["data"]))
+
+    assert [event for event in events if isinstance(event, StreamProgress)] == [
+        StreamProgress(commits=True, hosted_tool=True),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_groq_compound_does_not_repeat_hosted_work_after_an_empty_output_limit(tmp_path: Path) -> None:
+    config = {"provider": "groq", "id": "groq/compound", "api_key": "test-key"}
+    cut_off = _chat_reply(_chunk({"executed_tools": _GROQ_EXECUTED_TOOLS}, finish_reason="length"))
+    recovery = _chat_reply(_chunk({"content": "Pack a raincoat."}, finish_reason="stop"))
+    wire = Wire(encoded_response(cut_off), encoded_response(recovery))
+    agent = spec(openai_family_adapter(config, tmp_path, wire.respond))
+
+    with pytest.raises(ModelOutputLimitError):
+        await run_loop(agent, [_user()], hooks=LoopHooks(retry_empty_output=OutputLimitPolicy().retry_empty_output))
+
+    assert len(wire.requests) == 1
+
+
 @pytest.mark.asyncio
 async def test_usage_on_several_chat_chunks_adds_up(tmp_path: Path) -> None:
     """Each chunk's usage adds to the turn's, so every partial report and the final one hold the running sum.

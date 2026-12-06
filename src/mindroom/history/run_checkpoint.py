@@ -87,8 +87,8 @@ def checkpoint_hooks(
     """Return the hooks that checkpoint a run stored in ``storage``, or None for a run that stores no turn.
 
     The hooks save the run before a tool batch runs, so its row ends in the calls about to take effect, and before
-    each further request, so it holds accepted prose or the batch's results, including a subagent's answer the run
-    paused for. A checkpoint a reply can do without: a failed save is logged. ``on_saved``, when given, runs after
+    each further request, so it holds settled usage, accepted prose and tool results, including a subagent's answer
+    the run paused for. A checkpoint a reply can do without: a failed save is logged. ``on_saved``, when given, runs after
     each checkpoint whose row is written.
     """
     if storage is None or storage.store is None or storage.usage_kind is not None:
@@ -107,7 +107,7 @@ def checkpoint_hooks(
             await on_saved(run)
 
     async def before_request(state: LoopState) -> RequestDecision:
-        if state.record.tools or (state.record.content or "").strip():
+        if state.request_index > 0 or state.record.tools or (state.record.content or "").strip():
             await checkpoint(state)
         return SendRequest()
 
@@ -274,6 +274,26 @@ async def wake_was_folded(store: ConversationStore, session_id: str, scope: Hist
     return await asyncio.to_thread(has_folded_wake, store, session_id=session_id, scope_key=scope.key, event_ids=ids)
 
 
+def _recover_interrupted_attempt(
+    store: ConversationStore,
+    session: ConversationSession,
+    run: AnyRunRecord,
+    *,
+    natively: bool,
+) -> bool:
+    """Recover a replayable turn, or record the checkpoint's usage without making it visible."""
+    if natively and recover_interrupted_run(store, session, run):
+        return True
+    if (
+        run.status is RunStatus.cancelled
+        and not is_recovered_run(run)
+        and run.metrics is not None
+        and run.metrics.reported
+    ):
+        store.save_run(session, run, record_usage=True)
+    return False
+
+
 def recover_interrupted_turn(
     store: ConversationStore,
     session_id: str,
@@ -321,7 +341,7 @@ def recover_interrupted_turn(
             owner_run_fulfilled |= restored.fulfilled
         elif not source_event_ids(run.metadata).intersection(event_ids):
             continue
-        recovered = natively and recover_interrupted_run(store, session, run)
+        recovered = _recover_interrupted_attempt(store, session, run, natively=natively)
         was_recovered = is_recovered_run(run)
         if not natively and was_recovered and is_model_history_visible_run(run) and run.run_id in loaded:
             store.save_interrupted_record(session, replace(run, status=RunStatus.error, error=_CRASH_LOOP_ERROR))

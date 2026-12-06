@@ -642,6 +642,30 @@ def _chunk_usage(chunk: ChatCompletionChunk, wire: ChatWire) -> Mapping[str, Any
     return None if chunk.usage is None else chunk.usage.model_dump()
 
 
+def _executed_tool_name(tool: object) -> str:
+    """Read a Groq executed tool's name from either a mapping or an SDK model."""
+    kind = tool.get("type") if isinstance(tool, Mapping) else getattr(tool, "type", None)
+    if isinstance(kind, str) and kind:
+        return kind
+    name = tool.get("name") if isinstance(tool, Mapping) else getattr(tool, "name", None)
+    return name if isinstance(name, str) and name else "executed_tool"
+
+
+def _hosted_tool_progress(usage: Mapping[str, Any] | None, executed_tools: object) -> StreamProgress | None:
+    """Report one hosted tool marker per chunk, preferring a tool that commits the attempt."""
+    tool_use = usage.get("server_tool_use") if usage is not None else None
+    names: list[str] = []
+    if isinstance(tool_use, Mapping):
+        names.extend(
+            name
+            for name, count in tool_use.items()
+            if isinstance(name, str) and isinstance(count, int | float) and not isinstance(count, bool) and count > 0
+        )
+    if isinstance(executed_tools, list | tuple):
+        names.extend(_executed_tool_name(tool) for tool in executed_tools)
+    return max(map(hosted_tool_started, names), key=lambda event: event.commits, default=None)
+
+
 def _completed_tool_calls(calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Store each call under the id its later requests send, so its result and approval receipt name that id.
 
@@ -704,21 +728,29 @@ class ChatStream:
 
         The usage comes first, so a reply stopped while the chunk's deltas are delivered still settles it.
         """
-        events = self._add_usage(chunk)
-        if chunk.choices:
-            choice = chunk.choices[0]
+        events: list[StreamEvent] = []
+        usage = _chunk_usage(chunk, self.wire)
+        if usage is not None:
+            events.append(self._add_usage(usage))
+        choice = chunk.choices[0] if chunk.choices else None
+        delta = choice.delta if choice is not None else None
+        fields = _extra(delta)
+        executed_tools = getattr(delta, "executed_tools", None) or fields.get("executed_tools")
+        if (progress := _hosted_tool_progress(usage, executed_tools)) is not None:
+            events.append(progress)
+        if choice is not None:
             if choice.finish_reason is not None:
                 self.parts.finish_reason = choice.finish_reason
             native = _extra(choice).get("native_finish_reason")
             if isinstance(native, str) and native:
                 self.parts.native_finish_reason = native
-            if (delta := choice.delta) is not None:
+            if delta is not None:
                 events.extend(self._add_content(chunk, delta.content))
                 for position, call in enumerate(delta.tool_calls or ()):
                     self._add_call_delta(call, position)
                 if delta.tool_calls:
                     events.append(StreamProgress(produced_work=True))
-                events.extend(self._add_reasoning(_extra(delta)))
+                events.extend(self._add_reasoning(fields))
         return events
 
     def _add_content(self, chunk: ChatCompletionChunk, content: str | list[Any] | None) -> list[StreamEvent]:
@@ -777,9 +809,7 @@ class ChatStream:
         if call.type:
             entry["type"] = call.type
 
-    def _add_usage(self, chunk: ChatCompletionChunk) -> list[StreamEvent]:
-        if (usage := _chunk_usage(chunk, self.wire)) is None:
-            return []
+    def _add_usage(self, usage: Mapping[str, Any]) -> UsageReported:
         metrics = _usage_metrics(usage)
         if self.parts.usage is not None:
             metrics = self.parts.usage + metrics
@@ -795,21 +825,7 @@ class ChatStream:
             ):
                 metrics.context = TokenCounts(input_tokens=metrics.tokens.input_tokens)
         self.parts.usage = metrics
-        events: list[StreamEvent] = [UsageReported(metrics, final=False)]
-        if isinstance(tool_use := usage.get("server_tool_use"), Mapping):
-            # Report one marker per chunk, preferring any tool that commits the attempt.
-            progress = max(
-                (
-                    hosted_tool_started(name)
-                    for name, count in tool_use.items()
-                    if isinstance(count, int | float) and not isinstance(count, bool) and count > 0
-                ),
-                key=lambda event: event.commits,
-                default=None,
-            )
-            if progress is not None:
-                events.append(progress)
-        return events
+        return UsageReported(metrics, final=False)
 
     def finish(self) -> list[StreamEvent]:
         """End the consumed stream and return the text it held back; ``parts`` then holds the finished turn."""

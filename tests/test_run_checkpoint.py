@@ -16,6 +16,7 @@ import pytest
 from mindroom import loop_hooks
 from mindroom import reply_lifecycle as rl
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST, NO_HOOKS, ContinueText, LoopHooks, SendRequest, StopText
+from mindroom.agent_loop.output_limit import _EMPTY_OUTPUT_LIMIT_NOTICE
 from mindroom.agent_loop.run import resume_agent, run_agent
 from mindroom.ai import TurnResult, ai_response
 from mindroom.ai_policy import AIPolicyError
@@ -142,6 +143,7 @@ async def _respond(
     scheduled_history_budget: ScheduledHistoryBudget | None = None,
     sinks: TurnSinks | None = None,
     owner_run: OwnerRun | None = None,
+    recovered_model_calls: int = 0,
 ) -> TurnResult:
     ctx = replace(
         make_turn_context(
@@ -153,6 +155,7 @@ async def _respond(
         prompt=prompt,
         model_prompt=model_prompt,
         owner_run=owner_run,
+        recovered_model_calls=recovered_model_calls,
     )
     return await ai_response(ctx, runtime_paths_for(config), config, sinks=sinks)
 
@@ -768,6 +771,61 @@ async def test_a_recovered_run_counts_the_usage_its_checkpoints_left_out(
     assert _recorded_usage(storage) == [30]
     assert _recover(crashed)
     assert _recorded_usage(storage) == [30]
+
+
+@pytest.mark.asyncio
+async def test_empty_cutoff_checkpoints_spend_before_the_corrective_request(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A hard stop during correction preserves the settled request's usage and budget, but no native history."""
+    reached = asyncio.Event()
+
+    async def wait_for_restart() -> None:
+        reached.set()
+        await asyncio.Event().wait()
+
+    metrics = usage(7, 11)
+    corrective = await _crash_mid_call(
+        tmp_path,
+        monkeypatch,
+        [
+            [TurnCompleted(message=Message(role="assistant", metrics=metrics), stop_reason="output_limit")],
+            [Await(wait_for_restart)],
+        ],
+        reached=reached,
+    )
+    assert corrective.messages[-1].content == _EMPTY_OUTPUT_LIMIT_NOTICE
+    storage = tmp_path / "crashed"
+    config = _config(storage)
+    store = _store(config)
+    [logged] = store.logged_runs(_SESSION)
+    checkpoint = logged.run
+    assert checkpoint.status is RunStatus.cancelled
+    assert [(message.role, message.content) for message in checkpoint.messages] == [("user", "Do the work")]
+    assert _usage_rows(storage) == []
+
+    recovered = recover_interrupted_turn(store, _SESSION, _SCOPE, {_EVENT}, natively=True)
+    assert recovered.attempts == [checkpoint.run_id]
+    assert recovered.model_calls == 1
+    assert recovered.usage[checkpoint.run_id].tokens.total_tokens == 18
+    assert _recorded_usage(storage) == [18]
+    assert _recover(config) == [checkpoint.run_id]
+    [ledger] = _usage_rows(storage)
+    assert [request["metrics"]["total_tokens"] for request in ledger["requests"]] == [18]
+    [after] = store.logged_runs(_SESSION)
+    assert after.seq == logged.seq
+    assert after.run.status is RunStatus.cancelled
+    assert not is_recovered_run(after.run)
+
+    config.agents["general"].max_model_calls_per_turn = 2
+    model = ScriptedModel([calls(tool_call("read_file", "read", path="a")), answer("Should not run")])
+    install_model_providers(monkeypatch, {"default": model})
+    resumed = await _respond(config, recovered_model_calls=recovered.model_calls)
+
+    assert (resumed.model_calls, resumed.stop_reason) == (2, "max_model_calls")
+    [request] = model.requests
+    assert [message.content for message in request.messages if message.role != "system"] == ["Do the work"]
 
 
 def _stored_attempt(run_id: str, status: RunStatus, continued: Sequence[str] = ()) -> RunRecord:
