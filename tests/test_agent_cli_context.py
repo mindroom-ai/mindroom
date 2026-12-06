@@ -9,12 +9,16 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+import mindroom.tool_system.skills as skills_module
 from mindroom import agents
-from mindroom.agent_cli.context import PYTHON_CLI_NOTE
+from mindroom.agent_cli.context import PYTHON_CLI_NOTE, minimal_system_message
 from mindroom.agent_cli.minimal_agent import minimal_context_documents, minimal_turn, prepare_minimal_catalog
+from mindroom.agent_cli.protocol import ContextListOperation, ContextReadOperation
 from mindroom.agent_cli.response_owner import tool_catalog
+from mindroom.agent_cli.session import CliTurnOwner
 from mindroom.agent_loop.spec import RunContext
 from mindroom.config.agent import AgentConfig
+from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.error_handling import MinimalModeUnavailableError
 from mindroom.hooks.types import EnrichmentItem
 from mindroom.knowledge.search import KnowledgeSourceDescription
@@ -24,8 +28,8 @@ from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_system.agent_tool_calls import PreparedAgentToolCatalog
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import tool_runtime_context
-from mindroom.tool_system.skills import Skill, SkillsToolkit
-from mindroom.tool_system.toolkits import adapt_toolkit
+from mindroom.tool_system.worker_routing import agent_workspace_root_path
+from tests.conftest import live_turn_tools_for_test
 from tests.test_agent_cli_authority import _runtime_context
 from tests.turn_model_helpers import turn_model
 
@@ -36,12 +40,18 @@ if TYPE_CHECKING:
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
 
-def _minimal_build(runtime: ToolRuntimeContext, *, tools: tuple[str, ...] = ("shell",)) -> AgentBuild:
+def _minimal_build(
+    runtime: ToolRuntimeContext,
+    *,
+    tools: tuple[str, ...] = ("shell",),
+    skills: tuple[str, ...] = (),
+) -> AgentBuild:
     runtime.config.agents["helper"] = AgentConfig(
         display_name="Helper",
         role="Keep the build machine healthy.",
         instructions=["Check the disk before cleaning."],
         tools=list(tools),
+        skills=list(skills),
         memory_backend="file",
     )
     return agents.create_agent(
@@ -134,62 +144,109 @@ def test_the_knowledge_document_lists_each_base_the_agent_s_search_reaches(tmp_p
     assert documents["knowledge"] == "handbook: The team handbook.\nrunbooks: Operations runbooks."
 
 
-@pytest.mark.parametrize("reader_owner", ["agent", "other", None], ids=["available", "other-toolkit", "hidden"])
-def test_the_bootstrap_names_each_skill_and_its_document_says_where_its_files_live(
+@pytest.mark.asyncio
+async def test_live_context_reads_workspace_and_operator_skills(
     tmp_path: Path,
-    reader_owner: str | None,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A minimal agent learns its skills by name from the prompt and reads each as `skill:<name>`.
-
-    A workspace skill's directory is relative to the workspace, where Bash starts, so a worker's mount finds it.
-    """
-    build = _minimal_build(_runtime_context(tmp_path))
-    review = build.surface.output_file_policy.workspace_root / "skills" / "code-review"
-    tdd = tmp_path / "configured" / "tdd"
-    skills = (
-        Skill(
-            name="code-review",
-            description="Review a diff.",
-            instructions="Read the whole diff first.",
-            source_path=review,
-            references=("rubric.md",),
-            scripts=("check.py",),
-        ),
-        Skill(
-            name="tdd",
-            description="Test first.",
-            instructions="Write the failing test.",
-            source_path=tdd,
-        ),
-    )
-    build = replace(build, surface=replace(build.surface, skills=skills))
-    if reader_owner is not None:
-        toolkit = SkillsToolkit({skill.name: skill for skill in skills}, workspace_roots={})
-        adapted = adapt_toolkit(toolkit, key=None if reader_owner == "agent" else reader_owner)
-        build = replace(build, spec=replace(build.spec, toolkits=(*build.spec.toolkits, adapted)))
-
+    """The CLI lists without opening skills, reads current files, and exposes only paths usable by Bash."""
+    runtime = _runtime_context(tmp_path)
+    workspace = agent_workspace_root_path(runtime.runtime_paths.storage_root, "helper")
+    review = workspace / "skills/code-review"
+    tdd = tmp_path / "primary-only-skills/tdd"
+    for folder, content in ((review, "Read the whole diff first."), (tdd, "Write the failing test.")):
+        folder.mkdir(parents=True)
+        (folder / "SKILL.md").write_text(content)
+    monkeypatch.setattr(skills_module, "default_skill_roots", lambda _roots: [tdd])
+    build = _minimal_build(runtime, skills=("tdd",))
+    assert build.surface.output_file_policy is not None
+    assert not build.surface.output_file_policy.tools_use_workdir
     turn = minimal_turn(build, session_preamble="", transient_memory="", system_enrichment=(), transient_enrichment=())
-
     system = system_text(turn.system_messages)
-    assert "Skills: `code-review`, `tdd`; read one with `mindroom-agent context read skill:<name>`." in system
+    assert "Skills: `tdd`, `code-review`; read one with `mindroom-agent context read skill:<name>`." in system
     assert "Read the whole diff first." not in system
-    review_document = turn.context_documents["skill:code-review"]
-    assert review_document.startswith("code-review\nDirectory: skills/code-review\n")
-    assert "References: 'rubric.md'" in review_document
-    assert "Scripts: 'check.py'" in review_document
-    hints = [line for line in review_document.splitlines() if line.startswith("Read with `")]
-    if reader_owner == "agent":
-        assert len(hints) == 2
-        for hint, action in zip(hints, ("reference", "script"), strict=True):
-            argv = shlex.split(hint.removeprefix("Read with `").removesuffix("`."))
-            assert argv[:-1] == ["mindroom-agent", "tools", "call", "agent.skill", "--json"]
-            assert json.loads(argv[-1]) == {"action": action, "name": "code-review", "path": "<file>"}
-    else:
-        assert not hints
-    assert review_document.endswith("Read the whole diff first.")
-    assert turn.context_documents["skill:tdd"].startswith(f"tdd\nDirectory: {tdd.as_posix()}\n")
-    assert turn.context_documents["skill:tdd"].endswith("Write the failing test.")
-    assert not any(name.startswith("skill-") for name in turn.context_documents)
+    session = ConversationSession(session_id="session", kind="agent", owner_id="helper")
+    run = RunContext(run_id="run", user_id=runtime.requester_id, session=session)
+    catalog = tool_catalog(build, run=run, authority=runtime, storage=RunStorage(None, session, None))
+
+    async def allow(*_args: object) -> None:
+        pass
+
+    owner = live_turn_tools_for_test(
+        CliTurnOwner(runtime.execution_identity, "turn", "run"),
+        catalog=catalog,
+        authorize=allow,
+        context=turn.context_documents,
+        output_file_policy=build.surface.output_file_policy,
+    )
+    usage = workspace / "skills/.usage.json"
+    async with owner._window("bash-parent") as window:
+        listed = await owner.operation(ContextListOperation(operation="context.list"), window=window)
+        assert {item["name"] for item in listed["items"] if item["name"].startswith("skill:")} == {
+            "skill:tdd",
+            "skill:code-review",
+        }
+        assert not usage.exists()
+        # The following files did not exist when the agent build and context list were rendered.
+        (review / "checklist.md").write_text("Checks.")
+        (tdd / "templates").mkdir()
+        (tdd / "templates/unit.txt").write_text("Template.")
+        review_doc = await owner.operation(
+            ContextReadOperation(operation="context.read", name="skill:code-review"),
+            window=window,
+        )
+        operator_doc = await owner.operation(
+            ContextReadOperation(operation="context.read", name="skill:tdd"),
+            window=window,
+        )
+    await owner.close()
+    assert "last_used_at" in json.loads(usage.read_text())["code-review"]
+    assert review_doc["text"].startswith("code-review\nDirectory: skills/code-review\nFiles: 'checklist.md'")
+    assert review_doc["text"].endswith("Read the whole diff first.")
+    assert operator_doc["text"].startswith("tdd\nFiles: 'templates/unit.txt'")
+    assert str(tdd) not in operator_doc["text"]
+    hint = next(line for line in review_doc["text"].splitlines() if line.startswith("Read with `"))
+    argv = shlex.split(hint.removeprefix("Read with `").removesuffix("`."))
+    assert argv[:-1] == ["mindroom-agent", "tools", "call", "agent.skill", "--json"]
+    assert json.loads(argv[-1]) == {"name": "code-review", "path": "<file>"}
+
+
+def test_minimal_mode_does_not_offer_approval_hidden_skills(tmp_path: Path) -> None:
+    """A hidden skill is absent from both the bootstrap and every CLI context document."""
+    runtime = _runtime_context(tmp_path)
+    workspace = agent_workspace_root_path(runtime.runtime_paths.storage_root, "helper")
+    skill = workspace / "skills/private-guide"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("Not offered without approval.")
+    runtime.config.tool_approval = ToolApprovalConfig(
+        rules=[ApprovalRuleConfig(match="skill", action="require_approval")],
+    )
+    build = _minimal_build(runtime)
+    turn = minimal_turn(build, session_preamble="", transient_memory="", system_enrichment=(), transient_enrichment=())
+    assert "Skills:" not in system_text(turn.system_messages)
+    assert not any(name.startswith("skill:") for name in turn.context_documents)
+    assert "private-guide" not in turn.context_documents["agent-context"]
+    assert "skill" not in build.spec.functions
+
+
+def test_skill_index_keeps_names_and_a_count_of_omitted_skills() -> None:
+    """Crossing the prompt budget keeps useful names and both context CLI commands."""
+    names = [f"skill-{index:03}-" + "x" * 40 for index in range(100)]
+    system = minimal_system_message(
+        agent_name="helper",
+        display_name="Helper",
+        toolkit_names=(),
+        instructions=(),
+        skill_names=names,
+    )
+    index = next(line for line in system.splitlines() if line.startswith("Skills: "))
+    visible = sum(f"`{name}`" in index for name in names)
+    assert len(index) <= 2000
+    assert 20 < visible < len(names)
+    assert f"`{names[0]}`" in index
+    assert f"`{names[-1]}`" not in index
+    assert f"... (+{len(names) - visible} more; use `mindroom-agent context list`)" in index
+    assert "read one with `mindroom-agent context read skill:<name>`." in index
 
 
 def test_a_catalog_runs_under_its_own_agent_s_runtime_context(tmp_path: Path) -> None:

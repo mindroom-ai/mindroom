@@ -1,37 +1,45 @@
 # Adapted from Agno (https://github.com/agno-agi/agno), Copyright 2025-2026 Agno Inc., Apache License 2.0; modified by MindRoom.
-"""OpenClaw-compatible skills: loading from skill roots and agent workspaces, and the toolkit that offers them."""
+"""Discover skills in operator roots and workspaces and serve their files on demand."""
 
 from __future__ import annotations
 
 import asyncio
 import json
+import mimetypes
 import os
-import platform
 import re
-import shutil
 import unicodedata
-from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from functools import partial
 from itertools import islice
-from pathlib import Path, PureWindowsPath
-from typing import TYPE_CHECKING, Any, Literal, assert_never, cast
+from ntpath import isreserved
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, NotRequired, TypedDict, cast
 
 import json5
 
 from mindroom import yaml_io
 from mindroom.background_tasks import create_background_task
-from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.logging_config import get_logger
 from mindroom.path_confinement import open_directory_within_root, read_regular_file_within_root
 from mindroom.tool_system.authoring import Toolkit, tool
+from mindroom.tool_system.output_files import (
+    finalize_tool_output_file,
+    output_error_receipt,
+    prepare_tool_output_file,
+    saved_tool_output_receipt,
+    with_optional_output_path,
+    write_bytes_to_output_path,
+)
 from mindroom.tool_system.skill_usage import record_skill_use
-from mindroom.tool_system.toolkits import configure_toolkit_functions
+from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT, normalize_output_path_argument
 
 if TYPE_CHECKING:
+    from collections.abc import Collection, Mapping, Sequence
+
     from mindroom.config.main import Config
-    from mindroom.constants import RuntimePaths
     from mindroom.tool_system.output_files import ToolOutputFilePolicy
+    from mindroom.tool_system.tool_function import ToolFunction
 
 __all__ = [
     "MAX_WORKSPACE_SKILL_DESCRIPTION_CHARS",
@@ -50,13 +58,14 @@ __all__ = [
     "default_skill_roots",
     "get_skill_snapshot",
     "get_user_skills_dir",
+    "list_skill_files",
     "list_skill_listings",
+    "normalize_skill_path",
     "parse_skill_markdown",
     "parse_skill_metadata",
     "resolve_skill_listing",
     "skill_can_edit",
     "workspace_entry_names",
-    "workspace_skill_file_names",
 ]
 
 logger = get_logger(__name__)
@@ -68,26 +77,22 @@ _WORKSPACE_SKILLS_DIRNAME = "skills"
 _MAX_WORKSPACE_SKILLS = 256
 MAX_WORKSPACE_SKILL_FILE_BYTES = 1 << 20
 _MAX_WORKSPACE_SKILLS_BYTES = 8 << 20
-# Names, descriptions, and file listings reach every system prompt, not only the skills a model opens.
+# Names and descriptions reach every system prompt, not only the skills a model opens.
 MAX_WORKSPACE_SKILL_NAME_CHARS = 64
 MAX_WORKSPACE_SKILL_DESCRIPTION_CHARS = 1024
-_MAX_WORKSPACE_SKILL_LISTING_ENTRIES = 256
+_MAX_OPERATOR_SKILL_FILE_BYTES = 8 << 20
+_MAX_SKILL_LISTING_ENTRIES = 256
+_MAX_SKILL_LISTING_DEPTH = 8
 # Worker code can plant any number of entries, so a workspace skill listing examines only this many.
-_MAX_WORKSPACE_SKILL_SCANNED_ENTRIES = 1024
+_MAX_SKILL_SCANNED_ENTRIES = 1024
 _PROMPT_HEADER = (
     "<skills_system>",
     "Available skills (load via skill tool, not callable directly):",
 )
-_FRONTMATTER_PATTERN = re.compile(r"^---\s*\n(.*?)\n---\s*\n?(.*)$", re.DOTALL)
+_FRONTMATTER_PATTERN = re.compile(r"\A---[ \t]*\r?\n(.*?)^---[ \t]*\r?$(.*)\Z", re.MULTILINE | re.DOTALL)
 
-_OS_ALIASES = {
-    "darwin": {"darwin", "macos", "mac", "osx"},
-    "linux": {"linux"},
-    "windows": {"windows", "win", "win32"},
-}
-
-# One SKILL.md path with its mtime and size, and the script and reference file names its folder lists.
-_SkillFilesEntry = tuple[str, int, int, tuple[str, ...], tuple[str, ...]]
+# One SKILL.md path with its mtime and size. Support files never affect discovery or prompt caches.
+_SkillFilesEntry = tuple[str, int, int]
 _SkillSnapshot = tuple[_SkillFilesEntry, ...]
 _SKILL_CACHE: dict[Path, tuple[_SkillSnapshot, list[Skill]]] = {}
 _THIS_DIR = Path(__file__).resolve().parent
@@ -97,57 +102,13 @@ _BUNDLED_SKILLS_PACKAGE_DIR = _THIS_DIR.parent / "_bundled_skills"
 
 @dataclass(frozen=True, slots=True)
 class Skill:
-    """One skill: its ``SKILL.md`` instructions and the script and reference file names beside it.
-
-    ``metadata`` is the frontmatter ``metadata`` as a mapping once loading has validated the skill.
-    """
+    """A discovered skill and the raw text of its SKILL.md."""
 
     name: str
     description: str
-    instructions: str
+    content: str
     source_path: Path
-    scripts: tuple[str, ...] = ()
-    references: tuple[str, ...] = ()
     metadata: Mapping[str, Any] | None = None
-
-
-@dataclass
-class _SkillsLoader:
-    """Load the eligible skills of the configured roots, in allowlist order when an allowlist is set."""
-
-    roots: Sequence[Path]
-    config: Config
-    runtime_paths: RuntimePaths
-    credential_keys: set[str]
-    allowlist: Sequence[str] | None = None
-
-    def load(self) -> list[Skill]:
-        """Return the eligible skills for the configured roots and allowlist."""
-        config_data = self.config.model_dump()
-        allowlist_set = set(self.allowlist or [])
-
-        skills_by_name: dict[str, Skill] = {}
-        for skill in self._candidate_skills():
-            normalized = _normalize_skill(skill)
-            if normalized is None:
-                continue
-            if self.allowlist and normalized.name not in allowlist_set:
-                continue
-            if not _is_skill_eligible(
-                normalized,
-                config_data,
-                runtime_paths=self.runtime_paths,
-                credential_keys=self.credential_keys,
-            ):
-                continue
-            skills_by_name[normalized.name] = normalized
-
-        if self.allowlist:
-            return [skills_by_name[name] for name in self.allowlist if name in skills_by_name]
-        return list(skills_by_name.values())
-
-    def _candidate_skills(self) -> list[Skill]:
-        return [skill for root in _unique_paths(self.roots) for skill in _load_root_skills(root)]
 
 
 @dataclass(frozen=True)
@@ -158,24 +119,20 @@ class RefusedWorkspaceSkill:
     reason: str
 
 
-@dataclass(kw_only=True)
-class _WorkspaceSkillsLoader(_SkillsLoader):
-    """Load one workspace's ``skills`` directory through no-follow descriptors."""
-
-    workspace_root: Path
-    # The workspace skills the last load refused.
-    refused: list[RefusedWorkspaceSkill] = field(default_factory=list)
-
-    def _candidate_skills(self) -> list[Skill]:
-        self.refused = []
-        return _load_workspace_skills(self.workspace_root, self.refused)
+class _SkillInstructions(TypedDict):
+    skill_name: str
+    description: str
+    content: str
+    files: tuple[str, ...]
+    files_truncated: NotRequired[bool]
+    directory: NotRequired[str]
 
 
 class SkillsToolkit(Toolkit):
     """One agent's skills: a single read-only ``skill`` tool, and the skills section of the system prompt.
 
     Workspace skills, which worker code can write, are read through no-follow descriptors, and loading one records
-    its use for the skill learner's inactivity clock; configured skills are read by path and record nothing.
+    its use for the skill learner's inactivity clock. Operator skills allow a linked skill root, but no links below it.
     """
 
     def __init__(
@@ -189,7 +146,22 @@ class SkillsToolkit(Toolkit):
         self._skills = dict(skills)
         # The workspace root of each skill that came from an agent workspace.
         self._workspace_roots = dict(workspace_roots)
-        configure_toolkit_functions(self, output_files=output_file_policy)
+        self._output_file_policy = output_file_policy
+
+    def offered_function(self, function: ToolFunction) -> ToolFunction:
+        """Expose the reserved output argument only when this toolkit can honor it."""
+        if (policy := self._output_file_policy) is not None:
+            parameters = with_optional_output_path(function.parameters, tools_use_workdir=policy.tools_use_workdir)
+            return replace(function, parameters=parameters, strict=False)
+        parameters = dict(function.parameters)
+        parameters["properties"] = {
+            name: schema for name, schema in parameters["properties"].items() if name != OUTPUT_PATH_ARGUMENT
+        }
+        return replace(function, parameters=parameters, offer_output_path=False)
+
+    def workspace_directory(self, name: str) -> str | None:
+        """Return the workspace directory name of a loaded workspace skill, if any."""
+        return self._skills[name].source_path.name if name in self._workspace_roots else None
 
     @property
     def skills(self) -> tuple[Skill, ...]:
@@ -199,7 +171,7 @@ class SkillsToolkit(Toolkit):
     def prompt_block(self) -> str:
         """Return the skills section of the system prompt, or ``""`` when no skill loaded.
 
-        It names no reference or script file, which ``skill(action="instructions", ...)`` lists, so a new file in a skill
+        It names no support file, which ``skill(name=...)`` lists, so a new file in a skill
         leaves the system prompt, and with it every open conversation's prompt cache, unchanged.
         """
         if not self._skills:
@@ -216,101 +188,110 @@ class SkillsToolkit(Toolkit):
     @tool
     def skill(
         self,
-        action: Literal["instructions", "reference", "script"],
         name: str,
         path: str | None = None,
-    ) -> str:
-        """Load a skill's instructions (SKILL.md, listing available references/scripts), a reference doc, or a script (read-only; run scripts with shell if available).
+        mindroom_output_path: str | None = None,
+    ) -> str | dict[str, object]:
+        """Load SKILL.md and list its files, or read one supporting file. Run scripts with shell if available.
 
         Args:
-            action: What to load.
             name: Skill name.
-            path: Listed filename under references/ or scripts/ (required for reference/script; omit for instructions).
+            path: Skill-relative POSIX path (e.g. checklist.md, references/api.md, scripts/check.sh or
+                assets/template.json). Omit or pass SKILL.md to load the instructions.
+            mindroom_output_path: Save the result to a file (raw bytes for binary files).
 
         """
-        if action == "instructions":
-            if path is not None and path.strip():
-                return json.dumps(
-                    {
-                        "error": "Parameter 'path' must be omitted when action is 'instructions'",
-                        "skill_name": name,
-                    },
-                )
-            self._record_use(name)
-            skill = self._skills.get(name)
-            if skill is None:
-                return self._not_found(name)
+        policy = self._output_file_policy
+        request = None
+        if policy is not None:
+            request = prepare_tool_output_file(policy, tool_name="skill", output_path=mindroom_output_path)
+            if isinstance(request, dict):
+                return request
+        elif mindroom_output_path is not None:
+            return json.dumps({"error": "mindroom_output_path is unavailable without an output workspace."})
+        if (skill := self._skills.get(name)) is None:
+            return json.dumps({"error": f"Skill '{name}' not found", "available_skills": ", ".join(self._skills)})
+
+        try:
+            relative_path = normalize_skill_path(path) if path else SKILL_FILENAME
+            if relative_path == SKILL_FILENAME:
+                payload = self.instructions_payload(name)
+            else:
+                payload, binary = self._read_support_file(skill, relative_path)
+                if binary is not None and policy is not None and request is not None and request.path is not None:
+                    return _export_skill_bytes(policy, mindroom_output_path, binary)
+        except (OSError, ValueError) as exc:
             return json.dumps(
                 {
-                    "skill_name": skill.name,
-                    "description": skill.description,
-                    "instructions": skill.instructions,
-                    "available_scripts": skill.scripts,
-                    "available_references": skill.references,
+                    "skill_name": name,
+                    "error": f"Cannot read skill file: {exc.strerror if isinstance(exc, OSError) else exc}",
                 },
             )
-        if action == "reference":
-            return self._read_skill_file(name, _REFERENCES, path)
-        if action == "script":
-            return self._read_skill_file(name, _SCRIPTS, path)
-        assert_never(action)
+        result = finalize_tool_output_file(request, payload) if request is not None else payload
+        return json.dumps(payload, ensure_ascii=False) if result is payload else cast("dict[str, object]", result)
 
-    def _not_found(self, skill_name: str) -> str:
-        return json.dumps({"error": f"Skill '{skill_name}' not found", "available_skills": ", ".join(self._skills)})
-
-    def _read_skill_file(self, skill_name: str, kind: _SkillFileKind, filename: str | None) -> str:
-        """Read one listed reference or script of a skill as the JSON a skill function returns."""
-        skill = self._skills.get(skill_name)
-        if skill is None:
-            return self._not_found(skill_name)
-        listed = kind.listed(skill)
-        if filename and filename not in listed:
-            normalized = filename.removeprefix("./").removeprefix(f"{kind.dirname}/")
-            if normalized in listed:
-                filename = normalized
-        if not filename or not filename.strip() or filename not in listed:
-            return json.dumps(_unlisted_file_error(skill_name, kind, filename, listed))
-        workspace_root = self._workspace_roots.get(skill_name)
-        if workspace_root is not None:
-            content = self._read_workspace_skill_file(workspace_root, skill, kind.dirname, filename)
-            return json.dumps({"skill_name": skill_name, kind.path_key: filename, **content})
-        path = _configured_skill_file(skill.source_path / kind.dirname, filename)
-        if path is None:
-            return json.dumps({"error": f"Invalid {kind.noun} path: '{filename}'", "skill_name": skill_name})
+    def instructions_payload(self, name: str) -> _SkillInstructions:
+        """Load the turn's SKILL.md plus a live listing, and record use for a workspace skill."""
+        skill = self._skills[name]
+        root, folder = self._read_location(skill)
         try:
-            content = path.read_text(encoding="utf-8")
-        except Exception as exc:
-            return json.dumps(
-                {"error": f"Error reading {kind.noun} file: {exc}", "skill_name": skill_name, kind.path_key: filename},
-            )
-        return json.dumps({"skill_name": skill_name, kind.path_key: filename, "content": content})
+            files, truncated = list_skill_files(root, folder)
+        except OSError:
+            # The skill folder may have disappeared since discovery; the turn still has its instructions.
+            files, truncated = (), False
+        payload: _SkillInstructions = {
+            "skill_name": skill.name,
+            "description": skill.description,
+            "content": skill.content,
+            "files": files,
+        }
+        if truncated:
+            payload["files_truncated"] = True
+        if (directory := self._runnable_directory(skill)) is not None:
+            payload["directory"] = directory
+        self._record_use(name)
+        return payload
 
-    def _read_workspace_skill_file(
-        self,
-        workspace_root: Path,
-        skill: Skill,
-        kind: str,
-        filename: str,
-    ) -> dict[str, str]:
-        """Read one listed workspace skill file below its pinned directory, never following links."""
-        relative_path = skill.source_path.relative_to(workspace_root) / kind / filename
-        try:
-            payload = read_regular_file_within_root(
-                workspace_root,
-                relative_path,
-                max_bytes=MAX_WORKSPACE_SKILL_FILE_BYTES,
-            )
-            content = payload.decode("utf-8")
-        except (OSError, ValueError) as exc:
-            logger.warning("Refused a workspace skill file", path=str(workspace_root / relative_path), error=str(exc))
-            return {"error": f"Error reading workspace skill file {filename}: {type(exc).__name__}"}
+    def _read_location(self, skill: Skill) -> tuple[Path, Path]:
+        if (workspace := self._workspace_roots.get(skill.name)) is not None:
+            return workspace, skill.source_path.relative_to(workspace)
+        return skill.source_path.resolve(), Path()
+
+    def _runnable_directory(self, skill: Skill) -> str | None:
+        if self._output_file_policy is None or self._output_file_policy.tools_use_workdir:
+            return skill.source_path.as_posix()
+        if (workspace := self._workspace_roots.get(skill.name)) is not None:
+            return skill.source_path.relative_to(workspace).as_posix()
+        return None
+
+    def _read_support_file(self, skill: Skill, relative_path: str) -> tuple[dict[str, object], bytes | None]:
+        root, folder = self._read_location(skill)
+        workspace = skill.name in self._workspace_roots
+        limit = MAX_WORKSPACE_SKILL_FILE_BYTES if workspace else _MAX_OPERATOR_SKILL_FILE_BYTES
+        raw = read_regular_file_within_root(root, folder / relative_path, max_bytes=limit)
         self._record_use(skill.name)
-        return {"content": content}
+        payload: dict[str, object] = {"skill_name": skill.name, "path": relative_path}
+        if b"\x00" not in raw:
+            try:
+                payload["content"] = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                pass
+            else:
+                return payload, None
+        payload.update(
+            binary=True,
+            mime_type=mimetypes.guess_type(relative_path)[0] or "application/octet-stream",
+            size_bytes=len(raw),
+        )
+        if (directory := self._runnable_directory(skill)) is not None:
+            payload["runnable_path"] = f"{directory}/{relative_path}"
+        if self._output_file_policy is not None:
+            payload["hint"] = "Pass mindroom_output_path to export the raw bytes."
+        return payload, raw
 
     def _record_use(self, skill_name: str) -> None:
         """Record one agent load of a workspace skill directory; configured skills are not recorded.
 
-        Usage records live beside skill directories, so a workspace whose ``skills/`` is itself one skill keeps none.
         Skill functions can run on the event loop, so there the usage write runs in a thread.
         """
         workspace_root = self._workspace_roots.get(skill_name)
@@ -330,98 +311,81 @@ class SkillsToolkit(Toolkit):
         create_background_task(asyncio.to_thread(record), name="record_skill_use")
 
 
-@dataclass(frozen=True, slots=True)
-class _SkillFileKind:
-    """One kind of file a skill lists, with the error texts and keys its skill function answers with."""
-
-    dirname: str
-    noun: str
-    path_key: str
-    listing_key: str
-
-    def listed(self, skill: Skill) -> tuple[str, ...]:
-        """Return the file names ``skill`` lists of this kind."""
-        return skill.references if self.dirname == "references" else skill.scripts
-
-
-_REFERENCES = _SkillFileKind("references", "reference", "reference_path", "available_references")
-_SCRIPTS = _SkillFileKind("scripts", "script", "script_path", "available_scripts")
-
-
-def _unlisted_file_error(
-    skill_name: str,
-    kind: _SkillFileKind,
-    filename: str | None,
-    listed: tuple[str, ...],
-) -> dict[str, object]:
-    """Return the error a skill function answers when ``filename`` is missing or not a listed file of the skill."""
-    if not filename or not filename.strip():
-        return {
-            "error": f"A path is required to read a {kind.noun} from skill '{skill_name}'",
-            "skill_name": skill_name,
-            kind.listing_key: listed,
-        }
+def _export_skill_bytes(policy: ToolOutputFilePolicy, output_path: str | None, data: bytes) -> dict[str, object]:
+    path = normalize_output_path_argument(output_path)
+    assert isinstance(path, str)
+    result = write_bytes_to_output_path(policy, path, data)
+    if isinstance(result, str):
+        return output_error_receipt(result)
     return {
-        "error": f"{kind.noun.capitalize()} '{filename}' not found in skill '{skill_name}'",
-        kind.listing_key: listed,
+        "mindroom_tool_output": saved_tool_output_receipt(
+            path=str(result.absolute_path) if policy.tools_use_workdir else path,
+            byte_count=result.byte_count,
+            output_format="binary",
+            overwritten=result.overwritten,
+        ),
     }
 
 
-# Adapted from Agno (https://github.com/agno-agi/agno), Copyright 2025-2026 Agno Inc., Apache License 2.0; modified by MindRoom.
-# Configured skill roots read files by path, so a reference or script path resolves only inside its skill folder, and
-# its segments lose trailing dots and spaces and may not hold control characters, a drive, or a Windows device name.
-_WINDOWS_RESERVED_NAME = re.compile(r"^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|$)", re.IGNORECASE)
-_WINDOWS_PATH_PREFIX = re.compile(r"^([A-Za-z]:|\\\\)")
+def _safe_skill_segment(segment: str) -> bool:
+    return (
+        bool(segment)
+        and not segment.startswith(".")
+        and segment != "__pycache__"
+        and "\\" not in segment
+        and ":" not in segment
+        and not isreserved(segment)
+        and not any(unicodedata.category(character) in {"Cc", "Cs"} for character in segment)
+    )
 
 
-def _has_control_characters(text: str) -> bool:
-    return any(unicodedata.category(character) == "Cc" for character in text)
+def normalize_skill_path(path: str) -> str:
+    """Return a safe skill-relative POSIX file path, accepting a leading ``./``."""
+    while path.startswith("./"):
+        path = path[2:]
+    if not all(_safe_skill_segment(segment) for segment in path.split("/")):
+        msg = "Path must name a visible file relative to the skill, with safe POSIX path segments."
+        raise ValueError(msg)
+    return path
 
 
-def _has_windows_path_prefix(text: str) -> bool:
-    windows_path = PureWindowsPath(text)
-    return bool(_WINDOWS_PATH_PREFIX.match(text) or windows_path.drive or windows_path.is_absolute())
+def list_skill_files(root: Path | int, folder: str | Path = Path()) -> tuple[tuple[str, ...], bool]:
+    """List safe support paths through no-follow descriptors, under shared scan, depth and result bounds."""
+    files: list[str] = []
+    scanned = 0
+    truncated = False
 
+    def walk(directory_fd: int, parents: tuple[str, ...]) -> None:
+        nonlocal scanned, truncated
+        with os.scandir(directory_fd) as entries:
+            for entry in entries:
+                scanned += 1
+                if _safe_skill_segment(entry.name) and (parents or entry.name != SKILL_FILENAME):
+                    parts = (*parents, entry.name)
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            if len(parts) == _MAX_SKILL_LISTING_DEPTH:
+                                truncated = True
+                            elif scanned < _MAX_SKILL_SCANNED_ENTRIES:
+                                with open_directory_within_root(directory_fd, entry.name) as child_fd:
+                                    walk(child_fd, parts)
+                        elif entry.is_file(follow_symlinks=False):
+                            files.append("/".join(parts))
+                    except OSError:
+                        # Entries may be inaccessible or change under us; never follow a replacement link.
+                        pass
+                if scanned >= _MAX_SKILL_SCANNED_ENTRIES or len(files) == _MAX_SKILL_LISTING_ENTRIES:
+                    truncated = True
+                    return
 
-def _path_segment(segment: str) -> str | None:
-    """Return one path segment without trailing dots and spaces, or None for a segment no platform may name."""
-    if _has_control_characters(segment) or _has_windows_path_prefix(segment):
-        return None
-    stripped = segment.rstrip(". ")
-    if not stripped or _WINDOWS_RESERVED_NAME.match(stripped):
-        return None
-    return stripped
-
-
-def _configured_skill_file(directory: Path, subpath: str) -> Path | None:
-    """Return ``subpath`` resolved under ``directory``, or None when it is unsafe or resolves outside it."""
-    if not subpath.strip():
-        return None
-    normalized = unicodedata.normalize("NFKC", subpath)
-    if _has_control_characters(normalized):
-        return None
-    windows_path = PureWindowsPath(normalized)
-    if windows_path.drive or windows_path.is_absolute():
-        return None
-    parts: list[str] = []
-    for segment in normalized.replace("\\", "/").split("/"):
-        # The empty and relative segments stay for the resolution below to judge.
-        cleaned = segment if segment in {"", ".", ".."} else _path_segment(segment)
-        if cleaned is None:
-            return None
-        parts.append(cleaned)
-    try:
-        root = directory.resolve()
-        target = (directory / "/".join(parts)).resolve()
-    except (OSError, UnicodeEncodeError):
-        return None
-    return target if target.is_relative_to(root) else None
+    with open_directory_within_root(root, folder) as directory_fd:
+        walk(directory_fd, ())
+    return tuple(sorted(files)), truncated
 
 
 def build_skills_toolkit(
     agent_name: str,
     config: Config,
-    runtime_paths: RuntimePaths,
     *,
     workspace_root: Path,
     plugin_skill_roots: Sequence[Path],
@@ -429,71 +393,32 @@ def build_skills_toolkit(
     only: Collection[str] | None = None,
     refused: list[RefusedWorkspaceSkill] | None = None,
 ) -> SkillsToolkit | None:
-    """Build one agent's skills toolkit, narrowed to the skill names in ``only`` when set.
-
-    ``plugin_skill_roots`` are the skill directories of the plugins loaded for ``config``. Workspace skills win over
-    the default roots on a name conflict. ``refused`` collects the workspace skills that did not load, also when no
-    skill loads.
-    """
+    """Build a turn's skills, giving installed, allowlisted operator skills precedence over workspace skills."""
     if only is not None and not only:
         return None
-    agent_config = config.get_agent(agent_name)
-    credential_keys = _collect_credential_keys(runtime_paths)
-
-    configured_loader = None
-    if agent_config.skills:
-        configured_loader = _SkillsLoader(
-            roots=default_skill_roots(plugin_skill_roots),
-            config=config,
-            runtime_paths=runtime_paths,
-            allowlist=agent_config.skills,
-            credential_keys=credential_keys,
-        )
-
-    workspace_loader = _WorkspaceSkillsLoader(
-        roots=(),
-        config=config,
-        runtime_paths=runtime_paths,
-        credential_keys=credential_keys,
-        workspace_root=workspace_root,
-    )
-
-    loaders = [loader for loader in (configured_loader, workspace_loader) if loader is not None]
-    skills, workspace_roots = _load_skills(loaders, None if only is None else frozenset(only))
-    if refused is not None:
-        refused.extend(workspace_loader.refused)
-    # A narrowed set with no surviving skill offers nothing, even beside configured skills.
-    if not skills and not (agent_config.skills and only is None):
+    allowlist = config.get_agent(agent_name).skills
+    installed = {
+        skill.name: skill
+        for root in (default_skill_roots(plugin_skill_roots) if allowlist else ())
+        for skill in _load_root_skills(root)
+        if skill.name in allowlist
+    }
+    skills = {name: installed[name] for name in allowlist if name in installed}
+    workspace_roots: dict[str, Path] = {}
+    refused = [] if refused is None else refused
+    for skill in _load_workspace_skills(workspace_root, refused):
+        if skill.name in installed:
+            path = (skill.source_path / SKILL_FILENAME).relative_to(workspace_root).as_posix()
+            refused.append(RefusedWorkspaceSkill(path, f"Conflicts with configured skill '{skill.name}'"))
+            continue
+        skills[skill.name] = skill
+        workspace_roots[skill.name] = workspace_root
+    if only is not None:
+        skills = {name: skill for name, skill in skills.items() if name in only}
+        workspace_roots = {name: root for name, root in workspace_roots.items() if name in skills}
+    if not skills and not (allowlist and only is None):
         return None
     return SkillsToolkit(skills, workspace_roots=workspace_roots, output_file_policy=output_file_policy)
-
-
-def _load_skills(
-    loaders: Sequence[_SkillsLoader],
-    only: frozenset[str] | None,
-) -> tuple[dict[str, Skill], dict[str, Path]]:
-    """Load every loader's skills in order, a later loader winning a name, and track which came from a workspace."""
-    skills: dict[str, Skill] = {}
-    workspace_roots: dict[str, Path] = {}
-    for loader in loaders:
-        try:
-            loaded = loader.load()
-        except Exception as exc:
-            logger.warning("Error loading skills", loader=type(loader).__name__, error=str(exc))
-            continue
-        workspace_root = loader.workspace_root if isinstance(loader, _WorkspaceSkillsLoader) else None
-        for skill in loaded:
-            if only is not None and skill.name not in only:
-                continue
-            if skill.name in skills:
-                logger.warning("Duplicate skill name; overwriting with newer version", skill=skill.name)
-            skills[skill.name] = skill
-            if workspace_root is not None:
-                workspace_roots[skill.name] = workspace_root
-            else:
-                workspace_roots.pop(skill.name, None)
-    logger.debug("Loaded skills", count=len(skills))
-    return skills, workspace_roots
 
 
 @dataclass(frozen=True)
@@ -543,10 +468,12 @@ def list_skill_listings(plugin_skill_roots: Sequence[Path]) -> list[SkillListing
     for root in default_skill_roots(plugin_skill_roots):
         origin = _root_origin(root, bundled_root, user_root, plugin_roots)
         for skill in _load_root_skills(root):
-            identity = _normalize_skill_identity(skill.name, skill.description, path=str(skill.source_path))
-            if identity is not None:
-                name, description = identity
-                skills_by_name[name] = SkillListing(name, description, skill.source_path / SKILL_FILENAME, origin)
+            skills_by_name[skill.name] = SkillListing(
+                skill.name,
+                skill.description,
+                skill.source_path / SKILL_FILENAME,
+                origin,
+            )
 
     return sorted(skills_by_name.values(), key=lambda item: item.name.lower())
 
@@ -580,7 +507,7 @@ def clear_skill_cache() -> None:
 
 
 def get_skill_snapshot(roots: Sequence[Path]) -> _SkillSnapshot:
-    """Return a snapshot of SKILL.md files under the provided roots, with the support file names beside each."""
+    """Return a snapshot of SKILL.md files under the provided roots."""
     entries: list[_SkillFilesEntry] = []
     for root in _unique_paths(roots):
         entries.extend(_snapshot_skill_files(root))
@@ -602,7 +529,7 @@ def _snapshot_skill_files(root: Path) -> list[_SkillFilesEntry]:
         skill_file = folder / SKILL_FILENAME
         try:
             stat = skill_file.stat()
-            entries.append((str(skill_file), stat.st_mtime_ns, stat.st_size, *_support_file_names(folder)))
+            entries.append((str(skill_file), stat.st_mtime_ns, stat.st_size))
         except OSError:
             continue
     entries.sort()
@@ -613,11 +540,7 @@ def _skill_folders(root: Path) -> list[Path]:
     """Return ``root`` when it is one skill folder, otherwise each visible skill folder below it, in directory order."""
     if (root / SKILL_FILENAME).exists():
         return [root]
-    return [
-        path
-        for path in root.iterdir()
-        if path.is_dir() and not path.name.startswith(".") and (path / SKILL_FILENAME).exists()
-    ]
+    return [path for path in root.iterdir() if not path.name.startswith(".") and (path / SKILL_FILENAME).exists()]
 
 
 class SkillMarkdownError(ValueError):
@@ -644,7 +567,9 @@ def parse_skill_markdown(content: str) -> tuple[dict[str, Any], str]:
         msg = "Skill missing frontmatter"
         raise SkillMarkdownError(msg)
     try:
-        frontmatter = yaml_io.safe_load_without_aliases(_frontmatter_yaml(content, match)) or {}
+        frontmatter = yaml_io.safe_load_without_aliases(_frontmatter_yaml(content, match))
+        if frontmatter is None:
+            frontmatter = {}
     except Exception as exc:
         msg = f"Failed to parse skill frontmatter: {exc}"
         raise SkillMarkdownError(msg) from exc
@@ -654,27 +579,21 @@ def parse_skill_markdown(content: str) -> tuple[dict[str, Any], str]:
     return cast("dict[str, Any]", frontmatter), match.group(2).strip()
 
 
-def _parse_skill_frontmatter(content: str) -> tuple[dict[str, Any], str]:
-    """Split one ``SKILL.md`` like ``parse_skill_markdown``, reading one without frontmatter as all instructions."""
-    if not _match_skill_frontmatter(content):
-        return {}, content
-    return parse_skill_markdown(content)
-
-
-def _normalize_skill_identity(
-    name: object,
-    description: object,
-    *,
-    path: str,
-) -> tuple[str, str] | None:
+def _make_skill(folder: Path, frontmatter: dict[str, Any], content: str) -> Skill | None:
+    name = frontmatter.get("name", folder.name)
     if not isinstance(name, str) or not name.strip():
-        logger.warning("Skill missing name", path=path)
+        logger.warning("Skill missing name", path=str(folder))
         return None
-
-    normalized_name = name.strip()
-    if not isinstance(description, str) or not description.strip():
-        return normalized_name, normalized_name
-    return normalized_name, description.strip()
+    name = name.strip()
+    description = frontmatter.get("description")
+    metadata = parse_skill_metadata(frontmatter.get("metadata"), path=str(folder))
+    return Skill(
+        name=name,
+        description=description.strip() if isinstance(description, str) and description.strip() else name,
+        content=content,
+        source_path=folder,
+        metadata=metadata,
+    )
 
 
 def _load_root_skills(root: Path) -> list[Skill]:
@@ -705,40 +624,31 @@ def _read_skill_root(root: Path) -> list[Skill]:
 
 
 def _read_skill_folder(folder: Path) -> Skill | None:
-    """Read one operator skill folder; its frontmatter is validated when an agent loads the skill."""
+    """Read one operator skill's SKILL.md, allowing the skill directory itself to be linked."""
+    skill_file = folder / SKILL_FILENAME
     try:
-        skill_file = folder / SKILL_FILENAME
-        frontmatter, instructions = _parse_operator_skill_markdown(skill_file.read_text(encoding="utf-8"), skill_file)
-        scripts, references = _support_file_names(folder)
-        return Skill(
-            name=frontmatter.get("name", folder.name),
-            description=frontmatter.get("description", ""),
-            instructions=instructions,
-            source_path=folder,
-            scripts=scripts,
-            references=references,
-            metadata=frontmatter.get("metadata"),
-        )
-    except Exception as exc:
+        content = read_regular_file_within_root(
+            folder.resolve(),
+            SKILL_FILENAME,
+            max_bytes=_MAX_OPERATOR_SKILL_FILE_BYTES,
+        ).decode("utf-8")
+        return _make_skill(folder, _parse_operator_frontmatter(content, skill_file), content)
+    except (OSError, ValueError) as exc:
         logger.warning("Error loading skill", path=str(folder), error=str(exc))
         return None
 
 
-def _parse_operator_skill_markdown(content: str, path: Path) -> tuple[Any, str]:
-    """Split an operator ``SKILL.md``; frontmatter that is not valid YAML is read as ``key: value`` lines.
-
-    Bundled, plugin, and user skills are the operator's, so one whose frontmatter is not YAML still loads and lists.
-    Workspace skills, which worker code can write, parse strictly through ``parse_skill_markdown`` instead.
-    """
+def _parse_operator_frontmatter(content: str, path: Path) -> dict[str, Any]:
+    """Read trusted operator YAML; fall back to key-value lines for hand-written, non-YAML frontmatter."""
     match = _match_skill_frontmatter(content)
     if match is None:
-        return {}, content
+        return {}
     try:
-        frontmatter = yaml_io.safe_load(_frontmatter_yaml(content, match)) or {}
+        frontmatter = yaml_io.safe_load(_frontmatter_yaml(content, match))
     except Exception as exc:
         logger.warning("Error parsing skill frontmatter as YAML", path=str(path), error=str(exc))
-        frontmatter = _simple_frontmatter(match.group(1))
-    return frontmatter, match.group(2).strip()
+        return _simple_frontmatter(match.group(1))
+    return frontmatter if isinstance(frontmatter, dict) else {}
 
 
 def _simple_frontmatter(text: str) -> dict[str, str]:
@@ -748,17 +658,6 @@ def _simple_frontmatter(text: str) -> dict[str, str]:
             key, value = line.split(":", 1)
             result[key.strip()] = value.strip().strip('"').strip("'")
     return result
-
-
-def _support_file_names(folder: Path) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """Return the script and reference file names of one operator skill folder, for its skill and its cache entry."""
-    return _listed_file_names(folder / _SCRIPTS.dirname), _listed_file_names(folder / _REFERENCES.dirname)
-
-
-def _listed_file_names(directory: Path) -> tuple[str, ...]:
-    if not directory.exists() or not directory.is_dir():
-        return ()
-    return tuple(sorted(item.name for item in directory.iterdir() if item.is_file() and not item.name.startswith(".")))
 
 
 @dataclass(frozen=True)
@@ -773,29 +672,14 @@ class _WorkspaceEntryNames:
 def workspace_entry_names(directory_fd: int, *, directories: bool) -> _WorkspaceEntryNames:
     """Scan only the first entries of a directory worker code can fill, never following links."""
     with os.scandir(directory_fd) as entries:
-        scanned = list(islice(entries, _MAX_WORKSPACE_SKILL_SCANNED_ENTRIES))
+        scanned = list(islice(entries, _MAX_SKILL_SCANNED_ENTRIES))
         names = sorted(
             entry.name
             for entry in scanned
             if not entry.name.startswith(".")
             and (entry.is_dir(follow_symlinks=False) if directories else entry.is_file(follow_symlinks=False))
         )
-    return _WorkspaceEntryNames(names=names, complete=len(scanned) < _MAX_WORKSPACE_SKILL_SCANNED_ENTRIES)
-
-
-def workspace_skill_file_names(skill_fd: int, dirname: str) -> list[str]:
-    """Return the regular files one workspace skill lists in ``dirname``, never following links."""
-    try:
-        with open_directory_within_root(skill_fd, dirname) as listing_fd:
-            names = workspace_entry_names(listing_fd, directories=False).names
-    except FileNotFoundError:
-        return []
-    except OSError as exc:
-        logger.warning("Refused a linked workspace skill directory", dirname=dirname, error=type(exc).__name__)
-        return []
-    if len(names) > _MAX_WORKSPACE_SKILL_LISTING_ENTRIES:
-        logger.warning("Listing only the first workspace skill files", dirname=dirname, found=len(names))
-    return names[:_MAX_WORKSPACE_SKILL_LISTING_ENTRIES]
+    return _WorkspaceEntryNames(names=names, complete=len(scanned) < _MAX_SKILL_SCANNED_ENTRIES)
 
 
 def _read_workspace_skill_markdown(skill_fd: int, source_path: Path) -> str | None:
@@ -813,13 +697,10 @@ def _read_workspace_skill_markdown(skill_fd: int, source_path: Path) -> str | No
         return None
 
 
-def _load_workspace_skill(skill_fd: int, source_path: Path, content: str) -> Skill | str:
-    """Build one workspace skill from its ``SKILL.md`` text and descriptor reads below its pinned directory.
-
-    Returns why the skill does not load instead when its frontmatter is unreadable or its name too long.
-    """
+def _load_workspace_skill(source_path: Path, content: str) -> Skill | str:
+    """Build one workspace skill from SKILL.md, or return why it could not be loaded."""
     try:
-        frontmatter, instructions = _parse_skill_frontmatter(content)
+        frontmatter = parse_skill_markdown(content)[0] if _match_skill_frontmatter(content) else {}
     except SkillMarkdownError as exc:
         logger.warning("Refused skill frontmatter", path=str(source_path), error=str(exc))
         # The reason reaches the agent's prompt, and a parse error can quote planted frontmatter.
@@ -831,16 +712,8 @@ def _load_workspace_skill(skill_fd: int, source_path: Path, content: str) -> Ski
     description = frontmatter.get("description", "")
     if isinstance(description, str) and len(description) > MAX_WORKSPACE_SKILL_DESCRIPTION_CHARS:
         logger.warning("Truncated a workspace skill description", path=str(source_path / SKILL_FILENAME))
-        description = description[:MAX_WORKSPACE_SKILL_DESCRIPTION_CHARS]
-    return Skill(
-        name=name,
-        description=description,
-        instructions=instructions,
-        source_path=source_path,
-        scripts=tuple(workspace_skill_file_names(skill_fd, "scripts")),
-        references=tuple(workspace_skill_file_names(skill_fd, "references")),
-        metadata=frontmatter.get("metadata"),
-    )
+        frontmatter["description"] = description[:MAX_WORKSPACE_SKILL_DESCRIPTION_CHARS]
+    return _make_skill(source_path, frontmatter, content) or "Skill missing name"
 
 
 def _load_workspace_skills(workspace_root: Path, refused: list[RefusedWorkspaceSkill]) -> list[Skill]:
@@ -856,12 +729,9 @@ def _load_workspace_skills(workspace_root: Path, refused: list[RefusedWorkspaceS
             except FileNotFoundError:
                 pass
             else:
-                content = _read_workspace_skill_markdown(skills_fd, skills_root)
-                skill = None if content is None else _load_workspace_skill(skills_fd, skills_root, content)
-                if isinstance(skill, str):
-                    refused.append(RefusedWorkspaceSkill(f"{_WORKSPACE_SKILLS_DIRNAME}/{SKILL_FILENAME}", skill))
-                    return []
-                return [] if skill is None else [skill]
+                refused.append(
+                    RefusedWorkspaceSkill("skills/SKILL.md", "Place workspace skills in skills/<name>/SKILL.md"),
+                )
             skill_names = workspace_entry_names(skills_fd, directories=True).names
             if len(skill_names) > _MAX_WORKSPACE_SKILLS:
                 logger.warning(
@@ -885,7 +755,7 @@ def _load_workspace_skill_directories(
     skill_names: list[str],
     refused: list[RefusedWorkspaceSkill],
 ) -> list[Skill]:
-    """Load the named skill directories in order until their ``SKILL.md`` files and listings exceed the budget."""
+    """Load the named skill directories in order until their ``SKILL.md`` files exceed the budget."""
     skills: list[Skill] = []
     loaded_bytes = 0
     for skill_name in skill_names:
@@ -898,36 +768,18 @@ def _load_workspace_skill_directories(
                 loaded_bytes += len(content.encode())
                 if loaded_bytes > _MAX_WORKSPACE_SKILLS_BYTES:
                     break
-                skill = _load_workspace_skill(skill_fd, skills_root / skill_name, content)
+                skill = _load_workspace_skill(skills_root / skill_name, content)
         except OSError as exc:
             logger.warning("Refused a workspace skill", path=str(skills_root / skill_name), error=type(exc).__name__)
             continue
         if isinstance(skill, str):
             refused.append(RefusedWorkspaceSkill(f"{_WORKSPACE_SKILLS_DIRNAME}/{skill_name}/{SKILL_FILENAME}", skill))
             continue
-        loaded_bytes += len("".join((*skill.scripts, *skill.references)).encode())
-        if loaded_bytes > _MAX_WORKSPACE_SKILLS_BYTES:
-            break
         skills.append(skill)
     else:
         return skills
     logger.warning("Workspace skills exceed their budget; skipping the rest", path=str(skills_root))
     return skills
-
-
-def _normalize_skill(skill: Skill) -> Skill | None:
-    normalized = _normalize_skill_identity(
-        skill.name,
-        skill.description,
-        path=str(skill.source_path),
-    )
-    if normalized is None:
-        return None
-    metadata = parse_skill_metadata(skill.metadata, path=str(skill.source_path))
-    if metadata is None:
-        return None
-    name, description = normalized
-    return replace(skill, name=name, description=description, metadata=metadata)
 
 
 def parse_skill_metadata(raw: object, *, path: str) -> dict[str, Any] | None:
@@ -949,96 +801,6 @@ def parse_skill_metadata(raw: object, *, path: str) -> dict[str, Any] | None:
 
     logger.warning("Skill metadata must be a mapping or JSON5 string", path=path)
     return None
-
-
-def _is_skill_eligible(
-    skill: Skill,
-    config_data: Mapping[str, Any],
-    *,
-    runtime_paths: RuntimePaths,
-    credential_keys: set[str],
-) -> bool:
-    metadata = skill.metadata or {}
-    openclaw = metadata.get("openclaw")
-    if not isinstance(openclaw, dict):
-        return True
-
-    os_requirements = _normalize_str_list(openclaw.get("os"))
-    if os_requirements and not _matches_current_os(os_requirements):
-        return False
-
-    if openclaw.get("always") is True:
-        return True
-
-    requires = openclaw.get("requires")
-    return _requirements_met(requires, config_data, runtime_paths, credential_keys, skill.name)
-
-
-def _normalize_str_list(value: object) -> list[str]:
-    if value is None:
-        return []
-    if isinstance(value, str):
-        return [value]
-    if isinstance(value, (list, tuple, set)):
-        return [item for item in value if isinstance(item, str)]
-    return []
-
-
-def _matches_current_os(requirements: Sequence[str]) -> bool:
-    current_os = platform.system().lower()
-    aliases = _OS_ALIASES.get(current_os, {current_os})
-    return any(requirement.lower() in aliases for requirement in requirements)
-
-
-def _requirements_met(
-    requires: object,
-    config_data: Mapping[str, Any],
-    runtime_paths: RuntimePaths,
-    credential_keys: set[str],
-    skill_name: str,
-) -> bool:
-    if not isinstance(requires, dict):
-        return True
-    reqs = cast("dict[str, Any]", requires)
-
-    env_requirements = _normalize_str_list(reqs.get("env"))
-    if not all(runtime_paths.first_env_value((name,)) or name in credential_keys for name in env_requirements):
-        return False
-
-    if not all(_config_path_truthy(config_data, path) for path in _normalize_str_list(reqs.get("config"))):
-        return False
-
-    missing_bins = [name for name in _normalize_str_list(reqs.get("bins")) if shutil.which(name) is None]
-    if missing_bins:
-        logger.debug("Skill missing required binaries", skill=skill_name, bins=missing_bins)
-        return False
-
-    any_bins_requirements = _normalize_str_list(reqs.get("anyBins"))
-    if any_bins_requirements and not any(shutil.which(name) for name in any_bins_requirements):
-        logger.debug("Skill missing any required binaries", skill=skill_name, bins=any_bins_requirements)
-        return False
-
-    return True
-
-
-def _config_path_truthy(config_data: Mapping[str, Any], path: str) -> bool:
-    current: Any = config_data
-    for part in path.split("."):
-        if isinstance(current, Mapping) and part in current:
-            current = current[part]
-        else:
-            return False
-    return bool(current)
-
-
-def _collect_credential_keys(runtime_paths: RuntimePaths) -> set[str]:
-    credentials_manager = get_runtime_credentials_manager(runtime_paths)
-    return {
-        key
-        for service in credentials_manager.list_services()
-        for key, value in (credentials_manager.load_credentials(service) or {}).items()
-        if value
-    }
 
 
 def _unique_paths(paths: Sequence[Path]) -> list[Path]:

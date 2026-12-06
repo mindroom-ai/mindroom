@@ -138,6 +138,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator, Mapping, Sequence
     from pathlib import Path
 
+    from mindroom.agent_cli.turn import ContextDocument
     from mindroom.agent_loop.build import AgentBuild
     from mindroom.agent_loop.model_loop import LoopHooks, LoopState, LoopStopReason, TurnLoopControl, TurnProgressHook
     from mindroom.agent_loop.spec import AgentSpec
@@ -243,7 +244,7 @@ class _PreparedAgentRun:
     # this snapshot instead of re-resolving, because the per-thread override
     # store can change mid-run (for example via the thread_model tool).
     runtime_model_name: str
-    cli_context: Mapping[str, str]
+    cli_context: Mapping[str, ContextDocument]
     memory_copy: Path | None
     media: MediaInputs
 
@@ -1140,7 +1141,7 @@ async def _prepare_agent_and_prompt(
         runtime_model, build = await build_agent_off_loop(_build_agent, agent_name=agent_name)
         _mark_pipeline_timing(pipeline_timing, "agent_build_ready")
 
-    cli_context: Mapping[str, str] = {}
+    cli_context: Mapping[str, ContextDocument] = {}
     if build.surface.mode == "minimal":
         minimal = minimal_turn(
             build,

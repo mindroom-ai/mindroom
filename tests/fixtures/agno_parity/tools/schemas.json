@@ -12368,7 +12368,7 @@
             },
             "file_path": {
               "type": "string",
-              "description": "Support file such as \"references/topic.md\" or \"scripts/check.sh\"; omit it to patch SKILL.md."
+              "description": "Skill-relative POSIX path (e.g. \"checklist.md\" or \"references/api/auth.md\"); omit to patch SKILL.md."
             },
             "file_content": {
               "type": "string",

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 import shutil
 from typing import TYPE_CHECKING
 
@@ -12,8 +11,10 @@ from pydantic import BaseModel
 
 from mindroom.api import config_lifecycle
 from mindroom.constants import safe_replace
+from mindroom.skill_learning.library import SkillEditError, validate_skill_content
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.skills import (
+    SKILL_FILENAME,
     get_user_skills_dir,
     list_skill_listings,
     resolve_skill_listing,
@@ -39,8 +40,6 @@ __all__ = [
 ]
 
 router = APIRouter(prefix="/api/skills", tags=["skills"])
-
-_VALID_SKILL_NAME = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?$")
 
 
 class SkillSummary(BaseModel):
@@ -119,6 +118,13 @@ async def get_skill(skill_name: str, request: Request) -> SkillDetail:
     )
 
 
+def _validate_content(directory_name: str, content: str) -> None:
+    try:
+        validate_skill_content(directory_name, content)
+    except SkillEditError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
 @router.put("/{skill_name}")
 async def update_skill(skill_name: str, payload: SkillUpdateRequest, request: Request) -> dict[str, bool]:
     """Update a skill's SKILL.md content."""
@@ -129,6 +135,7 @@ async def update_skill(skill_name: str, payload: SkillUpdateRequest, request: Re
     if not skill_can_edit(listing.path):
         raise HTTPException(status_code=403, detail="Skill is read-only")
 
+    _validate_content(listing.path.parent.name, payload.content)
     tmp_path = listing.path.with_suffix(listing.path.suffix + ".tmp")
     try:
         tmp_path.write_text(payload.content, encoding="utf-8")
@@ -143,27 +150,20 @@ async def update_skill(skill_name: str, payload: SkillUpdateRequest, request: Re
 async def create_skill(payload: CreateSkillRequest, request: Request) -> SkillSummary:
     """Create a new user skill."""
     name = payload.name.strip()
-    if not name:
-        raise HTTPException(status_code=422, detail="Skill name must not be empty")
-    if not _VALID_SKILL_NAME.match(name):
-        raise HTTPException(
-            status_code=422,
-            detail="Skill name must be lowercase alphanumeric with hyphens, starting with a letter or digit",
-        )
-
+    description = payload.description.strip()
+    frontmatter = yaml.safe_dump({"name": name, "description": description}, default_flow_style=False).strip()
+    content = f"---\n{frontmatter}\n---\n\n# {name}\n"
+    _validate_content(name, content)
     if _listing(name, request) is not None:
         raise HTTPException(status_code=409, detail="A skill with this name already exists")
 
-    description = payload.description.strip() or name
     skill_dir = get_user_skills_dir() / name
     try:
         skill_dir.mkdir(parents=True, exist_ok=False)
     except FileExistsError as exc:
         raise HTTPException(status_code=409, detail="A skill with this name already exists") from exc
 
-    frontmatter = yaml.dump({"name": name, "description": description}, default_flow_style=False).strip()
-    content = f"---\n{frontmatter}\n---\n\n# {name}\n"
-    (skill_dir / "SKILL.md").write_text(content, encoding="utf-8")
+    (skill_dir / SKILL_FILENAME).write_text(content, encoding="utf-8")
 
     return SkillSummary(name=name, description=description, origin="user", can_edit=True)
 

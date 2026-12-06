@@ -2227,7 +2227,6 @@ def _create_sandbox_agent(
         named_workers=False,
         minimal_instructions=(),
         interactive_prompt="",
-        skills=(),
         output_file_policy=None,
         worker_sandbox=worker_sandbox,
     )
@@ -2511,7 +2510,6 @@ def create_agent(
     skills = _load_agent_skills(
         agent_name,
         config,
-        runtime_paths,
         workspace_root=workspace.root,
         plugin_skill_roots=plugins.skill_roots,
         output_file_policy=output_file_policy,
@@ -2531,8 +2529,6 @@ def create_agent(
         and not tool_may_require_approval(config, KNOWLEDGE_SEARCH_TOOL_NAME, agent_name=agent_name)
         else None
     )
-    # Minimal mode presents skill contents as context documents instead of through skill functions.
-    offered_skills = skills if agent_mode == "minimal" else prompt_skills
     tool_assembly = _assemble_agent_toolkits(
         agent_tools,
         runtime_paths,
@@ -2554,7 +2550,7 @@ def create_agent(
         output_file_policy=output_file_policy,
         plugins=plugins,
         knowledge=enabled_knowledge,
-        skills=offered_skills,
+        skills=prompt_skills,
         delegation_executor=delegation_executor,
         owns_run_tools=owns_run_tools,
         owner_tool_offers=owner_tool_offers,
@@ -2649,7 +2645,7 @@ def create_agent(
         ),
         tool_instructions=tool_assembly.instructions,
         turn_context=render_session_context(config, agent.timezone),
-        skills_block=None if offered_skills is None else offered_skills.prompt_block(),
+        skills_block=None if prompt_skills is None else prompt_skills.prompt_block(),
         knowledge_block=None if enabled_knowledge is None else enabled_knowledge.prompt_block(),
     )
 
@@ -2699,7 +2695,7 @@ def create_agent(
             interactive_prompt=config.get_prompt("INTERACTIVE_QUESTION_PROMPT")
             if include_interactive_questions
             else "",
-            skills=() if offered_skills is None else offered_skills.skills,
+            skill_toolkit=prompt_skills,
         )
 
     logger.info(

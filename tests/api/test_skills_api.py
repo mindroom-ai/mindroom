@@ -205,3 +205,28 @@ def test_delete_skill_forbidden(
 
     response = test_client.delete("/api/skills/test-skill")
     assert response.status_code == 403
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "No frontmatter.",
+        "---\nname: different\ndescription: Valid YAML\n---\nBody.\n",
+        "---\nname: test-skill\ndescription: ''\n---\nBody.\n",
+        "---\nname: test-skill\ndescription: Use when: broken YAML\n---\nBody.\n",
+        "---\nname: test-skill\ndescription: Valid YAML\n---\npassword = '" + "x" * 24 + "'\n",
+    ],
+)
+def test_update_requires_strict_agent_skills_content(
+    test_client: TestClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    content: str,
+) -> None:
+    """The API can discover a lenient skill without letting clients save invalid replacements."""
+    skill = _write_skill(tmp_path)
+    original = skill.read_text()
+    _use_skill_root(monkeypatch, tmp_path)
+    response = test_client.put("/api/skills/test-skill", json={"content": content})
+    assert response.status_code == 422
+    assert skill.read_text() == original

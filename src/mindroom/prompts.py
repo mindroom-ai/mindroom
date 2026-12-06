@@ -145,7 +145,7 @@ INTERACTIVE_QUESTION_PROMPT = """For user choices, emit one Markdown block in yo
 ```"""
 
 SKILLS_TOOL_USAGE_PROMPT = (
-    'Load skills via `skill(action="instructions", name=...)` if available (skill names are not callable tools); '
+    "Load skills via `skill(name=...)` if available (skill names are not callable tools); "
     "do not read global `SKILL.md` files directly."
 )
 

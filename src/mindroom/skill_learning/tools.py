@@ -25,6 +25,7 @@ from mindroom.skill_learning.library import (
     learned_skill_directories,
     read_skill_file,
     remove_skill_file,
+    skill_read_call,
     support_file_paths,
     write_skill_file,
 )
@@ -32,7 +33,7 @@ from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.skills import (
     SKILL_FILENAME,
     build_skills_toolkit,
-    list_skill_listings,
+    normalize_skill_path,
     parse_skill_markdown,
 )
 
@@ -58,7 +59,6 @@ __all__ = [
 
 # A plain alias: tool_schema unwraps Literal directly when building the provider schema.
 SkillAction = Literal["create", "patch", "edit", "write_file", "remove_file"]
-_SUPPORT_DIRS: dict[Literal["reference", "script"], str] = {"reference": "references", "script": "scripts"}
 # The tool calls of one reply run concurrently, and chat, a review, and archival may change one library at once,
 # while each change builds on the last read of its file; like Hermes, which never runs skill_manage in parallel, they
 # take turns.
@@ -92,7 +92,6 @@ class _CatalogEntry:
     description: str
     directory: str | None
     learned: bool
-    instructions: str
 
     @property
     def owner(self) -> str:
@@ -117,14 +116,15 @@ def load_skill_catalog(config: Config, runtime_paths: RuntimePaths, agent_name: 
     skills = build_skills_toolkit(
         agent_name,
         config,
-        runtime_paths,
         workspace_root=skills_root.parent,
         plugin_skill_roots=plugin_skill_roots,
     )
     loaded = skills.skills if skills is not None else ()
-    workspace_directories = {
-        skill.name: skill.source_path.name for skill in loaded if skill.source_path.parent == skills_root
-    }
+    workspace_directories = (
+        {skill.name: directory for skill in loaded if (directory := skills.workspace_directory(skill.name)) is not None}
+        if skills is not None
+        else {}
+    )
     learned = learned_skill_directories(skills_root, workspace_directories.values())
     entries = {
         skill.name: _CatalogEntry(
@@ -132,13 +132,10 @@ def load_skill_catalog(config: Config, runtime_paths: RuntimePaths, agent_name: 
             description=skill.description,
             directory=workspace_directories.get(skill.name),
             learned=workspace_directories.get(skill.name) in learned,
-            instructions=skill.instructions,
         )
         for skill in loaded
     }
-    reserved = {name.lower() for name in entries} | {
-        listing.name.lower() for listing in list_skill_listings(plugin_skill_roots)
-    }
+    reserved = {name.lower() for name in entries} | {name.lower() for name in config.get_agent(agent_name).skills}
     return SkillCatalog(skills, entries, frozenset(reserved))
 
 
@@ -180,6 +177,7 @@ class SkillTools:
     catalog: dict[str, _CatalogEntry]
     reserved_names: frozenset[str]
     progress: ReviewProgress | None = None
+    configured: SkillsToolkit | None = None
     _reads: dict[tuple[str, str], SkillFile] = field(default_factory=dict, init=False)
     _turn: asyncio.Lock = field(init=False)
 
@@ -194,30 +192,19 @@ class SkillTools:
 
     async def skill(
         self,
-        action: Literal["instructions", "reference", "script"],
         name: str,
         path: str | None = None,
         mindroom_output_path: str | None = None,
     ) -> str:
-        """Load a skill's SKILL.md instructions or one listed reference/script file."""
-        if mindroom_output_path is not None and mindroom_output_path.strip():
+        """Load SKILL.md and list its files, or read one supporting file by its skill-relative POSIX path."""
+        if mindroom_output_path is not None:
             return _refusal("mindroom_output_path is not available during a skill review.")
-        if action == "instructions":
-            if path is not None and path.strip():
-                return _refusal("path must be omitted when action='instructions'.")
-            relative_path: str | None = SKILL_FILENAME
-        else:
-            relative_path = _support_path(_SUPPORT_DIRS[action], path)
-        return await self._view(name, relative_path)
-
-    async def _view(self, skill_name: str, relative_path: str | None) -> str:
-        if relative_path is None:
-            return _refusal('Name the support file; skill(action="instructions", ...) lists a skill\'s support files.')
         async with self._turn:
-            entry = self.catalog.get(skill_name)
+            entry = self.catalog.get(name)
             if entry is None:
-                return _refusal(f"Unknown skill {skill_name!r}.")
+                return _refusal(f"Unknown skill {name!r}.")
             try:
+                relative_path = normalize_skill_path(path) if path else SKILL_FILENAME
                 payload = await self._load(entry, relative_path)
             except (OSError, ValueError) as exc:
                 return _refusal(str(exc))
@@ -225,27 +212,28 @@ class SkillTools:
 
     async def _load(self, entry: _CatalogEntry, relative_path: str) -> dict[str, object]:
         if entry.directory is None:
-            if relative_path != SKILL_FILENAME:
-                msg = "Support files of configured skills are not available here."
-                raise SkillEditError(msg)
-            return {
-                "name": entry.name,
-                "owner": entry.owner,
-                "description": entry.description,
-                "content": entry.instructions,
-            }
+            assert self.configured is not None
+            result = await asyncio.to_thread(self.configured.skill, entry.name, relative_path)
+            payload = json.loads(result) if isinstance(result, str) else result
+            return {**payload, "owner": entry.owner}
         loaded = await asyncio.to_thread(read_skill_file, self.skills_root, entry.directory, relative_path)
         if loaded is None:
             msg = f"{relative_path} does not exist in {entry.name!r}."
             raise SkillEditError(msg)
         self._reads[entry.directory, relative_path] = loaded
-        return {
-            "name": entry.name,
-            "file_path": relative_path,
+        payload: dict[str, object] = {
+            "skill_name": entry.name,
             "owner": "learner" if loaded.learned else "user",
-            "support_files": await asyncio.to_thread(support_file_paths, self.skills_root, entry.directory),
             "content": loaded.content,
         }
+        if relative_path == SKILL_FILENAME:
+            files, truncated = await asyncio.to_thread(support_file_paths, self.skills_root, entry.directory)
+            payload.update(description=entry.description, files=files)
+            if truncated:
+                payload["files_truncated"] = True
+        else:
+            payload["path"] = relative_path
+        return payload
 
     async def skill_manage(
         self,
@@ -291,15 +279,15 @@ class SkillTools:
             )
             return SKILL_FILENAME
         if change.action == "patch":
-            target = change.file_path or SKILL_FILENAME
+            target = SKILL_FILENAME if change.file_path is None else normalize_skill_path(change.file_path)
             read = await self._current(directory, target)
             if read is None and not self.learner:
                 msg = f"{target} does not exist."
                 raise SkillEditError(msg)
-            patched = _patched(read, directory, target, change.old_string, change.new_string, change.replace_all)
+            patched = _patched(read, name, target, change.old_string, change.new_string, change.replace_all)
             await self._write(name, directory, target, patched, read)
             return target
-        target = _required(change.file_path, "file_path")
+        target = normalize_skill_path(_required(change.file_path, "file_path"))
         if change.action == "write_file":
             content = _required(change.file_content, "file_content")
             await self._write(name, directory, target, content, await self._current(directory, target))
@@ -364,13 +352,12 @@ class SkillTools:
             before=None,
             after=content,
         )
-        frontmatter, instructions = parse_skill_markdown(content)
+        frontmatter, _ = parse_skill_markdown(content)
         self.catalog[name] = _CatalogEntry(
             name,
             frontmatter["description"],
             name,
             learned=self.learner,
-            instructions=instructions,
         )
         self.reserved_names |= {name}
         self._reads[name, SKILL_FILENAME] = SkillFile(content, content_digest(content), learned=self.learner, name=name)
@@ -427,14 +414,14 @@ class SkillTools:
 
 def _patched(
     read: SkillFile | None,
-    directory: str,
+    name: str,
     relative_path: str,
     old_string: str | None,
     new_string: str | None,
     replace_all: bool,
 ) -> str:
     if read is None:
-        msg = f"Load {relative_path} of {directory!r} with {_loader(relative_path)} before patching it."
+        msg = f"Load {relative_path} of {name!r} with {skill_read_call(name, relative_path)} before patching it."
         raise SkillEditError(msg)
     content = read.content
     old = _required(old_string, "old_string")
@@ -445,21 +432,6 @@ def _patched(
         msg = f"old_string {problem}. Current start of {relative_path}: {content[:500]!r}"
         raise SkillEditError(msg)
     return content.replace(old, new, -1 if replace_all else 1)
-
-
-def _support_path(directory: str, filename: str | None) -> str | None:
-    """Return a support file's path; a review lists support files with their directory, and readers accept both."""
-    return f"{directory}/{filename.removeprefix(f'{directory}/')}" if filename and filename.strip() else None
-
-
-def _loader(relative_path: str) -> str:
-    if relative_path == SKILL_FILENAME:
-        return 'skill(action="instructions", ...)'
-    action = next(
-        (name for name, directory in _SUPPORT_DIRS.items() if relative_path.startswith(f"{directory}/")),
-        "script",
-    )
-    return f'skill(action="{action}", ...)'
 
 
 def _reply(payload: dict[str, object]) -> str:

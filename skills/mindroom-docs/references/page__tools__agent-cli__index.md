@@ -39,7 +39,8 @@ If shell permissions or deployment settings change after minimal mode was select
 ### Prompt and `minimal_instructions`
 
 When CLI access is available, the minimal prompt identifies the agent, lists its loaded workspace context files, and names the toolkits available through `mindroom-agent`.
-When the agent has skills, it names them; the agent reads one with `mindroom-agent context read skill:<name>`, which gives its directory and lists its references and scripts.
+When the agent has skills, it names them; `mindroom-agent context read skill:<name>` shows each skill's instructions, supporting files, and directory if Bash can reach it.
+Read a supporting file with `mindroom-agent tools call agent.skill --json '{"name": "deploy-check", "path": "checklist.md"}'`.
 When `agent.skill` is available, the document shows how to call it to read a listed file:
 
 ```bash

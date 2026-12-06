@@ -270,7 +270,29 @@ CASES: tuple[EvalCase, ...] = (
     EvalCase(
         "skill_load_deploy",
         "Before touching deployment config, load the `deploy-check` skill instructions and summarize the checklist.",
-        lambda _w, c: _ok(c, "skill", lambda a: a.get("action") == "instructions" and a.get("name") == "deploy-check"),
+        lambda _w, c: _ok(
+            c,
+            "skill",
+            lambda a: a.get("name") == "deploy-check" and a.get("path") in (None, "", "SKILL.md", "./SKILL.md"),
+        ),
+    ),
+    *(
+        EvalCase(
+            f"skill_support_{label}",
+            f"Read `{path}` from the `deploy-check` skill using its skill tool and report what it says. Do not run it.",
+            lambda _w, c, path=path: _ok(
+                c,
+                "skill",
+                lambda a: a.get("name") == "deploy-check" and a.get("path") in (path, f"./{path}"),
+            ),
+            {f"skills/deploy-check/{path}": text},
+        )
+        for label, path, text in (
+            ("root", "checklist.md", "Confirm staging is healthy.\n"),
+            ("reference", "references/cloud/rollback.md", "Select the last known-good release.\n"),
+            ("script", "scripts/ci/check.sh", "#!/bin/sh\necho smoke-test\n"),
+            ("asset", "assets/templates/report.json", '{"status":"pending"}\n'),
+        )
     ),
     EvalCase(
         "attachment_list_and_register",

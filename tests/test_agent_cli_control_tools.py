@@ -963,8 +963,8 @@ async def test_generated_skills_and_deferred_upstream_mcp_keep_live_catalog(tmp_
     skill = Skill(
         name="local-guide",
         description="Local guide",
-        instructions="Use the original session.",
-        source_path=skill_dir / "SKILL.md",
+        content="Use the original session.",
+        source_path=skill_dir,
     )
     skills = adapt_toolkit(SkillsToolkit({skill.name: skill}, workspace_roots={}))
     catalog = await _catalog(tmp_path, [skills], owners={})
@@ -974,7 +974,7 @@ async def test_generated_skills_and_deferred_upstream_mcp_keep_live_catalog(tmp_
         async for event in execute_agent_tool_call(
             binding,
             "skill-read",
-            {"action": "instructions", "name": "local-guide"},
+            {"name": "local-guide"},
         )
     ]
     assert "Use the original session." in events[-1].call.result

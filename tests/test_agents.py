@@ -4318,7 +4318,7 @@ def test_create_agent_prompts_omit_skill_and_knowledge_functions_approval_hides(
 
     prompt = system_text(prompt_for_turn(agent))
 
-    for advertised in ("<skills_system>", "skill(action=", "search_knowledge_base"):
+    for advertised in ("<skills_system>", "skill(name=", "search_knowledge_base"):
         assert advertised not in prompt
 
 
@@ -4353,7 +4353,7 @@ def test_create_agent_scopes_generated_function_hiding_to_matching_agents(tmp_pa
 
     assert "skill" not in _offered(guarded)
     assert "search_knowledge_base" not in _offered(guarded)
-    for advertised in ("<skills_system>", "skill(action=", "search_knowledge_base"):
+    for advertised in ("<skills_system>", "skill(name=", "search_knowledge_base"):
         assert advertised not in guarded_prompt
 
     assert "skill" in _offered(free)
@@ -4376,7 +4376,7 @@ async def test_create_agent_runs_plugin_tool_hooks_for_generated_functions(tmp_p
 
     skill_result = await execute_tool_call(
         _offered(agent)["skill"],
-        {"action": "instructions", "name": "scripted"},
+        {"name": "scripted"},
         ToolCallContext(run_id="run", session_id="session", user_id="@alice:localhost", call_id="call-1"),
         middleware=agent_tool_middleware(agent),
     )

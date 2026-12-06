@@ -1,13 +1,10 @@
-"""Tests for OpenClaw-compatible skills: loading, eligibility, workspace limits, and the skills toolkit."""
+"""Tests for OpenClaw-compatible skills: discovery, workspace limits, and the skills toolkit."""
 
 from __future__ import annotations
 
 import json
 import os
-import platform
-import shutil
 import threading
-from dataclasses import replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
@@ -21,7 +18,6 @@ from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.constants import RuntimePaths, resolve_runtime_paths
-from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.skill_learning import library
 from mindroom.tool_system.output_files import ToolOutputFilePolicy
 from mindroom.tool_system.skill_usage import record_skill_use
@@ -32,7 +28,7 @@ from tests.conftest import SETTLE_TIMEOUT_SECONDS
 from tests.cpu_budget_helpers import cpu_budget
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Mapping, Sequence
+    from collections.abc import Sequence
     from pathlib import Path
 
 
@@ -79,25 +75,14 @@ def _build_skills(
     runtime_paths: RuntimePaths,
     *,
     roots: Sequence[Path] | None = None,
-    env: Mapping[str, str] | None = None,
-    env_file: Mapping[str, str] | None = None,
-    credentials: Collection[str] = (),
     **kwargs: Any,  # noqa: ANN401
 ) -> SkillsToolkit | None:
-    """Build the toolkit with ``roots`` as the default skill roots, only ``env`` and ``env_file`` in the environment.
-
-    ``env`` is the process environment and ``env_file`` the ``.env`` values. ``credentials`` names the keys a stored
-    credential carries; without ``roots`` the default roots stay as they are. Without a ``workspace_root`` in
-    ``kwargs``, the toolkit reads the agent's canonical workspace under the storage root.
-    """
-    runtime_paths = replace(runtime_paths, process_env=dict(env or {}), env_file_values=dict(env_file or {}))
-    if credentials:
-        get_runtime_credentials_manager(runtime_paths).save_credentials("skill_test", dict.fromkeys(credentials, "set"))
+    """Build the toolkit with ``roots`` as the operator skill roots when provided."""
     options = {"workspace_root": agent_workspace_root_path(runtime_paths.storage_root, agent_name)} | kwargs
     if roots is None:
-        return build_skills_toolkit(agent_name, config, runtime_paths, plugin_skill_roots=(), **options)
+        return build_skills_toolkit(agent_name, config, plugin_skill_roots=(), **options)
     with patch.object(skills_module, "default_skill_roots", return_value=list(roots)):
-        return build_skills_toolkit(agent_name, config, runtime_paths, plugin_skill_roots=(), **options)
+        return build_skills_toolkit(agent_name, config, plugin_skill_roots=(), **options)
 
 
 def _base_config(skills: list[str]) -> Config:
@@ -192,177 +177,17 @@ def test_parse_skill_with_json5_metadata(tmp_path: Path) -> None:
     assert skill.metadata["openclaw"]["always"] is True
 
 
-def test_skill_eligibility_env_and_config(tmp_path: Path) -> None:
-    """Gate skills on env vars and config path truthiness."""
-    metadata = '{openclaw:{requires:{env:["TEST_ENV"], config:["agents.code.tools"]}}}'
-    _write_skill(tmp_path, "envconfig", "Requires env and config", metadata)
-
-    config = _base_config(["envconfig"])
-    eligible = _build_skills(
-        "code",
-        config,
-        _runtime_paths(tmp_path),
-        roots=[tmp_path],
-        env={"TEST_ENV": "1"},
+def test_openclaw_metadata_does_not_gate_discovery(tmp_path: Path) -> None:
+    """Requirements are portable metadata, not conditions on the primary's tools or credentials."""
+    _write_skill(
+        tmp_path,
+        "alpha",
+        "Alpha skill",
+        '{openclaw:{os:["no-such-os"],requires:{env:["UNSET_SKILL_TEST_KEY"], bins:["absent-bin"], '
+        'anyBins:["absent-any-bin"], config:["no.such.config"]}}}',
     )
-    assert _skill_names(eligible) == ["envconfig"]
-
-    ineligible = _build_skills(
-        "code",
-        config,
-        _runtime_paths(tmp_path),
-        roots=[tmp_path],
-    )
-    assert _skill_names(ineligible) == []
-
-    eligible_with_credentials = _build_skills(
-        "code",
-        config,
-        _runtime_paths(tmp_path),
-        roots=[tmp_path],
-        credentials={"TEST_ENV"},
-    )
-    assert _skill_names(eligible_with_credentials) == ["envconfig"]
-
-
-@pytest.mark.parametrize(
-    ("env", "env_file", "eligible"),
-    [
-        ({"TEST_ENV_FILE": "test-env-value"}, {}, True),
-        ({"TEST_ENV": ""}, {"TEST_ENV": "1"}, True),
-        ({"TEST_ENV": " "}, {}, False),
-    ],
-    ids=["file", "env-file-under-blank-export", "blank-export-only"],
-)
-def test_skill_env_requirement_reads_variables_as_provider_keys_are_read(
-    tmp_path: Path,
-    env: dict[str, str],
-    env_file: dict[str, str],
-    eligible: bool,
-) -> None:
-    """A ``<NAME>_FILE`` variable meets ``requires.env``, and a blank export is unset, so it does not hide ``.env``."""
-    _write_skill(tmp_path, "envskill", "Requires env", '{openclaw:{requires:{env:["TEST_ENV"]}}}')
-    (tmp_path / "test-env-value").write_text("1\n", encoding="utf-8")
-
-    skills = _build_skills(
-        "code",
-        _base_config(["envskill"]),
-        _runtime_paths(tmp_path),
-        roots=[tmp_path],
-        env=env,
-        env_file=env_file,
-    )
-
-    assert _skill_names(skills) == (["envskill"] if eligible else [])
-
-
-def test_skill_eligibility_requires_bins(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Gate skills on required binaries."""
-    metadata = '{openclaw:{requires:{bins:["git","make"]}}}'
-    _write_skill(tmp_path, "bins", "Requires bins", metadata)
-
-    config = _base_config(["bins"])
-
-    def only_git(name: str) -> str | None:
-        return "/bin/git" if name == "git" else None
-
-    monkeypatch.setattr(shutil, "which", only_git)
-    missing = _build_skills(
-        "code",
-        config,
-        _runtime_paths(tmp_path),
-        roots=[tmp_path],
-    )
-    assert _skill_names(missing) == []
-
-    monkeypatch.setattr(shutil, "which", lambda name: f"/bin/{name}")
-    available = _build_skills(
-        "code",
-        config,
-        _runtime_paths(tmp_path),
-        roots=[tmp_path],
-    )
-    assert _skill_names(available) == ["bins"]
-
-
-def test_skill_eligibility_any_bins(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Allow skills when any binary requirement is satisfied."""
-    metadata = '{openclaw:{requires:{anyBins:["rg","fd"]}}}'
-    _write_skill(tmp_path, "anybins", "Any bins", metadata)
-
-    config = _base_config(["anybins"])
-
-    def only_fd(name: str) -> str | None:
-        return "/bin/fd" if name == "fd" else None
-
-    monkeypatch.setattr(shutil, "which", only_fd)
-    eligible = _build_skills(
-        "code",
-        config,
-        _runtime_paths(tmp_path),
-        roots=[tmp_path],
-    )
-    assert _skill_names(eligible) == ["anybins"]
-
-    monkeypatch.setattr(shutil, "which", lambda _name: None)
-    ineligible = _build_skills(
-        "code",
-        config,
-        _runtime_paths(tmp_path),
-        roots=[tmp_path],
-    )
-    assert _skill_names(ineligible) == []
-
-
-def test_skill_eligibility_os_mismatch(tmp_path: Path) -> None:
-    """Exclude skills when OS requirements do not match."""
-    current = platform.system().lower()
-    other = "linux" if current == "windows" else "windows"
-
-    metadata = f'{{openclaw:{{os:["{other}"]}}}}'
-    _write_skill(tmp_path, "oscheck", "OS restricted", metadata)
-
-    config = _base_config(["oscheck"])
-    skills = _build_skills(
-        "code",
-        config,
-        _runtime_paths(tmp_path),
-        roots=[tmp_path],
-    )
-    assert _skill_names(skills) == []
-
-
-def test_skill_eligibility_always_overrides_requirements(tmp_path: Path) -> None:
-    """Allow always-eligible skills regardless of missing requirements."""
-    metadata = '{openclaw:{always:true, requires:{env:["MISSING_ENV"]}}}'
-    _write_skill(tmp_path, "always", "Always eligible", metadata)
-
-    config = _base_config(["always"])
-    skills = _build_skills(
-        "code",
-        config,
-        _runtime_paths(tmp_path),
-        roots=[tmp_path],
-    )
-    assert _skill_names(skills) == ["always"]
-
-
-def test_skill_eligibility_os_mismatch_wins_over_always(tmp_path: Path) -> None:
-    """Exclude OS-mismatched skills even when always is true."""
-    current = platform.system().lower()
-    other = "linux" if current == "windows" else "windows"
-
-    metadata = f'{{openclaw:{{always:true, os:["{other}"]}}}}'
-    _write_skill(tmp_path, "always-wrong-os", "Always wrong OS", metadata)
-
-    config = _base_config(["always-wrong-os"])
-    skills = _build_skills(
-        "code",
-        config,
-        _runtime_paths(tmp_path),
-        roots=[tmp_path],
-    )
-    assert _skill_names(skills) == []
+    skills = _build_skills("code", _base_config(["alpha"]), _runtime_paths(tmp_path), roots=[tmp_path])
+    assert _skill_names(skills) == ["alpha"]
 
 
 def test_get_agent_skills_ordering(tmp_path: Path) -> None:
@@ -474,26 +299,30 @@ def test_empty_allowlist_does_not_load_global_skills(tmp_path: Path) -> None:
     assert _skill_names(skills) == []
 
 
-def test_workspace_skills_override_default_roots(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Workspace skills should override same-named default-root skills."""
-    global_root = tmp_path / "global"
-    global_root.mkdir()
-    _write_skill(global_root, "alpha", "Default alpha")
-    monkeypatch.setattr(skills_module, "default_skill_roots", lambda _plugin_skill_roots: [global_root])
-
-    storage = tmp_path / "storage"
-    workspace_skills = agent_workspace_root_path(storage, "code") / "skills"
-    workspace_skills.mkdir(parents=True)
+@pytest.mark.parametrize("allowlisted", [False, True])
+def test_only_allowlisted_operator_skills_beat_workspace_skills(tmp_path: Path, allowlisted: bool) -> None:
+    """Use the highest-precedence installed skill only for agents that actually allowlisted it."""
+    roots = [tmp_path / origin for origin in ("bundled", "plugin", "user")]
+    for root in roots:
+        _write_skill(root, "alpha", root.name)
+    storage, workspace_skills = _workspace_skills(tmp_path)
     _write_skill(workspace_skills, "alpha", "Workspace alpha")
-
+    refused: list[RefusedWorkspaceSkill] = []
     skills = _build_skills(
         "code",
-        _base_config(["alpha"]),
+        _base_config(["alpha"] if allowlisted else []),
         _runtime_paths(storage),
+        roots=roots,
+        refused=refused,
     )
     assert skills is not None
     assert _skill_names(skills) == ["alpha"]
-    assert _skill(skills, "alpha").description == "Workspace alpha"
+    assert _skill(skills, "alpha").description == ("user" if allowlisted else "Workspace alpha")
+    assert refused == (
+        [RefusedWorkspaceSkill("skills/alpha/SKILL.md", "Conflicts with configured skill 'alpha'")]
+        if allowlisted
+        else []
+    )
 
 
 def test_malformed_workspace_skill_is_skipped(tmp_path: Path) -> None:
@@ -501,7 +330,7 @@ def test_malformed_workspace_skill_is_skipped(tmp_path: Path) -> None:
     storage = tmp_path / "storage"
     workspace_skills = agent_workspace_root_path(storage, "code") / "skills"
     workspace_skills.mkdir(parents=True)
-    _write_skill(workspace_skills, "bad", "Bad metadata", "{openclaw:")
+    _write_skill(workspace_skills, "bad", "Bad frontmatter", extra_frontmatter=["metadata: [unclosed"])
     _write_skill(workspace_skills, "good", "Good metadata")
 
     skills = _build_skills(
@@ -552,7 +381,7 @@ def test_symlinked_workspace_skill_is_never_loaded(tmp_path: Path) -> None:
 
     assert _skill_names(skills) == ["own"]
     assert skills is not None
-    assert "error" in _call(skills, "skill", "script", "linked", "hello.sh")
+    assert "error" in _call(skills, "skill", "linked", "scripts/hello.sh")
 
 
 @pytest.mark.parametrize("layout", ["linked_skills_dir", "linked_skill_file", "fifo_skill_file", "huge_skill_file"])
@@ -753,60 +582,102 @@ def test_skill_with_empty_scripts_dir_loads(tmp_path: Path) -> None:
     assert _skill_names(skills) == ["empty-scripts"]
 
 
-def test_skill_tools_accept_mindroom_output_path(tmp_path: Path) -> None:
-    """Skill access tools honor the shared output-path redirect like other tools."""
-    skill_path = _write_skill(tmp_path / "skills", "demo", "Demo skill")
-    references_dir = skill_path.parent / "references"
-    references_dir.mkdir()
-    (references_dir / "guide.md").write_text("# Guide", encoding="utf-8")
+@pytest.mark.parametrize("tools_use_workdir", [False, True])
+def test_skill_tools_accept_mindroom_output_path(tmp_path: Path, tools_use_workdir: bool) -> None:
+    """The shared schema and receipt describe where text and raw binary exports land."""
+    skill_path = _write_skill(tmp_path / "global", "demo", "Demo skill")
+    (skill_path.parent / "guide.md").write_text("# Guide", encoding="utf-8")
+    image = skill_path.parent / "image.png"
+    image.write_bytes(b"\x89PNG\x00example")
+    (skill_path.parent / "nul-bytes.txt").write_bytes(b"valid UTF-8 with a NUL\x00")
     workspace_root = tmp_path / "workspace"
     workspace_root.mkdir()
-
+    policy = ToolOutputFilePolicy(workspace_root=workspace_root, tools_use_workdir=tools_use_workdir)
     skills = _build_skills(
         "code",
         _base_config(["demo"]),
         _runtime_paths(tmp_path),
-        roots=[tmp_path / "skills"],
-        output_file_policy=ToolOutputFilePolicy(workspace_root=workspace_root),
+        roots=[tmp_path / "global"],
+        output_file_policy=policy,
     )
     assert skills is not None
-    tools = {function.name: function for function in adapt_toolkit(skills).functions}
-    assert set(tools) == {"skill"}
+    [tool] = adapt_toolkit(skills).functions
+    schema = tool.parameters["properties"]["mindroom_output_path"]
+    assert schema == {
+        "anyOf": [{"type": "string"}, {"type": "null"}],
+        **(
+            {
+                "description": "Optional path under saved tool outputs dir: save full supported output and return a receipt with its absolute path.",
+            }
+            if tools_use_workdir
+            else {}
+        ),
+    }
+    inline = json.loads(tool.entrypoint("demo"))
+    assert inline["content"] == skill_path.read_text()
+    assert ("directory" in inline) is tools_use_workdir
+    binary = json.loads(tool.entrypoint("demo", "image.png"))
+    assert binary["binary"]
+    assert binary["mime_type"] == "image/png"
+    assert binary["size_bytes"] == len(image.read_bytes())
+    assert binary["hint"].startswith("Pass mindroom_output_path")
+    assert binary.get("runnable_path") == (image.as_posix() if tools_use_workdir else None)
+    assert json.loads(tool.entrypoint("demo", "nul-bytes.txt"))["binary"]
+    output_root = policy.saved_output_dir if tools_use_workdir else workspace_root
+    for path, target, output_format in (
+        (None, "out/instructions.json", "json"),
+        ("guide.md", "out/guide.json", "json"),
+        ("image.png", "out/image.png", "binary"),
+    ):
+        receipt = tool.entrypoint("demo", path, mindroom_output_path=target)["mindroom_tool_output"]
+        saved = output_root / target
+        assert receipt["status"] == "saved_to_file"
+        assert receipt["format"] == output_format
+        assert receipt["path"] == (saved.as_posix() if tools_use_workdir else target)
+        if output_format == "json":
+            assert json.loads(saved.read_text())["content"] == ("# Guide" if path else inline["content"])
+        else:
+            assert saved.read_bytes() == image.read_bytes()
+    refused = tool.entrypoint("demo", "image.png", mindroom_output_path="../outside.png")
+    assert refused["mindroom_tool_output"]["status"] == "error"
 
-    skill_tool = tools["skill"]
-    assert "mindroom_output_path" in skill_tool.parameters["properties"]
 
-    inline_result = json.loads(skill_tool.entrypoint("instructions", "demo"))
-    assert inline_result["skill_name"] == "demo"
-
-    redirected = skill_tool.entrypoint("instructions", "demo", mindroom_output_path="out/instructions.json")
-    receipt = redirected["mindroom_tool_output"]
+def test_bundled_large_support_file_is_auto_saved(tmp_path: Path) -> None:
+    """Protect context even though the skill tool owns the explicit output-path argument."""
+    skills = _build_skills(
+        "code",
+        _base_config(["mindroom-docs"]),
+        _runtime_paths(tmp_path),
+        roots=[skills_module._get_bundled_skills_dir()],
+        output_file_policy=ToolOutputFilePolicy(workspace_root=tmp_path),
+    )
+    assert skills is not None
+    [tool] = adapt_toolkit(skills).functions
+    path = "references/llms-full.txt"
+    receipt = tool.entrypoint("mindroom-docs", path)["mindroom_tool_output"]
     assert receipt["status"] == "saved_to_file"
-    assert (workspace_root / "out" / "instructions.json").exists()
-
-    redirected_reference = skill_tool.entrypoint(
-        "reference",
-        "demo",
-        "guide.md",
-        mindroom_output_path="out/reference.txt",
-    )
-    assert redirected_reference["mindroom_tool_output"]["status"] == "saved_to_file"
-    saved_reference = (workspace_root / "out" / "reference.txt").read_text(encoding="utf-8")
-    assert "# Guide" in saved_reference
+    assert receipt["auto_saved"]
+    saved = json.loads((tmp_path / receipt["path"]).read_text())
+    assert saved["path"] == path
+    assert saved["content"] == (_skill(skills, "mindroom-docs").source_path / path).read_bytes().decode()
 
 
-def test_skill_tools_without_policy_stay_unwrapped(tmp_path: Path) -> None:
-    """Without an output-file policy skill tools keep their original entrypoints."""
-    _write_skill(tmp_path / "skills", "demo", "Demo skill")
-
-    skills = _build_skills(
-        "code",
-        _base_config(["demo"]),
-        _runtime_paths(tmp_path),
-        roots=[tmp_path / "skills"],
-    )
+def test_skill_tools_without_policy_do_not_offer_output_paths(tmp_path: Path) -> None:
+    """A direct call cannot export bytes when the adapted schema hides the argument."""
+    skill_path = _write_skill(tmp_path / "global", "demo", "Demo skill")
+    (skill_path.parent / "image.png").write_bytes(b"\xffPNG")
+    skills = _build_skills("code", _base_config(["demo"]), _runtime_paths(tmp_path), roots=[tmp_path / "global"])
     assert skills is not None
-    assert _call(skills, "skill", "instructions", "demo")["skill_name"] == "demo"
+    [tool] = adapt_toolkit(skills).functions
+    assert set(tool.parameters["properties"]) == {"name", "path"}
+    assert _call(skills, "skill", "demo")["directory"] == skill_path.parent.as_posix()
+    binary = _call(skills, "skill", "demo", "image.png")
+    assert binary["runnable_path"] == (skill_path.parent / "image.png").as_posix()
+    assert "hint" not in binary
+    assert (
+        "mindroom_output_path is unavailable"
+        in json.loads(skills.skill("demo", mindroom_output_path="out.json"))["error"]
+    )
 
 
 def test_skill_root_loads_are_cached_until_a_skill_file_changes(tmp_path: Path) -> None:
@@ -828,36 +699,21 @@ def test_skill_root_loads_are_cached_until_a_skill_file_changes(tmp_path: Path) 
         skills_module.clear_skill_cache()
 
 
-def test_operator_skill_support_files_refresh_the_cached_skill(tmp_path: Path) -> None:
-    """Adding a script or removing a reference is offered on the next load though SKILL.md is unchanged."""
+def test_operator_support_files_refresh_only_when_read(tmp_path: Path) -> None:
+    """Support files change neither the watcher snapshot nor prompt, and are read from disk on demand."""
     skill_dir = _write_skill(tmp_path, "alpha", "Alpha").parent
-    (skill_dir / "references").mkdir()
-    (skill_dir / "references" / "guide.md").write_text("# Guide\n", encoding="utf-8")
-    config = _base_config(["alpha"])
-    try:
-        before = _build_skills("code", config, _runtime_paths(tmp_path), roots=[tmp_path])
-        assert before is not None
-        assert (_skill(before, "alpha").scripts, _skill(before, "alpha").references) == ((), ("guide.md",))
-
-        _write_skill_script(skill_dir, "check.sh", "echo ok\n")
-        with_script = _build_skills("code", config, _runtime_paths(tmp_path), roots=[tmp_path])
-
-        assert with_script is not None
-        assert (_skill(with_script, "alpha").scripts, _skill(with_script, "alpha").references) == (
-            ("check.sh",),
-            ("guide.md",),
-        )
-        # The prompt names no support file, so adding one leaves the system prompt as it was.
-        assert with_script.prompt_block() == before.prompt_block()
-        assert _call(with_script, "skill", "script", "alpha", "check.sh")["content"] == "echo ok\n"
-
-        (skill_dir / "references" / "guide.md").unlink()
-        without_reference = _build_skills("code", config, _runtime_paths(tmp_path), roots=[tmp_path])
-
-        assert without_reference is not None
-        assert _skill(without_reference, "alpha").references == ()
-    finally:
-        skills_module.clear_skill_cache()
+    snapshot = skills_module.get_skill_snapshot([tmp_path])
+    skills = _build_skills("code", _base_config(["alpha"]), _runtime_paths(tmp_path), roots=[tmp_path])
+    assert skills is not None
+    block = skills.prompt_block()
+    assert _call(skills, "skill", "alpha")["files"] == []
+    _write_skill_script(skill_dir, "check.sh", "echo ok\n")
+    assert skills_module.get_skill_snapshot([tmp_path]) == snapshot
+    assert skills.prompt_block() == block
+    assert _call(skills, "skill", "alpha")["files"] == ["scripts/check.sh"]
+    assert _call(skills, "skill", "alpha", "scripts/check.sh")["content"] == "echo ok\n"
+    (skill_dir / "scripts/check.sh").unlink()
+    assert _call(skills, "skill", "alpha")["files"] == []
 
 
 def test_a_skill_folder_linked_into_an_operator_root_is_listed_offered_and_refreshed(
@@ -976,7 +832,7 @@ def test_workspace_skills_that_fail_to_load_still_spend_the_budget(
         broken.mkdir()
         (broken / "SKILL.md").write_text("---\n- not a mapping\n---\n" + "x" * (900 << 10), encoding="utf-8")
     _write_skill(workspace_skills, "valid", "Sorted after every broken skill")
-    parse = skills_module._parse_skill_frontmatter
+    parse = skills_module.parse_skill_markdown
     parse_count = 0
 
     def recording_parse(content: str) -> tuple[dict[str, Any], str]:
@@ -984,7 +840,7 @@ def test_workspace_skills_that_fail_to_load_still_spend_the_budget(
         parse_count += 1
         return parse(content)
 
-    monkeypatch.setattr(skills_module, "_parse_skill_frontmatter", recording_parse)
+    monkeypatch.setattr(skills_module, "parse_skill_markdown", recording_parse)
 
     with capture_logs() as logs:
         skills = _load_workspace_only(tmp_path, storage)
@@ -1081,10 +937,11 @@ def test_refused_workspace_skills_are_reported_with_why(tmp_path: Path, frontmat
     assert "\n" not in refused[0].reason
 
 
-def test_a_workspace_skills_directory_that_is_one_refused_skill_is_reported(tmp_path: Path) -> None:
-    """A workspace whose skills/SKILL.md cannot load is reported at that path."""
+def test_workspace_root_markdown_is_refused_without_hiding_child_skills(tmp_path: Path) -> None:
+    """Tell the agent how to move the root file without suppressing valid child skills."""
     storage, workspace_skills = _workspace_skills(tmp_path)
     (workspace_skills / "SKILL.md").write_text("---\n- not a mapping\n---\n\n# Body\n", encoding="utf-8")
+    _write_skill(workspace_skills, "child", "Child skill")
     refused: list[RefusedWorkspaceSkill] = []
 
     skills = _build_skills(
@@ -1095,9 +952,9 @@ def test_a_workspace_skills_directory_that_is_one_refused_skill_is_reported(tmp_
         refused=refused,
     )
 
-    assert skills is None
+    assert _skill_names(skills) == ["child"]
     assert [(skill.path, skill.reason) for skill in refused] == [
-        ("skills/SKILL.md", "Skill frontmatter must be a mapping"),
+        ("skills/SKILL.md", "Place workspace skills in skills/<name>/SKILL.md"),
     ]
 
 
@@ -1122,31 +979,6 @@ def test_refusal_reasons_cannot_bloat_the_prompt(tmp_path: Path) -> None:
     assert [skill.path for skill in refused] == ["skills/tagged/SKILL.md"]
     assert "constructor" in refused[0].reason
     assert len(refused[0].reason) <= skills_module.MAX_WORKSPACE_SKILL_DESCRIPTION_CHARS
-
-
-@pytest.mark.parametrize("oversized", ["names", "scripts"])
-def test_workspace_skill_names_and_listings_cannot_bloat_the_prompt(tmp_path: Path, oversized: str) -> None:
-    """Names and script or reference listings reach every system prompt, so they are capped with a warning."""
-    storage, workspace_skills = _workspace_skills(tmp_path)
-    if oversized == "names":
-        for index in range(20):
-            skill_dir = workspace_skills / f"skill-{index:02d}"
-            skill_dir.mkdir()
-            (skill_dir / "SKILL.md").write_text(
-                f"---\nname: {'n' * (900 << 10)}{index}\ndescription: Named skill\n---\nbody\n",
-                encoding="utf-8",
-            )
-    else:
-        skill_dir = _write_skill(workspace_skills, "many-scripts", "Scripted skill").parent
-        (skill_dir / "scripts").mkdir()
-        for index in range(20_000):
-            (skill_dir / "scripts" / f"script-{index:05d}-{'s' * 150}.sh").touch()
-
-    with capture_logs() as logs:
-        skills = _load_workspace_only(tmp_path, storage)
-
-    assert skills is None or len(skills.prompt_block()) < 1 << 20
-    assert any(entry["log_level"] == "warning" for entry in logs)
 
 
 _NEW_SKILL = "---\nname: many-files\ndescription: Use when testing bounded scans\n---\nBody\n"
@@ -1215,8 +1047,7 @@ def test_workspace_skill_listings_stop_scanning_planted_entries(
 
     _load_workspace_only(tmp_path, storage)
 
-    assert scanned
-    assert max(scanned) <= 1024
+    assert scanned == [1024 if planted == "skills" else 1]
 
 
 @pytest.mark.parametrize("change", ["creation", "edit", "archival"])
@@ -1257,17 +1088,6 @@ def test_skill_learning_stops_scanning_planted_entries(
     assert max(scanned) <= 1024
 
 
-def test_a_workspace_whose_skills_directory_is_one_skill_records_no_usage(tmp_path: Path) -> None:
-    """Usage records live beside skill directories, so loading a skills/ that is itself one skill writes none."""
-    storage, workspace_skills = _workspace_skills(tmp_path)
-    _write_skill(workspace_skills.parent, "skills", "Whole-directory skill")
-    skills = _load_workspace_only(tmp_path, storage)
-    assert skills is not None
-    assert "Body" in str(_call(skills, "skill", "instructions", "skills")["instructions"])
-    assert not (workspace_skills / ".usage.json").exists()
-    assert not (workspace_skills.parent / ".usage.json").exists()
-
-
 @pytest.mark.asyncio
 async def test_workspace_skill_loads_on_the_event_loop_record_usage_in_a_thread(tmp_path: Path) -> None:
     """Agno calls skill tools on the event loop, so the usage write, which syncs files, must not block it."""
@@ -1283,49 +1103,73 @@ async def test_workspace_skill_loads_on_the_event_loop_record_usage_in_a_thread(
         record(skill_path)
 
     with patch.object(skills_module, "record_skill_use", spy):
-        _call(skills, "skill", "instructions", "local")
+        _call(skills, "skill", "local")
         assert await wait_for_background_tasks(SETTLE_TIMEOUT_SECONDS)
     assert writers
     assert threading.main_thread() not in writers
     assert "last_used_at" in json.loads((workspace_skills / ".usage.json").read_text(encoding="utf-8"))["local"]
 
 
-@pytest.mark.parametrize(
-    ("action", "directory", "wrong"),
-    [("reference", "references", "scripts"), ("script", "scripts", "references")],
-)
-def test_skill_tool_normalizes_only_a_matching_prefix(tmp_path: Path, action: str, directory: str, wrong: str) -> None:
-    """Accept redundant notation, but not the other file kind or a traversal."""
-    storage, workspace_skills = _workspace_skills(tmp_path)
-    skill_dir = _write_skill(workspace_skills, "local", "Workspace skill").parent
-    (skill_dir / directory).mkdir()
-    (skill_dir / directory / "example.txt").write_text("Example.")
+def test_workspace_discovery_fills_missing_frontmatter_fields(tmp_path: Path) -> None:
+    """Handwritten skills need not use the stricter format required by skill_manage."""
+    storage, root = _workspace_skills(tmp_path)
+    raw = "---\r\ndescription: Check it\r\n---\r\n# Body\r\n"
+    child = root / "bare"
+    child.mkdir()
+    (child / "SKILL.md").write_bytes(raw.encode())
     skills = _load_workspace_only(tmp_path, storage)
     assert skills is not None
-    for prefix in ("", "./", f"{directory}/", f"./{directory}/"):
-        result = _call(skills, "skill", action, "local", f"{prefix}example.txt")
-        assert result[f"{action}_path"] == "example.txt"
-        assert result["content"] == "Example."
-    for prefix in (f"{wrong}/", f"./{wrong}/", f"{directory}/../{directory}/"):
-        assert "error" in _call(skills, "skill", action, "local", f"{prefix}example.txt")
+    for path in ((), ("",), ("SKILL.md",), ("./SKILL.md",)):
+        payload = _call(skills, "skill", "bare", *path)
+        assert payload["content"] == raw
+        assert payload["description"] == "Check it"
 
 
-def test_skill_tool_treats_blank_path_as_unset_on_instructions_and_rejects_on_files(tmp_path: Path) -> None:
-    """Empty/whitespace path is ignored for instructions, while blank path is rejected for reference and script."""
-    storage, workspace_skills = _workspace_skills(tmp_path)
-    skill_dir = _write_skill(workspace_skills, "local", "Workspace skill").parent
-    (skill_dir / "references").mkdir()
-    (skill_dir / "references" / "guide.md").write_text("Guide text.", encoding="utf-8")
+def test_lazy_listing_bounds_do_not_authorize_reads(tmp_path: Path) -> None:
+    """A file can still be read by path when omitted due to the listing count or depth limit."""
+    storage, root = _workspace_skills(tmp_path)
+    skill_dir = _write_skill(root, "local", "Workspace skill").parent
+    for index in range(275):
+        (skill_dir / f"note-{index:04d}.md").write_text("Note.")
     skills = _load_workspace_only(tmp_path, storage)
     assert skills is not None
+    payload = _call(skills, "skill", "local")
+    assert payload["files_truncated"] is True
+    listed = payload["files"]
+    assert len(listed) == 256
+    assert listed == sorted(listed)
+    omitted = next(path.name for path in skill_dir.glob("note-*.md") if path.name not in listed)
+    assert _call(skills, "skill", "local", omitted)["content"] == "Note."
+    deep = _write_skill(root, "deep", "Deep skill").parent
+    deep_path = "/".join(["nested"] * 8 + ["note.md"])
+    (deep / deep_path).parent.mkdir(parents=True)
+    (deep / deep_path).write_text("Deep.")
+    skills = _load_workspace_only(tmp_path, storage)
+    assert skills is not None
+    assert _call(skills, "skill", "deep")["files"] == []
+    assert _call(skills, "skill", "deep")["files_truncated"] is True
+    assert _call(skills, "skill", "deep", deep_path)["content"] == "Deep."
 
-    for blank in ("", "   "):
-        inst = _call(skills, "skill", "instructions", "local", blank)
-        assert "error" not in inst
-        assert "Body" in str(inst["instructions"])
 
-    for action in ("reference", "script"):
-        for blank in ("", "   "):
-            err = _call(skills, "skill", action, "local", blank)
-            assert "error" in err
-            assert "path is required" in str(err["error"])
+def test_shared_listing_scans_at_most_1024_entries_in_the_whole_tree(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Hidden entries count against the scan budget even when no files qualify for listing."""
+    storage, root = _workspace_skills(tmp_path)
+    skill_dir = _write_skill(root, "local", "Workspace skill").parent
+    for index in range(6):
+        parent = skill_dir / f"dir-{index}"
+        parent.mkdir()
+        for entry in range(200):
+            (parent / f".hidden-{entry}").touch()
+    skills = _load_workspace_only(tmp_path, storage)
+    assert skills is not None
+    scanned = _count_directory_scans(monkeypatch)
+    payload = _call(skills, "skill", "local")
+    assert payload["files"] == []
+    assert payload["files_truncated"] is True
+    assert sum(scanned) == 1024
+    scanned.clear()
+    assert library.support_file_paths(root, "local") == ((), True)
+    assert sum(scanned) == 1024

@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import shlex
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import TYPE_CHECKING, NoReturn
 
 from mindroom.agent_cli.bash import minimal_bash_toolkit
@@ -35,7 +36,7 @@ from mindroom.tool_system.tool_access import ToolKey
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
-    from mindroom.agent_cli.turn import LiveTurnTools
+    from mindroom.agent_cli.turn import ContextDocument, LiveTurnTools
     from mindroom.agent_loop.build import AgentBuild
     from mindroom.agent_loop.model_loop import LoopHooks
     from mindroom.agent_loop.spec import AgentSpec, RunContext
@@ -47,8 +48,7 @@ if TYPE_CHECKING:
     from mindroom.run_storage import RunStorage
     from mindroom.tool_system.agent_tool_calls import PreparedAgentToolCatalog
     from mindroom.tool_system.invocation import ToolMiddleware
-    from mindroom.tool_system.output_files import ToolOutputFilePolicy
-    from mindroom.tool_system.skills import Skill
+    from mindroom.tool_system.skills import SkillsToolkit
     from mindroom.tool_system.tool_function import AdaptedToolkit
 
 __all__ = [
@@ -71,17 +71,17 @@ class MinimalTurn:
 
     system_messages: tuple[Message, ...]
     transient_context: str
-    context_documents: dict[str, str]
+    context_documents: dict[str, ContextDocument]
 
 
-def minimal_context_documents(build: AgentBuild) -> dict[str, str]:
+def minimal_context_documents(build: AgentBuild) -> dict[str, ContextDocument]:
     """Return the agent's context `mindroom-agent context` reads: what the standard prompt would hold, piece by piece.
 
     ``agent-context`` is the build's whole standard system prompt, its stable and turn system messages a blank line
     apart, toolkit and skill guidance included.
     """
     surface = build.surface
-    documents = {
+    documents: dict[str, ContextDocument] = {
         "role": build.prompt.role or "",
         "instructions": "\n\n".join(build.prompt.instructions),
         "interactive": surface.interactive_prompt,
@@ -95,12 +95,14 @@ def minimal_context_documents(build: AgentBuild) -> dict[str, str]:
         and not reader.direct_only
         and ToolKey(reader.registered_toolkit or "agent", reader.name) == _SKILL_TOOL
     )
-    for skill in surface.skills:
-        documents[f"skill:{skill.name}"] = _skill_document(
-            skill,
-            surface.output_file_policy,
-            has_skill_reader=has_skill_reader,
-        )
+    if (skills := surface.skill_toolkit) is not None:
+        for skill in skills.skills:
+            documents[f"skill:{skill.name}"] = partial(
+                _skill_document,
+                skills,
+                skill.name,
+                has_skill_reader=has_skill_reader,
+            )
     for index, toolkit in enumerate(build.spec.toolkits):
         if toolkit.guidance:
             documents[f"toolkit-{index + 1}"] = toolkit.guidance
@@ -108,25 +110,20 @@ def minimal_context_documents(build: AgentBuild) -> dict[str, str]:
     return documents
 
 
-def _skill_document(skill: Skill, policy: ToolOutputFilePolicy | None, *, has_skill_reader: bool) -> str:
-    """Name a skill and the directory its files live in, then give its instructions.
-
-    A skill in the workspace is named relative to it, where Bash starts, because a worker mounts the workspace at
-    another path than the primary's.
-    """
-    directory = skill.source_path
-    if policy is not None and not policy.tools_use_workdir and directory.is_relative_to(policy.workspace_root):
-        directory = directory.relative_to(policy.workspace_root)
-    lines = [skill.name, f"Directory: {directory.as_posix()}"]
-    for action, filenames in (("reference", skill.references), ("script", skill.scripts)):
-        if not filenames:
-            continue
-        listing = ", ".join(map(repr, filenames))
-        lines.append(f"{action.capitalize()}s: {listing}")
-        if has_skill_reader:
-            arguments = json.dumps({"action": action, "name": skill.name, "path": "<file>"})
-            lines.append(f"Read with `mindroom-agent tools call agent.skill --json {shlex.quote(arguments)}`.")
-    return "\n".join([*lines, "", skill.instructions])
+def _skill_document(skills: SkillsToolkit, name: str, *, has_skill_reader: bool) -> str:
+    """Render skill context from the same payload as the tool, without redirecting paged context reads."""
+    payload = skills.instructions_payload(name)
+    lines = [name]
+    if (directory := payload.get("directory")) is not None:
+        lines.append(f"Directory: {directory}")
+    if files := payload["files"]:
+        lines.append("Files: " + ", ".join(map(repr, files)))
+    if payload.get("files_truncated"):
+        lines.append("File listing truncated.")
+    if has_skill_reader and (files or payload.get("files_truncated")):
+        arguments = json.dumps({"name": name, "path": "<file>"})
+        lines.append(f"Read with `mindroom-agent tools call agent.skill --json {shlex.quote(arguments)}`.")
+    return "\n".join([*lines, "", payload["content"]])
 
 
 def _minimal_sandbox_note(build: AgentBuild) -> str:
@@ -180,7 +177,7 @@ def minimal_turn(
         toolkit_names=surface.toolkit_names,
         instructions=surface.minimal_instructions,
         context_files=surface.context_files,
-        skill_names=[skill.name for skill in surface.skills],
+        skill_names=[skill.name for skill in surface.skill_toolkit.skills] if surface.skill_toolkit is not None else (),
         memory_root=surface.memory_root,
         runtime_context=surface.runtime_context,
         named_workers=surface.named_workers,
@@ -298,7 +295,7 @@ def bind_minimal_owner(
     catalog: PreparedAgentToolCatalog,
     *,
     response_context: ResponseTurnContext,
-    context_documents: Mapping[str, str],
+    context_documents: Mapping[str, ContextDocument],
     delegation_depth: int,
     refresh_scheduler: KnowledgeRefreshScheduler | None,
     run_child: ChildResponseRunner | None = None,
@@ -331,7 +328,7 @@ async def minimal_attempt(
     run: RunContext,
     storage: RunStorage,
     response_context: ResponseTurnContext,
-    context_documents: Mapping[str, str],
+    context_documents: Mapping[str, ContextDocument],
     delegation_depth: int,
     refresh_scheduler: KnowledgeRefreshScheduler | None,
     run_child: ChildResponseRunner | None = None,

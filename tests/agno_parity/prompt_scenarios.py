@@ -552,6 +552,8 @@ def _shell_agent_config(**agent: object) -> dict[str, Any]:
 
 def _shell_agent_turn(root: Path, *, agent_mode: AgentMode, **agent: object) -> AgentTurn:
     authored = _shell_agent_config(**agent)
+    # Standalone regeneration, unlike pytest, does not install the shell-allowing fixture.
+    authored["defaults"] = {"allow_shell_without_worker": True}
     config, runtime_paths = _bound_config(root, authored)
     prompt = "How much free disk space is left?"
     return AgentTurn(
