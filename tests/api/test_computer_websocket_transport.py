@@ -72,7 +72,7 @@ async def test_computer_ticket_handshake_and_denial_framing(
     backend: Literal["websockets-sansio", "websockets"],
 ) -> None:
     """Standard comma-separated offers authenticate; denials remain parseable HTTP."""
-    peer = ComputerPeer()
+    peer = ComputerPeer(expected_audience="http://localhost:8765")
     app = computer_app(peer, tmp_path)
     monkeypatch.setattr(computers, "_resolve_worker", lambda *_args, **_kwargs: peer.handle)
     listener = socket.socket()

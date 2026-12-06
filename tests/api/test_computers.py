@@ -54,7 +54,7 @@ def test_public_control_requires_session_bearer_and_returns_no_store() -> None:
 @pytest.fixture
 def gateway(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Gateway]:
     """Gateway."""
-    peer = ComputerPeer()
+    peer = ComputerPeer(expected_audience="http://localhost:8765")
     app = computer_app(peer, tmp_path)
     monkeypatch.setattr(computers, "_resolve_worker", lambda *_args, **_kwargs: peer.handle)
     with TestClient(app) as client:
@@ -411,17 +411,20 @@ def _set_public_url(app: FastAPI, public_url: str) -> None:
     )
 
 
-def test_session_creation_binds_openid_to_the_configured_public_url(gateway: Gateway) -> None:
-    """A binding homeserver gets the normalized MINDROOM_PUBLIC_URL origin, and a token for another origin is refused."""
+@pytest.mark.parametrize("token_audience", ["", "https://elsewhere.example.org"], ids=["unbound", "wrong-audience"])
+def test_session_creation_binds_openid_to_the_configured_public_url(gateway: Gateway, token_audience: str) -> None:
+    """Verify the deployment origin, rejecting unbound tokens and tokens minted for another origin."""
     client, peer, app = gateway
     _set_public_url(app, "https://Mindroom.Example.org:443/some/path")
-    peer.expected_audience = "https://elsewhere.example.org"
+    peer.expected_audience = token_audience
     response = create(client)
     assert response.status_code == 401
-    assert "openid-secret" not in response.text
+    assert response.json() == {"detail": "Matrix OpenID verification failed."}
+    assert response.headers["cache-control"] == "no-store"
+    assert not peer.requests
     peer.expected_audience = "https://mindroom.example.org"
     assert create(client).status_code == 200
-    assert peer.userinfo_audiences == ["https://mindroom.example.org"] * 2
+    assert peer.userinfo_audiences == ["https://mindroom.example.org"] * 3
 
 
 def test_session_creation_never_takes_the_audience_from_the_host_header(gateway: Gateway) -> None:
@@ -430,21 +433,44 @@ def test_session_creation_never_takes_the_audience_from_the_host_header(gateway:
     _set_public_url(app, "https://mindroom.example.org")
     peer.expected_audience = "https://mindroom.example.org"
     assert create(client, headers={"Host": "evil.example.org"}).status_code == 200
-    assert peer.userinfo_audiences == ["https://mindroom.example.org"]
+    assert peer.userinfo_audiences == ["https://mindroom.example.org"] * 2
 
 
-@pytest.mark.parametrize(("public_url", "audience"), [(None, "http://localhost:8765"), ("mindroom.example.org", None)])
-def test_session_creation_audience_without_a_usable_public_url(
+@pytest.mark.parametrize(
+    ("versions_status", "expected_status", "detail"),
+    [
+        (200, 403, "Computer sessions need a homeserver that binds OpenID tokens to this deployment."),
+        (502, 503, "Could not check whether the homeserver binds OpenID tokens."),
+    ],
+)
+def test_session_creation_requires_confirmed_binding(
     gateway: Gateway,
-    public_url: str | None,
-    audience: str | None,
+    versions_status: int,
+    expected_status: int,
+    detail: str,
 ) -> None:
-    """Unset, the audience is the local default; unusable, none is sent; a homeserver that binds no tokens verifies both."""
+    """Successful userinfo is insufficient if binding is disabled or the capability probe fails."""
+    client, peer, _ = gateway
+    peer.expected_audience = None
+    peer.versions_status = versions_status
+    response = create(client)
+    assert response.status_code == expected_status
+    assert response.json() == {"detail": detail}
+    assert not peer.requests
+
+
+def test_session_creation_requires_a_usable_deployment_origin(gateway: Gateway) -> None:
+    """Even a binding-capable server can accept an unbound token when no audience is supplied."""
     client, peer, app = gateway
-    if public_url is not None:
-        _set_public_url(app, public_url)
-    assert create(client).status_code == 200
-    assert peer.userinfo_audiences == [audience]
+    _set_public_url(app, "mindroom.example.org")
+    peer.expected_audience = ""
+    response = create(client)
+    assert response.status_code == 403
+    assert response.json() == {
+        "detail": "Computer sessions need a homeserver that binds OpenID tokens to this deployment.",
+    }
+    assert peer.userinfo_audiences == [None]
+    assert not peer.requests
 
 
 def test_session_refused_at_another_address_names_the_public_url_setting(gateway: Gateway) -> None:
