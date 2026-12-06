@@ -271,13 +271,11 @@ class MatrixRoomTools(Toolkit):
             )
 
         window = await read_room_history_window(context, room_id, state_events=response.events)
-        visible_events = [
+        visible_events = await window.filter_state_events(
             event
             for event in response.events
-            if isinstance(event, dict)
-            and (event_type is None or event.get("type") == event_type)
-            and await window.allows_state_event(event)
-        ]
+            if isinstance(event, dict) and (event_type is None or event.get("type") == event_type)
+        )
         if event_type is not None:
             matching_events = [
                 {

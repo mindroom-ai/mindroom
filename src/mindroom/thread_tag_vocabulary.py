@@ -24,7 +24,7 @@ from mindroom.constants import tracking_dir
 from mindroom.durable_write import write_json_file_durable
 from mindroom.logging_config import get_logger
 from mindroom.matrix.event_info import origin_server_ts_from_event_source
-from mindroom.matrix.history_visibility import RoomHistoryState
+from mindroom.matrix.history_visibility import RoomHistoryState, read_event_timestamp
 from mindroom.thread_tags import AUTOMATIC_THREAD_TAG_EXCLUSIONS, COERCED_TAG_MAX_LENGTH, list_tagged_threads
 
 if TYPE_CHECKING:
@@ -259,13 +259,7 @@ async def _count_tag_usage(
         )
 
     async def allows_root(root: str) -> bool:
-        try:
-            response = await client.room_get_event(room_id, root)
-        except Exception:
-            return False
-        return isinstance(response, nio.RoomGetEventResponse) and await allows_timestamp(
-            origin_server_ts_from_event_source(response.event.source),
-        )
+        return await allows_timestamp(await read_event_timestamp(client, room_id, root))
 
     listing = await list_tagged_threads(
         client,

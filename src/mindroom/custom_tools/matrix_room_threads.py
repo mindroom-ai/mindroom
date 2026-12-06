@@ -223,15 +223,12 @@ async def _workflow_snapshot(
     )
     visible_state = replace(
         state,
-        events=[
+        events=await window.filter_state_events(
             event
             for event in state.events
             if isinstance(event, dict)
-            and (
-                event.get("type") not in HISTORY_SCOPED_STATE_TYPES
-                or (_is_lifecycle_tag_event(event) and await window.allows_state_event(event))
-            )
-        ],
+            and (event.get("type") not in HISTORY_SCOPED_STATE_TYPES or _is_lifecycle_tag_event(event))
+        ),
     )
     facts = await asyncio.to_thread(
         room_thread_facts,

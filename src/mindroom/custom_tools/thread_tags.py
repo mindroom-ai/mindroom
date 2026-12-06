@@ -92,7 +92,7 @@ async def _visible_tag_listing(
         include_untagged=include_untagged,
         state_events=state_events,
         allows_timestamp=window.allows_timestamp,
-        allows_thread_root=window.allows_event if thread_id is None else None,
+        allows_thread_root=window.allows_event if thread_id is None and not window.is_unrestricted else None,
     )
 
 

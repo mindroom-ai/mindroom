@@ -465,7 +465,7 @@ class MatrixApiTools(Toolkit):
         limit: int,
         search_filter: dict[str, object] | None,
         event_context: dict[str, object] | None,
-    ) -> dict[str, object]:
+    ) -> dict[str, dict[str, dict[str, object]]]:
         normalized_search_term, search_term_error = cls._validate_non_empty_string(
             search_term,
             field_name="search_term",
@@ -1343,6 +1343,14 @@ class MatrixApiTools(Toolkit):
             )
 
         window = await read_room_history_window(context, room_id)
+        room_events = request_body["search_categories"]["room_events"]
+        resolved_order_by = room_events["order_by"]
+        filter_payload = room_events["filter"]
+        assert isinstance(filter_payload, dict)
+        not_rooms = filter_payload.get("not_rooms", [])
+        retry_ranked = next_batch is None and resolved_order_by == "rank" and isinstance(not_rooms, list)
+        excluded_rooms = {room for room in not_rooms if isinstance(room, str)} if isinstance(not_rooms, list) else set()
+        seen_foreign_rooms: set[str] = set()
         request_json = nio.Api.to_json(request_body)
         visible_results: list[dict[str, object]] = []
         current_batch = next_batch.strip() if next_batch is not None else None
@@ -1380,6 +1388,14 @@ class MatrixApiTools(Toolkit):
                     next_batch=response.next_batch,
                     results=page_visible,
                 )
+            if retry_ranked:
+                seen_foreign_rooms.update(
+                    foreign
+                    for hit in response.results
+                    if isinstance(event := hit.get("result"), dict)
+                    and isinstance(foreign := event.get("room_id"), str)
+                    and foreign != room_id
+                )
             if page_visible and visible_results and len(visible_results) + len(page_visible) > requested_limit:
                 # Replay this whole visible page on the next call instead of losing its overflow.
                 out_next_batch = current_batch
@@ -1387,7 +1403,24 @@ class MatrixApiTools(Toolkit):
             visible_results.extend(page_visible[:requested_limit])
             current_batch = response.next_batch.strip() if response.next_batch is not None else None
             if not current_batch or current_batch in seen_batches:
-                break
+                if not (
+                    retry_ranked
+                    and len(visible_results) < requested_limit
+                    and page + 1 < MAX_FILTERED_THREADS_PAGES
+                    and (new_foreign := seen_foreign_rooms - excluded_rooms)
+                ):
+                    break
+                # Ranked search can fill its only page with predecessor hits. Replay without those rooms.
+                assert isinstance(not_rooms, list)
+                not_rooms = [*not_rooms, *sorted(new_foreign)]
+                filter_payload["not_rooms"] = not_rooms
+                excluded_rooms.update(new_foreign)
+                request_json = nio.Api.to_json(request_body)
+                visible_results = []
+                current_batch = None
+                seen_batches = {None}
+                path = self._build_search_path(None)
+                continue
             seen_batches.add(current_batch)
             path = self._build_search_path(current_batch)
 

@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
+from weakref import WeakKeyDictionary
 
 import nio
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Awaitable, Callable, Iterable
 
-__all__ = ["RoomHistory", "RoomHistoryState", "read_room_history"]
+__all__ = ["RoomHistory", "RoomHistoryState", "filter_event_ids", "read_event_timestamp", "read_room_history"]
 
 # Matrix's history visibilities from the least strict; a value Matrix does not define counts as `joined`.
 _STRICTNESS = {"world_readable": 0, "shared": 1, "invited": 2, "joined": 3}
@@ -20,6 +23,61 @@ _STRICTNESS = {"world_readable": 0, "shared": 1, "invited": 2, "joined": 3}
 _WALK_STEPS = 20
 # What a homeserver answers for an event its user may not see, as one from before the bot joined under `joined`.
 _HIDDEN_EVENT_ERRCODES = frozenset({"M_NOT_FOUND", "M_FORBIDDEN"})
+
+
+# Reuse only immutable timestamps, scoped to the Matrix client that fetched them.
+_MAX_CACHED_EVENT_TIMESTAMPS = 4096
+_EVENT_LOOKUP_CONCURRENCY = 8
+_event_timestamps: WeakKeyDictionary[object, OrderedDict[tuple[str, str], int]] = WeakKeyDictionary()
+
+
+async def read_event_timestamp(client: nio.AsyncClient, room_id: str, event_id: str) -> int | None:
+    """Fetch or reuse an immutable event timestamp, never caching a failed lookup."""
+    key = (room_id, event_id)
+    try:
+        cache = _event_timestamps.get(client)
+        if cache is None:
+            cache = _event_timestamps[client] = OrderedDict()
+    except TypeError:
+        cache = None  # Some client doubles cannot be weakly referenced or hashed.
+    if cache is not None and key in cache:
+        cache.move_to_end(key)
+        return cache[key]
+
+    try:
+        response = await client.room_get_event(room_id, event_id)
+    except Exception:
+        return None
+    if not isinstance(response, nio.RoomGetEventResponse):
+        return None
+    source = response.event.source
+    if not isinstance(source, Mapping) or ("room_id" in source and source["room_id"] != room_id):
+        return None
+    timestamp = source.get("origin_server_ts")
+    if not isinstance(timestamp, int) or isinstance(timestamp, bool):
+        return None
+    if cache is not None:
+        cache[key] = timestamp
+        cache.move_to_end(key)
+        if len(cache) > _MAX_CACHED_EVENT_TIMESTAMPS:
+            cache.popitem(last=False)
+    return timestamp
+
+
+async def filter_event_ids(
+    event_ids: Iterable[str],
+    allows_event: Callable[[str], Awaitable[bool]],
+) -> set[str]:
+    """Check each distinct event once, limiting in-flight lookups per batch."""
+    semaphore = asyncio.Semaphore(_EVENT_LOOKUP_CONCURRENCY)
+
+    async def check(event_id: str) -> bool:
+        async with semaphore:
+            return await allows_event(event_id)
+
+    candidates = dict.fromkeys(event_ids)
+    allowed = await asyncio.gather(*(check(event_id) for event_id in candidates))
+    return {event_id for event_id, visible in zip(candidates, allowed, strict=True) if visible}
 
 
 @dataclass(frozen=True)

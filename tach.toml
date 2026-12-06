@@ -7227,6 +7227,7 @@ visibility = ["mindroom.custom_tools.matrix_voice_message"]
 path = "mindroom.matrix.history_visibility"
 depends_on = []
 visibility = [
+    "mindroom.thread_tags",
     "mindroom.thread_tag_vocabulary",
     "mindroom.custom_tools.room_read_history",
     "mindroom.matrix.thread_fork_access",
@@ -8099,6 +8100,7 @@ visibility = ["mindroom.orchestrator"]
 [[modules]]
 path = "mindroom.thread_tags"
 depends_on = [
+    "mindroom.matrix.history_visibility",
     "mindroom.matrix.joined_members",
     "mindroom.matrix.room_power",
     "mindroom.matrix.room_reconciliation",

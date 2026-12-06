@@ -12,12 +12,12 @@ import nio
 from mindroom.constants import THREAD_SUMMARY_CONTENT_KEY
 from mindroom.matrix.conversation_reads import complete_thread_history
 from mindroom.matrix.event_info import origin_server_ts_from_event_source
-from mindroom.matrix.history_visibility import RoomHistoryState
+from mindroom.matrix.history_visibility import RoomHistoryState, filter_event_ids, read_event_timestamp
 from mindroom.requester_identity import equivalent_requester_ids, is_human_requester_id, is_persisted_managed_entity_id
 from mindroom.thread_tags import THREAD_TAGS_EVENT_TYPE, parse_thread_tag_state_key
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterable, Sequence
 
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.matrix.thread_history_result import ThreadHistoryResult
@@ -138,7 +138,7 @@ class RoomReadHistoryWindow:
         since = invited if visibility == "invited" else joined
         return since is not None and since <= timestamp
 
-    async def allows_state_event(self, event: Mapping[str, Any]) -> bool:
+    async def _allows_state_event(self, event: Mapping[str, Any]) -> bool:
         """Gate thread content in current room state; ordinary room metadata is not history."""
         if not isinstance(event, Mapping):
             return False
@@ -148,6 +148,25 @@ class RoomReadHistoryWindow:
             self.is_unrestricted
             or ((root := _history_scoped_thread_id(event)) is not None and await self.allows_event(root))
         )
+
+    async def filter_state_events(self, events: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Keep visible state in input order, verifying eligible thread roots in one batch."""
+        if self._state is None or self.is_unrestricted:
+            return [event for event in events if await self._allows_state_event(event)]
+        candidates = []
+        roots = []
+        for event in events:
+            if not isinstance(event, dict):
+                continue
+            root = None
+            if event.get("type") in HISTORY_SCOPED_STATE_TYPES:
+                root = _history_scoped_thread_id(event)
+                if root is None or not await self.allows_timestamp(event.get("origin_server_ts")):
+                    continue
+                roots.append(root)
+            candidates.append((event, root))
+        allowed_roots = await filter_event_ids(roots, self.allows_event)
+        return [event for event, root in candidates if root is None or root in allowed_roots]
 
     async def allows_event(self, event_id: str) -> bool:
         """Verify one event's timestamp, caching the result within this tool call."""
@@ -160,13 +179,8 @@ class RoomReadHistoryWindow:
         return self._event_allowed[event_id]
 
     async def _read_event_visibility(self, event_id: str) -> bool:
-        try:
-            response = await self._context.client.room_get_event(self._room_id, event_id)
-        except Exception:
-            return False
-        return isinstance(response, nio.RoomGetEventResponse) and await self.allows_timestamp(
-            origin_server_ts_from_event_source(response.event.source),
-        )
+        timestamp = await read_event_timestamp(self._context.client, self._room_id, event_id)
+        return await self.allows_timestamp(timestamp)
 
     async def allows_raw_event(self, event: object) -> bool:
         """Verify a raw event and the history it depends on."""
@@ -174,7 +188,7 @@ class RoomReadHistoryWindow:
             not isinstance(event, Mapping)
             or ("room_id" in event and event["room_id"] != self._room_id)
             or not await self.allows_timestamp(event.get("origin_server_ts"))
-            or not await self.allows_state_event(event)
+            or not await self._allows_state_event(event)
         ):
             return False
         if self.is_unrestricted:
@@ -334,7 +348,7 @@ async def read_history_scoped_state_content(
             and event.get("type") == event_type
             and event.get("state_key") == state_key
             and isinstance(content := event.get("content"), dict)
-            and await window.allows_state_event(event)
+            and await window._allows_state_event(event)
         ):
             return content
     return None

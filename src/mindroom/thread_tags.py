@@ -16,6 +16,7 @@ import nio
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from mindroom.logging_config import get_logger
+from mindroom.matrix.history_visibility import filter_event_ids
 from mindroom.matrix.joined_members import read_joined_members
 from mindroom.matrix.room_power import user_power_level
 from mindroom.matrix.room_reconciliation import read_room_creators
@@ -1183,7 +1184,8 @@ async def list_tagged_threads(
             if (tags := await state.visible_tags(allows_timestamp))
         }
     if allows_thread_root is not None:
-        candidates = {root: state for root, state in candidates.items() if await allows_thread_root(root)}
+        allowed_roots = await filter_event_ids(candidates, allows_thread_root)
+        candidates = {root: state for root, state in candidates.items() if root in allowed_roots}
     truncated = False
     if include_untagged and normalized_tag is None and normalized_include_tag is None:
         thread_root_ids, truncated = await enumerate_room_thread_root_ids(
