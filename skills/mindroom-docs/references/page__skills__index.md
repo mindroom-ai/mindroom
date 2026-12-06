@@ -159,9 +159,14 @@ All `agents.<name>.skill_learning` fields are optional, and unknown fields are r
 
 Successful standalone agent turns in response to a person check unreviewed conversation evidence. Team turns, contact turns, automations, job follow-ups, and approval resumes do not trigger reviews. A review starts in the background only when the evidence contains a human correction cue, significant tool friction, or a tool error after a successful skill load.
 
-A completed turn that calls `skill_manage` marks the evidence through that turn as handled instead of starting a review. After any attempt, including one that makes no edits, fails, or times out, the conversation waits `cooldown_seconds` before another attempt. Unreviewed evidence retains its place during the cooldown; there is no timer that starts a review on its own.
+A completed turn that calls `skill_manage` marks the evidence through that turn as handled instead of starting a review.
+A review attempt starts a `cooldown_seconds` wait even if it makes no edits, fails, or times out.
+If a review is cancelled before editing a skill, it restores the prior cooldown instead of starting a new one.
+Unreviewed evidence retains its place during the cooldown; there is no timer that starts a review on its own.
 
-A new turn in the same conversation stops the running review without marking its evidence as reviewed. On reload, removing an agent, changing its skill-learning or AI policy settings, or changing the global AI policy or model definitions stops the affected reviews. Cooldowns and review watermarks live in memory per agent or private instance and conversation, not per requester, and reset on process restart.
+A new turn in the same conversation stops the running review without marking its evidence as reviewed.
+Any config reload cancels all running reviews and notices and waits for them to stop, preserving pending evidence for scopes that remain configured.
+Cooldowns and review watermarks live in memory per agent or private instance and conversation, not per requester, and reset on process restart.
 
 ### What a review sees
 

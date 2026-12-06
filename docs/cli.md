@@ -1210,6 +1210,8 @@ Existing Matrix avatars are kept unless you pass `--force`.
 Preview or apply a rewrite of one agent's oversized learner-owned workspace skills.
 With `--apply`, compaction backs up replaced and removed text files to `.backups/<stamp>/<skill>/` under the workspace's `skills/` directory.
 Replacement files are written atomically in place, one file at a time, preserving existing file modes and leaving hidden entries and opaque assets untouched.
+Run `--apply` as the MindRoom service user so replacement files have the expected ownership.
+The selected model's `context_window` setting controls the compaction evidence budget.
 If any compaction evidence was truncated, choose a larger-context `--model` or pass `--force` to apply the rewrite anyway.
 See [Compacting learned skills](skills.md#compacting-learned-skills) for a canary run and recovery instructions.
 
