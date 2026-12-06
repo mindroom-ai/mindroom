@@ -21,7 +21,6 @@ from mindroom.services.config import (
     install_service_runtime,
     install_uv,
 )
-from mindroom.services.runtime import ServiceConfigMissingError, resolve_service_environment
 
 __all__ = ["manager"]
 
@@ -123,17 +122,8 @@ def _get_service_status() -> ServiceStatus:
     return ServiceStatus(installed=True, running=running, pid=pid if running else None)
 
 
-def _install_service() -> InstallResult:
+def _install_service(uv_path: Path, service_environment: dict[str, str]) -> InstallResult:
     """Install and start the launchd service."""
-    uv_path = find_uv(extra_paths=_MACOS_UV_PATHS)
-    if uv_path is None:
-        return InstallResult(success=False, message="uv not found. Install it from https://docs.astral.sh/uv/")
-
-    try:
-        service_environment = resolve_service_environment(uv_path)
-    except ServiceConfigMissingError as exc:
-        return InstallResult(success=False, message=str(exc))
-
     home_dir = Path.home()
     log_dir = _get_log_dir()
     plist_path = _get_plist_path()

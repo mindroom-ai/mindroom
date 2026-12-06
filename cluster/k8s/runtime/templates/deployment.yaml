@@ -464,7 +464,10 @@ spec:
             - name: MATRIX_APPSERVICE_TOKEN_FILE
               value: {{ printf "/etc/mindroom/matrix-appservice/%s" .Values.matrix.appserviceToken.key | quote }}
             {{- end }}
-            {{- if .Values.apiAuth.existingSecret }}
+            {{- if .Values.apiAuth.allowUnauthenticatedPrimary }}
+            - name: MINDROOM_ALLOW_UNAUTHENTICATED_DASHBOARD
+              value: "true"
+            {{- else if .Values.apiAuth.existingSecret }}
             - name: MINDROOM_API_KEY
               valueFrom:
                 secretKeyRef:

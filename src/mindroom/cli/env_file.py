@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import io
 import os
 import re
@@ -32,6 +33,9 @@ def write_private_env_text(env_path: Path, content: str) -> None:
     if env_path.is_symlink():
         msg = f"Refusing to write env file through a symlink: {env_path}"
         raise ValueError(msg)
+    # Atomic replacement requires directory access, not file access. Respect both.
+    if env_path.exists() and (not env_path.stat().st_mode & 0o222 or not os.access(env_path, os.W_OK)):
+        raise PermissionError(errno.EACCES, "Existing env file is not writable", env_path)
 
     tmp_path = env_path.with_name(f".{env_path.name}.{secrets.token_hex(8)}.tmp")
     fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)

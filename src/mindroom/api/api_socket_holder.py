@@ -17,6 +17,9 @@ from stat import S_ISSOCK
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Self
 
+from mindroom.origins import is_loopback_host
+from mindroom.startup_errors import PermanentStartupError
+
 if sys.platform != "win32":
     import fcntl
 
@@ -186,8 +189,8 @@ async def _run(host: str, port: int, path: Path) -> None:
             await _serve_control(listener, fds)
 
 
-def borrow_listening_sockets(control_socket: str | Path) -> _BorrowedApiSockets:
-    """Exclusively borrow listening TCP sockets until the returned lease closes."""
+def borrow_listening_sockets(control_socket: str | Path, *, api_host: str | None = None) -> _BorrowedApiSockets:
+    """Borrow TCP listeners, refusing external listeners if startup assumes a loopback bind."""
     borrowed = _BorrowedApiSockets([], socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
     conn = borrowed.lease
     fds: list[int] = []
@@ -210,6 +213,12 @@ def borrow_listening_sockets(control_socket: str | Path) -> _BorrowedApiSockets:
             sock.set_inheritable(False)
             if sock.family not in {socket.AF_INET, socket.AF_INET6} or sock.type != socket.SOCK_STREAM:
                 raise OSError(errno.EPROTO, "API socket holder did not provide a TCP socket")  # noqa: TRY301
+            if api_host is not None and is_loopback_host(api_host) and not is_loopback_host(sock.getsockname()[0]):
+                msg = (
+                    f"--api-host {api_host} is loopback, but the API socket holder at {control_socket} "
+                    f"listens on {sock.getsockname()[0]}. Use a loopback holder or set --api-host to a non-loopback bind."
+                )
+                raise PermanentStartupError(msg)  # noqa: TRY301
     except BaseException:
         for fd in fds[len(borrowed.sockets) :]:
             with suppress(OSError):
