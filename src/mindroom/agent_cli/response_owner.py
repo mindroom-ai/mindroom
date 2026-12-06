@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping
 
     from mindroom.agent_cli.lifetime import CliTurnLifetime
+    from mindroom.agent_cli.turn import ContextDocument
     from mindroom.agent_loop.build import AgentBuild
     from mindroom.agent_loop.spec import RunContext
     from mindroom.delegation.state import ChildResponseRunner
@@ -140,7 +141,7 @@ def bind_response_owner(
     *,
     lifetime: CliTurnLifetime,
     response_context: ResponseTurnContext,
-    context_documents: Mapping[str, str],
+    context_documents: Mapping[str, ContextDocument],
     output_file_policy: ToolOutputFilePolicy | None,
     delegation_depth: int,
     refresh_scheduler: KnowledgeRefreshScheduler | None,

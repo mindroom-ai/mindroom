@@ -2,6 +2,7 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { Skills } from "./Skills";
+import { toast } from "@/components/ui/toaster";
 import { confirmLeavingUnsavedDrafts } from "@/hooks/useUnsavedDraft";
 import {
   createSkill,
@@ -17,6 +18,8 @@ vi.mock("@/services/skillsService", () => ({
   listSkills: vi.fn(),
   updateSkill: vi.fn(),
 }));
+
+vi.mock("@/components/ui/toaster", () => ({ toast: vi.fn() }));
 
 vi.mock("@/contexts/ThemeContext", () => ({
   useTheme: () => ({ resolvedTheme: "light" }),
@@ -111,6 +114,29 @@ describe("Skills unsaved edits", () => {
       expect(createSkill).toHaveBeenCalledWith("gamma", "gamma"),
     );
   });
+
+  it.each(["release--notes", "a".repeat(65), "Release-Notes"])(
+    "rejects a skill name the API does not accept: %s",
+    async (name) => {
+      vi.mocked(createSkill).mockClear();
+      vi.mocked(toast).mockClear();
+      render(<Skills />);
+      await screen.findByText("alpha");
+      fireEvent.click(screen.getByTestId("create-button"));
+      fireEvent.change(screen.getByPlaceholderText("Skill name..."), {
+        target: { value: name },
+      });
+      fireEvent.click(screen.getByTestId("form-create-button"));
+
+      expect(createSkill).not.toHaveBeenCalled();
+      expect(toast).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: "Invalid skill name",
+          description: expect.stringContaining("64"),
+        }),
+      );
+    },
+  );
 
   it("asks before the back button drops the edits", async () => {
     const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(false);

@@ -19,6 +19,7 @@ import pytest
 import structlog
 
 import mindroom.skill_learning.reviewer as reviewer_module
+import mindroom.tool_system.skills as skills_module
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST, LoopHooks, LoopState, SendRequest
 from mindroom.agent_loop.output_limit import _CUT_OFF_TOOL_CALL_RESULT
 from mindroom.agent_loop.run import run_agent
@@ -73,7 +74,14 @@ from mindroom.skill_learning import runner as runner_module
 from mindroom.skill_learning.capture import CapturedRequest, SkillReviewCapture, capture_final_request
 from mindroom.skill_learning.reviewer import review_conversation
 from mindroom.skill_learning.runner import SkillReviewRunner, _notice_files
-from mindroom.skill_learning.tools import ReviewFile, ReviewProgress, SkillTools, load_skill_catalog
+from mindroom.skill_learning.tools import (
+    ReviewFile,
+    ReviewProgress,
+    SkillChange,
+    SkillTools,
+    load_skill_catalog,
+    manage_skill_in_chat,
+)
 from mindroom.skill_learning.transcript import conversation_messages, count_model_replies, render_transcript
 from mindroom.token_counting.counts import count
 from mindroom.token_counting.families import openai_model_counter
@@ -487,17 +495,16 @@ def test_writes_require_a_current_read_and_learner_ownership(tmp_path: Path) -> 
 
 
 @pytest.mark.parametrize("link", [False, True])
-def test_a_new_skill_is_refused_while_the_skills_directory_is_itself_one_skill(tmp_path: Path, link: bool) -> None:
-    """Skill loading then reads only skills/SKILL.md, even a link it refuses, so a new skill directory would never load."""
+def test_a_new_skill_can_be_created_with_a_stray_root_skill_file(tmp_path: Path, link: bool) -> None:
+    """A stray root SKILL.md does not block creating a skill in its own directory."""
     root = tmp_path / "skills"
     root.mkdir()
     if link:
         (root / "SKILL.md").symlink_to(tmp_path / "elsewhere.md")
     else:
         (root / "SKILL.md").write_text(LEARNED.replace("deploy-checks", "skills"), encoding="utf-8")
-    with pytest.raises(library.SkillEditError, match="makes skills/ one skill"):
-        library.create_skill(root, "deploy-checks", LEARNED, reserved_names=frozenset(), learner=True)
-    assert not (root / "deploy-checks").exists()
+    library.create_skill(root, "deploy-checks", LEARNED, reserved_names=frozenset(), learner=True)
+    assert (root / "deploy-checks/SKILL.md").read_text() == LEARNED
 
 
 def test_a_write_that_changes_nothing_is_refused(tmp_path: Path) -> None:
@@ -520,34 +527,27 @@ def test_a_write_that_changes_nothing_is_refused(tmp_path: Path) -> None:
     assert "last_patched_at" not in usage
 
 
-def test_support_files_stay_directly_under_support_directories(tmp_path: Path) -> None:
-    """Support writes are single files under the support directories the skill tools serve, removable after a read."""
+def test_support_files_can_be_nested_or_at_the_root(tmp_path: Path) -> None:
+    """Reads, writes, and removals use arbitrary safe paths and history keeps similarly named paths distinct."""
     root = tmp_path / "skills"
     library.create_skill(root, "deploy-checks", LEARNED, reserved_names=frozenset(), learner=True)
-    bad_paths = ("../escape.md", "references/../x.md", "references/nested/x.md", "other/x.md", "references/.hidden")
-    # Hermes' templates/ and assets/ would never reach the agent, whose skill tools serve references and scripts.
-    for bad in (*bad_paths, "templates/report.md", "assets/logo.png"):
-        with pytest.raises(library.SkillEditError, match="file_path"):
+    for bad in ("../escape.md", "references/../x.md", "references/.hidden", "./", "assets/NUL.txt"):
+        with pytest.raises(ValueError, match="safe POSIX path"):
             library.write_skill_file(root, "deploy-checks", bad, "x", expected_digest=None, learner=True)
-    library.write_skill_file(
-        root,
-        "deploy-checks",
-        "references/rollback.md",
-        "Roll back.",
-        expected_digest=None,
-        learner=True,
-    )
-    assert library.support_file_paths(root, "deploy-checks") == ["references/rollback.md"]
-    loaded = library.read_skill_file(root, "deploy-checks", "references/rollback.md")
-    assert loaded is not None
-    library.remove_skill_file(
-        root,
-        "deploy-checks",
-        "references/rollback.md",
-        expected_digest=loaded.digest,
-        learner=True,
-    )
-    assert library.support_file_paths(root, "deploy-checks") == []
+    paths = ("notes--rollback.md", "notes/rollback.md", "assets/nested/template.json", "templates/prompt.txt")
+    for path in paths:
+        library.write_skill_file(root, "deploy-checks", path, path, expected_digest=None, learner=True)
+    assert library.support_file_paths(root, "deploy-checks") == (tuple(sorted(paths)), False)
+    for path in paths:
+        loaded = library.read_skill_file(root, "deploy-checks", f"./{path}")
+        assert loaded is not None
+        assert loaded.content == path
+        library.remove_skill_file(root, "deploy-checks", path, expected_digest=loaded.digest, learner=True)
+    assert library.support_file_paths(root, "deploy-checks") == ((), False)
+    history = {path.name.split("--", 1)[1]: path.read_text() for path in (root / ".history/deploy-checks").iterdir()}
+    assert set(history.values()) == set(paths)
+    assert history["notes--rollback.md"] == "notes--rollback.md"
+    assert history["notes%2Frollback.md"] == "notes/rollback.md"
 
 
 @pytest.mark.parametrize("planted", ["skill-link", "file-link", "support-link", "fifo"])
@@ -893,7 +893,7 @@ async def test_a_replayed_review_creates_views_and_patches_with_only_skill_tools
     model = _model(
         ("skill_manage", {**patch_step, "name": "older-lesson", "new_string": "0. Guess."}),
         ("skill_manage", {"action": "create", "name": "deploy-checks", "content": LEARNED}),
-        ("skill", {"action": "instructions", "name": "older-lesson"}),
+        ("skill", {"name": "older-lesson"}),
         (
             "skill_manage",
             {**patch_step, "name": "older-lesson", "new_string": "1. Run the smoke test.\n2. Check logs."},
@@ -925,7 +925,7 @@ async def test_a_replayed_review_creates_views_and_patches_with_only_skill_tools
     assert "- older-lesson (learner): Use when deploying the web service" in evidence
     refused = json.loads(model.requests[1][-1])
     assert refused["success"] is False
-    assert 'with skill(action="instructions", ...) before patching' in refused["error"]
+    assert "with skill(name='older-lesson') before patching" in refused["error"]
 
     report = collect_admin_usage(config=config, runtime_paths=paths, include_requests=True)
     assert report.request_breakdown is not None
@@ -945,7 +945,7 @@ async def test_reviewer_patches_and_support_files_refuse_literal_credentials(
     library.create_skill(root, "deploy-checks", LEARNED, reserved_names=frozenset(), learner=True)
     leaked_line = 'password: "Zq8vN3pL7wX2kR9mT4yB6c"'
     model = _model(
-        ("skill", {"action": "instructions", "name": "deploy-checks"}),
+        ("skill", {"name": "deploy-checks"}),
         (
             "skill_manage",
             {
@@ -1037,7 +1037,7 @@ def _gemini_reply(part: dict[str, object]) -> dict[str, object]:
     }
 
 
-_VIEW = json.dumps({"action": "instructions", "name": "older-lesson"})
+_VIEW = json.dumps({"name": "older-lesson"})
 
 
 @dataclass(frozen=True)
@@ -1130,12 +1130,12 @@ async def test_reviewer_refuses_protected_skills_and_stops_at_its_budget(
     _write_skill(root, "handwritten", HANDWRITTEN)
     model = _model(
         ("skill_manage", {"action": "patch", "name": "mindroom-docs", "old_string": "a", "new_string": "b"}),
-        ("skill", {"action": "instructions", "name": "handwritten"}),
+        ("skill", {"name": "handwritten"}),
         (
             "skill_manage",
             {"action": "edit", "name": "handwritten", "content": LEARNED.replace("deploy-checks", "handwritten")},
         ),
-        *[("skill", {"action": "instructions", "name": "handwritten"})] * 12,
+        *[("skill", {"name": "handwritten"})] * 12,
     )
     install_model_providers(monkeypatch, {"default": model})
     with patch("mindroom.skill_learning.reviewer.record_run_usage", AsyncMock()):
@@ -1185,7 +1185,7 @@ async def test_the_budget_counts_what_each_request_sends(tmp_path: Path, monkeyp
     _seed(config, paths, _run("r1", *[Message(role="user", content="x" * 3_600) for _ in range(8)]))
     root = _skills_root(config, paths)
     library.create_skill(root, "deploy-checks", LEARNED, reserved_names=frozenset(), learner=True)
-    view = ("skill", {"action": "instructions", "name": "deploy-checks"})
+    view = ("skill", {"name": "deploy-checks"})
     patch_step = {"action": "patch", "name": "deploy-checks", "old_string": "1. Run the smoke test."}
     model = _model(
         [view, view, view],
@@ -1364,20 +1364,27 @@ def test_archival_skips_unreadable_user_skills(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_adopted_skill_in_a_differently_named_directory_can_be_patched(
+@pytest.mark.parametrize(
+    ("directory", "name"),
+    [("foo", "bar"), ("deploy_check", "deploy_check"), ("transcribe", "Transcribe")],
+)
+async def test_adopted_skills_can_be_patched_and_edited_without_changing_identity(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    directory: str,
+    name: str,
 ) -> None:
-    """A skill handed to the learner keeps its directory and name, and the reviewer edits it through both."""
+    """Published identity, not the directory or the new-skill name rule, governs edits."""
     config, paths = _learner(tmp_path)
     root = _skills_root(config, paths)
-    adopted = LEARNED.replace("name: deploy-checks", "name: Deploy Checklist")
-    _write_skill(root, "My_Deploy", adopted)
+    adopted = LEARNED.replace("name: deploy-checks", f"name: {name}")
+    skill_file = _write_skill(root, directory, adopted)
     _seed(config, paths, _tool_turn("r1"))
-    patch_step = {"action": "patch", "name": "Deploy Checklist", "old_string": "1. Run the smoke test."}
+    old_step = "1. Run the smoke test."
+    new_step = f"{old_step}\n2. Check the logs."
     model = _model(
-        ("skill", {"action": "instructions", "name": "Deploy Checklist"}),
-        ("skill_manage", {**patch_step, "new_string": "1. Run the smoke test.\n2. Check the logs."}),
+        ("skill", {"name": name}),
+        ("skill_manage", {"action": "patch", "name": name, "old_string": old_step, "new_string": new_step}),
     )
     progress = ReviewProgress()
     install_model_providers(monkeypatch, {"default": model})
@@ -1392,8 +1399,19 @@ async def test_adopted_skill_in_a_differently_named_directory_can_be_patched(
             captured=None,
             progress=progress,
         )
-    assert progress.changes == {"Deploy Checklist": "updated"}
-    assert (root / "My_Deploy/SKILL.md").read_text().endswith("2. Check the logs.\n")
+    assert progress.changes == {name: "updated"}
+    patched = adopted.replace(old_step, new_step)
+    assert skill_file.read_text() == patched
+
+    edited = patched + "\n3. Verify the live service.\n"
+    result = await manage_skill_in_chat(config, paths, "mind", root, SkillChange("edit", name, content=edited))
+    assert json.loads(result)["success"]
+    assert skill_file.read_text() == edited
+
+    renamed = edited.replace(f"name: {name}", "name: replacement-name")
+    result = await manage_skill_in_chat(config, paths, "mind", root, SkillChange("edit", name, content=renamed))
+    assert f"Frontmatter name must be exactly {name!r}" in json.loads(result)["error"]
+    assert skill_file.read_text() == edited
 
 
 @pytest.mark.asyncio
@@ -1485,7 +1503,7 @@ async def test_skill_edits_sent_in_one_reply_both_land(tmp_path: Path, monkeypat
     library.create_skill(root, "deploy-checks", LEARNED, reserved_names=frozenset(), learner=True)
     patch_step = {"action": "patch", "name": "deploy-checks"}
     model = _model(
-        ("skill", {"action": "instructions", "name": "deploy-checks"}),
+        ("skill", {"name": "deploy-checks"}),
         [
             ("skill_manage", {**patch_step, "old_string": "1. Run the smoke test.", "new_string": "1. Run smoke."}),
             ("skill_manage", {**patch_step, "old_string": "the web service", "new_string": "the web app"}),
@@ -2538,7 +2556,7 @@ async def test_the_review_validates_skill_tool_arguments_like_the_agents_tools(
     library.write_skill_file(root, "deploy-checks", "references/notes.md", "Notes.", expected_digest=None, learner=True)
     patch_step = {"action": "patch", "name": "deploy-checks", "old_string": "1. Run the smoke test."}
     model = _model(
-        ("skill", {"action": "instructions", "name": "deploy-checks"}),
+        ("skill", {"name": "deploy-checks"}),
         # Hermes' delete is not an action here, and a string "false" is no licence to replace every match.
         ("skill_manage", {"action": "delete", "name": "deploy-checks", "file_path": "references/notes.md"}),
         ("skill_manage", {**patch_step, "new_string": "1. Smoke.", "replace_all": "false"}),
@@ -2569,21 +2587,33 @@ async def test_a_chat_skill_and_its_support_file_can_be_created_in_one_reply(tmp
 
 @pytest.mark.asyncio
 async def test_the_review_reads_support_files_by_the_paths_it_lists(tmp_path: Path) -> None:
-    """A support file listed as references/<name> loads by that path or by its bare file name, as the reader's schema says."""
+    """A support file listed by path can be read and patched through the review tools."""
     config, paths = _learner(tmp_path)
     root = _skills_root(config, paths)
     library.create_skill(root, "deploy-checks", LEARNED, reserved_names=frozenset(), learner=True)
     library.write_skill_file(root, "deploy-checks", "references/notes.md", "Notes.", expected_digest=None, learner=True)
     catalog = load_skill_catalog(config, paths, "mind", root)
     tools = SkillTools(root, dict(catalog.entries), catalog.reserved_names, progress=ReviewProgress())
-    (listed,) = json.loads(await tools.skill("instructions", "deploy-checks"))["support_files"]
+    instructions = json.loads(await tools.skill("deploy-checks"))
+    assert instructions["content"] == LEARNED
+    assert catalog.skills is not None
+    assert instructions["content"] == json.loads(catalog.skills.skill("deploy-checks"))["content"]
+    (listed,) = instructions["files"]
     assert listed == "references/notes.md"
-    for reference_path in (listed, "notes.md"):
-        loaded = json.loads(await tools.skill("reference", "deploy-checks", reference_path))
-        assert loaded["content"] == "Notes."
-    assert not json.loads(await tools.skill("instructions", "deploy-checks", "notes.md"))["success"]
-    assert not json.loads(await tools.skill("reference", "deploy-checks"))["success"]
-    assert not json.loads(await tools.skill("instructions", "deploy-checks", mindroom_output_path="out.txt"))["success"]
+    read = json.loads(await tools.skill("deploy-checks", f"./{listed}"))
+    assert read["content"] == "Notes."
+    patch_result = json.loads(
+        await tools.skill_manage(
+            "patch",
+            "deploy-checks",
+            file_path=listed,
+            old_string="Notes.",
+            new_string="Updated.",
+        ),
+    )
+    assert patch_result["success"]
+    assert not json.loads(await tools.skill("deploy-checks", "notes.md"))["success"]
+    assert not json.loads(await tools.skill("deploy-checks", mindroom_output_path="out.txt"))["success"]
 
 
 @pytest.mark.asyncio
@@ -2594,7 +2624,7 @@ async def test_a_refused_removal_keeps_the_reviews_read(tmp_path: Path) -> None:
     library.create_skill(root, "deploy-checks", LEARNED, reserved_names=frozenset(), learner=True)
     catalog = load_skill_catalog(config, paths, "mind", root)
     tools = SkillTools(root, dict(catalog.entries), catalog.reserved_names, progress=ReviewProgress())
-    await tools.skill("instructions", "deploy-checks")
+    await tools.skill("deploy-checks")
     refused = json.loads(await tools.skill_manage("remove_file", "deploy-checks", file_path="SKILL.md"))
     assert not refused["success"]
     patched = json.loads(
@@ -2609,14 +2639,26 @@ async def test_a_refused_removal_keeps_the_reviews_read(tmp_path: Path) -> None:
     assert "1. Run smoke." in (root / "deploy-checks/SKILL.md").read_text()
 
 
+@pytest.mark.parametrize("pinned", [False, True])
+def test_json5_metadata_preserves_learner_ownership_and_pinning(tmp_path: Path, pinned: bool) -> None:
+    """The learner still understands JSON5 strings in legacy skill frontmatter."""
+    root = tmp_path / "skills"
+    metadata = f"metadata: '{{mindroom:{{learned:true, pinned:{str(pinned).lower()},}},}}'"
+    authored = HANDWRITTEN.replace("description: Mine", f"description: Mine\n{metadata}")
+    _write_skill(root, "handwritten", authored)
+    skill_file = library.read_skill_file(root, "handwritten")
+    assert skill_file is not None
+    assert skill_file.learned is not pinned
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "metadata",
     ['"not json5 {"', "[1, 2]", '"plain words"'],
     ids=["broken json5", "list", "words"],
 )
-async def test_skill_manage_refuses_metadata_that_skill_loading_drops(tmp_path: Path, metadata: str) -> None:
-    """A create or edit whose metadata skill loading cannot read is refused instead of making the skill vanish."""
+async def test_skill_manage_refuses_invalid_metadata(tmp_path: Path, metadata: str) -> None:
+    """Authoring keeps metadata in an object format the learner can read."""
     config, paths = _learner(tmp_path)
     root = _skills_root(config, paths)
     tools = SkillManageTools("mind", config, paths, root)
@@ -2657,7 +2699,7 @@ async def test_a_review_records_each_files_content_before_its_first_and_after_it
     catalog = load_skill_catalog(config, paths, "mind", root)
     progress = ReviewProgress()
     tools = SkillTools(root, dict(catalog.entries), catalog.reserved_names, progress=progress)
-    await tools.skill("instructions", "deploy-checks")
+    await tools.skill("deploy-checks")
     for old, new in (("1. Run the smoke test.", "1. Run smoke."), ("1. Run smoke.", "1. Run smoke.\n2. Retry.")):
         assert json.loads(await tools.skill_manage("patch", "deploy-checks", old_string=old, new_string=new))["success"]
     for file_path in ("references/new.md", "references/temp.md"):
@@ -2666,7 +2708,7 @@ async def test_a_review_records_each_files_content_before_its_first_and_after_it
     assert json.loads(await tools.skill_manage("remove_file", "deploy-checks", file_path="references/temp.md"))[
         "success"
     ]
-    await tools.skill("reference", "deploy-checks", "references/old.md")
+    await tools.skill("deploy-checks", "references/old.md")
     assert json.loads(await tools.skill_manage("remove_file", "deploy-checks", file_path="references/old.md"))[
         "success"
     ]
@@ -2756,21 +2798,120 @@ def test_notice_diffs_show_a_changed_final_newline_and_other_line_separators() -
 
 
 @pytest.mark.asyncio
-async def test_review_skill_tool_treats_blank_optional_path_as_unset_on_instructions(tmp_path: Path) -> None:
-    """SkillTools.skill ignores blank path on instructions while still rejecting blank path on reference/script."""
+async def test_review_skill_reader_accepts_the_same_instruction_paths_as_chat(tmp_path: Path) -> None:
+    """Load the raw SKILL.md, regardless of whether the instruction path is spelled explicitly."""
     config, paths = _learner(tmp_path)
     skills_root = _skills_root(config, paths)
-    _write_skill(skills_root, "demo-skill", "---\nname: demo-skill\ndescription: Demo\n---\n\nStep one.\n")
+    markdown = "---\nname: demo-skill\ndescription: Demo\n---\n\nStep one.\n"
+    _write_skill(skills_root, "demo-skill", markdown)
     catalog = load_skill_catalog(config, paths, "mind", skills_root)
     tools = SkillTools(skills_root, dict(catalog.entries), catalog.reserved_names)
+    for path in (None, "", "SKILL.md", "./SKILL.md"):
+        assert json.loads(await tools.skill("demo-skill", path))["content"] == markdown
+    assert "error" in json.loads(await tools.skill("demo-skill", "./"))
 
-    for blank in ("", "   "):
-        loaded = json.loads(await tools.skill("instructions", "demo-skill", path=blank, mindroom_output_path=blank))
-        assert "error" not in loaded
-        assert "Step one." in loaded["content"]
 
-    for action in ("reference", "script"):
-        for blank in ("", "   "):
-            refused = json.loads(await tools.skill(action, "demo-skill", path=blank))
-            assert "error" in refused
-            assert "Name the support file" in refused["error"]
+@pytest.mark.asyncio
+async def test_skill_manage_rejects_instruction_case_aliases_on_every_filesystem(tmp_path: Path) -> None:
+    """An instruction alias cannot turn a patch, support write, or removal into an unvalidated SKILL.md edit."""
+    config, paths = _learner(tmp_path)
+    root = _skills_root(config, paths)
+    skill_file = _write_skill(root, "deploy-checks", LEARNED)
+    catalog = load_skill_catalog(config, paths, "mind", root)
+    tools = SkillTools(root, dict(catalog.entries), catalog.reserved_names)
+
+    for alias in ("skill.md", "./SkIlL.Md", "\u017fKILL.md"):
+        for change in (
+            SkillChange("write_file", "deploy-checks", file_path=alias, file_content="No frontmatter."),
+            SkillChange("remove_file", "deploy-checks", file_path=alias),
+            SkillChange("patch", "deploy-checks", file_path=alias, old_string="smoke test", new_string="checks"),
+        ):
+            result = json.loads(await manage_skill_in_chat(config, paths, "mind", root, change))
+            assert result["success"] is False
+            assert "exact spelling SKILL.md" in result["error"]
+            assert skill_file.read_text() == LEARNED
+        assert "exact spelling SKILL.md" in json.loads(await tools.skill("deploy-checks", alias))["error"]
+    assert list(skill_file.parent.iterdir()) == [skill_file]
+
+    for path in ("SKILL.md", "./SKILL.md"):
+        result = await tools.skill_manage("write_file", "deploy-checks", file_path=path, file_content=LEARNED)
+        assert "Use edit or patch" in json.loads(result)["error"]
+    patched = await tools.skill_manage(
+        "patch",
+        "deploy-checks",
+        file_path="./SKILL.md",
+        old_string="smoke test",
+        new_string="checks",
+    )
+    assert json.loads(patched)["success"]
+    assert skill_file.read_text() == LEARNED.replace("smoke test", "checks")
+
+    wrote = await tools.skill_manage(
+        "write_file",
+        "deploy-checks",
+        file_path="notes/skill.md",
+        file_content="Supporting note.",
+    )
+    assert json.loads(wrote)["success"]
+    assert json.loads(await tools.skill("deploy-checks"))["files"] == ["notes/skill.md"]
+
+
+@pytest.mark.asyncio
+async def test_configured_skill_read_errors_are_refusals(tmp_path: Path) -> None:
+    """The reviewer cannot mistake a failed configured-skill read for a successful payload with an owner."""
+    config, paths = _learner(tmp_path)
+    config.agents["mind"].skills = ["mindroom-docs"]
+    root = _skills_root(config, paths)
+    catalog = load_skill_catalog(config, paths, "mind", root)
+    tools = SkillTools(root, dict(catalog.entries), catalog.reserved_names, configured=catalog.skills)
+    instructions = json.loads(await tools.skill("mindroom-docs"))
+    assert instructions["owner"] == "configured"
+    failed = json.loads(await tools.skill("mindroom-docs", "missing.md"))
+    assert failed["success"] is False
+    assert "Cannot read skill file" in failed["error"]
+    assert "owner" not in failed
+
+
+@pytest.mark.asyncio
+async def test_review_caps_inline_configured_support_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Configured support files above the character limit never enter the reviewer prompt."""
+    config, paths = _learner(tmp_path)
+    config.agents["mind"].skills = ["handwritten"]
+    installed = tmp_path / "installed"
+    skill_file = _write_skill(installed, "handwritten", HANDWRITTEN)
+    monkeypatch.setattr(skills_module, "default_skill_roots", lambda _plugin_skill_roots: [installed])
+    root = _skills_root(config, paths)
+    catalog = load_skill_catalog(config, paths, "mind", root)
+    tools = SkillTools(
+        root,
+        catalog.entries,
+        catalog.reserved_names,
+        progress=ReviewProgress(),
+        configured=catalog.skills,
+    )
+    reference = skill_file.with_name("reference.txt")
+
+    content = "é" * library.MAX_SKILL_FILE_CHARS
+    reference.write_text(content, encoding="utf-8")
+    assert json.loads(await tools.skill("handwritten", reference.name))["content"] == content
+
+    reference.write_text(content + "!", encoding="utf-8")
+    refusal = json.loads(await tools.skill("handwritten", reference.name))
+    assert refusal["success"] is False
+    assert f"{reference.name} is too large to load inline during skill review" in refusal["error"]
+    assert "content" not in refusal
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("allowlisted", [False, True])
+async def test_chat_skill_create_reserves_only_the_agents_configured_skills(tmp_path: Path, allowlisted: bool) -> None:
+    """An unconfigured bundled skill does not reserve the workspace's name."""
+    config, paths = _learner(tmp_path)
+    if allowlisted:
+        config.agents["mind"].skills = ["mindroom-docs"]
+    name = "mindroom-docs"
+    content = LEARNED.replace("deploy-checks", name)
+    root = _skills_root(config, paths)
+    result = json.loads(await manage_skill_in_chat(config, paths, "mind", root, SkillChange("create", name, content)))
+    assert result["success"] is not allowlisted
+    assert (root / name / "SKILL.md").exists() is not allowlisted

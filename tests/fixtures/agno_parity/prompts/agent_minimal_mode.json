@@ -20,6 +20,9 @@
           ]
         }
       },
+      "defaults": {
+        "allow_shell_without_worker": true
+      },
       "models": {
         "default": {
           "extra_kwargs": {

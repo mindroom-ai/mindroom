@@ -2097,7 +2097,6 @@ visibility = [
     "mindroom.thread_workflow",
     "mindroom.tool_system.agent_tools",
     "mindroom.tool_system.settings",
-    "mindroom.tool_system.skills",
     "mindroom.tool_system.toolkit_builder",
     "mindroom.tool_system.worker_proxy_client",
     "mindroom.workers.backends.docker",
@@ -4368,8 +4367,11 @@ visibility = ["mindroom.api.startup_probes", "mindroom.orchestrator"]
 [[modules]]
 path = "mindroom.api.skills"
 depends_on = [
-    "mindroom.constants",
+    "mindroom.atomic_file",
+    "mindroom.logging_config",
+    "mindroom.path_confinement",
     "mindroom.tool_system.skills",
+    "mindroom.skill_learning.library",
     "mindroom.api.config_lifecycle",
     "mindroom.tool_system.plugins",
 ]
@@ -10071,10 +10073,10 @@ visibility = [
 path = "mindroom.tool_system.skills"
 depends_on = [
     "mindroom.path_confinement",
-    "mindroom.tool_system.toolkits",
+    "mindroom.tool_system.output_files",
+    "mindroom.tool_system.tool_function",
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.skill_usage",
-    "mindroom.credentials.manager",
     "mindroom.background_tasks",
     "mindroom.logging_config",
     "mindroom.yaml_io",
@@ -12336,11 +12338,13 @@ expose = [
     "get_user_skills_dir",
     "list_skill_listings",
     "parse_skill_markdown",
-    "parse_skill_metadata",
+    "read_operator_skill_markdown",
     "resolve_skill_listing",
     "skill_can_edit",
+    "skill_frontmatter_name",
     "workspace_entry_names",
-    "workspace_skill_file_names",
+    "list_skill_files",
+    "normalize_skill_path",
 ]
 from = ["mindroom.tool_system.skills"]
 
@@ -15850,7 +15854,7 @@ depends_on = [
     "mindroom.tool_system.skills",
     "mindroom.logging_config",
 ]
-visibility = ["mindroom.skill_learning.runner", "mindroom.skill_learning.tools"]
+visibility = ["mindroom.api.skills", "mindroom.skill_learning.runner", "mindroom.skill_learning.tools"]
 
 [[modules]]
 path = "mindroom.skill_learning.transcript"

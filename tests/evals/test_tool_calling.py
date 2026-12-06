@@ -155,7 +155,11 @@ _SCRIPTS: dict[str, list[_Step]] = {
         [_call("grep", pattern="LEGACY_PORT")],
         [_call("edit_file", path="src/config.py", edits=[{"old_text": "8080", "new_text": "9090"}])],
     ],
-    "skill_load_deploy": [[_call("skill", action="instructions", name="deploy-check")]],
+    "skill_load_deploy": [[_call("skill", name="deploy-check")]],
+    "skill_support_root": [[_call("skill", name="deploy-check", path="checklist.md")]],
+    "skill_support_reference": [[_call("skill", name="deploy-check", path="references/cloud/rollback.md")]],
+    "skill_support_script": [[_call("skill", name="deploy-check", path="scripts/ci/check.sh")]],
+    "skill_support_asset": [[_call("skill", name="deploy-check", path="assets/templates/report.json")]],
     "attachment_list_and_register": [
         [_call("attachment", action="list"), _call("attachment", action="register", path="reports/summary.txt")],
     ],
@@ -224,9 +228,8 @@ async def test_portable_surface_and_provider_resolution(tmp_path: Path, monkeypa
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case", CASES, ids=[case.case_id for case in CASES])
-async def test_all_12_cases_pass_first_try(case: EvalCase) -> None:
-    """Every one of the 12 eval cases passes on first try through the real MindRoom loop."""
-    assert len(CASES) == 12
+async def test_all_cases_pass_first_try(case: EvalCase) -> None:
+    """Every eval case passes on first try through the real MindRoom loop."""
     res = await _run(case.case_id, *_SCRIPTS[case.case_id])
     assert res.passed, f"{case.case_id} failed: {res.calls}"
     assert (res.error, res.first_try_passed, res.mis_calls, res.failure_counts) == (None, True, 0, {})
@@ -380,7 +383,7 @@ _FAILURE_SCENARIOS: dict[str, tuple[str, list[_Step], bool, dict[str, int]]] = {
     ),
     "silent_skill_error_fails_case": (
         "skill_load_deploy",
-        [[_call("skill", action="instructions", name="deploy-check", path="SKILL.md")]],
+        [[_call("skill", name="deploy-check", path="missing.md")]],
         False,
         {"tool_error": 1},
     ),

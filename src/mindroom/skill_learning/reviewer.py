@@ -84,9 +84,8 @@ _SKILL_TOOL_LINES = {
     "skill_manage": 'skill_manage(action, name, ...): action "create" (full SKILL.md in content), "patch" '
     '(old_string/new_string, optionally file_path), "edit" (full SKILL.md replacement in content), "write_file" '
     '(file_path and file_content), or "remove_file" (file_path).',
-    "skill": 'skill(action, name, path=None): action "instructions" loads a skill\'s full SKILL.md, its owner, '
-    'and its support files (omit path); "reference" or "script" loads one support file under references/ or '
-    "scripts/ (scripts never run in a review).",
+    "skill": "skill(name, path=None): omit path to load raw SKILL.md, ownership, and the supporting file list. "
+    "Pass a skill-relative path to read a supporting file (scripts never run in a review).",
 }
 
 
@@ -542,7 +541,13 @@ async def review_conversation(
 ) -> None:
     """Run one review, recording each skill it creates or updates in ``progress`` as the write lands."""
     catalog = await asyncio.to_thread(load_skill_catalog, config, runtime_paths, agent_name, skills_root)
-    tools = SkillTools(skills_root, dict(catalog.entries), catalog.reserved_names, progress=progress)
+    tools = SkillTools(
+        skills_root,
+        dict(catalog.entries),
+        catalog.reserved_names,
+        progress=progress,
+        configured=catalog.skills,
+    )
     review = _fork(config, agent_name, captured, tools, catalog) or await _replay(
         config=config,
         runtime_paths=runtime_paths,

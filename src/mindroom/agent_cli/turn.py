@@ -98,7 +98,9 @@ if TYPE_CHECKING:
     )
     from mindroom.tool_system.output_files import ToolOutputFilePolicy
 
-__all__ = ["LiveTurnTools"]
+__all__ = ["ContextDocument", "LiveTurnTools"]
+
+type ContextDocument = str | Callable[[], str]
 
 # Bound one response's orchestrator-side CLI state against runaway Bash loops.
 # The catalog separately refuses calls past the agent's per-turn tool-call budget.
@@ -232,7 +234,7 @@ class LiveTurnTools(TurnToolBridge):
         *,
         catalog: PreparedAgentToolCatalog,
         authorize: Callable[[LiveTurnTools, ToolKey | str, dict[str, object]], Awaitable[None]],
-        context: Mapping[str, str],
+        context: Mapping[str, ContextDocument],
         output_file_policy: ToolOutputFilePolicy | None,
         delegation_depth: int,
         refresh_scheduler: KnowledgeRefreshScheduler | None,
@@ -327,12 +329,15 @@ class LiveTurnTools(TurnToolBridge):
             return self._search(operation)
         if isinstance(operation, ContextListOperation):
             return _page(
-                [{"name": key, "length": len(value)} for key, value in self._context.items()],
+                [
+                    {"name": key, "length": len(value) if isinstance(value, str) else None}
+                    for key, value in self._context.items()
+                ],
                 operation.cursor,
                 operation.limit,
             )
         if isinstance(operation, ContextReadOperation):
-            return self._read_context(operation)
+            return await self._read_context(operation)
         if operation.operation == "calls.result.ack":
             call = self._owned_call(str(operation.call_id), window, usable=lambda entry: entry.receipt.result_ref)
             self._release_raw_result(call)
@@ -425,11 +430,13 @@ class LiveTurnTools(TurnToolBridge):
             msg = f"At most {_MAX_ACTIVE_OPERATIONS} CLI operations may run at once; wait for some to finish"
             raise CliOperationError(msg)
 
-    def _read_context(self, operation: ContextReadOperation) -> dict[str, object]:
+    async def _read_context(self, operation: ContextReadOperation) -> dict[str, object]:
         value = self._context.get(operation.name)
         if value is None:
             msg = "Context document is unavailable"
             raise CliOperationError(msg)
+        if not isinstance(value, str):
+            value = await asyncio.to_thread(value)
         end = min(len(value), operation.offset + operation.limit)
         while True:
             page: dict[str, object] = {
@@ -1330,7 +1337,12 @@ class LiveTurnTools(TurnToolBridge):
         else:
             await self.catalog.close()
 
-    def bind_catalog(self, catalog: PreparedAgentToolCatalog, *, context: Mapping[str, str] | None = None) -> None:
+    def bind_catalog(
+        self,
+        catalog: PreparedAgentToolCatalog,
+        *,
+        context: Mapping[str, ContextDocument] | None = None,
+    ) -> None:
         """Install the next attempt only after retiring the previous catalog."""
         if not self._binding_retired:
             msg = "Previous CLI catalog must retire before replacement"

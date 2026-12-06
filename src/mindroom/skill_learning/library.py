@@ -15,7 +15,10 @@ import re
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
+from urllib.parse import quote
+
+import json5
 
 from mindroom.atomic_file import atomic_write_bytes_at, existing_file_mode
 from mindroom.logging_config import get_logger
@@ -32,10 +35,11 @@ from mindroom.tool_system.skills import (
     MAX_WORKSPACE_SKILL_NAME_CHARS,
     SKILL_FILENAME,
     SkillMarkdownError,
+    list_skill_files,
+    normalize_skill_path,
     parse_skill_markdown,
-    parse_skill_metadata,
+    skill_frontmatter_name,
     workspace_entry_names,
-    workspace_skill_file_names,
 )
 
 if TYPE_CHECKING:
@@ -43,6 +47,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 __all__ = [
+    "MAX_SKILL_FILE_CHARS",
     "SkillEditError",
     "SkillFile",
     "archive_unused_skills",
@@ -51,17 +56,19 @@ __all__ = [
     "learned_skill_directories",
     "read_skill_file",
     "remove_skill_file",
+    "skill_read_call",
     "support_file_paths",
+    "validate_installed_skill_update",
+    "validate_skill_content",
     "write_skill_file",
 ]
 
 logger = get_logger(__name__)
 
+# Bound skill text written as instructions or loaded inline during a review.
+MAX_SKILL_FILE_CHARS = 100_000
 # Hermes SKILL_PROMPT_DESC_LIMIT: new skills must fit the one-line skill index every prompt carries.
 _NEW_DESCRIPTION_CHARS = 60
-_MAX_SKILL_MARKDOWN_CHARS = 100_000
-# Only the support files the agent's skill tools can serve; Hermes also has templates/ and assets/.
-_SUPPORT_DIRECTORIES = frozenset({"references", "scripts"})
 _NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 _HISTORY_DIRNAME = ".history"
 _ARCHIVE_DIRNAME = ".archive"
@@ -103,9 +110,30 @@ def content_digest(content: str) -> str:
     return hashlib.sha256(content.encode()).hexdigest()
 
 
+def _parse_skill_metadata(raw: object, *, path: str) -> dict[str, Any] | None:
+    """Return skill metadata as a mapping, accepting OpenClaw JSON5 strings, or warn and return None."""
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return {}
+    if isinstance(raw, dict):
+        return cast("dict[str, Any]", raw)
+    if isinstance(raw, str):
+        try:
+            parsed = json5.loads(raw)
+        except Exception as exc:
+            logger.warning("Failed to parse skill metadata JSON5", path=path, error=str(exc))
+            return None
+        if isinstance(parsed, dict):
+            return parsed
+        logger.warning("Skill metadata JSON5 must be an object", path=path)
+        return None
+
+    logger.warning("Skill metadata must be a mapping or JSON5 string", path=path)
+    return None
+
+
 def _learner_owns(frontmatter: dict[str, object], usage: SkillUsage, *, path: str) -> bool:
     """Return whether the learner created or was handed this skill and nobody pinned it."""
-    mindroom = (parse_skill_metadata(frontmatter.get("metadata"), path=path) or {}).get("mindroom")
+    mindroom = (_parse_skill_metadata(frontmatter.get("metadata"), path=path) or {}).get("mindroom")
     flags = mindroom if isinstance(mindroom, dict) else {}
     if flags.get("pinned") is True:
         return False
@@ -122,32 +150,49 @@ def _validate_skill_name(name: str) -> None:
         raise SkillEditError(msg)
 
 
-def _parsed_markdown(content: str) -> tuple[dict[str, Any], str]:
-    """Return an edited SKILL.md's frontmatter and body, refusing what skill loading could not read."""
+def _parsed_markdown(content: str, *, operator_owned: bool = False) -> tuple[dict[str, Any], str]:
+    """Return an edited SKILL.md's frontmatter and body or a refusal suitable for the caller."""
     try:
-        return parse_skill_markdown(content)
+        return parse_skill_markdown(content, require_frontmatter=not operator_owned, operator_owned=operator_owned)
     except SkillMarkdownError as exc:
         msg = f"SKILL.md frontmatter is not a valid YAML mapping: {exc}"
         raise SkillEditError(msg) from exc
 
 
-def _validate_markdown(name: str, content: str, *, new: bool, learner: bool) -> None:
-    """Check a SKILL.md: frontmatter ``name`` must stay ``name``, and new skills need a short description."""
-    if len(content) > _MAX_SKILL_MARKDOWN_CHARS:
+def _validate_markdown_write_safety(content: str) -> None:
+    _validate_content(SKILL_FILENAME, content)
+    if len(content) > MAX_SKILL_FILE_CHARS:
         msg = (
-            f"SKILL.md is {len(content)} characters; the limit is {_MAX_SKILL_MARKDOWN_CHARS}. "
-            "Move depth into references/."
+            f"SKILL.md is {len(content)} characters; the limit is {MAX_SKILL_FILE_CHARS}. Move depth into references/."
         )
         raise SkillEditError(msg)
+
+
+def validate_installed_skill_update(name: str, content: str, *, folder_name: str) -> None:
+    """Allow plain Markdown and frontmatter fallbacks while preserving the installed skill's identity."""
+    _validate_markdown_write_safety(content)
+    frontmatter, _ = _parsed_markdown(content, operator_owned=True)
+    if skill_frontmatter_name(frontmatter, folder_name=folder_name) != name:
+        msg = f"The skill's name must stay {name!r}."
+        raise SkillEditError(msg)
+
+
+def validate_skill_content(name: str, content: str, *, new: bool = False, learner: bool = False) -> None:
+    """Require a writable SKILL.md: a valid directory-matching name, description and no literal credentials."""
+    _validate_skill_name(name)
+    _validate_workspace_markdown(name, content, new=new, learner=learner)
+
+
+def _validate_workspace_markdown(name: str, content: str, *, new: bool, learner: bool) -> None:
+    """Validate the workspace format without imposing new-skill naming rules on adopted identities."""
+    _validate_markdown_write_safety(content)
     frontmatter, body = _parsed_markdown(content)
     description = frontmatter.get("description")
     frontmatter_name = frontmatter.get("name")
-    # Like skill loading, surrounding whitespace is not part of the name.
-    if not isinstance(frontmatter_name, str) or frontmatter_name.strip() != name:
+    if not isinstance(frontmatter_name, str) or (frontmatter_name if new else frontmatter_name.strip()) != name:
         msg = f"Frontmatter name must be exactly {name!r}."
         raise SkillEditError(msg)
-    # Skill loading drops a skill whose metadata it cannot read, so such an edit would silently remove the skill.
-    if parse_skill_metadata(frontmatter.get("metadata"), path=name) is None:
+    if _parse_skill_metadata(frontmatter.get("metadata"), path=name) is None:
         msg = "Frontmatter metadata must be a mapping or a JSON5 object string."
         raise SkillEditError(msg)
     if not isinstance(description, str) or not description.strip():
@@ -168,6 +213,9 @@ def _validate_markdown(name: str, content: str, *, new: bool, learner: bool) -> 
 
 
 def _validate_content(relative_path: str, content: str) -> None:
+    if "\x00" in content:
+        msg = f"{relative_path} is binary; skill editing requires UTF-8 text."
+        raise SkillEditError(msg)
     if len(content.encode()) > MAX_WORKSPACE_SKILL_FILE_BYTES:
         msg = f"{relative_path} exceeds {MAX_WORKSPACE_SKILL_FILE_BYTES} bytes."
         raise SkillEditError(msg)
@@ -180,15 +228,10 @@ def _validate_content(relative_path: str, content: str) -> None:
         raise SkillEditError(msg)
 
 
-def _split_relative_path(relative_path: str) -> tuple[str | None, str]:
-    """Return ``(support directory, filename)``; SKILL.md has no support directory."""
-    if relative_path == SKILL_FILENAME:
-        return None, SKILL_FILENAME
-    directory, _, filename = relative_path.partition("/")
-    if directory not in _SUPPORT_DIRECTORIES or not filename or "/" in filename or filename.startswith("."):
-        msg = f"file_path must be SKILL.md or one file directly under {', '.join(sorted(_SUPPORT_DIRECTORIES))}/."
-        raise SkillEditError(msg)
-    return directory, filename
+def skill_read_call(name: str, relative_path: str) -> str:
+    """Show how to reread the file a change is based on."""
+    path_argument = "" if relative_path == SKILL_FILENAME else f", path={relative_path!r}"
+    return f"skill(name={name!r}{path_argument})"
 
 
 @contextmanager
@@ -204,12 +247,15 @@ def _read_text(directory_fd: int, relative_path: str) -> str | None:
         data = read_regular_file_within_root(directory_fd, relative_path, max_bytes=MAX_WORKSPACE_SKILL_FILE_BYTES)
     except FileNotFoundError:
         return None
+    if b"\x00" in data:
+        msg = f"{relative_path} is binary; skill editing requires UTF-8 text."
+        raise SkillEditError(msg)
     return data.decode("utf-8")
 
 
 def read_skill_file(skills_root: Path, name: str, relative_path: str = SKILL_FILENAME) -> SkillFile | None:
     """Return one workspace skill file and whether its skill is learner-owned, or None when absent."""
-    _split_relative_path(relative_path)
+    relative_path = normalize_skill_path(relative_path)
     try:
         with _open_skills_root(skills_root) as root_fd, open_directory_within_root(root_fd, name) as skill_fd:
             return _read_skill_file(skill_fd, name, relative_path, load_skill_usage(root_fd).get(name, SkillUsage()))
@@ -227,13 +273,12 @@ def _read_skill_file(skill_fd: int, name: str, relative_path: str, usage: SkillU
     except SkillMarkdownError:
         # A pin in frontmatter that cannot be parsed must still hold, so such a skill is never the learner's.
         return SkillFile(content=content, digest=content_digest(content), learned=False, name=name)
-    skill_name = frontmatter.get("name")
     return SkillFile(
         content=content,
         digest=content_digest(content),
         learned=_learner_owns(frontmatter, usage, path=name),
         # An edit keeps the name the skill loads under, which may differ from its directory for an adopted skill.
-        name=skill_name.strip() if isinstance(skill_name, str) and skill_name.strip() else name,
+        name=skill_frontmatter_name(frontmatter, folder_name=name) or name,
     )
 
 
@@ -265,21 +310,15 @@ def learned_skill_directories(skills_root: Path, directories: Iterable[str]) -> 
     return frozenset(learned)
 
 
-def support_file_paths(skills_root: Path, name: str) -> list[str]:
-    """Return the support files one workspace skill offers as ``directory/filename``, like its skill loading lists them."""
-    with _open_skills_root(skills_root) as root_fd, open_directory_within_root(root_fd, name) as skill_fd:
-        return [
-            f"{directory}/{filename}"
-            for directory in sorted(_SUPPORT_DIRECTORIES)
-            for filename in workspace_skill_file_names(skill_fd, directory)
-        ]
+def support_file_paths(skills_root: Path, name: str) -> tuple[tuple[str, ...], bool]:
+    """Return the same bounded support file listing as the chat skill reader."""
+    with _open_skills_root(skills_root) as root_fd:
+        return list_skill_files(root_fd, name)
 
 
 def create_skill(skills_root: Path, name: str, content: str, *, reserved_names: frozenset[str], learner: bool) -> None:
     """Create a skill, learner-owned when the learner writes it, whose name no configured or workspace skill uses."""
-    _validate_skill_name(name)
-    _validate_markdown(name, content, new=True, learner=learner)
-    _validate_content(SKILL_FILENAME, content)
+    validate_skill_content(name, content, new=True, learner=learner)
     if name in reserved_names:
         msg = f"A skill named {name!r} already exists; update it or choose a class-level name."
         raise SkillEditError(msg)
@@ -287,15 +326,6 @@ def create_skill(skills_root: Path, name: str, content: str, *, reserved_names: 
     # A workspace resolved without creating it may not exist yet.
     skills_root.parent.mkdir(parents=True, exist_ok=True)
     with _open_skills_root(skills_root, create=True) as root_fd:
-        # Like skill loading, any entry named SKILL.md counts, including a link.
-        try:
-            os.stat(SKILL_FILENAME, dir_fd=root_fd, follow_symlinks=False)
-        except FileNotFoundError:
-            pass
-        else:
-            # Skill loading then reads skills/ as one skill, so a new skill directory would never load.
-            msg = f"skills/{SKILL_FILENAME} makes skills/ one skill; move it into skills/<its name>/ first."
-            raise SkillEditError(msg)
         directories = workspace_entry_names(root_fd, directories=True).names
         if name in {entry.lower() for entry in directories}:
             msg = f"A workspace skill directory named {name!r} already exists."
@@ -320,24 +350,23 @@ def write_skill_file(
     learner: bool,
 ) -> None:
     """Replace or add one file of a skill whose current version the write is based on."""
-    directory, filename = _split_relative_path(relative_path)
-    _validate_content(relative_path, content)
+    relative_path = normalize_skill_path(relative_path)
+    directory, _, filename = relative_path.rpartition("/")
+    if relative_path != SKILL_FILENAME:
+        _validate_content(relative_path, content)
     with _open_skills_root(skills_root) as root_fd, open_directory_within_root(root_fd, name) as skill_fd:
-        markdown, current = _require_writable(root_fd, skill_fd, name, relative_path, expected_digest, learner=learner)
+        current = _require_writable(root_fd, skill_fd, name, relative_path, expected_digest, learner=learner)
+        if relative_path == SKILL_FILENAME:
+            assert current is not None  # _require_writable already read SKILL.md.
+            _validate_workspace_markdown(current.name, content, new=False, learner=learner)
         if current is not None and current.content == content:
             # Like Hermes, an unchanged file is refused, so it never reads as an update or resets the skill's age.
             msg = f"No change was made because the new {relative_path} is identical to the current one."
             raise SkillEditError(msg)
-        if directory is None:
-            # An edit keeps the skill's identity, which may differ from its directory for an adopted skill.
-            _validate_markdown(markdown.name, content, new=False, learner=learner)
         if current is not None:
             _save_history(root_fd, name, relative_path, current.content)
-        if directory is None:
-            _write_keeping_mode(skill_fd, filename, content)
-        else:
-            with open_directory_within_root(skill_fd, directory, create=True) as support_fd:
-                _write_keeping_mode(support_fd, filename, content)
+        with open_directory_within_root(skill_fd, directory, create=True) as support_fd:
+            _write_keeping_mode(support_fd, filename, content)
         _record_patch(root_fd, name)
 
 
@@ -350,12 +379,13 @@ def remove_skill_file(
     learner: bool,
 ) -> None:
     """Remove one support file of a skill whose current version the removal is based on."""
-    directory, filename = _split_relative_path(relative_path)
-    if directory is None:
+    relative_path = normalize_skill_path(relative_path)
+    directory, _, filename = relative_path.rpartition("/")
+    if relative_path == SKILL_FILENAME:
         msg = "SKILL.md cannot be removed; only support files can."
         raise SkillEditError(msg)
     with _open_skills_root(skills_root) as root_fd, open_directory_within_root(root_fd, name) as skill_fd:
-        _markdown, current = _require_writable(root_fd, skill_fd, name, relative_path, expected_digest, learner=learner)
+        current = _require_writable(root_fd, skill_fd, name, relative_path, expected_digest, learner=learner)
         if current is None:
             msg = f"{relative_path} does not exist."
             raise SkillEditError(msg)
@@ -373,8 +403,8 @@ def _require_writable(
     expected_digest: str | None,
     *,
     learner: bool,
-) -> tuple[SkillFile, SkillFile | None]:
-    """Return the skill's SKILL.md and the current target, which must be the version the write is based on."""
+) -> SkillFile | None:
+    """Check ownership and return the current target, which must be the version the write is based on."""
     usage = load_skill_usage(root_fd).get(name, SkillUsage())
     markdown = _read_skill_file(skill_fd, name, SKILL_FILENAME, usage)
     if markdown is None:
@@ -386,19 +416,14 @@ def _require_writable(
             "your reply instead of editing it."
         )
         raise SkillEditError(msg)
-    current = _read_skill_file(skill_fd, name, relative_path, usage)
-    if current is not None and current.digest != expected_digest:
-        loader = (
-            'skill(action="instructions", ...)'
-            if relative_path == SKILL_FILENAME
-            else 'skill(action="reference", ...) or skill(action="script", ...)'
-        )
+    current = markdown if relative_path == SKILL_FILENAME else _read_skill_file(skill_fd, name, relative_path, usage)
+    if (current.digest if current is not None else None) != expected_digest:
         msg = (
             f"The current {relative_path} of {name!r} is not the version this change is based on. Load it with "
-            f"{loader}, then retry using the content just returned."
+            f"{skill_read_call(markdown.name, relative_path)}, then retry using the content just returned."
         )
         raise SkillEditError(msg)
-    return markdown, current
+    return current
 
 
 def _write_keeping_mode(directory_fd: int, filename: str, content: str) -> None:
@@ -423,10 +448,14 @@ def _record_patch(root_fd: int, name: str) -> None:
 def _save_history(root_fd: int, name: str, relative_path: str, content: str) -> None:
     """Keep the replaced file as plain text so a person can restore it by copying it back."""
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+    # Escape separators and literal percent signs rather than flattening distinct paths to the same name.
+    escaped = quote(relative_path, safe="")
+    if len(escaped) > 180:
+        escaped = f"{escaped[:110]}--{content_digest(relative_path)}"
     with open_directory_within_root(root_fd, f"{_HISTORY_DIRNAME}/{name}", create=True) as history_fd:
         atomic_write_bytes_at(
             history_fd,
-            f"{stamp}--{relative_path.replace('/', '--')}",
+            f"{stamp}--{escaped}",
             content.encode(),
             file_mode=_NEW_FILE_MODE,
         )

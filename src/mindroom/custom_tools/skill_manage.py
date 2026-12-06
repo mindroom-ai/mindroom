@@ -58,7 +58,7 @@ class SkillManageTools(Toolkit):
             content: Complete SKILL.md for create or edit.
             old_string: Exact text to replace for patch; it must occur once unless replace_all is true.
             new_string: Replacement text for patch; an empty string deletes the match.
-            file_path: Support file such as "references/topic.md" or "scripts/check.sh"; omit it to patch SKILL.md.
+            file_path: Skill-relative POSIX path (e.g. "checklist.md" or "references/api/auth.md"); omit to patch SKILL.md.
             file_content: Complete support file content for write_file.
             replace_all: Replace every occurrence of old_string instead of exactly one.
 

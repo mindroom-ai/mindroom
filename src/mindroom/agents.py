@@ -227,6 +227,7 @@ class _AgentToolAssembly:
     cli_shell: bool
     named_workers: bool
     prompt_tools: _PromptToolCapabilities
+    skills: SkillsToolkit | None
     # The tool-call policy the loop runs around every call, the hook bridge; a browser's computer announcement is
     # its functions' own.
     tool_middleware: tuple[ToolMiddleware, ...]
@@ -1272,7 +1273,7 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
     output_file_policy: ToolOutputFilePolicy | None,
     plugins: ConfigPlugins,
     knowledge: AgentKnowledge | None,
-    skills: SkillsToolkit | None,
+    load_skills: Callable[[bool], SkillsToolkit | None] | None = None,
     worker_sandbox: WorkerSandboxConfig | None = None,
     delegation_executor: DelegationExecutor | None = None,
     owns_run_tools: bool = True,
@@ -1563,6 +1564,13 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
         )
         if peer_adapted.functions:
             entries.append(_ToolkitEntry(adapted=peer_adapted, toolkit=peer_tools))
+    # Prefer Bash for skill paths; without it, use the workspace-path tools' placement.
+    skills_in_worker = (
+        agent_tools.runs_in_worker("shell", placement)
+        if "shell" in resolved_tool_configs or "shell" in deferred_configs
+        else workspace_in_worker
+    )
+    skills = load_skills(skills_in_worker) if load_skills is not None else None
     built = [
         *entries,
         *_generated_entries(
@@ -1771,6 +1779,7 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
             )
         ),
         prompt_tools=prompt_tools,
+        skills=skills,
         local_tool_names=local_tool_names,
         worker_routed_tool_names=worker_routed_tool_names,
         tool_middleware=(hook_middleware,),
@@ -2178,7 +2187,6 @@ def _create_sandbox_agent(
         output_file_policy=None,
         plugins=plugins,
         knowledge=None,
-        skills=None,
         worker_sandbox=worker_sandbox,
         owns_run_tools=owns_run_tools,
         owner_tool_offers=owner_tool_offers,
@@ -2227,7 +2235,6 @@ def _create_sandbox_agent(
         named_workers=False,
         minimal_instructions=(),
         interactive_prompt="",
-        skills=(),
         output_file_policy=None,
         worker_sandbox=worker_sandbox,
     )
@@ -2508,17 +2515,20 @@ def create_agent(
     # Approval rules hide generated functions, so skill guidance and the catalog are omitted when approval hides `skill`.
     skill_hidden = any(tool_may_require_approval(config, name, agent_name=agent_name) for name in SKILL_FUNCTION_NAMES)
     refused_skills: list[RefusedWorkspaceSkill] = []
-    skills = _load_agent_skills(
-        agent_name,
-        config,
-        runtime_paths,
-        workspace_root=workspace.root,
-        plugin_skill_roots=plugins.skill_roots,
-        output_file_policy=output_file_policy,
-        only=kept_skills,
-        refused=refused_skills,
-    )
-    prompt_skills = None if skill_hidden else skills
+
+    def load_skills(worker_isolated: bool) -> SkillsToolkit | None:
+        return _load_agent_skills(
+            agent_name,
+            config,
+            workspace_root=workspace.root,
+            plugin_skill_roots=plugins.skill_roots,
+            output_file_policy=output_file_policy,
+            worker_isolated=worker_isolated,
+            worker_mounts_workspace=worker_isolated and worker_mounts_agent_workspace(runtime_paths),
+            only=kept_skills,
+            refused=refused_skills,
+        )
+
     # The graph is one more source of the knowledge search, which agents call far more than knowledge_graph.
     # A persona that names its knowledge bases searches only those, as it skips file memory.
     if agent.knowledge_graph and kept_knowledge is None:
@@ -2531,8 +2541,6 @@ def create_agent(
         and not tool_may_require_approval(config, KNOWLEDGE_SEARCH_TOOL_NAME, agent_name=agent_name)
         else None
     )
-    # Minimal mode presents skill contents as context documents instead of through skill functions.
-    offered_skills = skills if agent_mode == "minimal" else prompt_skills
     tool_assembly = _assemble_agent_toolkits(
         agent_tools,
         runtime_paths,
@@ -2554,7 +2562,7 @@ def create_agent(
         output_file_policy=output_file_policy,
         plugins=plugins,
         knowledge=enabled_knowledge,
-        skills=offered_skills,
+        load_skills=None if skill_hidden else load_skills,
         delegation_executor=delegation_executor,
         owns_run_tools=owns_run_tools,
         owner_tool_offers=owner_tool_offers,
@@ -2569,6 +2577,7 @@ def create_agent(
             worker_target=agent_runtime.execution.worker_target,
         ),
     )
+    prompt_skills = tool_assembly.skills
     deferred_names = tool_assembly.deferred_wire_tool_names
     deferred_tools = DeferredTools(names=deferred_names, portable=portable_deferred_tools and bool(deferred_names))
     logger.info(
@@ -2649,7 +2658,7 @@ def create_agent(
         ),
         tool_instructions=tool_assembly.instructions,
         turn_context=render_session_context(config, agent.timezone),
-        skills_block=None if offered_skills is None else offered_skills.prompt_block(),
+        skills_block=None if prompt_skills is None else prompt_skills.prompt_block(),
         knowledge_block=None if enabled_knowledge is None else enabled_knowledge.prompt_block(),
     )
 
@@ -2699,7 +2708,7 @@ def create_agent(
             interactive_prompt=config.get_prompt("INTERACTIVE_QUESTION_PROMPT")
             if include_interactive_questions
             else "",
-            skills=() if offered_skills is None else offered_skills.skills,
+            skill_toolkit=prompt_skills,
         )
 
     logger.info(

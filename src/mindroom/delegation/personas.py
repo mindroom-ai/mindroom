@@ -309,7 +309,6 @@ def caller_skill_names(
     toolkit = build_skills_toolkit(
         agent_name,
         config,
-        runtime_paths,
         workspace_root=workspace_root,
         plugin_skill_roots=live_plugins(config, runtime_paths).skill_roots,
     )
