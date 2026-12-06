@@ -653,6 +653,10 @@ async def test_final_text_at_the_tool_request_cap_completes_without_a_limit_warn
     messages = _prompt()
     notice = Message(role="user", content="Please continue.")
 
+    async def check_request_room(state: LoopState, _request: ModelRequest, _message: Message) -> None:
+        assert state.can_request == (state.request_index < 3)
+        assert state.can_fit_requests(2) == (state.request_index == 1)
+
     async def continue_after_text(state: LoopState, _turn: TurnCompleted) -> ContinueText:
         assert state._request_limit == "max_tool_calls"
         return ContinueText(notice)
@@ -661,7 +665,7 @@ async def test_final_text_at_the_tool_request_cap_completes_without_a_limit_warn
         events, record = await run_loop(
             spec(model, toolkit(add), max_tool_calls_per_turn=1),
             messages,
-            hooks=LoopHooks(continue_after_text=(continue_after_text,)),
+            hooks=LoopHooks(after_turn=(check_request_room,), continue_after_text=(continue_after_text,)),
         )
 
     assert record.content == "Done"

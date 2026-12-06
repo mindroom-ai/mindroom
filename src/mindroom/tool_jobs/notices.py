@@ -154,7 +154,7 @@ def running_job_continuation_hook(entity_name: str) -> ContinueAfterTextHook:
             or notices.nudged_to_wait
             or context is None
             or context.recipient != entity_name
-            or not state.can_request
+            or not state.can_fit_requests(2)  # One request to call job(wait), one to read its result.
             or not state.has_tool_budget
             or turn.stop_reason not in (None, "end")
             or not turn.message.get_content_string().strip()

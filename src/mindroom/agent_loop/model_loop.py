@@ -98,10 +98,9 @@ class ModelCallBudget:
     started: int = 0
     stop_reason: LoopStopReason | None = None
 
-    @property
-    def _exhausted(self) -> bool:
-        """Whether starting another request would exceed the turn's limit."""
-        return self.limit is not None and self.started >= self.limit
+    def _would_exceed(self, count: int) -> bool:
+        """Whether starting this many more requests would exceed the turn's limit."""
+        return self.limit is not None and self.started + count > self.limit
 
     def _start_request(self) -> int:
         """Charge a logical request before dispatch and return the new total."""
@@ -115,7 +114,7 @@ class ModelCallBudget:
 
     def stop_if_exhausted(self, *, entity: str | None) -> bool:
         """Report once when the budget prevents another request, preserving any earlier caller stop."""
-        if not self.stops_response and self._exhausted:
+        if not self.stops_response and self._would_exceed(1):
             self.stop_reason = "max_model_calls"
             logger.warning("model_call_limit_reached", entity=entity, budget=self.limit, calls=self.started)
         return self.stops_response
@@ -158,13 +157,23 @@ class LoopState:
         """Whether another request fits this run's request cap."""
         return self._request_limit is None
 
+    def can_fit_requests(self, count: int) -> bool:
+        """Whether this many more model requests fit both request caps."""
+        return self._request_limit_for(count) is None
+
     @property
     def _request_limit(self) -> LoopStopReason | None:
         """Which budget prevents another request, if any."""
-        if self.model_call_budget is not None and self.model_call_budget._exhausted:
+        return self._request_limit_for(1)
+
+    def _request_limit_for(self, count: int) -> LoopStopReason | None:
+        """Which budget prevents this many more requests, if any."""
+        if self.model_call_budget is not None and self.model_call_budget._would_exceed(count):
             return "max_model_calls"
         limit = self.max_tool_calls_per_turn
-        return "max_tool_calls" if limit is not None and self.request_index >= limit + _EXTRA_MODEL_REQUESTS else None
+        if limit is not None and self.request_index + count > limit + _EXTRA_MODEL_REQUESTS:
+            return "max_tool_calls"
+        return None
 
     @property
     def has_tool_budget(self) -> bool:

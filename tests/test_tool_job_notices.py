@@ -226,15 +226,20 @@ async def _seed_running_job(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("wait", [True, False], ids=["wait-in-same-reply", "decline-once"])
+@pytest.mark.parametrize(
+    ("wait", "model_calls_left"),
+    [(True, 2), (False, 2), (True, 1)],
+    ids=["wait-in-same-reply", "decline-once", "no-room-to-read-result"],
+)
 async def test_prose_gets_one_chance_to_wait_for_its_background_job(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     nudge_runtime: ProcessRuntime,
     *,
     wait: bool,
+    model_calls_left: int,
 ) -> None:
-    """A real managed call can finish in the same reply, or the model can choose to stop after one nudge."""
+    """A nudge lets the model wait or stop, but never spend its last request consuming an unread result."""
     release = asyncio.Event()
 
     async def report() -> str:
@@ -249,6 +254,7 @@ async def test_prose_gets_one_chance_to_wait_for_its_background_job(
     turns = [calls(tool_call("report", "start", background_after=0)), answer("Report is running.")]
     with registered_toolkit("report_probe", ReportTools):
         reply = _reply(tmp_path, monkeypatch, turns, tools=("report_probe",), background_jobs=True)
+        reply.config.agents["assistant"].max_model_calls_per_turn = len(turns) + model_calls_left
         job_id = call_job_id(reply.identity, "run-1", "start")
 
         async def finish_job() -> None:
@@ -264,7 +270,15 @@ async def test_prose_gets_one_chance_to_wait_for_its_background_job(
             await _stream(reply)
         job = await lookup(nudge_runtime, job_id, owner=reply.identity, depth=0)
     record = _stored(reply)
-    [notice] = [message for message in record.messages if is_continuation_notice(message)]
+    notices = [message for message in record.messages if is_continuation_notice(message)]
+    if model_calls_left == 1:
+        assert len(reply.model.requests) == 2
+        assert not notices
+        assert record.content == "Report is running."
+        assert job.status == "running"
+        assert not job.consumed
+        return
+    [notice] = notices
     assert f"`{job_id}` (report)" in notice.get_content_string()
     assert 'job(action="wait", job_id=...)' in notice.get_content_string()
     assert record.content == f"Report is running.\n\n{final}"
