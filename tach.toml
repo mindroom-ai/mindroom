@@ -11724,7 +11724,6 @@ expose = [
     "enumerate_room_thread_root_ids",
     "fetch_room_thread_state",
     "get_filtered_room_threads_page",
-    "get_room_threads_page",
     "get_room_threads_listing",
     "recent_thread_reply_sources",
 ]

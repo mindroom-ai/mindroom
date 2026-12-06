@@ -43,7 +43,6 @@ __all__ = [
     "fetch_room_thread_state",
     "get_filtered_room_threads_page",
     "get_room_threads_listing",
-    "get_room_threads_page",
     "recent_thread_reply_sources",
 ]
 
@@ -458,28 +457,6 @@ async def get_room_threads_listing(
         state = _ThreadCursorState(room_id, _client_scope(client), workflow=workflow)
     roots, cursor = await _read_buffered_page(client, state, limit)
     return roots, _store_thread_cursor(cursor) if paginate and cursor is not None else None, cursor is not None
-
-
-async def get_room_threads_page(
-    client: nio.AsyncClient,
-    room_id: str,
-    *,
-    limit: int,
-    page_token: str | None = None,
-    include_standalone_roots: bool | None = None,
-    workflow: str | None = None,
-) -> tuple[list[ThreadRootEvent], str | None]:
-    """List native and eligible reply-less roots, re-reading unread native pages with /threads."""
-    roots, next_token, _ = await get_room_threads_listing(
-        client,
-        room_id,
-        limit=limit,
-        page_token=page_token,
-        include_standalone_roots=include_standalone_roots,
-        paginate=True,
-        workflow=workflow,
-    )
-    return roots, next_token
 
 
 async def fetch_room_thread_state(

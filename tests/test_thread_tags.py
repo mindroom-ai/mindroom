@@ -22,7 +22,7 @@ from mindroom.matrix.room_thread_pages import RoomThreadsPageError
 from mindroom.matrix.room_thread_reads import (
     _MAX_THREAD_ENUMERATION_PAGES,
     enumerate_room_thread_root_ids,
-    get_room_threads_page,
+    get_room_threads_listing,
 )
 from mindroom.thread_tags import (
     COERCED_TAG_MAX_LENGTH,
@@ -1639,11 +1639,12 @@ async def test_enumerate_room_thread_root_ids_reads_ids_without_building_events(
 
     assert thread_root_ids == [root["event_id"] for root in roots]
     assert truncated is False
-    events, page_token = await get_room_threads_page(
+    events, page_token, _ = await get_room_threads_listing(
         client,
         "!room:localhost",
         limit=100,
         include_standalone_roots=False,
+        paginate=True,
     )
     assert [event.event_id for event in events] == thread_root_ids[:2]
     assert page_token == "A"  # noqa: S105
