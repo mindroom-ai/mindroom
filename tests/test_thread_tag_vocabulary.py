@@ -79,6 +79,7 @@ def _write_snapshot_file(
                 "version": version,
                 "room_id": persisted_room_id or room_id,
                 "built_at": built_at.isoformat(),
+                "policy_event_id": None,
                 "tags": tags,
             },
         ),
@@ -254,6 +255,7 @@ def test_load_snapshot_omits_automatic_tag_exclusions_from_model_vocabulary(tmp_
                 "version": thread_tag_vocabulary._SNAPSHOT_VERSION,
                 "room_id": _ROOM_A,
                 "built_at": "not-a-date",
+                "policy_event_id": None,
                 "tags": [],
             },
         ),
@@ -262,6 +264,7 @@ def test_load_snapshot_omits_automatic_tag_exclusions_from_model_vocabulary(tmp_
                 "version": thread_tag_vocabulary._SNAPSHOT_VERSION,
                 "room_id": _ROOM_A,
                 "built_at": "2026-07-12T05:00:00",
+                "policy_event_id": None,
                 "tags": [],
             },
         ),
@@ -270,12 +273,14 @@ def test_load_snapshot_omits_automatic_tag_exclusions_from_model_vocabulary(tmp_
                 "version": thread_tag_vocabulary._SNAPSHOT_VERSION,
                 "room_id": _ROOM_A,
                 "built_at": "2026-07-12T05:00:00+00:00",
+                "policy_event_id": None,
                 "tags": [{"tag": "bug"}],
             },
         ),
         json.dumps(
             {
                 "version": 1,
+                "policy_event_id": None,
                 "room_id": _ROOM_A,
                 "built_at": "2026-07-12T05:00:00+00:00",
                 "tags": [],
@@ -285,6 +290,15 @@ def test_load_snapshot_omits_automatic_tag_exclusions_from_model_vocabulary(tmp_
             {
                 "version": thread_tag_vocabulary._SNAPSHOT_VERSION,
                 "room_id": _ROOM_B,
+                "policy_event_id": None,
+                "built_at": "2026-07-12T05:00:00+00:00",
+                "tags": [],
+            },
+        ),
+        json.dumps(
+            {
+                "version": thread_tag_vocabulary._SNAPSHOT_VERSION,
+                "room_id": _ROOM_A,
                 "built_at": "2026-07-12T05:00:00+00:00",
                 "tags": [],
             },
@@ -506,14 +520,28 @@ async def test_failed_room_read_removes_snapshot_and_backs_off(tmp_path: Path) -
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("visibility", "timestamp"),
-    [("joined", 10), ("invited", 10), ("shared", True), ("shared", None)],
+    ("visibility", "timestamp", "event_id"),
+    [
+        ("joined", 10, "$policy"),
+        ("invited", 10, "$policy"),
+        ("shared", True, "$policy"),
+        ("shared", None, "$policy"),
+        ("shared", 10, None),
+        ("shared", 10, True),
+    ],
 )
-async def test_inaccessible_room_policy_clears_vocabulary(tmp_path: Path, visibility: str, timestamp: object) -> None:
+async def test_inaccessible_room_policy_clears_vocabulary(
+    tmp_path: Path,
+    visibility: str,
+    timestamp: object,
+    event_id: object,
+) -> None:
     """Even a fresh disk snapshot cannot be reused for a restricted room or a malformed policy."""
     policy = {"type": "m.room.history_visibility", "state_key": "", "content": {"history_visibility": visibility}}
     if timestamp is not None:
         policy["origin_server_ts"] = timestamp
+    if event_id is not None:
+        policy["event_id"] = event_id
     client = _client_with_room_state({_ROOM_A: [policy, _tag_state_event("$old", "hidden")]})
     runtime_paths = _runtime_paths(tmp_path)
     now = datetime(2026, 7, 12, 12, 0, tzinfo=UTC)
@@ -531,10 +559,11 @@ async def test_public_vocabulary_counts_tags_only_under_the_current_policy(
     tmp_path: Path,
     policy_history: str,
 ) -> None:
-    """A relaxed room also verifies roots, including when the state has no create event."""
+    """Verify roots on rebuild in relaxed rooms and reuse only under the same policy event."""
     policy = {
         "type": "m.room.history_visibility",
         "state_key": "",
+        "event_id": "$policy",
         "origin_server_ts": 30,
         "content": {"history_visibility": "shared"},
     }
@@ -558,13 +587,10 @@ async def test_public_vocabulary_counts_tags_only_under_the_current_policy(
             "content": {"msgtype": "m.text", "body": "root"},
         },
     )
-    snapshot = await maybe_rebuild_tag_vocabulary(
-        client,
-        _ROOM_A,
-        _config(),
-        _runtime_paths(tmp_path),
-        now=datetime(2026, 7, 12, 12, 0, tzinfo=UTC),
-    )
+    paths = _runtime_paths(tmp_path)
+    config = _config()
+    now = datetime(2026, 7, 12, 12, 0, tzinfo=UTC)
+    snapshot = await maybe_rebuild_tag_vocabulary(client, _ROOM_A, config, paths, now=now)
 
     assert snapshot is not None
     expected = [_TagUsage("current", 1)]
@@ -573,6 +599,19 @@ async def test_public_vocabulary_counts_tags_only_under_the_current_policy(
     assert snapshot.tags == tuple(expected)
     client.room_get_state.assert_awaited_once_with(_ROOM_A)
     assert client.room_get_event.await_count == (0 if policy_history == "initial" else 2)
+
+    # Pass 2 rechecks state, not the roots, even though today's background rebuild is confirmed.
+    client.room_get_event.reset_mock()
+    verified = await maybe_rebuild_tag_vocabulary(client, _ROOM_A, config, paths, now=now, return_verified=True)
+    assert verified == snapshot == _load_tag_vocabulary_snapshot(paths, _ROOM_A)
+    assert snapshot.policy_event_id == "$policy"
+    assert client.room_get_state.await_count == 2
+    client.room_get_event.assert_not_awaited()
+
+    # A different policy event must invalidate the snapshot even with the same timestamp.
+    policy["event_id"] = "$other-policy"
+    assert await maybe_rebuild_tag_vocabulary(client, _ROOM_A, config, paths, now=now, return_verified=True) is None
+    assert not _snapshot_file(paths, _ROOM_A).exists()
 
 
 def _snapshot_with_n_tags(count: int) -> _TagVocabularySnapshot:

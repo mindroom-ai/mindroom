@@ -164,21 +164,22 @@ class RoomReadHistoryWindow:
         )
 
     async def allows_raw_event(self, event: object) -> bool:
-        """Verify a raw event and the source history of any summary notice."""
+        """Verify a raw event and the history it depends on."""
         if (
             not isinstance(event, Mapping)
             or not await self.allows_timestamp(event.get("origin_server_ts"))
             or not await self.allows_state_event(event)
         ):
             return False
+        if self.is_unrestricted:
+            return True
         content = event.get("content")
-        return (
-            self.is_unrestricted
-            or not _summary_content(content)
-            or await self._allows_summary(
-                _summary_thread(content),
-            )
-        )
+        relation = content.get("m.relates_to") if isinstance(content, Mapping) else None
+        if isinstance(relation, Mapping) and relation.get("rel_type") == "m.replace":
+            target = relation.get("event_id")
+            if not isinstance(target, str) or not await self.allows_event(target):
+                return False
+        return not _summary_content(content) or await self._allows_summary(_summary_thread(content))
 
     async def _allows_summary(self, thread_id: str | None, messages: ThreadHistoryResult | None = None) -> bool:
         if thread_id is None:
@@ -226,11 +227,9 @@ class RoomReadHistoryWindow:
             value = raw_value
             if isinstance(value, dict):
                 if kind == "m.thread":
-                    if "latest_event" in value:
-                        latest = value["latest_event"]
-                        if not isinstance(latest, dict) or not await self.allows_raw_event(latest):
-                            continue
-                        value = {**value, "latest_event": await self.sanitize_event(latest)}
+                    value = await self._sanitize_thread_bundle(value)
+                    if value is None:
+                        continue
                 elif kind == "m.replace" or (
                     not self.is_unrestricted and {"origin_server_ts", "content"} & value.keys()
                 ):
@@ -238,6 +237,20 @@ class RoomReadHistoryWindow:
                         continue
                     value = await self.sanitize_event(value)
             visible[kind] = value
+        return visible
+
+    async def _sanitize_thread_bundle(self, bundle: dict[str, Any]) -> dict[str, Any] | None:
+        visible = bundle.copy()
+        for key in ("latest_event", "io.mindroom.title", "io.mindroom.latest_reply"):
+            if key not in bundle:
+                continue
+            entry = bundle[key]
+            if isinstance(entry, dict) and await self.allows_raw_event(entry):
+                visible[key] = await self.sanitize_event(entry)
+            elif key == "latest_event":
+                return None
+            else:
+                del visible[key]
         return visible
 
     async def allows_thread(self, thread_id: str, messages: Sequence[ResolvedVisibleMessage]) -> bool:

@@ -70,10 +70,11 @@ class _TagUsage:
 
 @dataclass(frozen=True, slots=True)
 class _TagVocabularySnapshot:
-    """Ranked tag-usage snapshot with its build timestamp."""
+    """Ranked tag usage under the policy verified at build time."""
 
     built_at: datetime
     tags: tuple[_TagUsage, ...]
+    policy_event_id: str | None = None
 
 
 def _scope_key(runtime_paths: RuntimePaths, room_id: str) -> _VocabularyScopeKey:
@@ -140,7 +141,12 @@ def _parse_snapshot_payload(payload: object, *, room_id: str) -> _TagVocabularyS
         return None
 
     built_at = _parse_built_at(typed_payload.get("built_at"))
-    if built_at is None:
+    policy_event_id = typed_payload.get("policy_event_id")
+    if (
+        built_at is None
+        or "policy_event_id" not in typed_payload
+        or (policy_event_id is not None and not isinstance(policy_event_id, str))
+    ):
         return None
 
     raw_tags = typed_payload.get("tags")
@@ -154,7 +160,7 @@ def _parse_snapshot_payload(payload: object, *, room_id: str) -> _TagVocabularyS
         if usage.tag not in AUTOMATIC_THREAD_TAG_EXCLUSIONS:
             usages.append(usage)
 
-    return _TagVocabularySnapshot(built_at=built_at, tags=tuple(usages))
+    return _TagVocabularySnapshot(built_at=built_at, tags=tuple(usages), policy_event_id=policy_event_id)
 
 
 def _load_tag_vocabulary_snapshot(
@@ -297,6 +303,7 @@ def _write_snapshot(
         "version": _SNAPSHOT_VERSION,
         "room_id": room_id,
         "built_at": snapshot.built_at.isoformat(),
+        "policy_event_id": snapshot.policy_event_id,
         "tags": [{"tag": usage.tag, "count": usage.count} for usage in snapshot.tags],
     }
     write_json_file_durable(
@@ -337,10 +344,16 @@ async def maybe_rebuild_tag_vocabulary(
                 _snapshot_path(runtime_paths, room_id).unlink(missing_ok=True)
                 _remember_boundary(_rebuild_retry_not_before, scope_key, now + _REBUILD_FAILURE_RETRY_DELAY)
                 return None
-            timestamp = origin_server_ts_from_event_source(state.visibility_event)
-            if state.visibility not in {"shared", "world_readable"} or (
-                not isinstance(timestamp, int)
-                and (state.visibility_event is not None or not state.has_initial_visibility)
+            visibility_event = state.visibility_event
+            timestamp = origin_server_ts_from_event_source(visibility_event)
+            policy_event_id = visibility_event.get("event_id") if visibility_event is not None else None
+            if (
+                state.visibility not in {"shared", "world_readable"}
+                or (
+                    visibility_event is not None
+                    and (not isinstance(timestamp, int) or not isinstance(policy_event_id, str))
+                )
+                or (visibility_event is None and not state.has_initial_visibility)
             ):
                 _snapshot_path(runtime_paths, room_id).unlink(missing_ok=True)
                 _remember_boundary(_last_confirmed_fresh_boundaries, scope_key, boundary)
@@ -348,17 +361,17 @@ async def maybe_rebuild_tag_vocabulary(
                 return None
 
             snapshot = _load_tag_vocabulary_snapshot(runtime_paths, room_id)
-            verify_roots = not state.has_initial_visibility
             if (
-                not verify_roots
+                snapshot is not None
+                and snapshot.policy_event_id == policy_event_id
                 and not _snapshot_is_stale(snapshot, now=now, timezone_name=config.timezone)
-                and (timestamp is None or (snapshot is not None and snapshot.built_at.timestamp() * 1000 >= timestamp))
+                and (timestamp is None or snapshot.built_at.timestamp() * 1000 >= timestamp)
             ):
                 _remember_boundary(_last_confirmed_fresh_boundaries, scope_key, boundary)
                 _rebuild_retry_not_before.pop(scope_key, None)
                 return snapshot
 
-            # Only a fresh rebuild can vouch for a snapshot under a replaced or newly changed policy.
+            # Never offer a stale snapshot or one built under a different policy event.
             _snapshot_path(runtime_paths, room_id).unlink(missing_ok=True)
             if confirmed_today or cooling_down:
                 return None
@@ -368,9 +381,13 @@ async def maybe_rebuild_tag_vocabulary(
                 room_id,
                 response.events,
                 visibility_ts=timestamp if isinstance(timestamp, int) else None,
-                verify_roots=verify_roots,
+                verify_roots=not state.has_initial_visibility,
             )
-            rebuilt = _TagVocabularySnapshot(built_at=now, tags=_ranked_tag_usage(usage))
+            rebuilt = _TagVocabularySnapshot(
+                built_at=now,
+                tags=_ranked_tag_usage(usage),
+                policy_event_id=policy_event_id,
+            )
             _write_snapshot(runtime_paths, room_id, rebuilt)
             _remember_boundary(_last_confirmed_fresh_boundaries, scope_key, boundary)
             _rebuild_retry_not_before.pop(scope_key, None)

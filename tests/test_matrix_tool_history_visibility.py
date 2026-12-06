@@ -304,6 +304,72 @@ async def test_get_event_sanitizes_nested_history_without_mutating_the_source(vi
             assert visible["prev_sender"] == prev["prev_sender"]
 
 
+@pytest.mark.parametrize("visibility", ["joined", "shared"])
+async def test_raw_edits_cannot_expose_an_original_outside_history(visibility: str) -> None:
+    """Event reads and search snippets verify the original, not just the edit timestamp."""
+    ctx = _make_context()
+    client = ctx.client
+    client.room_get_state.return_value = nio.RoomGetStateResponse(
+        [_CREATE, _visibility(visibility), _member(_USER, 30)],
+        ctx.room_id,
+    )
+    old = _raw_event(event_id="$old", origin_server_ts=20)
+    new = _raw_event(event_id="$new", origin_server_ts=40)
+    hidden_edit = _make_bundled_replacement(event_id="$old", body="Edited old message")
+    visible_edit = _make_bundled_replacement(event_id="$new", body="Edited new message")
+    edits = [hidden_edit, visible_edit]
+    by_id = {event["event_id"]: event for event in (old, new, *edits)}
+    client.room_get_event.side_effect = lambda _, event_id: nio.RoomGetEventResponse.from_dict(by_id[event_id])
+    client._send.return_value = _MatrixSearchResponse(
+        3,
+        None,
+        [
+            *[{"result": edit} for edit in edits],
+            {"result": new, "context": {"events_before": edits, "events_after": edits}},
+        ],
+    )
+    shared = visibility == "shared"
+    tool = MatrixApiTools()
+    with tool_runtime_context(ctx):
+        event = json.loads(await tool.matrix_api_read("get_event", event_id="$old-edit"))
+        assert event["found"] is shared
+        calls = [call(ctx.room_id, "$old-edit")]
+        if not shared:
+            calls.append(call(ctx.room_id, "$old"))
+        assert client.room_get_event.await_args_list == calls
+        client.room_get_event.reset_mock()
+        result = json.loads(await tool.matrix_api_read("search", search_term="edited", event_context={}))
+
+    expected = ["$old-edit", "$new-edit"] if shared else ["$new-edit"]
+    assert [hit["event_id"] for hit in result["results"]] == [*expected, "$new"]
+    for key in ("events_before", "events_after"):
+        assert [hit["event_id"] for hit in result["results"][-1]["context"][key]] == expected
+    assert client.room_get_event.await_args_list == (
+        [] if shared else [call(ctx.room_id, "$old"), call(ctx.room_id, "$new")]
+    )
+
+
+async def test_thread_bundle_drops_hidden_title_and_reply_without_touching_the_source() -> None:
+    """MindRoom's bundled title and reply are separately filtered even if the latest event is visible."""
+    ctx = _make_context()
+    window = await read_room_history_window(
+        ctx,
+        ctx.room_id,
+        state_events=[_CREATE, _visibility("joined"), _member(_USER, 30)],
+    )
+    latest = _raw_event(event_id="$latest", origin_server_ts=40)
+    bundle = {
+        "count": 1,
+        "latest_event": latest,
+        "io.mindroom.title": _raw_event(event_id="$title", origin_server_ts=20),
+        "io.mindroom.latest_reply": _raw_event(event_id="$reply", origin_server_ts=25),
+    }
+    root = {**_raw_event(origin_server_ts=35), "unsigned": {"m.relations": {"m.thread": bundle}}}
+    sanitized = await window.sanitize_event(root)
+    assert sanitized["unsigned"]["m.relations"]["m.thread"] == {"count": 1, "latest_event": latest}
+    assert {"io.mindroom.title", "io.mindroom.latest_reply"} <= bundle.keys()
+
+
 @pytest.mark.parametrize(
     ("visibility", "changed", "expected_lookups"),
     [
