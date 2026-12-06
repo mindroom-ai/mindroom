@@ -60,7 +60,6 @@ if TYPE_CHECKING:
     from mindroom.agent_loop.model_loop import BeforeRequestHook, RequestDecision
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.history.context_gauge import CompactContextHint
     from mindroom.history.summarizer import Summarizer, SummaryModel
     from mindroom.history.types import HistoryPreparationInputs
     from mindroom.llm.provider import ModelProvider, StreamEvent
@@ -224,7 +223,6 @@ def _run_local_hook(
     runtime_paths: RuntimePaths,
     model: ModelProvider,
     *,
-    compact_context_hint: CompactContextHint = "none",
     scope: HistoryScope = TEST_AGENT_SCOPE,
 ) -> BeforeRequestHook:
     return mid_turn_compaction_hook(
@@ -239,7 +237,6 @@ def _run_local_hook(
         prompt_id=None,
         lifecycle=None,
         turn_recorder=None,
-        compact_context_hint=compact_context_hint,
     )
 
 
@@ -526,7 +523,7 @@ async def test_gauge_rearms_only_when_a_responses_checkpoint_replaces_the_old_no
             spec(model, toolkit(probe)),
             [Message(role="user", content="Do the task")],
             ctx=context(),
-            hooks=LoopHooks(before_request=(_run_local_hook(config, paths, model, compact_context_hint="tool"),)),
+            hooks=LoopHooks(before_request=(_run_local_hook(config, paths, model),)),
             request_template=ModelRequest(
                 messages=(),
                 native_compaction=native,
@@ -641,7 +638,7 @@ async def test_auto_disabled_meter_requires_an_anchor_and_reports_the_budget_cou
     text = final[-1].get_content_string()
     assert "[meter] ctx " in text
     assert " | step 4, 6/10 tools | 10m | $0.03" in text
-    assert "Threshold" not in text
+    assert "(lim " not in text
 
 
 @pytest.mark.asyncio

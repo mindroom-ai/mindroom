@@ -22,8 +22,6 @@ from tests.history_helpers import record_native_checkpoint
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from mindroom.history.context_gauge import CompactContextHint
-
 _MODEL = ScriptedModel([])
 _SIZE = RequestSize(100, reported=True)
 _TELEMETRY = ContextMeterTelemetry(step=4)
@@ -65,7 +63,8 @@ def _lines(notice: Message | None) -> list[str]:
     assert notice is not None
     assert notice.is_turn_context
     assert notice.meta.runtime_event == "notice"
-    return [line for line in notice.get_content_string().splitlines() if line.startswith(("[meter] ", "Threshold "))]
+    _, _, content = notice.get_content_string().partition('cache_policy="volatile">\n')
+    return content.partition("\n</item>")[0].splitlines()
 
 
 def test_reported_context_cache_and_usage_share_one_compact_line() -> None:
@@ -86,11 +85,9 @@ def test_reported_context_cache_and_usage_share_one_compact_line() -> None:
         cost_partial=True,
         subagents_usd=0.006,
         subagents_partial=True,
-        compact_context_hint="tool",
     )
     assert _lines(_meter(_ANSWER, _USER, size=size, warn=8000, snapshot=telemetry)) == [
         "[meter] ctx 4.2k/8k 52% (lim 48k) | cache warm 95% 5m | step 4/9, 3/8 tools | 1.2m | $0.03+ (+$0.006+ sub)",
-        "Threshold 50%: call compact_context(focus=...) at a natural boundary if older detail is unneeded.",
     ]
 
 
@@ -199,44 +196,47 @@ def test_cache_omits_the_hit_rate_when_a_newer_answer_lacks_usage() -> None:
 
 
 @pytest.mark.parametrize(
-    ("previous", "tokens", "tier"),
+    ("previous", "tokens", "crossing"),
     [
         ("Context reached half of the auto-compaction trigger", 500, None),
         ("Context reached the auto-compaction trigger", 800, None),
         ("Prior gauge", 799, None),
-        ("Prior gauge", 800, 80),
-        ("[meter] step 4", 500, 50),
-        ("[meter] step 4", 499, None),
-        ("Threshold 80%: wrap up", 500, None),
+        ("Prior gauge", 800, "[meter] ctx ~800/1k 80% (lim 48k) | step 4"),
+        ("[meter] ctx ~899/1k 90% | step 4", 500, "[meter] ctx ~500/1k 50% (lim 48k) | step 4"),
+        ("[meter] ctx ~499/1k 50% | step 4", 499, None),
+        ("[meter] ctx ~800/1k 80% (lim 48k) | step 4", 500, None),
     ],
 )
 def test_threshold_tiers_are_deduplicated_even_behind_a_newer_periodic_meter(
     previous: str,
     tokens: int,
-    tier: int | None,
+    crossing: str | None,
 ) -> None:
     notice = _meter(_old(previous), _ANSWER, _old("[meter] step 7"), _USER, size=RequestSize(tokens, False), warn=1000)
-    if tier is None:
+    if crossing is None:
         assert notice is None
     else:
-        assert _lines(notice)[1].startswith(f"Threshold {tier}%:")
+        assert _lines(notice) == [crossing]
 
 
-@pytest.mark.parametrize(
-    ("hint", "expected"),
-    [
-        ("none", "wrap up or narrow remaining work before auto-compaction."),
-        ("tool", "call compact_context(focus=...) soon or wrap up before auto-compaction."),
-        (
-            "cli",
-            'run `mindroom-agent tools call compact_context.compact_context \'{"focus":"..."}\'` soon or wrap up before auto-compaction.',
-        ),
-    ],
-)
-def test_a_new_threshold_can_emit_on_step_one_with_the_surface_hint(hint: CompactContextHint, expected: str) -> None:
-    telemetry = ContextMeterTelemetry(compact_context_hint=hint)
-    notice = _meter(_USER, size=RequestSize(800, False), warn=1000, snapshot=telemetry)
-    assert _lines(notice)[1] == f"Threshold 80%: {expected}"
+@pytest.mark.parametrize(("limit", "half_marker", "high_marker"), [(None, "50%+", "80%+"), (1000, "lim 1k", "lim 1k")])
+def test_half_at_79_point_9_does_not_suppress_high_at_80(
+    limit: int | None,
+    half_marker: str,
+    high_marker: str,
+) -> None:
+    first_step = ContextMeterTelemetry()
+    half = _meter(_USER, size=RequestSize(799, True), warn=1000, limit=limit, snapshot=first_step)
+    assert half is not None
+    assert _lines(half) == [f"[meter] ctx 799/1k 79% ({half_marker}) | step 1"]
+    assert _meter(half, _ANSWER, _USER, size=RequestSize(799, True), warn=1000, limit=limit) is None
+
+    high = _meter(half, _ANSWER, _USER, size=RequestSize(800, True), warn=1000, limit=limit)
+    assert high is not None
+    assert _lines(high) == [f"[meter] ctx 800/1k 80% ({high_marker}) | step 4"]
+    assert _meter(high, _ANSWER, _USER, size=RequestSize(800, True), warn=1000, limit=limit) is None
+    periodic = _meter(high, *_PERIODIC, size=RequestSize(800, True), warn=1000, limit=limit)
+    assert _lines(periodic) == ["[meter] ctx 800/1k 80% | step 4"]
 
 
 @pytest.mark.parametrize("threshold_at_two", [False, True])
@@ -267,11 +267,10 @@ def test_compaction_rearms_threshold_and_cadence(boundary: str) -> None:
     else:
         cut = replace(_ANSWER, from_history=True)
         record_native_checkpoint(cut, [{"type": "compaction", "encrypted_content": "state"}], native)
-    messages = (_old("Threshold 80%: legacy work"), _ANSWER, _ANSWER, _ANSWER, cut, _USER)
+    messages = (_old("[meter] ctx 800/1k 80% (lim 48k) | step 4"), _ANSWER, _ANSWER, _ANSWER, cut, _USER)
     assert _meter(*messages, native=native) is None
-    assert _lines(_meter(*messages, native=native, size=RequestSize(500, True), warn=1000))[1].startswith(
-        "Threshold 50%:",
-    )
+    crossing = _meter(*messages, native=native, size=RequestSize(500, True), warn=1000)
+    assert _lines(crossing) == ["[meter] ctx 500/1k 50% (lim 48k) | step 4"]
     assert _lines(_meter(*messages, *_PERIODIC, native=native, limit=None)) == ["[meter] ctx 100 | step 4"]
 
 
@@ -314,7 +313,7 @@ def test_fresh_user_prompt_ends_strict_tool_continuation_after_recovery() -> Non
     )
     model = ScriptedModel([], capabilities=Capabilities(strict_tool_continuation=True))
     notice = _meter(*messages, model=model, size=RequestSize(800, True), warn=1000)
-    assert _lines(notice)[1].startswith("Threshold 80%:")
+    assert _lines(notice) == ["[meter] ctx 800/1k 80% (lim 48k) | step 4"]
 
 
 @pytest.mark.parametrize("fold", [None, 1001])
@@ -330,7 +329,7 @@ def test_append_cannot_trip_server_side_native_compaction(route: str) -> None:
     model = ScriptedModel([], capabilities=Capabilities(native_compaction_client_triggered=route == "client"))
     for warn in (None, 100_000):  # Anchor-only and threshold-aware paths share the headroom check.
         notice = _meter(
-            _old("Threshold 80%: already seen"),
+            _old("[meter] ctx 80k/100k 80% (lim 120k) | step 4"),
             *_PERIODIC,
             size=RequestSize(99_999, True),
             native=native,
@@ -353,7 +352,13 @@ def test_usage_projection_is_lazy_until_a_meter_is_due() -> None:
     assert _meter(*_PERIODIC, telemetry=telemetry, staged_input=True) is None
     assert _meter(*_PERIODIC, _ANSWER, telemetry=telemetry) is None
     assert (
-        _meter(_old("Threshold 50%: already seen"), _USER, size=RequestSize(500, True), warn=1000, telemetry=telemetry)
+        _meter(
+            _old("[meter] ctx 500/1k 50% (lim 48k) | step 4"),
+            _USER,
+            size=RequestSize(500, True),
+            warn=1000,
+            telemetry=telemetry,
+        )
         is None
     )
     assert not projections

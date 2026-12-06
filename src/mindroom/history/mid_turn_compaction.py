@@ -77,7 +77,6 @@ if TYPE_CHECKING:
     from mindroom.agent_loop.model_loop import BeforeRequestHook, LoopState, RequestDecision
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.history.context_gauge import CompactContextHint
     from mindroom.history.request_size import RequestSize, RequestSizer
     from mindroom.history.summary_call import SummaryUsageRecorder
     from mindroom.history.turn_recorder import TurnRecorder
@@ -132,7 +131,6 @@ class _MidTurnCompaction:
     allow_tool_output_pruning: bool
     pruned_tool_output_version: int
     on_handoff_folded: Callable[[], None] | None = None
-    compact_context_hint: CompactContextHint = "none"
     show_tool_limit: bool = True
     # Don't retry failed or ineffective automatic folds until a reload or a new hook on approval resume.
     stopped_config: Config | None = None
@@ -218,8 +216,6 @@ class _MidTurnCompaction:
             cost_partial=usage.cost_unknown,
             subagents_usd=usage.subagents_usd,
             subagents_partial=usage.subagents_cost_unknown,
-            # A member's compact_context call compacts the leader's request, not its own.
-            compact_context_hint=self.compact_context_hint if owns_turn else "none",
         )
 
     def maybe_emit_gauge(
@@ -304,7 +300,6 @@ def mid_turn_compaction_hook(
     allow_tool_output_pruning: bool = True,
     pruned_tool_output_version: int = PRUNED_TOOL_OUTPUT_VERSION,
     on_handoff_folded: Callable[[], None] | None = None,
-    compact_context_hint: CompactContextHint = "none",
     show_tool_limit: bool = True,
 ) -> BeforeRequestHook:
     """Return the pre-request hook that compacts one run's long turn before a request that would exceed its window.
@@ -333,7 +328,6 @@ def mid_turn_compaction_hook(
         allow_tool_output_pruning=allow_tool_output_pruning,
         pruned_tool_output_version=pruned_tool_output_version,
         on_handoff_folded=on_handoff_folded,
-        compact_context_hint=compact_context_hint,
         show_tool_limit=show_tool_limit,
     )
 

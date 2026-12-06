@@ -294,8 +294,14 @@ async def test_headless_leader_batch_policy_runs_before_per_call_hooks(tmp_path:
     assert [m.tool_call_error for m in results] == [True, False, True, True]
 
 
-def test_each_run_compacts_as_its_history_scope(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """An agent's run compacts as the agent, and a leader's as its team."""
+@pytest.mark.parametrize("minimal", [False, True], ids=["standard", "minimal"])
+def test_each_run_compacts_as_its_history_scope(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    minimal: bool,
+) -> None:
+    """An agent compacts as itself, a leader as its team, and only minimal mode hides the tool cap."""
     runtime_paths = test_runtime_paths(tmp_path)
     config = bind_runtime_paths(
         Config.model_validate({"agents": {"general": {"display_name": "General"}}}),
@@ -303,6 +309,7 @@ def test_each_run_compacts_as_its_history_scope(tmp_path: Path, monkeypatch: pyt
     )
     model = ScriptedModel([])
     scopes: list[HistoryScope] = []
+    show_tool_limits: list[bool] = []
     native_scopes: list[HistoryScope] = []
     native_session_runs: list[list[Any]] = []
     real_compaction_hook = mid_turn_compaction_hook
@@ -310,6 +317,7 @@ def test_each_run_compacts_as_its_history_scope(tmp_path: Path, monkeypatch: pyt
 
     def capture_compaction_hook(**kwargs: Any) -> BeforeRequestHook:  # noqa: ANN401
         scopes.append(kwargs["scope"])
+        show_tool_limits.append(kwargs.get("show_tool_limit", True))
         return real_compaction_hook(**kwargs)
 
     def capture_native_hook(**kwargs: Any) -> Any:  # noqa: ANN401
@@ -329,7 +337,10 @@ def test_each_run_compacts_as_its_history_scope(tmp_path: Path, monkeypatch: pyt
     turn = _hook_turn(config, runtime_paths, storage=storage)
     team = _built_team(model)
 
-    agent_loop_hooks(_agent_build(model), turn)
+    agent = _agent_build(model)
+    if minimal:
+        agent = replace(agent, surface=replace(agent.surface, mode="minimal"))
+    agent_loop_hooks(agent, turn)
     leader_loop_hooks(team, replace(turn, storage=None))
 
     expected = [
@@ -337,6 +348,7 @@ def test_each_run_compacts_as_its_history_scope(tmp_path: Path, monkeypatch: pyt
         HistoryScope(kind="team", scope_id=team.spec.leader.id),
     ]
     assert scopes == expected
+    assert show_tool_limits == [not minimal, True]
     assert native_scopes == expected
     assert native_session_runs == [[stored_run], []]
 

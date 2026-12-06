@@ -3216,8 +3216,8 @@ def _assert_gauges_after_fold(
         return
     if surface == "absent":
         assert [len(messages) for messages in seen] == [0, 1, 1, 1, 2]
-        assert "Threshold 50%: approaching auto-compaction." in seen[1][0].get_content_string()
-        assert "Threshold" not in seen[4][-1].get_content_string()
+        assert "[meter] ctx ~12k/20k 60% (lim 48k) |" in seen[1][0].get_content_string()
+        assert "[meter] ctx ~12k/20k 60% |" in seen[4][-1].get_content_string()
         return
     assert [len(messages) for messages in seen] == [0, 1, 1, 0, 1]
     assert seen[1][0] == seen[2][0]
@@ -3225,7 +3225,6 @@ def _assert_gauges_after_fold(
     for notice in (seen[1][0], seen[4][0]):
         text = notice.get_content_string()
         assert f"[meter] ctx ~12k/20k 60% (lim 48k) | cache {cache_label} | step " in text
-        assert "Threshold 50%: call compact_context(focus=...)" in text
     [summary] = summaries
     assert "context_budget" not in summary
 
@@ -3267,12 +3266,11 @@ async def test_meter_matches_the_tool_surface_and_its_budget(
     text = metered.messages[-1].get_content_string()
     [meter_line] = [line for line in text.splitlines() if line.startswith("[meter] ")]
     segments = meter_line.split(" | ")
+    assert segments[0] == "[meter] ctx ~12k/20k 60% (lim 48k)"
     if mode == "minimal":
         assert "step 2, 1 tool" in segments
-        assert "Threshold 50%: run `mindroom-agent tools call compact_context.compact_context" in text
     else:
         assert "step 2, 1/6 tools" in segments
-        assert "Threshold 50%: call compact_context(focus=...)" in text
 
 
 @pytest.mark.asyncio
@@ -3415,7 +3413,6 @@ async def test_strict_continuation_gauge_waits_for_user_boundary_and_replays_onc
     [notice] = [m for m in second_turn.messages if m.meta.runtime_event == "notice"]
     assert second_turn.messages[-1] is notice
     assert "[meter] ctx ~24k/20k 120% (lim 48k) | step 1" in notice.get_content_string()
-    assert "Threshold 80%: call compact_context(focus=...)" in notice.get_content_string()
     [replayed] = [m for m in third_turn.messages if m.meta.runtime_event == "notice"]
     assert replayed.id == notice.id
     assert replayed.content == notice.content
@@ -3620,7 +3617,7 @@ async def test_compact_context_in_team_member_compacts_leader_in_team_scope(
     writer_requests = team.models["writer-model"].requests
     assert len(writer_requests) == 2
     [meter] = [m for request in writer_requests for m in request.messages if is_consumable_runtime_event(m)]
-    assert "Threshold 50%: approaching auto-compaction." in meter.get_content_string()
+    assert "[meter] ctx ~12k/20k 60% (lim 48k) |" in meter.get_content_string()
     assert not any(is_compaction_summary(message) for request in writer_requests for message in request.messages)
     assert any(
         message.role == "tool" and "before the next model request in this scope" in str(message.content)

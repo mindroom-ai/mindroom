@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
@@ -22,17 +23,15 @@ if TYPE_CHECKING:
     from mindroom.session_storage.types import ConversationSession
 
 __all__ = [
-    "CompactContextHint",
     "ContextMeterTelemetry",
     "context_gauge",
     "should_emit_periodic_meter",
 ]
 
-CompactContextHint = Literal["none", "tool", "cli"]
 _Tier = Literal["half", "high"]
 _PERIODIC_ANSWER_INTERVAL = 3
 _METER_PREFIX = "[meter] "
-_TIER_LABEL: dict[_Tier, str] = {"half": "Threshold 50%:", "high": "Threshold 80%:"}
+_CROSSING_LINE = re.compile(rf"^{re.escape(_METER_PREFIX)}ctx \S+ (\d+)% \((?:lim [^)]+|[58]0%\+)\)", re.MULTILINE)
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,7 +47,6 @@ class ContextMeterTelemetry:
     cost_partial: bool = False
     subagents_usd: float | None = None
     subagents_partial: bool = False
-    compact_context_hint: CompactContextHint = "none"
 
 
 def context_gauge(
@@ -86,8 +84,6 @@ def context_gauge(
         _spend_part(snapshot),
     )
     text = _METER_PREFIX + " | ".join(filter(None, parts))
-    if new_tier is not None:
-        text += "\n" + _threshold_hint(new_tier, snapshot.compact_context_hint)
     notice = runtime_enrichment_message(key=CONTEXT_GAUGE_KEY, text=text, event="notice")
     if (
         ceiling is not None
@@ -171,15 +167,22 @@ def _stored_tiers(session: ConversationSession | None, boundary: Message | None)
 
 
 def _notice_tiers(text: str) -> set[_Tier]:
-    # LEGACY_COMPAT: Context-budget notices written before the meter prefix and threshold labels.
-    # Legacy format: prose notices without the meter prefix; the at-trigger warning starts with ``"Context reached the "``.
+    # LEGACY_COMPAT: Context-budget prose notices written before the factual meter.
+    # Legacy format: prose without the meter prefix; the at-trigger warning starts with ``"Context reached the "``.
     # Last legacy release: v2026.12.209.
     # Handling: an at-trigger notice covers both tiers; any other notice without the prefix covers the half tier.
     # Coverage: tests/test_context_gauge.py::test_threshold_tiers_are_deduplicated_even_behind_a_newer_periodic_meter
-    if _TIER_LABEL["high"] in text or "Context reached the " in text:
+    if "Context reached the " in text:
         return {"half", "high"}
-    if _TIER_LABEL["half"] in text or _METER_PREFIX not in text:
+    if _METER_PREFIX not in text:
         return {"half"}
+
+    if match := _CROSSING_LINE.search(text):
+        pct = int(match[1])
+        if pct >= 80:
+            return {"half", "high"}
+        if pct >= 50:
+            return {"half"}
     return set()
 
 
@@ -205,9 +208,12 @@ def _context_part(size: RequestSize, trigger: int | None, limit: int | None, new
     target = trigger if trigger is not None and trigger > 0 else limit
     part = f"ctx {'' if size.reported else '~'}{_format_tokens(size.tokens)}"
     if target is not None and target > 0:
-        part += f"/{_format_tokens(target)} {round(size.tokens * 100 / target)}%"
-    if new_tier is not None and limit is not None and limit != trigger:
-        part += f" (lim {_format_tokens(limit)})"
+        # The persisted percentage identifies the crossing's tier. Rounding could turn 79.9% into 80%.
+        pct = size.tokens * 100 // target if new_tier is not None else round(size.tokens * 100 / target)
+        part += f"/{_format_tokens(target)} {pct}%"
+    if new_tier is not None:
+        marker = f"lim {_format_tokens(limit)}" if limit is not None else ("80%+" if new_tier == "high" else "50%+")
+        part += f" ({marker})"
     return part
 
 
@@ -269,24 +275,3 @@ def _spend_part(telemetry: ContextMeterTelemetry) -> str:
         return f"{sub_label} sub" if sub_label else ""
     own = _format_usd(telemetry.cost_usd) + ("+" if telemetry.cost_partial else "")
     return f"{own} (+{sub_label} sub)" if sub_label else own
-
-
-def _threshold_hint(tier: _Tier, hint: CompactContextHint) -> str:
-    threshold = _TIER_LABEL[tier] + " "
-    if hint == "none":
-        return threshold + (
-            "approaching auto-compaction."
-            if tier == "half"
-            else "wrap up or narrow remaining work before auto-compaction."
-        )
-    action = (
-        "call compact_context(focus=...)"
-        if hint == "tool"
-        else 'run `mindroom-agent tools call compact_context.compact_context \'{"focus":"..."}\'`'
-    )
-    advice = (
-        "at a natural boundary if older detail is unneeded."
-        if tier == "half"
-        else "soon or wrap up before auto-compaction."
-    )
-    return threshold + action + " " + advice

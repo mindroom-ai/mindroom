@@ -77,7 +77,6 @@ if TYPE_CHECKING:
     from mindroom.agent_loop.tools import RefusedCall, ToolBatch
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.history.context_gauge import CompactContextHint
     from mindroom.history.turn_recorder import TurnRecorder
     from mindroom.history.types import (
         CompactionLifecycle,
@@ -141,12 +140,6 @@ def offered_tool_output_version(spec: AgentSpec) -> int:
     )
 
 
-def _compact_context_hint(spec: AgentSpec) -> CompactContextHint:
-    # The build indexes eager and deferred functions before the wire removes the deferred definitions.
-    function = spec.model_functions.get("compact_context")
-    return "tool" if function is not None and function.registered_toolkit == "compact_context" else "none"
-
-
 def agent_loop_hooks(
     build: AgentBuild,
     turn: HookTurn,
@@ -166,14 +159,6 @@ def agent_loop_hooks(
     MEMORY.md copy (``turn.memory_copy``) restarts the idle time before the conversation loads the file again.
     """
     jobs = build.tool_jobs
-    if build.surface.mode == "minimal":
-        hint: CompactContextHint = (
-            "cli"
-            if build.surface.worker_sandbox is None and "compact_context" in build.surface.toolkit_names
-            else "none"
-        )
-    else:
-        hint = _compact_context_hint(build.spec)
     agent_name = build.spec.id
     hooks = _loop_hooks(
         turn,
@@ -181,7 +166,6 @@ def agent_loop_hooks(
         scope=HistoryScope(kind="agent", scope_id=agent_name),
         history_settings=build.history_settings,
         deferred_tools=build.request_template.deferred_tools,
-        compact_context_hint=hint,
         # PreparedAgentToolCatalog counts Bash and inner CLI calls, unlike record.counted_tool_calls.
         show_tool_limit=build.surface.mode != "minimal",
         tool_middleware=agent_tool_middleware(build),
@@ -232,7 +216,6 @@ def leader_loop_hooks(built: BuiltTeam, turn: HookTurn) -> LoopHooks:
         scope=HistoryScope(kind="team", scope_id=built.spec.leader.id),
         history_settings=built.history_settings,
         deferred_tools=DeferredTools(),
-        compact_context_hint=_compact_context_hint(built.spec.leader),
         tool_middleware=built.leader_middleware,
         tool_hook_registry=built.tool_hook_registry,
         # Hook filters name the configured team, not the channel-specific routing identity.
@@ -269,7 +252,6 @@ def _loop_hooks(
     scope: HistoryScope,
     history_settings: ResolvedHistorySettings,
     deferred_tools: DeferredTools,
-    compact_context_hint: CompactContextHint = "none",
     show_tool_limit: bool = True,
     tool_middleware: tuple[ToolMiddleware, ...],
     participation: ParticipationGate | None,
@@ -344,7 +326,6 @@ def _loop_hooks(
             allow_tool_output_pruning=turn.allow_tool_output_pruning,
             pruned_tool_output_version=turn.pruned_tool_output_version,
             on_handoff_folded=clear_turn_start_job_notes,
-            compact_context_hint=compact_context_hint,
             show_tool_limit=show_tool_limit,
         ),
     )
