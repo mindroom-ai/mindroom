@@ -959,6 +959,7 @@ async def test_agent_rejoins_persisted_invited_rooms_on_startup(
         pytest.param(HttpError(404, "M_NOT_FOUND"), "retained", False, id="retained"),
         pytest.param(HttpError(403, "M_FORBIDDEN"), "unrelated-pending", False, id="other-pending-invite"),
         pytest.param(HttpError(403, "M_FORBIDDEN"), "unrelated-invited", False, id="other-client-invite"),
+        pytest.param(HttpError(403, "M_FORBIDDEN"), "unrelated-disallowed", True, id="other-disallowed-invite"),
         pytest.param(HttpError(403, "M_FORBIDDEN"), "pending", False, id="pending-invite"),
         pytest.param(HttpError(403, "M_FORBIDDEN"), "invited", False, id="new-client-invite"),
         pytest.param(HttpError(404, "M_NOT_FOUND"), "joined", False, id="new-client-join"),
@@ -976,13 +977,15 @@ async def test_startup_prunes_only_unreachable_invited_rooms(
     client.rooms = {}
     bot.client = client
     room_id, other_room, sender = "!saved:localhost", "!pending:localhost", "@alice:localhost"
+    config.agents[_INVITEE].accept_invites = [sender]
     remember_invited_room(_invited_rooms_path(config, _INVITEE), room_id)
     lifecycle = bot._room_lifecycle
     lifecycle._welcomed_room_ids.add(room_id)
     if protection == "unrelated-pending":
         await lifecycle._record_pending_room_invite(other_room, sender)
-    elif protection == "unrelated-invited":
-        client.invited_rooms[other_room] = _current_invite(other_room, sender)
+    elif protection in {"unrelated-invited", "unrelated-disallowed"}:
+        inviter = sender if protection == "unrelated-invited" else "@stranger:localhost"
+        client.invited_rooms[other_room] = _current_invite(other_room, inviter)
 
     async def join(**_kwargs: object) -> bool:
         if protection == "pending":
