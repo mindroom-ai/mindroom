@@ -58,6 +58,7 @@ from mindroom.tool_jobs.control import (
     job_owns_execution,
     pending_human_messages_context,
 )
+from mindroom.tool_jobs.execution import offered_definitions
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
 from mindroom.tool_jobs.resources import execution_resources
 from mindroom.tool_jobs.runtime import BackgroundOutcome, JobSpec, register_background_runtime
@@ -1668,11 +1669,20 @@ async def test_only_a_build_whose_subagent_calls_become_jobs_offers_background_w
             delegation_depth=depth,
             agent_mode=agent_mode,
         )
+        definition = offered_function(build, "run_subagent").definition()
+        # The minimal CLI describes the raw function; standard replies project the model's tool schema.
+        if agent_mode == "standard":
+            assert build.tool_jobs is not None
+            async with execution_resources():
+                with tool_runtime_context(_delegate_runtime_context(config, paths, execution_identity=owner)):
+                    [definition] = offered_definitions(build.tool_jobs, (definition,))
+        assert ("background_after" in definition.parameters["properties"]) == offered
+        assert ("Waits inline;" not in (definition.description or "")) == offered
+
         # A minimal agent's CLI describes each function with its toolkit's guidance.
         [guidance] = [toolkit.guidance for toolkit in build.spec.toolkits if toolkit.name == "delegate"]
-        offered_wait = "background_after" in (offered_function(build, "run_subagent").description or "")
         instructed = config.get_prompt("DELEGATE_BACKGROUND_JOB_INSTRUCTIONS") in (guidance or "")
-        assert (offered_wait, instructed) == (offered, offered)
+        assert instructed == offered
     finally:
         await runtime.shutdown()
 

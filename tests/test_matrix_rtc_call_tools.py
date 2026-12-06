@@ -64,13 +64,14 @@ from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.session_storage.store import ConversationStore
 from mindroom.shell.background_scope import ShellBackgroundScope
 from mindroom.thread_models import set_thread_model_override
-from mindroom.tool_jobs.execution import agent_tool_middleware
+from mindroom.tool_jobs.execution import agent_tool_middleware, offered_definitions
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
+from mindroom.tool_jobs.resources import execution_resources
 from mindroom.tool_jobs.runtime import register_background_runtime
 from mindroom.tool_system import plugins as plugins_module
 from mindroom.tool_system.authoring import passthrough_tool
 from mindroom.tool_system.call_record import recording_tool_calls
-from mindroom.tool_system.context_scope import get_tool_runtime_context
+from mindroom.tool_system.context_scope import get_tool_runtime_context, tool_runtime_context
 from mindroom.tool_system.events import ToolTraceEntry
 from mindroom.tool_system.invocation import ToolCall, ToolCallContext, run_tool_call
 from mindroom.tool_system.plugins import config_plugins
@@ -503,6 +504,11 @@ async def test_a_call_s_agent_is_not_offered_background_subagent_waits(tmp_path:
     try:
         context = _runtime_context(config=config, runtime_paths=runtime_paths, target=_room_target())
         chat_build = _chat_build(config, runtime_paths, context)
+        chat_fn = _functions(chat_build)["run_subagent"]
+        assert chat_build.tool_jobs is not None
+        async with execution_resources():
+            with tool_runtime_context(context):
+                [chat_definition] = offered_definitions(chat_build.tool_jobs, (chat_fn.definition(),))
         if realtime:
             tooling = await build_call_tools(
                 agent_name=AGENT,
@@ -513,23 +519,27 @@ async def test_a_call_s_agent_is_not_offered_background_subagent_waits(tmp_path:
                 requester_id=REQUESTER,
                 authorize_operation=_authorized_call_operation,
             )
-            [description] = [
-                tool.info.raw_schema["description"]
-                for tool in tooling.tools
-                if tool.info.raw_schema["name"] == "run_subagent"
+            [call_schema] = [
+                tool.info.raw_schema for tool in tooling.tools if tool.info.raw_schema["name"] == "run_subagent"
             ]
+            call_properties = call_schema["parameters"]["properties"]
+            description = call_schema["description"]
             instructions = tooling.instructions
         else:
             call_build = _cached_call_build(config, runtime_paths, context)
-            description = _functions(call_build)["run_subagent"].description
+            call_fn = _functions(call_build)["run_subagent"]
+            call_properties = call_fn.parameters["properties"]
+            description = call_fn.description
             instructions = _call_instructions(call_build)
     finally:
         await runtime.shutdown()
 
     background_instructions = config.get_prompt("DELEGATE_BACKGROUND_JOB_INSTRUCTIONS")
-    assert "background_after" in (_functions(chat_build)["run_subagent"].description or "")
+    assert "background_after" in chat_definition.parameters["properties"]
+    assert "Waits inline;" not in (chat_definition.description or "")
     assert background_instructions in system_text(prompt_for_turn(chat_build))
-    assert "background_after" not in (description or "")
+    assert "background_after" not in call_properties
+    assert "Waits inline;" in (description or "")
     assert background_instructions not in instructions
 
 
