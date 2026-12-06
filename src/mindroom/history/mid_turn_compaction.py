@@ -158,11 +158,12 @@ class _MidTurnCompaction:
             sizer=self._sizer,
         )
 
-    def resolve_live(self) -> tuple[Config, HistoryPreparationInputs, _Policy | None]:
-        """Keep the helper's model and policy together for one request, resolving again only on reload."""
+    def resolve_live(self) -> tuple[HistoryPreparationInputs, _Policy | None]:
+        """Return the current history inputs and optional fold policy, recomputing them only on reload."""
         config = live_runtime_config() or self.config
-        if config is self._live[0]:
-            return self._live
+        cached_config, inputs, policy = self._live
+        if config is cached_config:
+            return inputs, policy
 
         if config is self.config:
             inputs = self.initial_inputs
@@ -192,7 +193,7 @@ class _MidTurnCompaction:
             )
             policy = self._policy_for(inputs, config) if has_summary_window else None
         self._live = config, inputs, policy
-        return self._live
+        return inputs, policy
 
     def _meter_telemetry(self, state: LoopState) -> ContextMeterTelemetry:
         record, identity = state.record, self.model.identity
@@ -468,7 +469,7 @@ async def _maybe_emit_meter_without_full_size(
 
 
 async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> None:
-    _, inputs, policy = compaction.resolve_live()
+    inputs, policy = compaction.resolve_live()
     messages = state.messages
     live_request = state.request()
     scope_fold = compaction.scope_fold

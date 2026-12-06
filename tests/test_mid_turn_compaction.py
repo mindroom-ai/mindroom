@@ -3146,9 +3146,7 @@ async def test_context_gauge_is_append_only_and_rearms_after_a_fold(
         return tool_call("calculate", call_id, action="add", a=1, b=2)
 
     def notices(request: ModelRequest) -> list[Message]:
-        return [
-            m for m in request.messages if m.meta.runtime_event == "notice" and 'key="context_budget"' in str(m.content)
-        ]
+        return [message for message in request.messages if is_context_gauge_message(message)]
 
     first_turn = calls(calc("one"))
     first_answer = first_turn[-1]

@@ -141,10 +141,10 @@ def offered_tool_output_version(spec: AgentSpec) -> int:
     )
 
 
-def _offers_compact_context(spec: AgentSpec) -> bool:
+def _compact_context_hint(spec: AgentSpec) -> CompactContextHint:
     # The build indexes eager and deferred functions before the wire removes the deferred definitions.
     function = spec.model_functions.get("compact_context")
-    return function is not None and function.registered_toolkit == "compact_context"
+    return "tool" if function is not None and function.registered_toolkit == "compact_context" else "none"
 
 
 def agent_loop_hooks(
@@ -166,12 +166,14 @@ def agent_loop_hooks(
     MEMORY.md copy (``turn.memory_copy``) restarts the idle time before the conversation loads the file again.
     """
     jobs = build.tool_jobs
-    hint: CompactContextHint = "none"
     if build.surface.mode == "minimal":
-        if build.surface.worker_sandbox is None and "compact_context" in build.surface.toolkit_names:
-            hint = "cli"
-    elif _offers_compact_context(build.spec):
-        hint = "tool"
+        hint: CompactContextHint = (
+            "cli"
+            if build.surface.worker_sandbox is None and "compact_context" in build.surface.toolkit_names
+            else "none"
+        )
+    else:
+        hint = _compact_context_hint(build.spec)
     agent_name = build.spec.id
     hooks = _loop_hooks(
         turn,
@@ -228,7 +230,7 @@ def leader_loop_hooks(built: BuiltTeam, turn: HookTurn) -> LoopHooks:
         scope=HistoryScope(kind="team", scope_id=built.spec.leader.id),
         history_settings=built.history_settings,
         deferred_tools=DeferredTools(),
-        compact_context_hint="tool" if _offers_compact_context(built.spec.leader) else "none",
+        compact_context_hint=_compact_context_hint(built.spec.leader),
         tool_middleware=built.leader_middleware,
         tool_hook_registry=built.tool_hook_registry,
         # Hook filters name the configured team, not the channel-specific routing identity.

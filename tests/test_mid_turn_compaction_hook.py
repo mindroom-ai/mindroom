@@ -25,7 +25,7 @@ from mindroom.history.summary_message import is_compaction_summary
 from mindroom.history.types import HistoryScope, ResolvedReplayPlan
 from mindroom.hooks.enrichment import runtime_enrichment_message
 from mindroom.llm.errors import ModelSafeguardRefusal
-from mindroom.llm.messages import Message, is_context_gauge_message
+from mindroom.llm.messages import CONTEXT_GAUGE_KEY, Message, is_context_gauge_message
 from mindroom.llm.provider import DeferredTools, ModelRequest, NativeCompactionReplay, TurnCompleted
 from mindroom.llm.runs import RunRecord, TeamRunRecord
 from mindroom.llm.usage import MessageMetrics, ProviderCall, RunMetrics, TokenCounts
@@ -485,10 +485,10 @@ def test_mid_turn_reload_preserves_unknown_reply_window(tmp_path: Path) -> None:
     reloaded.models["summary"].context_window = 16_000
 
     with live_config_context(lambda: reloaded):
-        live_config, inputs, policy = compaction.resolve_live()
+        inputs, policy = compaction.resolve_live()
 
     assert policy is not None
-    assert live_config is policy.config is reloaded
+    assert policy.config is reloaded
     plan = inputs.execution_plan
     assert plan.active_context_window is None
     assert plan.replay_window_tokens == 32_000
@@ -548,7 +548,7 @@ async def test_gauge_rearms_only_when_a_responses_checkpoint_replaces_the_old_no
         native_compaction=second.native_compaction,
         strip_encrypted=second.strip_encrypted_replay,
     )
-    [active] = [message for message in replay.history if 'key="context_budget"' in message.get_content_string()]
+    [active] = [message for message in replay.history if is_context_gauge_message(message)]
     assert (active.id != old.id) == (checkpoint == "active")
 
 
@@ -559,7 +559,7 @@ def test_omitted_gauge_suppresses_a_new_notice_only_after_the_active_native_chec
     notice_after: bool,
 ) -> None:
     """Loaded messages only count after the checkpoint the request actually replays."""
-    old = runtime_enrichment_message(key="context_budget", text="Prior gauge", event="notice")
+    old = runtime_enrichment_message(key=CONTEXT_GAUGE_KEY, text="Prior gauge", event="notice")
     checkpoint = Message(role="assistant", content="Checkpoint answer")
     record_native_checkpoint(checkpoint, [{"type": "compaction", "encrypted_content": "state"}], _NATIVE)
     stored = [checkpoint, old] if notice_after else [old, checkpoint]

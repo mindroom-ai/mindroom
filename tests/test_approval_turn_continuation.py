@@ -54,7 +54,7 @@ from mindroom.hooks.types import EnrichmentItem
 from mindroom.llm.errors import QUOTA_EXHAUSTED, ProviderError, ProviderUnavailable
 from mindroom.llm.events import RunFinished, ToolCompleted, ToolStarted
 from mindroom.llm.message_meta import EMPTY_META, MessageMeta
-from mindroom.llm.messages import Message, is_continuation_notice, system_text
+from mindroom.llm.messages import Message, is_context_gauge_message, is_continuation_notice, system_text
 from mindroom.llm.provider import TextDelta, ToolCallReady
 from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, ToolExecution, provider_calls_from_dicts
 from mindroom.llm.usage import MessageMetrics, RunMetrics, TokenCounts
@@ -1532,7 +1532,7 @@ async def test_cold_approval_rebuild_restores_the_goal_tool_and_loop(
         assert GOAL_CONTINUATION_NOTICE_TEXT in notice.get_content_string()
     assert fourth.messages[: len(third.messages)] == third.messages
     assert "step 4" in fourth.messages[-1].get_content_string()
-    assert 'key="context_budget"' in fourth.messages[-1].get_content_string()
+    assert is_context_gauge_message(fourth.messages[-1])
     run = store.get_run(paused.run_id)
     assert run is not None
     assert restore_owner_run(run) == replace(owner, fulfilled=True)

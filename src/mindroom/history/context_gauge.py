@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Literal
 from mindroom.history.replay import scope_visible_runs
 from mindroom.history.summary_message import is_compaction_summary, is_scope_summary
 from mindroom.hooks.enrichment import runtime_enrichment_message
-from mindroom.llm.messages import is_context_gauge_message, is_media_follow_up
+from mindroom.llm.messages import CONTEXT_GAUGE_KEY, is_context_gauge_message, is_media_follow_up
 from mindroom.llm.prompt_cache import PromptCacheStatus
 from mindroom.native_compaction import checkpoint_items, native_replay
 from mindroom.token_counting.counts import count
@@ -22,17 +22,17 @@ if TYPE_CHECKING:
     from mindroom.session_storage.types import ConversationSession
 
 __all__ = [
-    "PERIODIC_ANSWER_INTERVAL",
     "CompactContextHint",
     "ContextMeterTelemetry",
     "context_gauge",
     "should_emit_periodic_meter",
 ]
 
-_GAUGE_KEY = "context_budget"
-PERIODIC_ANSWER_INTERVAL = 3
 CompactContextHint = Literal["none", "tool", "cli"]
 _Tier = Literal["half", "high"]
+_PERIODIC_ANSWER_INTERVAL = 3
+_METER_PREFIX = "[meter] "
+_TIER_LABEL: dict[_Tier, str] = {"half": "Threshold 50%:", "high": "Threshold 80%:"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,7 +49,6 @@ class ContextMeterTelemetry:
     subagents_usd: float | None = None
     subagents_partial: bool = False
     compact_context_hint: CompactContextHint = "none"
-    staged_input: bool = False
 
 
 def context_gauge(
@@ -61,42 +60,35 @@ def context_gauge(
     fold_trigger: int | None,
     limit: int | None,
     session: ConversationSession | None,
-    telemetry: ContextMeterTelemetry | Callable[[], ContextMeterTelemetry] | None = None,
+    telemetry: Callable[[], ContextMeterTelemetry] = ContextMeterTelemetry,
     staged_input: bool = False,
 ) -> Message | None:
     """Return an append-only notice on a new threshold or after three more answers, if it fits."""
-    if isinstance(telemetry, ContextMeterTelemetry):
-        staged_input |= telemetry.staged_input
     if not _can_append(request, model, staged_input=staged_input):
         return None
     answers, seen, boundary = _meter_history(request, model)
     tier = _threshold(request_size, warn_trigger)
-    if tier is not None and tier not in seen:
-        seen.update(_stored_tiers(session, boundary))
-    new_tier = tier if tier not in seen else None
-    if new_tier is None and answers < PERIODIC_ANSWER_INTERVAL:
+    new_tier = tier if tier is not None and tier not in seen and tier not in _stored_tiers(session, boundary) else None
+    if new_tier is None and answers < _PERIODIC_ANSWER_INTERVAL:
         return None
     ceiling = _append_ceiling(request, model, fold_trigger if fold_trigger is not None else limit)
     if ceiling is not None and request_size.tokens >= ceiling:
         return None
-    if telemetry is None or isinstance(telemetry, ContextMeterTelemetry):
-        snapshot = telemetry or ContextMeterTelemetry()
-    else:
-        snapshot = telemetry()
-    if snapshot.staged_input or (new_tier is None and snapshot.step == 1):
+    snapshot = telemetry()
+    if new_tier is None and snapshot.step == 1:
         return None
 
     parts = (
         _context_part(request_size, warn_trigger, limit, new_tier),
-        _cache_part(request_size),
+        _cache_part(request, request_size),
         _step_part(snapshot),
         _elapsed_part(snapshot.elapsed_seconds),
         _spend_part(snapshot),
     )
-    text = "[meter] " + " | ".join(filter(None, parts))
+    text = _METER_PREFIX + " | ".join(filter(None, parts))
     if new_tier is not None:
         text += "\n" + _threshold_hint(new_tier, snapshot.compact_context_hint)
-    notice = runtime_enrichment_message(key=_GAUGE_KEY, text=text, event="notice")
+    notice = runtime_enrichment_message(key=CONTEXT_GAUGE_KEY, text=text, event="notice")
     if (
         ceiling is not None
         and request_size.tokens + count(model.token_counter, notice.get_content_string(), upper_bound=True) > ceiling
@@ -121,7 +113,7 @@ def should_emit_periodic_meter(request: ModelRequest, model: ModelProvider, *, s
     """Check whether a request merits even anchor-only sizing when thresholds are disabled."""
     return (
         _can_append(request, model, staged_input=staged_input)
-        and _meter_history(request, model)[0] >= PERIODIC_ANSWER_INTERVAL
+        and _meter_history(request, model)[0] >= _PERIODIC_ANSWER_INTERVAL
     )
 
 
@@ -177,9 +169,14 @@ def _stored_tiers(session: ConversationSession | None, boundary: Message | None)
 
 
 def _notice_tiers(text: str) -> set[_Tier]:
-    if "Threshold 80%:" in text or "Context reached the " in text:
+    # LEGACY_COMPAT: Context-budget notices written before the meter prefix and threshold labels.
+    # Legacy format: prose notices without the meter prefix; the at-trigger warning starts with ``"Context reached the "``.
+    # Last legacy release: v2026.12.100.
+    # Handling: an at-trigger notice covers both tiers; any other notice without the prefix covers the half tier.
+    # Coverage: tests/test_context_gauge.py::test_threshold_tiers_are_deduplicated_even_behind_a_newer_periodic_meter
+    if _TIER_LABEL["high"] in text or "Context reached the " in text:
         return {"half", "high"}
-    if "Threshold 50%:" in text or "Context reached half " in text or "[meter] " not in text:
+    if _TIER_LABEL["half"] in text or _METER_PREFIX not in text:
         return {"half"}
     return set()
 
@@ -212,7 +209,7 @@ def _context_part(size: RequestSize, trigger: int | None, limit: int | None, new
     return part
 
 
-def _cache_part(size: RequestSize) -> str:
+def _cache_part(request: ModelRequest, size: RequestSize) -> str:
     cache = size.cache
     if cache.reason == "no_history":
         return ""
@@ -223,6 +220,8 @@ def _cache_part(size: RequestSize) -> str:
         and anchor is not None
         and anchor.tokens > 0
         and (anchor.cache_read_tokens is not None or anchor.cache_write_tokens is not None)
+        and size.anchor_index is not None
+        and not any(message.role == "assistant" for message in request.messages[size.anchor_index + 1 :])
     ):
         part += f" {round(anchor.cache_read_input_tokens * 100 / anchor.tokens)}%"
     if not cache.is_warm or (policy := cache.policy) is None:
@@ -271,7 +270,7 @@ def _spend_part(telemetry: ContextMeterTelemetry) -> str:
 
 
 def _threshold_hint(tier: _Tier, hint: CompactContextHint) -> str:
-    threshold = "Threshold 50%: " if tier == "half" else "Threshold 80%: "
+    threshold = _TIER_LABEL[tier] + " "
     if hint == "none":
         return threshold + (
             "approaching auto-compaction."

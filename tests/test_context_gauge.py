@@ -12,11 +12,11 @@ from mindroom.history.context_gauge import ContextMeterTelemetry, context_gauge,
 from mindroom.history.request_size import RequestSize
 from mindroom.history.summary_message import compaction_summary_message
 from mindroom.hooks.enrichment import runtime_enrichment_message
-from mindroom.llm.messages import MEDIA_FOLLOW_UP_TEXT, Message
+from mindroom.llm.messages import CONTEXT_GAUGE_KEY, MEDIA_FOLLOW_UP_TEXT, Message
 from mindroom.llm.prompt_cache import ELASTIC_PROMPT_CACHE, PromptCachePolicy, PromptCacheState, PromptCacheStatus
 from mindroom.llm.provider import Capabilities, ModelRequest, NativeCompactionReplay
 from mindroom.model_usage import ContextTokens
-from tests.fakes.scripted_model import ScriptedModel
+from tests.fakes.scripted_model import ScriptedModel, usage
 from tests.history_helpers import record_native_checkpoint
 
 if TYPE_CHECKING:
@@ -33,7 +33,7 @@ _PERIODIC = (_ANSWER, _ANSWER, _ANSWER, _USER)
 
 
 def _old(text: str) -> Message:
-    return runtime_enrichment_message(key="context_budget", text=text, event="notice")
+    return runtime_enrichment_message(key=CONTEXT_GAUGE_KEY, text=text, event="notice")
 
 
 def _meter(
@@ -42,7 +42,8 @@ def _meter(
     warn: int | None = None,
     limit: int | None = 48_000,
     fold: int | None = None,
-    telemetry: ContextMeterTelemetry | Callable[[], ContextMeterTelemetry] = _TELEMETRY,
+    snapshot: ContextMeterTelemetry = _TELEMETRY,
+    telemetry: Callable[[], ContextMeterTelemetry] | None = None,
     staged_input: bool = False,
     model: ScriptedModel = _MODEL,
     native: NativeCompactionReplay | None = None,
@@ -55,7 +56,7 @@ def _meter(
         fold_trigger=fold,
         limit=limit,
         session=None,
-        telemetry=telemetry,
+        telemetry=telemetry or (lambda: snapshot),
         staged_input=staged_input,
     )
 
@@ -71,6 +72,7 @@ def test_reported_context_cache_and_usage_share_one_compact_line() -> None:
     size = RequestSize(
         4200,
         reported=True,
+        anchor_index=0,
         anchor_context=ContextTokens(4000, 3800),
         cache=PromptCacheState(status=PromptCacheStatus.WARM, reason="warm", policy=PromptCachePolicy.fixed(300)),
     )
@@ -86,7 +88,7 @@ def test_reported_context_cache_and_usage_share_one_compact_line() -> None:
         subagents_partial=True,
         compact_context_hint="tool",
     )
-    assert _lines(_meter(_USER, size=size, warn=8000, telemetry=telemetry)) == [
+    assert _lines(_meter(_ANSWER, _USER, size=size, warn=8000, snapshot=telemetry)) == [
         "[meter] ctx 4.2k/8k 52% (lim 48k) | cache warm 95% 5m | step 4/9, 3/8 tools | 1.2m | $0.03+ (+$0.006+ sub)",
         "Threshold 50%: call compact_context(focus=...) at a natural boundary if older detail is unneeded.",
     ]
@@ -118,7 +120,7 @@ def test_periodic_context_time_and_spend_omit_absent_segments(
         subagents_partial=cost is None,
     )
     size = RequestSize(tokens, reported=False)
-    notice = _meter(*_PERIODIC, size=size, warn=0, limit=target, fold=200_000, telemetry=telemetry)
+    notice = _meter(*_PERIODIC, size=size, warn=0, limit=target, fold=200_000, snapshot=telemetry)
     assert _lines(notice) == [f"[meter] {expected}"]
 
 
@@ -160,10 +162,23 @@ def test_cache_uses_only_the_latest_request_and_never_claims_a_hit_when_cold(
 ) -> None:
     prior = _old("[meter] cache warm 95% 5m | step 4")
     messages = (prior, *_PERIODIC)
-    size = RequestSize(1000, reported=True, cache=state, anchor_context=anchor)
+    size = RequestSize(1000, reported=True, cache=state, anchor_index=len(messages) - 2, anchor_context=anchor)
     parts = ["ctx 1k", *([expected] if expected else []), "step 7"]
     telemetry = ContextMeterTelemetry(step=7)
-    assert _lines(_meter(*messages, size=size, limit=None, telemetry=telemetry)) == ["[meter] " + " | ".join(parts)]
+    assert _lines(_meter(*messages, size=size, limit=None, snapshot=telemetry)) == ["[meter] " + " | ".join(parts)]
+
+
+def test_cache_omits_the_hit_rate_when_a_newer_answer_lacks_usage() -> None:
+    size = RequestSize(
+        1000,
+        reported=True,
+        anchor_index=0,
+        anchor_context=ContextTokens(1000, 950),
+        cache=PromptCacheState(status=PromptCacheStatus.WARM, reason="warm", policy=PromptCachePolicy.fixed(300)),
+    )
+    anchored_answer = replace(_ANSWER, metrics=usage(1000, 1, cache_read_tokens=950))
+    notice = _meter(anchored_answer, *_PERIODIC[1:], size=size, limit=None)
+    assert _lines(notice) == ["[meter] ctx 1k | cache warm 5m | step 4"]
 
 
 @pytest.mark.parametrize(
@@ -203,7 +218,7 @@ def test_threshold_tiers_are_deduplicated_even_behind_a_newer_periodic_meter(
 )
 def test_a_new_threshold_can_emit_on_step_one_with_the_surface_hint(hint: CompactContextHint, expected: str) -> None:
     telemetry = ContextMeterTelemetry(compact_context_hint=hint)
-    notice = _meter(_USER, size=RequestSize(800, False), warn=1000, telemetry=telemetry)
+    notice = _meter(_USER, size=RequestSize(800, False), warn=1000, snapshot=telemetry)
     assert _lines(notice)[1] == f"Threshold 80%: {expected}"
 
 
@@ -217,14 +232,14 @@ def test_periodic_cadence_counts_live_answers_and_restarts_after_any_meter(*, th
             *messages,
             size=RequestSize(500 if step == 2 and threshold_at_two else 499, False),
             warn=1000,
-            telemetry=ContextMeterTelemetry(step=step),
+            snapshot=ContextMeterTelemetry(step=step),
         )
         if notice is not None:
             emitted.append(step)
             messages.append(notice)
         messages.append(_ANSWER)
     assert emitted == ([2, 5, 8] if threshold_at_two else [4, 7, 10])
-    assert _meter(*_PERIODIC, telemetry=ContextMeterTelemetry()) is None
+    assert _meter(*_PERIODIC, snapshot=ContextMeterTelemetry()) is None
 
 
 @pytest.mark.parametrize("boundary", ["summary", "checkpoint"])
@@ -263,7 +278,7 @@ def test_append_guards_block_threshold_and_periodic_meters(tail: str) -> None:
             model=model,
             size=RequestSize(800, True),
             warn=1000,
-            telemetry=ContextMeterTelemetry(step=4, staged_input=staged),
+            staged_input=staged,
         )
         is None
     )
