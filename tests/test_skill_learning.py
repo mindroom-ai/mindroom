@@ -1363,20 +1363,27 @@ def test_archival_skips_unreadable_user_skills(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_mismatched_adopted_skill_can_be_read_but_requires_a_valid_name_to_edit(
+@pytest.mark.parametrize(
+    ("directory", "name"),
+    [("foo", "bar"), ("deploy_check", "deploy_check"), ("transcribe", "Transcribe")],
+)
+async def test_adopted_skills_can_be_patched_and_edited_without_changing_identity(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    directory: str,
+    name: str,
 ) -> None:
-    """Discovery accepts the authored name, but writes require an Agent Skills directory-matching name."""
+    """Published identity, not the directory or the new-skill name rule, governs edits."""
     config, paths = _learner(tmp_path)
     root = _skills_root(config, paths)
-    adopted = LEARNED.replace("name: deploy-checks", "name: Deploy Checklist")
-    _write_skill(root, "my-deploy", adopted)
+    adopted = LEARNED.replace("name: deploy-checks", f"name: {name}")
+    skill_file = _write_skill(root, directory, adopted)
     _seed(config, paths, _tool_turn("r1"))
-    patch_step = {"action": "patch", "name": "Deploy Checklist", "old_string": "1. Run the smoke test."}
+    old_step = "1. Run the smoke test."
+    new_step = f"{old_step}\n2. Check the logs."
     model = _model(
-        ("skill", {"name": "Deploy Checklist"}),
-        ("skill_manage", {**patch_step, "new_string": "1. Run the smoke test.\n2. Check the logs."}),
+        ("skill", {"name": name}),
+        ("skill_manage", {"action": "patch", "name": name, "old_string": old_step, "new_string": new_step}),
     )
     progress = ReviewProgress()
     install_model_providers(monkeypatch, {"default": model})
@@ -1391,8 +1398,19 @@ async def test_mismatched_adopted_skill_can_be_read_but_requires_a_valid_name_to
             captured=None,
             progress=progress,
         )
-    assert progress.changes == {}
-    assert (root / "my-deploy/SKILL.md").read_text() == adopted
+    assert progress.changes == {name: "updated"}
+    patched = adopted.replace(old_step, new_step)
+    assert skill_file.read_text() == patched
+
+    edited = patched + "\n3. Verify the live service.\n"
+    result = await manage_skill_in_chat(config, paths, "mind", root, SkillChange("edit", name, content=edited))
+    assert json.loads(result)["success"]
+    assert skill_file.read_text() == edited
+
+    renamed = edited.replace(f"name: {name}", "name: replacement-name")
+    result = await manage_skill_in_chat(config, paths, "mind", root, SkillChange("edit", name, content=renamed))
+    assert f"Frontmatter name must be exactly {name!r}" in json.loads(result)["error"]
+    assert skill_file.read_text() == edited
 
 
 @pytest.mark.asyncio
@@ -2823,6 +2841,22 @@ async def test_skill_manage_rejects_instruction_case_aliases_on_every_filesystem
     )
     assert json.loads(wrote)["success"]
     assert json.loads(await tools.skill("deploy-checks"))["files"] == ["notes/skill.md"]
+
+
+@pytest.mark.asyncio
+async def test_configured_skill_read_errors_are_refusals(tmp_path: Path) -> None:
+    """The reviewer cannot mistake a failed configured-skill read for a successful payload with an owner."""
+    config, paths = _learner(tmp_path)
+    config.agents["mind"].skills = ["mindroom-docs"]
+    root = _skills_root(config, paths)
+    catalog = load_skill_catalog(config, paths, "mind", root)
+    tools = SkillTools(root, dict(catalog.entries), catalog.reserved_names, configured=catalog.skills)
+    instructions = json.loads(await tools.skill("mindroom-docs"))
+    assert instructions["owner"] == "configured"
+    failed = json.loads(await tools.skill("mindroom-docs", "missing.md"))
+    assert failed["success"] is False
+    assert "Cannot read skill file" in failed["error"]
+    assert "owner" not in failed
 
 
 @pytest.mark.asyncio

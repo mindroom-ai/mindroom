@@ -573,8 +573,13 @@ def _frontmatter_yaml(content: str, match: re.Match[str]) -> str:
     return "\n" * content.count("\n", 0, match.start(1)) + match.group(1)
 
 
-def parse_skill_markdown(content: str, *, require_frontmatter: bool = True) -> tuple[dict[str, Any], str]:
-    """Split ``SKILL.md`` into instructions and an alias-free YAML mapping, optionally absent."""
+def parse_skill_markdown(
+    content: str,
+    *,
+    require_frontmatter: bool = True,
+    operator_owned: bool = False,
+) -> tuple[dict[str, Any], str]:
+    """Split ``SKILL.md`` into instructions and YAML; aliases are only allowed for operator-owned skills."""
     match = _match_skill_frontmatter(content)
     if match is None:
         if not require_frontmatter:
@@ -583,7 +588,7 @@ def parse_skill_markdown(content: str, *, require_frontmatter: bool = True) -> t
         raise SkillMarkdownError(msg)
     preamble = _frontmatter_yaml(content, match)
     try:
-        frontmatter = yaml_io.safe_load_without_aliases(preamble)
+        frontmatter = yaml_io.safe_load(preamble) if operator_owned else yaml_io.safe_load_without_aliases(preamble)
     except Exception as exc:
         msg = f"Failed to parse skill frontmatter: {exc}"
         raise SkillMarkdownError(msg) from exc

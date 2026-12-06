@@ -225,7 +225,7 @@ Move a directory back to `skills/<skill>/` to restore it.
 Archiving a skill forgets its ownership record, and a deleted skill's record is forgotten at the next review, so a skill restored or recreated after that starts a new inactivity period.
 A restored learned skill still carries `learned: true` and stays learner-owned; add `pinned: true` to keep the learner from editing or archiving it.
 Loading a workspace skill or one of its files through the skill tools counts as a use, also for agents without skill learning.
-In minimal mode, only reads through the skill tool count as uses; reading the already-loaded `skill:<name>` context document does not.
+In minimal mode, reading `mindroom-agent context read skill:<name>` also counts as a use; listing skills does not.
 Archival is logged rather than announced, because other conversations may share the workspace.
 
 With `notify: true`, a review that changed skills posts an `m.notice` in the conversation naming those skills, such as ``💾 Skill review: created `deploy-checks` ``.

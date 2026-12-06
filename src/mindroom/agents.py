@@ -1564,7 +1564,12 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
         )
         if peer_adapted.functions:
             entries.append(_ToolkitEntry(adapted=peer_adapted, toolkit=peer_tools))
-    skills = load_skills(workspace_in_worker) if load_skills is not None else None
+    # Skill paths are for running scripts in Bash, not for whichever tool receives attachments.
+    shell_in_worker = ("shell" in resolved_tool_configs or "shell" in deferred_configs) and agent_tools.runs_in_worker(
+        "shell",
+        placement,
+    )
+    skills = load_skills(shell_in_worker) if load_skills is not None else None
     built = [
         *entries,
         *_generated_entries(

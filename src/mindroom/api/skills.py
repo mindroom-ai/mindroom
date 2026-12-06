@@ -10,7 +10,8 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 
 from mindroom.api import config_lifecycle
-from mindroom.constants import safe_replace
+from mindroom.atomic_file import atomic_write_bytes_at, existing_file_mode
+from mindroom.path_confinement import open_directory_within_root
 from mindroom.skill_learning.library import SkillEditError, validate_installed_skill_update, validate_skill_content
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.skills import (
@@ -133,10 +134,14 @@ async def update_skill(skill_name: str, payload: SkillUpdateRequest, request: Re
         validate_installed_skill_update(listing.name, payload.content, folder_name=listing.path.parent.name)
     except SkillEditError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    tmp_path = listing.path.with_suffix(listing.path.suffix + ".tmp")
     try:
-        tmp_path.write_text(payload.content, encoding="utf-8")
-        safe_replace(tmp_path, listing.path)
+        with open_directory_within_root(listing.path.parent.resolve()) as directory_fd:
+            atomic_write_bytes_at(
+                directory_fd,
+                SKILL_FILENAME,
+                payload.content.encode("utf-8"),
+                file_mode=existing_file_mode(directory_fd, SKILL_FILENAME),
+            )
     except OSError as exc:
         raise HTTPException(status_code=500, detail="Failed to update skill") from exc
 

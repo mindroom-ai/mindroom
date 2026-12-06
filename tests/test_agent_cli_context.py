@@ -45,12 +45,14 @@ def _minimal_build(
     *,
     tools: tuple[str, ...] = ("shell",),
     skills: tuple[str, ...] = (),
+    worker_tools: list[str] | None = None,
 ) -> AgentBuild:
     runtime.config.agents["helper"] = AgentConfig(
         display_name="Helper",
         role="Keep the build machine healthy.",
         instructions=["Check the disk before cleaning."],
         tools=list(tools),
+        worker_tools=worker_tools,
         skills=list(skills),
         memory_backend="file",
     )
@@ -144,22 +146,29 @@ def test_the_knowledge_document_lists_each_base_the_agent_s_search_reaches(tmp_p
     assert documents["knowledge"] == "handbook: The team handbook.\nrunbooks: Operations runbooks."
 
 
+def _build_with_skill_placement(runtime: ToolRuntimeContext, placement: str) -> AgentBuild:
+    """Offer local Bash with a worker-routed filesystem in the mixed case."""
+    process_env = {"MINDROOM_SANDBOX_EXECUTION_MODE": "all" if placement == "worker" else "local"}
+    if placement == "mixed":
+        process_env["MINDROOM_SANDBOX_PROXY_URL"] = "http://runner.invalid"
+    runtime = replace(runtime, runtime_paths=replace(runtime.runtime_paths, process_env=process_env))
+    return _minimal_build(
+        runtime,
+        tools=("shell", "filesystem") if placement == "mixed" else ("shell",),
+        skills=("tdd",),
+        worker_tools=["filesystem"] if placement == "mixed" else None,
+    )
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("worker_isolated", [False, True], ids=["local", "worker"])
+@pytest.mark.parametrize("placement", ["local", "worker", "mixed"])
 async def test_live_context_reads_workspace_and_operator_skills(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    worker_isolated: bool,
+    placement: str,
 ) -> None:
     """The CLI lists without opening skills, reads current files, and exposes only paths usable by Bash."""
     runtime = _runtime_context(tmp_path)
-    runtime = replace(
-        runtime,
-        runtime_paths=replace(
-            runtime.runtime_paths,
-            process_env={"MINDROOM_SANDBOX_EXECUTION_MODE": "all" if worker_isolated else "local"},
-        ),
-    )
     workspace = agent_workspace_root_path(runtime.runtime_paths.storage_root, "helper")
     review = workspace / "skills/code-review"
     tdd = tmp_path / "primary-only-skills/tdd"
@@ -167,7 +176,8 @@ async def test_live_context_reads_workspace_and_operator_skills(
         folder.mkdir(parents=True)
         (folder / "SKILL.md").write_text(content)
     monkeypatch.setattr(skills_module, "default_skill_roots", lambda _roots: [tdd])
-    build = _minimal_build(runtime, skills=("tdd",))
+    build = _build_with_skill_placement(runtime, placement)
+    worker_isolated = placement == "worker"
     assert build.surface.output_file_policy is not None
     assert not build.surface.output_file_policy.tools_use_workdir
     turn = minimal_turn(build, session_preamble="", transient_memory="", system_enrichment=(), transient_enrichment=())
@@ -218,7 +228,14 @@ async def test_live_context_reads_workspace_and_operator_skills(
         assert str(tdd) not in operator_doc["text"]
     else:
         assert operator_doc["text"].startswith(f"tdd\nDirectory: {tdd.as_posix()}\nFiles: 'templates/unit.txt'")
-    hint = next(line for line in review_doc["text"].splitlines() if line.startswith("Read with `"))
+    _assert_skill_file_hint(review_doc["text"])
+    toolkit = build.surface.skill_toolkit
+    assert toolkit is not None
+    assert json.loads(toolkit.skill("tdd")).get("directory") == (None if worker_isolated else tdd.as_posix())
+
+
+def _assert_skill_file_hint(document: str) -> None:
+    hint = next(line for line in document.splitlines() if line.startswith("Read with `"))
     argv = shlex.split(hint.removeprefix("Read with `").removesuffix("`."))
     assert argv[:-1] == ["mindroom-agent", "tools", "call", "agent.skill", "--json"]
     assert json.loads(argv[-1]) == {"name": "code-review", "path": "<file>"}

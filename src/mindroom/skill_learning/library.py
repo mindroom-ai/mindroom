@@ -126,10 +126,10 @@ def _validate_skill_name(name: str) -> None:
         raise SkillEditError(msg)
 
 
-def _parsed_markdown(content: str, *, require_frontmatter: bool = True) -> tuple[dict[str, Any], str]:
-    """Return an edited SKILL.md's frontmatter and body, refusing what skill loading could not read."""
+def _parsed_markdown(content: str, *, operator_owned: bool = False) -> tuple[dict[str, Any], str]:
+    """Return an edited SKILL.md's frontmatter and body or a refusal suitable for the caller."""
     try:
-        return parse_skill_markdown(content, require_frontmatter=require_frontmatter)
+        return parse_skill_markdown(content, require_frontmatter=not operator_owned, operator_owned=operator_owned)
     except SkillMarkdownError as exc:
         msg = f"SKILL.md frontmatter is not a valid YAML mapping: {exc}"
         raise SkillEditError(msg) from exc
@@ -148,7 +148,7 @@ def _validate_markdown_write_safety(content: str) -> None:
 def validate_installed_skill_update(name: str, content: str, *, folder_name: str) -> None:
     """Allow plain Markdown and frontmatter fallbacks while preserving the installed skill's identity."""
     _validate_markdown_write_safety(content)
-    frontmatter, _ = _parsed_markdown(content, require_frontmatter=False)
+    frontmatter, _ = _parsed_markdown(content, operator_owned=True)
     if skill_frontmatter_name(frontmatter, folder_name=folder_name) != name:
         msg = f"The skill's name must stay {name!r}."
         raise SkillEditError(msg)
@@ -157,11 +157,16 @@ def validate_installed_skill_update(name: str, content: str, *, folder_name: str
 def validate_skill_content(name: str, content: str, *, new: bool = False, learner: bool = False) -> None:
     """Require a writable SKILL.md: a valid directory-matching name, description and no literal credentials."""
     _validate_skill_name(name)
+    _validate_workspace_markdown(name, content, new=new, learner=learner)
+
+
+def _validate_workspace_markdown(name: str, content: str, *, new: bool, learner: bool) -> None:
+    """Validate the workspace format without imposing new-skill naming rules on adopted identities."""
     _validate_markdown_write_safety(content)
     frontmatter, body = _parsed_markdown(content)
     description = frontmatter.get("description")
     frontmatter_name = frontmatter.get("name")
-    if frontmatter_name != name:
+    if not isinstance(frontmatter_name, str) or (frontmatter_name if new else frontmatter_name.strip()) != name:
         msg = f"Frontmatter name must be exactly {name!r}."
         raise SkillEditError(msg)
     if parse_skill_metadata(frontmatter.get("metadata"), path=name) is None:
@@ -245,13 +250,12 @@ def _read_skill_file(skill_fd: int, name: str, relative_path: str, usage: SkillU
     except SkillMarkdownError:
         # A pin in frontmatter that cannot be parsed must still hold, so such a skill is never the learner's.
         return SkillFile(content=content, digest=content_digest(content), learned=False, name=name)
-    skill_name = frontmatter.get("name")
     return SkillFile(
         content=content,
         digest=content_digest(content),
         learned=_learner_owns(frontmatter, usage, path=name),
         # An edit keeps the name the skill loads under, which may differ from its directory for an adopted skill.
-        name=skill_name.strip() if isinstance(skill_name, str) and skill_name.strip() else name,
+        name=skill_frontmatter_name(frontmatter, folder_name=name) or name,
     )
 
 
@@ -325,12 +329,13 @@ def write_skill_file(
     """Replace or add one file of a skill whose current version the write is based on."""
     relative_path = normalize_skill_path(relative_path)
     directory, _, filename = relative_path.rpartition("/")
-    if relative_path == SKILL_FILENAME:
-        validate_skill_content(name, content, learner=learner)
-    else:
+    if relative_path != SKILL_FILENAME:
         _validate_content(relative_path, content)
     with _open_skills_root(skills_root) as root_fd, open_directory_within_root(root_fd, name) as skill_fd:
         current = _require_writable(root_fd, skill_fd, name, relative_path, expected_digest, learner=learner)
+        if relative_path == SKILL_FILENAME:
+            assert current is not None  # _require_writable already read SKILL.md.
+            _validate_workspace_markdown(current.name, content, new=False, learner=learner)
         if current is not None and current.content == content:
             # Like Hermes, an unchanged file is refused, so it never reads as an update or resets the skill's age.
             msg = f"No change was made because the new {relative_path} is identical to the current one."

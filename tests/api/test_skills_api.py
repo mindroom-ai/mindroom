@@ -118,8 +118,10 @@ def test_update_skill(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Update skill content when editable."""
+    """Update the skill atomically without overwriting a similarly named supporting file."""
     skill_file = _write_skill(tmp_path)
+    support_file = skill_file.with_name("SKILL.md.tmp")
+    support_file.write_bytes(b"Supporting data\x00")
     _use_skill_root(monkeypatch, tmp_path)
 
     updated_content = "---\nname: test-skill\ndescription: Test skill\n---\n\n# Updated"
@@ -127,6 +129,8 @@ def test_update_skill(
     assert response.status_code == 200
     assert response.json()["success"] is True
     assert skill_file.read_text(encoding="utf-8") == updated_content
+    assert support_file.read_bytes() == b"Supporting data\x00"
+    assert sorted(skill_file.parent.iterdir()) == [skill_file, support_file]
 
 
 @pytest.mark.parametrize(
@@ -165,6 +169,30 @@ def test_can_edit_installed_skills_with_discovery_fallbacks(
     assert test_client.put(url, json={"content": edited}).status_code == 200
     assert skill_file.read_text(encoding="utf-8") == edited
     assert test_client.get(url).json() == {**skill, "content": edited}
+
+
+def test_can_edit_an_installed_skill_with_yaml_aliases(
+    test_client: TestClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An installed skill may reuse its name or description through a YAML alias."""
+    skill_file = _write_skill(tmp_path)
+    original = "---\nlabel: &summary Verify a deploy\nname: test-skill\ndescription: *summary\n---\n# Checklist\n"
+    skill_file.write_text(original, encoding="utf-8")
+    _use_skill_root(monkeypatch, tmp_path)
+    url = "/api/skills/test-skill"
+    response = test_client.get(url)
+    assert response.status_code == 200
+    before = response.json()
+    assert before["can_edit"] is True
+    assert before["description"] == "Verify a deploy"
+    assert before["content"] == original
+
+    edited = original + "\nCheck the rollout status.\n"
+    assert test_client.put(url, json={"content": edited}).status_code == 200
+    assert skill_file.read_text(encoding="utf-8") == edited
+    assert test_client.get(url).json() == {**before, "content": edited}
 
 
 def test_update_skill_preserves_the_installed_identity_in_a_differently_named_directory(

@@ -215,6 +215,8 @@ class SkillTools:
             assert self.configured is not None
             result = await asyncio.to_thread(self.configured.skill, entry.name, relative_path)
             payload = json.loads(result) if isinstance(result, str) else result
+            if isinstance(error := payload.get("error"), str):
+                raise SkillEditError(error)
             return {**payload, "owner": entry.owner}
         loaded = await asyncio.to_thread(read_skill_file, self.skills_root, entry.directory, relative_path)
         if loaded is None:
