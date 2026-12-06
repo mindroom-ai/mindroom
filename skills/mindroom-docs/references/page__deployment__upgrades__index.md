@@ -9,6 +9,11 @@ Always back up configuration and persistent storage before replacing the running
 MindRoom migrates storage automatically when it starts. There is no migration command to run and nothing to click.
 When a future release declares a higher supported upgrade floor, it will direct older deployments to the designated bridge release. Start MindRoom once on that bridge release and let startup finish before upgrading further. Follow the same hop when restoring a backup from before the floor.
 
+Startup adopts eligible local attachments, Slack watches, Git checkouts, and Docker worker records without requiring those features to run.
+Legacy knowledge indexes, including private knowledge and file-memory indexes, are queued for conversion at startup and can finish in the background.
+Let these conversions finish before upgrading beyond the bridge.
+If agents share a workspace and startup reports unresolved legacy cursors, keep the pre-upgrade backup and investigate before advancing past the bridge; startup leaves those cursors unchanged rather than guessing which agent's history they track.
+
 The bridge moves legacy Spotify tokens out of the `spotify` credential document and into the OAuth database, leaving tool settings in place. If you roll back to a release that reads tokens from that document, the Spotify connection will need to be re-established there unless you restore its pre-bridge credentials backup.
 
 ## Upgrading to the top-level `judgments` registry

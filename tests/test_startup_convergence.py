@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import sqlite3
@@ -13,7 +14,9 @@ from unittest.mock import patch
 import pytest
 from structlog.testing import capture_logs
 
+from mindroom.attachments.storage import load_attachment
 from mindroom.config.agent import AgentConfig
+from mindroom.config.knowledge import KnowledgeBaseConfig, KnowledgeGitConfig
 from mindroom.config.knowledge_graph import KnowledgeGraphConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
@@ -24,6 +27,7 @@ from mindroom.event_journal import turn_rows
 from mindroom.event_journal.legacy_ledger import import_all_legacy_ledger_files
 from mindroom.external_triggers.store import external_trigger_replay_store
 from mindroom.history.session_runs import matrix_turns
+from mindroom.knowledge.indexing_config import knowledge_git_dir
 from mindroom.knowledge_graph.episodes import RUN_DONE
 from mindroom.knowledge_graph.ingestion import migrate_legacy_knowledge_graph_ingestion_state
 from mindroom.knowledge_graph.scope import graph_scope
@@ -35,14 +39,19 @@ from mindroom.memory.auto_flush import migrate_legacy_auto_flush_state
 from mindroom.oauth.spotify import migrate_legacy_spotify_credentials
 from mindroom.orchestration.storage_preparation import prepare_runtime_storage
 from mindroom.orchestrator import _MultiAgentOrchestrator, main
+from mindroom.reactive_triggers.store import ReactiveTriggerStore, reactive_trigger_db_path
+from mindroom.runtime_env_policy import SESSION_STORAGE_PATH_ENV
 from mindroom.session_storage.agent_storage import (
     agent_session_database_path,
     create_agent_state_storage,
     create_session_storage,
+    prepare_configured_conversation_storage,
 )
 from mindroom.session_storage.schema import LOG_VERSION, layout_version, quote_identifier
+from mindroom.session_storage.store import connect_by_name
 from mindroom.session_storage.types import ConversationSession
-from mindroom.tool_system.worker_routing import agent_state_root_path
+from mindroom.slack.legacy_watch_migration import migrate_startup_slack_watches
+from mindroom.tool_system.worker_routing import agent_state_root_path, worker_dir_name, worker_root_path
 from tests.conftest import seed_session
 
 if TYPE_CHECKING:
@@ -75,7 +84,19 @@ async def test_fresh_storage_migrations_do_not_initialize_stores(tmp_path: Path)
     assert migrate_legacy_sync_continuity_files(root) == 0
     assert await migrate_legacy_auto_flush_state(paths, Config()) == 0
     assert await migrate_legacy_knowledge_graph_ingestion_state(paths, Config()) == 0
+    await prepare_configured_conversation_storage(paths, Config())
+    await migrate_startup_slack_watches(paths, Config())
+    assert not reactive_trigger_db_path(paths.control_state_root).exists()
     assert not root.exists()
+
+
+async def test_startup_database_connection_does_not_create_a_missing_file(tmp_path: Path) -> None:
+    """A candidate may disappear after discovery, but the startup connection cannot recreate it."""
+    database = tmp_path / "sessions" / "agent_a.db"
+    database.parent.mkdir()
+    with pytest.raises(sqlite3.OperationalError, match="unable to open database file"):
+        connect_by_name(database, create=False)
+    assert not database.exists()
 
 
 async def test_startup_skips_unreadable_graph_ingestion_directory(
@@ -249,7 +270,7 @@ async def test_post_config_migrations_run_before_the_runtime_is_created(tmp_path
         credentials.save_credentials("spotify", {"access_token": "legacy", "default_market": "GB"})
     assert not (root / "agents").exists()
 
-    class StartupReachedRuntimeError(Exception):
+    class StartupReachedRuntimeErrorError(Exception):
         pass
 
     def inspect_state(**_kwargs: object) -> None:
@@ -260,12 +281,12 @@ async def test_post_config_migrations_run_before_the_runtime_is_created(tmp_path
         for credentials in (manager, manager.for_primary_runtime_agent_scope("off_")):
             assert credentials.load_credentials("spotify") == {"default_market": "GB"}
             assert credentials.get_credentials_path("spotify_oauth").with_suffix(".sqlite3").is_file()
-        raise StartupReachedRuntimeError
+        raise StartupReachedRuntimeErrorError
 
     with (
         patch("mindroom.orchestrator.load_startup_config", return_value=config),
         patch("mindroom.orchestrator._MultiAgentOrchestrator", side_effect=inspect_state),
-        pytest.raises(StartupReachedRuntimeError),
+        pytest.raises(StartupReachedRuntimeErrorError),
     ):
         await main(log_level="INFO", runtime_paths=paths, api=False)
 
@@ -473,6 +494,7 @@ async def test_progress_keeps_history_markers_when_configured_agent_scopes_colli
     flush_payload = json.loads(flush.read_bytes())
     graph_payload = json.loads(graph.read_bytes())
     flush_payload["scopes"]["agents/off"]["independent"] = {"marker": [], "recheck_at": 1}
+    graph_payload["sessions"]["history"]["markers"]["tool_results"] = [10, "unrelated", RUN_DONE]
     graph_payload["sessions"]["independent"] = {"markers": {"conversation": [7, RUN_DONE]}, "recheck_at": 1}
     _write(flush, flush_payload)
     _write(graph, graph_payload)
@@ -482,10 +504,8 @@ async def test_progress_keeps_history_markers_when_configured_agent_scopes_colli
         assert await migrate_legacy_knowledge_graph_ingestion_state(paths, config) == 1
 
     warnings = [log for log in logs if log["log_level"] == "warning"]
-    assert [(log["event"], log.get("scope", log.get("graph"))) for log in warnings] == [
-        ("Memory auto-flush migration found an ambiguous scope", "agents/off"),
-        ("Knowledge graph migration found an ambiguous scope", graph.stem),
-    ]
+    assert [log["scope"] for log in warnings] == ["agents/off", graph.stem]
+    assert all(log["unresolved_count"] == 1 and log["reasons"] == {"multiple session owners": 1} for log in warnings)
     flush_entries = json.loads(flush.read_bytes())["scopes"]["agents/off"]
     graph_entries = json.loads(graph.read_bytes())["sessions"]
     assert flush_entries["history"] == flush_payload["scopes"]["agents/off"]["history"]
@@ -494,6 +514,150 @@ async def test_progress_keeps_history_markers_when_configured_agent_scopes_colli
     assert graph_entries["independent"]["markers"] == {"conversation": [7, RUN_DONE]}
     assert "recheck_at" not in flush_entries["independent"]
     assert "recheck_at" not in graph_entries["independent"]
+
+
+@pytest.mark.parametrize("separate_session_root", [False, True])
+async def test_bridge_boot_resolves_unique_cursors_in_a_symlinked_workspace(
+    tmp_path: Path,
+    separate_session_root: bool,
+) -> None:
+    """The post-config sweep upgrades non-directory-named DBs, including a disabled agent's, before probing."""
+    session_root = tmp_path / "session-data"
+    paths = resolve_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        storage_path=tmp_path / "data",
+        process_env={SESSION_STORAGE_PATH_ENV: str(session_root)} if separate_session_root else {},
+    )
+    config = Config(
+        agents={
+            "agent_a": AgentConfig(display_name="Agent A", memory_backend="file", knowledge_graph=True),
+            "alias_agent": AgentConfig(display_name="Alias Agent", memory_backend="none", knowledge_graph=False),
+        },
+        models={"test": ModelConfig(provider="openai", id="test-model")},
+        knowledge_graph=KnowledgeGraphConfig(model="test"),
+    )
+    assert config.knowledge_graph_agents() == ["agent_a"]
+    workspace = paths.storage_root / "agents" / "agent_a"
+    workspace.mkdir(parents=True)
+    workspace.with_name("alias_agent").symlink_to(workspace, target_is_directory=True)
+    active = create_session_storage("agent_a", config, paths, None)
+    alias = create_session_storage("alias_agent", config, paths, None)
+    assert active.path.parent == alias.path.parent
+    assert alias.path.parent.parent == (session_root / "agents" / "agent_a" if separate_session_root else workspace)
+    _seed_turns(active, "session_a", "run_a", "later_a")
+    _seed_turns(alias, "session_b", "run_b", "later_b", "new_b")
+    _seed_turns(alias, "wrong_time", "run_wrong_time")
+    with alias.transaction(write=True) as db:
+        db.execute(f"UPDATE {quote_identifier(alias.names.log_meta)} SET version = 6")  # noqa: S608
+    flush, graph = _legacy_progress_files(
+        paths,
+        config,
+        "agent_a",
+        session_a="run_a",
+        session_b="run_b",
+        absent="not-stored",
+    )
+    assert graph.stem == graph_scope("alias_agent", config, paths, None).graph_name
+    flush_entries = json.loads(flush.read_bytes())["scopes"]["agents/agent_a"]
+    graph_entries = json.loads(graph.read_bytes())["sessions"]
+    flush_entries["wrong_time"] = {"marker": [11, "run_wrong_time"]}
+    graph_entries["wrong_time"] = {"markers": {"conversation": [11, "run_wrong_time", RUN_DONE]}}
+    graph_entries["session_b"]["markers"]["tool_results"] = [20, "later_b", RUN_DONE]
+    graph_entries["session_a"]["markers"]["tool_results"] = []
+    _write(flush, {"scopes": {"agents/agent_a": flush_entries}})
+    _write(graph, {"sessions": graph_entries})
+
+    class ReachedRuntimeError(Exception):
+        pass
+
+    def inspect_state(**_kwargs: object) -> None:
+        with alias.transaction(write=False) as db:
+            assert layout_version(db, alias.names) == LOG_VERSION
+        current_flush = json.loads(flush.read_bytes())["scopes"]["agents/agent_a"]
+        current_graph = json.loads(graph.read_bytes())["sessions"]
+        for session, owner in (("session_a", active), ("session_b", alias)):
+            turns = matrix_turns(owner, session)
+            assert current_flush[session]["seq"] == turns[0].seq
+            assert current_graph[session]["markers"]["conversation"] == [turns[0].seq, RUN_DONE]
+        assert current_graph["session_b"]["markers"]["tool_results"] == [
+            matrix_turns(alias, "session_b")[1].seq,
+            RUN_DONE,
+        ]
+        for session in ("absent", "wrong_time"):
+            assert current_flush[session] == flush_entries[session]
+            assert current_graph[session] == graph_entries[session]
+        raise ReachedRuntimeError
+
+    with (
+        patch("mindroom.orchestrator.load_startup_config", return_value=config),
+        patch("mindroom.orchestrator._MultiAgentOrchestrator", side_effect=inspect_state),
+        patch("mindroom.memory.legacy_auto_flush.matrix_turns", wraps=matrix_turns) as flush_turns,
+        patch("mindroom.knowledge_graph.legacy_ingestion.matrix_turns", wraps=matrix_turns) as graph_turns,
+        pytest.raises(ReachedRuntimeError),
+    ):
+        await main(log_level="INFO", runtime_paths=paths, api=False)
+
+    for loaded in (flush_turns, graph_turns):
+        assert [(call.args[0].path, call.args[1]) for call in loaded.call_args_list] == [
+            (active.path, "session_a"),
+            (alias.path, "session_b"),
+        ]
+
+
+@pytest.mark.parametrize("sibling", ["missing", "unprepared", "corrupt", "linked", "nonregular", "unconfigured"])
+async def test_shared_cursor_search_requires_every_candidate_to_open(
+    tmp_path: Path,
+    sibling: str,
+) -> None:
+    """Only a genuinely absent DB counts as a clean candidate; a failed probe never implies unique ownership."""
+    paths = _paths(tmp_path)
+    config = Config(agents={name: AgentConfig(display_name=name) for name in ("agent_a", "agent_a_")})
+    active = create_session_storage("agent_a", config, paths, None)
+    candidate = agent_session_database_path("agent_a_", config, paths, None)
+    assert candidate.parent == active.path.parent
+    _seed_turns(active, "history", "covered")
+    _seed_turns(active, "mixed_logs", "mixed_first")
+    flush, graph = _legacy_progress_files(paths, config, "agent_a", history="covered")
+    flush_legacy = json.loads(flush.read_bytes())["scopes"]["agents/agent_a"]["history"]
+    graph_legacy = json.loads(graph.read_bytes())["sessions"]["history"]
+    graph_entries = {
+        "history": graph_legacy,
+        "mixed_logs": {
+            "markers": {"conversation": [10, "mixed_first", RUN_DONE], "tool_results": [10, "other", RUN_DONE]},
+        },
+        "empty": {"recheck_at": 1},
+    }
+    _write(graph, {"sessions": graph_entries})
+    if sibling == "unprepared":
+        candidate.touch()
+    elif sibling == "corrupt":
+        candidate.write_bytes(b"not SQLite")
+    elif sibling == "linked":
+        candidate.symlink_to(tmp_path / "not-present.db")
+    elif sibling == "nonregular":
+        candidate.mkdir()
+    elif sibling == "unconfigured":
+        candidate.with_name("removed_agent.db").touch()
+
+    with capture_logs() as logs:
+        assert await migrate_legacy_auto_flush_state(paths, config) == int(sibling == "missing")
+        assert await migrate_legacy_knowledge_graph_ingestion_state(paths, config) == 1 + int(sibling == "missing")
+
+    current_graph = json.loads(graph.read_bytes())["sessions"]
+    assert "recheck_at" not in current_graph["empty"]
+    assert current_graph["mixed_logs"] == graph_entries["mixed_logs"]
+    current_flush = json.loads(flush.read_bytes())["scopes"]["agents/agent_a"]
+    if sibling == "missing":
+        assert "marker" not in current_flush["history"]
+        assert not candidate.exists()
+    else:
+        assert current_flush["history"] == flush_legacy
+        assert current_graph["history"] == graph_legacy
+        summaries = [log for log in logs if log["event"] == "Shared legacy cursors left unresolved"]
+        assert [log["reasons"] for log in summaries] == [
+            {"incomplete candidate set": 1},
+            {"incomplete candidate set": 2},
+        ]
 
 
 async def test_progress_does_not_guess_the_owner_when_a_removed_agents_database_remains(tmp_path: Path) -> None:
@@ -567,3 +731,116 @@ async def test_journal_bind_imports_removed_and_disabled_agents_before_bots_star
         assert await import_all_legacy_ledger_files(journal, storage_path=root) == 0
     finally:
         await runtime.stop()
+
+
+async def test_startup_adopts_attachments_without_loading_current_records(tmp_path: Path) -> None:
+    """Reuse the lazy loader's verified copy and deletion rules; current and linked records are not loaded."""
+    paths = _paths(tmp_path)
+    root = paths.storage_root
+    source = tmp_path / "source.md"
+    source.write_bytes(b"Attachment content")
+    attachments = root / "attachments"
+    legacy = {
+        "kind": "file",
+        "local_path": str(source),
+        "content_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+    }
+    good = _write(attachments / "good.json", legacy)
+    bad = _write(attachments / "bad.json", {**legacy, "content_sha256": "wrong"})
+    current = _write(attachments / "current.json", {**legacy, "local_path": str(root / "incoming_media" / "current")})
+    broken = attachments / "broken.json"
+    broken.write_text("{", encoding="utf-8")
+    outside = _write(tmp_path / "outside.json", legacy)
+    (attachments / "linked.json").symlink_to(outside)
+
+    with patch("mindroom.attachments.storage.load_attachment", wraps=load_attachment) as load:
+        await prepare_runtime_storage(paths)
+    assert {call.args[1] for call in load.call_args_list} == {"good", "bad", "broken"}
+    retained = Path(json.loads(good.read_bytes())["local_path"])
+    assert retained.parent == root / "incoming_media"
+    assert retained.read_bytes() == source.read_bytes()
+    assert not bad.exists()
+    assert broken.read_bytes() == b"{"
+    assert json.loads(outside.read_bytes()) == legacy
+    mtimes = [path.stat().st_mtime_ns for path in (good, current, outside)]
+    await prepare_runtime_storage(paths)
+    assert [path.stat().st_mtime_ns for path in (good, current, outside)] == mtimes
+
+
+async def test_startup_converts_docker_worker_disk_records_without_a_daemon(tmp_path: Path) -> None:
+    """Adopt verified keys only, keeping the mounted file inert and an existing control record authoritative."""
+    paths = _paths(tmp_path)
+    root = paths.storage_root
+    worker_a = "v1:default:unscoped:agent_a"
+    worker_b = "v1:default:unscoped:agent_b"
+    worker_c = "v1:default:unscoped:agent_c"
+    control = root / "workers" / ".mindroom-worker-control"
+    mounted = {"worker_key": worker_a, "status": "running", "worker_id": "untrusted"}
+    legacy = _write(worker_root_path(root, worker_a) / "metadata" / "worker.json", mounted)
+    _write(worker_root_path(root, worker_b) / "metadata" / "worker.json", mounted)
+    _write(worker_root_path(root, worker_c) / "metadata" / "worker.json", {"worker_key": worker_c, "status": "failed"})
+    current = {"worker_key": worker_c, "status": "idle", "startup_count": 7}
+    old_control = _write(control / worker_dir_name(worker_c) / "metadata" / "worker.json", {**current, "host_port": 9})
+    adopted = control / worker_dir_name(worker_a) / "metadata" / "worker.json"
+
+    with patch("mindroom.workers.backends.docker._load_docker_client_and_errors", side_effect=AssertionError):
+        await prepare_runtime_storage(paths)
+        fresh = json.loads(adopted.read_bytes())
+        assert (fresh["worker_key"], fresh["status"], fresh["startup_count"]) == (worker_a, "idle", 0)
+        assert fresh["worker_id"] == fresh["container_name"] != "untrusted"
+        assert json.loads(legacy.read_bytes()) == mounted
+        assert json.loads(old_control.read_bytes()) == current
+        assert not (control / worker_dir_name(worker_b)).exists()
+        mtimes = [path.stat().st_mtime_ns for path in (adopted, old_control)]
+        await prepare_runtime_storage(paths)
+        assert [path.stat().st_mtime_ns for path in (adopted, old_control)] == mtimes
+
+
+async def test_post_config_adopts_local_git_and_slack_without_starting_their_services(tmp_path: Path) -> None:
+    """Network setup is neither needed nor attempted to resume Git adoption or commit Slack watches."""
+    paths = _paths(tmp_path)
+    assert paths.control_state_root is not None
+    worktree = tmp_path / "checkout"
+    worktree.mkdir()
+    git_dir = knowledge_git_dir(paths.storage_root, worktree)
+    staging = git_dir.with_name(git_dir.name + ".adopting")
+    staging.mkdir(parents=True)
+    (staging / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (worktree / "doc.md").write_text("Keep the checkout", encoding="utf-8")
+    config = Config(
+        knowledge_bases={
+            "docs": KnowledgeBaseConfig(
+                path=str(worktree),
+                git=KnowledgeGitConfig(repo_url="https://example.org/unreachable.git"),
+            ),
+        },
+    )
+    watch = {
+        "room_id": "!room:example.org",
+        "owner_id": "@owner:example.org",
+        "agent_name": "agent_a",
+        "team_id": "T01234567",
+        "slack_user_id": "U01234567",
+        "mentions": True,
+    }
+    watches = _write(paths.control_state_root / "slack" / "watches.json", {"watches": {"example": watch}})
+
+    class ReachedRuntimeError(Exception):
+        pass
+
+    def inspect_state(**_kwargs: object) -> None:
+        assert (git_dir / "HEAD").read_text(encoding="utf-8") == "ref: refs/heads/main\n"
+        assert not staging.exists()
+        assert (worktree / "doc.md").read_text(encoding="utf-8") == "Keep the checkout"
+        assert not watches.exists()
+        assert json.loads(watches.with_name("watches.json.migrated").read_bytes()) == {"watches": {"example": watch}}
+        assert ReactiveTriggerStore(paths).get_trigger("slack_watch_example") is not None
+        raise ReachedRuntimeError
+
+    with (
+        patch("mindroom.orchestrator.load_startup_config", return_value=config),
+        patch("mindroom.orchestrator._MultiAgentOrchestrator", side_effect=inspect_state),
+        patch("mindroom.knowledge.git_source.GitKnowledgeSource._run_git", side_effect=AssertionError),
+        pytest.raises(ReachedRuntimeError),
+    ):
+        await main(log_level="INFO", runtime_paths=paths, api=False)

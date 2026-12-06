@@ -5,13 +5,22 @@ from __future__ import annotations
 import shutil
 import uuid
 from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
+from mindroom.knowledge.file_memory_knowledge import resolve_agent_file_memory_knowledge
 from mindroom.knowledge.index_metadata import load_publication
-from mindroom.knowledge.registry import published_index_storage_path, resolve_published_index_key
+from mindroom.knowledge.registry import (
+    configured_knowledge_instances,
+    published_index_storage_path,
+    refresh_target_for_published_index_key,
+    resolve_published_index_key,
+)
 from mindroom.knowledge.vector_store import StoredRow
 from mindroom.logging_config import get_logger
+from mindroom.requester_identity import agent_instances
 from mindroom.tool_system.dependencies import ensure_optional_deps, optional_dependency_environment
+from mindroom.tool_system.worker_routing import build_requester_execution_identity
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping, Sequence
@@ -20,9 +29,12 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.knowledge.indexing_config import IndexingSettings
+    from mindroom.knowledge.registry import KnowledgeRefreshTarget
+    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 __all__ = [
     "chroma_era_publication",
+    "chroma_era_refreshes",
     "chroma_era_shared_base_ids",
     "legacy_chroma_rows",
     "legacy_chroma_store_exists",
@@ -35,8 +47,8 @@ logger = get_logger(__name__)
 # LEGACY_COMPAT: Knowledge publications made by the Chroma-backed store.
 # Legacy format: Published indexing settings without vector_store; the base's vectors are in its Chroma database.
 # Last legacy release: v2026.10.568; replacement: v2026.10.569 stores semantic indexes in owned SQLite files.
-# Handling: Such a publication stays reusable, its rows copied out of Chroma, and at startup every configured shared base
-# that still has one gets that copy scheduled, smallest first, so conversion starts at boot instead of on first use.
+# Handling: Such a publication stays reusable, its rows copied out of Chroma. Startup schedules copies for configured
+# shared, verified private, and file-memory bases, smallest first, so conversion does not have to wait for first use.
 # Coverage: tests/test_knowledge_collection_cleanup.py::test_a_chroma_era_index_is_copied_without_embedding_again,
 # tests/test_knowledge_manager.py::test_source_watcher_sync_converts_chroma_era_bases_once.
 def chroma_era_publication(settings: IndexingSettings) -> bool:
@@ -44,22 +56,80 @@ def chroma_era_publication(settings: IndexingSettings) -> bool:
     return settings.mode == "semantic" and not settings.vector_store
 
 
+@dataclass(frozen=True, slots=True)
+class ChromaEraRefresh:
+    """The exact binding and overlay a legacy publication needs to be refreshed with."""
+
+    target: KnowledgeRefreshTarget
+    config: Config
+    execution_identity: ToolExecutionIdentity | None
+    indexed_count: int
+
+
+def _published_chroma_refreshes(
+    candidates: Iterator[tuple[str, Config, ToolExecutionIdentity | None]],
+    runtime_paths: RuntimePaths,
+) -> list[ChromaEraRefresh]:
+    found: dict[KnowledgeRefreshTarget, ChromaEraRefresh] = {}
+    for base_id, config, identity in candidates:
+        try:
+            key = resolve_published_index_key(
+                base_id,
+                config=config,
+                runtime_paths=runtime_paths,
+                execution_identity=identity,
+            )
+            target = refresh_target_for_published_index_key(key)
+            if target not in found:
+                publication = load_publication(published_index_storage_path(key))
+                if publication is not None and chroma_era_publication(publication.settings):
+                    found[target] = ChromaEraRefresh(target, config, identity, publication.indexed_count)
+        except (OSError, ValueError, RuntimeError) as exc:
+            logger.warning("Could not inspect a legacy knowledge publication", base_id=base_id, error=str(exc))
+    return sorted(found.values(), key=lambda refresh: (refresh.indexed_count, refresh.target.base_id))
+
+
 def chroma_era_shared_base_ids(config: Config, runtime_paths: RuntimePaths) -> list[str]:
     """Return the configured shared semantic bases still published from Chroma, smallest first."""
-    found: list[tuple[int, str]] = []
-    for base_id in config.knowledge_bases:
-        if config.get_knowledge_base_config(base_id).mode != "semantic":
-            continue
-        if config.get_private_knowledge_base_agent(base_id) is not None:
-            continue
+    candidates = (
+        (base_id, config, None)
+        for base_id, base in config.knowledge_bases.items()
+        if base.mode == "semantic" and config.get_private_knowledge_base_agent(base_id) is None
+    )
+    return [refresh.target.base_id for refresh in _published_chroma_refreshes(candidates, runtime_paths)]
+
+
+def _chroma_candidates(
+    config: Config,
+    runtime_paths: RuntimePaths,
+) -> Iterator[tuple[str, Config, ToolExecutionIdentity | None]]:
+    for base_id, identity in configured_knowledge_instances(
+        config,
+        runtime_paths,
+        include=lambda base: base.mode == "semantic",
+    ):
+        yield base_id, config, identity
+    for agent, requester in agent_instances(config, runtime_paths, config.agents):
         try:
-            key = resolve_published_index_key(base_id, config=config, runtime_paths=runtime_paths)
-        except (OSError, ValueError):
-            continue
-        publication = load_publication(published_index_storage_path(key))
-        if publication is not None and chroma_era_publication(publication.settings):
-            found.append((publication.indexed_count, base_id))
-    return [base_id for _count, base_id in sorted(found)]
+            identity = (
+                None
+                if requester is None
+                else build_requester_execution_identity(
+                    agent_name=agent,
+                    runtime_paths=runtime_paths,
+                    requester_id=requester,
+                )
+            )
+            file_memory = resolve_agent_file_memory_knowledge(agent, config, runtime_paths, identity)
+            if file_memory is not None:
+                yield file_memory.base_id, file_memory.config, identity
+        except (OSError, ValueError, RuntimeError) as exc:
+            logger.warning("Could not inspect a file-memory knowledge publication", agent=agent, error=str(exc))
+
+
+def chroma_era_refreshes(config: Config, runtime_paths: RuntimePaths) -> list[ChromaEraRefresh]:
+    """Find every configured binding still published from Chroma, without inspecting orphaned indexes."""
+    return _published_chroma_refreshes(_chroma_candidates(config, runtime_paths), runtime_paths)
 
 
 # LEGACY_COMPAT: Chroma-era knowledge index files.

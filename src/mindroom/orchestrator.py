@@ -57,6 +57,7 @@ from mindroom.hooks.execution import emit, service_bot_ready_emission
 from mindroom.hooks.registry import HookRegistry, HookRegistryLifetime, HookRegistryState
 from mindroom.hooks.types import EVENT_CONFIG_RELOADED
 from mindroom.integrations import bind_integrations, unbind_integrations
+from mindroom.knowledge.git_source import migrate_legacy_knowledge_git_checkouts
 from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler, runtime_refresh_scheduler
 from mindroom.knowledge.status import reconcile_knowledge_mode_transition_states
 from mindroom.knowledge.watch import KnowledgeSourceWatcher
@@ -92,7 +93,9 @@ from mindroom.runtime_state import (
     set_runtime_starting,
 )
 from mindroom.scheduling.runtime import ScheduledTaskRuntime
+from mindroom.session_storage.agent_storage import prepare_configured_conversation_storage
 from mindroom.skill_learning.runner import SkillReviewRunner
+from mindroom.slack.legacy_watch_migration import migrate_startup_slack_watches
 from mindroom.startup_errors import EventJournalLostError, MatrixSessionPoisonedError, PermanentStartupError
 from mindroom.startup_maintenance import StartupMaintenanceController
 from mindroom.token_counting.families import start_loading_o200k
@@ -2296,8 +2299,11 @@ async def _run_runtime(  # noqa: C901, PLR0915
             startup_config = await load_startup_config(runtime_paths, api_enabled=api)
             await migrate_team_memory(runtime_paths, startup_config)
             await migrate_legacy_spotify_credentials(runtime_paths, startup_config)
+            await prepare_configured_conversation_storage(runtime_paths, startup_config)
             await migrate_legacy_auto_flush_state(runtime_paths, startup_config)
             await migrate_legacy_knowledge_graph_ingestion_state(runtime_paths, startup_config)
+            await migrate_startup_slack_watches(runtime_paths, startup_config)
+            await migrate_legacy_knowledge_git_checkouts(runtime_paths, startup_config)
 
         logger.info("Starting orchestrator...")
         orchestrator = _MultiAgentOrchestrator(

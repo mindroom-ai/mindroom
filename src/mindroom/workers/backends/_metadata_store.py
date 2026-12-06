@@ -10,7 +10,9 @@ from contextlib import nullcontext
 from dataclasses import asdict, fields
 from typing import TYPE_CHECKING, Protocol
 
+from mindroom.atomic_file import atomic_write_file_at
 from mindroom.durable_write import write_json_file_durable
+from mindroom.path_confinement import open_directory_within_root
 from mindroom.workers.backends._lifecycle import WorkerLifecycleState
 
 if TYPE_CHECKING:
@@ -87,6 +89,7 @@ def save_worker_metadata(
     metadata: _WorkerRecord,
     *,
     ensure_root: bool = False,
+    create_only: bool = False,
     lock: Lock | None = None,
 ) -> None:
     """Persist one worker metadata dataclass to JSON as one flat object."""
@@ -98,9 +101,11 @@ def save_worker_metadata(
     del document["lifecycle"]
     lock_context = nullcontext() if lock is None else lock
     with lock_context:
-        write_json_file_durable(
-            paths.metadata_file,
-            document,
-            strict_atomic_replace=True,
-            sort_keys=True,
-        )
+        if create_only:
+            with (
+                open_directory_within_root(paths.metadata_dir) as directory_fd,
+                atomic_write_file_at(directory_fd, paths.metadata_file.name, replace=False) as output,
+            ):
+                output.write(json.dumps(document, sort_keys=True).encode("utf-8"))
+        else:
+            write_json_file_durable(paths.metadata_file, document, strict_atomic_replace=True, sort_keys=True)

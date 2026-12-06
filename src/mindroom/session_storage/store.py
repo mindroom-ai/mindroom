@@ -17,6 +17,7 @@ import copy
 import hashlib
 import json
 import sqlite3
+import stat
 import threading
 from collections import defaultdict
 from contextlib import closing, contextmanager
@@ -90,40 +91,50 @@ def connect_conversation_database(path: Path, *, timeout: float = BUSY_TIMEOUT_S
     ``timeout`` is how long a statement waits for another connection's lock; a caller that would rather skip a
     locked database than wait passes less.
     """
+    return _connect_writable_database(path, timeout=timeout, create=True)
+
+
+def _connect_writable_database(path: Path, *, timeout: float, create: bool) -> sqlite3.Connection:
     # No implicit transactions: every operation begins its own, so its reads cannot straddle a commit.
-    connection = sqlite3.connect(path, timeout=timeout, isolation_level=None)
+    database = path if create else f"file:{quote(str(path), safe='/')}?mode=rw"
+    connection = sqlite3.connect(database, uri=not create, timeout=timeout, isolation_level=None)
     # Deleting a session row cascades to its runs, summary rows, and usage, and deleting a run to its message and tool
     # rows.
     connection.execute("PRAGMA foreign_keys = ON")
     return connection
 
 
-def connect_by_name(path: Path, *, timeout: float = BUSY_TIMEOUT_SECONDS) -> sqlite3.Connection:
+def connect_by_name(path: Path, *, timeout: float = BUSY_TIMEOUT_SECONDS, create: bool = True) -> sqlite3.Connection:
     """Connect to the file ``path`` names itself, never to a link's target, which ``sqlite3.connect`` would open or create.
 
     Opening a store, or converting its database at startup, connects this way. A link at the database or its sessions
     directory is refused before connecting. The name SQLite resolves for the file, every link followed, must then be
     ``path`` with only the directories above the sessions directory resolved, so a link swapped in at either place
     before SQLite resolves the path is refused before anything is written, though SQLite's open can have created an
-    empty file at the link's target. Links above the sessions directory are followed, as the store follows them.
+    empty file at the link's target when ``create`` is true. Startup uses ``create=False`` to open existing files only.
+    Links above the sessions directory are followed, as the store follows them.
     """
     expected = _expected_database_path(path)
-    connection = connect_conversation_database(path, timeout=timeout)
+    connection = (
+        connect_conversation_database(path, timeout=timeout)
+        if create
+        else _connect_writable_database(path, timeout=timeout, create=False)
+    )
     return _verify_database_path(connection, path, expected)
 
 
 def _connect_read_only_by_name(path: Path, *, timeout: float = BUSY_TIMEOUT_SECONDS) -> sqlite3.Connection | None:
     """Open an existing database without following links at the database or its sessions directory."""
     expected = _expected_database_path(path)
-    if not path.is_file(follow_symlinks=False):
-        return None
-    uri = f"file:{quote(str(path), safe='/')}?mode=ro"
     try:
-        connection = sqlite3.connect(uri, uri=True, timeout=timeout, isolation_level=None)
-    except sqlite3.OperationalError:
-        if not path.is_file(follow_symlinks=False):
-            return None
-        raise
+        mode = path.stat(follow_symlinks=False).st_mode
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(mode):
+        msg = f"Refusing to open non-regular conversation database: {path}"
+        raise ValueError(msg)
+    uri = f"file:{quote(str(path), safe='/')}?mode=ro"
+    connection = sqlite3.connect(uri, uri=True, timeout=timeout, isolation_level=None)
     return _verify_database_path(connection, path, expected)
 
 
@@ -143,11 +154,16 @@ def _verify_database_path(connection: sqlite3.Connection, path: Path, expected: 
     return connection
 
 
-def open_prepared_conversation_store(path: Path) -> ConversationStore | None:
+def open_prepared_conversation_store(
+    path: Path,
+    *,
+    allowed_sibling_names: Collection[str] = (),
+) -> ConversationStore | None:
     """Read a current, unambiguous progress scope without creating, archiving or upgrading files."""
     # Legacy progress identifies the scope directory, not the DB name. Another agent's DB can remain after removal.
     if path.parent.is_dir(follow_symlinks=False) and any(
-        sibling.suffix == ".db" and sibling.name != path.name for sibling in path.parent.iterdir()
+        sibling.suffix == ".db" and sibling.name != path.name and sibling.name not in allowed_sibling_names
+        for sibling in path.parent.iterdir()
     ):
         msg = f"Ambiguous conversation database: {path.parent} contains a sibling .db entry"
         raise ValueError(msg)
@@ -268,6 +284,16 @@ class ConversationStore:
             row = connection.execute(
                 f"SELECT 1 FROM {quote_identifier(self.names.sessions)} WHERE session_id = ?",  # noqa: S608
                 (session_id,),
+            ).fetchone()
+        return row is not None
+
+    def has_run(self, session_id: str, run_id: str, *, created_at: int | None = None) -> bool:
+        """Probe the run ID index without decoding any run or message payloads."""
+        with self.transaction(write=False) as connection:
+            row = connection.execute(
+                f"SELECT 1 FROM {quote_identifier(self.names.log_runs)} "  # noqa: S608
+                "WHERE run_id = ? AND session_id = ? AND (? IS NULL OR created_at = ?)",
+                (run_id, session_id, created_at, created_at),
             ).fetchone()
         return row is not None
 

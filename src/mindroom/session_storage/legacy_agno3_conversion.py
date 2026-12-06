@@ -32,6 +32,7 @@ from mindroom.history.types import HistoryScope, with_force_compaction
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.logging_config import get_logger
+from mindroom.requester_identity import agent_instances
 from mindroom.session_storage.codec import decode_json, run_kind
 from mindroom.session_storage.legacy_agent_session_owners import adopt_agent_session_owners
 from mindroom.session_storage.legacy_agno2_runs import stored_timestamp
@@ -74,14 +75,17 @@ from mindroom.session_storage.store import (
     upsert_run,
 )
 from mindroom.sqlite_utils import begun
+from mindroom.tool_system.worker_routing import build_requester_execution_identity
 from mindroom.usage.storage import SYSTEM_USAGE_OWNER, SYSTEM_USAGE_STORAGE_NAME
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator, Mapping
     from pathlib import Path
 
+    from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.llm.runs import AnyRunRecord, ToolExecution
+    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 logger = get_logger(__name__)
 
@@ -170,6 +174,38 @@ async def migrate_conversation_storage(runtime_paths: RuntimePaths) -> None:
     await run_blocking_until_complete(_migrate_databases, runtime_paths)
 
 
+async def migrate_configured_conversation_storage(
+    runtime_paths: RuntimePaths,
+    config: Config,
+    database_path: Callable[[str, Config, RuntimePaths, ToolExecutionIdentity | None], Path],
+) -> None:
+    """Prepare existing configured databases the directory-based sweep could not identify."""
+    await run_blocking_until_complete(_migrate_configured_databases, runtime_paths, config, database_path)
+
+
+def _migrate_configured_databases(
+    runtime_paths: RuntimePaths,
+    config: Config,
+    database_path: Callable[[str, Config, RuntimePaths, ToolExecutionIdentity | None], Path],
+) -> None:
+    for agent, requester in agent_instances(config, runtime_paths, config.agents):
+        try:
+            identity = (
+                None
+                if requester is None
+                else build_requester_execution_identity(
+                    agent_name=agent,
+                    runtime_paths=runtime_paths,
+                    requester_id=requester,
+                )
+            )
+            path = database_path(agent, config, runtime_paths, identity)
+            if not path.parent.is_symlink() and path.is_file(follow_symlinks=False):
+                _convert_at_startup(path, TableNames(agent), HistoryScope(kind="agent", scope_id=agent))
+        except Exception as exc:
+            logger.warning("Configured conversation database conversion skipped", agent=agent, error=str(exc))
+
+
 def _migrate_databases(runtime_paths: RuntimePaths) -> None:
     root = resolve_session_state_root(runtime_paths.storage_root, runtime_paths)
     stores: list[tuple[Path, TableNames, HistoryScope | None]] = [
@@ -221,7 +257,7 @@ def _convert_at_startup(path: Path, names: TableNames, owner: HistoryScope | Non
     """Convert one database the sweep found, ``owner``'s, or a team's, whose rows name it, when it needs converting."""
     with (
         ExitStack() as descriptors,
-        closing(connect_by_name(path, timeout=_STARTUP_LOCK_TIMEOUT_SECONDS)) as connection,
+        closing(connect_by_name(path, timeout=_STARTUP_LOCK_TIMEOUT_SECONDS, create=False)) as connection,
     ):
         version = layout_version(connection, names)
         if (version is not None and version >= LOG_VERSION) or not table_names(connection):
@@ -873,5 +909,6 @@ def _write_meta(connection: sqlite3.Connection, names: TableNames, next_seq: int
 
 __all__ = [
     "convert_conversation_database",
+    "migrate_configured_conversation_storage",
     "migrate_conversation_storage",
 ]

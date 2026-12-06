@@ -15,12 +15,13 @@ from typing import TYPE_CHECKING
 from watchfiles import Change, DefaultFilter, awatch
 from watchfiles._rust_notify import WatchfilesRustInternalError
 
+from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.knowledge.file_listing import (
     include_semantic_knowledge_relative_path,
     is_utf8,
     pinned_canonical_directory,
 )
-from mindroom.knowledge.legacy_chroma_storage import chroma_era_shared_base_ids
+from mindroom.knowledge.legacy_chroma_storage import chroma_era_refreshes
 from mindroom.knowledge.registry import (
     KnowledgeRefreshTarget,
     KnowledgeSourceRoot,
@@ -254,11 +255,15 @@ class KnowledgeSourceWatcher:
                 git=poll_target.git,
             )
 
-        for base_id in chroma_era_shared_base_ids(config, runtime_paths):
-            target = resolve_refresh_target(base_id, config=config, runtime_paths=runtime_paths)
+        for refresh in await run_blocking_until_complete(chroma_era_refreshes, config, runtime_paths):
             # A reload during a conversion must not queue the same conversion again.
-            if not self._refresh_scheduler.is_refreshing(target):
-                self._refresh_scheduler.schedule_refresh(base_id, config=config, runtime_paths=runtime_paths)
+            if not self._refresh_scheduler.is_refreshing(refresh.target):
+                self._refresh_scheduler.schedule_refresh(
+                    refresh.target.base_id,
+                    config=refresh.config,
+                    runtime_paths=runtime_paths,
+                    execution_identity=refresh.execution_identity,
+                )
 
     async def stop(self) -> None:
         """Stop all source watchers owned by this instance."""

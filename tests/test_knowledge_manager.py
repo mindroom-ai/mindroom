@@ -58,6 +58,7 @@ from mindroom.config.agent import AgentConfig, AgentPrivateConfig, AgentPrivateK
 from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.knowledge import KnowledgeBaseConfig, KnowledgeGitConfig
 from mindroom.config.main import Config
+from mindroom.config.memory import MemoryConfig, MemorySearchConfig
 from mindroom.config.resolution import memory_search
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import (
@@ -155,7 +156,11 @@ from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.tool_system.context_scope import detached_requester_context
 from mindroom.tool_system.runtime_context import DetachedRequesterContext
-from mindroom.tool_system.worker_routing import ToolExecutionIdentity, agent_workspace_root_path
+from mindroom.tool_system.worker_routing import (
+    ToolExecutionIdentity,
+    agent_workspace_root_path,
+    build_requester_execution_identity,
+)
 from tests.agent_tool_helpers import call_entrypoint
 from tests.api.conftest import publish_api_config
 from tests.authorization_helpers import isolated_membership_index
@@ -1777,6 +1782,77 @@ async def test_source_watcher_sync_converts_chroma_era_bases_once(
     await scheduler.shutdown()
 
     assert refreshed == ["legacy"]
+
+
+@pytest.mark.asyncio
+async def test_chroma_startup_schedules_verified_private_and_file_memory_refreshes(tmp_path: Path) -> None:
+    """Keep the exact config overlay and requester for every publication, ignoring unverified private indexes."""
+    paths = test_runtime_paths(tmp_path)
+    config = bind_runtime_paths(
+        Config(
+            agents={
+                "agent_a": AgentConfig(display_name="Agent A"),
+                "agent_b": AgentConfig(
+                    display_name="Agent B",
+                    private=AgentPrivateConfig(per="user", knowledge=AgentPrivateKnowledgeConfig(path="knowledge")),
+                ),
+            },
+            knowledge_bases={"shared": KnowledgeBaseConfig(path=str(tmp_path / "shared"), watch=False)},
+            memory=MemoryConfig(backend="file", search=MemorySearchConfig(mode="semantic")),
+        ),
+        paths,
+    )
+    verified = build_requester_execution_identity(
+        agent_name="agent_b",
+        runtime_paths=paths,
+        requester_id="@verified:localhost",
+    )
+    unverified = build_requester_execution_identity(
+        agent_name="agent_b",
+        runtime_paths=paths,
+        requester_id="@unverified:localhost",
+    )
+    private = config.resolve_agent("agent_b").policy.private_knowledge_base_id
+    assert private is not None
+    resolve_agent_runtime("agent_b", config, paths, verified, create=True)
+    shared_memory = resolve_agent_file_memory_knowledge("agent_a", config, paths, None)
+    private_memory = resolve_agent_file_memory_knowledge("agent_b", config, paths, verified)
+    orphan_memory = resolve_agent_file_memory_knowledge("agent_b", config, paths, unverified)
+    assert shared_memory is not None
+    assert private_memory is not None
+    assert orphan_memory is not None
+    for count, base_id, effective, identity in (
+        (50, "shared", config, None),
+        (10, shared_memory.base_id, shared_memory.config, None),
+        (3, private, config, verified),
+        (5, private_memory.base_id, private_memory.config, verified),
+        (1, private, config, unverified),
+        (1, orphan_memory.base_id, orphan_memory.config, unverified),
+    ):
+        key = resolve_published_index_key(base_id, config=effective, runtime_paths=paths, execution_identity=identity)
+        save_publication(
+            published_index_storage_path(key),
+            new_publication(
+                settings=replace(key.indexing_settings, vector_store=""),
+                collection="legacy",
+                indexed_count=count,
+                source_signature="published",
+                published_revision=None,
+            ),
+        )
+
+    scheduler = _RecordingScheduler()
+    watcher = KnowledgeSourceWatcher(scheduler, paths)
+    await watcher.sync(config)
+    await watcher.stop()
+
+    scheduled = cast("MagicMock", scheduler.schedule_refresh).call_args_list
+    assert [call.args[0] for call in scheduled] == [private, private_memory.base_id, shared_memory.base_id, "shared"]
+    assert [call.kwargs["execution_identity"] for call in scheduled] == [verified, verified, None, None]
+    for refresh, memory in zip(scheduled[1:3], (private_memory, shared_memory), strict=True):
+        assert refresh.kwargs["config"].runtime_knowledge_base_overlay(memory.base_id) == (
+            memory.config.runtime_knowledge_base_overlay(memory.base_id)
+        )
 
 
 @pytest.mark.asyncio

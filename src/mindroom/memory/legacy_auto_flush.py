@@ -11,6 +11,7 @@ from mindroom.history.session_runs import matrix_turns, start_seq
 from mindroom.logging_config import get_logger
 from mindroom.runtime_env_policy import SESSION_STORAGE_PATH_ENV
 from mindroom.session_storage.agent_storage import agent_session_database_path
+from mindroom.session_storage.legacy_cursor_ownership import LegacyCursorOwnership
 from mindroom.session_storage.schema import TableNames
 from mindroom.session_storage.store import open_prepared_conversation_store
 
@@ -119,8 +120,8 @@ def _migration_scopes(
     config: Config,
     runtime_paths: RuntimePaths,
     scopes_for_agents: Callable[[Config, RuntimePaths, list[str]], list[FlushScope]],
-) -> dict[str, FlushScope | None]:
-    configured: dict[str, FlushScope | None] = {}
+) -> dict[str, set[FlushScope]]:
+    configured: dict[str, set[FlushScope]] = {}
     for name in config.agents:
         try:
             scopes = scopes_for_agents(config, runtime_paths, [name])
@@ -128,11 +129,7 @@ def _migration_scopes(
             logger.warning("Memory auto-flush migration skipped an agent scope", agent=name, error=str(exc))
             continue
         for scope in scopes:
-            if scope.key not in configured:
-                configured[scope.key] = scope
-            elif (previous := configured[scope.key]) is not None and previous != scope:
-                logger.warning("Memory auto-flush migration found an ambiguous scope", scope=scope.key)
-                configured[scope.key] = None
+            configured.setdefault(scope.key, set()).add(scope)
     return configured
 
 
@@ -160,14 +157,23 @@ def _migrate_flush_scopes(
 
     migrated = 0
     for key, entries in legacy.items():
-        scope = configured.get(key)
-        # A known but ambiguous scope must not fall back to the removed-agent path.
-        storage = (
-            _flush_migration_storage(key, scope, runtime_paths, config)
-            if (scope is not None or key not in configured) and any(map(_needs_session_log, entries.values()))
-            else None
-        )
-        changed = _convert_flush_entries(entries, storage, new_conversation)
+        scopes = configured.get(key, set())
+        ownership = None
+        storage = None
+        if any(map(_needs_session_log, entries.values())):
+            if len(scopes) > 1:
+                ownership = LegacyCursorOwnership.open(scopes, config, runtime_paths)
+            else:
+                storage = _flush_migration_storage(key, next(iter(scopes), None), runtime_paths, config)
+        changed = _convert_flush_entries(entries, storage, new_conversation, ownership=ownership)
+        if ownership is not None:
+            ownership.warn_unresolved(
+                progress="memory auto-flush",
+                scope=key,
+                count=sum(
+                    _needs_session_log(entry) and session_id not in changed for session_id, entry in entries.items()
+                ),
+            )
         state["scopes"][key].update(changed)
         migrated += len(changed)
     return migrated
@@ -177,6 +183,8 @@ def _convert_flush_entries(
     entries: dict[str, dict[str, Any]],
     storage: ConversationStore | None,
     new_conversation: Callable[[], FlushConversationState],
+    *,
+    ownership: LegacyCursorOwnership | None,
 ) -> dict[str, dict[str, Any]]:
     changed = {}
     for session_id, entry in entries.items():
@@ -186,10 +194,11 @@ def _convert_flush_entries(
             continue
         # An empty marker becomes the current unstarted cursor; the worker applies its live start time on first read.
         if _needs_session_log(entry):
-            if storage is None:
+            store = storage if ownership is None else ownership.resolve(session_id, [entry["marker"]])
+            if store is None:
                 continue
             try:
-                seq = released_flush_start(entry, matrix_turns(storage, session_id))
+                seq = released_flush_start(entry, matrix_turns(store, session_id))
             except Exception as exc:
                 # Like the runtime reader, isolate any decode failure to the session whose rows we read.
                 logger.warning(
@@ -220,7 +229,7 @@ def remove_legacy_flush_queue(storage_root: Path) -> None:
 # Last legacy release: v2026.10.725; replacement: the next release keeps the log place of that turn as `seq`.
 # Handling: At startup (or on the next conversation read), a marker M becomes the place before the first completed
 # turn whose `(created_at, run_id)` is after M, saved in one progress write; an empty marker
-# starts like a conversation first seen. No turn the released code had not flushed is lost. A turn it skipped, one
+# starts like a conversation first seen. In a shared scope, only a proven owner can supply the log place. No turn the released code had not flushed is lost. A turn it skipped, one
 # that sorted before a flushed turn created in the same second, is not guaranteed to be recovered, since the marker
 # cannot tell it from one flushed normally. A flushed turn is read once more when an unflushed one precedes it in the
 # log, between turns created in the same second, so one extraction can repeat facts. An entry

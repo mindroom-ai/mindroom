@@ -12,16 +12,17 @@ from mindroom.tool_system.worker_routing import worker_dir_name
 from mindroom.workers.worker_retirement import open_worker_state_root, read_worker_identity
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
-__all__ = ["drop_retired_docker_worker_record_keys", "legacy_docker_worker_keys"]
+__all__ = ["migrate_legacy_docker_worker_records"]
 
 logger = logging.getLogger(__name__)
 
 _LEGACY_METADATA_PATH = ("metadata", "worker.json")
 
 # LEGACY_COMPAT: Docker worker lifecycle records inside the bind-mounted worker state root.
-# Legacy format: `workers/<worker_dir>/metadata/worker.json`, selected at backend startup when the worker
+# Legacy format: `workers/<worker_dir>/metadata/worker.json`, selected at primary or backend startup when the worker
 # has no record under `workers/.mindroom-worker-control/<worker_dir>/metadata/worker.json`.
 # Last legacy release: v2026.9.284; replacement: v2026.9.285, which keeps the record in the unmounted control
 # directory.
@@ -72,7 +73,7 @@ def legacy_docker_worker_keys(workers_root: Path, *, control_root: Path) -> list
 # `startup_manifest_hash` beside the worker's identity and lifecycle keys.
 # Last legacy release: v2026.10.724; replacement: the next release, whose records keep only `worker_id`,
 # `worker_key`, `container_name`, and the lifecycle keys, and whose containers carry their launch hash as labels.
-# Handling: When the Docker backend starts, before anything reads a record as its current type (which rejects
+# Handling: At primary or Docker backend startup, before anything reads a record as its current type (which rejects
 # unknown keys), each record holding a retired key is rewritten without it, keeping its identity and lifecycle
 # history, so its worker stays listed, idle-stopped, and shut down.
 # The control directory is never mounted into a worker, so the records are primary-owned; a record that is not a
@@ -94,20 +95,55 @@ _RETIRED_CONTROL_RECORD_KEYS = frozenset(
 )
 
 
-def drop_retired_docker_worker_record_keys(control_root: Path) -> None:
+def drop_retired_docker_worker_record_keys(control_root: Path) -> int:
     """Rewrite every control record that still holds a retired key without it."""
-    if not control_root.is_dir():
-        return
+    updated = 0
     for record_path in sorted(control_root.glob("*/metadata/worker.json")):
         try:
+            if (
+                record_path.parent.parent.is_symlink()
+                or record_path.parent.is_symlink()
+                or not record_path.is_file(follow_symlinks=False)
+            ):
+                continue
             record = json.loads(record_path.read_text(encoding="utf-8"))
+            if not isinstance(record, dict) or _RETIRED_CONTROL_RECORD_KEYS.isdisjoint(record):
+                continue
+            write_json_file_durable(
+                record_path,
+                {key: value for key, value in record.items() if key not in _RETIRED_CONTROL_RECORD_KEYS},
+                strict_atomic_replace=True,
+                sort_keys=True,
+            )
+            updated += 1
         except (OSError, ValueError):
-            continue
-        if not isinstance(record, dict) or _RETIRED_CONTROL_RECORD_KEYS.isdisjoint(record):
-            continue
-        write_json_file_durable(
-            record_path,
-            {key: value for key, value in record.items() if key not in _RETIRED_CONTROL_RECORD_KEYS},
-            strict_atomic_replace=True,
-            sort_keys=True,
-        )
+            logger.warning("Skipping unreadable Docker control record %s", record_path, exc_info=True)
+    return updated
+
+
+def migrate_legacy_docker_worker_records(
+    workers_root: Path,
+    *,
+    control_root: Path,
+    create_idle_record: Callable[[str], None],
+) -> None:
+    """Converge local metadata without trusting old lifecycle values or contacting Docker."""
+    try:
+        if not workers_root.is_dir(follow_symlinks=False) or control_root.is_symlink():
+            return
+        updated = drop_retired_docker_worker_record_keys(control_root)
+        keys = legacy_docker_worker_keys(workers_root, control_root=control_root)
+    except OSError:
+        logger.warning("Could not scan legacy Docker worker metadata", exc_info=True)
+        return
+    adopted = 0
+    for key in keys:
+        try:
+            create_idle_record(key)
+            adopted += 1
+        except FileExistsError:
+            continue  # The control record won a race; it is always authoritative.
+        except (OSError, ValueError):
+            logger.warning("Could not adopt a legacy Docker worker record", exc_info=True)
+    if updated or adopted:
+        logger.info("Migrated Docker worker records: %d updated, %d adopted", updated, adopted)

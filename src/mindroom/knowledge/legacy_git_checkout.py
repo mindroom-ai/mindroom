@@ -17,15 +17,33 @@ import shutil
 import stat
 import subprocess
 from pathlib import Path
+from typing import TYPE_CHECKING
 
+from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.git_invocation import hardened_git_command, hardened_git_env
+from mindroom.knowledge.indexing_config import knowledge_git_dir
+from mindroom.knowledge.refresh_locks import refresh_source_root_lock
+from mindroom.knowledge.registry import (
+    configured_knowledge_instances,
+    resolve_refresh_target,
+    source_root_for_refresh_target,
+)
+from mindroom.logging_config import get_logger
 
-__all__ = ["adopt_in_tree_git_dir"]
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from mindroom.config.main import Config
+    from mindroom.constants import RuntimePaths
+
+__all__ = ["adopt_in_tree_git_dir", "migrate_legacy_git_checkouts"]
+
+logger = get_logger(__name__)
 
 # LEGACY_COMPAT: Git-backed knowledge checkouts with an in-tree `.git` directory.
 # Legacy format: a `.git` directory directly inside a Git-backed knowledge folder, selected when the MindRoom-owned Git directory from `knowledge_git_dir` has no `HEAD` yet.
 # Last legacy release: v2026.9.298 cloned knowledge bases with an in-tree `.git`; replacement: v2026.9.299 keeps the Git directory at `<storage>/knowledge_git/<folder>_<path digest>` and the folder holds worktree files only.
-# Handling: The in-tree `.git` is renamed to a staging directory beside its new location; the regular files of its HEAD, index, packed-refs, shallow, split-index, objects, refs, reftable and LFS storage are hard-linked into directories created fresh, alternates excepted, beside a new config keeping only the repository format (the sync then writes the configured remote), and the fresh directory is renamed into place before staging is deleted. No directory inode from the old `.git` is reused, so a handle an agent kept into it reaches nothing Git reads afterwards, and an interruption restarts the linking from staging. A `.git` that is a link or a gitdir file, or that sits on another filesystem, is refused with instructions and never followed or copied.
+# Handling: On primary startup or the first Git sync, the in-tree `.git` is renamed to a staging directory beside its new location; the regular files of its HEAD, index, packed-refs, shallow, split-index, objects, refs, reftable and LFS storage are hard-linked into directories created fresh, alternates excepted, beside a new config keeping only the repository format (the sync then writes the configured remote), and the fresh directory is renamed into place before staging is deleted. No directory inode from the old `.git` is reused, so a handle an agent kept into it reaches nothing Git reads afterwards, and an interruption restarts the linking from staging. A `.git` that is a link or a gitdir file, or that sits on another filesystem, is refused with instructions and never followed or copied.
 # Coverage: tests/test_knowledge_git_source.py::test_legacy_in_tree_git_dir_is_renamed_not_refetched, tests/test_knowledge_git_source.py::test_legacy_adoption_drops_executable_git_metadata, tests/test_knowledge_git_source.py::test_legacy_adoption_ignores_writes_through_handles_into_the_old_git_dir, tests/test_knowledge_git_source.py::test_legacy_adoption_resumes_from_staging, tests/test_knowledge_git_source.py::test_legacy_git_pointer_is_refused_not_followed, tests/test_knowledge_git_source.py::test_legacy_git_dir_on_another_filesystem_is_refused_not_copied.
 
 #: Repository data Git reads but never executes, which a large checkout cannot
@@ -45,6 +63,51 @@ _FORMAT_SETTINGS_PATTERN = r"^(core\.repositoryformatversion|extensions\.(object
 _GIT_CONFIG_TIMEOUT_SECONDS = 30.0
 
 
+def _adoption_staging_path(git_dir: Path) -> Path:
+    return git_dir.with_name(f"{git_dir.name}.adopting")
+
+
+def _needs_adoption(source_path: Path, git_dir: Path) -> bool:
+    return not os.path.lexists(git_dir / "HEAD") and (
+        os.path.lexists(source_path / ".git") or os.path.lexists(_adoption_staging_path(git_dir))
+    )
+
+
+async def migrate_legacy_git_checkouts(
+    runtime_paths: RuntimePaths,
+    config: Config,
+    require_safe_worktree: Callable[[Path, RuntimePaths], None],
+) -> None:
+    """Adopt configured local checkouts without ever constructing a remote Git sync."""
+    for base_id, identity in configured_knowledge_instances(
+        config,
+        runtime_paths,
+        include=lambda base: base.git is not None,
+    ):
+        try:
+            target = resolve_refresh_target(
+                base_id,
+                config=config,
+                runtime_paths=runtime_paths,
+                execution_identity=identity,
+            )
+            source_path = Path(target.knowledge_path)
+            git_dir = knowledge_git_dir(runtime_paths.storage_root, source_path)
+            if not _needs_adoption(source_path, git_dir):
+                continue
+            async with refresh_source_root_lock(source_root_for_refresh_target(target)):
+                require_safe_worktree(source_path, runtime_paths)
+                if _needs_adoption(source_path, git_dir) and await run_blocking_until_complete(
+                    adopt_in_tree_git_dir,
+                    base_id,
+                    source_path,
+                    git_dir,
+                ):
+                    logger.info("Adopted legacy knowledge Git checkout", base_id=base_id, git_dir=str(git_dir))
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            logger.warning("Could not adopt a legacy knowledge Git checkout", base_id=base_id, error=str(exc))
+
+
 def adopt_in_tree_git_dir(base_id: str, source_path: Path, git_dir: Path) -> bool:
     """Move ``source_path/.git`` to ``git_dir`` and return whether a legacy directory was adopted.
 
@@ -54,7 +117,10 @@ def adopt_in_tree_git_dir(base_id: str, source_path: Path, git_dir: Path) -> boo
     into directories created here; the staging directory keeps its originals
     until the new directory is in place, so an interruption simply restarts.
     """
-    staging = git_dir.with_name(f"{git_dir.name}.adopting")
+    staging = _adoption_staging_path(git_dir)
+    if git_dir.parent.is_symlink() or staging.is_symlink():
+        msg = f"Refusing linked Git adoption directory for knowledge base {base_id!r}"
+        raise ValueError(msg)
     if not os.path.lexists(staging):
         in_tree = source_path / ".git"
         try:

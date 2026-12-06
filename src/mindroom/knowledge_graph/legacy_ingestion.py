@@ -12,6 +12,7 @@ from mindroom.knowledge_graph.scope import graph_scope_for_instance
 from mindroom.logging_config import get_logger
 from mindroom.requester_identity import agent_instances
 from mindroom.session_storage.agent_storage import agent_session_database_path
+from mindroom.session_storage.legacy_cursor_ownership import LegacyCursorOwnership
 from mindroom.session_storage.store import open_prepared_conversation_store
 
 if TYPE_CHECKING:
@@ -41,7 +42,7 @@ def migrate_ingestion_progress(
 ) -> int:
     """Convert the legacy progress files, resolving graphs only once a file needs migration."""
     directory = runtime_paths.storage_root / "knowledge_graph" / "ingestion"
-    scopes: dict[str, GraphScope | None] | None = None
+    scopes: dict[str, set[GraphScope]] | None = None
     migrated = 0
     for path, state, legacy in _legacy_graphs(directory):
         if scopes is None:
@@ -49,13 +50,28 @@ def migrate_ingestion_progress(
         if path.stem not in scopes:
             logger.debug("Knowledge graph migration skipped an orphaned graph", graph=path.stem)
             continue
-        scope = scopes[path.stem]
-        storage = (
-            _migration_storage(scope, config, runtime_paths)
-            if scope is not None and any(entry.old_marker for entry in legacy.values())
-            else None
+        candidates = scopes[path.stem]
+        ownership = None
+        storage = None
+        if any(entry.old_marker for entry in legacy.values()):
+            if len(candidates) > 1:
+                ownership = LegacyCursorOwnership.open(candidates, config, runtime_paths)
+            else:
+                storage = _migration_storage(next(iter(candidates)), config, runtime_paths)
+        changed = _convert_graph_progress(
+            path,
+            legacy,
+            storage,
+            new_session_state,
+            translate_markers,
+            ownership=ownership,
         )
-        changed = _convert_graph_progress(path, legacy, storage, new_session_state, translate_markers)
+        if ownership is not None:
+            ownership.warn_unresolved(
+                progress="knowledge graph",
+                scope=path.stem,
+                count=sum(entry.old_marker and session_id not in changed for session_id, entry in legacy.items()),
+            )
         if changed:
             state["sessions"].update(changed)
             try:
@@ -106,8 +122,8 @@ def _legacy_graphs(directory: Path) -> Iterator[tuple[Path, dict[str, Any], dict
             logger.warning("Knowledge graph migration skipped a file", path=str(path), error_type=type(exc).__name__)
 
 
-def _migration_scopes(config: Config, runtime_paths: RuntimePaths) -> dict[str, GraphScope | None]:
-    scopes: dict[str, GraphScope | None] = {}
+def _migration_scopes(config: Config, runtime_paths: RuntimePaths) -> dict[str, set[GraphScope]]:
+    scopes: dict[str, set[GraphScope]] = {}
     for agent in config.agents:
         try:
             instances = agent_instances(config, runtime_paths, [agent])
@@ -120,12 +136,7 @@ def _migration_scopes(config: Config, runtime_paths: RuntimePaths) -> dict[str, 
             except (OSError, ValueError, RuntimeError) as exc:
                 logger.warning("Knowledge graph migration skipped an agent scope", agent=name, error=str(exc))
                 continue
-            graph = scope.graph_name
-            if graph not in scopes:
-                scopes[graph] = scope
-            elif (previous := scopes[graph]) is not None and previous != scope:
-                logger.warning("Knowledge graph migration found an ambiguous scope", graph=graph)
-                scopes[graph] = None
+            scopes.setdefault(scope.graph_name, set()).add(scope)
     return scopes
 
 
@@ -150,15 +161,25 @@ def _convert_graph_progress(
     storage: ConversationStore | None,
     new_session_state: Callable[[], IngestionSessionState],
     translate_markers: _MarkerTranslator,
+    *,
+    ownership: LegacyCursorOwnership | None,
 ) -> dict[str, dict[str, Any]]:
     changed = {}
     for session_id, candidate in legacy.items():
         entry, markers, old_marker = candidate
         if old_marker:
-            if storage is None:
+            store = storage
+            if ownership is not None:
+                store = ownership.resolve(
+                    session_id,
+                    (m for m in markers.values() if isinstance(m, list) and len(m) == _RELEASED_MARKER_LENGTH),
+                )
+                # A released kind with no cursor does not need to prove ownership.
+                markers = {kind: marker for kind, marker in markers.items() if marker != []}
+            if store is None:
                 continue
             try:
-                current = translate_markers(markers, matrix_turns(storage, session_id))
+                current = translate_markers(markers, matrix_turns(store, session_id))
             except Exception as exc:
                 # Like the runtime reader, isolate any decode failure to the session whose rows we read.
                 logger.warning(
@@ -186,8 +207,9 @@ def _convert_graph_progress(
 # before the first completed turn whose `(created_at, run_id)` is after M, or not before it when M stopped part-way
 # through a split run, so that run is rendered again from its start and its done pieces repeat once, repeating their
 # extraction; a kind without a marker starts at the log's beginning, and an entry with no marker at all starts as a
-# conversation first seen does. The converted entries are saved in one progress write. No turn the released code
-# had not ingested is lost. A turn it skipped, one that sorted before an ingested turn created in the same second, is
+# conversation first seen does. In a shared graph, all run keys must prove the same unique owner.
+# Converted entries are saved in one progress write. No turn the released code had not ingested is lost.
+# A turn it skipped, one that sorted before an ingested turn created in the same second, is
 # not guaranteed to be recovered. An ingested turn is rendered again when an uningested one precedes it in the log,
 # which repeats its extraction cost and can add provenance, since episodes carry no stable id.
 # Coverage: tests/test_knowledge_graph_ingestion.py::test_released_progress_ingests_only_the_turns_after_its_markers

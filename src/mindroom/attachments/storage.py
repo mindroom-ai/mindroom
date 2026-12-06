@@ -51,7 +51,11 @@ from mindroom.path_confinement import open_directory_within_root, open_regular_f
 from mindroom.timing import emit_elapsed_timing
 
 from .ids import normalize_attachment_id
-from .legacy_attachments import legacy_attachment_source, open_legacy_attachment_source
+from .legacy_attachments import (
+    legacy_attachment_source,
+    migrate_legacy_attachment_records,
+    open_legacy_attachment_source,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Sequence
@@ -72,6 +76,7 @@ __all__ = [
     "format_voice_transcript_attachment_guidance",
     "load_attachment",
     "mentions_attachments",
+    "migrate_legacy_attachments",
     "parent_attachment_refs_in_history",
     "parse_attachment_ids_from_event_source",
     "parse_attachment_ids_from_thread_history",
@@ -1267,6 +1272,15 @@ def load_attachment(storage_path: Path, attachment_id: str) -> AttachmentRecord 
         size_bytes=size_bytes if isinstance(size_bytes, int) else None,
         content_sha256=content_sha256 if isinstance(content_sha256, str) else None,
         created_at=created_at if isinstance(created_at, str) else None,
+    )
+
+
+def migrate_legacy_attachments(storage_path: Path) -> None:
+    """Adopt legacy attachment records into retained media at startup."""
+    migrate_legacy_attachment_records(
+        _attachments_dir(storage_path),
+        _incoming_media_dir(storage_path.resolve()),
+        partial(load_attachment, storage_path),
     )
 
 
