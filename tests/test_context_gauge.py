@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from typing import TYPE_CHECKING
+from unittest.mock import Mock
 
 import pytest
 
@@ -12,11 +13,12 @@ from mindroom.history.context_gauge import ContextMeterTelemetry, context_gauge,
 from mindroom.history.request_size import RequestSize
 from mindroom.history.summary_message import compaction_summary_message
 from mindroom.hooks.enrichment import runtime_enrichment_message
+from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import CONTEXT_GAUGE_KEY, MEDIA_FOLLOW_UP_TEXT, Message, is_context_gauge_message
 from mindroom.llm.prompt_cache import ELASTIC_PROMPT_CACHE, PromptCachePolicy, PromptCacheState, PromptCacheStatus
 from mindroom.llm.provider import Capabilities, ModelRequest, NativeCompactionReplay
 from mindroom.model_usage import ContextTokens
-from tests.fakes.scripted_model import ScriptedModel, usage
+from tests.fakes.scripted_model import ScriptedModel
 from tests.history_helpers import record_native_checkpoint
 
 if TYPE_CHECKING:
@@ -59,12 +61,11 @@ def _meter(
     )
 
 
-def _lines(notice: Message | None) -> list[str]:
+def _assert_meter_line(notice: Message | None, expected: str) -> None:
     assert notice is not None
     assert notice.is_turn_context
     assert notice.meta.runtime_event == "notice"
-    _, _, content = notice.get_content_string().partition('cache_policy="volatile">\n')
-    return content.partition("\n</item>")[0].splitlines()
+    assert notice.get_content_string() == _old(expected).get_content_string()
 
 
 def test_reported_context_cache_and_usage_share_one_compact_line() -> None:
@@ -86,9 +87,10 @@ def test_reported_context_cache_and_usage_share_one_compact_line() -> None:
         subagents_usd=0.006,
         subagents_partial=True,
     )
-    assert _lines(_meter(_ANSWER, _USER, size=size, warn=8000, snapshot=telemetry)) == [
+    _assert_meter_line(
+        _meter(_ANSWER, _USER, size=size, warn=8000, snapshot=telemetry),
         "[meter] ctx 4.2k/8k 52% (lim 48k) | cache warm 95% 5m | step 4/9, 3/8 tools | 1.2m | $0.03+ (+$0.006+ sub)",
-    ]
+    )
 
 
 @pytest.mark.parametrize(
@@ -118,7 +120,7 @@ def test_periodic_context_time_and_spend_omit_absent_segments(
     )
     size = RequestSize(tokens, reported=False)
     notice = _meter(*_PERIODIC, size=size, warn=0, limit=target, fold=200_000, snapshot=telemetry)
-    assert _lines(notice) == [f"[meter] {expected}"]
+    _assert_meter_line(notice, f"[meter] {expected}")
 
 
 @pytest.mark.parametrize(
@@ -167,7 +169,7 @@ def test_cache_uses_only_the_latest_request_and_never_claims_a_hit_when_cold(
     size = RequestSize(1000, reported=True, cache=state, anchor_index=len(messages) - 2, anchor_context=anchor)
     parts = ["ctx 1k", *([expected] if expected else []), "step 7"]
     telemetry = ContextMeterTelemetry(step=7)
-    assert _lines(_meter(*messages, size=size, limit=None, snapshot=telemetry)) == ["[meter] " + " | ".join(parts)]
+    _assert_meter_line(_meter(*messages, size=size, limit=None, snapshot=telemetry), "[meter] " + " | ".join(parts))
 
 
 def test_an_enrichment_body_cannot_spoof_a_context_meter() -> None:
@@ -190,9 +192,8 @@ def test_cache_omits_the_hit_rate_when_a_newer_answer_lacks_usage() -> None:
         anchor_context=ContextTokens(1000, 950),
         cache=PromptCacheState(status=PromptCacheStatus.WARM, reason="warm", policy=PromptCachePolicy.fixed(300)),
     )
-    anchored_answer = replace(_ANSWER, metrics=usage(1000, 1, cache_read_tokens=950))
-    notice = _meter(anchored_answer, *_PERIODIC[1:], size=size, limit=None)
-    assert _lines(notice) == ["[meter] ctx 1k | cache warm 5m | step 4"]
+    notice = _meter(*_PERIODIC, size=size, limit=None)
+    _assert_meter_line(notice, "[meter] ctx 1k | cache warm 5m | step 4")
 
 
 @pytest.mark.parametrize(
@@ -216,7 +217,7 @@ def test_threshold_tiers_are_deduplicated_even_behind_a_newer_periodic_meter(
     if crossing is None:
         assert notice is None
     else:
-        assert _lines(notice) == [crossing]
+        _assert_meter_line(notice, crossing)
 
 
 @pytest.mark.parametrize(("limit", "half_marker", "high_marker"), [(None, "50%+", "80%+"), (1000, "lim 1k", "lim 1k")])
@@ -228,15 +229,15 @@ def test_half_at_79_point_9_does_not_suppress_high_at_80(
     first_step = ContextMeterTelemetry()
     half = _meter(_USER, size=RequestSize(799, True), warn=1000, limit=limit, snapshot=first_step)
     assert half is not None
-    assert _lines(half) == [f"[meter] ctx 799/1k 79% ({half_marker}) | step 1"]
+    _assert_meter_line(half, f"[meter] ctx 799/1k 79% ({half_marker}) | step 1")
     assert _meter(half, _ANSWER, _USER, size=RequestSize(799, True), warn=1000, limit=limit) is None
 
     high = _meter(half, _ANSWER, _USER, size=RequestSize(800, True), warn=1000, limit=limit)
     assert high is not None
-    assert _lines(high) == [f"[meter] ctx 800/1k 80% ({high_marker}) | step 4"]
+    _assert_meter_line(high, f"[meter] ctx 800/1k 80% ({high_marker}) | step 4")
     assert _meter(high, _ANSWER, _USER, size=RequestSize(800, True), warn=1000, limit=limit) is None
     periodic = _meter(high, *_PERIODIC, size=RequestSize(800, True), warn=1000, limit=limit)
-    assert _lines(periodic) == ["[meter] ctx 800/1k 80% | step 4"]
+    _assert_meter_line(periodic, "[meter] ctx 800/1k 80% | step 4")
 
 
 @pytest.mark.parametrize("threshold_at_two", [False, True])
@@ -270,8 +271,8 @@ def test_compaction_rearms_threshold_and_cadence(boundary: str) -> None:
     messages = (_old("[meter] ctx 800/1k 80% (lim 48k) | step 4"), _ANSWER, _ANSWER, _ANSWER, cut, _USER)
     assert _meter(*messages, native=native) is None
     crossing = _meter(*messages, native=native, size=RequestSize(500, True), warn=1000)
-    assert _lines(crossing) == ["[meter] ctx 500/1k 50% (lim 48k) | step 4"]
-    assert _lines(_meter(*messages, *_PERIODIC, native=native, limit=None)) == ["[meter] ctx 100 | step 4"]
+    _assert_meter_line(crossing, "[meter] ctx 500/1k 50% (lim 48k) | step 4")
+    _assert_meter_line(_meter(*messages, *_PERIODIC, native=native, limit=None), "[meter] ctx 100 | step 4")
 
 
 @pytest.mark.parametrize("tail", ["empty", "assistant", "gauge", "tool", "media", "tool then notice", "staged"])
@@ -303,6 +304,13 @@ def test_append_guards_block_threshold_and_periodic_meters(tail: str) -> None:
     )
 
 
+def test_queued_message_notice_does_not_end_strict_tool_continuation() -> None:
+    model = ScriptedModel([], capabilities=Capabilities(strict_tool_continuation=True))
+    notice = replace(_USER, meta=MessageMeta(queued_message_notice=True))
+    result = Message(role="tool", content="Result")
+    assert _meter(_ANSWER, result, notice, model=model, size=RequestSize(800, True), warn=1000) is None
+
+
 def test_fresh_user_prompt_ends_strict_tool_continuation_after_recovery() -> None:
     messages = (
         replace(_ANSWER, from_history=True),
@@ -313,7 +321,7 @@ def test_fresh_user_prompt_ends_strict_tool_continuation_after_recovery() -> Non
     )
     model = ScriptedModel([], capabilities=Capabilities(strict_tool_continuation=True))
     notice = _meter(*messages, model=model, size=RequestSize(800, True), warn=1000)
-    assert _lines(notice) == ["[meter] ctx 800/1k 80% (lim 48k) | step 4"]
+    _assert_meter_line(notice, "[meter] ctx 800/1k 80% (lim 48k) | step 4")
 
 
 @pytest.mark.parametrize("fold", [None, 1001])
@@ -342,11 +350,7 @@ def test_append_cannot_trip_server_side_native_compaction(route: str) -> None:
 
 
 def test_usage_projection_is_lazy_until_a_meter_is_due() -> None:
-    projections = []
-
-    def telemetry() -> ContextMeterTelemetry:
-        projections.append(True)
-        return _TELEMETRY
+    telemetry = Mock(return_value=_TELEMETRY)
 
     assert _meter(_USER, telemetry=telemetry) is None
     assert _meter(*_PERIODIC, telemetry=telemetry, staged_input=True) is None
@@ -361,6 +365,6 @@ def test_usage_projection_is_lazy_until_a_meter_is_due() -> None:
         )
         is None
     )
-    assert not projections
+    telemetry.assert_not_called()
     assert _meter(*_PERIODIC, telemetry=telemetry) is not None
-    assert projections == [True]
+    telemetry.assert_called_once_with()

@@ -1,4 +1,4 @@
-"""The typed run summary terminal response hooks receive."""
+"""Project live turn usage and terminal run telemetry."""
 
 from __future__ import annotations
 

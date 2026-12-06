@@ -83,14 +83,12 @@ def scope_history_messages(
         keep_stem = num_history_messages > 0 and len(newest) == len(conversation)
         stem = list(takewhile(summary_follows, selected)) if keep_stem else []
         window = selected[max(len(stem), newest[0]) :] if newest else []
-        selected = [
-            *stem,
-            *(
-                message
-                for message in window
-                if not message.is_turn_context or is_continuation_notice(message) or is_context_gauge_message(message)
-            ),
-        ]
+        selected = stem
+        selected.extend(
+            message
+            for message in window
+            if not message.is_turn_context or is_continuation_notice(message) or is_context_gauge_message(message)
+        )
     history = [_history_copy(message) for message in selected]
     if pruned_tool_outputs:
         history = apply_pruned_tool_outputs(history, pruned_tool_outputs)

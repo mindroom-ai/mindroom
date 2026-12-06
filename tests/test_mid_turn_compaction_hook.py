@@ -32,7 +32,7 @@ from mindroom.llm.usage import MessageMetrics, ProviderCall, RunMetrics, TokenCo
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.providers import registry as provider_registry
 from mindroom.providers.identity import model_identity
-from mindroom.providers.openai.responses_wire import ResponsesWire, _responses_replay, responses_request_kwargs
+from mindroom.providers.openai.responses_wire import ResponsesWire, request_replay, responses_request_kwargs
 from mindroom.providers.openai.settings import ResponsesSettings
 from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.run_storage import RunStorage
@@ -86,14 +86,7 @@ async def test_a_text_fallback_on_a_native_route_stops_asking_the_provider_to_co
     On the Responses wire that means no ``context_management`` and the route's own storage setting again; a failed
     fallback changes nothing, so the provider keeps compacting.
     """
-    config, runtime_paths = _make_config(
-        tmp_path,
-        defaults_compaction=CompactionConfig(model="summary", reserve_tokens=500),
-        models={
-            "default": ModelConfig(provider="openai", id="test-model", context_window=4000),
-            "summary": ModelConfig(provider="openai", id="summary-model", context_window=100_000),
-        },
-    )
+    config, runtime_paths = _small_window_config(tmp_path)
 
     install_model_providers(monkeypatch, {"summary": summary_model()})
 
@@ -105,19 +98,7 @@ async def test_a_text_fallback_on_a_native_route_stops_asking_the_provider_to_co
 
     monkeypatch.setattr(mid_turn_compaction, "summarize_runs", summarize)
     model = ScriptedModel([calls(tool_call("probe", "call_1")), answer("done")])
-    hook = mid_turn_compaction_hook(
-        config=config,
-        runtime_paths=runtime_paths,
-        scope=TEST_AGENT_SCOPE,
-        model_name="default",
-        model=model,
-        history_settings=config.resolve_scope("test_agent").history_settings,
-        storage=None,
-        replay_plan=None,
-        prompt_id=None,
-        lifecycle=None,
-        turn_recorder=None,
-    )
+    hook = _run_local_hook(config, runtime_paths, model)
 
     _, record = await collect(
         run_agent(
@@ -165,19 +146,7 @@ async def test_a_later_loop_of_the_run_sizes_and_falls_back_by_its_own_request_s
     model = ScriptedModel(
         [calls(tool_call("probe", "call_1")), answer("paused"), calls(tool_call("probe", "call_2")), answer("done")],
     )
-    hook = mid_turn_compaction_hook(
-        config=config,
-        runtime_paths=runtime_paths,
-        scope=TEST_AGENT_SCOPE,
-        model_name="default",
-        model=model,
-        history_settings=config.resolve_scope("test_agent").history_settings,
-        storage=None,
-        replay_plan=None,
-        prompt_id=None,
-        lifecycle=None,
-        turn_recorder=None,
-    )
+    hook = _run_local_hook(config, runtime_paths, model)
 
     for prompt in ("Do the task", "Continue the task"):
         await collect(
@@ -536,15 +505,9 @@ async def test_gauge_rearms_only_when_a_responses_checkpoint_replaces_the_old_no
     assert record.content == "done"
     first, second = model.requests
     old = first.messages[-1]
-    assert 'key="context_budget"' in old.get_content_string()
+    assert is_context_gauge_message(old)
     assert second.messages[: len(first.messages)] == first.messages
-    replay = _responses_replay(
-        second.messages,
-        store=False,
-        portable_replay=True,
-        native_compaction=second.native_compaction,
-        strip_encrypted=second.strip_encrypted_replay,
-    )
+    replay = request_replay(_RESPONSES_WIRE, second)
     [active] = [message for message in replay.history if is_context_gauge_message(message)]
     assert (active.id != old.id) == (checkpoint == "active")
 
@@ -618,7 +581,7 @@ async def test_auto_disabled_meter_requires_an_anchor_and_reports_the_budget_cou
     monkeypatch.setattr(RequestSizer, "size_from_anchor", anchor)
     await collect(
         run_agent(
-            replace(spec(model, toolkit(probe)), max_tool_calls_per_turn=10),
+            spec(model, toolkit(probe), max_tool_calls_per_turn=10),
             [Message(role="user", content="Do the task")],
             ctx=context(),
             hooks=LoopHooks(before_request=(seed_telemetry, _run_local_hook(config, paths, model))),
@@ -694,6 +657,11 @@ async def test_meter_spend_follows_the_run_scope(
         receive_subagent_cost("known", 0.05)
         receive_subagent_cost("unpriced", None)
         await hook(state)
+        text = state.messages[-1].get_content_string()
+        if not leader:
+            assert " | $0.09\n" in text
+            assert "$0.05" not in text
+            return
         terminal = project_run_telemetry(
             team,
             config,
@@ -701,12 +669,7 @@ async def test_meter_spend_follows_the_run_scope(
             budget_fallback_from=None,
             include_subagents=True,
         )
-    text = state.messages[-1].get_content_string()
-    if leader:
-        assert " | $0.10 (+$0.05+ sub)" in text
-    else:
-        assert " | $0.09\n" in text
-        assert "$0.05" not in text
+    assert " | $0.10 (+$0.05+ sub)" in text
     assert terminal.cost_usd is not None
     assert f"{terminal.cost_usd:.2f}" == "0.10"
     assert terminal.cost_unknown

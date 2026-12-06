@@ -88,27 +88,22 @@ class RequestSizer:
 
     def size(self, request: ModelRequest, *, now: float | None = None) -> RequestSize:
         """Size ``request`` and assess its cache against the same replayed prefixes."""
-        sized, cache = self._anchored_size_and_cache(request, now=now)
-        if sized is not None:
-            return sized
-        return RequestSize(self.model.request_tokens(request), reported=False, cache=cache)
+        sized = self._size(request, now=now, estimate=True)
+        assert sized is not None
+        return sized
 
     def size_from_anchor(self, request: ModelRequest, *, now: float | None = None) -> RequestSize | None:
         """Size only from provider usage plus a delta, without estimating the whole request on a miss."""
-        size, _ = self._anchored_size_and_cache(request, now=now)
-        return size
+        return self._size(request, now=now, estimate=False)
 
-    def _anchored_size_and_cache(
-        self,
-        request: ModelRequest,
-        *,
-        now: float | None,
-    ) -> tuple[RequestSize | None, PromptCacheState]:
+    def _size(self, request: ModelRequest, *, now: float | None, estimate: bool) -> RequestSize | None:
         prefixes = request_prefixes(self.model, request)
         route = request.native_compaction.route if request.native_compaction is not None else None
         scope = self.model.capabilities.replay_reset_scope
         replay = native_replay(request.messages, route, reset_scope=scope, stripped=request.strip_encrypted_replay)
         anchor = self._anchor(request, prefixes, replay.boundary)
+        if anchor is None and not estimate:
+            return None
         cache = assess_request_prompt_cache(
             self.model,
             request,
@@ -117,10 +112,12 @@ class RequestSizer:
             boundary=replay.boundary,
         )
         if anchor is None:
-            return None, cache
-        index, context = anchor
-        tokens = context.tokens + self.model.request_tokens(request, start=index)
-        return RequestSize(tokens, reported=True, anchor_index=index, anchor_context=context, cache=cache), cache
+            index, context = None, None
+            tokens = self.model.request_tokens(request)
+        else:
+            index, context = anchor
+            tokens = context.tokens + self.model.request_tokens(request, start=index)
+        return RequestSize(tokens, reported=anchor is not None, anchor_index=index, anchor_context=context, cache=cache)
 
     def size_after_pruning(self, original: ModelRequest, before: RequestSize, pruned: ModelRequest) -> RequestSize:
         """Size a pruned request without crediting a lost or older usage anchor as savings."""

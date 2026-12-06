@@ -104,6 +104,11 @@ Agents, teams, subagents, workflow participants, and minimal-mode agents all com
 Team members, workflow participants, and scheduled tasks with a `history_limit` of `0` compact only their own work, using their own compaction settings, and post no notice.
 Subagents and replies resuming after a tool approval compact the conversation like any other reply but post no notice.
 
+With automatic compaction, a factual single-line meter appears at 50% and 80% of the compaction trigger, and a fold resets both thresholds.
+During multi-step turns, the meter can appear after three completed model answers since the start of the turn or the last notice.
+It reports context usage, cache warmth, step and tool counts, active time, and known spend.
+With automatic compaction off, the meter appears only when a prior usage report can size the next request.
+
 ### Compacted history and redaction
 
 Text compaction keeps every run in the conversation database and replays a merged summary in place of the older ones.
@@ -171,11 +176,6 @@ The default idle threshold is half the foreground trigger. Set either `threshold
 
 Add the `compact_context` tool to an agent's `tools` to let it request compaction itself.
 Its optional `focus` tells the summary what to emphasize or omit, for example `compact_context(focus="Keep the benchmark results; drop the setup attempts")`.
-With automatic compaction, a factual single-line meter appears at 50% and 80% of the compaction trigger, and a fold resets both thresholds.
-The meter reports usage without recommending when to call `compact_context`.
-During multi-step turns, the meter can appear after three completed model answers since the start of the turn or the last notice.
-It reports context usage, cache warmth, step and tool counts, active time, and known spend.
-With automatic compaction off, the meter appears only when a prior usage report can size the next request.
 When called inside a running turn, it triggers immediate mid-turn compaction before the next model request of that turn (for a team member, before the team leader's next request in the team scope) and always uses text compaction, even when automatic compaction is disabled.
 When called outside a running turn, it falls back to scheduling compaction before the next reply in the same conversation.
 It requires a summary model with a `context_window` and the same 2,000-token summary input budget; otherwise the tool returns `Error: Compaction is unavailable for this scope because ...` with the reason.

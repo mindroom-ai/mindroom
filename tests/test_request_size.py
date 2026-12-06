@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -81,28 +82,22 @@ def test_anchor_only_sizing_never_tokenizes_a_full_request(tmp_path: Path, monke
     sizer = request_sizer(model, _config(tmp_path), "default")
     index = len(first.messages)
     expected = RequestSize(_REPORTED + model.request_tokens(later, start=index), reported=True)
-    starts = []
-    request_tokens = model.request_tokens
-
-    def count_delta(request: ModelRequest, *, start: int = 0) -> int:
-        assert start == index
-        starts.append(start)
-        return request_tokens(request, start=start)
-
-    monkeypatch.setattr(model, "request_tokens", count_delta)
+    request_tokens = Mock(wraps=model.request_tokens)
+    monkeypatch.setattr(model, "request_tokens", request_tokens)
     assert sizer.size_from_anchor(first) is None
-    assert not starts
+    request_tokens.assert_not_called()
 
     anchored = sizer.size_from_anchor(later)
     assert anchored is not None
     assert anchored == expected
     assert anchored.anchor_index == index
     assert anchored.anchor_context == ContextTokens(_REPORTED)
-    assert starts == [index]
+    request_tokens.assert_called_once_with(later, start=index)
     sized = sizer.size(later)
     assert sized == anchored
     assert sized.anchor_context == anchored.anchor_context
     assert sized.cache == anchored.cache
+    assert request_tokens.call_args_list == [call(later, start=index)] * 2
 
 
 def test_reported_usage_from_a_different_dispatch_route_is_not_an_anchor(tmp_path: Path) -> None:

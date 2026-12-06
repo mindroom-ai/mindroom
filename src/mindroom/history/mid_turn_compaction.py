@@ -152,8 +152,6 @@ class _MidTurnCompaction:
             inputs=inputs,
             config=config,
             reloaded=config is not self.config,
-            limit=plan.limit_tokens,
-            fit_limit=plan.fit_limit_tokens,
             sizer=self._sizer,
         )
 
@@ -364,21 +362,18 @@ class _Fold:
 
 @dataclass(frozen=True)
 class _Policy:
-    """The resolved compaction plan and request limit for one model request."""
+    """The resolved compaction plan for one model request."""
 
     inputs: HistoryPreparationInputs
     config: Config
     reloaded: bool
-    limit: int | None
-    # The model's own window minus the reserve; a rewritten request over it would fail at the provider.
-    fit_limit: int | None
     # How the requests of the run's loop are sized.
     sizer: RequestSizer
 
 
 def _mid_turn_trigger(policy: _Policy, request: ModelRequest) -> int | None:
     """Pre-reply owns the soft trigger until the current turn has an exchange, including on resume."""
-    limit, native = policy.limit, request.native_compaction
+    limit, native = policy.inputs.execution_plan.limit_tokens, request.native_compaction
     if (
         limit is not None
         and policy.sizer.model.capabilities.native_compaction_client_triggered
@@ -406,12 +401,13 @@ async def _size_request_if_compaction_due(
     trigger = _mid_turn_trigger(policy, live_request)
     if trigger is None:
         return None
-    if request_size.tokens > trigger and compaction.scope_fold is not None:
+    scope_fold = compaction.scope_fold
+    if request_size.tokens > trigger and scope_fold is not None:
         request_size = (
             await _prune_before_fold(
                 policy,
                 state,
-                compaction.scope_fold,
+                scope_fold,
                 live_request,
                 request_size,
                 trigger=trigger,
@@ -420,21 +416,22 @@ async def _size_request_if_compaction_due(
             )
             or request_size
         )
-    if request_size.tokens <= trigger:
-        request = state.request()
-        warning = policy.inputs.execution_plan.trigger_tokens
-        if (native := request.native_compaction) is not None and native.threshold is not None:
-            warning = native.threshold
-        compaction.maybe_emit_gauge(
-            state,
-            request,
-            request_size,
-            warn_trigger=min(trigger, warning) if warning is not None else trigger,
-            fold_trigger=trigger,
-            limit=policy.limit,
-        )
-        return None
-    return request_size
+    if request_size.tokens > trigger:
+        return request_size
+    request = state.request()
+    plan = policy.inputs.execution_plan
+    warning = plan.trigger_tokens
+    if (native := request.native_compaction) is not None and native.threshold is not None:
+        warning = native.threshold
+    compaction.maybe_emit_gauge(
+        state,
+        request,
+        request_size,
+        warn_trigger=min(trigger, warning) if warning is not None else trigger,
+        fold_trigger=trigger,
+        limit=plan.limit_tokens,
+    )
+    return None
 
 
 async def _maybe_emit_meter_without_full_size(
@@ -442,7 +439,7 @@ async def _maybe_emit_meter_without_full_size(
     state: LoopState,
     request: ModelRequest,
     *,
-    inputs: HistoryPreparationInputs,
+    limit: int | None,
 ) -> None:
     if not state.record.model_calls or not should_emit_periodic_meter(
         request,
@@ -451,22 +448,13 @@ async def _maybe_emit_meter_without_full_size(
     ):
         return
     size = await asyncio.to_thread(compaction._sizer.size_from_anchor, request)
-    if size is None:
-        return
-    current = state.request()
-    if current != request:
-        return  # The anchor sized the old request, not the one we would append to.
-    plan = inputs.execution_plan
-    compaction.maybe_emit_gauge(
-        state,
-        current,
-        size,
-        limit=plan.limit_tokens or plan.active_context_window,
-    )
+    if size is not None:
+        compaction.maybe_emit_gauge(state, state.request(), size, limit=limit)
 
 
 async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> None:
     inputs, policy = compaction.resolve_live()
+    plan = inputs.execution_plan
     messages = state.messages
     live_request = state.request()
     scope_fold = compaction.scope_fold
@@ -476,13 +464,9 @@ async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> 
     requested, focus = _consume_request(state.run.compaction_requests, compaction.scope)
     if policy is None or (
         not requested
-        and (
-            compaction.stopped_config is policy.config
-            or not policy.inputs.execution_plan.automatic_compaction
-            or policy.limit is None
-        )
+        and (compaction.stopped_config is policy.config or not plan.automatic_compaction or plan.limit_tokens is None)
     ):
-        await _maybe_emit_meter_without_full_size(compaction, state, live_request, inputs=inputs)
+        await _maybe_emit_meter_without_full_size(compaction, state, live_request, limit=plan.limit_tokens)
         return
     request_size = await _size_request_if_compaction_due(compaction, policy, state, live_request, requested=requested)
     if request_size is None:
@@ -541,7 +525,8 @@ async def _finish_fold(
         requested=requested,
         client_triggered=compaction.model.capabilities.native_compaction_client_triggered,
     )
-    if policy.limit is not None and fold.rewritten_tokens > policy.limit:
+    limit = policy.inputs.execution_plan.limit_tokens
+    if limit is not None and fold.rewritten_tokens > limit:
         # What stays (system prompt, tools, summary, prompt) exceeds the replay window on its own; compacting again
         # would only summarize each new tool result before the model ever saw it.
         logger.warning(
@@ -675,11 +660,13 @@ async def _summarize(
     # Replay limits trim history; the running turn's own tool results must all reach the summary.
     settings = replace(policy.inputs.history_settings, max_tool_calls_from_history=None)
     inputs = replace(policy.inputs, history_settings=settings)
+    plan = inputs.execution_plan
+    limit = plan.limit_tokens
     try:
         # What the fold keeps is this reply's static prompt, so the summary gets the history budget left beside it.
         kept_tokens = await asyncio.to_thread(size_request, [*messages[: layout.leading], *layout.kept])
         if scope_fold is None:
-            budget_limit = policy.limit if policy.limit is not None and kept_tokens < policy.limit else policy.fit_limit
+            budget_limit = limit if limit is not None and kept_tokens < limit else plan.fit_limit_tokens
             # Without a stored session to append a summary row to, replayed history is summarized with the turn's
             # exchanges, each message as a snapshot of its own.
             snapshots = [
@@ -688,7 +675,7 @@ async def _summarize(
             ]
             summary, summary_model = await summarize_runs(
                 load_summarizer(
-                    inputs.execution_plan,
+                    plan,
                     inputs.history_settings,
                     config=policy.config,
                     runtime_paths=compaction.runtime_paths,
@@ -750,7 +737,7 @@ async def _summarize(
 
             return _Fold(summary_message, rewritten_tokens, commit=commit_run_local)
         store, session = scope_fold
-        if policy.limit is not None and kept_tokens >= policy.limit:
+        if limit is not None and kept_tokens >= limit:
             # What the fold keeps, such as the prompt's attachments, fills the limit alone, so no summary could fit.
             logger.warning(
                 "Request exceeds the replay window without its history; not compacting",
@@ -769,7 +756,7 @@ async def _summarize(
             size_request,
             store=store,
             session=session,
-            max_summary_tokens=None if policy.limit is None else policy.limit - kept_tokens,
+            max_summary_tokens=None if limit is None else limit - kept_tokens,
             hook_mode=hook_mode,
             focus=focus,
         )
@@ -969,12 +956,13 @@ def _folded_calls(fold: Fold) -> set[str]:
 
 def _require_fit(policy: _Policy, tokens: int, summary_message: Message) -> None:
     """Refuse to send a rewritten request whose kept messages and summary exceed the model's own window."""
-    if policy.fit_limit is None or tokens <= policy.fit_limit:
+    fit_limit = policy.inputs.execution_plan.fit_limit_tokens
+    if fit_limit is None or tokens <= fit_limit:
         return
     summary_tokens = count(policy.sizer.model.token_counter, str(summary_message.content))
     raise HistorySummaryBudgetError(
         summary_tokens=summary_tokens,
-        available_tokens=max(0, policy.fit_limit - (tokens - summary_tokens)),
+        available_tokens=max(0, fit_limit - (tokens - summary_tokens)),
     )
 
 

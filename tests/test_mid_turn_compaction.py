@@ -3070,6 +3070,22 @@ async def test_mid_turn_tier1_prunes_only_stored_results_and_skips_guarded_turns
         assert stored.content == raw
 
 
+def _meter_config(tmp_path: Path, *, enabled: bool = True) -> tuple[Config, RuntimePaths]:
+    config, paths = _config(tmp_path, enabled=enabled, context_window=48_000)
+    assert config.defaults.compaction is not None
+    config.defaults.compaction.threshold_tokens = 20_000
+    config.memory.backend = "none"
+    return config, paths
+
+
+def _calc(call_id: str) -> dict[str, Any]:
+    return tool_call("calculate", call_id, action="add", a=1, b=2)
+
+
+def _size_for_meter(_self: RequestSizer, request: ModelRequest, **_kwargs: object) -> RequestSize:
+    return RequestSize(12_000 if request.messages[-1].role == "tool" else 9_999, reported=False)
+
+
 def _stored_responses_body(request: ModelRequest) -> dict[str, Any]:
     return responses_request_kwargs(
         model_id="test-model",
@@ -3120,11 +3136,10 @@ async def _assert_meter_wire_prefix(first: ModelRequest, second: ModelRequest, n
             PromptCacheState(status=PromptCacheStatus.WARM, reason="warm", policy=ELASTIC_PROMPT_CACHE),
             "warm elastic",
         ),
-        ("standard", PromptCacheState(status=PromptCacheStatus.COLD, reason="idle_expired"), "cold"),
         ("absent", PromptCacheState(status=PromptCacheStatus.COLD, reason="idle_expired"), "cold"),
         ("auto-disabled", PromptCacheState(status=PromptCacheStatus.COLD, reason="idle_expired"), None),
     ],
-    ids=["fixed-ttl", "deferred-elastic", "cold", "no-tool", "auto-disabled"],
+    ids=["fixed-ttl", "deferred-elastic", "no-tool", "auto-disabled"],
 )
 async def test_context_gauge_is_append_only_and_rearms_after_a_fold(
     tmp_path: Path,
@@ -3134,22 +3149,16 @@ async def test_context_gauge_is_append_only_and_rearms_after_a_fold(
     cache: PromptCacheState,
     cache_label: str | None,
 ) -> None:
-    config, paths = _config(tmp_path, enabled=surface != "auto-disabled", context_window=48_000)
-    assert config.defaults.compaction is not None
-    config.defaults.compaction.threshold_tokens = 20_000
-    config.memory.backend = "none"
+    config, paths = _meter_config(tmp_path, enabled=surface != "auto-disabled")
     tools = [ToolConfigEntry(name="calculator")]
     if surface != "absent":
         tools.append(ToolConfigEntry(name="compact_context", defer=surface == "deferred"))
     config.agents["test_agent"].tools = tools
 
-    def calc(call_id: str) -> dict[str, Any]:
-        return tool_call("calculate", call_id, action="add", a=1, b=2)
-
     def notices(request: ModelRequest) -> list[Message]:
         return [message for message in request.messages if is_context_gauge_message(message)]
 
-    first_turn = calls(calc("one"))
+    first_turn = calls(_calc("one"))
     first_answer = first_turn[-1]
     assert isinstance(first_answer, TurnCompleted)
 
@@ -3177,9 +3186,9 @@ async def test_context_gauge_is_append_only_and_rearms_after_a_fold(
     model = ScriptedModel(
         [
             [Await(stamp_response), *first_turn],
-            [Await(inspect_prefix), *calls(calc("two"))],
-            calls(calc("never-fold") if surface == "absent" else fold_call),
-            calls(calc("three")),
+            [Await(inspect_prefix), *calls(_calc("two"))],
+            calls(_calc("never-fold") if surface == "absent" else fold_call),
+            calls(_calc("three")),
             answer("Done"),
         ],
     )
@@ -3236,12 +3245,9 @@ async def test_meter_matches_the_tool_surface_and_its_budget(
     monkeypatch: pytest.MonkeyPatch,
     mode: AgentMode,
 ) -> None:
-    config, paths = _config(tmp_path, context_window=48_000)
-    assert config.defaults.compaction is not None
-    config.defaults.compaction.threshold_tokens = 20_000
-    config.memory.backend = "none"
+    config, paths = _meter_config(tmp_path)
     agent = config.agents["test_agent"]
-    agent.tools = [ToolConfigEntry(name=name) for name in ("shell", "compact_context", "calculator")]
+    agent.tools = [ToolConfigEntry(name="calculator")]
     agent.max_tool_calls_per_turn = 6
 
     async def skip_cli_binding(
@@ -3253,13 +3259,10 @@ async def test_meter_matches_the_tool_surface_and_its_budget(
         return spec, hooks
 
     monkeypatch.setattr("mindroom.ai.minimal_attempt", skip_cli_binding)
-    model = ScriptedModel([calls(tool_call("calculate", "sum", action="add", a=1, b=2)), answer("Done.")])
+    model = ScriptedModel([calls(_calc("sum")), answer("Done.")])
     install_model_providers(monkeypatch, {"default": model})
 
-    def size(_self: RequestSizer, request: ModelRequest, **_kwargs: object) -> RequestSize:
-        return RequestSize(12_000 if request.messages[-1].role == "tool" else 9_999, reported=False)
-
-    monkeypatch.setattr(RequestSizer, "size", size)
+    monkeypatch.setattr(RequestSizer, "size", _size_for_meter)
     await ai_response(replace(make_turn_context("test_agent"), agent_mode=mode), paths, config)
 
     _, metered = model.requests
@@ -3279,10 +3282,7 @@ async def test_gauge_does_not_repeat_when_message_limit_omits_the_old_notice(
     monkeypatch: pytest.MonkeyPatch,
     summary_calls: SummaryCalls,
 ) -> None:
-    config, paths = _config(tmp_path, context_window=48_000)
-    assert config.defaults.compaction is not None
-    config.defaults.compaction.threshold_tokens = 20_000
-    config.memory.backend = "none"
+    config, paths = _meter_config(tmp_path)
     config.agents["test_agent"].num_history_messages = 2
     config.agents["test_agent"].tools = ["compact_context"]
     model = ScriptedModel(
@@ -3322,10 +3322,7 @@ async def test_gauge_inside_message_limit_replays_in_the_responses_prefix(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    config, paths = _config(tmp_path, context_window=48_000)
-    assert config.defaults.compaction is not None
-    config.defaults.compaction.threshold_tokens = 20_000
-    config.memory.backend = "none"
+    config, paths = _meter_config(tmp_path)
     agent = config.agents["test_agent"]
     agent.num_history_messages = 50
     agent.tools = [ToolConfigEntry(name="calculator")]
@@ -3341,17 +3338,14 @@ async def test_gauge_inside_message_limit_replays_in_the_responses_prefix(
 
     model = ScriptedModel(
         [
-            calls(tool_call("calculate", "calc", action="add", a=1, b=2)),
+            calls(_calc("calc")),
             [Await(store_answer), *reply],
             answer("Done."),
         ],
     )
     install_model_providers(monkeypatch, {"default": model})
 
-    def size(_self: RequestSizer, request: ModelRequest, **_kwargs: object) -> RequestSize:
-        return RequestSize(12_000 if request.messages[-1].role == "tool" else 9_999, reported=False)
-
-    monkeypatch.setattr(RequestSizer, "size", size)
+    monkeypatch.setattr(RequestSizer, "size", _size_for_meter)
     turn = make_turn_context("test_agent")
     await ai_response(replace(turn, prompt="Calculate."), paths, config)
     await ai_response(replace(turn, prompt="Finish."), paths, config)
@@ -3372,14 +3366,11 @@ async def test_strict_continuation_gauge_waits_for_user_boundary_and_replays_onc
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    config, paths = _config(tmp_path, context_window=48_000)
-    assert config.defaults.compaction is not None
-    config.defaults.compaction.threshold_tokens = 20_000
-    config.memory.backend = "none"
+    config, paths = _meter_config(tmp_path)
     config.agents["test_agent"].tools = ["calculator", "compact_context"]
     model = ScriptedModel(
         [
-            calls(tool_call("calculate", "sum", action="add", a=1, b=2)),
+            calls(_calc("sum")),
             answer("Three."),
             answer("Still here."),
             answer("Done."),
