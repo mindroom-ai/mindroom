@@ -7,7 +7,7 @@ import difflib
 import os
 import shutil
 import stat
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Literal
@@ -17,7 +17,7 @@ from pydantic import BaseModel, ConfigDict
 
 from mindroom.agent_loop.helper import complete_prompt
 from mindroom.ai_policy import AIPolicyError, with_agent_ai_policy_scope
-from mindroom.atomic_file import atomic_write_bytes_at
+from mindroom.atomic_file import atomic_write_file_at
 from mindroom.constants import REDACTION_LOOKAHEAD_CHARS, REDACTION_MAX_TEXT_INPUT_CHARS
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.provider import RequestOverrides
@@ -48,7 +48,7 @@ from mindroom.tool_system.skills import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterable
+    from collections.abc import Awaitable, Callable, Iterable, Iterator
     from pathlib import Path
 
     from mindroom.config.main import Config
@@ -183,10 +183,33 @@ def _overlaps(a: str, b: str) -> bool:
     return a.startswith(b + "/") or b.startswith(a + "/")
 
 
-def _write(root_fd: int, path: str, data: bytes, *, mode: int = NEW_SKILL_FILE_MODE) -> None:
+def _preserve_metadata(fd: int, path: str, *, owner: os.stat_result, mode: int) -> None:
+    uid, gid = owner.st_uid, owner.st_gid
+    try:
+        current = os.fstat(fd)
+        if (current.st_uid, current.st_gid) != (uid, gid):
+            os.fchown(fd, uid, gid)
+        # chown can clear setgid, so apply the mode last.
+        os.fchmod(fd, mode)
+        current = os.fstat(fd)
+    except OSError as exc:
+        msg = f"Cannot preserve owner, group, or mode for {path or '.'!r}: {exc}"
+        raise SkillEditError(msg) from exc
+    # chmod may succeed while silently clearing setgid.
+    if (current.st_uid, current.st_gid, stat.S_IMODE(current.st_mode)) != (uid, gid, mode):
+        msg = f"Cannot preserve owner, group, or mode for {path or '.'!r}."
+        raise SkillEditError(msg)
+
+
+def _write(root_fd: int, path: str, data: bytes, *, owner: os.stat_result, mode: int = NEW_SKILL_FILE_MODE) -> None:
     parent, _, name = path.rpartition("/")
-    with open_directory_within_root(root_fd, parent, create=True) as parent_fd:
-        atomic_write_bytes_at(parent_fd, name, data, file_mode=mode)
+    with (
+        open_directory_within_root(root_fd, parent, create=True) as parent_fd,
+        atomic_write_file_at(parent_fd, name) as output,
+    ):
+        output.write(data)
+        output.flush()
+        _preserve_metadata(output.fileno(), path, owner=owner, mode=mode)
 
 
 def _copy_entries(src_fd: int, dst_fd: int, tree: SkillTree, paths: Iterable[str]) -> None:
@@ -197,27 +220,43 @@ def _copy_entries(src_fd: int, dst_fd: int, tree: SkillTree, paths: Iterable[str
                 pass
         else:
             data = read_regular_file_within_root(src_fd, path, max_bytes=entry.st_size)
-            _write(dst_fd, path, data, mode=stat.S_IMODE(entry.st_mode) & 0o777)
+            _write(dst_fd, path, data, owner=entry, mode=entry.st_mode & 0o777)
 
 
-def _directory_modes(tree: SkillTree, paths: Iterable[str]) -> dict[str, int]:
-    """Find original modes of both copied directories and parents recreated by file writes."""
-    directories: dict[str, int] = {}
-    for file_path in paths:
-        path = file_path
-        while path and path not in directories:
-            entry = tree.entries.get(path)
-            if entry is not None and stat.S_ISDIR(entry.st_mode):
-                directories[path] = stat.S_IMODE(entry.st_mode) & 0o777
+def _directory_paths(tree: SkillTree, copied: Iterable[str], files: Iterable[str] = ()) -> set[str]:
+    """Find copied directories and all parents created by file writes."""
+    directories = {""}
+    parents = {path.rpartition("/")[0] for path in files}
+    parents.update(path if stat.S_ISDIR(tree.entries[path].st_mode) else path.rpartition("/")[0] for path in copied)
+    for parent in parents:
+        path = parent
+        while path not in directories:
+            directories.add(path)
             path = path.rpartition("/")[0]
     return directories
 
 
-def _chmod_directories(root_fd: int, modes: dict[str, int]) -> None:
-    # Children come before parents, and no subsequent file write needs permission from these directories.
-    for path in sorted(modes, reverse=True):
-        with open_directory_within_root(root_fd, path) as directory_fd:
-            os.fchmod(directory_fd, modes[path])
+@contextmanager
+def _finalize_directories(root_fd: int, tree: SkillTree, directories: set[str], live: os.stat_result) -> Iterator[None]:
+    try:
+        # Set restrictive permissions only after all writes, and set children before their parents.
+        for path in sorted(directories, reverse=True):
+            with open_directory_within_root(root_fd, path) as directory_fd:
+                existing = tree.entries.get(path) if path else live
+                if existing is None or not stat.S_ISDIR(existing.st_mode):
+                    # New directories keep their umask-filtered permissions and inherit the skill root's setgid.
+                    existing = live
+                    mode = (os.fstat(directory_fd).st_mode & 0o777) | (live.st_mode & stat.S_ISGID)
+                else:
+                    mode = existing.st_mode & (0o777 | stat.S_ISGID)
+                _preserve_metadata(directory_fd, path, owner=existing, mode=mode)
+        yield
+    except (OSError, SkillEditError):
+        # Restore access top-down so the caller can remove the unpublished tree.
+        for path in sorted(directories):
+            with suppress(OSError), open_directory_within_root(root_fd, path) as directory_fd:
+                os.fchmod(directory_fd, 0o700)
+        raise
 
 
 def _backup(root_fd: int, skill_fd: int, directory: str, tree: SkillTree) -> str:
@@ -232,14 +271,9 @@ def _backup(root_fd: int, skill_fd: int, directory: str, tree: SkillTree) -> str
             with open_directory_within_root(backups_fd, f"{staging}/{directory}", create=True) as backup_fd:
                 _copy_entries(skill_fd, backup_fd, tree, tree.entries)
                 read_regular_file_within_root(backup_fd, SKILL_FILENAME)
-                modes = _directory_modes(tree, tree.entries)
-                modes[""] = stat.S_IMODE(os.fstat(skill_fd).st_mode) & 0o777
-                try:
-                    _chmod_directories(backup_fd, modes)
+                directories = _directory_paths(tree, tree.entries)
+                with _finalize_directories(backup_fd, tree, directories, os.fstat(skill_fd)):
                     os.rename(staging, stamp, src_dir_fd=backups_fd, dst_dir_fd=backups_fd)
-                except OSError:
-                    _chmod_directories(backup_fd, dict.fromkeys(modes, 0o700))
-                    raise
             os.fsync(backups_fd)
         finally:
             with suppress(FileNotFoundError):
@@ -260,28 +294,25 @@ def _replace(
     os.mkdir(staging, mode=0o700, dir_fd=root_fd)
     try:
         with open_directory_within_root(root_fd, staging) as staged_fd:
+            live = os.fstat(live_fd)
             _copy_entries(live_fd, staged_fd, tree, preserved)
             for path, data in files.items():
                 existing = tree.active_files.get(path)
-                mode = NEW_SKILL_FILE_MODE if existing is None else stat.S_IMODE(existing.st_mode) & 0o777
-                _write(staged_fd, path, data, mode=mode)
+                if existing is None:
+                    _write(staged_fd, path, data, owner=live)
+                else:
+                    _write(staged_fd, path, data, owner=existing, mode=existing.st_mode & 0o777)
             if read_regular_file_within_root(staged_fd, SKILL_FILENAME) != files[SKILL_FILENAME]:
                 msg = "Staged SKILL.md did not match the validated replacement."
                 raise SkillEditError(msg)
-            live = os.fstat(live_fd)
             current = os.stat(directory, dir_fd=root_fd, follow_symlinks=False)
             live_tree = inventory_skill_tree(live_fd, include_hidden=True)
             if not os.path.samestat(live, current) or _revision(live_tree) != _revision(tree):
                 msg = "Skill changed during compaction; retry against its current contents."
                 raise SkillEditError(msg)
-            modes = _directory_modes(tree, preserved | files.keys())
-            modes[""] = stat.S_IMODE(live.st_mode) & 0o777
-            try:
-                _chmod_directories(staged_fd, modes)
+            directories = _directory_paths(tree, preserved, files)
+            with _finalize_directories(staged_fd, tree, directories, live):
                 _swap(root_fd, directory, staging, old)
-            except OSError:
-                _chmod_directories(staged_fd, dict.fromkeys(modes, 0o700))
-                raise
     finally:
         with suppress(FileNotFoundError):
             shutil.rmtree(staging, dir_fd=root_fd)

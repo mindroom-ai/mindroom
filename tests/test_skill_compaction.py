@@ -255,6 +255,126 @@ async def test_apply_backs_up_tree_before_replacement(library: _Library, monkeyp
     assert skipped.status == "skipped"
 
 
+def _simulate_cross_user_compaction(skill: Path, monkeypatch: pytest.MonkeyPatch) -> dict[int, tuple[int, int]]:
+    """Give the skill root, its existing entries, and freshly created entries distinct owners without root."""
+    live = skill.stat()
+    original_inodes = {live.st_ino, *(path.stat().st_ino for path in skill.rglob("*"))}
+    owners = {live.st_ino: (live.st_uid + 1, live.st_gid + 1)}
+    fstat = os.fstat
+
+    def simulated_fstat(fd: int) -> os.stat_result:
+        status = fstat(fd)
+        if status.st_dev != live.st_dev or (status.st_ino in original_inodes and status.st_ino not in owners):
+            return status
+        uid, gid = owners.get(status.st_ino, (live.st_uid + 2, live.st_gid + 2))
+        return os.stat_result((*status[:4], uid, gid, *status[6:]))
+
+    def simulated_fchown(fd: int, uid: int, gid: int) -> None:
+        status = fstat(fd)
+        assert status.st_ino not in original_inodes, "Ownership must never be updated on the live tree."
+        owners[status.st_ino] = (uid, gid)
+        if status.st_mode & stat.S_ISGID:
+            os.fchmod(fd, stat.S_IMODE(status.st_mode) & ~stat.S_ISGID)
+
+    monkeypatch.setattr(os, "fstat", simulated_fstat)
+    monkeypatch.setattr(os, "fchown", simulated_fchown)
+    return owners
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("setgid", [0, stat.S_ISGID])
+async def test_apply_preserves_ownership_and_directory_setgid(
+    library: _Library,
+    monkeypatch: pytest.MonkeyPatch,
+    setgid: int,
+) -> None:
+    """Retained entries keep their individual owners and modes; new entries inherit from the skill root."""
+    skill = _skill(library.root)
+    skill.chmod(0o750 | setgid)
+    guides = skill / "guides"
+    guides.mkdir()
+    guides.chmod(0o700 | setgid)
+    if setgid and not all(path.stat().st_mode & stat.S_ISGID for path in (skill, guides)):
+        pytest.skip("The test filesystem does not support directory setgid.")
+    (guides / "marker.md").write_text("Original guidance.")
+    (skill / "opaque.dat").write_bytes(b"\xff")
+    retained = {path.relative_to(skill): path.stat() for path in skill.rglob("*")}
+    owners = _simulate_cross_user_compaction(skill, monkeypatch)
+    skill_owner = owners[skill.stat().st_ino]
+    _install(monkeypatch, _plan(support_files={"guides/marker.md": "Updated guidance.", "guides/new/note.md": "New."}))
+
+    [result] = await compact_skills(library.config, library.paths, "helper", apply=True)
+
+    assert result.status == "applied", result.error
+    assert result.backup_path is not None
+    for root in (skill, result.backup_path):
+        status = root.stat()
+        assert owners[status.st_ino] == skill_owner
+        assert stat.S_IMODE(status.st_mode) == 0o750 | setgid
+        for relative, original in retained.items():
+            status = (root / relative).stat()
+            assert owners[status.st_ino] == (original.st_uid, original.st_gid)
+            assert stat.S_IMODE(status.st_mode) == stat.S_IMODE(original.st_mode)
+    new_directory = (skill / "guides/new").stat()
+    assert owners[new_directory.st_ino] == skill_owner
+    assert new_directory.st_mode & stat.S_ISGID == setgid
+    assert owners[(skill / "guides/new/note.md").stat().st_ino] == skill_owner
+
+
+@pytest.mark.parametrize("failure", ["backup", "staging"])
+@pytest.mark.asyncio
+async def test_apply_refuses_unpreservable_ownership(
+    library: _Library,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    """Do not swap the live tree if either temporary tree cannot preserve ownership."""
+    skill = _skill(library.root)
+    skill.chmod(0o750)
+    guides = skill / "guides"
+    guides.mkdir()
+    (guides / "marker.md").write_text("Original guidance.")
+    guides.chmod(0o500)  # The failure must still clean up a directory whose mode has already been restored.
+    before = _snapshot(skill)
+    paths = [skill, *skill.rglob("*")]
+    original_metadata = [path.stat() for path in paths]
+    owners = _simulate_cross_user_compaction(skill, monkeypatch)
+    skill_owner = owners[skill.stat().st_ino]
+    chown = os.fchown
+
+    def refuse_chown(fd: int, uid: int, gid: int) -> None:
+        if (
+            (uid, gid) == skill_owner
+            and stat.S_ISDIR(os.fstat(fd).st_mode)
+            and ("new.md" in os.listdir(fd)) == (failure == "staging")
+        ):
+            raise PermissionError(errno.EPERM, "Cannot change ownership")
+        chown(fd, uid, gid)
+
+    monkeypatch.setattr(os, "fchown", refuse_chown)
+    _install(monkeypatch, _plan(support_files={"guides/marker.md": "Updated guidance.", "new.md": "New."}))
+
+    [result] = await compact_skills(library.config, library.paths, "helper", apply=True)
+
+    assert result.status == "error"
+    assert result.error is not None
+    assert "preserve owner, group" in result.error
+    assert _snapshot(skill) == before
+    # Exclude atime: just reading the skill can update it.
+    for path, original in zip(paths, original_metadata, strict=True):
+        current = path.stat()
+        assert current[:7] == original[:7]
+        assert (current.st_mtime_ns, current.st_ctime_ns) == (original.st_mtime_ns, original.st_ctime_ns)
+    assert list(library.root.glob(".compact-*")) == []
+    if failure == "backup":
+        assert result.backup_path is None
+        assert list((library.root / ".backups").iterdir()) == []
+    else:
+        assert result.backup_path is not None
+        assert _snapshot(result.backup_path) == before
+        assert list((library.root / ".backups").iterdir()) == [result.backup_path.parent]
+
+
 @pytest.mark.asyncio
 async def test_force_only_selects_learner_owned_and_reports_unmatched(
     library: _Library,
@@ -392,10 +512,10 @@ async def test_apply_rolls_back_failed_replacement(
     _install(monkeypatch, _plan(support_files={"new.txt": "replacement"}))
     write, rename = compaction._write, os.rename
 
-    def refuse_write(root_fd: int, path: str, data: bytes, *, mode: int = 0o644) -> None:
+    def refuse_write(root_fd: int, path: str, data: bytes, *, owner: os.stat_result, mode: int = 0o644) -> None:
         if path == "new.txt":
             raise OSError(errno.ENOSPC, "staging write failed")
-        write(root_fd, path, data, mode=mode)
+        write(root_fd, path, data, owner=owner, mode=mode)
 
     def refuse_swap(src: str, dst: str, **kwargs: int) -> None:
         if src.startswith(".compact-stage-") and dst == skill.name:
