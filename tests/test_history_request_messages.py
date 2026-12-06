@@ -959,7 +959,7 @@ def test_continuation_notice_replays_between_answers_without_using_a_history_slo
 
 def test_output_limit_correction_does_not_displace_the_user_prompt() -> None:
     prompt = Message(role="user", content="Check the draft.")
-    correction = OutputLimitPolicy().retry_empty_output()
+    correction = OutputLimitPolicy().retry_empty_output([prompt])
     assert correction is not None
     final = Message(role="assistant", content="The draft looks good.")
     run = replace(_agent_run("earlier"), messages=[prompt, Message.from_dict(correction.to_dict()), final])

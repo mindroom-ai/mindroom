@@ -147,16 +147,16 @@ def _append_queued_notice_if_needed(
         logger.info("queued_message_notice_injected", response_turn_id=response_turn_id)
 
 
-def told_to_pause(messages: Sequence[Message]) -> bool:
-    """Return whether the request ``messages[-1]`` answers carried this reply's notice, and its newer message waits.
+def told_to_pause(request_messages: Sequence[Message]) -> bool:
+    """Return whether the request carried this reply's notice and its newer message still waits.
 
-    Only a notice after that request's last assistant message counts, so a run that never read the notice, such as a
-    subagent of a paused batch or a run whose queue emptied, is not told to pause by another run's notice or by history.
+    Exclude the response to this request. Only a notice after the request's last assistant message counts, so a run
+    that never read the notice, such as a subagent of a paused batch, is not told to pause by another run's notice.
     """
     context = _queued_message_notice_context.get()
     if context is None or context.state is None or not context.state.has_interrupting_messages():
         return False
-    for message in reversed(messages[:-1]):
+    for message in reversed(request_messages):
         if message.role == "assistant":
             return False
         if _is_response_notice(message, context.response_turn_id):
@@ -312,7 +312,7 @@ def queued_notice_on_text_continuation(
         context = _queued_message_notice_context.get()
         if not isinstance(decision, ContinueText) or not state.can_request or context is None:
             return decision
-        if told_to_pause(state.messages):
+        if told_to_pause(state.messages[:-1]):
             return StopText()
         # Without a judge an owning reply yields at the accepted answer, rather than requesting another wrap-up.
         if (

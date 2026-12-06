@@ -66,7 +66,7 @@ class OutputLimitPolicy:
         logger.warning("tool_calls_cut_off_by_output_limit", cut_off_responses=self._cut_off_responses)
         return cut_off_tool_answers(messages[-1])
 
-    def retry_empty_output(self) -> Message | None:
+    def retry_empty_output(self, _messages: Sequence[Message]) -> Message | None:
         """Return the runtime notice for an empty or reasoning-only response, if a retry remains."""
         if not self._take_retry():
             return None

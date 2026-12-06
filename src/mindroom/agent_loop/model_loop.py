@@ -212,6 +212,7 @@ type AfterTurnHook = Callable[[LoopState, ModelRequest, Message], Awaitable[None
 type ContinueAfterTextHook = Callable[[LoopState, TurnCompleted], Awaitable[TextContinuation]]
 type RewriteToolCalls = Callable[[list[dict[str, Any]], Mapping[str, ToolFunction]], list[dict[str, Any]]]
 type AnswerToolCalls = Callable[[Sequence[Message], StopReason | None], list[Message] | None]
+type RetryEmptyOutput = Callable[[Sequence[Message]], Message | None]
 type PlanToolBatchHook = Callable[[LoopState, ToolBatch], Awaitable[ToolBatch]]
 type BeforeDispatchHook = Callable[[LoopState, Sequence[PlannedCall]], Awaitable[None]]
 type AfterToolBatchHook = Callable[[list[Message], Sequence[Message]], Awaitable[bool | None]]
@@ -270,8 +271,9 @@ class LoopHooks:
       together with the turn's stop reason; when it returns result messages, one per call in call order, they answer
       the batch in place of running it, and each call is recorded and announced as a failed call (the output-limit
       policy).
-    - ``retry_empty_output``: may return a runtime notice to correct an output-limit stop with no text or calls.
-      Without a notice, the stop raises ``ModelOutputLimitError``.
+    - ``retry_empty_output``: sees the request messages, without an appended assistant response, and may return a
+      runtime notice to correct an output-limit stop with no text or calls. Without a notice, the stop raises
+      ``ModelOutputLimitError``.
     - ``rewrite_tool_calls``: rewrites an assistant message's tool calls before they are resolved to functions
       (portable tool search), preserving call order; the rewritten calls are what the message stores.
     - ``plan_tool_batch``: awaited after admission and before recording or checkpointing the batch. It may decline
@@ -302,7 +304,7 @@ class LoopHooks:
     after_turn: tuple[AfterTurnHook, ...] = ()
     continue_after_text: tuple[ContinueAfterTextHook, ...] = ()
     answer_tool_calls: AnswerToolCalls | None = None
-    retry_empty_output: Callable[[], Message | None] | None = None
+    retry_empty_output: RetryEmptyOutput | None = None
     rewrite_tool_calls: RewriteToolCalls | None = None
     plan_tool_batch: PlanToolBatchHook | None = None
     before_dispatch: BeforeDispatchHook | None = None
@@ -1135,7 +1137,7 @@ async def _stream_turn(  # noqa: C901, PLR0912, PLR0915
             if (
                 not state.can_request
                 or hooks.retry_empty_output is None
-                or (notice := hooks.retry_empty_output()) is None
+                or (notice := hooks.retry_empty_output(state.messages)) is None
             ):
                 raise
             billing_messages = []
@@ -1301,6 +1303,7 @@ __all__ = [
     "PassText",
     "PlanToolBatchHook",
     "RequestDecision",
+    "RetryEmptyOutput",
     "RewriteToolCalls",
     "SendRequest",
     "StopText",

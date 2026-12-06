@@ -2610,16 +2610,15 @@ async def test_queue_is_absent_from_judgment_notice_pause_and_wait_release() -> 
 
     attempted, acknowledge = _acknowledgements("$queued", "$later", "$last")
     gate = MidTurnGate(active_text="Do the task", evaluate=evaluate, requester_id=_REQUESTER, on_defer=acknowledge)
-    answered = Message(role="assistant", content="Working on it")
     # An earlier message's notice is still in the request, so only the queue decides whether it tells the reply to pause.
     queue.add_waiting_human_message("$earlier", text="Stop", requester_id=_REQUESTER)
     messages = _resumed_messages()
     with queued_message_signal_context(queue):
         await queued_notice_after_tool_batch(_NOTICE)(messages, ())
-        assert told_to_pause([*messages, answered])
+        assert told_to_pause(messages)
         queue.consume_waiting_human_message("$earlier")
         queue.add_waiting_human_message("$queued", text="Also do X", requester_id=_REQUESTER, mode=MidTurnMode.QUEUE)
-        assert not told_to_pause([*messages, answered])
+        assert not told_to_pause(messages)
         await queued_notice_after_tool_batch(_NOTICE)(messages, ())
         assert not _has_notice(messages)
 

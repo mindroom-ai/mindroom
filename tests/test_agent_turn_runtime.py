@@ -20,7 +20,7 @@ import pytest
 from structlog.testing import capture_logs
 
 from mindroom import ai, loop_hooks, response_turn
-from mindroom.agent_loop.output_limit import _CUT_OFF_TOOL_CALL_RESULT
+from mindroom.agent_loop.output_limit import _CUT_OFF_TOOL_CALL_RESULT, _EMPTY_OUTPUT_LIMIT_NOTICE
 from mindroom.agent_loop.run import run_agent
 from mindroom.agents import create_agent
 from mindroom.ai import ai_response, stream_agent_response
@@ -1011,6 +1011,44 @@ async def test_a_queued_message_is_announced_after_a_tool_batch(
     notice = reply.config.get_prompt("QUEUED_MESSAGE_NOTICE_TEXT")
     assert reply.model.requests[1].messages[-1].content == notice
     assert all(message.content != notice for message in reply.model.requests[0].messages)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("probe")
+@pytest.mark.parametrize("reasoning", [None, "Thinking..."], ids=["empty", "reasoning-only"])
+async def test_a_queued_message_prevents_retry_after_a_cut_off_wrap_up(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reasoning: str | None,
+) -> None:
+    """A cut-off wrap-up ends the turn without another request or a corrective notice."""
+    reply = _reply(
+        tmp_path,
+        monkeypatch,
+        [
+            calls(tool_call("touch", "call_1", label="a")),
+            [
+                TurnCompleted(
+                    message=Message(role="assistant", reasoning_content=reasoning),
+                    stop_reason="output_limit",
+                ),
+            ],
+            answer("Unexpected retry."),
+        ],
+    )
+
+    with queued_message_signal_context(_QueuedState(pending=True)):
+        chunks = await _stream(reply)
+
+    assert len(reply.model.requests) == 2
+    first, wrap_up = reply.model.requests
+    assert is_queued_notice_message(wrap_up.messages[-1])
+    [failure] = [chunk for chunk in chunks if isinstance(chunk, FailedReply)]
+    assert isinstance(failure.error, ModelOutputLimitError)
+    assert all(
+        message.content != _EMPTY_OUTPUT_LIMIT_NOTICE
+        for message in (*first.messages, *wrap_up.messages, *_stored(reply).messages)
+    )
 
 
 def _notice_markers(messages: Sequence[Message]) -> list[object]:
