@@ -11,8 +11,12 @@ import nio
 
 from mindroom.constants import THREAD_SUMMARY_CONTENT_KEY
 from mindroom.matrix.conversation_reads import complete_thread_history
-from mindroom.matrix.event_info import origin_server_ts_from_event_source
-from mindroom.matrix.history_visibility import RoomHistoryState, filter_event_ids, read_event_timestamp
+from mindroom.matrix.history_visibility import (
+    RoomHistoryState,
+    filter_event_ids,
+    is_valid_history_timestamp,
+    read_event_timestamp,
+)
 from mindroom.requester_identity import equivalent_requester_ids, is_human_requester_id, is_persisted_managed_entity_id
 from mindroom.thread_tags import THREAD_TAGS_EVENT_TYPE, parse_thread_tag_state_key
 
@@ -123,7 +127,7 @@ class RoomReadHistoryWindow:
 
     async def allows_timestamp(self, timestamp: object) -> bool:
         """Return whether the timestamp is valid and within the requester's view."""
-        if self._state is None or not isinstance(timestamp, int) or isinstance(timestamp, bool):
+        if self._state is None or not is_valid_history_timestamp(timestamp):
             return False
         visibility = self._state.visibility
         if self._visibility_ts is not None and timestamp < self._visibility_ts:
@@ -320,9 +324,11 @@ async def read_room_history_window(
                 return RoomReadHistoryWindow(context, room_id, None, None)
             state_events = response.events
         state = RoomHistoryState.from_events(state_events)
-        timestamp = origin_server_ts_from_event_source(state.visibility_event)
-        if not isinstance(timestamp, int):
-            return RoomReadHistoryWindow(context, room_id, state if state.visibility_event is None else None, None)
+        if state.visibility_event is None:
+            return RoomReadHistoryWindow(context, room_id, state, None)
+        timestamp = state.visibility_event.get("origin_server_ts")
+        if not is_valid_history_timestamp(timestamp):
+            return RoomReadHistoryWindow(context, room_id, None, None)
     except Exception:
         return RoomReadHistoryWindow(context, room_id, None, None)
     return RoomReadHistoryWindow(context, room_id, state, timestamp)

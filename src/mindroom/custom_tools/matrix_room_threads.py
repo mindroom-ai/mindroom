@@ -30,6 +30,7 @@ from mindroom.matrix.client_visible_messages import (
 from mindroom.matrix.room_thread_pages import (
     MAX_FILTERED_THREADS_PAGES,
     RoomThreadsPageError,
+    bundled_thread_metadata,
     room_thread_mode_from_state_events,
 )
 from mindroom.matrix.room_thread_reads import (
@@ -107,14 +108,6 @@ class _RoomThreads:
     include_standalone_roots: bool = True
 
 
-def _thread_metadata(source: dict[str, Any]) -> dict[str, Any]:
-    """Return the event's bundled `m.thread` aggregation, empty when any level of it is malformed."""
-    unsigned = source.get("unsigned")
-    relations = unsigned.get("m.relations") if isinstance(unsigned, dict) else None
-    thread_metadata = relations.get("m.thread") if isinstance(relations, dict) else None
-    return thread_metadata if isinstance(thread_metadata, dict) else {}
-
-
 def _thread_row(room_id: str, event: ThreadRootEvent) -> dict[str, object] | None:
     """Return a well-formed root's row from its bundled metadata; its `body_preview` is read later."""
     event_id, sender, timestamp, source = event.event_id, event.sender, event.server_timestamp, event.source
@@ -127,7 +120,7 @@ def _thread_row(room_id: str, event: ThreadRootEvent) -> dict[str, object] | Non
     ):
         logger.warning("Skipping malformed room thread root", room_id=room_id, event_type=type(event).__name__)
         return None
-    thread_metadata = _thread_metadata(source)
+    thread_metadata = bundled_thread_metadata(source)
     reply_count = thread_metadata.get("count")
     latest_event = thread_metadata.get("latest_event")
     latest_activity_ts = latest_event.get("origin_server_ts") if isinstance(latest_event, dict) else None
@@ -330,7 +323,7 @@ async def _check_questions(  # noqa: C901
         # A question counts only in a thread the requester started.
         if event.sender not in requester_ids or not isinstance(event.source, dict):
             continue
-        meta = _thread_metadata(event.source)
+        meta = bundled_thread_metadata(event.source)
         if isinstance(latest_reply := meta.get("io.mindroom.latest_reply"), dict):
             question_times[tid] = await reply_question_ts(latest_reply)
         elif (

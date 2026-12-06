@@ -23,8 +23,7 @@ import nio
 from mindroom.constants import tracking_dir
 from mindroom.durable_write import write_json_file_durable
 from mindroom.logging_config import get_logger
-from mindroom.matrix.event_info import origin_server_ts_from_event_source
-from mindroom.matrix.history_visibility import RoomHistoryState, read_event_timestamp
+from mindroom.matrix.history_visibility import RoomHistoryState, is_valid_history_timestamp, read_event_timestamp
 from mindroom.thread_tags import AUTOMATIC_THREAD_TAG_EXCLUSIONS, COERCED_TAG_MAX_LENGTH, list_tagged_threads
 
 if TYPE_CHECKING:
@@ -247,16 +246,11 @@ async def _count_tag_usage(
     state_events: Sequence[Mapping[str, object]],
     *,
     visibility_ts: int | None,
-    verify_roots: bool,
 ) -> Counter[str]:
     """Count only tags visible to the whole room, not to a particular membership."""
 
     async def allows_timestamp(timestamp: object) -> bool:
-        return (
-            isinstance(timestamp, int)
-            and not isinstance(timestamp, bool)
-            and (visibility_ts is None or timestamp >= visibility_ts)
-        )
+        return is_valid_history_timestamp(timestamp) and (visibility_ts is None or timestamp >= visibility_ts)
 
     async def allows_root(root: str) -> bool:
         return await allows_timestamp(await read_event_timestamp(client, room_id, root))
@@ -266,7 +260,7 @@ async def _count_tag_usage(
         room_id,
         state_events=state_events,
         allows_timestamp=allows_timestamp if visibility_ts is not None else None,
-        allows_thread_root=allows_root if verify_roots else None,
+        allows_thread_root=allows_root if visibility_ts is not None else None,
     )
     usage: Counter[str] = Counter()
     for state in listing.tag_state.values():
@@ -339,14 +333,12 @@ async def maybe_rebuild_tag_vocabulary(
                 _remember_boundary(_rebuild_retry_not_before, scope_key, now + _REBUILD_FAILURE_RETRY_DELAY)
                 return None
             visibility_event = state.visibility_event
-            timestamp = origin_server_ts_from_event_source(visibility_event)
+            timestamp = visibility_event.get("origin_server_ts") if visibility_event is not None else None
+            visibility_ts = timestamp if is_valid_history_timestamp(timestamp) else None
             policy_event_id = visibility_event.get("event_id") if visibility_event is not None else None
             if (
                 state.visibility not in {"shared", "world_readable"}
-                or (
-                    visibility_event is not None
-                    and (not isinstance(timestamp, int) or not isinstance(policy_event_id, str))
-                )
+                or (visibility_event is not None and (visibility_ts is None or not isinstance(policy_event_id, str)))
                 or (visibility_event is None and not state.has_initial_visibility)
             ):
                 _snapshot_path(runtime_paths, room_id).unlink(missing_ok=True)
@@ -359,7 +351,7 @@ async def maybe_rebuild_tag_vocabulary(
                 snapshot is not None
                 and snapshot.policy_event_id == policy_event_id
                 and not _snapshot_is_stale(snapshot, now=now, timezone_name=config.timezone)
-                and (timestamp is None or snapshot.built_at.timestamp() * 1000 >= timestamp)
+                and (visibility_ts is None or snapshot.built_at.timestamp() * 1000 >= visibility_ts)
             ):
                 _remember_boundary(_last_confirmed_fresh_boundaries, scope_key, boundary)
                 _rebuild_retry_not_before.pop(scope_key, None)
@@ -374,8 +366,7 @@ async def maybe_rebuild_tag_vocabulary(
                 client,
                 room_id,
                 response.events,
-                visibility_ts=timestamp if isinstance(timestamp, int) else None,
-                verify_roots=not state.has_initial_visibility,
+                visibility_ts=visibility_ts,
             )
             rebuilt = _TagVocabularySnapshot(
                 built_at=now,

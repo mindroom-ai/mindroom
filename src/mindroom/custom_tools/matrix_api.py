@@ -118,6 +118,28 @@ class _MatrixSearchResponse(nio.Response):
 _SearchKey = Literal["content.body", "content.name", "content.topic"]
 
 
+def _prepare_ranked_search_replay(
+    filter_payload: dict[str, object],
+    *,
+    server_limit: int,
+    response_size: int,
+    seen_foreign_rooms: set[str],
+    excluded_rooms: set[str],
+) -> int | None:
+    """Adjust the wire filter and return the next limit, or None when there is nothing left to try."""
+    not_rooms = filter_payload.get("not_rooms", [])
+    if isinstance(not_rooms, list) and (new_foreign := seen_foreign_rooms - excluded_rooms):
+        filter_payload["not_rooms"] = [*not_rooms, *sorted(new_foreign)]
+        excluded_rooms.update(new_foreign)
+        return server_limit
+    if response_size >= server_limit:
+        # A full cursorless page may have cut off lower-ranked visible hits in the same room.
+        server_limit *= 2
+        filter_payload["limit"] = server_limit
+        return server_limit
+    return None
+
+
 class MatrixApiTools(Toolkit):
     """Expose a small low-level Matrix API surface to agents."""
 
@@ -1324,6 +1346,7 @@ class MatrixApiTools(Toolkit):
         event_context: dict[str, object] | None,
     ) -> str:
         requested_limit = 10 if limit is None else limit
+        server_limit = requested_limit
         try:
             request_body = self._build_search_request_body(
                 room_id=room_id,
@@ -1348,7 +1371,7 @@ class MatrixApiTools(Toolkit):
         filter_payload = room_events["filter"]
         assert isinstance(filter_payload, dict)
         not_rooms = filter_payload.get("not_rooms", [])
-        retry_ranked = next_batch is None and resolved_order_by == "rank" and isinstance(not_rooms, list)
+        retry_ranked = next_batch is None and resolved_order_by == "rank"
         excluded_rooms = {room for room in not_rooms if isinstance(room, str)} if isinstance(not_rooms, list) else set()
         seen_foreign_rooms: set[str] = set()
         request_json = nio.Api.to_json(request_body)
@@ -1386,7 +1409,7 @@ class MatrixApiTools(Toolkit):
                     room_id=room_id,
                     count=response.count,
                     next_batch=response.next_batch,
-                    results=page_visible,
+                    results=page_visible[:requested_limit],
                 )
             if retry_ranked:
                 seen_foreign_rooms.update(
@@ -1403,18 +1426,23 @@ class MatrixApiTools(Toolkit):
             visible_results.extend(page_visible[:requested_limit])
             current_batch = response.next_batch.strip() if response.next_batch is not None else None
             if not current_batch or current_batch in seen_batches:
-                if not (
-                    retry_ranked
-                    and len(visible_results) < requested_limit
-                    and page + 1 < MAX_FILTERED_THREADS_PAGES
-                    and (new_foreign := seen_foreign_rooms - excluded_rooms)
-                ):
+                can_replay = (
+                    retry_ranked and len(visible_results) < requested_limit and page + 1 < MAX_FILTERED_THREADS_PAGES
+                )
+                replay_limit = (
+                    _prepare_ranked_search_replay(
+                        filter_payload,
+                        server_limit=server_limit,
+                        response_size=len(response.results),
+                        seen_foreign_rooms=seen_foreign_rooms,
+                        excluded_rooms=excluded_rooms,
+                    )
+                    if can_replay
+                    else None
+                )
+                if replay_limit is None:
                     break
-                # Ranked search can fill its only page with predecessor hits. Replay without those rooms.
-                assert isinstance(not_rooms, list)
-                not_rooms = [*not_rooms, *sorted(new_foreign)]
-                filter_payload["not_rooms"] = not_rooms
-                excluded_rooms.update(new_foreign)
+                server_limit = replay_limit
                 request_json = nio.Api.to_json(request_body)
                 visible_results = []
                 current_batch = None

@@ -33,6 +33,7 @@ __all__ = [
     "ROOM_HISTORY_MESSAGE_TYPES",
     "RoomThreadsPageError",
     "ThreadRootEvent",
+    "bundled_thread_metadata",
     "event_activity_ts",
     "is_standalone_thread_root",
     "is_thread_root_event",
@@ -93,13 +94,14 @@ def _matrix_int(value: object) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
-def _bundled_thread(source: Mapping[str, Any]) -> dict[str, Any]:
+def bundled_thread_metadata(source: Mapping[str, Any]) -> dict[str, Any]:
+    """Return the event's bundled `m.thread` aggregation, empty for malformed metadata."""
     return _object(_object(_object(source.get("unsigned")).get("m.relations")).get("m.thread"))
 
 
 def _has_bundled_thread_replies(source: Mapping[str, Any]) -> bool:
     """Report whether the server bundled replies to this root."""
-    bundle = _bundled_thread(source)
+    bundle = bundled_thread_metadata(source)
     return (_matrix_int(bundle.get("count")) or 0) > 0 or isinstance(bundle.get("latest_event"), dict)
 
 
@@ -109,7 +111,7 @@ def is_thread_root_event(event: object) -> TypeGuard[ThreadRootEvent]:
 
 
 def _activity_ts(source: dict[str, Any], root_ts: object) -> int:
-    latest_ts = _matrix_int(_object(_bundled_thread(source).get("latest_event")).get("origin_server_ts"))
+    latest_ts = _matrix_int(_object(bundled_thread_metadata(source).get("latest_event")).get("origin_server_ts"))
     return latest_ts if latest_ts is not None else _matrix_int(root_ts) or 0
 
 

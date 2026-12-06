@@ -6,7 +6,7 @@ import asyncio
 from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeGuard
 from weakref import WeakKeyDictionary
 
 import nio
@@ -14,7 +14,14 @@ import nio
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable
 
-__all__ = ["RoomHistory", "RoomHistoryState", "filter_event_ids", "read_event_timestamp", "read_room_history"]
+__all__ = [
+    "RoomHistory",
+    "RoomHistoryState",
+    "filter_event_ids",
+    "is_valid_history_timestamp",
+    "read_event_timestamp",
+    "read_room_history",
+]
 
 # Matrix's history visibilities from the least strict; a value Matrix does not define counts as `joined`.
 _STRICTNESS = {"world_readable": 0, "shared": 1, "invited": 2, "joined": 3}
@@ -29,6 +36,11 @@ _HIDDEN_EVENT_ERRCODES = frozenset({"M_NOT_FOUND", "M_FORBIDDEN"})
 _MAX_CACHED_EVENT_TIMESTAMPS = 4096
 _EVENT_LOOKUP_CONCURRENCY = 8
 _event_timestamps: WeakKeyDictionary[object, OrderedDict[tuple[str, str], int]] = WeakKeyDictionary()
+
+
+def is_valid_history_timestamp(value: object) -> TypeGuard[int]:
+    """Require an integer Matrix timestamp, not a boolean, for history authorization."""
+    return isinstance(value, int) and not isinstance(value, bool)
 
 
 async def read_event_timestamp(client: nio.AsyncClient, room_id: str, event_id: str) -> int | None:
@@ -54,7 +66,7 @@ async def read_event_timestamp(client: nio.AsyncClient, room_id: str, event_id: 
     if not isinstance(source, Mapping) or ("room_id" in source and source["room_id"] != room_id):
         return None
     timestamp = source.get("origin_server_ts")
-    if not isinstance(timestamp, int) or isinstance(timestamp, bool):
+    if not is_valid_history_timestamp(timestamp):
         return None
     if cache is not None:
         cache[key] = timestamp
@@ -175,7 +187,7 @@ async def read_room_history(client: nio.AsyncClient, room_id: str, user_id: str)
 
 def _member_timestamp(event: Mapping[str, Any]) -> int:
     timestamp = event.get("origin_server_ts")
-    if not isinstance(timestamp, int) or isinstance(timestamp, bool):
+    if not is_valid_history_timestamp(timestamp):
         msg = "Membership event has no valid origin_server_ts."
         raise TypeError(msg)
     return timestamp

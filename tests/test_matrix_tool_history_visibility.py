@@ -670,14 +670,20 @@ async def test_restricted_search_only_returns_cursors_that_lead_to_visible_hits(
     ctx.client._send.side_effect = search
     with tool_runtime_context(ctx):
         tool = MatrixApiTools()
-        result = json.loads(await tool.matrix_api_read("search", search_term="needle", limit=1))
+        result = json.loads(await tool.matrix_api_read("search", search_term="needle", order_by="recent", limit=1))
         assert [hit["event_id"] for hit in result["results"]] == expected
         assert result["count"] == len(expected)
         assert result["next_batch"] == ("2" if has_more else None)
         assert ctx.client._send.await_count == len(hits)
         if has_more:
             followup = json.loads(
-                await tool.matrix_api_read("search", search_term="needle", limit=1, next_batch=result["next_batch"]),
+                await tool.matrix_api_read(
+                    "search",
+                    search_term="needle",
+                    order_by="recent",
+                    limit=1,
+                    next_batch=result["next_batch"],
+                ),
             )
             assert [hit["event_id"] for hit in followup["results"]] == ["$hit-2"]
             assert followup["next_batch"] is None
@@ -963,3 +969,70 @@ async def test_ranked_search_retries_without_predecessors_unless_out_of_pages(
         assert events["order_by"] == "rank"
         assert events["filter"].get("not_rooms", []) == initial_exclusions + ([predecessor] if index else [])
     assert caller_filter is None or caller_filter["not_rooms"] == initial_exclusions
+
+
+@pytest.mark.parametrize(
+    ("ranked_ids", "limit", "expected_requests", "expected_ids"),
+    [
+        (["$hidden", "$first"], 1, [(1, []), (2, [])], ["$first"]),
+        (
+            ["$predecessor", "$hidden", "$first"],
+            1,
+            [(1, []), (1, ["!old:localhost"]), (2, ["!old:localhost"])],
+            ["$first"],
+        ),
+        (["$hidden"], 2, [(2, [])], []),
+        (["$hidden", "$first", "$second", "$third"], 2, [(2, []), (4, [])], ["$first", "$second"]),
+    ],
+    ids=["hidden-local", "predecessor-then-hidden-local", "short-page", "replace-and-cap"],
+)
+async def test_cursorless_ranked_search_widens_full_pages_with_hidden_hits(
+    ranked_ids: list[str],
+    limit: int,
+    expected_requests: list[tuple[int, list[str]]],
+    expected_ids: list[str],
+) -> None:
+    """Synapse ranks bot-visible hits, applies the wire limit, and provides no next page."""
+    ctx = _make_context()
+    predecessor = "!old:localhost"
+    ctx.client.room_get_state.return_value = nio.RoomGetStateResponse(
+        [
+            {**_CREATE, "content": {"predecessor": {"room_id": predecessor}}}
+            if "$predecessor" in ranked_ids
+            else _CREATE,
+            _visibility("joined"),
+            _member(_USER, 30),
+        ],
+        ctx.room_id,
+    )
+    wire_requests = []
+
+    async def search(_cls: type, _method: str, path: str, body: str) -> _MatrixSearchResponse:
+        assert not urlsplit(path).query
+        room_events = json.loads(body)["search_categories"]["room_events"]
+        assert room_events["order_by"] == "rank"
+        wire_filter = room_events["filter"]
+        wire_limit = wire_filter["limit"]
+        excluded_rooms = wire_filter.get("not_rooms", [])
+        wire_requests.append((wire_limit, excluded_rooms))
+        hits = [
+            {
+                "result": _raw_event(
+                    event_id=event_id,
+                    room_id=room_id,
+                    origin_server_ts=20 if event_id == "$hidden" else 40,
+                ),
+            }
+            for event_id in ranked_ids
+            if (room_id := predecessor if event_id == "$predecessor" else ctx.room_id) not in excluded_rooms
+        ]
+        return _MatrixSearchResponse(len(hits), None, hits[:wire_limit])
+
+    ctx.client._send.side_effect = search
+    with tool_runtime_context(ctx):
+        result = json.loads(await MatrixApiTools().matrix_api_read("search", search_term="needle", limit=limit))
+
+    assert [hit["event_id"] for hit in result["results"]] == expected_ids
+    assert result["count"] == len(expected_ids)
+    assert result["next_batch"] is None
+    assert wire_requests == expected_requests

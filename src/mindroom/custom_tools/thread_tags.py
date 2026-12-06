@@ -263,43 +263,14 @@ class ThreadTagsTools(Toolkit):
                 message=thread_target.error,
             )
         assert thread_target.canonical_thread_id is not None
-        normalized_thread_id = thread_target.canonical_thread_id
-
-        window = await read_room_history_window(context, resolved_room_id)
-        if not await window.allows_event(normalized_thread_id):
-            return self._payload(
-                "error",
-                action="tag",
-                room_id=resolved_room_id,
-                message="Target thread is unavailable.",
-            )
-        try:
-            state = await set_thread_tag(
-                context.client,
-                resolved_room_id,
-                normalized_thread_id,
-                normalized_tag,
-                set_by=context.requester_id,
-                note=note,
-                data=data,
-            )
-        except ThreadTagsError as exc:
-            return self._payload(
-                "error",
-                action="tag",
-                room_id=resolved_room_id,
-                thread_id=normalized_thread_id,
-                tag=normalized_tag,
-                message=str(exc),
-            )
-
-        return self._payload(
-            "ok",
-            action="tag",
-            room_id=resolved_room_id,
-            thread_id=state.thread_root_id,
-            tag=normalized_tag,
-            tags=_serialized_tags(await state.visible_tags(window.allows_timestamp)),
+        return await self._mutate_tag(
+            context,
+            "tag",
+            resolved_room_id,
+            thread_target.canonical_thread_id,
+            normalized_tag,
+            note=note,
+            data=data,
         )
 
     async def _untag_thread(
@@ -348,38 +319,63 @@ class ThreadTagsTools(Toolkit):
             assert thread_target.canonical_thread_id is not None
             target_thread_id = thread_target.canonical_thread_id
 
-        window = await read_room_history_window(context, resolved_room_id)
-        if not await window.allows_event(target_thread_id):
+        return await self._mutate_tag(context, "untag", resolved_room_id, target_thread_id, normalized_tag)
+
+    async def _mutate_tag(
+        self,
+        context: ToolRuntimeContext,
+        action: Literal["tag", "untag"],
+        room_id: str,
+        thread_id: str,
+        tag: str,
+        *,
+        note: str | None = None,
+        data: dict[str, object] | None = None,
+    ) -> str:
+        """Verify the resolved root and use the same history window to filter the write result."""
+        window = await read_room_history_window(context, room_id)
+        if not await window.allows_event(thread_id):
             return self._payload(
                 "error",
-                action="untag",
-                room_id=resolved_room_id,
+                action=action,
+                room_id=room_id,
                 message="Target thread is unavailable.",
             )
         try:
-            state = await remove_thread_tag(
-                context.client,
-                resolved_room_id,
-                target_thread_id,
-                normalized_tag,
-                requester_user_id=context.requester_id,
-            )
+            if action == "tag":
+                state = await set_thread_tag(
+                    context.client,
+                    room_id,
+                    thread_id,
+                    tag,
+                    set_by=context.requester_id,
+                    note=note,
+                    data=data,
+                )
+            else:
+                state = await remove_thread_tag(
+                    context.client,
+                    room_id,
+                    thread_id,
+                    tag,
+                    requester_user_id=context.requester_id,
+                )
         except ThreadTagsError as exc:
             return self._payload(
                 "error",
-                action="untag",
-                room_id=resolved_room_id,
-                thread_id=target_thread_id,
-                tag=normalized_tag,
+                action=action,
+                room_id=room_id,
+                thread_id=thread_id,
+                tag=tag,
                 message=str(exc),
             )
 
         return self._payload(
             "ok",
-            action="untag",
-            room_id=resolved_room_id,
+            action=action,
+            room_id=room_id,
             thread_id=state.thread_root_id,
-            tag=normalized_tag,
+            tag=tag,
             tags=_serialized_tags(await state.visible_tags(window.allows_timestamp)),
         )
 

@@ -470,21 +470,6 @@ def parse_thread_tag_state_key(state_key: object) -> tuple[str, str] | None:
     return thread_root_id, tag
 
 
-def _thread_tags_state_from_tags(
-    room_id: str,
-    thread_root_id: str,
-    tags: Mapping[str, ThreadTagRecord],
-) -> ThreadTagsState | None:
-    """Build one parsed state result when at least one tag survives."""
-    if not tags:
-        return None
-    return ThreadTagsState(
-        room_id=room_id,
-        thread_root_id=thread_root_id,
-        tags=dict(sorted(tags.items())),
-    )
-
-
 def _thread_tag_record_content(record: ThreadTagRecord) -> dict[str, object]:
     """Build one canonical serialized tag payload for equality checks."""
     return cast("dict[str, object]", record.model_dump(mode="json", exclude_none=True))
@@ -716,10 +701,13 @@ def _parse_room_thread_tags(room_id: str, state_events: Sequence[Mapping[str, An
             for tag, record in records.items()
             if tag not in per_tag_tombstones_by_thread.get(thread_root_id, set())
         }
-        state = _thread_tags_state_from_tags(room_id, thread_root_id, live_records)
-        if state is not None:
-            state.event_timestamps = timestamps[thread_root_id]
-            tag_state[thread_root_id] = state
+        if live_records:
+            tag_state[thread_root_id] = ThreadTagsState(
+                room_id=room_id,
+                thread_root_id=thread_root_id,
+                tags=dict(sorted(live_records.items())),
+                event_timestamps=timestamps[thread_root_id],
+            )
 
     return _RoomThreadTagsSnapshot(
         tag_state=tag_state,

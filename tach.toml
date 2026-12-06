@@ -4490,7 +4490,6 @@ depends_on = [
 [[modules]]
 path = "mindroom.custom_tools.room_read_history"
 depends_on = [
-    "mindroom.matrix.event_info",
     "mindroom.matrix.history_visibility",
     "mindroom.requester_identity",
     "mindroom.thread_tags",
@@ -8147,7 +8146,6 @@ depends_on = [
 [[modules]]
 path = "mindroom.thread_tag_vocabulary"
 depends_on = [
-    "mindroom.matrix.event_info",
     "mindroom.matrix.history_visibility",
     "mindroom.constants",
     "mindroom.thread_tags",
@@ -11696,6 +11694,7 @@ expose = [
     "ROOM_HISTORY_MESSAGE_TYPES",
     "RoomThreadsPageError",
     "ThreadRootEvent",
+    "bundled_thread_metadata",
     "event_activity_ts",
     "is_standalone_thread_root",
     "is_thread_root_event",
