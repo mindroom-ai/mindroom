@@ -3149,6 +3149,34 @@ async def test_post_review_compaction_requires_successful_triage(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["triage", "editor"])
+async def test_post_review_compaction_is_not_scheduled_when_review_exceeds_its_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stage: str,
+) -> None:
+    """If even the fixed review prompt cannot fit, there was no successful review to hand off."""
+    config, paths = _learner(tmp_path, context_window=1 if stage == "editor" else None)
+    alias = "default"
+    if stage == "triage":
+        alias = "triage"
+        config.models[alias] = ModelConfig(provider="openai", id="test-triage", context_window=1)
+        config.agents["mind"].skill_learning.triage_model = alias
+    model = ScriptedModel([])
+    install_model_providers(monkeypatch, {alias: model})
+    compact = AsyncMock(return_value=AutoCompactionOutcome("none"))
+    monkeypatch.setattr(runner_module, "compact_recent_oversized_skill", compact)
+    runner = _runner(paths)
+
+    await _complete_compaction_review(runner, config, "first")
+    await asyncio.gather(*(task for _, task in runner._compactions.values()))
+
+    assert not model.requests
+    assert list(runner._watermarks.values()) == ["first"]
+    compact.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_post_review_compaction_shares_workspace_cooldown_and_clears_backoff_on_reload(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -3170,6 +3198,7 @@ async def test_post_review_compaction_shares_workspace_cooldown_and_clears_backo
             AutoCompactionOutcome("changed"),
             RuntimeError("Unexpected usage storage error"),
             AutoCompactionOutcome("error"),
+            *(AutoCompactionOutcome("error") for _ in range(8)),
             AutoCompactionOutcome("none"),
         ],
     )
@@ -3207,16 +3236,18 @@ async def test_post_review_compaction_shares_workspace_cooldown_and_clears_backo
     second_due = first_due + AUTO_COMPACTION_COOLDOWN_SECONDS
     assert state.next_at == second_due
     await review(second_due, "fourth")
-    assert state.failures == 1
     assert state.next_at == second_due + 300
     await review(second_due + 299, "fifth")
     assert compact.await_count == 3
     await review(second_due + 300, "sixth")
     assert state.failures == 2
     assert state.next_at == second_due + 900
+    for failure in range(3, 11):
+        await review(state.next_at, f"failure-{failure}")
+    assert state.next_at - clock.monotonic.return_value == AUTO_COMPACTION_COOLDOWN_SECONDS
     await runner.on_config_reload(config, config)
-    await review(second_due + 301, "seventh")
-    assert compact.await_count == 5
+    await review(clock.monotonic.return_value + 1, "after-reload")
+    assert compact.await_count == 13
     assert state.failures == 0
     notice.assert_not_awaited()
 

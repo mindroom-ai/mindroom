@@ -65,6 +65,7 @@ __all__ = [
     "evidence_budget",
     "preflight_skill",
     "prepare_skill_evidence",
+    "remove_backup_tree",
     "replace_skill_files",
     "standing_context",
     "validate_compaction_plan",
@@ -279,6 +280,18 @@ def _publish_replacement(live_fd: int, backup_fd: int, tree: SkillTree, files: d
         raise
 
 
+def remove_backup_tree(parent_fd: int, name: str) -> None:
+    """Remove a backup directory with the same bounded, no-follow walk used for live skills."""
+    with open_directory_within_root(parent_fd, name) as backup_fd:
+        entries = inventory_skill_tree(backup_fd).entries
+        for path in sorted(entries, reverse=True):
+            parent, _, entry = path.rpartition("/")
+            with open_directory_within_root(backup_fd, parent) as fd:
+                remove = os.rmdir if stat.S_ISDIR(entries[path].st_mode) else os.unlink
+                remove(entry, dir_fd=fd)
+        os.rmdir(name, dir_fd=parent_fd)
+
+
 def replace_skill_files(
     root_fd: int,
     live_fd: int,
@@ -290,8 +303,9 @@ def replace_skill_files(
     *,
     auto: bool = False,
     now: datetime | None = None,
+    after_publish_attempt: Callable[[], None] | None = None,
 ) -> str:
-    """Back up and publish a replacement only if the pinned skill still matches its evidence."""
+    """Back up and publish only an unchanged skill, invoking the callback only after a complete backup."""
     usage = load_skill_usage(root_fd).get(directory, SkillUsage())
     if (
         not os.path.samestat(os.fstat(live_fd), os.stat(directory, dir_fd=root_fd, follow_symlinks=False))
@@ -313,11 +327,19 @@ def replace_skill_files(
                 break
         backup_name = stamp if auto else f"{stamp}/{directory}"
         backup = f"{backup_parent}/{backup_name}"
-        with open_directory_within_root(backups_fd, backup_name, create=True, mode=0o700) as backup_fd:
-            for path in sorted(replaceable):
-                entry = tree.active_files[path]
-                data = read_regular_file_within_root(live_fd, path, max_bytes=entry.st_size)
-                _write(backup_fd, path, data, entry.st_mode & 0o777)
+        with ExitStack() as stack:
+            try:
+                backup_fd = stack.enter_context(
+                    open_directory_within_root(backups_fd, backup_name, create=True, mode=0o700),
+                )
+                for path in sorted(replaceable):
+                    entry = tree.active_files[path]
+                    data = read_regular_file_within_root(live_fd, path, max_bytes=entry.st_size)
+                    _write(backup_fd, path, data, entry.st_mode & 0o777)
+            except (OSError, ValueError):
+                with suppress(OSError, SkillEditError):
+                    remove_backup_tree(backups_fd, stamp)
+                raise
             with suppress(OSError):
                 os.fsync(backups_fd)
             try:
@@ -328,6 +350,9 @@ def replace_skill_files(
             except OSError as exc:
                 msg = f"Could not finish applying compaction; restore text files from {backup}: {exc}"
                 raise SkillEditError(msg) from exc
+            finally:
+                if after_publish_attempt is not None:
+                    after_publish_attempt()
     return backup
 
 

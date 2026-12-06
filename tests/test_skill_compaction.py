@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import os
 import stat
@@ -875,6 +876,45 @@ async def test_auto_backup_enforces_workspace_cooldown_across_fresh_attempts(
     assert (await _auto(used_library, now=eligible_at)).status == "applied"
     assert len(second_model.requests) == 1
     assert (second / "SKILL.md").read_text() == _markdown("other")
+
+
+@pytest.mark.asyncio
+async def test_failed_backup_copy_never_evicts_a_complete_auto_backup(
+    used_library: _Library,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Disk exhaustion after a partial copy removes only the new, unusable backup."""
+    root = used_library.root
+    skill = _skill(root)
+    reference = skill / "references" / "rule.md"
+    reference.parent.mkdir()
+    reference.write_text("Retain the rollout check.")
+    live_before = _snapshot(skill)
+    _use(root, **{"deploy-checks": 0})
+    backup_root = root / ".backups" / "auto" / skill.name
+    for days in range(1, 6):
+        stamp = (_NOW - timedelta(days=days)).strftime(BACKUP_STAMP_FORMAT)
+        backup = backup_root / stamp
+        backup.mkdir(parents=True)
+        (backup / "SKILL.md").write_text(_markdown(body=f"Previous revision {days}."))
+    before = _snapshot(backup_root)
+    incomplete = backup_root / _NOW.strftime(BACKUP_STAMP_FORMAT)
+    failure = OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+    def fail_copy(fd: int, filename: str, *, file_mode: int, replace: bool) -> AbstractContextManager[BinaryIO]:
+        if filename == reference.name:
+            assert (incomplete / "SKILL.md").read_bytes() == live_before["SKILL.md"]
+            raise failure
+        return atomic_write_file_at(fd, filename, file_mode=file_mode, replace=replace)
+
+    _install(monkeypatch)
+    monkeypatch.setattr(compaction, "atomic_write_file_at", fail_copy)
+    result = await _auto(used_library)
+
+    assert result.status == "error"
+    assert str(failure) in (result.error or "")
+    assert _snapshot(backup_root) == before
+    assert _snapshot(skill) == live_before
 
 
 @pytest.mark.asyncio

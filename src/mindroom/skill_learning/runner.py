@@ -460,7 +460,7 @@ class SkillReviewRunner:
                 state.agent = scope.agent
                 state.failures += 1
                 backoff = retry_delay_seconds(
-                    min(state.failures, 7),
+                    state.failures,
                     initial_delay_seconds=_MIN_COMPACTION_ERROR_BACKOFF_SECONDS,
                     max_delay_seconds=AUTO_COMPACTION_COOLDOWN_SECONDS,
                 )

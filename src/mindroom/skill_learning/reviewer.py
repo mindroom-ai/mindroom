@@ -184,6 +184,7 @@ async def _triage(
         system = join_sections((prompt, output_format_prompt(model.capabilities, _TriageDecision)))
         evidence = _fit_evidence(model, limit, system, output_schema=_TriageDecision, sections=sections)
         if evidence is None:
+            progress.failed = True
             logger.info("Skill review triage prompt exceeds its input budget", budget_tokens=limit)
             return None
         result = await complete_prompt(
@@ -318,6 +319,7 @@ async def review_conversation(
         if evidence is not None:
             break
     if evidence is None:
+        progress.failed = True
         logger.info("Skill review editor prompt exceeds its input budget", budget_tokens=limit)
         return
     messages = [Message(role="system", content=system)] if system else []

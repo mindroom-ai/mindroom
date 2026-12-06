@@ -6,7 +6,6 @@ import asyncio
 import errno
 import os
 import re
-import stat
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -102,21 +101,15 @@ def _has_recent_auto_backup(root_fd: int, now: datetime) -> bool:
 
 
 def _prune_auto_backups(root_fd: int, directory: str) -> None:
-    with open_directory_within_root(root_fd, f"{compact.AUTO_BACKUP_DIR}/{directory}") as backups_fd:
+    path = f"{compact.AUTO_BACKUP_DIR}/{directory}"
+    with suppress(OSError), open_directory_within_root(root_fd, path) as backups_fd:
         entries = workspace_entry_names(backups_fd, directories=True)
         if not entries.complete:
             return
         stamps = [name for name in entries.names if _BACKUP_STAMP.fullmatch(name)]
         for stamp in stamps[:-_AUTO_BACKUP_KEEP]:
-            with suppress(OSError, SkillEditError), open_directory_within_root(backups_fd, stamp) as stamp_fd:
-                # The same bounded, no-follow inventory used for live skills suffices for their backups.
-                entries_at_stamp = inventory_skill_tree(stamp_fd).entries
-                for path in sorted(entries_at_stamp, reverse=True):
-                    parent, _, name = path.rpartition("/")
-                    with open_directory_within_root(stamp_fd, parent) as fd:
-                        remove = os.rmdir if stat.S_ISDIR(entries_at_stamp[path].st_mode) else os.unlink
-                        remove(name, dir_fd=fd)
-                os.rmdir(stamp, dir_fd=backups_fd)
+            with suppress(OSError, SkillEditError):
+                compact.remove_backup_tree(backups_fd, stamp)
 
 
 def _apply_auto_replacement(
@@ -136,21 +129,19 @@ def _apply_auto_replacement(
             raise
         if not os.path.samestat(os.fstat(live_fd), skill.dir_stat):
             raise SkillEditError(compact.CHANGED_ERROR)
-        try:
-            return skills_root / compact.replace_skill_files(
-                root_fd,
-                live_fd,
-                skill.directory,
-                skill.tree,
-                skill.opaque,
-                files,
-                skill.markdown,
-                auto=True,
-                now=now,
-            )
-        finally:
-            with suppress(OSError):
-                _prune_auto_backups(root_fd, skill.directory)
+        backup = compact.replace_skill_files(
+            root_fd,
+            live_fd,
+            skill.directory,
+            skill.tree,
+            skill.opaque,
+            files,
+            skill.markdown,
+            auto=True,
+            now=now,
+            after_publish_attempt=partial(_prune_auto_backups, root_fd, skill.directory),
+        )
+        return skills_root / backup
 
 
 def _prepare_auto_compaction(
