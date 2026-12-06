@@ -775,10 +775,23 @@ async def test_summary_edit_uses_the_original_notices_thread(root_timestamp: int
         messages = MatrixMessageTools()
         timeline = json.loads(await messages.matrix_message("read", thread_id="room"))
         thread = json.loads(await messages.matrix_message("read", thread_id="$root"))
+        ctx.client.room_messages.return_value = nio.RoomMessagesResponse(
+            ctx.room_id,
+            [nio.Event.parse_event(edit)],
+            "",
+            None,
+        )
+        ctx.client.room_get_event.reset_mock()
+        edit_only = json.loads(await messages.matrix_message("read", thread_id="room", limit=1))
+        assert ctx.client.room_get_event.await_args_list.count(call(ctx.room_id, "$title")) == 1
         edited = json.loads(await api.matrix_api_read("get_event", event_id="$edit"))
         bundled = json.loads(await api.matrix_api_read("get_event", event_id="$title"))
 
     visible = root_timestamp >= 30
+    assert edit_only["status"] == "ok", edit_only
+    assert [(row["event_id"], row["body"]) for row in edit_only["messages"]] == (
+        [("$title", "Revised title")] if visible else []
+    )
     for payload in (timeline, thread):
         assert payload["status"] == "ok", payload
         by_id = {row["event_id"]: row["body"] for row in payload["messages"]}
@@ -790,8 +803,8 @@ async def test_summary_edit_uses_the_original_notices_thread(root_timestamp: int
         assert bundled["event"]["unsigned"]["m.relations"]["m.replace"] == edit
 
 
-async def test_restricted_read_checks_originals_only_for_edited_messages() -> None:
-    """Unedited rows need no lookup; ordinary edits remain visible when the original is readable."""
+async def test_restricted_read_reuses_known_original_content() -> None:
+    """Unedited rows and in-page edits need no lookup; an unknown original does."""
     ctx = _make_context()
     ctx.client.room_get_event.return_value = nio.RoomGetEventResponse.from_dict(
         _raw_event(event_id="$message", origin_server_ts=40),
@@ -802,8 +815,87 @@ async def test_restricted_read_checks_originals_only_for_edited_messages() -> No
     ctx.client.room_get_event.assert_not_awaited()
     message.apply_edit(body="Corrected", timestamp=50, latest_event_id="$edit", content={"body": "Corrected"})
     assert await window.allows_message(message)
-    assert await window.allows_message(message)
+    ctx.client.room_get_event.assert_not_awaited()
+    projected = replace(message, original_content_known=False)
+    assert await window.allows_message(projected)
+    assert await window.allows_message(projected)
     ctx.client.room_get_event.assert_awaited_once_with(ctx.room_id, "$message")
+
+
+@pytest.mark.parametrize("complete_visibility", [True, False], ids=["full-visibility", "partial-visibility"])
+async def test_streamed_replies_use_in_page_proof_or_verify_only_the_requested_tail(
+    *,
+    complete_visibility: bool,
+) -> None:
+    """The in-memory thread proof avoids per-reply GETs; a partial read checks only newest replies."""
+    ctx = _make_context(room_id=f"!streamed-replies-{complete_visibility}:localhost")
+    root_id = ctx.resolved_thread_id
+    assert root_id is not None
+    ctx.client.room_get_state.return_value = _joined_state(ctx.room_id)
+    root_ts = 35 if complete_visibility else 20
+    root = _raw_event(event_id=root_id, room_id=ctx.room_id, origin_server_ts=root_ts)
+    projected = [make_visible_message(event_id=root_id, timestamp=root_ts)]
+    originals = {root_id: root}
+    timeline_events = [root]
+    for index in range(24):
+        reply_id, edit_id = f"$reply-{index}", f"$edit-{index}"
+        content = {
+            "msgtype": "m.text",
+            "body": "Writing…",
+            "m.relates_to": {"rel_type": "m.thread", "event_id": root_id},
+        }
+        corrected = {"msgtype": "m.text", "body": f"Final reply {index}"}
+        sender = ctx.client.user_id
+        original = _raw_event(
+            event_id=reply_id,
+            room_id=ctx.room_id,
+            origin_server_ts=40 + index,
+            sender=sender,
+            content=content,
+        )
+        edit = _raw_event(
+            event_id=edit_id,
+            room_id=ctx.room_id,
+            origin_server_ts=100 + index,
+            sender=sender,
+            content={
+                **corrected,
+                "m.new_content": corrected,
+                "m.relates_to": {"rel_type": "m.replace", "event_id": reply_id},
+            },
+        )
+        originals[reply_id] = original
+        timeline_events.extend((original, edit))
+        row = make_visible_message(event_id=reply_id, timestamp=40 + index, sender=sender, content=content)
+        row.apply_edit(body=corrected["body"], timestamp=100 + index, latest_event_id=edit_id, content=corrected)
+        projected.append(row)
+
+    serve_conversation_reader(ctx.conversation_reader, projected, room_id=ctx.room_id, thread_id=root_id)
+    ctx.client.room_get_event.side_effect = lambda _, event_id: nio.RoomGetEventResponse.from_dict(originals[event_id])
+    ctx.client.room_messages.return_value = nio.RoomMessagesResponse(
+        ctx.room_id,
+        [nio.Event.parse_event(event) for event in reversed(timeline_events)],
+        "",
+        None,
+    )
+    limit = 50 if complete_visibility else 3
+    api = MatrixMessageTools()
+    with tool_runtime_context(ctx):
+        result = json.loads(await api.matrix_message("read", thread_id=root_id, limit=limit))
+        assert result["status"] == "ok", result
+        expected = [row.event_id for row in projected[-limit:]]
+        assert [row["event_id"] for row in result["messages"]] == expected
+        assert result["messages"][-1]["body"] == "Final reply 23"
+        if complete_visibility:
+            timeline = json.loads(await api.matrix_message("read", thread_id="room", limit=limit))
+            assert timeline["status"] == "ok", timeline
+            assert [row["event_id"] for row in timeline["messages"]] == expected
+            assert timeline["messages"][-1]["body"] == "Final reply 23"
+            ctx.client.room_get_event.assert_not_awaited()
+        else:
+            assert ctx.client.room_get_event.await_args_list == [
+                call(ctx.room_id, event_id) for event_id in reversed(expected)
+            ]
 
 
 @pytest.mark.parametrize(

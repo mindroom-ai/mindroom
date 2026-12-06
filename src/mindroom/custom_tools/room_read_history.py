@@ -262,7 +262,8 @@ class RoomReadHistoryWindow:
         if not seen and thread_id in self._thread_allowed:
             return self._thread_allowed[thread_id]
         allowed = False
-        if await self.allows_event(thread_id):
+        # A complete loaded history proves the root's timestamp in _allows_thread.
+        if messages is not None or await self.allows_event(thread_id):
             try:
                 if messages is None:
                     messages = await complete_thread_history(
@@ -368,7 +369,7 @@ class RoomReadHistoryWindow:
 
     async def _original_root_content(self, thread_id: str) -> dict[str, Any] | None:
         """An edit can omit the fork marker; only readable original content can prove it was absent."""
-        source = await self._read_readable_event_source(thread_id)
+        source = await self._read_replacement_original(thread_id)
         if source is None or source.get("type") != "m.room.message":
             return None
         content = source.get("content")
@@ -414,29 +415,51 @@ class RoomReadHistoryWindow:
         thread_history: ThreadHistoryResult | None = None,
     ) -> bool:
         """Allow the original and replacement, and the source history of any summary notice."""
-        if not await self._allows_message_source(message):
+        if not await self._allows_message_timestamps(message):
             return False
         if self.is_unrestricted:
             return True
-        contents = [message.content]
-        if message.edited_timestamp is not None:
-            original = await self._read_replacement_original(message.event_id)
-            if original is None:
-                return False
-            contents.append(original.get("content"))
-        for content in contents:
-            if _summary_content(content) and not await self._allows_summary(
-                message.thread_id or _summary_thread(content),
-                thread_history,
-            ):
-                return False
-        return True
+        if message.original_timestamp_known:
+            if message.original_is_summary or _summary_content(message.content):
+                return await self._allows_summary(message.thread_id or _summary_thread(message.content), thread_history)
+            if message.edited_timestamp is None or message.original_content_known:
+                return True
+            # A fully visible projected thread also covers any original summary notices in it.
+            if message.thread_id is not None and await self._allows_summary(message.thread_id, thread_history):
+                return True
+        return await self._allows_message_with_original(message, thread_history)
+
+    async def _allows_message_with_original(
+        self,
+        message: ResolvedVisibleMessage,
+        thread_history: ThreadHistoryResult | None,
+    ) -> bool:
+        original = await self._read_replacement_original(message.event_id)
+        if original is None or not await self.allows_timestamp(original.get("origin_server_ts")):
+            return False
+        original_content = original.get("content")
+        if not (_summary_content(original_content) or _summary_content(message.content)):
+            return True
+        original_thread = (
+            message.thread_id or EventInfo.from_event(original).thread_id or _summary_thread(original_content)
+        )
+        if not await self._allows_summary(original_thread, thread_history):
+            return False
+        replacement_thread = _summary_thread(message.content) if _summary_content(message.content) else None
+        return (
+            replacement_thread is None
+            or replacement_thread == original_thread
+            or await self._allows_summary(replacement_thread)
+        )
 
     async def _allows_message_source(self, message: ResolvedVisibleMessage) -> bool:
-        return (
-            await self.allows_timestamp(message.timestamp)
-            and (message.edited_timestamp is None or await self.allows_timestamp(message.edited_timestamp))
-            and (message.original_timestamp_known or await self.allows_event(message.event_id))
+        return await self._allows_message_timestamps(message) and (
+            message.original_timestamp_known or await self.allows_event(message.event_id)
+        )
+
+    async def _allows_message_timestamps(self, message: ResolvedVisibleMessage) -> bool:
+        return await self.allows_timestamp(message.timestamp) and (
+            message.edited_timestamp is None or await self.allows_timestamp(message.edited_timestamp)
         )
 
 

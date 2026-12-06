@@ -104,6 +104,8 @@ def projected_visible_message(projected: VisibleMessage) -> ResolvedVisibleMessa
     )
     if projected.revision_event_id != projected.logical_event_id:
         message.edited_timestamp = projected.revision_ts
+        message.original_is_summary = False
+        message.original_content_known = False
     return message
 
 

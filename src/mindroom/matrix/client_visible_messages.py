@@ -13,7 +13,12 @@ import nio
 from nio.responses import Response, verify
 from nio.schemas import Schemas
 
-from mindroom.constants import STREAM_STATUS_KEY, UNREADABLE_EDIT_NOTICE, UNREADABLE_SIDECAR_NOTICE
+from mindroom.constants import (
+    STREAM_STATUS_KEY,
+    THREAD_SUMMARY_CONTENT_KEY,
+    UNREADABLE_EDIT_NOTICE,
+    UNREADABLE_SIDECAR_NOTICE,
+)
 from mindroom.entity_resolution import current_internal_sender_ids
 from mindroom.matrix.conversation_hydration import readable_event
 from mindroom.matrix.event_info import EventInfo, reply_to_event_id_from_content
@@ -100,6 +105,10 @@ class ResolvedVisibleMessage:
     original_timestamp_known: bool = True
     """Whether the timestamp came from the original rather than from an edit alone."""
 
+    original_is_summary: bool = False
+    original_content_known: bool = True
+    """Whether we saw the original content, rather than only the latest replacement."""
+
     @classmethod
     def from_message_data(
         cls,
@@ -117,6 +126,7 @@ class ResolvedVisibleMessage:
             content=message_data["content"],
             thread_id=thread_id,
             latest_event_id=latest_event_id,
+            original_is_summary=THREAD_SUMMARY_CONTENT_KEY in message_data["content"],
         )
         message.refresh_stream_status()
         return message
@@ -143,6 +153,7 @@ class ResolvedVisibleMessage:
             thread_id=thread_id,
             latest_event_id=event_id,
             room_id=room_id,
+            original_is_summary=content is not None and THREAD_SUMMARY_CONTENT_KEY in content,
         )
         message.refresh_stream_status()
         return message
@@ -681,6 +692,7 @@ async def _apply_latest_edits_to_messages(
             edited_timestamp=edit_event.server_timestamp,
             thread_id_known=False,
             original_timestamp_known=False,
+            original_content_known=False,
         )
         synthesized_message.refresh_stream_status()
         messages_by_event_id[original_event_id] = synthesized_message

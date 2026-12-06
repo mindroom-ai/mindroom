@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, urlparse
 from uuid import uuid4
 
 import nio
@@ -43,7 +43,6 @@ class _RoomHistory:
     owned: OwnedMatrixSession
     wire: list[dict[str, Any]] = field(default_factory=list)
     delivered: list[list[str]] = field(default_factory=list)
-    point_reads: list[str] = field(default_factory=list)
 
     def encrypted(
         self,
@@ -112,13 +111,6 @@ async def history(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncItera
         assert method == "GET"
         if parsed.path.endswith("/state"):
             return _HttpResponse([])
-        if "/event/" in parsed.path:
-            event_id = unquote(parsed.path.rsplit("/", 1)[-1])
-            state.point_reads.append(event_id)
-            for event in state.wire:
-                if event["event_id"] == event_id:
-                    return _HttpResponse(event)
-            return _HttpResponse({"errcode": "M_NOT_FOUND", "error": "Unknown event"}, status=404)
         assert parsed.path.endswith("/messages")
         query = parse_qs(parsed.query)
         assert query["dir"] == ["b"]
@@ -185,7 +177,6 @@ async def test_owned_room_read_decrypts_wire_history(history: _RoomHistory, scen
 
     assert payload["status"] == "ok"
     assert [(message["event_id"], message["body"]) for message in payload["messages"]] == expected
-    assert history.point_reads == (["$encrypted"] if scenario == "encrypted-edit" else [])
     if scenario == "encrypted-edit":
         assert payload["messages"][0]["timestamp"] == 2
         assert payload["messages"][0]["latest_event_id"] == "$edit"

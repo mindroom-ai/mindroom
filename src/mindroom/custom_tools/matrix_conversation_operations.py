@@ -683,7 +683,7 @@ class MatrixMessageOperations:
         window = history_window or await read_room_history_window(context, room_id)
         local_history = thread_messages = await complete_thread_history(reader, room_id, thread_id)
         root = next((message for message in thread_messages if message.event_id == thread_id), None)
-        if root is not None and await window.allows_message(root):
+        if root is not None and await window.allows_message(root, thread_history=local_history):
             # A fork reads as its parent's messages up to the fork point, then its own.
             thread_messages = await with_fork_prefix(
                 thread_messages,
@@ -709,22 +709,24 @@ class MatrixMessageOperations:
             )
         windows = {room_id: window}
         visible_messages = []
-        for message in thread_messages:
+        for message in reversed(thread_messages):
             source_room = message.room_id or room_id
             if source_room not in windows:
                 windows[source_room] = await read_room_history_window(context, source_room)
             known_history = local_history if source_room == room_id and message.thread_id == thread_id else None
             if await windows[source_room].allows_message(message, thread_history=known_history):
                 visible_messages.append(message)
-        recent_messages = visible_messages[-read_limit:]
+                if len(visible_messages) == read_limit:
+                    break
+        visible_messages.reverse()
         return self._result(
             "ok",
             action="read",
             room_id=room_id,
             thread_id=thread_id,
             limit=read_limit,
-            messages=[_message_payload(message, room_id=room_id) for message in recent_messages],
-            edit_options=self._build_edit_options(context, room_id=room_id, messages=recent_messages),
+            messages=[_message_payload(message, room_id=room_id) for message in visible_messages],
+            edit_options=self._build_edit_options(context, room_id=room_id, messages=visible_messages),
         )
 
     async def _message_edit(  # noqa: PLR0911

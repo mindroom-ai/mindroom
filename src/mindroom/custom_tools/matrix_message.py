@@ -399,6 +399,9 @@ class MatrixMessageTools(Toolkit):
         # Keep the original rate-limit order except where a child's final target must be checked first.
         if child is None and (error := rate_limit()) is not None:
             return self._payload("error", room_id=room_id, message=error)
+        if action == "read" and room_id == context.room_id and thread_id == context.resolved_thread_id:
+            # The active root is already canonical; use the same path as an implicit current-thread read.
+            thread_id = None
         target = await _resolve_dispatch_target(
             context,
             room_id,
