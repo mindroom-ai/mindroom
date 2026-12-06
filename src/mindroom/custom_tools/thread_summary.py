@@ -82,7 +82,7 @@ class ThreadSummaryTools(Toolkit):
             room_id=resolved_room_id,
             thread_id=thread_id,
             fail_closed_on_normalization_error=True,
-            allows_event=None if window.is_unrestricted else window.allows_event,
+            allows_event=None if window.is_unrestricted else window.allows_readable_event,
         )
         if thread_target.error is not None:
             return self._payload(

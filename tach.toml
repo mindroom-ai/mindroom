@@ -827,6 +827,7 @@ visibility = [
     "mindroom.matrix.room_thread_pages",
     "mindroom.thread_export.projected_history",
     "mindroom.model_selection_scope",
+    "mindroom.custom_tools.room_read_history",
 ]
 
 [[modules]]
@@ -4490,6 +4491,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.custom_tools.room_read_history"
 depends_on = [
+    "mindroom.matrix.conversation_hydration",
     "mindroom.matrix.history_visibility",
     "mindroom.matrix.thread_forks",
     "mindroom.requester_identity",

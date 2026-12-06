@@ -250,7 +250,7 @@ class ThreadTagsTools(Toolkit):
             room_id=resolved_room_id,
             thread_id=thread_id,
             allow_standalone_root=True,
-            allows_event=None if window.is_unrestricted else window.allows_event,
+            allows_event=None if window.is_unrestricted else window.allows_readable_event,
         )
         if thread_target.error is not None:
             return self._payload(
@@ -307,7 +307,7 @@ class ThreadTagsTools(Toolkit):
                 thread_id=effective_thread_id,
                 allow_context_fallback=False,
                 allow_standalone_root=True,
-                allows_event=None if window.is_unrestricted else window.allows_event,
+                allows_event=None if window.is_unrestricted else window.allows_readable_event,
             )
             if thread_target.error is not None:
                 return self._payload(
@@ -482,7 +482,7 @@ class ThreadTagsTools(Toolkit):
             thread_id=effective_thread_id,
             allow_context_fallback=False,
             allow_standalone_root=True,
-            allows_event=None if window.is_unrestricted else window.allows_event,
+            allows_event=None if window.is_unrestricted else window.allows_readable_event,
         )
         if thread_target.error is not None:
             return self._payload(

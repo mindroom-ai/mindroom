@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 import nio
 
 from mindroom.constants import THREAD_SUMMARY_CONTENT_KEY
+from mindroom.matrix.conversation_hydration import readable_event
 from mindroom.matrix.conversation_reads import complete_thread_history
 from mindroom.matrix.history_visibility import (
     RoomHistoryState,
@@ -113,6 +114,7 @@ class RoomReadHistoryWindow:
     _cutoffs: tuple[int | None, int | None] | None = None
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     _event_allowed: dict[str, bool] = field(default_factory=dict)
+    _readable_event_allowed: dict[str, bool] = field(default_factory=dict)
     _thread_allowed: dict[str, bool] = field(default_factory=dict)
 
     @property
@@ -187,6 +189,15 @@ class RoomReadHistoryWindow:
     async def _read_event_visibility(self, event_id: str) -> bool:
         timestamp = await read_event_timestamp(self._context.client, self._room_id, event_id)
         return await self.allows_timestamp(timestamp)
+
+    async def allows_readable_event(self, event_id: str) -> bool:
+        """Authorize the event and its source history before following its relations."""
+        if self._state is None or self.is_unrestricted:
+            return self.is_unrestricted
+        if event_id not in self._readable_event_allowed:
+            source = await self._read_readable_event_source(event_id)
+            self._readable_event_allowed[event_id] = source is not None and await self.allows_raw_event(source)
+        return self._readable_event_allowed[event_id]
 
     async def allows_raw_event(self, event: object) -> bool:
         """Verify a raw event and the history it depends on."""
@@ -306,27 +317,49 @@ class RoomReadHistoryWindow:
         root = next((message for message in messages if message.event_id == thread_id), None)
         if root is None:
             return False
-        content = root.content if root.edited_timestamp is None else await self._original_root_content(thread_id)
-        if content is None:
-            return False
-        reference = thread_fork_reference(content)
-        if reference is not None and reference.resolved_room_id(self._room_id) == self._room_id:
-            return await self._allows_summary(reference.thread_id, seen=seen | {thread_id})
+        contents = [root.content]
+        if root.edited_timestamp is not None:
+            original = await self._original_root_content(thread_id)
+            if original is None:
+                return False
+            contents.append(original)
+        parents = {
+            reference.thread_id
+            for content in contents
+            if (reference := thread_fork_reference(content)) is not None
+            and reference.resolved_room_id(self._room_id) == self._room_id
+        }
+        for parent_id in sorted(parents):
+            if not await self._allows_summary(parent_id, seen=seen | {thread_id}):
+                return False
         return True
 
     async def _original_root_content(self, thread_id: str) -> dict[str, Any] | None:
         """An edit can omit the fork marker; only readable original content can prove it was absent."""
-        try:
-            response = await self._context.client.room_get_event(self._room_id, thread_id)
-        except Exception:
-            return None
-        if not isinstance(response, nio.RoomGetEventResponse) or isinstance(response.event, nio.RedactedEvent):
-            return None
-        source = response.event.source
-        if not isinstance(source, dict) or source.get("type") != "m.room.message":
+        source = await self._read_readable_event_source(thread_id)
+        if source is None or source.get("type") != "m.room.message":
             return None
         content = source.get("content")
         return content if isinstance(content, dict) and content else None
+
+    async def _read_readable_event_source(self, event_id: str) -> dict[str, Any] | None:
+        client = self._context.client
+        try:
+            response = await client.room_get_event(self._room_id, event_id)
+        except Exception:
+            return None
+        if not isinstance(response, nio.RoomGetEventResponse):
+            return None
+        event = response.event
+        source = getattr(event, "source", None)
+        if not isinstance(source, dict) or source.get("room_id", self._room_id) != self._room_id:
+            return None
+        if isinstance(event, nio.MegolmEvent) and not event.room_id:
+            event.room_id = self._room_id
+        clear = readable_event(client, event)
+        if clear is None or isinstance(clear, nio.RedactedEvent) or not isinstance(clear.source, dict):
+            return None
+        return clear.source if clear.source.get("room_id", self._room_id) == self._room_id else None
 
     async def allows_message(
         self,

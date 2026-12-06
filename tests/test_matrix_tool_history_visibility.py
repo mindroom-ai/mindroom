@@ -6,7 +6,7 @@ import asyncio
 import json
 from collections import Counter
 from dataclasses import dataclass, replace
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 from unittest.mock import AsyncMock, call
 from urllib.parse import parse_qs, urlsplit
 
@@ -27,7 +27,11 @@ from mindroom.tool_system.runtime_context import tool_runtime_context
 from tests.conftest import make_relation_lookup, make_visible_message, serve_conversation_reader
 from tests.test_matrix_api_tool import _make_context, _raw_event
 from tests.test_matrix_room_tool import _make_bundled_replacement, _summary_notice
+from tests.test_room_history_thread_reads import _encrypted
 from tests.test_thread_tags import _thread_tag_state_event
+
+if TYPE_CHECKING:
+    from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
 pytestmark = pytest.mark.asyncio
 
@@ -1041,36 +1045,21 @@ async def test_cursorless_ranked_search_widens_full_pages_with_hidden_hits(
     assert wire_requests == expected_requests
 
 
-@pytest.mark.parametrize(
-    ("roots", "allowed", "edited"),
-    [
-        ([("$parent", 20, None), ("$fork", 45, "$parent")], False, False),
-        ([("$parent", 20, None), ("$fork", 45, "$parent")], False, True),
-        ([("$parent", 35, None), ("$fork", 45, "$parent")], True, False),
-        ([("$parent", 20, None), ("$child", 40, "$parent"), ("$fork", 45, "$child")], False, False),
-        ([("$fork", 45, "$fork")], False, False),
-    ],
-    ids=["hidden-parent", "edited-fork", "visible-parent", "hidden-grandparent", "cycle"],
-)
-async def test_fork_summary_requires_readable_same_room_ancestry(
-    roots: list[tuple[str, int, str | None]],
-    *,
-    allowed: bool,
-    edited: bool,
-) -> None:
-    """A fork can contain only post-join messages yet inherit its title from hidden history."""
-    ctx = _make_context(room_id=f"!fork-{roots[0][1]}-{len(roots)}-{edited}:localhost", threads={"$fork": "$fork"})
+def _serve_fork_history(roots: list[tuple[str, int, str | None]], revision: str | None) -> ToolRuntimeContext:
+    """Set up a projected fork history and a separate wire response for its original root."""
+    encrypted = revision in {"encrypted", "undecryptable"}
+    ctx = _make_context(room_id=f"!fork-{roots[0][1]}-{len(roots)}-{revision}:localhost", threads={"$fork": "$fork"})
     client = ctx.client
     client.access_token = "testing"  # noqa: S105
-    client.room_get_state.return_value = nio.RoomGetStateResponse(
-        [
-            _CREATE,
-            _visibility("joined"),
-            _member(_USER, 30),
-            {"type": ROOM_THREAD_MODE_EVENT_TYPE, "state_key": "", "content": {"mode": "room"}},
-        ],
-        ctx.room_id,
-    )
+    state = [
+        _CREATE,
+        _visibility("shared", ts=31) if encrypted else _visibility("joined"),
+        _member(_USER, 30),
+        {"type": ROOM_THREAD_MODE_EVENT_TYPE, "state_key": "", "content": {"mode": "room"}},
+    ]
+    if encrypted:
+        state.append({"type": "m.room.encryption", "state_key": "", "content": {"algorithm": "m.megolm.v1.aes-sha2"}})
+    client.room_get_state.return_value = nio.RoomGetStateResponse(state, ctx.room_id)
     notice = _summary_notice("$title", "Inherited title", ts=55, pinned=True)
     notice = replace(
         notice,
@@ -1085,30 +1074,98 @@ async def test_fork_summary_requires_readable_same_room_ancestry(
         events[root] = _raw_event(event_id=root, room_id=ctx.room_id, origin_server_ts=timestamp, content=content)
         messages = [make_visible_message(event_id=root, timestamp=timestamp, content=content)]
         if root == "$fork":
-            if edited:
+            if revision is not None:
+                replacement: dict[str, object] = {"msgtype": "m.text", "body": "Edited fork"}
+                if revision == "point-to-parent":
+                    replacement[FORK_CONTENT_KEY] = {"thread_id": "$parent", "event_id": "$parent"}
                 messages[0].apply_edit(
                     body="Edited fork",
                     timestamp=58,
                     latest_event_id="$root-edit",
-                    content={"msgtype": "m.text", "body": "Edited fork"},
+                    content=replacement,
                 )
             messages.extend([make_visible_message(event_id="$reply", timestamp=50, body="New reply"), notice])
         serve_conversation_reader(ctx.conversation_reader, messages, room_id=ctx.room_id, thread_id=root)
         pages[root] = ctx.conversation_reader.read_strict.return_value
-    client.room_get_event.side_effect = lambda _, event_id: nio.RoomGetEventResponse.from_dict(events[event_id])
     ctx.conversation_reader.read_strict.side_effect = lambda *, thread_id, **_: pages[thread_id]
+    if encrypted:
+        _serve_encrypted_fork_root(ctx, events, undecryptable=revision == "undecryptable")
+    else:
+        client.room_get_event.side_effect = lambda _, event_id: nio.RoomGetEventResponse.from_dict(events[event_id])
+    client.room_send.return_value = nio.RoomSendResponse(event_id="$replacement", room_id=ctx.room_id)
 
     async def list_roots(response_class: type, _method: str, _path: str, response_data: tuple[str]) -> object:
         return response_class.from_dict({"chunk": [events["$fork"]]}, *response_data)
 
     client._send.side_effect = list_roots
+    return ctx
+
+
+def _serve_encrypted_fork_root(
+    ctx: ToolRuntimeContext,
+    events: dict[str, dict[str, object]],
+    *,
+    undecryptable: bool,
+) -> None:
+    wire_events = {**events, "$fork": _encrypted("fork", 45)}
+    wire_events["$fork"].pop("room_id")
+    client = ctx.client
+    client.olm = object()
+
+    def decrypt(event: nio.MegolmEvent) -> object:
+        assert event.event_id == "$fork"
+        assert event.room_id == ctx.room_id
+        if undecryptable:
+            raise nio.EncryptionError
+        # Nio sets a room_id attribute on the clear event, but need not include it in source.
+        return nio.Event.parse_decrypted_event({k: v for k, v in events["$fork"].items() if k != "room_id"})
+
+    client.decrypt_event.side_effect = decrypt
+    client.room_get_event.side_effect = lambda _, event_id: nio.RoomGetEventResponse.from_dict(wire_events[event_id])
+
+
+@pytest.mark.parametrize(
+    ("roots", "allowed", "revision"),
+    [
+        pytest.param([("$parent", 20, None), ("$fork", 45, "$parent")], False, None, id="hidden-parent"),
+        pytest.param([("$parent", 20, None), ("$fork", 45, "$parent")], False, "omit", id="edited-fork"),
+        pytest.param([("$parent", 20, None), ("$fork", 45, None)], False, "point-to-parent", id="added-marker"),
+        pytest.param(
+            [("$parent", 20, None), ("$visible", 35, None), ("$fork", 45, "$visible")],
+            False,
+            "point-to-parent",
+            id="changed-marker",
+        ),
+        pytest.param([("$parent", 35, None), ("$fork", 45, "$parent")], True, None, id="visible-parent"),
+        pytest.param(
+            [("$parent", 20, None), ("$child", 40, "$parent"), ("$fork", 45, "$child")],
+            False,
+            None,
+            id="hidden-grandparent",
+        ),
+        pytest.param([("$fork", 45, "$fork")], False, None, id="cycle"),
+        pytest.param([("$fork", 45, None)], True, "encrypted", id="encrypted-non-fork"),
+        pytest.param([("$parent", 20, None), ("$fork", 45, "$parent")], False, "encrypted", id="encrypted-fork"),
+        pytest.param([("$fork", 45, None)], False, "undecryptable", id="undecryptable"),
+    ],
+)
+async def test_fork_summary_requires_readable_same_room_ancestry(
+    roots: list[tuple[str, int, str | None]],
+    *,
+    allowed: bool,
+    revision: str | None,
+) -> None:
+    """A fork can contain only post-join messages yet inherit its title from hidden history."""
+    ctx = _serve_fork_history(roots, revision)
     with tool_runtime_context(ctx):
         thread = json.loads(await MatrixMessageTools().matrix_message("read", thread_id="$fork"))
         listing = json.loads(await MatrixRoomTools().matrix_room("threads", include_summaries=True))
         title = json.loads(await MatrixApiTools().matrix_api_read("get_event", event_id="$title"))
-        if not allowed:
-            rejected = json.loads(await ThreadSummaryTools().set_thread_summary("Replacement title", thread_id="$fork"))
-            assert rejected["message"] == "Thread history is not fully visible to the requester."
+        if revision != "undecryptable":
+            write = json.loads(await ThreadSummaryTools().set_thread_summary("Replacement title", thread_id="$fork"))
+            assert write["status"] == ("ok" if allowed else "error"), write
+            if not allowed:
+                assert write["message"] == "Thread history is not fully visible to the requester."
 
     assert thread["status"] == "ok", thread
     visible_ids = {item["event_id"] for item in thread["messages"]}
@@ -1119,6 +1176,8 @@ async def test_fork_summary_requires_readable_same_room_ancestry(
     assert row.get("summary") == ("Inherited title" if allowed else None)
     assert row.get("summary_pinned") is (True if allowed else None)
     assert title["found"] is allowed
+    if revision in {"encrypted", "undecryptable"}:
+        ctx.client.decrypt_event.assert_called()
 
 
 async def test_thread_targets_do_not_resolve_hidden_replies() -> None:
@@ -1161,6 +1220,13 @@ async def test_thread_targets_do_not_resolve_hidden_replies() -> None:
                 **({"m.new_content": content} if event_id == "$post_join_edit" else {}),
             },
         )
+    events["$hidden_title"] = _raw_event(
+        event_id="$hidden_title",
+        room_id=ctx.room_id,
+        origin_server_ts=55,
+        content={**_summary_notice("$hidden_title", "Hidden title", ts=55).content, "m.relates_to": relation},
+    )
+    hidden_ids = (*derived_relations, "$hidden_title")
     client.room_get_event.side_effect = lambda _, event_id: (
         nio.RoomGetEventResponse.from_dict(events[event_id])
         if event_id in events
@@ -1183,7 +1249,7 @@ async def test_thread_targets_do_not_resolve_hidden_replies() -> None:
             ("$missing", "$missing", []),
             ("$old_root", "$old_root", ["$post_join_reply"]),
             ("$post_join_reply", "$old_root", ["$post_join_reply"]),
-            *((event_id, event_id, []) for event_id in derived_relations),
+            *((event_id, event_id, []) for event_id in hidden_ids),
         ):
             read = json.loads(await messages.matrix_message("read", thread_id=event_id))
             assert read["status"] == "ok", read
@@ -1197,7 +1263,7 @@ async def test_thread_targets_do_not_resolve_hidden_replies() -> None:
             assert missing["status"] == "error"
             assert {**hidden, "thread_id": "$missing"} == missing
             if action == "list":
-                for event_id in derived_relations:
+                for event_id in hidden_ids:
                     hidden_hop = json.loads(await tags.thread_tags("list", tag="topic", thread_id=event_id))
                     assert hidden_hop == {**missing, "thread_id": event_id}
 
