@@ -105,7 +105,7 @@ final class EmbeddedWebTabs: NSObject, ObservableObject, WKNavigationDelegate, W
     @Published private(set) var chatLoading = false
     @Published private(set) var dashboardLoading = false
 
-    private let desktop: DesktopControlStore
+    private let loadDashboardConfiguration: () async throws -> LocalDashboardConfiguration
     private var dashboardConfiguration: LocalDashboardConfiguration?
     private var chatSSO: ChatSSONavigation
     private var chatLoadedURL: URL?
@@ -113,8 +113,11 @@ final class EmbeddedWebTabs: NSObject, ObservableObject, WKNavigationDelegate, W
     private var dashboardAttempt = 0
     private var dashboardPopups: [UUID: DashboardPopupWindow] = [:]
 
-    init(desktop: DesktopControlStore, preferences: ChatWebsitePreferences) {
-        self.desktop = desktop
+    init(
+        preferences: ChatWebsitePreferences,
+        loadDashboardConfiguration: @escaping () async throws -> LocalDashboardConfiguration = LocalDashboardHelper.configuration
+    ) {
+        self.loadDashboardConfiguration = loadDashboardConfiguration
         self.preferences = preferences
         chatSSO = ChatSSONavigation(root: preferences.url)
         let chatConfig = WKWebViewConfiguration()
@@ -155,7 +158,7 @@ final class EmbeddedWebTabs: NSObject, ObservableObject, WKNavigationDelegate, W
         let webView = dashboard
         Task {
             do {
-                let configuration = try await desktop.dashboardConfiguration()
+                let configuration = try await loadDashboardConfiguration()
                 let cookie = try await configuration.login()
                 guard attempt == dashboardAttempt, webView === dashboard else { return }
                 dashboardConfiguration = configuration

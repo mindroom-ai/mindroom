@@ -583,7 +583,7 @@ final class ChatAppInstallTests: XCTestCase {
             let store = ChatAppStore(installer: installer, open: { _, _ in opened += 1 })
             let controller = StatusMenuController(
                 runner: MindRoomCommandRunner(processRunner: { _, _ in CommandResult(exitCode: 0, output: "") }),
-                desktop: DesktopControlStore(), chatApp: store
+                chatApp: store
             )
             var shown: [AppSection?] = []
             controller.showWindow = { shown.append($0) }
@@ -691,7 +691,7 @@ final class ChatAppInstallTests: XCTestCase {
         let store = ChatAppStore(installer: try installer(FakeTools()), verifyInstalled: { _ in }, open: { _, _ in opened += 1 })
         let controller = StatusMenuController(
             runner: MindRoomCommandRunner(processRunner: { _, _ in CommandResult(exitCode: 0, output: "") }),
-            desktop: DesktopControlStore(), chatApp: store
+            chatApp: store
         )
         var shown: [AppSection?] = []
         controller.showWindow = { shown.append($0) }
@@ -715,6 +715,27 @@ final class ChatAppInstallTests: XCTestCase {
         XCTAssertEqual(opened, 2)
         XCTAssertEqual(shown, [.overview], "Opening the installed app leaves MindRoom's window alone")
         XCTAssertNotNil(menu.items.first { $0.title == "Open Chat" }, "The embedded chat stays")
+    }
+
+    @MainActor
+    func testComputerAccessHandoffInstallsThenOpensChat() async throws {
+        var opened: [URL] = []
+        let store = ChatAppStore(installer: try installer(FakeTools()), verifyInstalled: { _ in }, open: { app, _ in opened.append(app) })
+        let card = ChatAppCard(chatApp: store, computerAccessHandoff: true)
+        XCTAssertEqual(card.title, "Computer Access is now built into MindRoom Chat")
+
+        let install = try XCTUnwrap(card.primaryAction)
+        XCTAssertEqual(install.title, "Install MindRoom Chat")
+        install.perform()
+        XCTAssertNil(card.primaryAction, "The handoff must not offer another action during an install")
+        await finished(store)
+        let installed = try XCTUnwrap(store.installedURL)
+        XCTAssertEqual(opened, [installed], "Installing through the handoff also opens Chat")
+
+        let open = try XCTUnwrap(card.primaryAction)
+        XCTAssertEqual(open.title, "Open MindRoom Chat")
+        open.perform()
+        XCTAssertEqual(opened.map(\.path), [installed.path, installed.path], "An installed copy is reused")
     }
 
     /// Opt-in: the real release, image, copy, and signature check, into a folder standing in for /Applications.

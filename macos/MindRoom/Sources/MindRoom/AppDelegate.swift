@@ -3,15 +3,11 @@ import Foundation
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    private var waitingForDesktopHelperShutdown = false
-
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         _ = AppUpdater.shared
         StatusMenuController.shared.start()
-        DesktopApprovalWindowController.shared.start()
         MindRoomCommandRunner.shared.refreshStatus()
-        DesktopControlStore.shared.refreshAtLaunch()
         if AppLaunchPolicy.shouldShowWindow(launchEvent: NSAppleEventManager.shared().currentAppleEvent) {
             AppWindowController.shared.show()
         }
@@ -19,7 +15,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         StatusMenuController.shared.stop()
-        DesktopApprovalWindowController.shared.stop()
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -30,17 +25,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             alert.addButton(withTitle: "Keep Running")
             alert.runModal()
             return .terminateCancel
-        }
-        if waitingForDesktopHelperShutdown {
-            return .terminateLater
-        }
-        let needsDrain = DesktopControlStore.shared.shutdownHelper { [weak self] in
-            self?.waitingForDesktopHelperShutdown = false
-            NSApp.reply(toApplicationShouldTerminate: true)
-        }
-        if needsDrain {
-            waitingForDesktopHelperShutdown = true
-            return .terminateLater
         }
         return .terminateNow
     }
