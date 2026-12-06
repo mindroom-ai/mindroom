@@ -1729,10 +1729,14 @@ def ensure_dashboard_api_key(
     from mindroom.config.bundle import is_in_installed_bundle  # noqa: PLC0415
 
     if is_in_installed_bundle(env_path.parent):
+        reason = "it belongs to an installed config bundle"
+        if not non_loopback:
+            _warn_worker_dashboard_key_not_written(env_path, reason)
+            return False
         msg = (
-            f"Cannot generate MINDROOM_API_KEY in {env_path}: it belongs to an installed config bundle. "
-            "Set MINDROOM_API_KEY in the process environment, or configure authentication "
-            "(or set 'MINDROOM_API_KEY=' to opt out) in the bundle source and install it."
+            f"Cannot generate MINDROOM_API_KEY in {env_path}: {reason}. "
+            "Set MINDROOM_API_KEY in the process environment or in the bundle source and reinstall, "
+            "bind with --api-host 127.0.0.1, or set 'MINDROOM_API_KEY=' to explicitly opt out."
         )
         raise ValueError(msg)
     try:
@@ -1749,11 +1753,7 @@ def ensure_dashboard_api_key(
                 "bind with --api-host 127.0.0.1, or set 'MINDROOM_API_KEY=' to explicitly opt out."
             )
             raise ValueError(msg) from exc
-        # Keep the existing worker-only fallback; minimal mode names the missing key.
-        print_literal(
-            "[yellow]Warning:[/yellow] Dedicated workers can reach the dashboard API without MINDROOM_API_KEY, and ",
-            f"{env_path} could not be updated: {exc}",
-        )
+        _warn_worker_dashboard_key_not_written(env_path, str(exc))
         return False
     if written:
         print_literal(
@@ -1762,6 +1762,14 @@ def ensure_dashboard_api_key(
             "; use this key to sign in to the dashboard.",
         )
     return True
+
+
+def _warn_worker_dashboard_key_not_written(env_path: Path, reason: str) -> None:
+    """Warn instead of failing the worker-only key check; minimal mode names the missing key."""
+    print_literal(
+        "[yellow]Warning:[/yellow] Dedicated workers can reach the dashboard API without MINDROOM_API_KEY, and ",
+        f"{env_path} could not be updated: {reason}",
+    )
 
 
 def _new_dashboard_api_key() -> str:

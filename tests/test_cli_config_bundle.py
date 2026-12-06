@@ -21,7 +21,7 @@ from mindroom.config.bundle import install_config_bundle
 from mindroom.config.main import Config
 from mindroom.config.reload_status import ConfigReloadStatus
 from mindroom.config.runtime import load_config
-from tests.conftest import make_config_reload_lifecycle
+from tests.conftest import make_config_reload_lifecycle, normalize_console_output
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -279,7 +279,10 @@ def test_run_keeps_bundle_digest_intact_when_dashboard_needs_auth(
     bootstrap = ["--bootstrap-config-bundle", str(source), "--bootstrap-config-bundle-revision"]
     first = runner.invoke(app, [*args, *bootstrap, "one"])
     assert first.exit_code == 1, first.output
-    assert "belongs to an installed config bundle" in first.output
+    output = normalize_console_output(first.output)
+    assert "belongs to an installed config bundle" in output
+    assert "bind with --api-host 127.0.0.1" in output
+    assert "set 'MINDROOM_API_KEY=' to explicitly opt out" in output
     assert (target / ".env").read_text() == "BUNDLE_VALUE=one\n"
     # A plain run also honors the installer receipt, not just flags supplied on this run.
     assert runner.invoke(app, args).exit_code == 1
@@ -290,6 +293,42 @@ def test_run_keeps_bundle_digest_intact_when_dashboard_needs_auth(
     assert seen_keys == ["operator-key"]
     assert (target / ".env").read_text() == (source / ".env").read_text()
     assert json.loads((target / ".mindroom-bundle.json").read_text())["revision"] == "two"
+
+
+def test_run_without_api_warns_for_dedicated_workers_in_an_installed_bundle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The worker-only key check warns without changing the bundle or preventing startup."""
+    for name in ("MINDROOM_API_KEY", "SUPABASE_URL", "SUPABASE_ANON_KEY", "MINDROOM_TRUSTED_UPSTREAM_AUTH_ENABLED"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("MINDROOM_WORKER_BACKEND", "docker")
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "config.yaml").write_text("agents: {}\n")
+    (source / ".env").write_text("BUNDLE_VALUE=one\n")
+    target = tmp_path / "active"
+    install_config_bundle(source, target, revision="one", process_env={})
+    receipt = target / ".mindroom-bundle.json"
+    original_receipt = receipt.read_bytes()
+    started: list[bool] = []
+
+    async def start_runtime(*, api: bool, **_kwargs: object) -> None:
+        started.append(api)
+
+    monkeypatch.setattr("mindroom.orchestrator.main", start_runtime)
+    args = ["run", "--no-api", "--config", str(target / "config.yaml"), "--storage-path", str(tmp_path / "state")]
+    result = runner.invoke(app, args)
+    assert result.exit_code == 0, result.output
+    output = normalize_console_output(result.output)
+    assert "Warning: Dedicated workers can reach the dashboard API without MINDROOM_API_KEY" in output
+    assert "could not be updated: it belongs to an installed config bundle" in output
+    assert started == [False]
+    assert (target / ".env").read_text() == "BUNDLE_VALUE=one\n"
+    assert receipt.read_bytes() == original_receipt
+
+    (source / ".env").write_text("BUNDLE_VALUE=two\n")
+    assert install_config_bundle(source, target, revision="two", process_env={}).status == "installed"
 
 
 def test_install_bundle_cli_revision_is_stored(tmp_path: Path) -> None:
