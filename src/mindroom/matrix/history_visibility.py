@@ -11,6 +11,8 @@ from weakref import WeakKeyDictionary
 
 import nio
 
+from mindroom.matrix.identity import try_parse_historical_matrix_user_id
+
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable
 
@@ -18,8 +20,10 @@ __all__ = [
     "RoomHistory",
     "RoomHistoryState",
     "filter_event_ids",
+    "is_valid_history_state",
     "is_valid_history_timestamp",
     "read_event_timestamp",
+    "read_event_timestamp_result",
     "read_room_history",
 ]
 
@@ -36,6 +40,7 @@ _HIDDEN_EVENT_ERRCODES = frozenset({"M_NOT_FOUND", "M_FORBIDDEN"})
 _MAX_CACHED_EVENT_TIMESTAMPS = 4096
 _EVENT_LOOKUP_CONCURRENCY = 8
 _event_timestamps: WeakKeyDictionary[object, OrderedDict[tuple[str, str], int]] = WeakKeyDictionary()
+_HISTORY_STATE_TYPES = {"m.room.member", "m.room.create", "m.room.tombstone", "m.room.history_visibility"}
 
 
 def is_valid_history_timestamp(value: object) -> TypeGuard[int]:
@@ -43,8 +48,64 @@ def is_valid_history_timestamp(value: object) -> TypeGuard[int]:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def is_valid_history_state(event: object, *, has_wire_fields: bool = True) -> bool:
+    """Check policy semantics, or accept state unrelated to history authorization."""
+    if not isinstance(event, Mapping) or not isinstance(event_type := event.get("type"), str):
+        return False
+    if event_type not in _HISTORY_STATE_TYPES:
+        return True
+    state_key = event.get("state_key")
+    if isinstance(state_key, str) and state_key and event_type != "m.room.member":
+        return True  # Only the empty state key sets room policy.
+    content = event.get("content")
+    if not has_wire_fields or not isinstance(state_key, str) or not isinstance(content, Mapping):
+        return False
+    return _valid_room_policy(event_type, state_key, content, event.get("origin_server_ts"))
+
+
+def _valid_room_policy(event_type: str, state_key: str, content: Mapping[str, Any], timestamp: object) -> bool:
+    match event_type:
+        case "m.room.member":
+            return (
+                try_parse_historical_matrix_user_id(state_key) is not None
+                and content.get("membership") in ("join", "invite", "leave", "ban", "knock")
+                and is_valid_history_timestamp(timestamp)
+            )
+        case "m.room.create" if "predecessor" in content:
+            predecessor = content["predecessor"]
+            return (
+                isinstance(predecessor, Mapping)
+                and isinstance(room_id := predecessor.get("room_id"), str)
+                and bool(room_id)
+                and (
+                    "event_id" not in predecessor
+                    or (isinstance(event_id := predecessor["event_id"], str) and bool(event_id))
+                )
+            )
+        case "m.room.tombstone":
+            return not content or (
+                isinstance(replacement := content.get("replacement_room"), str) and bool(replacement)
+            )
+        case "m.room.history_visibility":
+            return content.get("history_visibility") in ("joined", "invited", "shared", "world_readable") and (
+                is_valid_history_timestamp(timestamp)
+            )
+        case _:
+            return True
+
+
 async def read_event_timestamp(client: nio.AsyncClient, room_id: str, event_id: str) -> int | None:
     """Fetch or reuse an immutable event timestamp, never caching a failed lookup."""
+    result = await read_event_timestamp_result(client, room_id, event_id)
+    return result if isinstance(result, int) else None
+
+
+async def read_event_timestamp_result(
+    client: nio.AsyncClient,
+    room_id: str,
+    event_id: str,
+) -> int | nio.RoomGetEventError | Exception | None:
+    """Read a timestamp, distinguishing unavailable events from retryable lookup failures."""
     key = (room_id, event_id)
     try:
         cache = _event_timestamps.get(client)
@@ -56,24 +117,33 @@ async def read_event_timestamp(client: nio.AsyncClient, room_id: str, event_id: 
         cache.move_to_end(key)
         return cache[key]
 
-    try:
-        response = await client.room_get_event(room_id, event_id)
-    except Exception:
-        return None
-    if not isinstance(response, nio.RoomGetEventResponse):
-        return None
-    source = response.event.source
-    if not isinstance(source, Mapping) or ("room_id" in source and source["room_id"] != room_id):
-        return None
-    timestamp = source.get("origin_server_ts")
-    if not is_valid_history_timestamp(timestamp):
-        return None
-    if cache is not None:
+    timestamp = await _fetch_event_timestamp(client, room_id, event_id)
+    if cache is not None and isinstance(timestamp, int):
         cache[key] = timestamp
         cache.move_to_end(key)
         if len(cache) > _MAX_CACHED_EVENT_TIMESTAMPS:
             cache.popitem(last=False)
     return timestamp
+
+
+async def _fetch_event_timestamp(
+    client: nio.AsyncClient,
+    room_id: str,
+    event_id: str,
+) -> int | nio.RoomGetEventError | Exception | None:
+    try:
+        response = await client.room_get_event(room_id, event_id)
+    except Exception as exc:
+        return exc
+    if isinstance(response, nio.RoomGetEventError):
+        return None if response.status_code in _HIDDEN_EVENT_ERRCODES else response
+    if not isinstance(response, nio.RoomGetEventResponse):
+        return None
+    source = getattr(response.event, "source", None)
+    if not isinstance(source, Mapping) or ("room_id" in source and source["room_id"] != room_id):
+        return None
+    timestamp = source.get("origin_server_ts")
+    return timestamp if is_valid_history_timestamp(timestamp) else None
 
 
 async def filter_event_ids(
@@ -141,13 +211,22 @@ class RoomHistoryState:
         return isinstance(content, Mapping) and "predecessor" in content
 
     @classmethod
+    def from_response(cls, response: nio.RoomGetStateResponse) -> RoomHistoryState:
+        """Reject snapshots whose decoder dropped or flagged a history-state entry."""
+        if getattr(response, "has_invalid_history_state", False) is True:
+            msg = "Room state contains invalid history authorization entries."
+            raise ValueError(msg)
+        return cls.from_events(response.events)
+
+    @classmethod
     def from_events(cls, state_events: Iterable[Mapping[str, Any]]) -> RoomHistoryState:
         """Index the state once for any number of membership walks."""
         create_event = visibility_event = None
         joined: dict[str, Mapping[str, Any]] = {}
         for event in state_events:
-            if not isinstance(event, Mapping):
-                continue
+            if not is_valid_history_state(event):
+                msg = "Room state contains invalid history authorization entries."
+                raise ValueError(msg)
             state_key = event.get("state_key")
             match event.get("type"):
                 case "m.room.history_visibility" if state_key == "":
@@ -182,7 +261,7 @@ async def read_room_history(client: nio.AsyncClient, room_id: str, user_id: str)
     if not isinstance(response, nio.RoomGetStateResponse):
         msg = f"Room state read failed: {response}"
         raise RuntimeError(msg)  # noqa: TRY004
-    return await RoomHistoryState.from_events(response.events).history_for(client, room_id, user_id)
+    return await RoomHistoryState.from_response(response).history_for(client, room_id, user_id)
 
 
 def _member_timestamp(event: Mapping[str, Any]) -> int:

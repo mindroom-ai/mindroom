@@ -68,7 +68,7 @@ def _joined_state(room_id: str, *events: dict[str, Any]) -> nio.RoomGetStateResp
 
 
 @pytest.mark.parametrize("bad_fields", [{"state_key": None}, {"content": []}, {"content": {"membership": "invalid"}}])
-async def test_decoder_rejects_malformed_members_before_unattended_history_reads(bad_fields: dict[str, object]) -> None:
+async def test_decoder_flags_malformed_members_before_unattended_history_reads(bad_fields: dict[str, object]) -> None:
     """An undecodable human join must not give an unattended tool the earlier bot cutoff."""
     ctx = _make_context()
     ctx = replace(ctx, requester_id=ctx.client.user_id)
@@ -81,12 +81,36 @@ async def test_decoder_rejects_malformed_members_before_unattended_history_reads
     assert not await window.allows_timestamp(30)
     assert await window.allows_timestamp(45)
 
-    malformed = _RoomStateResponse.from_dict([*base, {**human, **bad_fields}], ctx.room_id)
+    raw = [*base, {**human, **bad_fields}]
+    malformed = _RoomStateResponse.from_dict(raw, ctx.room_id)
+    assert isinstance(malformed, nio.RoomGetStateResponse)
+    assert malformed.has_invalid_history_state
+    assert malformed.events[: len(base)] == base
     ctx.client.room_get_state.return_value = malformed
-    window = await read_room_history_window(ctx, ctx.room_id)
-    assert isinstance(malformed, nio.RoomGetStateError)
+    for window in (
+        await read_room_history_window(ctx, ctx.room_id),
+        await read_room_history_window(ctx, ctx.room_id, state_response=malformed),
+        await read_room_history_window(ctx, ctx.room_id, state_events=raw),
+    ):
+        assert not await window.allows_timestamp(30)
+        assert not await window.allows_timestamp(45)
+
+
+async def test_history_window_accepts_v12_upgrade_and_historical_member() -> None:
+    """The decoder preserves the predecessor and history still honors a historical human ID."""
+    ctx = _make_context()
+    ctx = replace(ctx, requester_id=ctx.client.user_id)
+    create = {**_CREATE, "content": {"room_version": "12", "predecessor": {"room_id": "!old:localhost"}}}
+    tombstone = {**_CREATE, "type": "m.room.tombstone", "event_id": "$tombstone"}
+    response = _RoomStateResponse.from_dict(
+        [create, tombstone, _visibility("joined"), _member(ctx.client.user_id, 20), _member("@a!b:example.org", 40)],
+        ctx.room_id,
+    )
+    assert isinstance(response, nio.RoomGetStateResponse)
+    window = await read_room_history_window(ctx, ctx.room_id, state_response=response)
+    assert window.has_predecessor
     assert not await window.allows_timestamp(30)
-    assert not await window.allows_timestamp(45)
+    assert await window.allows_timestamp(40)
 
 
 @pytest.mark.parametrize(("visibility", "visible"), [("invited", ["$invited", "$joined"]), ("joined", ["$joined"])])
@@ -382,7 +406,10 @@ async def test_raw_edits_cannot_expose_an_original_outside_history(visibility: s
     assert [hit["event_id"] for hit in result["results"]] == [*expected, "$new"]
     for key in ("events_before", "events_after"):
         assert [hit["event_id"] for hit in result["results"][-1]["context"][key]] == expected
-    assert client.room_get_event.await_args_list == ([] if unrestricted else [call(ctx.room_id, "$new")])
+    # Each original is fetched at most once per search, even when the edit repeats in snippets.
+    assert client.room_get_event.await_args_list == (
+        [] if unrestricted else [call(ctx.room_id, "$old"), call(ctx.room_id, "$new")]
+    )
 
 
 async def test_thread_bundle_drops_hidden_title_and_reply_without_touching_the_source() -> None:
@@ -674,7 +701,8 @@ async def test_thread_summary_notices_require_visibility_of_the_underlying_histo
 
 
 @pytest.mark.parametrize("root_timestamp", [20, 40], ids=["hidden-history", "visible-history"])
-async def test_raw_summary_edit_uses_the_original_notices_thread(root_timestamp: int) -> None:
+@pytest.mark.parametrize("body_only", [False, True], ids=["summary-marker", "body-only"])
+async def test_raw_summary_edit_uses_the_original_notices_thread(root_timestamp: int, *, body_only: bool) -> None:
     """A summary edit names its original notice, not the thread whose history it summarizes."""
     ctx = _make_context()
     ctx.client.room_get_state.return_value = _joined_state(ctx.room_id)
@@ -687,7 +715,7 @@ async def test_raw_summary_edit_uses_the_original_notices_thread(root_timestamp:
         content={
             "msgtype": "m.notice",
             "body": "* Revised title",
-            "m.new_content": revised.content,
+            "m.new_content": {"msgtype": "m.notice", "body": revised.body} if body_only else revised.content,
             "m.relates_to": {"rel_type": "m.replace", "event_id": original.event_id},
         },
     )
@@ -726,16 +754,16 @@ async def test_raw_summary_edit_uses_the_original_notices_thread(root_timestamp:
         ([20], [], None, 1),
         ([20, 40], ["$hit-1"], None, 2),
         ([40, 20, 50], ["$hit-0"], "1", 1),
-        ([20] * MAX_FILTERED_THREADS_PAGES + [50], [], str(MAX_FILTERED_THREADS_PAGES), MAX_FILTERED_THREADS_PAGES),
+        ([20] * MAX_FILTERED_THREADS_PAGES + [50], [], None, MAX_FILTERED_THREADS_PAGES),
     ],
 )
-async def test_restricted_search_resumes_after_limit_or_page_budget(
+async def test_restricted_search_cursor_requires_visible_results_at_limit(
     hits: list[int],
     expected: list[str],
     cursor: str | None,
     send_count: int,
 ) -> None:
-    """Stop without extra fetches and resume scanning rather than dropping results behind hidden pages."""
+    """Stop at the requested limit or page cap without exposing a hidden-only search cursor."""
     ctx = _make_context()
     ctx.client.room_get_state.return_value = _joined_state(ctx.room_id)
 
@@ -867,6 +895,50 @@ async def test_tag_state_transport_failure_is_not_a_missing_event() -> None:
     assert room_result["status"] == "error"
     assert room_result["message"] == "Failed to fetch state event."
     assert "response" not in room_result
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected_status"),
+    [
+        (nio.RoomGetEventError("Slow down", status_code="M_LIMIT_EXCEEDED"), "error"),
+        (TimeoutError("root read timed out"), "error"),
+        (nio.RoomGetEventError("Missing", status_code="M_NOT_FOUND"), "ok"),
+        (nio.RoomGetEventError("Forbidden", status_code="M_FORBIDDEN"), "ok"),
+        (None, "ok"),
+    ],
+    ids=["rate-limit", "transport", "absent", "forbidden", "pre-join"],
+)
+async def test_tag_state_distinguishes_retryable_root_failures_from_invisible_roots(
+    failure: nio.RoomGetEventError | Exception | None,
+    expected_status: str,
+) -> None:
+    """Only retryable root failures produce an error; absent and hidden roots are indistinguishable."""
+    ctx = _make_context()
+    tag = {**_thread_tag_state_event("$root", "topic"), "origin_server_ts": 40}
+    ctx.client.room_get_state.return_value = _joined_state(ctx.room_id, tag)
+    if isinstance(failure, Exception):
+        ctx.client.room_get_event.side_effect = failure
+    else:
+        ctx.client.room_get_event.return_value = failure or nio.RoomGetEventResponse.from_dict(
+            _raw_event(event_id="$root", origin_server_ts=20),
+        )
+    with tool_runtime_context(ctx):
+        result = json.loads(
+            await MatrixApiTools().matrix_api_read(
+                "get_state",
+                event_type=THREAD_TAGS_EVENT_TYPE,
+                state_key=tag["state_key"],
+            ),
+        )
+    ctx.client.room_get_event.assert_awaited_once_with(ctx.room_id, "$root")
+    assert result["status"] == expected_status
+    if expected_status == "error":
+        assert result["message"] == "Failed to fetch Matrix state event."
+        assert result["response"]
+        assert "found" not in result
+    else:
+        assert result["found"] is False
+        assert "response" not in result
 
 
 async def test_readable_event_populates_window_timestamp_cache() -> None:

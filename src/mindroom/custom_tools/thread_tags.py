@@ -438,7 +438,7 @@ class ThreadTagsTools(Toolkit):
                 else {"thread_id": effective_thread_id}
             )
             return self._payload("error", **common, **target, message="Failed to fetch room state for thread tags.")
-        window = await read_room_history_window(context, resolved_room_id, state_events=response.events)
+        window = await read_room_history_window(context, resolved_room_id, state_response=response)
         normalized_thread_id = None
         if effective_thread_id is not None:
             thread_target = await resolve_canonical_tool_thread_target(

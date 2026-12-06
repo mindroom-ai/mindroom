@@ -16,7 +16,7 @@ from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from tests.chat_ui_contract_fixture import ROOM_ID
 from tests.chat_ui_contract_fixture import make_chat_ui_context as _context
-from tests.test_matrix_tool_history_visibility import _member, _visibility
+from tests.test_matrix_tool_history_visibility import _member, _raw_event, _summary_notice, _visibility
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -108,6 +108,37 @@ async def test_react_hidden_and_unavailable_targets_do_not_spend_budget(tmp_path
     assert "Target event is unavailable." in hidden
     context.client.room_send.assert_not_awaited()
     assert not MatrixMessageTools._recent_actions
+
+
+@pytest.mark.asyncio
+async def test_reaction_tools_reject_a_visible_notice_of_hidden_history(tmp_path: Path) -> None:
+    """A freshly posted title from pre-join history is not a visible reaction target."""
+    context = _context(tmp_path)
+    context.client.room_get_state.return_value = nio.RoomGetStateResponse(
+        [_visibility("joined"), _member(context.requester_id, 30)],
+        ROOM_ID,
+    )
+    title = _summary_notice("$title", "Hidden history", ts=50)
+    notice = _raw_event(
+        event_id="$title",
+        room_id=ROOM_ID,
+        origin_server_ts=50,
+        content={**title.content, "m.relates_to": {"rel_type": "m.thread", "event_id": "$old_root"}},
+    )
+    root = _raw_event(event_id="$old_root", room_id=ROOM_ID, origin_server_ts=20)
+    context.client.room_get_event = AsyncMock(
+        side_effect=lambda _, event_id: nio.RoomGetEventResponse.from_dict(
+            {"$title": notice, "$old_root": root}[event_id],
+        ),
+    )
+    with tool_runtime_context(context):
+        result = await ReactTools().react("$title", "👍")
+        assert "Target event is unavailable." in result
+        assert not MatrixMessageTools._recent_actions
+        assert [call.args[1] for call in context.client.room_get_event.await_args_list] == ["$title", "$old_root"]
+        result = await MatrixMessageTools().matrix_message("react", event_id="$title", message="👍")
+        assert "Target event is unavailable." in result
+    context.client.room_send.assert_not_awaited()
 
 
 @pytest.mark.asyncio

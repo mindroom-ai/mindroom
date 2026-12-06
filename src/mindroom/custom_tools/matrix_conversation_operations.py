@@ -66,7 +66,6 @@ __all__ = ["MatrixMessageOperationResult", "MatrixMessageOperations"]
 logger = get_logger(__name__)
 
 _DIRECT_INTERACTIVE_ERROR = "Interactive prompts are only supported in normal agent responses."
-_UNFETCHED_TARGET = object()
 _CONTACT_TEXT_ONLY_ERROR = "Error: contact rooms accept text only"
 
 
@@ -535,7 +534,7 @@ class MatrixMessageOperations:
         room_id: str,
         thread_id: str | None,
         event_id: str | None,
-        target_timestamp: object = _UNFETCHED_TARGET,
+        target_verified: bool = False,
         history_window: RoomReadHistoryWindow | None = None,
     ) -> MatrixMessageOperationResult:
         if event_id is None:
@@ -552,14 +551,10 @@ class MatrixMessageOperations:
         )
         if isinstance(contact_verdict, MatrixMessageOperationResult):
             return contact_verdict
-        window = history_window or await read_room_history_window(context, room_id)
-        visible = (
-            await window.allows_event(event_id)
-            if target_timestamp is _UNFETCHED_TARGET
-            else await window.allows_timestamp(target_timestamp)
-        )
-        if not visible:
-            return self._result("error", action="react", room_id=room_id, message="Target event is unavailable.")
+        if not target_verified:
+            window = history_window or await read_room_history_window(context, room_id)
+            if not window.is_unrestricted and await window.readable_event_info(event_id) is None:
+                return self._result("error", action="react", room_id=room_id, message="Target event is unavailable.")
         if contact_verdict is not None:
             reaction = contact_verdict.text
         with _policy_approved(contact_verdict):

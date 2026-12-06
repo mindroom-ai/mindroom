@@ -324,20 +324,21 @@ async def maybe_rebuild_tag_vocabulary(
                 return None
 
             response = await _public_room_state(client, room_id)
-            try:
-                state = None if response is None else RoomHistoryState.from_events(response.events)
-            except (AttributeError, KeyError, TypeError):
-                state = None
-            if response is None or state is None:
+            if response is None:
                 # Do not offer a cached snapshot without live verification, but keep it for recovery.
                 _remember_boundary(_rebuild_retry_not_before, scope_key, now + _REBUILD_FAILURE_RETRY_DELAY)
                 return None
-            visibility_event = state.visibility_event
+            try:
+                state = RoomHistoryState.from_response(response)
+            except ValueError:
+                state = None
+            visibility_event = state.visibility_event if state is not None else None
             timestamp = visibility_event.get("origin_server_ts") if visibility_event is not None else None
             visibility_ts = timestamp if is_valid_history_timestamp(timestamp) else None
             policy_event_id = visibility_event.get("event_id") if visibility_event is not None else None
             if (
-                state.visibility not in {"shared", "world_readable"}
+                state is None
+                or state.visibility not in {"shared", "world_readable"}
                 or (visibility_event is not None and (visibility_ts is None or not isinstance(policy_event_id, str)))
                 or (visibility_event is None and not state.has_initial_visibility)
             ):

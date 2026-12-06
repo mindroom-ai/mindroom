@@ -8,7 +8,6 @@ from mindroom.custom_tools.matrix_conversation_operations import MatrixMessageOp
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
 from mindroom.custom_tools.room_read_history import read_room_history_window
 from mindroom.custom_tools.tool_payloads import custom_tool_payload, tool_context_or_error
-from mindroom.matrix.event_info import origin_server_ts_from_event_source
 from mindroom.tool_system.authoring import Toolkit
 
 __all__ = ["ReactTools", "reaction_key_error"]
@@ -40,14 +39,14 @@ async def _event_error(
     event_id: str,
     *,
     restricted: bool,
-) -> tuple[str | None, int | float | None]:
-    """Return a lookup error or the timestamp of the event in this room.
+) -> tuple[str | None, nio.RoomGetEventResponse | None]:
+    """Return a lookup error or the fetched event for history authorization.
 
     Only a definite not-found says the event is elsewhere; any other failure may pass on a retry.
     """
     found = await client.room_get_event(room_id, event_id)
     if isinstance(found, nio.RoomGetEventResponse):
-        return None, origin_server_ts_from_event_source(found.event.source)
+        return None, found
     if isinstance(found, nio.RoomGetEventError):
         if restricted and found.status_code in {"M_NOT_FOUND", "M_FORBIDDEN"}:
             return "Target event is unavailable.", None
@@ -84,13 +83,13 @@ class ReactTools(Toolkit):
         room_id = context.room_id
         window = await read_room_history_window(context, room_id)
         # A failed event lookup spends none of the budget below.
-        lookup_error, timestamp = await _event_error(
+        lookup_error, response = await _event_error(
             context.client,
             room_id,
             event_id,
             restricted=not window.is_unrestricted,
         )
-        if lookup_error is not None or not await window.allows_timestamp(timestamp):
+        if response is None or not await window.allows_fetched_event(response):
             return _payload("error", room_id=room_id, message=lookup_error or "Target event is unavailable.")
         # Shares matrix_message's per-room budget, so reacting is no way around it.
         if (rate_error := MatrixMessageTools._check_rate_limit(context, room_id)) is not None:
@@ -101,7 +100,6 @@ class ReactTools(Toolkit):
             room_id=room_id,
             thread_id=None,
             event_id=event_id,
-            target_timestamp=timestamp,
-            history_window=window,
+            target_verified=True,
         )
         return _payload(result.status, **result.fields)

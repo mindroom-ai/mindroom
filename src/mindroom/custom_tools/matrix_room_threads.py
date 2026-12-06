@@ -420,7 +420,7 @@ async def _read_thread_page(
         scan, window, standalone = previous.snapshot, previous.window, previous.include_standalone_roots
     else:
         state = await fetch_room_thread_state(client, room_id, workflow=workflow, page_token=page_token)
-        window = await read_room_history_window(context, room_id, state_events=state.events)
+        window = await read_room_history_window(context, room_id, state_response=state)
         scan = None if identities is None else await _workflow_snapshot(context, room_id, state, identities, window)
         standalone = room_thread_mode_from_state_events(state.events) != "room"
         if workflow_filter is None and window.is_unrestricted:

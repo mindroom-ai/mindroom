@@ -270,7 +270,7 @@ class MatrixRoomTools(Toolkit):
                 message=f"Failed to fetch room state: {response}",
             )
 
-        window = await read_room_history_window(context, room_id, state_events=response.events)
+        window = await read_room_history_window(context, room_id, state_response=response)
         visible_events = await window.filter_state_events(
             event
             for event in response.events

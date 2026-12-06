@@ -7232,8 +7232,9 @@ visibility = ["mindroom.custom_tools.matrix_voice_message"]
 
 [[modules]]
 path = "mindroom.matrix.history_visibility"
-depends_on = []
+depends_on = ["mindroom.matrix.identity"]
 visibility = [
+    "mindroom.matrix.client_session",
     "mindroom.thread_tags",
     "mindroom.thread_tag_vocabulary",
     "mindroom.custom_tools.room_read_history",
@@ -7358,7 +7359,7 @@ depends_on = [
     "mindroom.constants",
     "mindroom.failure_text",
     "mindroom.matrix.encrypted_event_metadata",
-    "mindroom.matrix_identifiers",
+    "mindroom.matrix.history_visibility",
     "mindroom.tls_trust",
     "mindroom.logging_config",
     "mindroom.startup_errors",
@@ -18799,7 +18800,6 @@ visibility = ["mindroom.custom_tools.code_mode", "mindroom.custom_tools.python_s
 path = "mindroom.custom_tools.react"
 depends_on = [
     "mindroom.custom_tools.room_read_history",
-    "mindroom.matrix.event_info",
     "mindroom.custom_tools.matrix_conversation_operations",
     "mindroom.custom_tools.matrix_message",
     "mindroom.custom_tools.tool_payloads",

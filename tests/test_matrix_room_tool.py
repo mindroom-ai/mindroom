@@ -2197,7 +2197,13 @@ async def test_threads_workflow_respects_registered_trigger_visibility_and_pause
     """Private triggers affect only the owner, and a pause affects only viewers allowed to see it."""
     owner, other = "@user:localhost", "@other:localhost"
     members = [
-        {"type": "m.room.member", "state_key": user, "sender": user, "content": {"membership": "join"}}
+        {
+            "type": "m.room.member",
+            "state_key": user,
+            "sender": user,
+            "origin_server_ts": 0,
+            "content": {"membership": "join"},
+        }
         for user in (owner, other)
     ]
     ctx = _workflow_context([_ROOM_MODE_STATE, *members])
@@ -2999,7 +3005,10 @@ async def test_threads_all_rooms_omits_a_room_whose_membership_read_times_out() 
 async def test_threads_all_rooms_skips_bad_records_and_fails_only_the_room_that_broke() -> None:
     """Malformed state records are skipped; a room whose approval journal read fails is named, the others listed."""
     ctx = _all_rooms_context()
-    garbage = ["not an event", {"type": "com.mindroom.thread.tags", "state_key": ["$here"], "content": []}]
+    garbage = [
+        {"type": "org.example.unrelated", "content": "opaque"},
+        {"type": "com.mindroom.thread.tags", "state_key": ["$here"], "content": []},
+    ]
     states = {
         "!room:localhost": [*garbage, _tag_event("$here", "resolved")],
         "!shared:localhost": [],

@@ -41,7 +41,7 @@ For an unattended read, they use the strictest cutoff of the currently joined hu
 Events older than the current `m.room.history_visibility` state event use the conservative `joined` cutoff instead of reconstructing past room policy.
 The membership walk looks back at most 20 earlier membership events per identity; when the walk stops, earlier unverified membership cannot extend what the tool reads.
 These checks control event visibility, not the text a sender included: user-authored reply fallback text in a post-join event is preserved.
-Restricted search checks up to 10 homeserver pages per call and may return a continuation cursor even if those pages contain no visible results. The cursor does not certify a visible match on the next page; counts report only the visible results returned.
+Restricted search checks up to 10 homeserver pages per call. If the scan cap is reached before the requested number of visible results is found, the response omits the continuation cursor unless a visible page must be replayed. Counts report only the visible results returned.
 
 ## Protecting the primary from worker code
 

@@ -1440,7 +1440,7 @@ class MatrixApiTools(Toolkit):
                 break
             visible_results.extend(page_visible[:requested_limit])
             current_batch = response.next_batch.strip() if response.next_batch is not None else None
-            if len(visible_results) >= requested_limit or page + 1 == MAX_FILTERED_THREADS_PAGES:
+            if len(visible_results) >= requested_limit:
                 out_next_batch = current_batch if current_batch and current_batch not in seen_batches else None
                 break
             if not current_batch or current_batch in seen_batches:
@@ -1452,7 +1452,7 @@ class MatrixApiTools(Toolkit):
                         seen_foreign_rooms=seen_foreign_rooms,
                         excluded_rooms=excluded_rooms,
                     )
-                    if retry_ranked
+                    if retry_ranked and page + 1 < MAX_FILTERED_THREADS_PAGES
                     else None
                 )
                 if replay_limit is None:

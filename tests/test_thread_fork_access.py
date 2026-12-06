@@ -1083,7 +1083,12 @@ async def test_parent_joined_visibility_denies_late_joiner_cleanly_without_degra
         return_value=nio.RoomGetStateResponse(
             room_id=_SOURCE,
             events=[
-                {"type": "m.room.history_visibility", "state_key": "", "content": {"history_visibility": "joined"}},
+                {
+                    "type": "m.room.history_visibility",
+                    "state_key": "",
+                    "origin_server_ts": 0,
+                    "content": {"history_visibility": "joined"},
+                },
                 _member_state_event(_AGENT, membership="join", origin_server_ts=0),
                 _member_state_event(_ALICE, membership="join", origin_server_ts=1000),
                 _member_state_event(_BOB, membership="join", origin_server_ts=2000),
@@ -1132,7 +1137,12 @@ async def test_parent_joined_visibility_denies_late_joiner_cleanly_without_degra
         return_value=nio.RoomGetStateResponse(
             room_id=_SOURCE,
             events=[
-                {"type": "m.room.history_visibility", "state_key": "", "content": {"history_visibility": "joined"}},
+                {
+                    "type": "m.room.history_visibility",
+                    "state_key": "",
+                    "origin_server_ts": 0,
+                    "content": {"history_visibility": "joined"},
+                },
                 _member_state_event(_AGENT, membership="join", origin_server_ts=0),
                 _member_state_event(_ALICE, membership="join", origin_server_ts=1000),
                 _member_state_event(_BOB, membership="join", origin_server_ts=1500),
@@ -1164,7 +1174,12 @@ async def test_parent_joined_visibility_denies_late_joiner_cleanly_without_degra
             nio.RoomGetStateResponse(
                 room_id=_SOURCE,
                 events=[
-                    {"type": "m.room.history_visibility", "state_key": "", "content": {"history_visibility": "joined"}},
+                    {
+                        "type": "m.room.history_visibility",
+                        "state_key": "",
+                        "origin_server_ts": 0,
+                        "content": {"history_visibility": "joined"},
+                    },
                     _member_state_event(_AGENT, membership="join", origin_server_ts=0),
                     _member_state_event(_ALICE, membership="join", origin_server_ts=1000),
                     _member_state_event(_BOB, membership="join", origin_server_ts=1500),

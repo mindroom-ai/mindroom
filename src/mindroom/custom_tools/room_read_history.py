@@ -19,6 +19,7 @@ from mindroom.matrix.history_visibility import (
     filter_event_ids,
     is_valid_history_timestamp,
     read_event_timestamp,
+    read_event_timestamp_result,
 )
 from mindroom.matrix.thread_forks import thread_fork_reference
 from mindroom.requester_identity import equivalent_requester_ids, is_human_requester_id, is_persisted_managed_entity_id
@@ -118,6 +119,7 @@ class RoomReadHistoryWindow:
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     _event_allowed: dict[str, bool] = field(default_factory=dict)
     _readable_event_infos: dict[str, EventInfo | None] = field(default_factory=dict)
+    _replacement_originals: dict[str, dict[str, Any] | None] = field(default_factory=dict)
     _thread_allowed: dict[str, bool] = field(default_factory=dict)
 
     @property
@@ -207,6 +209,18 @@ class RoomReadHistoryWindow:
 
     async def allows_raw_event(self, event: object) -> bool:
         """Verify a raw event and the history it depends on."""
+        return await self._allows_raw_event(event, allow_replacement=True)
+
+    async def allows_fetched_event(self, response: nio.RoomGetEventResponse) -> bool:
+        """Authorize an already fetched target, decrypting it when its relations must be checked."""
+        source = (
+            response.event.source
+            if self.is_unrestricted
+            else self._readable_event_source(response, allow_redacted=True)
+        )
+        return await self.allows_raw_event(source)
+
+    async def _allows_raw_event(self, event: object, *, allow_replacement: bool) -> bool:
         if (
             not isinstance(event, Mapping)
             or ("room_id" in event and event["room_id"] != self._room_id)
@@ -214,18 +228,23 @@ class RoomReadHistoryWindow:
             or not await self._allows_state_event(event)
         ):
             return False
-        if self.is_unrestricted:
+        if self.is_unrestricted or not isinstance(content := event.get("content"), Mapping):
             return True
-        content = event.get("content")
-        relation = content.get("m.relates_to") if isinstance(content, Mapping) else None
+        relation = content.get("m.relates_to")
         if isinstance(relation, Mapping) and relation.get("rel_type") == "m.replace":
             target = relation.get("event_id")
-            if not isinstance(target, str) or not await self.allows_event(target):
+            if not allow_replacement or not isinstance(target, str):
                 return False
-            if _summary_content(content):
-                original = await self._read_readable_event_source(target)
-                return original is not None and await self._allows_summary(_summary_thread(original.get("content")))
-            return True
+            if target not in self._replacement_originals:
+                self._replacement_originals[target] = await self._read_readable_event_source(target)
+            original = self._replacement_originals[target]
+            if original is None or not await self._allows_raw_event(original, allow_replacement=False):
+                return False
+            # The outer replacement relates to the original notice, not to the thread itself.
+            return not _summary_content(content) or (
+                await self._allows_summary(_summary_thread(original.get("content")))
+                and (not (root := _summary_thread(content.get("m.new_content"))) or await self._allows_summary(root))
+            )
         return not _summary_content(content) or await self._allows_summary(_summary_thread(content))
 
     async def _allows_summary(
@@ -365,13 +384,21 @@ class RoomReadHistoryWindow:
             return None
         if not isinstance(response, nio.RoomGetEventResponse):
             return None
+        return self._readable_event_source(response, allow_redacted=allow_redacted)
+
+    def _readable_event_source(
+        self,
+        response: nio.RoomGetEventResponse,
+        *,
+        allow_redacted: bool,
+    ) -> dict[str, Any] | None:
         event = response.event
         source = getattr(event, "source", None)
         if not isinstance(source, dict) or source.get("room_id", self._room_id) != self._room_id:
             return None
         if isinstance(event, nio.MegolmEvent) and not event.room_id:
             event.room_id = self._room_id
-        clear = readable_event(client, event)
+        clear = readable_event(self._context.client, event)
         if clear is None or (not allow_redacted and isinstance(clear, nio.RedactedEvent)):
             return None
         source = clear.source
@@ -406,15 +433,19 @@ async def read_room_history_window(
     room_id: str,
     *,
     state_events: Sequence[Mapping[str, Any]] | None = None,
+    state_response: nio.RoomGetStateResponse | None = None,
 ) -> RoomReadHistoryWindow:
     """Load history policy (reusing state if available); unreadable policy allows no history."""
     try:
-        if state_events is None:
+        if state_response is not None:
+            state = RoomHistoryState.from_response(state_response)
+        elif state_events is not None:
+            state = RoomHistoryState.from_events(state_events)
+        else:
             response = await context.client.room_get_state(room_id)
             if not isinstance(response, nio.RoomGetStateResponse):
                 return RoomReadHistoryWindow(context, room_id, None, None)
-            state_events = response.events
-        state = RoomHistoryState.from_events(state_events)
+            state = RoomHistoryState.from_response(response)
         if state.visibility_event is None:
             return RoomReadHistoryWindow(context, room_id, state, None)
         timestamp = state.visibility_event.get("origin_server_ts")
@@ -431,7 +462,7 @@ async def read_history_scoped_state_content(
     room_id: str,
     event_type: str,
     state_key: str,
-) -> dict[str, Any] | nio.RoomGetStateError | Exception | None:
+) -> dict[str, Any] | nio.RoomGetStateError | nio.RoomGetEventError | Exception | None:
     """Read one history-scoped state event; the content-only endpoint cannot prove its timestamp."""
     try:
         response = await context.client.room_get_state(room_id)
@@ -439,14 +470,21 @@ async def read_history_scoped_state_content(
         return exc
     if not isinstance(response, nio.RoomGetStateResponse):
         return response
-    window = await read_room_history_window(context, room_id, state_events=response.events)
+    window = await read_room_history_window(context, room_id, state_response=response)
     for event in response.events:
         if (
             isinstance(event, dict)
             and event.get("type") == event_type
             and event.get("state_key") == state_key
             and isinstance(content := event.get("content"), dict)
-            and await window._allows_state_event(event)
+            and await window.allows_timestamp(event.get("origin_server_ts"))
         ):
-            return content
+            if window.is_unrestricted:
+                return content
+            root = _history_scoped_thread_id(event)
+            if root is not None:
+                result = await read_event_timestamp_result(context.client, room_id, root)
+                if isinstance(result, (nio.RoomGetEventError, Exception)):
+                    return result
+                return content if await window.allows_timestamp(result) else None
     return None

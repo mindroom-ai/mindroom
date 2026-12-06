@@ -1633,7 +1633,12 @@ async def test_matrix_message_read_cross_room_fork_auth_room_id_and_edit_options
             nio.RoomGetStateResponse(
                 room_id=room_id,
                 events=[
-                    {"type": "m.room.member", "state_key": user_id, "content": {"membership": "join"}}
+                    {
+                        "type": "m.room.member",
+                        "state_key": user_id,
+                        "origin_server_ts": 0,
+                        "content": {"membership": "join"},
+                    }
                     for user_id in ctx.client.rooms[room_id].users
                 ],
             )
@@ -1739,7 +1744,12 @@ async def test_matrix_message_read_from_room_c_checks_output_room_encryption_and
             nio.RoomGetStateResponse(
                 room_id=room_id,
                 events=[
-                    {"type": "m.room.member", "state_key": user_id, "content": {"membership": "join"}}
+                    {
+                        "type": "m.room.member",
+                        "state_key": user_id,
+                        "origin_server_ts": 0,
+                        "content": {"membership": "join"},
+                    }
                     for user_id in ctx.client.rooms[room_id].users
                 ],
             )
