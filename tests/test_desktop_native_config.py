@@ -86,11 +86,31 @@ def test_old_config_loads_disabled_local_access_and_saves_complete_extended_payl
     assert load_native_config(path) == saved
 
 
+@pytest.mark.parametrize(
+    "app_id",
+    [
+        "chat.mindroom.control-hud",
+        "chat.mindroom.update-hud",
+        "CHAT.MINDROOM.CONTROL-HUD",
+        "chat.mindroom.future-helper",
+    ],
+)
+def test_native_config_rejects_reserved_bundle_ids(app_id: str) -> None:
+    with pytest.raises(NativeConfigError, match="control MindRoom itself"):
+        NativeDesktopConfig.from_payload(_payload(allowed_app_ids=["com.example.Editor", app_id]))
+
+
 def test_saved_config_that_allows_mindroom_itself_loads_and_saves_without_it(tmp_path: Path) -> None:
     """Earlier releases saved MindRoom's own app IDs; those setups must stay usable and editable, while edits refuse them."""
     path = native_config_path(tmp_path)
     path.parent.mkdir(mode=0o700)
-    apps = ["chat.mindroom.menubar", "com.example.Editor", "chat.mindroom.desktophelper"]
+    apps = [
+        "chat.mindroom.menubar",
+        "com.example.Editor",
+        "chat.mindroom.desktophelper",
+        "CHAT.MINDROOM.UPDATE-HUD",
+        "chat.mindroom.future-helper",
+    ]
     path.write_text(json.dumps(_payload(revision=3, allowed_app_ids=apps)), encoding="utf-8")
     path.chmod(0o600)
     loaded = load_native_config(path)
