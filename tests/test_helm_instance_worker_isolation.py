@@ -1462,6 +1462,7 @@ def test_instance_chart_static_runner_generates_primary_api_key_without_other_au
         "name": "MINDROOM_API_KEY",
         "valueFrom": {"secretKeyRef": {"name": "mindroom-primary-api-key-demo", "key": "MINDROOM_API_KEY"}},
     }
+    assert "MINDROOM_ALLOW_UNAUTHENTICATED_DASHBOARD" not in _env_by_name(_container(deployment, "mindroom"))
     assert "MINDROOM_API_KEY" not in _env_by_name(_container(deployment, "sandbox-runner"))
 
 
@@ -1480,7 +1481,10 @@ def test_instance_chart_skips_generated_api_key_when_not_needed(settings: tuple[
     assert not any(
         doc["kind"] == "Secret" and doc["metadata"]["name"] == "mindroom-primary-api-key-demo" for doc in docs
     )
-    assert "MINDROOM_API_KEY" not in _env_by_name(mindroom_container)
+    env = _env_by_name(mindroom_container)
+    assert "MINDROOM_API_KEY" not in env
+    expected = "true" if "allowUnauthenticatedPrimary=true" in settings else None
+    assert env.get("MINDROOM_ALLOW_UNAUTHENTICATED_DASHBOARD", {}).get("value") == expected
 
 
 @pytest.mark.parametrize("key_args", [(), ("operatorApiKey=   ",)])
@@ -1502,6 +1506,7 @@ def test_instance_chart_rejects_blank_chart_managed_operator_api_key(key_args: t
     "settings",
     [
         ("operatorApiKeyEnabled=true",),
+        ("allowUnauthenticatedPrimary=true",),
         ("supabaseUrl=https://supabase.example.test", "supabaseAnonKey=anon-key"),
     ],
 )
@@ -1515,10 +1520,13 @@ def test_instance_chart_uses_operator_api_key_from_chart_managed_instance_secret
     assert not any(
         doc["kind"] == "Secret" and doc["metadata"]["name"] == "mindroom-primary-api-key-demo" for doc in docs
     )
-    assert _env_by_name(_container(deployment, "mindroom"))["MINDROOM_API_KEY"]["valueFrom"]["secretKeyRef"] == {
+    env = _env_by_name(_container(deployment, "mindroom"))
+    assert env["MINDROOM_API_KEY"]["valueFrom"]["secretKeyRef"] == {
         "name": "mindroom-api-keys-demo",
         "key": "mindroom_api_key",
     }
+    if "allowUnauthenticatedPrimary=true" in settings:
+        assert env["MINDROOM_ALLOW_UNAUTHENTICATED_DASHBOARD"]["value"] == "true"
     assert "MINDROOM_API_KEY" not in _env_by_name(_container(deployment, "sandbox-runner"))
 
 
@@ -3377,6 +3385,7 @@ def test_runtime_chart_static_runner_generates_primary_api_key() -> None:
         {"secretRef": {"name": "mindroom-runtime-api-key"}},
         {"secretRef": {"name": "operator-env"}},
     ]
+    assert "MINDROOM_ALLOW_UNAUTHENTICATED_DASHBOARD" not in _env_by_name(_container(deployment, "mindroom"))
     assert "envFrom" not in runner_container
     assert "MINDROOM_API_KEY" not in _env_by_name(runner_container)
 
@@ -3393,20 +3402,34 @@ def test_runtime_chart_dedicated_workers_generate_primary_api_key() -> None:
 
 
 @pytest.mark.parametrize("backend", ["static_runner", "kubernetes"])
-def test_runtime_chart_opt_out_skips_generated_api_key(backend: str) -> None:
-    """The explicit opt-out renders no generated key for either worker backend."""
+@pytest.mark.parametrize("key_source", ["none", "envFrom", "extra"])
+def test_runtime_chart_opt_out_skips_generated_api_key(backend: str, key_source: str) -> None:
+    """The opt-out skips the chart key without overriding a key in envFrom or env.extra."""
+    key_settings = {
+        "none": (),
+        "envFrom": ("env.envFrom[0].secretRef.name=operator-env",),
+        "extra": ("env.extra[0].name=MINDROOM_API_KEY", "env.extra[0].value=operator-key"),
+    }
     docs = _render_chart(
         Path("cluster/k8s/runtime"),
         f"workers.backend={backend}",
         "workers.sandbox.proxyToken.value=test-token",
         "eventCache.postgres.auth.password=test-password",
         "apiAuth.allowUnauthenticatedPrimary=true",
+        *key_settings[key_source],
         release_name="mindroom-runtime",
     )
     mindroom_container = _container(_resource(docs, "Deployment", "mindroom-runtime"), "mindroom")
 
     assert not any(doc["kind"] == "Secret" and doc["metadata"]["name"] == "mindroom-runtime-api-key" for doc in docs)
-    assert "envFrom" not in mindroom_container
+    env = _env_by_name(mindroom_container)
+    assert env["MINDROOM_ALLOW_UNAUTHENTICATED_DASHBOARD"]["value"] == "true"
+    # A direct env entry would override a key supplied by the referenced Secret.
+    assert env.get("MINDROOM_API_KEY", {}).get("value") == ("operator-key" if key_source == "extra" else None)
+    assert ("MINDROOM_API_KEY" in env) == (key_source == "extra")
+    assert mindroom_container.get("envFrom", []) == (
+        [{"secretRef": {"name": "operator-env"}}] if key_source == "envFrom" else []
+    )
 
 
 @pytest.mark.parametrize("backend", ["static_runner", "kubernetes"])

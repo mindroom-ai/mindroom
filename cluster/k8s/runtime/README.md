@@ -847,7 +847,9 @@ workers:
   Point it at a Secret the chart does not manage; the chart rejects `<fullname>-api-key`, which it stops rendering once the option is set.
   To keep the current key, copy it from `<fullname>-api-key` into that Secret before switching.
   A `MINDROOM_API_KEY` from `env.extra` or `env.envFrom` also takes precedence over the generated key, but the chart then still renders the unused generated Secret.
-  `apiAuth.allowUnauthenticatedPrimary: true` removes the key and is unsafe unless other primary API authentication is configured.
+  `apiAuth.allowUnauthenticatedPrimary: true` skips the chart-generated key and automatic non-loopback key generation.
+  It does not override credentials from `env.extra` or `env.envFrom`, or skip runtime checks for dedicated workers.
+  Enable it only when another authentication layer protects the primary API.
 - Set `workers.sandbox.credentialsEncryptionKey.existingSecret` when encrypted credential storage is enabled so the primary runtime receives the Secret-backed key.
 - `workers.backend: static_runner` adds a sandbox-runner sidecar to the runtime pod.
   It requires Kubernetes native sidecars (enabled by default in 1.29+), so the API port stays reserved across primary-container restarts and the primary still sees the original TCP peer address.

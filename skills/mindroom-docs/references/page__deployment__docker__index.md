@@ -70,7 +70,8 @@ docker compose up -d
 
 Pass variables with `--env-file .env` or the Compose `env_file:` and `environment:` keys.
 For what the container needs, see [Required Configuration](https://docs.mindroom.chat/deployment/#required-configuration).
-Set `MATRIX_SSL_VERIFY=false` for a homeserver with a self-signed certificate, and set `MINDROOM_API_KEY` to require a key for the dashboard instead of leaving it open.
+Set `MINDROOM_API_KEY` in the host's env file to keep the same dashboard key when the container is recreated; without it, a generated key is written to `.env` inside the container.
+Set `MATRIX_SSL_VERIFY=false` for a homeserver with a self-signed certificate.
 All variables, defaults, and which ones only the process environment can set are listed in [Configuration — Environment Variables](https://docs.mindroom.chat/configuration/#environment-variables).
 
 To change the API port or bind address, pass `--api-port` or `--api-host` to `mindroom run`, for example `command: ["mindroom", "run", "--api-port", "9000"]` in the Compose service, and update the published port to match.

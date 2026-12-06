@@ -40,13 +40,9 @@ def resolve_service_environment(uv_path: Path, runtime_paths: RuntimePaths) -> d
     if path is None:
         path = ""
 
-    service_environment = {
+    return {
         "MINDROOM_CONFIG_PATH": str(runtime_paths.config_path),
         "MINDROOM_STORAGE_PATH": str(runtime_paths.storage_root),
         "NO_COLOR": "1",
         "PATH": path,
     }
-    # An empty export is intentional even with no writable .env, and contains no secret to put in the unit.
-    if runtime_paths.process_env.get("MINDROOM_API_KEY") == "":
-        service_environment["MINDROOM_API_KEY"] = ""
-    return service_environment

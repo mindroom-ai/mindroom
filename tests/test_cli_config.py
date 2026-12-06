@@ -1840,7 +1840,7 @@ class TestConfigInit:
                 "OPENAI_API_KEY=sk-existing\n",
                 {"MINDROOM_WORKER_BACKEND": "docker", "MINDROOM_API_KEY": ""},
                 False,
-                False,
+                True,
             ),
             ("OPENAI_API_KEY=sk-existing\n", {}, False, False),
             ("OPENAI_API_KEY=sk-existing\n", {"MINDROOM_WORKER_BACKEND": "docker"}, True, False),
@@ -3632,7 +3632,7 @@ class TestRunFirstRunSetup:
 
     @pytest.mark.parametrize(
         ("args", "process_env"),
-        [((), {"MINDROOM_API_KEY": ""}), (("--api-host", "127.0.0.1"), {})],
+        [((), {"MINDROOM_ALLOW_UNAUTHENTICATED_DASHBOARD": "true"}), (("--api-host", "127.0.0.1"), {})],
         ids=["explicit-open", "loopback"],
     )
     def test_first_run_does_not_generate_an_unneeded_dashboard_key(
@@ -4184,6 +4184,7 @@ class TestRunApiFlags:
             "SUPABASE_ANON_KEY",
             "MINDROOM_TRUSTED_UPSTREAM_AUTH_ENABLED",
             "MINDROOM_WORKER_BACKEND",
+            "MINDROOM_ALLOW_UNAUTHENTICATED_DASHBOARD",
         ):
             monkeypatch.delenv(name, raising=False)
 
@@ -4215,11 +4216,17 @@ class TestRunApiFlags:
 
     @pytest.mark.parametrize("args", [(), ("--api-host", "192.0.2.10"), ("--api-host", "::")])
     @pytest.mark.parametrize("original", [None, "# keep me\nMINDROOM_PORT=8765\n", "MINDROOM_API_KEY\n"])
+    @pytest.mark.parametrize(
+        "process_env",
+        [{}, {"MINDROOM_API_KEY": ""}],
+        ids=["unset", "exported-blank"],
+    )
     def test_run_generates_dashboard_key_for_non_loopback(
         self,
         tmp_path: Path,
         args: tuple[str, ...],
         original: str | None,
+        process_env: dict[str, str],
     ) -> None:
         """An unconfigured non-loopback dashboard gets a persistent, private key before starting."""
         cfg = tmp_path / "config.yaml"
@@ -4230,7 +4237,7 @@ class TestRunApiFlags:
             env_path.chmod(0o644)
 
         with patch("mindroom.orchestrator.main", AsyncMock()) as bot_main:
-            result = _invoke_with_runtime(["run", *args], cfg)
+            result = _invoke_with_runtime(["run", *args], cfg, env=process_env)
 
         assert result.exit_code == 0, result.output
         runtime_paths = bot_main.await_args.kwargs["runtime_paths"]
@@ -4247,12 +4254,32 @@ class TestRunApiFlags:
     @pytest.mark.parametrize(
         ("args", "env", "env_text", "warning_address"),
         [
-            ((), {"MINDROOM_API_KEY": ""}, None, "0.0.0.0:8765"),
+            ((), {"MINDROOM_ALLOW_UNAUTHENTICATED_DASHBOARD": "true"}, None, "0.0.0.0:8765"),
             (("--api-host", "::"), {}, "MINDROOM_API_KEY=\n", "[::]:8765"),
             ((), {"MINDROOM_API_KEY": "dashboard-key"}, None, None),
+            (
+                (),
+                {"MINDROOM_ALLOW_UNAUTHENTICATED_DASHBOARD": "true", "MINDROOM_API_KEY": "dashboard-key"},
+                None,
+                None,
+            ),
             ((), {}, "MINDROOM_API_KEY=dashboard-key\n", None),
-            ((), {"SUPABASE_URL": "https://supabase.example.test", "SUPABASE_ANON_KEY": "anon-key"}, None, None),
-            ((), {"MINDROOM_TRUSTED_UPSTREAM_AUTH_ENABLED": "true"}, None, None),
+            (
+                (),
+                {
+                    "MINDROOM_ALLOW_UNAUTHENTICATED_DASHBOARD": "true",
+                    "SUPABASE_URL": "https://supabase.example.test",
+                    "SUPABASE_ANON_KEY": "anon-key",
+                },
+                None,
+                None,
+            ),
+            (
+                (),
+                {"MINDROOM_ALLOW_UNAUTHENTICATED_DASHBOARD": "true", "MINDROOM_TRUSTED_UPSTREAM_AUTH_ENABLED": "true"},
+                None,
+                None,
+            ),
             (("--api-host", "127.0.0.1"), {}, None, None),
             (("--api-host", "::1"), {}, None, None),
             (("--api-host", "localhost"), {}, None, None),
@@ -4290,6 +4317,19 @@ class TestRunApiFlags:
             assert f"listens on {warning_address} without" in output
             assert str(env_path.resolve()) in output
 
+    def test_run_still_generates_dashboard_key_for_dedicated_workers_with_helm_opt_out(self, tmp_path: Path) -> None:
+        """The explicit setting only bypasses the new non-loopback rule, not worker protection."""
+        cfg = tmp_path / "config.yaml"
+        _write_minimal_runtime_config(cfg)
+        process_env = {"MINDROOM_ALLOW_UNAUTHENTICATED_DASHBOARD": "true", "MINDROOM_WORKER_BACKEND": "docker"}
+
+        with patch("mindroom.orchestrator.main", AsyncMock()) as bot_main:
+            result = _invoke_with_runtime(["run"], cfg, env=process_env)
+
+        assert result.exit_code == 0, result.output
+        assert bot_main.await_args.kwargs["runtime_paths"].env_value("MINDROOM_API_KEY")
+        assert "Generated MINDROOM_API_KEY" in result.output
+
     @pytest.mark.parametrize(
         ("args", "api_enabled"),
         [(("--no-api",), False), (("--api-host", "127.0.0.1"), True), ((), None)],
@@ -4318,7 +4358,7 @@ class TestRunApiFlags:
         assert env_path.read_text(encoding="utf-8") == env_text
         if api_enabled is None:
             assert result.exit_code == 1, result.output
-            assert "set 'MINDROOM_API_KEY=' to explicitly opt out" in output
+            assert "set 'MINDROOM_API_KEY=' in .env to explicitly opt out" in output
             bot_main.assert_not_called()
         else:
             assert result.exit_code == 0, result.output
@@ -4344,8 +4384,10 @@ class TestRunApiFlags:
 
         assert result.exit_code == 1, result.output
         assert f"could not write MINDROOM_API_KEY to {cfg.with_name('.env').resolve()} ({error})" in result.output
-        assert "Make .env and its directory writable, set MINDROOM_API_KEY" in result.output
-        assert "bind with --api-host 127.0.0.1, or set 'MINDROOM_API_KEY=' to explicitly opt out" in result.output
+        assert "Make .env and its directory writable for a standalone config" in result.output
+        assert (
+            "bind with --api-host 127.0.0.1, or set 'MINDROOM_API_KEY=' in .env to explicitly opt out" in result.output
+        )
         bot_main.assert_not_called()
 
     def test_run_does_not_replace_read_only_dotenv_in_writable_directory(self, tmp_path: Path) -> None:

@@ -1159,10 +1159,13 @@ def test_service_install_keeps_explicit_open_dashboard_choice(
     monkeypatch: pytest.MonkeyPatch,
     entry_point: str,
 ) -> None:
-    """The service unit carries an explicit empty key even with a read-only .env."""
+    """A read-only .env can explicitly opt out without the service touching it or storing a key in the unit."""
+    for env_key in (*PROVIDER_ENV_KEYS.values(), COPILOT_GITHUB_TOKEN_ENV):
+        monkeypatch.delenv(env_key, raising=False)
+        monkeypatch.delenv(f"{env_key}_FILE", raising=False)
     monkeypatch.setenv("MINDROOM_API_KEY", "")
     runtime_paths = _shell_runtime(tmp_path, MINDROOM_API_KEY="")
-    runtime_paths.env_path.write_text("# don't change\n", encoding="utf-8")
+    runtime_paths.env_path.write_text("MINDROOM_API_KEY=\n", encoding="utf-8")
     runtime_paths.env_path.chmod(0o444)
     manager = _login_service_manager(installed=True)
 
@@ -1175,8 +1178,8 @@ def test_service_install_keeps_explicit_open_dashboard_choice(
         assert result.exit_code == 0, result.output
 
     _, service_environment = manager.install_service.call_args.args
-    assert service_environment["MINDROOM_API_KEY"] == ""
-    assert runtime_paths.env_path.read_text(encoding="utf-8") == "# don't change\n"
+    assert "MINDROOM_API_KEY" not in service_environment
+    assert runtime_paths.env_path.read_text(encoding="utf-8") == "MINDROOM_API_KEY=\n"
     service_runtime = resolve_primary_runtime_paths(
         config_path=runtime_paths.config_path,
         process_env=service_environment,

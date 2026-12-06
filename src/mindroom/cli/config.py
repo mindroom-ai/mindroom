@@ -70,6 +70,7 @@ from mindroom.model_defaults import (
 from mindroom.path_confinement import open_directory_within_root, read_regular_file_within_root
 from mindroom.providers.names import provider_route
 from mindroom.runtime_env_policy import (
+    ALLOW_UNAUTHENTICATED_DASHBOARD_ENV,
     AWS_ENV_BY_KEY,
     AZURE_OPENAI_ENV_BY_KEY,
     CONTROL_STATE_PATH_ENV,
@@ -1709,52 +1710,29 @@ def ensure_dashboard_api_key(
     """Generate a key for an exposed dashboard or dedicated workers; return whether to reload `.env`."""
     from mindroom.workers.backend_kinds import worker_backend_kind  # noqa: PLC0415
 
-    if (
-        dashboard_has_credential
-        or "MINDROOM_API_KEY" in runtime_paths.process_env
-        or (not non_loopback and not worker_backend_kind(runtime_paths).dedicated)
-    ):
+    if dashboard_has_credential:
         return False
+    # Helm's opt-out only removes the non-loopback requirement, not the dedicated-worker check.
+    require_persistence = non_loopback and not runtime_paths.env_flag(ALLOW_UNAUTHENTICATED_DASHBOARD_ENV)
+    if not require_persistence and not worker_backend_kind(runtime_paths).dedicated:
+        return False
+
     env_path = runtime_paths.env_path
-    if "MINDROOM_API_KEY" in runtime_paths.env_file_values:
-        from dotenv import dotenv_values  # noqa: PLC0415
-
-        # A reference to a missing secret is not the same as an explicit opt-out.
-        raw_key = dotenv_values(env_path, interpolate=False, encoding="utf-8-sig").get("MINDROOM_API_KEY")
-        if raw_key and raw_key.strip():
-            if non_loopback:
-                msg = (
-                    f"MINDROOM_API_KEY in {env_path} resolves to an empty key. "
-                    "Provide the key in the runtime environment or set 'MINDROOM_API_KEY=' to explicitly opt out."
-                )
-                raise ValueError(msg)
-            _warn_worker_dashboard_key_not_written(env_path, "MINDROOM_API_KEY resolves to an empty key.")
-        return False
-    from mindroom.config.bundle import is_in_installed_bundle  # noqa: PLC0415
-
-    if is_in_installed_bundle(env_path.parent):
-        reason = "it belongs to an installed config bundle"
-        if not non_loopback:
-            _warn_worker_dashboard_key_not_written(env_path, reason)
-            return False
-        msg = (
-            f"Cannot generate MINDROOM_API_KEY in {env_path}: {reason}. "
-            "Set MINDROOM_API_KEY in the process environment or in the bundle source and reinstall, "
-            "bind with --api-host 127.0.0.1, or set 'MINDROOM_API_KEY=' to explicitly opt out."
-        )
-        raise ValueError(msg)
     try:
+        if not _should_write_dashboard_key(runtime_paths):
+            return False
         written = _append_missing_env_defaults(
             env_path,
             (("MINDROOM_API_KEY", _new_dashboard_api_key()),),
             title="Dashboard API key protecting /api/*; the dashboard login page asks for it",
         )
     except (OSError, ValueError) as exc:
-        if non_loopback:
+        if require_persistence:
             msg = (
                 f"Cannot start the dashboard on a non-loopback address: could not write MINDROOM_API_KEY to {env_path} "
-                f"({exc}). Make .env and its directory writable, set MINDROOM_API_KEY, "
-                "bind with --api-host 127.0.0.1, or set 'MINDROOM_API_KEY=' to explicitly opt out."
+                f"({exc}). Make .env and its directory writable for a standalone config, "
+                "set MINDROOM_API_KEY in the process environment or install a bundle that sets it, "
+                "bind with --api-host 127.0.0.1, or set 'MINDROOM_API_KEY=' in .env to explicitly opt out."
             )
             raise ValueError(msg) from exc
         _warn_worker_dashboard_key_not_written(env_path, str(exc))
@@ -1765,6 +1743,26 @@ def ensure_dashboard_api_key(
             env_path,
             "; use this key to sign in to the dashboard.",
         )
+    return True
+
+
+def _should_write_dashboard_key(runtime_paths: constants.RuntimePaths) -> bool:
+    """Honor explicit `.env` opt-outs and refuse to replace unresolved references or mutate installed bundles."""
+    from mindroom.config.bundle import is_in_installed_bundle  # noqa: PLC0415
+
+    env_path = runtime_paths.env_path
+    if "MINDROOM_API_KEY" in runtime_paths.env_file_values:
+        from dotenv import dotenv_values  # noqa: PLC0415
+
+        # Compose can export a blank when the variable is unset on the host. Only the .env assignment opts out.
+        raw_key = dotenv_values(env_path, interpolate=False, encoding="utf-8-sig").get("MINDROOM_API_KEY")
+        if raw_key and raw_key.strip():
+            msg = "MINDROOM_API_KEY resolves to an empty key"
+            raise ValueError(msg)
+        return False
+    if is_in_installed_bundle(env_path.parent):
+        msg = "it belongs to an installed config bundle"
+        raise ValueError(msg)
     return True
 
 
