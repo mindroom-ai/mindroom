@@ -18,6 +18,11 @@ class SkillLearningConfig(BaseModel):
         description="Editor model alias; defaults to the agent's resolved room or thread model",
         json_schema_extra=dashboard_hint(reference="model"),
     )
+    # LEGACY_COMPAT: Turn-count scheduling for skill review.
+    # Legacy format: `skill_learning.review_interval` counted model replies between reviews.
+    # Last legacy release: v2026.12.209; evidence-based scheduling is unreleased.
+    # Handling: Accept and validate the setting, but do not use it to schedule reviews.
+    # Coverage: tests/test_config_schema.py::test_dashboard_schema_snapshot_is_current
     review_interval: int = Field(
         default=10,
         ge=1,
@@ -49,5 +54,5 @@ class SkillLearningConfig(BaseModel):
         default=30,
         ge=0,
         le=3650,
-        description=("Archive learned skills this many days after creation or last use; 0 keeps them indefinitely"),
+        description="Archive learned skills this many days after creation or last use; 0 keeps them indefinitely",
     )

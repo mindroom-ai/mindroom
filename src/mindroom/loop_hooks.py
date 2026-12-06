@@ -156,10 +156,9 @@ def agent_loop_hooks(
 
     The run compacts as its build's agent, and a top-level agent hears of its ended jobs. ``queued_notices`` is off
     for a team member, whose leader owns the turn's notices; ``steering`` is on for a run that owns its reply, which a
-    requester Steer can end before a request commits or after a completed batch. A delegated child leaves that to
-    its owner.
-    A completed request that sent the conversation's
-    MEMORY.md copy (``turn.memory_copy``) restarts the idle time before the conversation loads the file again.
+    requester Steer can end before a request commits or after a completed batch. A delegated child leaves that to its
+    owner. A completed request that sent the conversation's MEMORY.md copy (``turn.memory_copy``) restarts the idle
+    time before the conversation loads the file again.
     """
     jobs = build.tool_jobs
     agent_name = build.spec.id

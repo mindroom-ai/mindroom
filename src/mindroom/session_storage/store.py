@@ -42,7 +42,7 @@ from mindroom.delegation.cost import receipts_metadata, received_delegation_ids,
 from mindroom.history.types import HistoryScope, ScopeSummary, history_scope_state_from_metadata, owner_scope
 from mindroom.llm.message_meta import ModelProvenance
 from mindroom.llm.messages import Message
-from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution, provider_calls_from_dicts
+from mindroom.llm.runs import RunStatus, TeamRunRecord, ToolExecution, provider_calls_from_dicts
 from mindroom.llm.usage import HelperUsage, RequestUsage, RunMetrics
 from mindroom.session_storage.codec import RunColumns, decode_json, run_columns, run_kind, run_record
 from mindroom.session_storage.lanes import run_session_storage_operation
@@ -64,7 +64,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.llm.provider import ModelIdentity
-    from mindroom.llm.runs import AnyRunRecord
+    from mindroom.llm.runs import AnyRunRecord, RunRecord
     from mindroom.llm.usage import MessageMetrics, ProviderCall
     from mindroom.session_storage.types import SessionKind
     from mindroom.usage.storage import IndependentUsageKind
@@ -527,7 +527,7 @@ class ConversationStore:
             )
         if not records or records[0].run_id != run_id:
             return []
-        return [record for record in records if isinstance(record, RunRecord)]
+        return cast("list[RunRecord]", records)
 
     def run_provider_calls(
         self,

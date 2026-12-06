@@ -44,7 +44,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.llm.provider import ModelProvider, ToolSpec
-    from mindroom.skill_learning.tools import ReviewProgress, SkillCatalog
+    from mindroom.skill_learning.tools import ReviewProgress
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 __all__ = ["review_conversation"]
@@ -62,7 +62,7 @@ class _TriageDecision(BaseModel):
     proposed_rule: str
 
 
-def _replay_model_name(
+def _editor_model_name(
     config: Config,
     runtime_paths: RuntimePaths,
     agent_name: str,
@@ -89,10 +89,9 @@ def _review_tools(
     runtime_paths: RuntimePaths,
     agent_name: str,
     tools: SkillTools,
-    catalog: SkillCatalog,
 ) -> PreparedTools:
     # Reuse the chat schemas, but never their runtime, job or confirmation middleware.
-    (read,) = adapt_toolkit(catalog.skills or SkillsToolkit({}, workspace_roots={})).functions
+    (read,) = adapt_toolkit(tools.configured or SkillsToolkit({}, workspace_roots={})).functions
     (manage,) = adapt_toolkit(SkillManageTools(agent_name, config, runtime_paths, tools.skills_root)).functions
     return PreparedTools(
         functions={
@@ -191,7 +190,6 @@ async def _triage(
             evidence,
             instructions=(prompt,),
             schema=_TriageDecision,
-            overrides=RequestOverrides(wait_for_connectivity=False),
         )
         await record_helper_usage(
             result.usage,
@@ -294,7 +292,7 @@ async def review_conversation(
         )
         sections.insert(1, ("Unverified Stage 1 hypothesis", proposed))
 
-    model_name = _replay_model_name(config, runtime_paths, agent_name, identity)
+    model_name = _editor_model_name(config, runtime_paths, agent_name, identity)
     model = provider_registry.build_model_provider(
         config,
         runtime_paths,
@@ -303,8 +301,8 @@ async def review_conversation(
         purpose="memory",
     )
     limit = _input_limit(config, model_name, settings.max_input_tokens)
-    tools = SkillTools(skills_root, dict(catalog.entries), catalog.reserved_names, progress, configured=catalog.skills)
-    prepared_tools = _review_tools(config, runtime_paths, agent_name, tools, catalog)
+    tools = SkillTools(skills_root, catalog.entries, catalog.reserved_names, progress, configured=catalog.skills)
+    prepared_tools = _review_tools(config, runtime_paths, agent_name, tools)
     system = config.get_prompt("SKILL_REVIEW_PROMPT")
     specs = prepared_tools.specs()
     half = limit // 2

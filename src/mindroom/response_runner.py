@@ -583,11 +583,8 @@ class ResponseRunner:
             return None
 
         async def maybe_review(run_id: str) -> None:
-            current = self.deps.runtime.config
-            if not _skill_learning_enabled(current, agent_name):
-                return
             await reviews.maybe_review(
-                current,
+                self.deps.runtime.config,
                 agent_name=agent_name,
                 session_id=session_id,
                 identity=execution_identity,

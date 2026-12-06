@@ -19,17 +19,21 @@ from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.constants import resolve_runtime_paths
-from mindroom.path_confinement import MAX_READ_BYTES, read_regular_file_within_root
+from mindroom.path_confinement import MAX_READ_BYTES, open_directory_within_root, read_regular_file_within_root
 from mindroom.providers import registry
 from mindroom.providers.openai.schema import strict_response_schema
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.skill_learning import compact as compaction
 from mindroom.skill_learning.compact import CompactedSkill, CompactedSupportFile, compact_skills
+from mindroom.skill_learning.library import MAX_LEARNED_SKILL_TOTAL_BYTES, MAX_LEARNED_SUPPORT_FILE_CHARS
+from mindroom.skill_learning.tree import inventory_skill_tree
+from mindroom.skill_learning.validation import SkillEditError
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, build_requester_execution_identity
 from tests.conftest import install_model_providers
 from tests.fakes.scripted_model import Await, ScriptedModel, answer
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
     from pathlib import Path
     from typing import Any
 
@@ -279,6 +283,25 @@ async def test_apply_streams_preserved_hidden_files(library: _Library, monkeypat
     assert stat.S_IMODE(blob.stat().st_mode) == 0o640
 
 
+def test_staging_stops_at_the_combined_preserved_file_cap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A preserved file that grows after inventory cannot exhaust the staging budget."""
+    source, staged = tmp_path / "source", tmp_path / "staged"
+    source.mkdir()
+    staged.mkdir()
+    first, second = ".first", ".second"
+    (source / first).write_bytes(b"1234")
+    (source / second).write_bytes(b"5678")
+    monkeypatch.setattr(compaction, "MAX_READ_BYTES", 8)
+
+    with open_directory_within_root(source) as src_fd, open_directory_within_root(staged) as dst_fd:
+        tree = inventory_skill_tree(src_fd, include_hidden=True)
+        (source / second).write_bytes(b"56789")
+        with pytest.raises(SkillEditError, match="too large to compact with backup"):
+            compaction._copy_entries(src_fd, dst_fd, tree, (first, second))
+
+    assert _snapshot(staged) == {first: b"1234"}
+
+
 @pytest.mark.asyncio
 async def test_apply_counts_hidden_files_against_backup_cap(library: _Library, monkeypatch: pytest.MonkeyPatch) -> None:
     """An oversized tree is refused before model setup, even when only a hidden file pushes it over the cap."""
@@ -462,7 +485,11 @@ async def test_support_bloat_is_sufficient(library: _Library, monkeypatch: pytes
     """Each support-file cap can independently cause compaction of a short SKILL.md."""
     skill = _skill(library.root, markdown=_markdown())
     if trigger == "bytes":
-        (skill / "details.txt").write_text("repeated text\n" * 10_000)
+        content = "🪴\n" * 7_000
+        assert len(content) < MAX_LEARNED_SUPPORT_FILE_CHARS
+        assert 2 * len(content.encode()) > MAX_LEARNED_SKILL_TOTAL_BYTES
+        for number in range(2):
+            (skill / f"details-{number}.txt").write_bytes(content.encode())
     elif trigger == "chars":
         (skill / "details.txt").write_text("x" * 17_000)
     else:
@@ -501,22 +528,16 @@ async def test_support_file_character_cap_is_for_utf8_text(
     ("plan", "refusal"),
     [
         (_plan(skill_md=_markdown(body="a" * 12_001)), "character cap"),
-        (_plan(skill_md=_markdown(), support_files={"text.txt": "🪴" * 16_000}), "byte cap"),
-        (_plan(skill_md=_markdown(), support_files={f"{i}.txt": "text" for i in range(7)}), "count cap"),
-        (_plan(skill_md=_markdown(), support_files={"text.txt": "a" * 16_001}), "oversized support"),
-        (
-            _plan(skill_md=_markdown(), support_files={"text.txt": "-----BEGIN PRIVATE KEY-----"}),
-            "literal credential",
-        ),
+        (_plan(support_files={"text.txt": "🪴" * 16_000}), "byte cap"),
+        (_plan(support_files={f"{i}.txt": "text" for i in range(7)}), "count cap"),
+        (_plan(support_files={"text.txt": "a" * 16_001}), "oversized support"),
+        (_plan(support_files={"text.txt": "-----BEGIN PRIVATE KEY-----"}), "literal credential"),
         (_plan(skill_md=_markdown("wrong-name")), "name must be exactly"),
         (_plan(skill_md=_markdown(flags="")), "learned: true"),
         (_plan(skill_md=_markdown(flags="learned: true, pinned: true")), "learned: true"),
-        (_plan(skill_md=_markdown(), support_files={"../outside.txt": "wrong"}), "safe POSIX"),
-        (_plan(skill_md=_markdown(), support_files={"SKILL.md": "wrong"}), "reserved"),
-        (
-            _plan(skill_md=_markdown(), support_files={"notes": "file", "notes/checks.md": "nested"}),
-            "conflicts",
-        ),
+        (_plan(support_files={"../outside.txt": "wrong"}), "safe POSIX"),
+        (_plan(support_files={"SKILL.md": "wrong"}), "reserved"),
+        (_plan(support_files={"notes": "file", "notes/checks.md": "nested"}), "conflicts"),
         (_plan(support_files={"assets/opaque.dat": "wrong"}), "protected entry"),
         (_plan(support_files={"assets": "wrong"}), "protected entry"),
         (_plan(support_files={"new/" + "é" * 128: "too long"}), "255 UTF-8 bytes"),
@@ -561,10 +582,10 @@ async def test_apply_rolls_back_failed_replacement(
     write, rename, fsync = compaction._write, os.rename, os.fsync
     synced = 0
 
-    def refuse_write(root_fd: int, path: str, data: bytes, *, owner: os.stat_result, mode: int = 0o644) -> None:
+    def refuse_write(fd: int, path: str, data: bytes | Iterable[bytes], *, owner: os.stat_result, mode: int) -> None:
         if path == "new.txt":
             raise OSError(errno.ENOSPC, "staging write failed")
-        write(root_fd, path, data, owner=owner, mode=mode)
+        write(fd, path, data, owner=owner, mode=mode)
 
     def refuse_swap(src: str, dst: str, **kwargs: int) -> None:
         if src.startswith(".compact-stage-") and dst == skill.name:
@@ -762,13 +783,22 @@ async def test_policy_blocks_model_before_building_adapter(
     build_adapter.assert_not_called()
 
 
+def test_diff_splits_only_at_newlines() -> None:
+    """The CLI diff keeps a vertical tab inside a newline-terminated line."""
+    before, after = "First check\vOld rule", "First check\vNew rule"
+    diff = compaction._diff(_markdown(body=before), _markdown(body=after))
+    assert "\\ No newline at end of file" not in diff
+    assert f"-{before}\n+{after}\n" in diff
+
+
 def test_compact_cli(library: _Library, monkeypatch: pytest.MonkeyPatch) -> None:
     """Exercise the real command in preview and write modes against a temporary config."""
     library.paths.config_path.write_text(
         "agents:\n  helper:\n    display_name: Helper\nmodels:\n  default:\n    provider: openai\n    id: test-model\n",
     )
     monkeypatch.setenv("MINDROOM_STORAGE_PATH", str(library.paths.storage_root))
-    skill = _skill(library.root)
+    old_line = "Check stage\vThen check logs."
+    skill = _skill(library.root, markdown=_markdown(body=f"{old_line}\n" + "Generic advice.\n" * 950))
     original = (skill / "SKILL.md").read_bytes()
     runner = CliRunner()
     command = ["skills", "compact"]
@@ -795,6 +825,8 @@ def test_compact_cli(library: _Library, monkeypatch: pytest.MonkeyPatch) -> None
     assert "bytes" in preview.output
     assert "support files" in preview.output
     assert "+Use the staged rollout marker." in preview.output
+    assert f"-{old_line}\n" in preview.output
+    assert "\\ No newline at end of file" not in preview.output
     assert (skill / "SKILL.md").read_bytes() == original
     assert not (library.root / ".backups").exists()
 

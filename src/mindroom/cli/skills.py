@@ -32,7 +32,7 @@ def _compact(
     from mindroom.skill_learning.compact import compact_skills  # noqa: PLC0415
     from mindroom.tool_system.worker_routing import build_requester_execution_identity  # noqa: PLC0415
 
-    requester_id = try_parse_historical_matrix_user_id(requester) if requester is not None else None
+    requester_id = try_parse_historical_matrix_user_id(requester)
     if requester is not None and requester_id is None:
         msg = "Use a full Matrix user ID such as @requester:example.org."
         raise typer.BadParameter(msg, param_hint="--requester")
@@ -69,7 +69,7 @@ def _compact(
                 f" | total {before.total_bytes:,} → {after.total_bytes:,} bytes"
                 f" | support files {before.support_files} → {after.support_files}"
             )
-        typer.echo(f"{detail} — {result.error or result.summary}" if result.error or result.summary else detail)
+        typer.echo(f"{detail} — {message}" if (message := result.error or result.summary) else detail)
         if result.backup_path is not None:
             typer.echo(f"  Backup: {result.backup_path}")
         if diff and result.diff:

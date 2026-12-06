@@ -238,7 +238,7 @@ class SkillTools:
         }
         if self.learner:
             with suppress(SkillEditError, OSError):
-                _, support_files, total_bytes = await asyncio.to_thread(
+                support_files, total_bytes = await asyncio.to_thread(
                     skill_tree_stats,
                     self.skills_root,
                     entry.directory,

@@ -45,7 +45,7 @@ from mindroom.reactive_triggers.models import (
     TriggerTargetSpec,
 )
 from mindroom.reactive_triggers.store import ReactiveTriggerStore
-from mindroom.skill_learning.reviewer import _replay_model_name
+from mindroom.skill_learning.reviewer import _editor_model_name
 from mindroom.tool_system import plugins
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.declarations import _BUILTIN_AI_SERVICE_TOOLS
@@ -1114,7 +1114,7 @@ def test_parity_skill_learning_review_fallback(
     source["agents"]["mind"]["skill_learning"] = {"enabled": True, "model": review_model, "triage_model": triage_model}
     config, paths = Config.model_validate(source), test_runtime_paths(tmp_path)
     default, room, _, _ = _reply_models(config, paths)
-    resolved = [_replay_model_name(config, paths, "mind", context) for context in (None, _IDENTITY)]
+    resolved = [_editor_model_name(config, paths, "mind", context) for context in (None, _IDENTITY)]
     assert resolved == ([review_model] * 2 if review_model else [default, room])
     expected = {("model", "memory", f"models.{resolved[0]}")}
     if review_model is None:

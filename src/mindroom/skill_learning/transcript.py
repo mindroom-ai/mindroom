@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from mindroom.agent_loop.run import own_model_messages
-from mindroom.automations.steps import is_automation_hook_source
+from mindroom.automations.steps import is_automation_hook_source, workspace_context_files
 from mindroom.constants import (
     AUTOMATION_ORIGIN_RUN_METADATA_KEY,
     HOOK_SOURCE_RUN_METADATA_KEY,
@@ -83,15 +83,12 @@ def unreviewed_runs(
     return runs
 
 
-def _called_skill_manage(message: Message) -> bool:
-    return any((call.get("function") or {}).get("name") == "skill_manage" for call in message.tool_calls or ())
-
-
-def run_called_skill_manage(run: RunRecord | None) -> bool:
+def run_called_skill_manage(run: RunRecord) -> bool:
     """Return whether the turn called skill_manage directly or via tool search."""
-    return run is not None and (
-        any(tool.tool_name == "skill_manage" for tool in run.tools or ())
-        or any(_called_skill_manage(message) for message in own_model_messages(run))
+    return any(tool.tool_name == "skill_manage" for tool in run.tools or ()) or any(
+        (call.get("function") or {}).get("name") == "skill_manage"
+        for message in own_model_messages(run)
+        for call in message.tool_calls or ()
     )
 
 
@@ -258,12 +255,9 @@ def p3_signals(
     interrupted: RunRecord | None = None
     retried = False
     for run in runs:
-        if (human_turn := _human_turn(run, is_human_sender)) is None:
+        if (turn := turn_p3_evidence(run, previous=interrupted, is_human_sender=is_human_sender)) is None:
             continue
-        parts, humans = human_turn
-        turn = _turn_evidence(parts, humans)
-        if interrupted is not None and not retried:
-            retried = turn.retry_candidate or _retried(interrupted, run, humans, is_human_sender)
+        retried |= interrupted is not None and turn.retry_candidate
         evidence.merge(turn)
         interrupted = run if _interrupted(run) else None
     return evidence.signals(retried=retried)
@@ -314,8 +308,9 @@ def build_session_digest(
             ),
             "",
         )
-        if final or _interrupted(run):
-            status = "interrupted" if _interrupted(run) else run.status.value.lower()
+        interrupted = _interrupted(run)
+        if final or interrupted:
+            status = "interrupted" if interrupted else run.status.value.lower()
             outcomes.append(f"- Turn {index} ({status}): {_preview(final, 410) or '(no final reply)'}")
 
     header = f"Session: {index} turns. Loaded skills: {_preview(', '.join(sorted(loaded)), 650) or '(none)'}"
@@ -346,8 +341,7 @@ def build_standing_context_index(
     max_chars: int = 24_000,
 ) -> str:
     """Extract redacted headings and standing rules from no-follow workspace context files and MEMORY.md."""
-    agent = config.get_agent(agent_name)
-    configured = agent.context_files if agent.private is None else agent.private.context_files or ()
+    configured = workspace_context_files(config, agent_name)
     paths = dict.fromkeys(Path(path) for path in (*configured, "MEMORY.md"))
     sections = []
     with suppress(FileNotFoundError), open_directory_within_root(workspace_root) as workspace_fd:

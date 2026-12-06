@@ -88,12 +88,10 @@ from mindroom.skill_learning.transcript import (
 )
 from mindroom.skill_learning.validation import MAX_SKILL_FILE_CHARS, SkillEditError, validate_installed_skill_update
 from mindroom.tool_system.agent_tools import resolve_agent_tools
-from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.skill_usage import load_skill_usage, update_skill_usages
-from mindroom.tool_system.tool_function import ToolGate
-from mindroom.tool_system.toolkits import adapt_toolkit
+from mindroom.tool_system.skills import agent_workspace_skills_root
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.turn_origin import TurnIntent
 from mindroom.usage.stats import collect_admin_usage
@@ -153,7 +151,6 @@ class _ScriptedModel(PlainRequestSizing):
     requests: list[list[str]] = field(default_factory=list)
     input_tokens: list[int] = field(default_factory=list)
     reports_usage: bool = True
-    provider_tools_blocked: list[bool] = field(default_factory=list)
     # The structured-log and LLM-request-log fields bound while each request was sent.
     log_contexts: list[dict[str, object]] = field(default_factory=list)
     request_log_contexts: list[dict[str, object]] = field(default_factory=list)
@@ -169,7 +166,6 @@ class _ScriptedModel(PlainRequestSizing):
         contents = [message.get_content_string() for message in request.messages]
         self.received.append(request)
         self.requests.append(contents)
-        self.provider_tools_blocked.append(disables_tools(request.tool_choice))
         self.log_contexts.append(structlog.contextvars.get_contextvars())
         self.request_log_contexts.append(current_llm_request_log_context())
         if self.release is not None and len(self.requests) > self.released_requests:
@@ -292,10 +288,7 @@ def _stored(session_id: str, *runs: RunRecord | TeamRunRecord) -> ConversationSe
 
 def _skills_root(config: Config, paths: RuntimePaths, identity: ToolExecutionIdentity | None = None) -> Path:
     runtime = resolve_agent_runtime("mind", config, paths, identity)
-    workspace = (
-        runtime.workspace.root if runtime.workspace is not None else paths.storage_root / "agents/mind/workspace"
-    )
-    return workspace / "skills"
+    return agent_workspace_skills_root(runtime.workspace.root)
 
 
 @contextmanager
@@ -672,7 +665,6 @@ def test_learner_support_caps_and_legacy_tree_non_growth(tmp_path: Path) -> None
     with pytest.raises(SkillEditError, match="support file limit"):
         write("extra.md", "short")
     assert library.skill_tree_stats(root, "deploy-checks") == (
-        len(LEARNED),
         library.MAX_LEARNED_SUPPORT_FILES,
         len(LEARNED.encode()) + 5 * library.MAX_LEARNED_SUPPORT_FILES,
     )
@@ -1462,11 +1454,11 @@ async def test_missing_and_hidden_turns_do_not_trigger_a_review(tmp_path: Path) 
 
 
 @pytest.mark.asyncio
-async def test_a_replayed_review_creates_views_and_patches_with_only_skill_tools(
+async def test_a_review_creates_views_and_patches_with_only_skill_tools(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Without a request to fork, the review replays the stored conversation and offers only the skill tools."""
+    """The review reads the stored conversation digest and offers only the skill tools."""
     config, paths = _learner(tmp_path)
     _seed(config, paths, _tool_turn("r1"))
     root = _skills_root(config, paths)
@@ -1497,7 +1489,7 @@ async def test_a_replayed_review_creates_views_and_patches_with_only_skill_tools
     assert all(tools == {"skill", "skill_manage"} for tools in model.offered_tools)
     assert {request.overrides.prompt_cache_ttl for request in model.received} == {"5m"}
     # Provider adapters must leave tool selection on, or the reviewer can never call skill_manage.
-    assert not any(model.provider_tools_blocked)
+    assert not any(disables_tools(request.tool_choice) for request in model.received)
     evidence = model.requests[0][-1]
     assert "Session digest:" in evidence
     assert "Deployed." in evidence
@@ -1576,8 +1568,7 @@ async def test_reviewer_refuses_protected_skills_and_stops_at_its_budget(
         *[("skill", {"name": "handwritten"})] * 12,
     )
     install_model_providers(monkeypatch, {"default": model})
-    with patch("mindroom.skill_learning.reviewer.record_helper_usage", AsyncMock()):
-        await _review(config, paths)
+    await _review(config, paths)
     assert "not in its own workspace skill directory and is read-only" in json.loads(model.requests[1][-1])["error"]
     assert "user-owned and read-only" in json.loads(model.requests[3][-1])["error"]
     assert model.script, "the review should have stopped before its script ran out"
@@ -1600,8 +1591,7 @@ async def test_a_review_never_runs_a_call_the_output_limit_cut_off(
     model.cut_off_requests = frozenset({1})
     progress = ReviewProgress()
     install_model_providers(monkeypatch, {"default": model})
-    with patch("mindroom.skill_learning.reviewer.record_helper_usage", AsyncMock()):
-        await _review(config, paths, progress=progress)
+    await _review(config, paths, progress=progress)
     assert model.requests[1][-1] == _CUT_OFF_TOOL_CALL_RESULT
     assert progress.changes == {"deploy-checks": "created"}
     assert (_skills_root(config, paths) / "deploy-checks/SKILL.md").read_text() == LEARNED
@@ -1667,8 +1657,7 @@ async def test_the_budget_counts_what_each_request_sends(
     model.reports_usage = reports_usage
     model.script.extend([view] * 5)  # The model would keep asking for a skill if the input budget allowed it.
     install_model_providers(monkeypatch, {"default": model})
-    with patch("mindroom.skill_learning.reviewer.record_helper_usage", AsyncMock()):
-        await _review(config, paths)
+    await _review(config, paths)
     assert (root / "deploy-checks/SKILL.md").read_text().endswith("2. Check logs.\n")
     assert len(model.requests) == 2
 
@@ -1810,8 +1799,7 @@ async def test_skill_manage_offers_its_actions_as_a_string_enum(
     _seed(config, paths, _tool_turn("r1"))
     model = _model()
     install_model_providers(monkeypatch, {"default": model})
-    with patch("mindroom.skill_learning.reviewer.record_helper_usage", AsyncMock()):
-        await _review(config, paths)
+    await _review(config, paths)
     action = model.tool_parameters["skill_manage"]["properties"]["action"]
     assert (action["type"], action["enum"]) == ("string", ["create", "patch", "edit", "write_file", "remove_file"])
 
@@ -1863,8 +1851,7 @@ async def test_adopted_skills_can_be_patched_and_edited_without_changing_identit
     )
     progress = ReviewProgress()
     install_model_providers(monkeypatch, {"default": model})
-    with patch("mindroom.skill_learning.reviewer.record_helper_usage", AsyncMock()):
-        await _review(config, paths, progress=progress)
+    await _review(config, paths, progress=progress)
     assert progress.changes == {name: "updated"}
     patched = adopted.replace(old_step, new_step)
     assert skill_file.read_text() == patched
@@ -1905,8 +1892,7 @@ async def test_reviewer_refuses_edits_to_unknown_skills(tmp_path: Path, monkeypa
         ("skill_manage", {"action": "write_file", "name": "", "file_path": "references/x.md", "file_content": "x"}),
     )
     install_model_providers(monkeypatch, {"default": model})
-    with patch("mindroom.skill_learning.reviewer.record_helper_usage", AsyncMock()):
-        await _review(config, paths)
+    await _review(config, paths)
     assert "Unknown skill" in json.loads(model.requests[1][-1])["error"]
     assert model.offered_tools[0] == {"skill", "skill_manage"}
     assert not _skills_root(config, paths).exists()
@@ -2061,40 +2047,6 @@ async def test_review_after_compaction_recovers_from_a_missing_watermark(
     assert "tests passed" not in evidence
 
 
-def _agent_tools(
-    config: Config,
-    paths: RuntimePaths,
-    shell_calls: list[str],
-    *,
-    deploy_calls: list[str] | None = None,
-) -> list[ToolFunction]:
-    """The tools a learning agent's request offers: its skill readers, skill_manage, a shell, and an approved deploy."""
-    root = _skills_root(config, paths)
-
-    def shell(cmd: str) -> str:
-        """Run a shell command."""
-        shell_calls.append(cmd)
-        return "ran"
-
-    def deploy(target: str) -> str:
-        """Deploy to a target once a person approves it."""
-        assert deploy_calls is not None
-        deploy_calls.append(target)
-        return "deployed"
-
-    catalog = load_skill_catalog(config, paths, "mind", root)
-    toolkits = [
-        *([catalog.skills] if catalog.skills is not None else []),
-        SkillManageTools("mind", config, paths, root),
-        Toolkit(name="shell", tools=[shell]),
-    ]
-    functions = [function for toolkit in toolkits for function in adapt_toolkit(toolkit).functions]
-    if deploy_calls is None:
-        return functions
-    (gated,) = adapt_toolkit(Toolkit(name="deploy", tools=[deploy])).functions
-    return [*functions, replace(gated, gate=ToolGate.POLICY)]
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scenario", ["changed-fallback", "blocked-memory", "agent-zone"])
 async def test_post_reply_review_uses_reloaded_models_and_learning_setting(tmp_path: Path, scenario: str) -> None:
@@ -2124,7 +2076,7 @@ async def test_post_reply_review_uses_reloaded_models_and_learning_setting(tmp_p
     else:
         reloaded.models["backup"] = ModelConfig(provider="openai", id="new-backup")
     runtime_view.config = reloaded
-    replay = _model()
+    editor = _model()
     denials: list[AIPolicyError] = []
 
     def load_provider(
@@ -2136,7 +2088,7 @@ async def test_post_reply_review_uses_reloaded_models_and_learning_setting(tmp_p
         purpose: AIPurpose,
     ) -> ModelProvider:
         if scenario == "changed-fallback":
-            return replay
+            return editor
         try:
             return build_model_provider(snapshot, paths, alias, execution_identity=execution_identity, purpose=purpose)
         except AIPolicyError as exc:
@@ -2155,8 +2107,8 @@ async def test_post_reply_review_uses_reloaded_models_and_learning_setting(tmp_p
             assert (denial.purpose, denial.destination) == ("memory", "models.default")
             build.assert_not_called()
         else:
-            assert len(replay.requests) == 1
-            assert "Session digest:" in replay.requests[0][-1]
+            assert len(editor.requests) == 1
+            assert "Session digest:" in editor.requests[0][-1]
 
         disabled = reloaded.model_copy(deep=True)
         disabled.agents["mind"].skill_learning.enabled = False
@@ -2332,7 +2284,7 @@ async def test_chat_skill_manage_creates_user_owned_skills_and_edits_any_workspa
 
 
 def test_learning_agents_offer_skill_manage(tmp_path: Path) -> None:
-    """The review can only call tools the agent's request offered, so learning agents offer skill_manage."""
+    """Learning agents can also manage skills in chat."""
     config, _paths = _learner(tmp_path)
 
     def offered() -> set[str]:
@@ -2341,15 +2293,6 @@ def test_learning_agents_offer_skill_manage(tmp_path: Path) -> None:
     assert "skill_manage" in offered()
     config.agents["mind"].skill_learning.enabled = False
     assert "skill_manage" not in offered()
-
-
-# The request field holding the conversation, and the fields a warm prompt cache needs unchanged.
-_WIRE_REQUEST_PARTS = {
-    "openai-chat": ("messages", ("tools", "tool_choice")),
-    "openai-responses": ("input", ("tools", "instructions", "tool_choice")),
-    "anthropic": ("messages", ("tools", "system", "tool_choice")),
-    "google": ("contents", ("tools", "systemInstruction", "toolConfig")),
-}
 
 
 def _review_reload_config(config: Config, change: str) -> Config:  # noqa: C901 - one arm per tested input
@@ -2784,8 +2727,7 @@ async def test_the_review_validates_skill_tool_arguments_like_the_agents_tools(
         ("skill_manage", {**patch_step, "new_string": "1. Smoke.", "replace_all": "false"}),
     )
     install_model_providers(monkeypatch, {"default": model})
-    with patch("mindroom.skill_learning.reviewer.record_helper_usage", AsyncMock()):
-        await _review(config, paths)
+    await _review(config, paths)
     assert "Input should be 'create', 'patch', 'edit', 'write_file' or 'remove_file'" in model.requests[2][-1]
     assert "occurs 2 times" in json.loads(model.requests[3][-1])["error"]
     assert (root / "deploy-checks/references/notes.md").read_text() == "Notes."

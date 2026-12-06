@@ -405,8 +405,7 @@ def agent_tool_facts(config: Config, agent_name: str, *, policy: ResolvedAgentPo
             ("delegate", bool(agent.delegate_to)),
             ("self_config", allow_self_config),
             ("agent_manager", config.generated_agent(agent_name) is not None or agent.created_agents_per_owner > 0),
-            # Like Hermes, an agent that learns skills can also save them in chat, and its skill review can only call
-            # tools the agent's own request offered.
+            # Like Hermes, an agent that learns skills can also save them in chat.
             ("skill_manage", agent.skill_learning.enabled),
             # A contact answers only through matrix_message, so an agent with contacts always has it.
             ("contacts", agent.contacts is not None),

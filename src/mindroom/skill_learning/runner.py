@@ -241,14 +241,14 @@ class SkillReviewRunner:
         runs = await asyncio.to_thread(_load_turn_runs, config, self.runtime_paths, scope, run_id)
         if not self._is_current(agent_name, lifetime) or not runs:
             return
-        run, *previous = runs
+        run = runs[0]
         historical_bots = persisted_bot_user_ids(self.runtime_paths)
 
         def is_human_sender(sender: str) -> bool:
             return sender not in historical_bots and is_human_requester_id(sender, config, self.runtime_paths)
 
         after_run_id = self._watermarks.get(key)
-        predecessor = next((prior for prior in previous if prior.run_id != after_run_id), None)
+        predecessor = runs[1] if len(runs) > 1 and runs[1].run_id != after_run_id else None
         turn = turn_p3_evidence(run, previous=predecessor, is_human_sender=is_human_sender)
         if turn is None:
             return

@@ -4,14 +4,14 @@ Every operation goes through no-follow descriptors below the resolved workspace,
 Like Hermes' ``created_by: agent`` usage records, ownership lives outside SKILL.md: a skill the learner created stays
 learner-owned when anyone later rewrites the file, and a skill created in chat belongs to its human owner. Adding
 ``metadata.mindroom.learned: true`` hands a skill to the learner, and ``metadata.mindroom.pinned: true`` takes any skill
-away from the learner and the curator. The learner changes only learner-owned skills; chat changes any workspace skill.
+away from the learner, archival, and compaction. The learner changes only learner-owned skills; chat changes any
+workspace skill.
 """
 
 from __future__ import annotations
 
 import hashlib
 import os
-from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
@@ -48,7 +48,8 @@ from mindroom.tool_system.skills import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator
+    from collections.abc import Iterable
+    from contextlib import AbstractContextManager
     from pathlib import Path
 
 __all__ = [
@@ -108,11 +109,9 @@ def skill_read_call(name: str, relative_path: str) -> str:
     return f"skill(name={name!r}{path_argument})"
 
 
-@contextmanager
-def _open_skills_root(skills_root: Path, *, create: bool = False) -> Iterator[int]:
+def _open_skills_root(skills_root: Path, *, create: bool = False) -> AbstractContextManager[int]:
     """Pin ``<workspace>/skills`` below its workspace without following links."""
-    with open_directory_within_root(skills_root.parent, skills_root.name, create=create) as root_fd:
-        yield root_fd
+    return open_directory_within_root(skills_root.parent, skills_root.name, create=create)
 
 
 def _read_text(directory_fd: int, relative_path: str) -> str | None:
@@ -186,16 +185,15 @@ def _learned_directories(root_fd: int, directories: Iterable[str]) -> frozenset[
     return frozenset(learned)
 
 
-def skill_tree_stats(skills_root: Path, directory: str) -> tuple[int, int, int]:
-    """Return SKILL.md characters, support file count, and bytes across the active skill tree."""
+def skill_tree_stats(skills_root: Path, directory: str) -> tuple[int, int]:
+    """Return the support file count and bytes across the active skill tree."""
     with _open_skills_root(skills_root) as root_fd, open_directory_within_root(root_fd, directory) as skill_fd:
         return _skill_tree_stats(skill_fd)
 
 
-def _skill_tree_stats(skill_fd: int) -> tuple[int, int, int]:
-    markdown_chars = len(_read_text(skill_fd, SKILL_FILENAME) or "")
+def _skill_tree_stats(skill_fd: int) -> tuple[int, int]:
     tree = inventory_skill_tree(skill_fd)
-    return markdown_chars, tree.support_files, tree.total_bytes
+    return tree.support_files, tree.total_bytes
 
 
 def _check_learner_budget(skill_fd: int, path: str, current: SkillFile | None, content: str) -> None:
@@ -204,7 +202,7 @@ def _check_learner_budget(skill_fd: int, path: str, current: SkillFile | None, c
     if len(content) > (limit := max(file_cap, len(before))):
         msg = f"{path} cannot exceed {limit} characters. {PRUNE_GUIDANCE}"
         raise SkillEditError(msg)
-    _, support_files, total_bytes = _skill_tree_stats(skill_fd)
+    support_files, total_bytes = _skill_tree_stats(skill_fd)
     if current is None and (support_files >= MAX_LEARNED_SUPPORT_FILES or total_bytes > MAX_LEARNED_SKILL_TOTAL_BYTES):
         msg = f"Cannot add a support file: the skill is at its support file limit or over its byte budget. {PRUNE_GUIDANCE}"
         raise SkillEditError(msg)
@@ -405,16 +403,17 @@ def _archive_inactive(root_fd: int, directories: list[str], *, archive_after_day
     first_seen: list[str] = []
     usage = load_skill_usage(root_fd)
     for name in directories:
+        record = usage.get(name, SkillUsage())
         try:
             with open_directory_within_root(root_fd, name) as skill_fd:
-                markdown = read_skill_file_at(skill_fd, name, SKILL_FILENAME, usage.get(name, SkillUsage()))
+                markdown = read_skill_file_at(skill_fd, name, SKILL_FILENAME, record)
         except (OSError, ValueError) as exc:
             # One unreadable user skill must not block archival, and with it every review of the workspace.
             logger.warning("Skipping unreadable workspace skill during archival", skill=name, error=str(exc))
             continue
         if markdown is None or not markdown.learned:
             continue
-        last_activity = usage.get(name, SkillUsage()).last_activity_at()
+        last_activity = record.last_activity_at()
         if last_activity is None:
             # First sight of an adopted or restored skill starts its inactivity clock, like Hermes' seeded records.
             first_seen.append(name)

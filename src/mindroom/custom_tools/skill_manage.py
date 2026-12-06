@@ -1,6 +1,6 @@
 """Chat-time ``skill_manage``, like Hermes' foreground ``skill_manage``, for agents that list it or learn skills.
 
-The skill editor reuses this tool's schema, but writes under learner ownership and budgets.
+The skill review reuses this tool's schema, but writes under learner ownership and budgets.
 """
 
 from __future__ import annotations

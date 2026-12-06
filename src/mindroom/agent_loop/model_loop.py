@@ -127,10 +127,10 @@ class LoopState:
 
     ``messages`` is the live list the loop sends and appends to, so a hook rewrites it in place; ``offered`` holds the
     functions that answer the run's calls; ``tools`` are the definitions this request offers, which start as the
-    offered functions' own and which a hook may extend (the wait budget job admission accepts) or replace; ``record`` is the running run, whose tool executions,
-    paused ones included, the loop fills as it goes; ``request_template`` carries the per-run request settings, which a
-    hook may replace for the rest of the run (mid-turn compaction turning the provider's compaction off after it
-    compacted as text).
+    offered functions' own and which a hook may extend (the wait budget job admission accepts); ``record`` is the
+    running run, whose tool executions, paused ones included, the loop fills as it goes; ``request_template`` carries
+    the per-run request settings, which a hook may replace for the rest of the run (mid-turn compaction turning the
+    provider's compaction off after it compacted as text).
     """
 
     messages: list[Message]
