@@ -3754,13 +3754,13 @@ class _ScreenshotOnlyAccessibilityBackend:
             raise AccessibilityError(msg)
 
 
-def require_app_observation_access(app_id: str, allowed_app_ids: frozenset[str]) -> None:
-    """Require live app scope at an observation boundary without repeating OS probes."""
+def require_app_observation_access(app_id: str, allowed_app_ids: frozenset[str], *, check_screen: bool = False) -> None:
+    """Require live app scope and optionally check screen safety at an observation boundary."""
     if refusal := app_access_refusal(
         app_id,
         allowed_app_ids=allowed_app_ids,
         scope=command_app_scope() or "saved_apps",
-        check_screen=False,
+        check_screen=check_screen,
     ):
         raise AccessibilityError(refusal)
 

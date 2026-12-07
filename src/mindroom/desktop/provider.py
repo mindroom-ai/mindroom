@@ -1084,7 +1084,12 @@ class PyAutoGuiDesktopProvider:
         _verify_paste_change(
             before,
             read_value,
-            check_observation_access=partial(require_app_observation_access, destination.app_id, self._allowed_app_ids),
+            check_observation_access=partial(
+                require_app_observation_access,
+                destination.app_id,
+                self._allowed_app_ids,
+                check_screen=True,
+            ),
             is_interrupted=is_interrupted,
             deadline_monotonic=deadline_monotonic,
         )

@@ -2151,6 +2151,7 @@ def test_plain_paste_edits_native_selection_in_background_without_clipboard(
         # Inactive apps need not expose an app-level focused window; the exact AX element is pinned.
         services.windows, services.window = ["window-1"], None
     monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: False)
     monkeypatch.setitem(sys.modules, "pyautogui", SimpleNamespace())
     monkeypatch.setattr(macos_paste, "paste_with_clipboard", lambda **_kwargs: pytest.fail("No clipboard access"))
     provider = PyAutoGuiDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
@@ -2406,49 +2407,62 @@ def test_markdown_paste_polls_the_original_editor(
     assert services.performed_actions == [("paste", "AXPress")]
 
 
-@pytest.mark.parametrize("revoke_during", ["sleep", "read"])
-def test_markdown_paste_verification_obeys_live_observation_scope(
+@pytest.mark.parametrize("refusal_reason", ["computer_control_ended", "screen_locked"])
+@pytest.mark.parametrize("block_during", ["sleep", "read"])
+def test_markdown_paste_verification_obeys_live_observation_access(
     monkeypatch: pytest.MonkeyPatch,
     inactive_editor: tuple[_MacAccessibilityBackend, _BatchedMacServices, FakeWorkspace, _FakePasteboard],
     paste_clock: _PasteClock,
-    revoke_during: str,
+    refusal_reason: str,
+    block_during: str,
 ) -> None:
-    """Revocation skips the next AX sample or discards an edit from a sample already in flight."""
+    """Revoking control or locking the screen blocks new AX reads and invalidates in-flight results."""
     backend, services, _, _ = inactive_editor
     allowed_app_ids = frozenset({"com.example.Previous"})
     backend._allowed_app_ids = allowed_app_ids
     provider = PyAutoGuiDesktopProvider(allowed_app_ids=allowed_app_ids, accessibility_backend=backend)
-    scope: DesktopAppScope = "computer"
+    blocked = False
     value_reads = 0
     copy_attribute = services.AXUIElementCopyAttributeValue
     sleep = paste_clock.sleep
 
-    def read_value(ref: object, attr: str, unused: object) -> tuple[int, object | None]:
-        nonlocal scope, value_reads
-        if services.performed_actions and (ref, attr) == ("button", services.kAXValueAttribute):
-            assert scope == "computer", "Verification must not read AXValue after observation scope ends"
-            value_reads += 1
-            if revoke_during == "read":
-                scope = "computer_control_ended"
-                services.attributes["button"]["value"] = "body\n"
-        return copy_attribute(ref, attr, unused)
+    def scope() -> DesktopAppScope:
+        return "computer_control_ended" if blocked and refusal_reason == "computer_control_ended" else "computer"
 
-    def revoke_while_waiting(delay: float) -> None:
-        nonlocal scope
-        sleep(delay)
-        scope = "computer_control_ended"
+    def block_observation() -> None:
+        nonlocal blocked
+        blocked = True
         services.attributes["button"]["value"] = "body\n"
 
+    def read_value(ref: object, attr: str, unused: object) -> tuple[int, object | None]:
+        nonlocal value_reads
+        if services.performed_actions:
+            assert not blocked, "Verification must not start an AX read after observation is blocked"
+            if (ref, attr) == ("button", services.kAXValueAttribute):
+                value_reads += 1
+                if block_during == "read":
+                    block_observation()
+        return copy_attribute(ref, attr, unused)
+
+    def block_while_waiting(delay: float) -> None:
+        sleep(delay)
+        block_observation()
+
+    monkeypatch.setattr(
+        "mindroom.desktop.os_safety.is_macos_screen_locked",
+        lambda: blocked and refusal_reason == "screen_locked",
+    )
     monkeypatch.setattr(services, "AXUIElementCopyAttributeValue", read_value)
-    if revoke_during == "sleep":
-        monkeypatch.setattr(paste_clock, "sleep", revoke_while_waiting)
-    with desktop_app_scope(lambda: scope):
+    if block_during == "sleep":
+        monkeypatch.setattr(paste_clock, "sleep", block_while_waiting)
+    with desktop_app_scope(scope):
         state = backend.get_app_state(APP_ID)
-        with pytest.raises(AccessibilityActionOutcomeUnknownError, match="Whole-computer control is no longer active"):
+        with pytest.raises(AccessibilityActionOutcomeUnknownError) as raised:
             provider.paste(destination=InputDestination(APP_ID, state.state_id), text="**body**", fmt="md")
-    assert scope == "computer_control_ended"
+    assert raised.value.refusal is not None
+    assert raised.value.refusal.reason == refusal_reason
     assert value_reads == 1
-    assert paste_clock.sleeps == ([0.05] if revoke_during == "sleep" else [])
+    assert paste_clock.sleeps == ([0.05] if block_during == "sleep" else [])
     assert services.performed_actions == [("paste", "AXPress")]
 
 
@@ -2610,6 +2624,7 @@ def test_clipboard_copy_during_menu_paste(
 def xpc_paste_editor(monkeypatch: pytest.MonkeyPatch) -> tuple[PyAutoGuiDesktopProvider, _BatchedMacServices, str]:
     """Expose a pinned XPC filename field and a second editable field in the same routed window."""
     monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: False)
     backend, services, _ = _batched_backend()
     services.attributes["window-1"]["sheets"] = ["save-sheet"]
     services.attributes["save-sheet"] = {"role": "AXSheet", "children": ["filename"]}
@@ -2805,7 +2820,7 @@ async def test_bridge_executes_batch_with_wait_for_paste_and_select_text_and_rep
     """DesktopBridge runs click_element + wait_for + select_text + paste in one batch and reports partial wait_for timeouts."""
     monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: False)
     poll_calls = 0
-    now = [100.0]
+    elapsed = [0.0]
 
     class _BatchWaitProvider(FakeProvider):
         def get_app_state(self, app_id: str, **_kwargs: object) -> AccessibilityState:
@@ -2851,15 +2866,15 @@ async def test_bridge_executes_batch_with_wait_for_paste_and_select_text_and_rep
     )
 
     async def fake_sleep(seconds: float) -> None:
-        now[0] += seconds
+        elapsed[0] += seconds
 
     bridge = DesktopBridge(
         client=SimpleNamespace(),  # type: ignore[arg-type]
         policy=policy,
         provider=provider,
         journal_path=tmp_path / "batch-journal.sqlite",
-        clock=lambda: 10.0,
-        monotonic_clock=lambda: now[0],
+        clock=lambda: 10.0 + elapsed[0],
+        monotonic_clock=lambda: 100.0 + elapsed[0],
         sleep=fake_sleep,
     )
     try:
@@ -2900,7 +2915,8 @@ async def test_bridge_executes_batch_with_wait_for_paste_and_select_text_and_rep
         assert ("click_element", (APP_ID, initial_state.state_id, 0)) in provider.calls
         assert ("select_text", (APP_ID, initial_state.state_id, 0, "draft", None, None)) in provider.calls
         assert ("paste", (APP_ID, initial_state.state_id, "Hello\n**world**", "md", None)) in provider.calls
-        assert provider.paste_deadlines == pytest.approx([100.75, 109.05])  # Batch paste follows a 50ms wait.
+        assert elapsed[0] == pytest.approx(0.05)  # Batch paste follows a 50ms wait.
+        assert provider.paste_deadlines == pytest.approx([100.75, 109.0])
         # Untargeted paste after an earlier mutating step uses same-window validation.
         assert ("paste", True) in provider.window_fallback_calls
 
