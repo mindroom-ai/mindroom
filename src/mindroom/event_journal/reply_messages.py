@@ -335,6 +335,7 @@ def take_deletion_endings(transaction: Transaction, principal_id: str) -> tuple[
 
 
 # Whether the finished reply `reply` is forgettable; the one parameter is ``before_ns``.
+# Keep the state predicate identical to the reply_messages_finished_updated partial index.
 _FORGETTABLE = """
     reply.state IN ('completed', 'cancelled', 'failed', 'gone')
       AND reply.updated_at_ns < ?

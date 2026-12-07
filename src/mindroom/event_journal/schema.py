@@ -878,6 +878,11 @@ _INDEXES = (
     CREATE INDEX IF NOT EXISTS reply_messages_state ON reply_messages (principal_id, state, created_at_ns)
     """,
     """
+    CREATE INDEX IF NOT EXISTS reply_messages_finished_updated
+    ON reply_messages (principal_id, updated_at_ns)
+    WHERE state IN ('completed', 'cancelled', 'failed', 'gone')
+    """,
+    """
     -- Startup and recovery scan only open replies, not the full history of terminal replies.
     CREATE INDEX IF NOT EXISTS reply_messages_open
     ON reply_messages (principal_id, created_at_ns, reply_id)
@@ -906,6 +911,14 @@ _INDEXES = (
     """,
     """
     CREATE INDEX IF NOT EXISTS turns_final_delivery ON turns (agent_name, final_delivery_id)
+    """,
+    """
+    -- Retention sorts in Python; only the narrow turn metadata needs to be covered.
+    CREATE INDEX IF NOT EXISTS turns_retention ON turns (agent_name, updated_at, turn_key, completed)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS turn_sources_prepared_voice ON turn_sources (agent_name, turn_key)
+    WHERE prepared_voice_json IS NOT NULL
     """,
     """
     -- Partial: few sources hold a selected revision or a discovery alias, and

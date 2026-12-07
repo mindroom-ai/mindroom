@@ -1627,12 +1627,11 @@ class TurnRecordStore:
     ) -> RetentionResult:
         """Drop turns past the age limit or beyond the count cap that own no unfinished work, then old plaintext.
 
-        Choosing reads every turn the agent has, so it runs on a reader: on the
-        single writer, that scan would hold every other journal write, and with
-        it all ingestion, for as long as a large journal takes to read from a
-        cold cache. Each write then applies one bounded batch, re-checked against
-        the rows it touches, so a turn written since the snapshot waits for the
-        next pass instead of being dropped on what the snapshot saw.
+        Choosing scans the agent's turn metadata and loads candidate rows on a
+        reader so it doesn't block ingestion on the single writer. Each write
+        then applies one bounded batch, re-checked against the rows it touches,
+        so a turn written since the snapshot waits for the next pass instead of
+        being dropped on what the snapshot saw.
         """
         unsettled = frozenset(unsettled_event_ids)
         plan = await self.read(
@@ -1743,6 +1742,48 @@ def _clearable(rows: _Rows, unsettled: frozenset[str]) -> bool:
     )
 
 
+_CLEARABLE_VOICE_CANDIDATES = """
+    SELECT DISTINCT s.turn_key FROM turn_sources AS s
+    JOIN turns AS t ON t.agent_name = s.agent_name AND t.turn_key = s.turn_key
+    WHERE s.agent_name = ? AND s.prepared_voice_json IS NOT NULL AND NOT t.completed
+      AND (t.response_owner IS NULL OR t.conversation_target_json IS NULL)
+"""
+
+
+def _completed_with_unsettled(
+    transaction: Transaction,
+    agent_name: str,
+    candidates: set[str],
+    unsettled: frozenset[str],
+) -> set[str]:
+    """Find candidate completed turns still referenced by unsettled work, without loading payloads."""
+    if not unsettled or not candidates:
+        return set()
+    matched = set(_physical_owners(transaction, agent_name, unsettled).values())
+    matched.update(
+        str(row["turn_key"])
+        for row in fetch_in(
+            transaction,
+            "SELECT turn_key FROM turn_aliases WHERE agent_name = ? AND event_id IN ({in})",
+            (agent_name,),
+            unsettled,
+        )
+    )
+    # Revisions are indexed by turn, not event id. Read just the ids of the
+    # remaining candidates through that key rather than walking the agent's revisions.
+    matched.update(
+        str(row["turn_key"])
+        for row in fetch_in(
+            transaction,
+            "SELECT turn_key, revision_id FROM turn_revisions WHERE agent_name = ? AND turn_key IN ({in})",
+            (agent_name,),
+            candidates - matched,
+        )
+        if str(row["revision_id"]) in unsettled
+    )
+    return matched & candidates
+
+
 @dataclass(frozen=True, slots=True)
 class _RetentionPlan:
     """What one snapshot decided: each turn to drop and each turn to clear, with the ``updated_at`` it had then."""
@@ -1760,28 +1801,44 @@ def _plan_retention(
     max_turns: int,
     unsettled: frozenset[str],
 ) -> _RetentionPlan:
-    """Choose the turns past the age limit or beyond the count cap that own no unfinished work, and old plaintext.
+    """Choose expired or excess turns that own no unfinished work, and voice checkpoints to clear on kept turns."""
+    metadata = {
+        str(row["turn_key"]): (float(row["updated_at"]), bool(row["completed"]))
+        for row in transaction.fetchall(
+            "SELECT turn_key, updated_at, completed FROM turns WHERE agent_name = ?",
+            (agent_name,),
+        )
+    }
+    fresh = {key for key, (updated_at, _) in metadata.items() if now - updated_at < max_age_seconds}
+    expired = metadata.keys() - fresh
+    # When all age-fresh turns fit, none can be dropped for count, regardless of what else is needed.
+    over_cap = len(fresh) > max_turns
+    candidates = metadata.keys() if over_cap else expired
+    unfinished = {key for key in candidates if not metadata[key][1]}
+    loaded = _load_rows(transaction, agent_name, unfinished)
+    needed = _required(transaction, agent_name, loaded.values(), unsettled) | _completed_with_unsettled(
+        transaction,
+        agent_name,
+        candidates - unfinished,
+        unsettled,
+    )
 
-    Every candidate goes with its rows. Separately, a kept unfinished turn none
-    of whose sources is unsettled and that no response intends to answer loses
-    its voice checkpoints, keeping its echo ids for publication readers.
-    """
-    keys = [
-        str(row["turn_key"])
-        for row in transaction.fetchall("SELECT turn_key FROM turns WHERE agent_name = ?", (agent_name,))
-    ]
-    loaded = _load_rows(transaction, agent_name, keys)
-    needed = _required(transaction, agent_name, loaded.values(), unsettled)
-    ordered = sorted(loaded.values(), key=lambda rows: (rows.turn.updated_at, rows.turn.turn_key))
-    fresh = [rows for rows in ordered if rows.turn.turn_key in needed or now - rows.turn.updated_at < max_age_seconds]
-    if len(fresh) > max_turns:
-        ordinary = [rows for rows in fresh if rows.turn.turn_key not in needed]
-        kept_ordinary = ordinary[-max_turns:] if max_turns else []
-        fresh = [rows for rows in fresh if rows.turn.turn_key in needed] + kept_ordinary
-    kept = {rows.turn.turn_key for rows in fresh}
+    dropped = expired - needed
+    if over_cap:
+        # Needed turns never consume the ordinary quota, even at the newest end.
+        ordinary = sorted(fresh - needed, key=lambda key: (metadata[key][0], key))
+        dropped.update(ordinary[:-max_turns] if max_turns else ordinary)
+    drop_plan = {key: metadata[key][0] for key in dropped}
+    if len(dropped) == len(metadata):
+        return _RetentionPlan(dropped=drop_plan, cleared={})
+
+    clearable = {
+        str(row["turn_key"]) for row in transaction.fetchall(_CLEARABLE_VOICE_CANDIDATES, (agent_name,))
+    } - dropped
+    loaded.update(_load_rows(transaction, agent_name, clearable - loaded.keys()))
     return _RetentionPlan(
-        dropped={key: loaded[key].turn.updated_at for key in keys if key not in kept},
-        cleared={rows.turn.turn_key: rows.turn.updated_at for rows in fresh if _clearable(rows, unsettled)},
+        dropped=drop_plan,
+        cleared={key: metadata[key][0] for key in clearable if _clearable(loaded[key], unsettled)},
     )
 
 
