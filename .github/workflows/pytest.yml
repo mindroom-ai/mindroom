@@ -93,6 +93,11 @@ jobs:
       - name: Allow unprivileged user namespaces for content-bundle script tests
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
 
+      # The live unpacked extension test needs full Chromium, not branded Chrome or the headless shell.
+      - name: Install Playwright Chromium for unpacked extension tests
+        if: matrix.python-version == '3.13'
+        run: uv run playwright install --with-deps --no-shell chromium
+
       - name: Run full suite shard ${{ matrix.shard }} on Python 3.13
         if: matrix.python-version == '3.13'
         env:

@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import io
 import json
+import os
 import re
 import shutil
 import stat
@@ -35,7 +36,6 @@ from mindroom.desktop.local_browser_extension import ExtensionBrowserController
 from tests.desktop_extension_sim import (
     SimulatedChromeExtension,
     extension_e2e_harness,
-    find_chromium_binary,
     launch_headless_chromium,
     start_fixture_http_server,
     wait_for_condition,
@@ -2199,9 +2199,6 @@ async def test_reload_is_verified_against_each_extensions_own_manifest() -> None
 @pytest.mark.asyncio
 async def test_unpacked_popup_detects_chat_first_update_in_chromium(tmp_path: Path) -> None:
     """Copy only the bundle files, just as Chat can do without a running helper."""
-    executable = find_chromium_binary()
-    if executable is None:
-        pytest.skip("Chromium binary required for a live unpacked extension")
     bundle = _bundled_browser_extension_dir()
     installed = shutil.copytree(bundle, tmp_path / "extension")
     manifest_file = installed / "manifest.json"
@@ -2211,10 +2208,13 @@ async def test_unpacked_popup_detects_chat_first_update_in_chromium(tmp_path: Pa
     launch_options: dict[str, Any] = {}
     give_chromium_a_short_tmpdir(launch_options)
     async with async_playwright() as playwright:
+        # Branded Chrome cannot sideload extensions; CI provisions the full Playwright Chromium build.
+        if os.environ.get("GITHUB_ACTIONS") != "true" and not Path(playwright.chromium.executable_path).is_file():
+            pytest.skip("Run `uv run playwright install --no-shell chromium` to test unpacked extensions")
         context = await playwright.chromium.launch_persistent_context(
             tmp_path / "profile",
-            executable_path=executable,
-            args=[f"--disable-extensions-except={installed}", f"--load-extension={installed}", "--no-sandbox"],
+            channel="chromium",
+            args=[f"--disable-extensions-except={installed}", f"--load-extension={installed}"],
             ignore_default_args=["--disable-extensions"],
             timeout=10_000,
             **launch_options,
