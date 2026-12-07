@@ -73,9 +73,19 @@ async def test_room_state_drops_malformed_events_and_answers_bad_bodies_with_err
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("content", [None, {}, {"membership": ["join"]}], ids=["html", "missing", "not-a-string"])
-async def test_unreadable_membership_does_not_check_alias(content: dict[str, object] | None) -> None:
-    """A 200 with unreadable membership (including HTML that nio decodes as {}) is not a non-join."""
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        pytest.param(None, None, id="html"),
+        pytest.param({}, None, id="missing"),
+        pytest.param({"membership": ["join"]}, None, id="not-a-string"),
+        pytest.param({"membership": ""}, None, id="empty"),
+        pytest.param({"membership": "unknown"}, None, id="unknown"),
+        *[pytest.param({"membership": value}, False, id=value) for value in ("leave", "ban", "invite", "knock")],
+    ],
+)
+async def test_room_membership_reads(content: dict[str, object] | None, expected: bool | None) -> None:
+    """Only valid non-join membership allows checking the alias."""
     owner, alias = "@owner:localhost", "@alias:localhost"
     queried: list[str] = []
 
@@ -83,7 +93,7 @@ async def test_unreadable_membership_does_not_check_alias(content: dict[str, obj
         user_id = request.match_info["user_id"]
         queried.append(user_id)
         if user_id == alias:
-            return web.json_response({"membership": "join"})
+            return web.json_response({"membership": "leave"})
         if content is None:
             return web.Response(text="<html>Maintenance</html>", content_type="text/html")
         return web.json_response(content)
@@ -94,8 +104,8 @@ async def test_unreadable_membership_does_not_check_alias(content: dict[str, obj
         client = MindRoomAsyncClient(str(server.make_url("")), "@bot:localhost")
         try:
             client.access_token = "token"  # noqa: S105
-            assert await read_room_member_joined(client, "!room:localhost", [owner, alias]) is None
+            assert await read_room_member_joined(client, "!room:localhost", [owner, alias]) is expected
         finally:
             await client.close()
 
-    assert queried == [owner]
+    assert queried == ([owner] if expected is None else [owner, alias])

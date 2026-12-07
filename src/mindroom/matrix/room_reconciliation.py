@@ -27,6 +27,8 @@ __all__ = [
 
 logger = get_logger(__name__)
 
+_VALID_MEMBERSHIPS = frozenset({"join", "invite", "leave", "ban", "knock"})
+
 
 @dataclass(frozen=True)
 class RoomStateSnapshot:
@@ -69,7 +71,11 @@ async def read_room_member_joined(client: nio.AsyncClient, room_id: str, user_id
             return None
         if isinstance(response, nio.RoomGetStateEventResponse):
             content = response.content
-            if not isinstance(content, dict) or not isinstance(membership := content.get("membership"), str):
+            if (
+                not isinstance(content, dict)
+                or not isinstance(membership := content.get("membership"), str)
+                or membership not in _VALID_MEMBERSHIPS
+            ):
                 logger.warning("room_reconciliation_membership_content_invalid", room_id=room_id)
                 return None
             if membership == "join":

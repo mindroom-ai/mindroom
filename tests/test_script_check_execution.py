@@ -1036,12 +1036,12 @@ async def test_slow_k8s_worker_retirement_preserves_clean_tick_result_and_state(
 async def test_script_check_prepare_timeout_defers_poll(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A slow room-state read schedules a quiet retry, not a failed tick."""
 
-    async def stalled_room_state(_room_id: str) -> None:
+    async def stalled_room_state(_room_id: str, _event_type: str, _state_key: str) -> None:
         await asyncio.Event().wait()
 
     monkeypatch.setattr(sc_mod, "_PREPARE_TIMEOUT_SECONDS", 0.01)
     async with _live_harness(tmp_path, tools=["triggers", "script"], runtime="monty") as h:
-        h.bot.client.room_get_state.side_effect = stalled_room_state
+        h.bot.client.room_get_state_event.side_effect = stalled_room_state
         rule = _create_live_rule(h, "sc_slow_prepare", _SRC, runtime="monty")
         cp = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
         with capture_logs() as logs:
