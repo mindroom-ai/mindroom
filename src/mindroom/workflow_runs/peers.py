@@ -13,7 +13,6 @@ from typing import TYPE_CHECKING, Any, cast
 
 from mindroom.redaction import redact_sensitive_text
 from mindroom.workflow_runs.models import LIVE_NODE_STATES, WorkflowNode
-from mindroom.workflow_runs.replay import node_digest
 from mindroom.workflow_runs.store import WorkflowRunStore, WorkflowRunStoreError, redact_json_text
 
 if TYPE_CHECKING:
@@ -276,25 +275,20 @@ def valid_wait_seconds(value: object) -> float:
     return wait
 
 
-def script_op(
-    store: WorkflowRunStore,
-    run_id: str,
-    key: str,
-    gen: int,
-    kind: str,
-    args: dict[str, object],
-) -> tuple[bool, object]:
+def script_op(store: WorkflowRunStore, node: WorkflowNode) -> tuple[bool, object]:
     """Run one script `send`, `state`, or immediate `inbox` node; return `(completed, result)`."""
     # LEGACY_COMPAT: Replay original script peer calls after an upgrade.
     # Legacy format: Receipts keyed by node key and generation can outlive a crash before the node is saved.
     # Last legacy release: v2026.12.223; schema v6 adds version-aware calls.
     # Handling: Keep IDs for original calls; suffix new calls with their request digest to avoid collisions.
     # Coverage: tests/test_workflow_peers.py::test_resume_after_migration_separates_versioned_calls_from_orphaned_receipts.
-    op_id = f"{key}:{gen}"
-    if kind == "send":
+    run_id, args = node.run_id, node.request
+    op_id = f"{node.key}:{node.generation}"
+    if node.kind == "send":
         to, text = str(args.get("to") or ""), str(args.get("text") or "")
-        return True, send(store, run_id, op_id=op_id, sender=NodeRef(key, gen, "script"), to=to, text=text)
-    if kind == "inbox":
+        sender = NodeRef(node.key, node.generation, "script")
+        return True, send(store, run_id, op_id=op_id, sender=sender, to=to, text=text)
+    if node.kind == "inbox":
         raw = args.get("wait_seconds")
         wait = 0.0 if raw is None else valid_wait_seconds(raw)
         reader = NodeRef("script", 1, "script")
@@ -303,7 +297,7 @@ def script_op(
     op, state_key = args.get("op"), str(args.get("key") or "")
     expected_version = cast("int | None", args.get("expected_version"))
     if op == "get_versioned" or (op == "set" and expected_version is not None):
-        op_id = f"{op_id}:{node_digest(kind, args)}"
+        op_id = f"{op_id}:{node.digest}"
     if op in ("get", "get_versioned"):
         return True, get_state(store, run_id, op_id=op_id, key=state_key)
     if op == "set":

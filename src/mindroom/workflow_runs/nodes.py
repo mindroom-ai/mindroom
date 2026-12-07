@@ -756,15 +756,7 @@ async def _save_immediate(
         return await _save_wait(engine, run, epoch, node)
     if kind in ("send", "inbox", "state"):
         try:
-            done, value = await asyncio.to_thread(
-                script_op,
-                engine.store,
-                run.run_id,
-                node.key,
-                node.generation,
-                kind,
-                request.args,
-            )
+            done, value = await asyncio.to_thread(script_op, engine.store, node)
         except WorkflowRunStoreError as exc:
             node = replace(node, state=WorkflowNodeState.FAILED, error={"kind": "failed", "message": str(exc)})
         else:

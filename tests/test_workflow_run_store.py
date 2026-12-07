@@ -38,7 +38,7 @@ from mindroom.workflow_runs.models import (
     new_workflow_run_id,
     validated_workflow_run_id,
 )
-from mindroom.workflow_runs.replay import DIRTY_DIGEST
+from mindroom.workflow_runs.replay import DIRTY_DIGEST, node_digest
 from mindroom.workflow_runs.store import (
     SupersededAttemptError,
     WorkflowRunConflictError,
@@ -1433,10 +1433,7 @@ def test_migration_adds_state_versions_without_changing_recorded_results(open_st
     """A v5 database retains state values and exact retry results, and its live rows start at version 1."""
     path = tmp_path / "workflow.sqlite3"
     with closing(WorkflowRunStore(path)) as legacy:
-        legacy.reserve_run(_run(description="Check samples", status_text="Checking"))
-        original = legacy.get_run(_RUN_A)
-        assert original is not None
-        assert (original.description, original.status_text) == ("Check samples", "Checking")
+        original, _ = legacy.reserve_run(_run(description="Check samples", status_text="Checking"))
     old_read = {"found": True, "value": "earlier"}
     old_write = {"key": "phase", "saved": True}
     with closing(sqlite3.connect(path)) as conn, conn:
@@ -1530,13 +1527,13 @@ def test_script_state_receipts_distinguish_edited_requests(open_store: OpenStore
     """Without a saved node, the same request retries once, but edited arguments get a distinct receipt."""
     store = open_store(tmp_path / "workflow.sqlite3")
     store.reserve_run(_run())
-    call = {"op": "set", "key": "phase", "value": "draft", "expected_version": 0}
+    call: dict[str, object] = {"op": "set", "key": "phase", "value": "draft", "expected_version": 0}
+    edited = call | {"value": "ready", "expected_version": 1}
     first = True, {"key": "phase", "saved": True, "version": 1}
     second = True, {"key": "phase", "saved": True, "version": 2}
-    assert peers.script_op(store, _RUN_A, "@0", 1, "state", call) == first
-    edited = call | {"value": "ready", "expected_version": 1}
-    assert peers.script_op(store, _RUN_A, "@0", 1, "state", edited) == second
-    assert peers.script_op(store, _RUN_A, "@0", 1, "state", dict(reversed(tuple(call.items())))) == first
+    for args, expected in ((call, first), (edited, second), (dict(reversed(tuple(call.items()))), first)):
+        node = _node(kind="state", request=args, digest=node_digest("state", args))
+        assert peers.script_op(store, node) == expected
     assert peers.all_state(store, _RUN_A) == {"phase": "ready"}
 
 

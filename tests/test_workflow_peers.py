@@ -263,15 +263,14 @@ async def test_script_send_is_not_repeated_on_resume_and_inbox_replays(stack: Wo
 async def test_state_write_is_not_reapplied_on_resume_over_a_newer_value(stack: WorkflowStack) -> None:
     """Replayed state reads, writes, and conflicts return the original results on resume."""
     key = "phase"
-    read = {"op": "get_versioned", "key": key}
     write = {"op": "set", "key": key, "value": "initial", "expected_version": 0}
-    conflict = write | {"value": "ignored"}
-    missing = {"found": False, "value": None, "version": 0}
-    saved = {"key": key, "saved": True, "version": 1}
-    rejected = {"key": key, "saved": False, "conflict": True, "version": 1}
-    assert await stack.result("@0", "state", read) == missing
-    assert await stack.result("@1", "state", write) == saved
-    assert await stack.result("@2", "state", conflict) == rejected
+    steps = (
+        ({"op": "get_versioned", "key": key}, {"found": False, "value": None, "version": 0}),
+        (write, {"key": key, "saved": True, "version": 1}),
+        (write | {"value": "ignored"}, {"key": key, "saved": False, "conflict": True, "version": 1}),
+    )
+    for index, (request, expected) in enumerate(steps):
+        assert await stack.result(f"@{index}", "state", request) == expected
     stack.child_script(
         calls(tool_call("set_shared_state", "c1", key=key, value="updated")),
         answer("updated"),
@@ -282,7 +281,7 @@ async def test_state_write_is_not_reapplied_on_resume_over_a_newer_value(stack: 
 
     await stack.finish_attempt(result="done")
     await stack.resume(stack.run_id)
-    for index, (request, expected) in enumerate(((read, missing), (write, saved), (conflict, rejected))):
+    for index, (request, expected) in enumerate(steps):
         replayed = await stack.submit(f"@{index}", "state", request)
         assert replayed.cached is True
         assert replayed.result == expected
