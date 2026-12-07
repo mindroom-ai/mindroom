@@ -12,6 +12,7 @@ import threading
 import time
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any
+from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -19,6 +20,7 @@ from fastapi.testclient import TestClient
 import mindroom.api.sandbox_runner as sandbox_runner_module
 from mindroom import constants
 from mindroom.api import sandbox_protocol, sandbox_request_cancellation
+from mindroom.api.sandbox_execute_stream import _LatestProgress
 from mindroom.api.sandbox_runner_app import app as sandbox_runner_app
 from mindroom.constants import REDACTION_MAX_TEXT_INPUT_CHARS, resolve_primary_runtime_paths
 from mindroom.redaction import REDACTION_FAILED
@@ -85,6 +87,31 @@ def _result(result: object) -> dict[str, Any]:
         "counts_as_tool_failure": True,
         "shell_backgrounded": False,
     }
+
+
+@pytest.mark.parametrize("closed_loop", [False, True], ids=["burst", "retry-after-closed-loop"])
+def test_latest_progress_schedules_one_callback_and_flushes_only_the_newest_report(*, closed_loop: bool) -> None:
+    """The stream can retain only one pending report even if its event loop isn't draining callbacks."""
+    loop = Mock(spec=asyncio.AbstractEventLoop)
+    schedule = loop.call_soon_threadsafe
+    progress = _LatestProgress(loop)
+    if closed_loop:
+        schedule.side_effect = RuntimeError("Event loop is closed")
+        progress.report("stale")
+        assert not progress.changed.is_set()
+        schedule.reset_mock(side_effect=True)
+
+    for index in range(1_000):
+        progress.report(f"step {index}")
+
+    assert schedule.call_count == 1
+    assert not progress.changed.is_set()
+    callback, *args = schedule.call_args.args
+    callback(*args)
+    assert progress.changed.is_set()
+    assert progress.take() == "step 999"
+    assert not progress.changed.is_set()
+    assert progress.take() is None
 
 
 def test_a_call_streams_its_progress_and_keepalives_before_its_result(

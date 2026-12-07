@@ -764,6 +764,7 @@ def test_document_redaction_withholds_yaml_block_scalars_under_sensitive_keys(he
         pytest.param("&a !str\n  synthetic-value\nnext: ok", id="anchor-and-tag"),
         pytest.param("!str\n\n  synthetic-value\nnext: ok", id="tag-blank-line"),
         pytest.param("!str\n# comment\n  synthetic-value\nnext: ok", id="tag-comment-line"),
+        pytest.param("!str\nsynthetic-value\nnext: ok", id="tag-unindented-plain"),
         pytest.param("!str\n- secret\nnext: ok", id="tag-block-sequence"),
         pytest.param("!str\n-\tsecret\nnext: ok", id="tag-tab-after-dash"),
         pytest.param("!str\n-\nnext: ok", id="tag-empty-sequence-entry"),
@@ -797,6 +798,32 @@ def test_document_redaction_keeps_the_next_line_after_single_line_values(
         f"{prefix}{REDACTED}{line_break}next: ok",
         False,
     )
+
+
+@pytest.mark.parametrize(
+    "boundary",
+    [
+        pytest.param("  next: ok", id="indented-sibling"),
+        pytest.param("\n  # comment\n  next: ok", id="blank-and-comment"),
+        pytest.param("--- # next document", id="document-start"),
+        pytest.param("...", id="document-end"),
+        pytest.param("```  ", id="backtick-fence"),
+        pytest.param("  ~~~", id="tilde-fence"),
+    ],
+)
+def test_document_redaction_standalone_tag_stops_at_a_block_boundary(boundary: str) -> None:
+    """A definite boundary at the same or lower indentation leaves the rest of the text intact."""
+    suffix = f"\n{boundary}\nKeep this."
+    assert redact_document_text(f"  password: !example{suffix}") == (f"  password: {REDACTED}{suffix}", False)
+
+
+@pytest.mark.parametrize(
+    "continuation",
+    ["    child: secret", "  - secret", "    continued", "continued", "    ```", "  ~~~yaml", "  ---not-a-marker"],
+)
+def test_document_redaction_standalone_tag_withholds_ambiguous_continuations(continuation: str) -> None:
+    """Neither nested content nor lines that merely resemble a fence or document marker end the value safely."""
+    assert redact_document_text(f"  password: !tag\n{continuation}\nnext: ok") == (f"  password: {REDACTED}", True)
 
 
 @pytest.mark.parametrize(

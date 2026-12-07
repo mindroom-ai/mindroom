@@ -37,6 +37,8 @@ __all__ = [
 
 _MAX_OUTPUT_LINES = 10_000
 _MAX_OUTPUT_BYTES = 50 * 1024
+# Match the display redactor's scan budget without depending on the runtime here.
+_MAX_PROGRESS_REPORT_CHARS = 65_536
 _STREAM_READ_CHUNK_BYTES = 65536
 # Pause pipe reads briefly after each burst once an uncapped redirect is not active and the buffer is rotating.
 _CAPPED_STREAM_BURST_READS = 16
@@ -218,9 +220,15 @@ class ShellOutputBuffer:
 def _progress_lines(buffer: ShellOutputBuffer) -> str:
     """Return what a running command printed so far, each line in the state it was redrawn to last.
 
-    It is reported whole, so whoever shows its tail can mask a credential whose label sits above the tail.
+    Drop a partial first line: rotation may have removed the label needed to mask a credential in it.
+    Report remaining lines whole so redaction can see their context before taking a visible tail.
     """
-    text = buffer.text().rstrip("\n")
+    raw = buffer.text()
+    if buffer.partial_head:
+        _, newline, raw = raw.partition("\n")
+        if not newline:
+            return ""
+    text = raw.rstrip("\n")
     if "\r" not in text:
         return text
     return "\n".join(line.rstrip("\r").rsplit("\r", 1)[-1] for line in text.split("\n"))
@@ -243,7 +251,7 @@ class ShellOutputProgress:
         self._due = time.monotonic() + _PROGRESS_INTERVAL_SECONDS
 
     def poll(self) -> None:
-        """Emit the latest combined progress snapshot when the throttle interval has elapsed and output changed."""
+        """Emit changed progress at the throttle interval, combining streams only if the report fits."""
         now = time.monotonic()
         last_appends = (self._stdout_buf.last_append, self._stderr_buf.last_append)
         if now < self._due or last_appends == self._last_appends:
@@ -252,13 +260,17 @@ class ShellOutputProgress:
         self._last_appends = last_appends
         text = _progress_lines(self._stdout_buf)
         if errors := _progress_lines(self._stderr_buf):
+            stderr = f"Stderr:\n{errors}"
             # The stream that printed last ends the report, where the live view shows its tail.
             if not text:
-                text = f"Stderr:\n{errors}"
-            elif self._stderr_buf.last_append > self._stdout_buf.last_append:
-                text = f"{text}\nStderr:\n{errors}"
+                text = stderr
             else:
-                text = f"Stderr:\n{errors}\nStdout:\n{text}"
+                stderr_last = last_appends[1] > last_appends[0]
+                combined = f"{text}\n{stderr}" if stderr_last else f"{stderr}\nStdout:\n{text}"
+                if len(combined) <= _MAX_PROGRESS_REPORT_CHARS:
+                    text = combined
+                elif stderr_last:
+                    text = stderr
         if text and text != self._sent:
             self._sent = text
             self._report(text)

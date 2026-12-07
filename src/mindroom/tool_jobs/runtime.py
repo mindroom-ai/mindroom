@@ -6,9 +6,10 @@ import asyncio
 import hashlib
 import json
 import re
+import threading
 from collections import Counter
 from collections.abc import Mapping
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, contextmanager, suppress
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
@@ -624,6 +625,45 @@ class _Entry:
             self.claim = JobClaim(uuid4().hex)
             return self.claim
         return self.claim if self.claim == claim else None
+
+
+@contextmanager
+def _job_operation_progress(entry: _Entry) -> Iterator[None]:
+    """Keep one pending report from any tool thread; only the job's loop puts it on the live entry."""
+    loop = asyncio.get_running_loop()
+    lock = threading.Lock()
+    pending: str | None = None
+    scheduled = False
+    returned = False
+
+    def flush_progress() -> None:
+        nonlocal pending, scheduled
+        with lock:
+            text, pending, scheduled = pending, None, False
+            if not returned and text is not None:
+                entry.progress = text
+
+    def report_progress(text: str) -> None:
+        nonlocal pending, scheduled
+        with lock:
+            if returned:
+                return  # A thread that outlives the call cannot report for it.
+            pending = text
+            if scheduled:
+                return
+            scheduled = True
+        try:
+            loop.call_soon_threadsafe(flush_progress)
+        except RuntimeError:  # The loop closed before the report could be scheduled.
+            with lock:
+                pending, scheduled = None, False
+
+    with tool_progress_reporter(report_progress, forward=True):
+        try:
+            yield
+        finally:
+            with lock:
+                returned, pending = True, None
 
 
 def _entry_waiting_on(entry: _Entry) -> JobWaitingOn | None:
@@ -1644,19 +1684,8 @@ class ToolJobRuntime:
             if entry.job.status not in TERMINAL_STATUSES:
                 await self._publish(entry, _updated(entry.job), adapter_patch=changes)
 
-    async def _run(self, entry: _Entry, operation: _Operation) -> None:  # noqa: C901
+    async def _run(self, entry: _Entry, operation: _Operation) -> None:
         outcome = None
-        returned = False
-        loop = asyncio.get_running_loop()
-
-        def record_progress(text: str) -> None:
-            # A thread that outlives the call cannot report for it.
-            if not returned:
-                entry.progress = text
-
-        def report_progress(text: str) -> None:
-            loop.call_soon_threadsafe(record_progress, text)
-
         try:
             try:
                 with (
@@ -1665,7 +1694,6 @@ class ToolJobRuntime:
                     # The job is not part of an approval continuation that starts it: a run the job resumes with
                     # approvals of its own never reads that continuation's receipt.
                     without_approval_receipt(),
-                    tool_progress_reporter(report_progress, forward=True),
                     # The reply span that started the job may end first; the job owns its calls' outcome.
                     recording_tool_calls(None),
                     job_control_context(entry.control),
@@ -1673,12 +1701,10 @@ class ToolJobRuntime:
                     bind_shell_background_scope(None),
                     # A run the job makes is told of no newer message: the reply that waits for the job is.
                     queued_message_signal_context(None),
+                    _job_operation_progress(entry),
                 ):
-                    try:
-                        async with execution_resources():
-                            outcome = await operation()
-                    finally:
-                        returned = True
+                    async with execution_resources():
+                        outcome = await operation()
             except Exception as error:
                 outcome = BackgroundOutcome("failed", failure_text(error))
             except asyncio.CancelledError:

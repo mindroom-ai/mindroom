@@ -251,6 +251,7 @@ def test_snapshots_reuse_redacted_text_closed_by_a_tool_row() -> None:
     a = _activity()
     closed = "password=fixture-secret\n"
     a.add_text(closed)
+    assert not a._items  # The transcript holds only finalized text, never the open raw run.
     with patch.object(activity_module, "redact_sensitive_text", wraps=redact_sensitive_text) as redact:
         a.tool_started(ToolStarted(call=_call("c1")), now=1.0)
         assert [call.args for call in redact.call_args_list].count((closed,)) == 1

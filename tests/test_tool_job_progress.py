@@ -8,7 +8,7 @@ import json
 import threading
 from functools import partial
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -113,7 +113,7 @@ async def test_flooded_job_progress_is_only_redacted_for_listed_jobs_or_a_wait_s
     owner = job_owner()
     start = asyncio.Event()
     finish = asyncio.Event()
-    reported: asyncio.Queue[str] = asyncio.Queue()
+    reported: asyncio.Queue[tuple[str, int]] = asyncio.Queue()
     scans: list[tuple[str, int]] = []
     prefix = "password=" + "x" * 10_000 + "\n"
 
@@ -123,9 +123,11 @@ async def test_flooded_job_progress_is_only_redacted_for_listed_jobs_or_a_wait_s
 
     async def operation(job_id: str) -> BackgroundOutcome:
         await start.wait()
-        for index in range(100):
-            report_tool_progress(f"{prefix}{job_id}: step {index}")
-        asyncio.get_running_loop().call_soon(reported.put_nowait, job_id)
+        loop = asyncio.get_running_loop()
+        with patch.object(loop, "call_soon_threadsafe", wraps=loop.call_soon_threadsafe) as schedule:
+            for index in range(100):
+                report_tool_progress(f"{prefix}{job_id}: step {index}")
+        loop.call_soon(reported.put_nowait, (job_id, schedule.call_count))
         await finish.wait()
         return BackgroundOutcome("completed", "done")
 
@@ -141,7 +143,7 @@ async def test_flooded_job_progress_is_only_redacted_for_listed_jobs_or_a_wait_s
                 operation=partial(operation, job_id),
             )
         start.set()
-        assert {await asyncio.wait_for(reported.get(), timeout=5) for _ in range(2)} == {"job-1", "job-2"}
+        assert {await asyncio.wait_for(reported.get(), timeout=5) for _ in range(2)} == {("job-1", 1), ("job-2", 1)}
         assert not scans
 
         [job] = await runtime.list_jobs(owner=owner, depth=0, limit=1)

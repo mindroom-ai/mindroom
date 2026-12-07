@@ -190,9 +190,11 @@ class _SubagentActivity:
     input_tokens: int = 0
     output_tokens: int = 0
     cost_usd: float | None = None
+    # Finalized text is redacted; raw text is retained only in the open run.
     _items: list[_SubagentItem] = field(default_factory=list)
+    _open_text: str = ""
     # Once a text run exceeds the scan budget, withhold it and all its remaining deltas until a new tool row.
-    _tail_withheld: bool = False
+    _open_text_withheld: bool = False
     # The IDs of the calls that started and have not completed, whether or not the cap kept their rows.
     _running_calls: set[str] = field(default_factory=set)
     # How many characters of redacted text the cap hides, kept from one cut to the next; None when the retained
@@ -232,31 +234,29 @@ class _SubagentActivity:
 
     def add_text(self, text: str) -> None:
         """Keep the open text run whole for redaction, or withhold it if it exceeds the scan budget."""
-        if not text:
+        if not text or self._open_text_withheld:
             return
-        tail = self._items[-1] if self._items and self._items[-1].kind == "text" else None
-        if tail is not None and self._tail_withheld:
-            return
-        prefix = tail.text if tail is not None else ""
-        if len(prefix) + len(text) > REDACTION_MAX_TEXT_INPUT_CHARS:
-            text = REDACTION_FAILED
-            self._tail_withheld = True
+        if len(self._open_text) + len(text) > REDACTION_MAX_TEXT_INPUT_CHARS:
+            self._open_text = ""
+            self._open_text_withheld = True
             self._hidden = None
         else:
-            text = prefix + text
-        if tail is not None:
-            self._items[-1] = replace(tail, text=text)
-        else:
-            self._items.append(_SubagentItem(kind="text", text=text))
+            self._open_text += text
 
-    def _finalize_trailing_text(self) -> None:
-        """Close the trailing text run so it can be kept redacted and trimmed before a new tool row."""
-        if not self._items or self._items[-1].kind != "text":
+    def _redacted_open_text(self) -> _SubagentItem | None:
+        """Return the display item for an open text run, without changing the accumulator."""
+        if self._open_text_withheld:
+            return _SubagentItem(kind="text", text=REDACTION_FAILED)
+        if self._open_text:
+            return _SubagentItem(kind="text", text=redact_sensitive_text(self._open_text))
+        return None
+
+    def _close_open_text(self) -> None:
+        """Store the redacted text run and trim the transcript before appending a new tool row."""
+        if (item := self._redacted_open_text()) is None:
             return
-        if not self._tail_withheld:
-            tail = self._items[-1]
-            self._items[-1] = replace(tail, text=redact_sensitive_text(tail.text))
-        self._tail_withheld = False
+        self._items.append(item)
+        self._open_text, self._open_text_withheld = "", False
         if _text_length(self._items) > _MAX_TEXT_CHARACTERS:
             self.items_dropped += _cut_oldest_text(self._items, _CUT_TEXT_CHARACTERS)
             self._hidden = None
@@ -330,7 +330,7 @@ class _SubagentActivity:
                 progress=item.progress if state == "running" and item.state == "running" else None,
             )
             return
-        self._finalize_trailing_text()
+        self._close_open_text()
         self._items.append(
             _SubagentItem(
                 kind="tool",
@@ -387,9 +387,8 @@ class _SubagentActivity:
         Text past 6,000 characters is cut to its newest 5,000; until the next cut, the text keeps its start.
         """
         items = list(self._items)
-        if items and items[-1].kind == "text" and not self._tail_withheld:
-            tail = items[-1]
-            items[-1] = replace(tail, text=redact_sensitive_text(tail.text))
+        if (open_text := self._redacted_open_text()) is not None:
+            items.append(open_text)
         total = _text_length(items)
         if self._hidden is None or self._hidden > total or total - self._hidden > _MAX_TEXT_CHARACTERS:
             self._hidden = max(0, total - _CUT_TEXT_CHARACTERS)

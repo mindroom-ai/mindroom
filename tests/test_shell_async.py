@@ -19,7 +19,12 @@ from unittest.mock import patch
 import pytest
 
 from mindroom.config.runtime import validate_config_with_runtime
-from mindroom.constants import RuntimePaths, resolve_runtime_paths, workspace_home_identity_env
+from mindroom.constants import (
+    REDACTION_MAX_TEXT_INPUT_CHARS,
+    RuntimePaths,
+    resolve_runtime_paths,
+    workspace_home_identity_env,
+)
 from mindroom.path_confinement import MAX_READ_BYTES, sweep_generated_output
 from mindroom.shell.background_log import BackgroundLogPolicy, open_background_log
 from mindroom.shell.background_scope import shell_background_scope
@@ -27,6 +32,7 @@ from mindroom.shell.environment import _workspace_home_contract_env_from_process
 from mindroom.shell.output import (
     _CAPPED_STREAM_BURST_READS,
     _MAX_OUTPUT_BYTES,
+    _MAX_PROGRESS_REPORT_CHARS,
     ShellOutputBuffer,
     ShellOutputProgress,
     SpoolStream,
@@ -1236,6 +1242,26 @@ def test_the_stream_that_printed_last_ends_the_report() -> None:
     assert reports[1].endswith("error: link failed")
 
 
+@pytest.mark.parametrize("stderr_last", [False, True], ids=["stdout-last", "stderr-last"])
+def test_large_streams_report_only_the_latest_printing_stream(*, stderr_last: bool) -> None:
+    """Combining the streams must not exceed the redactor's budget; the last stream stays intact."""
+    reports: list[str] = []
+    stdout, stderr = ShellOutputBuffer(), ShellOutputBuffer()
+    stdout_text, stderr_text = "progress\n" * 4_500 + "ready", "warning\n" * 4_400 + "warning"
+    writes = [(stdout, stdout_text), (stderr, stderr_text)]
+    with patch("mindroom.shell.output._PROGRESS_INTERVAL_SECONDS", 0):
+        progress = ShellOutputProgress(reports.append, stdout, stderr)
+        for buffer, text in writes if stderr_last else reversed(writes):
+            buffer.append(text)
+        progress.poll()
+
+    assert not stdout.capped
+    assert not stderr.capped
+    assert reports == [f"Stderr:\n{stderr_text}" if stderr_last else stdout_text]
+    assert len(reports[0]) <= _MAX_PROGRESS_REPORT_CHARS
+    assert _MAX_PROGRESS_REPORT_CHARS == REDACTION_MAX_TEXT_INPUT_CHARS
+
+
 def test_a_quiet_commands_unchanged_output_is_not_read_again() -> None:
     """A command that prints nothing new, such as a dev server waiting for requests, costs its progress checks nothing."""
     reports: list[str] = []
@@ -1871,6 +1897,19 @@ def test_progress_lines_handles_plain_and_carriage_return_output() -> None:
     redrawn.append("step 1\rstep 2\n10%\r50%\r100%\r\ndone\r\r\n")
     assert _progress_lines(plain) == "line 1\nline 2"
     assert _progress_lines(redrawn) == "step 2\n100%\ndone"
+
+
+@pytest.mark.parametrize(
+    ("suffix", "expected"),
+    [pytest.param("\nstep 1\rready\n", "ready", id="later-line"), pytest.param("", "", id="no-newline")],
+)
+def test_progress_lines_discards_the_partial_first_line_after_byte_rotation(suffix: str, expected: str) -> None:
+    """The retained first line could be a credential whose label rotated out of the byte buffer."""
+    buffer = ShellOutputBuffer()
+    buffer.append("password=" + "x" * _MAX_OUTPUT_BYTES + suffix)
+    assert buffer.partial_head
+    assert buffer.text().startswith("x")
+    assert _progress_lines(buffer) == expected
 
 
 @pytest.mark.asyncio

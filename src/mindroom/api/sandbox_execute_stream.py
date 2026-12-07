@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 from typing import TYPE_CHECKING, cast
 
 from mindroom.api import sandbox_request_cancellation
@@ -29,16 +30,31 @@ class _LatestProgress:
 
     def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
         self._loop = loop
+        self._lock = threading.Lock()
+        self._pending: str | None = None
+        self._scheduled = False
         self._text: str | None = None
         self.changed = asyncio.Event()
 
     def report(self, text: str) -> None:
-        # Tool threads report too; the stream's state belongs to its loop. The primary masks and cuts what it shows.
-        self._loop.call_soon_threadsafe(self._set, text)
+        # Coalesce reports from tool threads before handing them off to the loop.
+        with self._lock:
+            self._pending = text
+            if self._scheduled:
+                return
+            self._scheduled = True
+        try:
+            self._loop.call_soon_threadsafe(self._flush)
+        except RuntimeError:  # The loop closed before the report could be scheduled.
+            with self._lock:
+                self._pending, self._scheduled = None, False
 
-    def _set(self, text: str) -> None:
-        self._text = text
-        self.changed.set()
+    def _flush(self) -> None:
+        with self._lock:
+            text, self._pending, self._scheduled = self._pending, None, False
+        if text is not None:
+            self._text = text
+            self.changed.set()
 
     def take(self) -> str | None:
         text, self._text = self._text, None

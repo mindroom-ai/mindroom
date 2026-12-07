@@ -90,6 +90,8 @@ _YAML_LINE_BREAK_PATTERN = re.compile(rf"[{_YAML_LINE_BREAKS}]")
 # Match only at line starts, keeping the indentation while skipping blank lines and comment lines.
 _YAML_CONTENT_LINE = re.compile(rf"(?<=[{_YAML_LINE_BREAKS}])[ \t]*+[^ \t#{_YAML_LINE_BREAKS}]")
 _YAML_SIBLING_KEY = re.compile(rf"[A-Za-z0-9_.-]++:(?=[ \t{_YAML_LINE_BREAKS}]|\Z)")
+_YAML_DOCUMENT_MARKER = re.compile(rf"(?:---|\.\.\.)(?=[ \t{_YAML_LINE_BREAKS}]|\Z)")
+_MARKDOWN_CLOSING_FENCE = re.compile(rf"(?:`{{3,}}+|~{{3,}}+)[ \t]*+(?=[{_YAML_LINE_BREAKS}]|\Z)")
 # A quoted value runs to its closing quote on its line; a backslash escapes the next character, a line break included.
 _QUOTED_VALUE_PATTERNS = {
     quote: re.compile(rf"{quote}(?P<body>(?:[^{quote}\\\r\n]|\\(?:\r\n|[\s\S]))*+)(?P<close>{quote})?")
@@ -449,11 +451,26 @@ def _forward_match_start(pattern: re.Pattern[str], value: str) -> Callable[[int]
     return lookup
 
 
-def _is_block_key_line(value: str, key_start: int) -> bool:
-    """Only indentation can precede the key on this line."""
-    while key_start and value[key_start - 1] in " \t":
-        key_start -= 1
-    return key_start == 0 or value[key_start - 1] in _YAML_LINE_BREAKS
+def _block_key_indent(value: str, key_start: int) -> int | None:
+    """Return the indentation of a key preceded only by whitespace on its line, or None."""
+    start = key_start
+    while start and value[start - 1] in " \t":
+        start -= 1
+    if start and value[start - 1] not in _YAML_LINE_BREAKS:
+        return None
+    return key_start - start
+
+
+def _is_yaml_block_boundary(value: str, start: int, key_indent: int) -> bool:
+    """Tell whether a content line definitely ends a value under a key at this indentation."""
+    content_start = start
+    while content_start < len(value) and value[content_start] in " \t":
+        content_start += 1
+    return content_start - start <= key_indent and bool(
+        _YAML_SIBLING_KEY.match(value, content_start)
+        or _YAML_DOCUMENT_MARKER.match(value, content_start)
+        or _MARKDOWN_CLOSING_FENCE.match(value, content_start),
+    )
 
 
 def _yaml_scalar_start(
@@ -462,7 +479,7 @@ def _yaml_scalar_start(
     key_start: int,
     *,
     next_ws: Callable[[int], int],
-    continues: Callable[[int], bool],
+    continues: Callable[[int, int], bool],
 ) -> int | None:
     """Skip YAML node properties, or return None if the value may not be a single inline scalar."""
     pos = start
@@ -475,7 +492,11 @@ def _yaml_scalar_start(
         while pos < len(value) and value[pos] in " \t":
             pos += 1
         if pos < len(value) and value[pos] in _YAML_LINE_BREAKS:
-            if "&" in markers or not _is_block_key_line(value, key_start) or continues(pos):
+            if (
+                "&" in markers
+                or (key_indent := _block_key_indent(value, key_start)) is None
+                or continues(pos, key_indent)
+            ):
                 return None
             return start  # A tag-like password can be redacted on its own.
         if pos == end:
@@ -570,9 +591,9 @@ def _redact_secret_assignments(value: str, *, document: bool) -> tuple[str, bool
     next_ws = _forward_match_start(_WHITESPACE_PATTERN, value)
     next_yaml_content_line = _forward_match_start(_YAML_CONTENT_LINE, value)
 
-    def yaml_continues(line_break: int) -> bool:
+    def yaml_continues(line_break: int, key_indent: int) -> bool:
         start = next_yaml_content_line(line_break + 1)
-        return start < len(value) and _YAML_SIBLING_KEY.match(value, start) is None
+        return start < len(value) and not _is_yaml_block_boundary(value, start, key_indent)
 
     def unquoted_value_end(value_start: int) -> int:
         return min(literal_terminator(value_start), next_assignment(value_start))
