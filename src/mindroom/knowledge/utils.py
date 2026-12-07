@@ -53,7 +53,6 @@ __all__ = [
     "configured_reranker",
     "format_knowledge_availability_notice",
     "knowledge_runtime_identity",
-    "resolve_agent_knowledge_access",
     "resolve_agent_knowledge_access_async",
     "resolve_knowledge_base_access_async",
     "semantic_agent_knowledge_base_ids",
@@ -296,7 +295,7 @@ def _agent_knowledge_base_ids(
     return (*base_ids, file_memory_base_id) if file_memory_base_id is not None else base_ids
 
 
-def resolve_agent_knowledge_access(
+def _resolve_agent_knowledge_access(
     agent_name: str,
     config: Config,
     runtime_paths: RuntimePaths,

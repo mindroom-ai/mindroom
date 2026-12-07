@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from mindroom import headless, logging_config, plugin_worker_services
+from mindroom.ai import ai_response
 from mindroom.constants import resolve_runtime_paths
 from mindroom.headless import HeadlessConfigError, run_turn, run_workflow, validate_config
 from mindroom.hooks.decorators import hook
@@ -249,7 +250,6 @@ async def test_headless_subagent_custom_events_require_child_tool_call(
     """A direct child inherits the turn's attribution and tool filter, but not its emission scope."""
     provider = ScriptedProvider([[("run_subagent", {"agent_name": "coder", "task": "Greet"})], [("greet", {})]])
     provider.install(monkeypatch)
-    ai_response = headless.ai_response
 
     async def filtered_response(
         turn: ResponseTurnContext,

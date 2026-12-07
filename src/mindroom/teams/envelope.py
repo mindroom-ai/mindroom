@@ -147,7 +147,7 @@ type TeamStreamChunk = str | StructuredStreamChunk | FailedReply
 
 
 @dataclass(frozen=True)
-class PreparedTeamExecution:
+class _PreparedTeamExecution:
     """One team turn's prepared input: the turn around its prompt, the history it replays, and its run metadata."""
 
     turn: TurnMessages
@@ -172,7 +172,7 @@ class PreparedTeamExecution:
 
 
 @with_ai_policy_scope(lambda *, config, built, **_: built.ai_policy_scope(config))
-async def prepare_materialized_team_execution(
+async def _prepare_materialized_team_execution(
     ctx: ResponseTurnContext,
     *,
     scope_context: ScopeSessionContext,
@@ -190,7 +190,7 @@ async def prepare_materialized_team_execution(
     compaction_lifecycle: CompactionLifecycle | None = None,
     thread_history_render_limits: ThreadHistoryRenderLimits | None = None,
     pipeline_timing: DispatchPipelineTiming | None = None,
-) -> PreparedTeamExecution:
+) -> _PreparedTeamExecution:
     """Prepare one built team's turn: its prompt and unseen context, the scope's history, and the run metadata."""
     spec = built.spec
     leader = spec.leader
@@ -246,7 +246,7 @@ async def prepare_materialized_team_execution(
         extra_metadata=deep_merge_metadata(without_run_usage(ctx.matrix_run_metadata), run_extra_content),
         owner_run=ctx.owner_run,
     )
-    return PreparedTeamExecution(
+    return _PreparedTeamExecution(
         turn=prepared_execution.turn,
         history=tuple(history),
         summary=summary,
@@ -264,7 +264,7 @@ async def prepare_materialized_team_execution(
 
 def _leader_run(
     built: BuiltTeam,
-    prepared: PreparedTeamExecution,
+    prepared: _PreparedTeamExecution,
     *,
     config: Config,
     runtime_paths: RuntimePaths,
@@ -424,7 +424,7 @@ async def detached_team_events(
             session_id=session_id,
         )
         ctx = replace(ctx, transient_enrichment_items=append_knowledge_availability_enrichment((), unavailable_bases))
-        prepared = await prepare_materialized_team_execution(
+        prepared = await _prepare_materialized_team_execution(
             ctx,
             scope_context=scope_context,
             built=built,
@@ -675,7 +675,7 @@ class _TeamTurn:
             owner_enrichment=render_system_enrichment_block(owner_effects.enrichment),
             owner_tool_offers=owner_effects.owner_tool_offers,
         )
-        prepared = await prepare_materialized_team_execution(
+        prepared = await _prepare_materialized_team_execution(
             replace(
                 self.ctx,
                 prompt_meta=EMPTY_META if run.record.prompt_folded else self.ctx.prompt_meta,
@@ -1164,12 +1164,10 @@ async def _team_response_stream(
 
 
 __all__ = [
-    "PreparedTeamExecution",
     "TeamStreamChunk",
     "TeamTurnSpec",
     "detached_team_cost_usd",
     "detached_team_events",
     "detached_team_token_counts",
-    "prepare_materialized_team_execution",
     "team_response_stream",
 ]

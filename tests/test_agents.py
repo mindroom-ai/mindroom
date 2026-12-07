@@ -47,7 +47,7 @@ from mindroom.entity_rooms import get_rooms_for_entity
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.types import EVENT_TOOL_BEFORE_CALL
 from mindroom.knowledge.search import AgentKnowledge, KnowledgeSource, KnowledgeSourceDescription
-from mindroom.knowledge.utils import resolve_agent_knowledge_access
+from mindroom.knowledge.utils import _resolve_agent_knowledge_access
 from mindroom.llm.messages import system_text
 from mindroom.matrix.state import MatrixState
 from mindroom.memory.functions import build_memory_prompt_parts
@@ -4866,7 +4866,7 @@ def test_agent_knowledge_search_tool_description_lists_configured_sources_by_cap
         },
     )
 
-    knowledge = resolve_agent_knowledge_access("general", config, runtime_paths).knowledge
+    knowledge = _resolve_agent_knowledge_access("general", config, runtime_paths).knowledge
     assert knowledge is not None
     agent = _create_agent_for_test("general", config, knowledge=knowledge)
 
@@ -4908,7 +4908,7 @@ def test_memory_only_agent_gets_semantic_knowledge_search_description(
 
     monkeypatch.setattr("mindroom.knowledge.utils.get_published_index", _get_published_index)
 
-    knowledge = resolve_agent_knowledge_access("general", config, runtime_paths).knowledge
+    knowledge = _resolve_agent_knowledge_access("general", config, runtime_paths).knowledge
     assert knowledge is not None
     agent = _create_agent_for_test("general", config, knowledge=knowledge)
     assert "search_knowledge_base" in _offered(agent)
@@ -4984,7 +4984,7 @@ def test_agent_knowledge_search_tool_description_preserves_colon_space_source_id
         },
     )
 
-    knowledge = resolve_agent_knowledge_access("general", config, runtime_paths).knowledge
+    knowledge = _resolve_agent_knowledge_access("general", config, runtime_paths).knowledge
     assert knowledge is not None
     agent = _create_agent_for_test("general", config, knowledge=knowledge)
     assert "search_knowledge_base" in _offered(agent)

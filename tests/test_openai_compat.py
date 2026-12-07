@@ -107,7 +107,7 @@ from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.response_turn import CompletedAttempt, detached_turn_context
 from mindroom.routing_judgment import ResponderSelection
 from mindroom.teams import envelope as team_envelope
-from mindroom.teams.envelope import PreparedTeamExecution
+from mindroom.teams.envelope import _PreparedTeamExecution
 from mindroom.teams.runtime import MemberEvent, run_team
 from mindroom.teams.spec import TeamMode, TeamSpec
 from mindroom.tool_system.authoring import Toolkit
@@ -205,8 +205,8 @@ def _prepared_team_execution_context(
     messages: list[Message] | None = None,
     history: Sequence[Message] = (),
     prepared_context_tokens: int | None = None,
-) -> PreparedTeamExecution:
-    """Return a prepared team turn as ``prepare_materialized_team_execution`` builds one: its turn, replayed history, and run metadata."""
+) -> _PreparedTeamExecution:
+    """Return a prepared team turn as ``_prepare_materialized_team_execution`` builds one: its turn, replayed history, and run metadata."""
     turn_messages = list(messages or [Message(role="user", content=final_prompt)])
     turn = TurnMessages(prompt=turn_messages[-1], context=tuple(turn_messages[:-1]))
     prepared_history = PreparedHistoryState(
@@ -215,7 +215,7 @@ def _prepared_team_execution_context(
         prepared_context_tokens=prepared_context_tokens,
         native_history=None,
     )
-    return PreparedTeamExecution(
+    return _PreparedTeamExecution(
         turn=turn,
         history=tuple(history),
         summary=None,
@@ -3607,7 +3607,7 @@ def _post_team_completion_capturing_run_user(
     with (
         patch("mindroom.teams.envelope._build_detached_team", return_value=built),
         patch(
-            "mindroom.teams.envelope.prepare_materialized_team_execution",
+            "mindroom.teams.envelope._prepare_materialized_team_execution",
             new=AsyncMock(return_value=_PREPARED_TEAM_TURN),
         ),
         _recorded_team_runs() as runs,
@@ -3708,7 +3708,7 @@ def test_team_run_records_helper_usage_in_its_conversation(team_app_client: Test
     with (
         patch("mindroom.teams.envelope._build_detached_team", return_value=_scripted_team()),
         patch(
-            "mindroom.teams.envelope.prepare_materialized_team_execution",
+            "mindroom.teams.envelope._prepare_materialized_team_execution",
             new=AsyncMock(return_value=_PREPARED_TEAM_TURN),
         ),
         patch("mindroom.teams.leader.run_team", new=run),
@@ -3865,7 +3865,7 @@ class TestTeamCompletion:
         with (
             patch("mindroom.teams.envelope._build_detached_team", return_value=built),
             patch(
-                "mindroom.teams.envelope.prepare_materialized_team_execution",
+                "mindroom.teams.envelope._prepare_materialized_team_execution",
                 new=AsyncMock(return_value=_prepared_team_execution_context(final_prompt="Build it")),
             ) as mock_prepare,
         ):
@@ -3925,7 +3925,7 @@ class TestTeamCompletion:
         with (
             patch("mindroom.teams.envelope._build_detached_team", return_value=team),
             patch(
-                "mindroom.teams.envelope.prepare_materialized_team_execution",
+                "mindroom.teams.envelope._prepare_materialized_team_execution",
                 new_callable=AsyncMock,
             ) as mock_prepare,
             _recorded_team_runs() as runs,
@@ -3982,7 +3982,7 @@ class TestTeamCompletion:
         with (
             patch("mindroom.teams.envelope._build_detached_team", return_value=team),
             patch(
-                "mindroom.teams.envelope.prepare_materialized_team_execution",
+                "mindroom.teams.envelope._prepare_materialized_team_execution",
                 new=AsyncMock(return_value=_PREPARED_TEAM_TURN),
             ),
         ):
@@ -4024,7 +4024,7 @@ class TestTeamCompletion:
         with (
             patch("mindroom.teams.envelope._build_detached_team", return_value=team),
             patch(
-                "mindroom.teams.envelope.prepare_materialized_team_execution",
+                "mindroom.teams.envelope._prepare_materialized_team_execution",
                 new=AsyncMock(return_value=_PREPARED_TEAM_TURN),
             ),
         ):
@@ -4055,7 +4055,7 @@ class TestTeamCompletion:
         with (
             patch("mindroom.teams.envelope._build_detached_team", return_value=team),
             patch(
-                "mindroom.teams.envelope.prepare_materialized_team_execution",
+                "mindroom.teams.envelope._prepare_materialized_team_execution",
                 new_callable=AsyncMock,
             ) as mock_prepare,
         ):
@@ -4120,7 +4120,7 @@ class TestTeamCompletion:
             patch("mindroom.teams.envelope.resolve_exact_team_members", side_effect=fake_materialize),
             patch("mindroom.teams.envelope.build_team_spec", return_value=built),
             patch(
-                "mindroom.teams.envelope.prepare_materialized_team_execution",
+                "mindroom.teams.envelope._prepare_materialized_team_execution",
                 new_callable=AsyncMock,
             ) as mock_prepare,
         ):
@@ -4164,7 +4164,7 @@ class TestTeamCompletion:
         request_log_contexts: list[dict[str, object]] = []
         run_metadata: list[dict[str, Any] | None] = []
 
-        async def mock_prepare_team_execution(ctx: ResponseTurnContext, **_kwargs: object) -> PreparedTeamExecution:
+        async def mock_prepare_team_execution(ctx: ResponseTurnContext, **_kwargs: object) -> _PreparedTeamExecution:
             assert ctx.requester_id is None
             prepared_correlation_ids.append(ctx.correlation_id)
             return _prepared_team_execution_context(
@@ -4201,7 +4201,7 @@ class TestTeamCompletion:
         with (
             patch("mindroom.teams.envelope._build_detached_team", return_value=_scripted_team()),
             patch(
-                "mindroom.teams.envelope.prepare_materialized_team_execution",
+                "mindroom.teams.envelope._prepare_materialized_team_execution",
                 new=AsyncMock(side_effect=mock_prepare_team_execution),
             ),
             patch("mindroom.teams.leader.run_team", new=run),
@@ -4249,7 +4249,7 @@ class TestTeamCompletion:
         with (
             patch("mindroom.teams.envelope._build_detached_team", return_value=team),
             patch(
-                "mindroom.teams.envelope.prepare_materialized_team_execution",
+                "mindroom.teams.envelope._prepare_materialized_team_execution",
                 new_callable=AsyncMock,
             ) as mock_prepare,
             _recorded_team_runs() as runs,
@@ -4365,7 +4365,7 @@ class TestTeamCompletion:
         with (
             patch("mindroom.teams.envelope._build_detached_team", return_value=_scripted_team()),
             patch(
-                "mindroom.teams.envelope.prepare_materialized_team_execution",
+                "mindroom.teams.envelope._prepare_materialized_team_execution",
                 new=AsyncMock(return_value=_PREPARED_TEAM_TURN),
             ),
             patch("mindroom.teams.leader.run_team", new=run),
@@ -4740,7 +4740,7 @@ class TestTeamCompletion:
         with (
             patch("mindroom.teams.envelope._build_detached_team", return_value=team),
             patch(
-                "mindroom.teams.envelope.prepare_materialized_team_execution",
+                "mindroom.teams.envelope._prepare_materialized_team_execution",
                 new_callable=AsyncMock,
             ) as mock_prepare,
             _recorded_team_runs() as runs,
