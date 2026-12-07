@@ -33,7 +33,7 @@ from mindroom.llm.provider import (
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.providers.assistant_turn import ThinkTagSplitter
 from mindroom.providers.errors import GEMINI_FILTERED_FINISH_REASONS, MALFORMED_FUNCTION_CALL_FINISH_REASON
-from mindroom.providers.names import is_openrouter_gemini_model
+from mindroom.providers.names import is_openrouter_anthropic_model, is_openrouter_gemini_model
 from mindroom.providers.openai.media import chat_audio_part, chat_file_part, chat_image_part, chat_video_part
 from mindroom.providers.openai.schema import strict_response_schema
 from mindroom.providers.openai.tool_ids import chat_call_id, reformat_tool_call_ids
@@ -214,17 +214,22 @@ def _wrap_gemini_tool_result(result: ToolResultView) -> str | list[Any]:
     return [first, *other_parts]
 
 
-def wraps_openrouter_gemini_tool_results(wire: ChatWire, params: Mapping[str, Any], model_id: str) -> bool:
-    """Return whether OpenRouter routes this request's requested ``model`` through its Gemini converter.
+def _requested_openrouter_model(wire: ChatWire, params: Mapping[str, Any], model_id: str) -> str:
+    """Return the model this Chat request names on OpenRouter, or an empty string for none.
 
     The requested model is the one the SDK sends (``sdk_request_body``): an authored ``extra_body`` ``model``, even
     a null or empty one, then a ``request_params`` one, then ``model_id``. Server-selected fallback entries in
     OpenRouter's ``models`` list are not inspected.
     """
     if wire.route != "openrouter":
-        return False
+        return ""
     effective_model = merge_body_layers(params, params.get("extra_body")).get("model", model_id)
-    return isinstance(effective_model, str) and is_openrouter_gemini_model(effective_model)
+    return effective_model if isinstance(effective_model, str) else ""
+
+
+def wraps_openrouter_gemini_tool_results(wire: ChatWire, params: Mapping[str, Any], model_id: str) -> bool:
+    """Return whether OpenRouter routes the requested ``model`` through its Gemini converter."""
+    return is_openrouter_gemini_model(_requested_openrouter_model(wire, params, model_id))
 
 
 def _message_content(message: Message, *, wrap_gemini_tool_results: bool = False) -> str | list[Any] | None:
@@ -329,6 +334,7 @@ def _chat_messages(
     provider: str,
     *,
     wrap_gemini_tool_results: bool = False,
+    keep_meter_separate: bool = False,
     fallback_model: str | None = None,
 ) -> list[dict[str, Any]]:
     """Return the request's messages: the system prompt joined, in the wire's ``system_role``, and foreign ids fitted."""
@@ -338,7 +344,7 @@ def _chat_messages(
         if (
             sent
             and sent[-1]["role"] == "tool"
-            and not wrap_gemini_tool_results
+            and not (wrap_gemini_tool_results or keep_meter_separate)
             and not (message.images or message.audio or message.videos or message.files)
             and is_context_gauge_message(message)
         ):
@@ -573,14 +579,20 @@ def chat_request_kwargs(
     if output_tool:
         params["tool_choice"] = {"type": "function", "function": {"name": STRUCTURED_OUTPUT_TOOL}}
     _add_route_params(params, model_id=model_id, settings=settings, wire=wire, tool_choice=tool_choice)
-    wrap_gemini_tool_results = wraps_openrouter_gemini_tool_results(wire, params, model_id)
+    openrouter_model = _requested_openrouter_model(wire, params, model_id)
+    # Claude already groups the tool result and notice upstream. Keep the volatile notice outside the tool's
+    # breakpoint even with caching off or an override: the cache ladder keys off the configured model ID.
+    keep_meter_separate = wire.route == "openrouter" and (
+        is_openrouter_anthropic_model(model_id) or is_openrouter_anthropic_model(openrouter_model)
+    )
     params = {
         "model": model_id,
         "messages": _chat_messages(
             messages,
             wire,
             provider,
-            wrap_gemini_tool_results=wrap_gemini_tool_results,
+            wrap_gemini_tool_results=is_openrouter_gemini_model(openrouter_model),
+            keep_meter_separate=keep_meter_separate,
             fallback_model=fallback_model,
         ),
         **disable_tool_selection(params, tool_choice),

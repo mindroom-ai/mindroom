@@ -4,6 +4,7 @@ __all__ = [
     "PROVIDER_ROUTES",
     "ROUTE_PROVIDERS",
     "display_provider_name",
+    "is_openrouter_anthropic_model",
     "is_openrouter_gemini_model",
     "normalized_provider_name",
     "provider_route",
@@ -58,6 +59,11 @@ def display_provider_name(provider: str | None) -> str | None:
     """Return a provider's display name, preserving the spelling of unknown providers."""
     stripped = (provider or "").strip()
     return ROUTE_PROVIDERS.get(provider_route(stripped), stripped) if stripped else None
+
+
+def is_openrouter_anthropic_model(model: str) -> bool:
+    """Return whether the model ID names an Anthropic route on OpenRouter."""
+    return model.startswith(("anthropic/", "~anthropic/"))
 
 
 def is_openrouter_gemini_model(model: str) -> bool:
