@@ -7,6 +7,7 @@ import base64
 import contextvars
 import fcntl
 import gc
+import hashlib
 import json
 import os
 import signal
@@ -58,6 +59,7 @@ from mindroom.config.agent import AgentConfig, AgentPrivateConfig, AgentPrivateK
 from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.knowledge import KnowledgeBaseConfig, KnowledgeGitConfig
 from mindroom.config.main import Config
+from mindroom.config.memory import MemoryConfig, MemorySearchConfig
 from mindroom.config.resolution import memory_search
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import (
@@ -116,7 +118,7 @@ from mindroom.knowledge.index_metadata import (
 )
 from mindroom.knowledge.index_reader import PublishedIndexReader
 from mindroom.knowledge.indexing_config import IndexingSettings, indexing_settings_key, knowledge_git_dir
-from mindroom.knowledge.legacy_chroma_storage import chroma_era_shared_base_ids
+from mindroom.knowledge.legacy_chroma_storage import chroma_era_refreshes
 from mindroom.knowledge.manager import KnowledgeManager
 from mindroom.knowledge.readers import ensure_reader_available
 from mindroom.knowledge.redaction import credential_free_url_identity, redact_credentials_in_text
@@ -152,10 +154,14 @@ from mindroom.knowledge.watch import KnowledgeSourceWatcher, _shared_poll_target
 from mindroom.logging_config import subprocess_logging_env
 from mindroom.memory_scope_ids import agent_scope_user_id
 from mindroom.orchestrator import _MultiAgentOrchestrator
-from mindroom.runtime_resolution import resolve_agent_runtime
+from mindroom.runtime_resolution import resolve_agent_runtime, resolve_agent_storage
 from mindroom.tool_system.context_scope import detached_requester_context
 from mindroom.tool_system.runtime_context import DetachedRequesterContext
-from mindroom.tool_system.worker_routing import ToolExecutionIdentity, agent_workspace_root_path
+from mindroom.tool_system.worker_routing import (
+    ToolExecutionIdentity,
+    agent_workspace_root_path,
+    build_requester_execution_identity,
+)
 from tests.agent_tool_helpers import call_entrypoint
 from tests.api.conftest import publish_api_config
 from tests.authorization_helpers import isolated_membership_index
@@ -351,6 +357,7 @@ class _RecordingScheduler(KnowledgeRefreshScheduler):
         execution_identity: ToolExecutionIdentity | None,
         force_reindex: bool = False,
         waiter: asyncio.Future[KnowledgeRefreshResult] | None = None,
+        policy_agent: str | None = None,
     ) -> None:
         assert not force_reindex
         assert waiter is None
@@ -359,6 +366,7 @@ class _RecordingScheduler(KnowledgeRefreshScheduler):
             config=config,
             runtime_paths=runtime_paths,
             execution_identity=execution_identity,
+            policy_agent=policy_agent,
         )
 
 
@@ -1728,13 +1736,15 @@ def test_chroma_era_shared_bases_convert_smallest_first(tmp_path: Path) -> None:
             ),
         )
 
-    assert chroma_era_shared_base_ids(config, runtime_paths) == ["small", "big"]
+    assert [refresh.target.base_id for refresh in chroma_era_refreshes(config, runtime_paths)] == ["small", "big"]
 
 
+@pytest.mark.parametrize("stop_while_refreshing", [False, True])
 @pytest.mark.asyncio
 async def test_source_watcher_sync_converts_chroma_era_bases_once(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    stop_while_refreshing: bool,
 ) -> None:
     """Watcher sync schedules one refresh for a base Chroma published, so its conversion starts at boot; an owned base gets none."""
     config = _config(
@@ -1758,25 +1768,259 @@ async def test_source_watcher_sync_converts_chroma_era_bases_once(
         )
     refreshed: list[str] = []
     release = asyncio.Event()
+    cancelled = asyncio.Event()
 
     async def _fake_refresh(base_id: str, **_kwargs: object) -> None:
         refreshed.append(base_id)
-        await release.wait()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
 
     monkeypatch.setattr("mindroom.knowledge.refresh_runner.refresh_knowledge_binding_in_subprocess", _fake_refresh)
     scheduler = KnowledgeRefreshScheduler()
     source_watcher = KnowledgeSourceWatcher(scheduler, runtime_paths)
 
-    await source_watcher.sync(config)
+    await source_watcher.schedule_chroma_migrations(config)
     await _wait_until(lambda: bool(refreshed), "the Chroma-era base was not refreshed")
     # A config reload syncs again while the conversion runs; that must not queue a second conversion.
     await source_watcher.sync(config)
-    release.set()
-    await _wait_until(lambda: not scheduler._tasks, "the conversion did not finish")
+    if not stop_while_refreshing:
+        release.set()
+        await _wait_until(lambda: not scheduler._tasks, "the conversion did not finish")
     await source_watcher.stop()
     await scheduler.shutdown()
 
     assert refreshed == ["legacy"]
+    assert not scheduler._tasks
+    assert cancelled.is_set() == stop_while_refreshing
+
+
+@pytest.mark.asyncio
+async def test_startup_rebuilds_released_private_chroma_storage(tmp_path: Path) -> None:
+    """Ignore linked old indexes, rebuild from source only, and never enqueue again after publication."""
+    paths = test_runtime_paths(tmp_path)
+    config = bind_runtime_paths(
+        Config(
+            agents={
+                "agent_a": AgentConfig(
+                    display_name="Agent A",
+                    private=AgentPrivateConfig(per="user", knowledge=AgentPrivateKnowledgeConfig(path="knowledge")),
+                ),
+            },
+        ),
+        paths,
+    )
+    base = config.resolve_agent("agent_a").policy.private_knowledge_base_id
+    assert base is not None
+    identity = build_requester_execution_identity(
+        agent_name="agent_a",
+        runtime_paths=paths,
+        requester_id="@owner:localhost",
+    )
+    key = resolve_published_index_key(
+        base,
+        config=config,
+        runtime_paths=paths,
+        execution_identity=identity,
+        create=True,
+    )
+    source = Path(key.knowledge_path)
+    source.mkdir(parents=True, exist_ok=True)
+    (source / "note.md").write_text("Rebuild this workspace document", encoding="utf-8")
+    state_root = resolve_agent_storage("agent_a", config, paths, identity).state_root
+    digest = hashlib.sha256(f"{base}:{source}".encode()).hexdigest()[:8]
+    released = state_root / "knowledge_db" / f"__agent_private___agent_a_{digest}"
+    released.parent.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "chroma.sqlite3").write_bytes(b"not trusted data")
+    released.symlink_to(outside, target_is_directory=True)
+    assert not chroma_era_refreshes(config, paths)
+    released.unlink()
+    released.mkdir()
+    (released / "chroma.sqlite3").symlink_to(outside / "chroma.sqlite3")
+    assert not chroma_era_refreshes(config, paths)
+    (released / "chroma.sqlite3").unlink()
+    (released / "chroma.sqlite3").mkdir()
+    (released / "indexing_settings.json").write_bytes(b"intentionally not JSON")
+
+    scheduler = KnowledgeRefreshScheduler()
+    watcher = KnowledgeSourceWatcher(scheduler, paths)
+    try:
+        await watcher.schedule_chroma_migrations(config)
+        assert scheduler._tasks
+        await _wait_until(lambda: not scheduler._tasks, "The private index refresh did not finish")
+        publication = load_publication(published_index_storage_path(key))
+        assert publication is not None
+        assert publication.settings.vector_store
+        assert publication.indexed_count == 1
+        assert (released / "indexing_settings.json").read_bytes() == b"intentionally not JSON"
+        await watcher.schedule_chroma_migrations(config)
+        assert not scheduler._tasks
+    finally:
+        await watcher.stop()
+        await scheduler.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_chroma_startup_schedules_verified_private_and_file_memory_refreshes(tmp_path: Path) -> None:
+    """Keep the exact config overlay and requester for every publication, ignoring unverified private indexes."""
+    paths = test_runtime_paths(tmp_path)
+    config = bind_runtime_paths(
+        Config(
+            agents={
+                "agent_a": AgentConfig(display_name="Agent A"),
+                "agent_b": AgentConfig(
+                    display_name="Agent B",
+                    private=AgentPrivateConfig(per="user", knowledge=AgentPrivateKnowledgeConfig(path="knowledge")),
+                ),
+            },
+            knowledge_bases={"shared": KnowledgeBaseConfig(path=str(tmp_path / "shared"), watch=False)},
+            memory=MemoryConfig(backend="file", search=MemorySearchConfig(mode="semantic")),
+        ),
+        paths,
+    )
+    verified = build_requester_execution_identity(
+        agent_name="agent_b",
+        runtime_paths=paths,
+        requester_id="@verified:localhost",
+    )
+    unverified = build_requester_execution_identity(
+        agent_name="agent_b",
+        runtime_paths=paths,
+        requester_id="@unverified:localhost",
+    )
+    private = config.resolve_agent("agent_b").policy.private_knowledge_base_id
+    assert private is not None
+    resolve_agent_runtime("agent_b", config, paths, verified, create=True)
+    shared_memory = resolve_agent_file_memory_knowledge("agent_a", config, paths, None)
+    private_memory = resolve_agent_file_memory_knowledge("agent_b", config, paths, verified)
+    orphan_memory = resolve_agent_file_memory_knowledge("agent_b", config, paths, unverified)
+    assert shared_memory is not None
+    assert private_memory is not None
+    assert orphan_memory is not None
+    for count, base_id, effective, identity in (
+        (50, "shared", config, None),
+        (10, shared_memory.base_id, shared_memory.config, None),
+        (3, private, config, verified),
+        (5, private_memory.base_id, private_memory.config, verified),
+        (1, private, config, unverified),
+        (1, orphan_memory.base_id, orphan_memory.config, unverified),
+    ):
+        key = resolve_published_index_key(base_id, config=effective, runtime_paths=paths, execution_identity=identity)
+        save_publication(
+            published_index_storage_path(key),
+            new_publication(
+                settings=replace(key.indexing_settings, vector_store=""),
+                collection="legacy",
+                indexed_count=count,
+                source_signature="published",
+                published_revision=None,
+            ),
+        )
+
+    scheduler = _RecordingScheduler()
+    watcher = KnowledgeSourceWatcher(scheduler, paths)
+    await watcher.sync(config)
+    await watcher.stop()
+
+    scheduled = cast("MagicMock", scheduler.schedule_refresh).call_args_list
+    assert [call.args[0] for call in scheduled] == [private, private_memory.base_id, shared_memory.base_id, "shared"]
+    assert [call.kwargs["execution_identity"] for call in scheduled] == [verified, verified, None, None]
+    assert [call.kwargs["policy_agent"] for call in scheduled] == ["agent_b", "agent_b", "agent_a", None]
+    for refresh, memory in zip(scheduled[1:3], (private_memory, shared_memory), strict=True):
+        assert refresh.kwargs["config"].runtime_knowledge_base_overlay(memory.base_id) == (
+            memory.config.runtime_knowledge_base_overlay(memory.base_id)
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reload", ["incoming-denial", "published-denial", "embedder-change", "compatible"])
+async def test_queued_chroma_refresh_rechecks_the_agents_allowlist(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reload: str,
+) -> None:
+    """A non-private agent's queued file-memory conversion can be vetoed even without global AI policy."""
+    paths = test_runtime_paths(tmp_path)
+    agents = ("first", "second")
+    config = bind_runtime_paths(
+        Config(
+            agents={name: AgentConfig(display_name=name, allow_ai_tags=["remote", "local"]) for name in agents},
+            memory=MemoryConfig(backend="file", search=MemorySearchConfig(mode="semantic")),
+        ),
+        paths,
+    )
+    config.memory.embedder.tags = ["remote"]
+    base_ids = []
+    for count, agent in enumerate(agents, start=1):
+        memory = resolve_agent_file_memory_knowledge(agent, config, paths, None)
+        assert memory is not None
+        base_ids.append(memory.base_id)
+        key = resolve_published_index_key(memory.base_id, config=memory.config, runtime_paths=paths)
+        save_publication(
+            published_index_storage_path(key),
+            new_publication(
+                settings=replace(key.indexing_settings, vector_store=""),
+                collection="legacy",
+                indexed_count=count,
+                source_signature="published",
+                published_revision=None,
+            ),
+        )
+    live = incoming = config
+    scheduler = KnowledgeRefreshScheduler(
+        max_concurrent_refreshes=1,
+        config_provider=lambda: live,
+        policy_config_provider=lambda: incoming,
+    )
+    watcher = KnowledgeSourceWatcher(scheduler, paths)
+    first_started, release_first = asyncio.Event(), asyncio.Event()
+    launched: dict[str, Config] = {}
+
+    async def refresh(base_id: str, *, config: Config, **_kwargs: object) -> None:
+        launched[base_id] = config
+        if base_id == base_ids[0]:
+            first_started.set()
+            await release_first.wait()
+
+    monkeypatch.setattr(knowledge_refresh_runner, "refresh_knowledge_binding_in_subprocess", refresh)
+    try:
+        await watcher.schedule_chroma_migrations(config)
+        await asyncio.wait_for(first_started.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
+        assert list(launched) == base_ids[:1]
+        incoming = config.model_copy(deep=True)
+        if reload.endswith("denial"):
+            incoming.agents["second"].allow_ai_tags = ["local"]
+        elif reload == "embedder-change":
+            incoming.memory.embedder.config.model = "text-embedding-3-large"
+        else:
+            incoming.agents["second"].display_name = "Reloaded agent"
+        if reload != "incoming-denial":
+            live = incoming
+
+        with capture_logs() as logs:
+            release_first.set()
+            await _wait_until(lambda: not scheduler._tasks, "The queued refresh did not settle")
+
+        if reload == "compatible":
+            assert list(launched) == base_ids
+            dispatched = launched[base_ids[1]]
+            assert dispatched.agents["second"].display_name == "Reloaded agent"
+            assert dispatched.runtime_knowledge_base_overlay(base_ids[1]) is not None
+            return
+        assert list(launched) == base_ids[:1]
+        assert any(
+            entry["event"] == "Background knowledge refresh failed"
+            and entry["base_id"] == base_ids[1]
+            and isinstance(entry["exc_info"], AIPolicyError)
+            for entry in logs
+        )
+    finally:
+        await watcher.stop()
+        await scheduler.shutdown()
 
 
 @pytest.mark.asyncio
@@ -7791,6 +8035,7 @@ def test_private_agent_knowledge_refresh_cooldowns_are_bounded(tmp_path: Path) -
             config=config,
             runtime_paths=runtime_paths,
             execution_identity=identity,
+            policy_agent="helper",
             lookup=get_published_index(
                 base_id,
                 config=config,

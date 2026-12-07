@@ -797,11 +797,11 @@ def test_attachment_cleanup_does_not_retry_unadoptable_legacy_record(tmp_path: P
     else:
         source.write_bytes(b"edited")
 
-    with patch("mindroom.attachments.storage.logger.warning") as mock_warning:
+    with structlog.testing.capture_logs() as logs:
         attachments_module._cleanup_attachment_storage(storage)
         attachments_module._cleanup_attachment_storage(storage)
 
-    assert [call.args[0] for call in mock_warning.call_args_list] == [
+    assert [entry["event"] for entry in logs if entry["log_level"] == "warning"] == [
         "Legacy attachment cannot be adopted into retained media",
     ]
     assert not record_path.exists()
@@ -833,6 +833,65 @@ def test_load_attachment_keeps_legacy_record_after_retained_media_write_failure(
     record = load_attachment(storage, "att_legacy")
     assert record is not None
     assert record.local_path.read_bytes() == b"notes"
+
+
+def _move_registered_attachment(tmp_path: Path) -> tuple[Path, AttachmentRecord]:
+    original_root = tmp_path / "original"
+    source = tmp_path / "notes.txt"
+    source.write_bytes(b"registered contents")
+    record = register_local_attachment(
+        original_root,
+        source,
+        kind="file",
+        attachment_id="att_moved",
+        mime_type="text/plain",
+    )
+    assert record is not None
+    restored_root = original_root.rename(tmp_path / "restored")
+    assert not original_root.exists()
+    return restored_root, record
+
+
+@pytest.mark.parametrize("change", ["wrong_digest", "linked_file", "linked_directory"])
+def test_load_attachment_does_not_relocate_unverified_media(tmp_path: Path, change: str) -> None:
+    """The filename at the new root does not authorize changed bytes or a symlink, even to matching bytes."""
+    storage, record = _move_registered_attachment(tmp_path)
+    media = storage / "incoming_media"
+    candidate = media / record.local_path.name
+    if change == "wrong_digest":
+        candidate.write_bytes(b"different contents")
+    elif change == "linked_file":
+        target = candidate.rename(tmp_path / "linked.txt")
+        candidate.symlink_to(target)
+    else:
+        target = media.rename(tmp_path / "linked_media")
+        media.symlink_to(target, target_is_directory=True)
+
+    assert load_attachment(storage, record.attachment_id) is None
+    assert not (storage / "attachments" / f"{record.attachment_id}.json").exists()
+    assert candidate.read_bytes() == (b"different contents" if change == "wrong_digest" else b"registered contents")
+
+
+def test_load_attachment_keeps_moved_record_when_persisting_its_relocation_fails(tmp_path: Path) -> None:
+    """A failed metadata write after verifying the retained bytes must not trigger legacy deletion."""
+    storage, record = _move_registered_attachment(tmp_path)
+    metadata = storage / "attachments" / f"{record.attachment_id}.json"
+    unchanged = metadata.read_bytes()
+    relocated = storage / "incoming_media" / record.local_path.name
+
+    with patch.object(attachments_module, "_persist_attachment_record", return_value=False) as persist:
+        assert load_attachment(storage, record.attachment_id) is None
+    persist.assert_called_once_with(
+        storage,
+        record.attachment_id,
+        {**record.to_payload(), "local_path": str(relocated)},
+    )
+    assert metadata.read_bytes() == unchanged
+
+    loaded = load_attachment(storage, record.attachment_id)
+    assert loaded is not None
+    assert loaded.local_path == relocated
+    assert relocated.read_bytes() == b"registered contents"
 
 
 def test_attachment_records_to_media_includes_images(tmp_path: Path) -> None:

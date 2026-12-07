@@ -417,6 +417,7 @@ print(json.dumps({"exports": module.__all__, "loaded": loaded}))
         "exports": [
             "open_worker_state_root",
             "read_worker_identity",
+            "read_worker_identity_record",
             "remove_directory_tree_at",
             "require_worker_identity",
             "worker_state_directories",

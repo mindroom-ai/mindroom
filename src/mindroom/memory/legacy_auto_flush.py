@@ -131,7 +131,6 @@ def _migration_scopes(
             if scope.key not in configured:
                 configured[scope.key] = scope
             elif (previous := configured[scope.key]) is not None and previous != scope:
-                logger.warning("Memory auto-flush migration found an ambiguous scope", scope=scope.key)
                 configured[scope.key] = None
     return configured
 
@@ -161,12 +160,17 @@ def _migrate_flush_scopes(
     migrated = 0
     for key, entries in legacy.items():
         scope = configured.get(key)
-        # A known but ambiguous scope must not fall back to the removed-agent path.
-        storage = (
-            _flush_migration_storage(key, scope, runtime_paths, config)
-            if (scope is not None or key not in configured) and any(map(_needs_session_log, entries.values()))
-            else None
-        )
+        storage = None
+        if history_count := sum(map(_needs_session_log, entries.values())):
+            # A known but ambiguous scope must not fall back to the removed-agent path.
+            if scope is None and key in configured:
+                logger.warning(
+                    "Memory auto-flush legacy cursors unresolved in a shared workspace",
+                    scope=key,
+                    unresolved_count=history_count,
+                )
+            else:
+                storage = _flush_migration_storage(key, scope, runtime_paths, config)
         changed = _convert_flush_entries(entries, storage, new_conversation)
         state["scopes"][key].update(changed)
         migrated += len(changed)

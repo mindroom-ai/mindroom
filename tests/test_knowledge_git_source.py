@@ -31,12 +31,14 @@ import mindroom.knowledge.legacy_git_checkout as legacy_git_checkout_module
 import mindroom.knowledge.refresh_locks as knowledge_refresh_locks
 import mindroom.knowledge.refresh_runner as knowledge_refresh_runner
 from mindroom import file_locks
+from mindroom.config.agent import AgentConfig, AgentPrivateConfig, AgentPrivateKnowledgeConfig
 from mindroom.config.knowledge import KnowledgeGitConfig
+from mindroom.config.main import Config
 from mindroom.credentials.manager import get_runtime_shared_credentials_manager
 from mindroom.git_invocation import hardened_git_env
 from mindroom.github_app_auth import GitHubAppTokenProvider
 from mindroom.knowledge.file_listing import knowledge_files_from_relative_paths
-from mindroom.knowledge.git_source import GitKnowledgeSource, GitSyncResult
+from mindroom.knowledge.git_source import GitKnowledgeSource, GitSyncResult, migrate_legacy_knowledge_git_checkouts
 from mindroom.knowledge.index_metadata import publication_path
 from mindroom.knowledge.indexing_config import knowledge_git_dir
 from mindroom.knowledge.manager import KnowledgeManager
@@ -51,7 +53,8 @@ from mindroom.knowledge.registry import (
 )
 from mindroom.knowledge.vector_store import KnowledgeCollection, list_collection_names
 from mindroom.redaction import redact_url_credentials
-from tests.conftest import SETTLE_TIMEOUT_SECONDS, runtime_paths_for
+from mindroom.tool_system.worker_routing import build_requester_execution_identity
+from tests.conftest import SETTLE_TIMEOUT_SECONDS, runtime_paths_for, test_runtime_paths
 from tests.knowledge_test_support import (
     _config,
     patch_vector_store,  # noqa: F401  # requested via pytestmark below
@@ -59,7 +62,6 @@ from tests.knowledge_test_support import (
 )
 
 if TYPE_CHECKING:
-    from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
 pytestmark = pytest.mark.usefixtures("patch_vector_store")
@@ -1392,6 +1394,57 @@ def test_git_metadata_paths_are_never_knowledge_files(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_startup_git_adopts_only_verified_private_checkouts(tmp_path: Path) -> None:
+    """Adopt only a known worktree, leaving unverified and already-owned checkouts where they are."""
+    paths = test_runtime_paths(tmp_path)
+    config = Config(
+        agents={
+            "agent_a": AgentConfig(
+                display_name="Agent A",
+                private=AgentPrivateConfig(
+                    per="user",
+                    knowledge=AgentPrivateKnowledgeConfig(
+                        path="knowledge",
+                        git=KnowledgeGitConfig(repo_url="https://example.org/unreachable.git"),
+                    ),
+                ),
+            ),
+        },
+    )
+    base_id = config.resolve_agent("agent_a").policy.private_knowledge_base_id
+    assert base_id is not None
+    checkouts = []
+    for owner, verified in (("@verified:localhost", True), ("@unverified:localhost", False)):
+        identity = build_requester_execution_identity(agent_name="agent_a", runtime_paths=paths, requester_id=owner)
+        key = resolve_published_index_key(
+            base_id,
+            config=config,
+            runtime_paths=paths,
+            execution_identity=identity,
+            create=verified,
+        )
+        checkout = Path(key.knowledge_path)
+        checkout.mkdir(parents=True, exist_ok=True)
+        await _git_async(checkout, "init", "--quiet", "-b", "main")
+        checkouts.append(checkout)
+    verified_checkout, unverified_checkout = checkouts
+    git_dir = knowledge_git_dir(paths.storage_root, verified_checkout)
+    head = (verified_checkout / ".git" / "HEAD").read_bytes()
+
+    await migrate_legacy_knowledge_git_checkouts(paths, config)
+
+    assert (git_dir / "HEAD").read_bytes() == head
+    assert not (verified_checkout / ".git").exists()
+    assert (unverified_checkout / ".git" / "HEAD").read_bytes() == head
+    assert not knowledge_git_dir(paths.storage_root, unverified_checkout).exists()
+    (verified_checkout / ".git").write_text("gitdir: other", encoding="utf-8")
+    mtime = (git_dir / "HEAD").stat().st_mtime_ns
+    await migrate_legacy_knowledge_git_checkouts(paths, config)
+    assert (git_dir / "HEAD").stat().st_mtime_ns == mtime
+    assert (verified_checkout / ".git").read_text(encoding="utf-8") == "gitdir: other"
+
+
+@pytest.mark.asyncio
 async def test_legacy_in_tree_git_dir_is_renamed_not_refetched(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1425,6 +1478,28 @@ async def test_legacy_in_tree_git_dir_is_renamed_not_refetched(
 
     assert (docs_path / "doc.md").read_text(encoding="utf-8") == "updated content"
     assert await _search(config, runtime_paths, "content") == ["updated content"]
+
+
+@pytest.mark.parametrize("legacy", [None, "in-tree", "staged"])
+def test_linked_knowledge_git_root_blocks_only_legacy_adoption(tmp_path: Path, legacy: str | None) -> None:
+    """A linked knowledge_git root is usable for fresh clones, but not for legacy adoption."""
+    storage = tmp_path / "storage"
+    storage.mkdir()
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    external = tmp_path / "external"
+    external.mkdir()
+    (storage / "knowledge_git").symlink_to(external, target_is_directory=True)
+    git_dir = knowledge_git_dir(storage, checkout)
+    if legacy is None:
+        assert not legacy_git_checkout_module.adopt_in_tree_git_dir("docs", checkout, git_dir)
+        return
+
+    legacy_dir = checkout / ".git" if legacy == "in-tree" else git_dir.with_name(f"{git_dir.name}.adopting")
+    legacy_dir.mkdir()
+    with pytest.raises(ValueError, match="Refusing linked Git adoption directory"):
+        legacy_git_checkout_module.adopt_in_tree_git_dir("docs", checkout, git_dir)
+    assert legacy_dir.is_dir()
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX shell hooks and filters are required")

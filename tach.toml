@@ -1120,6 +1120,7 @@ depends_on = [
     "mindroom.config.knowledge",
 ]
 visibility = [
+    "mindroom.knowledge.legacy_chroma_storage",
     "mindroom.knowledge.utils",
     "mindroom.memory._semantic_file_search",
 ]
@@ -1242,6 +1243,7 @@ visibility = [
     "mindroom.knowledge_graph.ingestion",
     "mindroom.automations.exploration",
     "mindroom.memory._mem0_backend",
+    "mindroom.orchestrator",
 ]
 
 [[modules]]
@@ -1279,7 +1281,7 @@ visibility = [
 
 [[modules]]
 path = "mindroom.attachments.legacy_attachments"
-depends_on = ["mindroom.path_confinement"]
+depends_on = ["mindroom.attachments.ids", "mindroom.logging_config", "mindroom.path_confinement"]
 visibility = ["mindroom.attachments.storage"]
 
 [[modules]]
@@ -1389,6 +1391,7 @@ depends_on = [
     "mindroom.background_tasks",
     "mindroom.logging_config",
     "mindroom.sqlite_utils",
+    "mindroom.requester_identity",
 ]
 visibility = [
     "mindroom.session_storage.agent_storage",
@@ -5345,7 +5348,10 @@ depends_on = [
 [[interfaces]]
 from = ["mindroom.session_storage.store"]
 expose = ["open_prepared_conversation_store"]
-visibility = ["mindroom.knowledge_graph.legacy_ingestion", "mindroom.memory.legacy_auto_flush"]
+visibility = [
+    "mindroom.knowledge_graph.legacy_ingestion",
+    "mindroom.memory.legacy_auto_flush",
+]
 
 [[modules]]
 path = "mindroom.session_storage.summary_rows"
@@ -5925,6 +5931,9 @@ depends_on = [
     "mindroom.hooks.execution",
     "mindroom.hooks.registry",
     "mindroom.hooks.types",
+    "mindroom.knowledge.git_source",
+    "mindroom.session_storage.agent_storage",
+    "mindroom.slack.legacy_watch_migration",
 ]
 
 [[modules]]
@@ -6784,6 +6793,7 @@ depends_on = [
     "mindroom.ai_policy",
     "mindroom.atomic_file",
     "mindroom.embeddings.errors",
+    "mindroom.knowledge.refresh_policy",
     "mindroom.knowledge.retrieval",
     "mindroom.knowledge.utils",
     "mindroom.memory._policy",
@@ -11037,11 +11047,17 @@ visibility = ["mindroom.knowledge.file_indexer", "mindroom.knowledge.manager", "
 [[modules]]
 path = "mindroom.knowledge.legacy_chroma_storage"
 depends_on = [
+    "mindroom.knowledge.refresh_policy",
+    "mindroom.knowledge.indexing_config",
+    "mindroom.path_confinement",
+    "mindroom.runtime_resolution",
     "mindroom.knowledge.index_metadata",
     "mindroom.knowledge.registry",
     "mindroom.knowledge.vector_store",
     "mindroom.tool_system.dependencies",
     "mindroom.logging_config",
+    "mindroom.knowledge.file_memory_knowledge",
+    "mindroom.requester_identity",
 ]
 visibility = ["mindroom.knowledge.collections", "mindroom.knowledge.manager", "mindroom.knowledge.watch"]
 
@@ -11073,11 +11089,18 @@ depends_on = [
     "mindroom.redaction",
     "mindroom.git_urls",
 ]
-visibility = ["mindroom.knowledge.manager"]
+visibility = ["mindroom.knowledge.manager", "mindroom.orchestrator"]
 
 [[modules]]
 path = "mindroom.knowledge.legacy_git_checkout"
-depends_on = ["mindroom.git_invocation"]
+depends_on = [
+    "mindroom.background_tasks",
+    "mindroom.git_invocation",
+    "mindroom.knowledge.indexing_config",
+    "mindroom.knowledge.refresh_locks",
+    "mindroom.knowledge.registry",
+    "mindroom.logging_config",
+]
 visibility = ["mindroom.knowledge.git_source"]
 
 [[modules]]
@@ -11106,6 +11129,8 @@ depends_on = [
     "mindroom.agent_policy",
     "mindroom.background_tasks",
     "mindroom.logging_config",
+    "mindroom.config.resolution",
+    "mindroom.requester_identity",
 ]
 
 [[modules]]
@@ -11175,6 +11200,7 @@ depends_on = [
     "mindroom.ai_policy",
     "mindroom.config.models",
     "mindroom.embeddings.health_state",
+    "mindroom.knowledge.refresh_policy",
     "mindroom.knowledge.refresh_runner",
     "mindroom.knowledge.registry",
     "mindroom.logging_config",
@@ -11184,6 +11210,7 @@ depends_on = [
 path = "mindroom.knowledge.refresh_locks"
 depends_on = ["mindroom.file_locks"]
 visibility = [
+    "mindroom.knowledge.legacy_git_checkout",
     "mindroom.knowledge.refresh_runner",
     "mindroom.knowledge.refresh_worker",
 ]
@@ -11234,18 +11261,24 @@ visibility = ["mindroom.api.knowledge", "mindroom.knowledge.refresh_entrypoint"]
 [[modules]]
 path = "mindroom.knowledge.refresh_policy"
 depends_on = [
+    "mindroom.ai_policy",
+    "mindroom.config.models",
     "mindroom.credentials.manager",
     "mindroom.knowledge.availability",
     "mindroom.knowledge.redaction",
     "mindroom.knowledge.registry",
 ]
-visibility = ["mindroom.knowledge.utils"]
+visibility = [
+    "mindroom.knowledge.legacy_chroma_storage",
+    "mindroom.knowledge.refresh_scheduler",
+    "mindroom.knowledge.utils",
+    "mindroom.memory.file_backend",
+]
 
 [[modules]]
 path = "mindroom.knowledge.utils"
 depends_on = [
     "mindroom.ai_policy",
-    "mindroom.config.models",
     "mindroom.embeddings.errors",
     "mindroom.knowledge.file_memory_knowledge",
     "mindroom.knowledge.availability",
@@ -11293,6 +11326,7 @@ visibility = ["mindroom.knowledge.search", "mindroom.memory.file_backend"]
 [[modules]]
 path = "mindroom.knowledge.watch"
 depends_on = [
+    "mindroom.background_tasks",
     "mindroom.knowledge.file_listing",
     "mindroom.knowledge.legacy_chroma_storage",
     "mindroom.knowledge.registry",
@@ -11354,6 +11388,7 @@ expose = [
     "create_agent_state_storage",
     "create_session_storage",
     "create_state_storage",
+    "prepare_configured_conversation_storage",
     "prepare_conversation_database",
 ]
 from = ["mindroom.session_storage.agent_storage"]
@@ -12547,7 +12582,12 @@ visibility = [
 
 [[modules]]
 path = "mindroom.workers.backends._metadata_store"
-depends_on = ["mindroom.workers.backends._lifecycle", "mindroom.durable_write"]
+depends_on = [
+    "mindroom.workers.backends._lifecycle",
+    "mindroom.durable_write",
+    "mindroom.atomic_file",
+    "mindroom.path_confinement",
+]
 visibility = ["mindroom.workers.backends.docker", "mindroom.workers.backends.local"]
 
 [[modules]]
@@ -14752,6 +14792,8 @@ depends_on = [
     "mindroom.session_storage.legacy_agno3_conversion",
     "mindroom.workers.backends.legacy_state_root_mounts",
     "mindroom.background_tasks",
+    "mindroom.attachments.storage",
+    "mindroom.workers.backends.docker",
 ]
 
 [[modules]]
@@ -16520,6 +16562,7 @@ depends_on = [
     "mindroom.slack.turns",
     "mindroom.file_locks",
     "mindroom.logging_config",
+    "mindroom.background_tasks",
 ]
 
 [[modules]]
@@ -20092,6 +20135,7 @@ depends_on = ["mindroom.constants"]
 [[modules]]
 path = "mindroom.requester_identity"
 depends_on = [
+    "mindroom.tool_system.worker_routing",
     "mindroom.constants",
     "mindroom.logging_config",
     "mindroom.matrix.identity",
