@@ -82,6 +82,8 @@ def test_registry_drives_alias_parsing_help_and_catalog() -> None:
 
     tools, hooks = ModuleType("tools"), ModuleType("hooks")
     tools.first = tools.second = hooks.imported = greet
+    [discovered] = iter_module_commands(tools)
+    assert discovered.handler is greet
     plugins = iter_module_commands(tools, hooks, plugin_name="greeter")
     assert len(plugins) == 1
     registry = CommandRegistry(plugins)

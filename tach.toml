@@ -7437,6 +7437,7 @@ visibility = [
     "mindroom.desktop.client",
     "mindroom.desktop.pairing_receiver",
     "mindroom.matrix_rtc.key_transport",
+    "mindroom.command_catalog_receiver",
     "mindroom.model_catalog_receiver",
     "mindroom.usage.limits_receiver",
 ]
@@ -8553,6 +8554,7 @@ depends_on = [
     "mindroom.reply_turn.inbox",
     "mindroom.response_lifecycle",
     "mindroom.tool_jobs.client_cancel",
+    "mindroom.command_catalog_receiver",
     "mindroom.model_catalog_receiver",
     "mindroom.usage.limits_receiver",
     "mindroom.tool_jobs.follow_ups",
@@ -14308,6 +14310,18 @@ depends_on = [
 [[modules]]
 path = "mindroom.model_catalog"
 depends_on = ["mindroom.matrix.identity", "mindroom.logging_config"]
+
+[[modules]]
+path = "mindroom.command_catalog_receiver"
+depends_on = [
+    "mindroom.authorization",
+    "mindroom.logging_config",
+    "mindroom.matrix.device_identity",
+    "mindroom.matrix.joined_members",
+    "mindroom.matrix.olm_to_device",
+    "mindroom.tool_system.plugins",
+]
+visibility = ["mindroom.bot"]
 
 [[modules]]
 path = "mindroom.model_catalog_receiver"

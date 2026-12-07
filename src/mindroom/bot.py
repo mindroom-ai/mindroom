@@ -17,6 +17,7 @@ from nio import AuthenticatedToDeviceEvent
 from mindroom.approval.inbound import handle_tool_approval_response_event
 from mindroom.bot_room_lifecycle import BotRoomLifecycle, BotRoomLifecycleDeps
 from mindroom.bot_runtime_view import BotRuntimeState, RunPhase
+from mindroom.command_catalog_receiver import register_command_catalog_receiver
 from mindroom.config.resolution import entity_timezone
 from mindroom.contacts.turns import contact_room
 from mindroom.desktop.pairing_receiver import register_desktop_pairing_receiver
@@ -1963,6 +1964,14 @@ class AgentBot:
                 membership_index=self._runtime_view.agent_reply_memberships,
             )
             register_model_catalog_receiver(
+                client=client,
+                runtime_paths=self.runtime_paths,
+                config_getter=lambda: self.config,
+                membership_index=self._runtime_view.agent_reply_memberships,
+                answers_in_room=lambda room_id: self.orchestrator.room_poster(room_id) is self,
+                callback_wrapper=partial(_create_best_effort_task_wrapper, owner=self._runtime_view),
+            )
+            register_command_catalog_receiver(
                 client=client,
                 runtime_paths=self.runtime_paths,
                 config_getter=lambda: self.config,

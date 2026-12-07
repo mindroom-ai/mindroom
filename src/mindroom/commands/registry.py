@@ -143,7 +143,7 @@ def command(
     return decorator
 
 
-def iter_module_commands(*modules: ModuleType, plugin_name: str) -> tuple[RegisteredPluginCommand, ...]:
+def iter_module_commands(*modules: ModuleType, plugin_name: str | None = None) -> tuple[RegisteredPluginCommand, ...]:
     """Discover decorated handlers once each, even when bound under several names or in both modules."""
     found: dict[int, RegisteredPluginCommand] = {}
     for module in modules:
