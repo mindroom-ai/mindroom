@@ -384,7 +384,10 @@ async def _continue_persisted_agent(  # noqa: C901, PLR0915 - settle the resumed
             build,
             storage=storage,
             response_context=ctx,
-            context_documents=minimal_context_documents(build),
+            context_documents=minimal_context_documents(
+                build,
+                enrichment=[*ctx.system_enrichment_items, *ctx.transient_enrichment_items],
+            ),
             delegation_depth=0,
             refresh_scheduler=ctx.refresh_scheduler,
             run_child=run_delegated_child_response,

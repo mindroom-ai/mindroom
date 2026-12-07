@@ -19,7 +19,7 @@ import nio
 import pytest
 
 from mindroom import ai
-from mindroom.agent_cli.protocol import ToolCallOperation
+from mindroom.agent_cli.protocol import ContextReadOperation, ToolCallOperation
 from mindroom.agent_cli.session import RELOAD_STOPPED, TurnToolRegistry
 from mindroom.agent_modes import resolve_agent_mode, set_agent_mode
 from mindroom.approval import execution as approval_execution
@@ -37,7 +37,7 @@ from mindroom.history.run_checkpoint import link_response_event, recover_interru
 from mindroom.history.storage import remove_history_of_redacted_events
 from mindroom.history.types import HistoryScope
 from mindroom.hooks.decorators import hook
-from mindroom.hooks.types import EVENT_TOOL_AFTER_CALL, EVENT_TOOL_BEFORE_CALL
+from mindroom.hooks.types import EVENT_SYSTEM_ENRICH, EVENT_TOOL_AFTER_CALL, EVENT_TOOL_BEFORE_CALL
 from mindroom.llm.events import ReportedCall
 from mindroom.llm.messages import system_text
 from mindroom.llm.runs import RunRecord, RunStatus
@@ -98,7 +98,7 @@ if TYPE_CHECKING:
     from mindroom.bot import AgentBot
     from mindroom.config.main import Config
     from mindroom.event_journal.approval_continuations import ApprovalContinuation
-    from mindroom.hooks.context import ToolAfterCallContext, ToolBeforeCallContext
+    from mindroom.hooks.context import SystemEnrichContext, ToolAfterCallContext, ToolBeforeCallContext
     from mindroom.reply_turn.request import ResponseRequest
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
@@ -520,6 +520,62 @@ async def _resume_claimed(
             identity=runner.locked.build_lifecycle(request, response_kind="ai").identity,
         )
         return result
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("agent_cli_api")
+async def test_denied_minimal_goal_resume_can_read_enrichment(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    card_publication: Callable[[AgentBot], asyncio.Queue[tuple[int, dict[str, object]]]],
+) -> None:
+    """The resumed Bash can read optional hook context that stays out of the stored system prompt."""
+    registry = TurnToolRegistry()
+    runtime = _helper_runtime(tmp_path, cli_registry=registry, tools=["shell"])
+    marker = "The deployment log is in the workspace."
+    command = "mindroom-agent context read enrichment"
+
+    @hook(EVENT_SYSTEM_ENRICH)
+    async def add_context(ctx: SystemEnrichContext) -> None:
+        ctx.add_instruction("deployment_log", marker)  # Optional in minimal mode.
+
+    async def shell(args: str, kill_after: int = 120, tail: int = 100) -> str:  # noqa: ARG001
+        assert args == command
+        document = await shell_cli_owner(registry).operation(
+            ContextReadOperation(operation="context.read", name="enrichment"),
+            window=cli_window(),
+        )
+        return str(document["text"])
+
+    install_scripted_shell(monkeypatch, shell)
+    model = ScriptedModel(
+        [
+            calls(tool_call("start_goal", "goal", goal="Check the deployment.")),
+            calls(tool_call("bash", "read", command=command)),
+            answer("Continuing normally."),
+        ],
+    )
+    bot, request, ctx = _approval_reply(runtime, model, "minimal", monkeypatch)
+    hooks = bot.orchestrator.hook_registry_state
+    hooks.registry = hooks.registry.with_callbacks((add_context,))
+    paths = runtime.runtime_paths
+    state_root = resolve_agent_storage("helper", runtime.config, paths, runtime.execution_identity).state_root
+    set_agent_mode(paths, state_root, "helper", ctx.session_id, "minimal")
+    cards = card_publication(bot)
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    await runner.generate_response(replace(request, correlation_id=runtime.correlation_id))
+    generation, card = cards.get_nowait()
+    assert card["tool_name"] == "start_goal"
+    waiting = await bot.journal_principal().approvals.approval_continuation_for_source("$goal-source")
+    assert waiting is not None
+    assert waiting.generation == generation
+    ready = await _accept_published_call(bot, waiting, approved=False)
+    result = await _resume_claimed(bot, ready, runtime)
+
+    tool_results = "\n".join(m.get_content_string() for m in model.requests[-1].messages if m.role == "tool")
+    assert marker in tool_results
+    assert all(marker not in system_text(sent.messages) for sent in model.requests)
+    assert isinstance(result.ending, Completed)
 
 
 @pytest.mark.asyncio
