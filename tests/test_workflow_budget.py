@@ -149,6 +149,8 @@ async def test_call_after_clean_over_budget_drain_is_refused(
     await stack.start(**_LIMIT)
     model = stack.child_script(_turn(1.2))
     assert await stack.result("@0", "agent", {"prompt": "Final work"}) == "done"
+    await stack.maintain()
+    assert stack.store.get_run(stack.run_id).state is WorkflowRunState.RUNNING
 
     assert (await stack.submit("@1", kind, args)).state == "queued"
     await stack.until(lambda: stack.store.get_run(stack.run_id).state is WorkflowRunState.INTERRUPTED)
@@ -373,6 +375,44 @@ async def test_further_turn_that_a_call_finds_due_stops_at_the_limit(stack: Work
     await stack.until(lambda: stack.store.get_run(stack.run_id).state is WorkflowRunState.INTERRUPTED)
     assert len(model.requests) == 1
     assert stack.store.get_run(stack.run_id).error == "Stopped at the cost limit ($0.60 of $0.50)."
+
+
+@pytest.mark.asyncio
+async def test_reload_interrupts_budget_refusal_after_unattached_agent_finishes(stack: WorkflowStack) -> None:
+    """Replay can stall on a refused call before it reaches an agent that outlived the old attempt."""
+    await stack.start(**_LIMIT)
+    gate = asyncio.Event()
+    model = stack.child_script([Await(gate.wait), *_turn()], _turn(1.2))
+    tool = tool_args("counter", "append", line="once")
+    uncached = {"cached": False}
+
+    assert await stack.result("@0", "tool", tool, uncached) == "appended"
+    assert await _agent(stack, 1) == "running"
+    await stack.until(lambda: len(model.requests) == 1)
+    assert await stack.result("@2", "agent", {"prompt": "Go over the cap"}) == "done"
+
+    await stack.scripts.end(stack.attempt.run_id, ScriptRunState.INTERRUPTED, reason=PLUGIN_TOOLS_CHANGED)
+    assert await stack.maintain() == [stack.run_id]
+    assert (await stack.submit("@0", "tool", tool, uncached)).state == "queued"
+    await stack.maintain()
+    assert stack.store.get_run(stack.run_id).state is WorkflowRunState.RUNNING
+    assert stack.node_job("@1").status not in TERMINAL_STATUSES
+
+    gate.set()
+    await stack.until(lambda: stack.node_job("@1").status in TERMINAL_STATUSES)
+    await stack.maintain()
+    await stack.until(lambda: stack.store.get_run(stack.run_id).state is WorkflowRunState.INTERRUPTED)
+
+    run = stack.store.get_run(stack.run_id)
+    refused = stack.store.get_node(stack.run_id, "@0")
+    assert run.attempt == 2
+    assert run.error is not None
+    assert run.error.startswith("Stopped at the cost limit")
+    assert refused is not None
+    assert (refused.state, refused.handle) == (WorkflowNodeState.CANCELLED, None)
+    assert _states(stack)["@1"] == "completed"
+    assert stack.counting_tool.lines == ["once"]
+    assert len(model.requests) == 2
 
 
 @pytest.mark.asyncio

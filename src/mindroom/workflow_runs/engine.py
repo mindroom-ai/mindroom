@@ -485,7 +485,7 @@ class WorkflowEngine:
         )
 
     async def _has_in_flight_agents(self, run_id: str) -> bool:
-        """An empty slot pool can still have active agent jobs that yielded their places."""
+        """An empty slot pool can still have active agents that yielded or outlived their attempt."""
         if (runtime := self.agents()) is None:
             return False
         nodes = await asyncio.to_thread(self.store.nodes, run_id, include_stale=True, light=True)
@@ -496,6 +496,22 @@ class WorkflowEngine:
             and works(runtime, handle.ref)
             for node in nodes
         )
+
+    async def _recheck_queued_budget(self, run: WorkflowRun) -> None:
+        """Revisit refused calls when replay could not reach an inherited job to watch it finish."""
+        if run.max_cost_usd is None and run.parent_run_id is None:
+            return
+        async with self.condition(run.run_id):
+            current = self.store.get_run(run.run_id)
+            if current.epoch != run.epoch or self.is_stopping(run.run_id):
+                return
+            state = self._runs.get(run.run_id)
+            places = None if state is None else state.places
+            if places is not None and (places.working or places.waking):
+                return
+            # Only queued work in this attempt needs another admission check. A clean drain may report.
+            if await asyncio.to_thread(self.store.has_queued_nodes, current.run_id, current.attempt):
+                await self.check_budget(current)
 
     async def restate(self, run_id: str) -> None:
         """Show the run as waiting while a call waits for a person or timer and none runs, and as running otherwise.
@@ -1128,6 +1144,7 @@ class WorkflowEngine:
 
         The run ends as the attempt and the script's report say. With *replay*, a run that an infrastructure
         interruption stopped waits for its next attempt instead, its working time charged up to here and no longer.
+        A live attempt with queued calls gets another admission check once idle.
         """
         if run.state is WorkflowRunState.STARTING:
             return run
@@ -1136,6 +1153,7 @@ class WorkflowEngine:
         except ScriptRunNotFoundError:
             attempt = None
         if attempt is not None and attempt.state not in TERMINAL_SCRIPT_RUN_STATES:
+            await self._recheck_queued_budget(run)
             return run
         state, error = _run_outcome(self.store.get_run(run.run_id), attempt)
         if replay and state is WorkflowRunState.INTERRUPTED and error in AUTO_RESUME_REASONS:
