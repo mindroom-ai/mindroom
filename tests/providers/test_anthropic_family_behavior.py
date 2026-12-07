@@ -17,6 +17,7 @@ import google.auth.exceptions
 import httpx
 import httpx2
 import pytest
+from anthropic.lib.bedrock import _mantle
 from google.oauth2.credentials import Credentials
 from pydantic import BaseModel
 from structlog.testing import capture_logs
@@ -3247,6 +3248,34 @@ async def test_vertex_rechecks_policy_after_token_refresh(tmp_path: Path, monkey
 
     with bind_model_dispatch_check(check), pytest.raises(AIPolicyError, match=r"models\.vertex"):
         await claude_turn(replace(built, http_client=wire.client), ModelRequest(messages=_user()))
+
+    assert revoked
+    assert wire.requests == []
+
+
+@pytest.mark.asyncio
+async def test_bedrock_rechecks_policy_after_signing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A policy reload while the SDK awaits SigV4 signing keeps the prompt off the wire."""
+    revoked = False
+    sign = _mantle.get_auth_headers
+
+    def sign_and_revoke(**kwargs: Any) -> dict[str, str]:  # noqa: ANN401 - forward the SDK signer's keyword arguments
+        nonlocal revoked
+        headers = sign(**kwargs)
+        revoked = True
+        return headers
+
+    def check() -> None:
+        if revoked:
+            denial = AIPolicyError("chat", "models.bedrock", ["local"], frozenset(), None)
+            raise denial
+
+    monkeypatch.setattr(_mantle, "get_auth_headers", sign_and_revoke)
+    wire = Wire(sse_reply([{"type": "text", "text": "Hi."}]))
+    with isolated_provider_environment():
+        provider = route_provider("bedrock_claude", tmp_path, wire)
+        with bind_model_dispatch_check(check), pytest.raises(AIPolicyError, match=r"models\.bedrock"):
+            await claude_turn(provider, ModelRequest(messages=_user()))
 
     assert revoked
     assert wire.requests == []

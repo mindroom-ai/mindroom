@@ -5433,6 +5433,7 @@ visibility = ["mindroom.providers.anthropic.messages"]
 [[modules]]
 path = "mindroom.providers.anthropic.messages"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.providers.model_families",
     "mindroom.providers.prompt_cache_policy",
     "mindroom.constants",

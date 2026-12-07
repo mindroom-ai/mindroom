@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any, cast, override
 
 import anthropic
 from anthropic import NOT_GIVEN, AsyncAnthropic, AsyncAnthropicVertex
+from anthropic.lib.bedrock import AsyncAnthropicBedrockMantle
 from anthropic.lib.streaming import (
     ParsedBetaContentBlockStopEvent,
     ParsedBetaMessageStopEvent,
@@ -36,6 +37,7 @@ from anthropic.types.beta import (
     BetaUsage,
 )
 
+from mindroom.ai_policy import AIPolicyError
 from mindroom.constants import PROVIDER_ENV_KEYS
 from mindroom.credentials.environment import get_secret_from_env
 from mindroom.llm.errors import ProviderError, WarmCacheUnavailableError
@@ -131,7 +133,6 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Collection, Sequence
 
     import httpx2
-    from anthropic.lib.bedrock import AsyncAnthropicBedrockMantle
     from anthropic.types import Message as AnthropicMessage
     from google.auth.credentials import Credentials as GoogleCredentials
     from pydantic import BaseModel
@@ -229,6 +230,15 @@ class _RequestBody:
 
 class _PolicyCheckedVertex(AsyncAnthropicVertex):
     """Check after the SDK has authenticated the request, before it enters the HTTP transport."""
+
+    @override
+    async def _prepare_request(self, request: httpx2.Request) -> None:
+        await super()._prepare_request(request)
+        check_model_dispatch()
+
+
+class _PolicyCheckedBedrock(AsyncAnthropicBedrockMantle):
+    """Check after the SDK has signed the request, before it enters the HTTP transport."""
 
     @override
     async def _prepare_request(self, request: httpx2.Request) -> None:
@@ -723,12 +733,7 @@ class ClaudeProvider:
         )
         if self.route == "anthropic":
             return _with_key_header(kwargs)
-        if self.route == "vertexai_claude":
-            client = self._vertex_client(kwargs)
-        else:
-            from anthropic.lib.bedrock import AsyncAnthropicBedrockMantle  # noqa: PLC0415 - optional aws_bedrock extra
-
-            client = AsyncAnthropicBedrockMantle(**kwargs)
+        client = self._vertex_client(kwargs) if self.route == "vertexai_claude" else _PolicyCheckedBedrock(**kwargs)
         # SDK 2.7 also imports direct API environment headers on the platform clients.
         client._custom_headers = kwargs["default_headers"]
         return client
@@ -785,6 +790,8 @@ def _provider_error(error: Exception, *, provider: str) -> ProviderError:
     whole body. The SDK finds a client's credentials only when it sends, so a client without any fails then, as the
     missing key it is.
     """
+    if isinstance(error, AIPolicyError):
+        raise error
     if isinstance(error, TypeError) and str(error).startswith(_NO_CREDENTIALS_ERROR):
         return missing_api_key_error(PROVIDER_ENV_KEYS["anthropic"], provider=provider)
     if (failure := provider_failure(error, provider=provider)) is not None:

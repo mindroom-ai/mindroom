@@ -320,6 +320,57 @@ def _transported_gemini(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["aiohttp", "httpx"])
+async def test_gemini_vertex_rechecks_policy_after_adc_token_refresh(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    transport: str,
+) -> None:
+    """Neither Gemini transport sends a prompt after policy is revoked during Vertex token refresh."""
+    revoked = False
+    sent: list[bytes] = []
+
+    class RefreshingCredentials(Credentials):
+        def refresh(self, request: object) -> None:
+            nonlocal revoked
+            del request
+            revoked = True
+            self.token = "refreshed-test-token"  # noqa: S105 - synthetic SDK credential
+
+    def check() -> None:
+        if revoked:
+            denial = AIPolicyError("chat", "models.gemini", ["local"], frozenset(), None)
+            raise denial
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(request.content)
+        return httpx.Response(400)
+
+    async def receive(request: web.Request) -> web.Response:
+        sent.append(await request.read())
+        return web.Response(status=400)
+
+    monkeypatch.setattr(google.auth, "default", lambda **_: (RefreshingCredentials(token=None), "test-project"))
+    paths = runtime_paths_for(tmp_path)
+    app = web.Application()
+    app.router.add_post("/{path:.*}", receive)
+    async with TestServer(app) as server, httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        extra = {**GEMINI_VERTEX["extra_kwargs"]}
+        http = {"base_url": str(server.make_url("/"))} if transport == "aiohttp" else {"httpx_async_client": client}
+        extra["client_params"] = {"http_options": http}
+        model = ModelConfig(**{**GEMINI_VERTEX, "extra_kwargs": extra})
+        provider = gemini_adapter.build_provider(model, paths)
+        sdk = provider._sdk_client()
+        assert sdk._api_client._use_aiohttp() == (transport == "aiohttp")
+        async with sdk.aio:
+            with bind_model_dispatch_check(check), pytest.raises(AIPolicyError, match=r"models\.gemini"):
+                _ = [event async for event in provider.stream(_request())]
+
+    assert revoked
+    assert sent == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("authored", "host"),
     [

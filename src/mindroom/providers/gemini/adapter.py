@@ -33,6 +33,7 @@ from mindroom.providers.assistant_turn import ABNORMAL_STOP_REASONS, TurnTimer, 
 from mindroom.providers.credentials import gemini_uses_vertexai, model_api_key
 from mindroom.providers.errors import classify_provider_error, missing_api_key_error, provider_failure
 from mindroom.providers.extra_kwargs import settings_from_extra_kwargs, settings_params
+from mindroom.providers.gemini.dispatch import guard_httpx_dispatch, with_aiohttp_dispatch_check
 from mindroom.providers.gemini.files import uploaded_file_uri
 from mindroom.providers.gemini.settings import GeminiSettings, merge_gemini_headers
 from mindroom.providers.gemini.wire import (
@@ -253,6 +254,7 @@ class GeminiProvider:
             # The request dicts use google-genai's field names; the SDK validates them into its types.
             call = {"model": self.identity.id, "contents": cast("Any", contents), "config": cast("Any", config or None)}
             await request.on_send(_sent_body(call))
+            guard_httpx_dispatch(client)
             chunks = await client.aio.models.generate_content_stream(**call)
             async with aclosing(cast("AsyncGenerator[GenerateContentResponse]", chunks)) as responses:
                 async for chunk in responses:
@@ -418,7 +420,7 @@ class GeminiProvider:
 
     def _sdk_client(self) -> Client:
         if self._client is None:
-            self._client = genai.Client(**self._client_params())
+            self._client = genai.Client(**with_aiohttp_dispatch_check(self._client_params()))
         return self._client
 
     def _client_params(self) -> dict[str, Any]:
