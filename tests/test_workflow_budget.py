@@ -30,6 +30,9 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.llm.usage import MessageMetrics
+    from mindroom.script_runs.models import ScriptRunRecord
+    from mindroom.workflow_runs.engine import WorkflowEngine
+    from mindroom.workflow_runs.models import NodeReceipt, NodeRequest
     from tests.test_workflow_local_integration import LocalWorkflowStack
 
 _LIMIT = {"max_cost_usd": 1.0, "max_concurrent": 2}
@@ -99,12 +102,14 @@ async def _over_the_limit(stack: WorkflowStack, later: asyncio.Event | None = No
 
 
 @pytest.mark.skipif(not background_script_supervision_supported(), reason="Local scripts require process supervision.")
+@pytest.mark.parametrize("format_spec", ["", "d"], ids=["report", "format_error"])
 @pytest.mark.asyncio
-async def test_final_agent_over_budget_can_return_a_report(
+async def test_final_agent_over_budget_can_attempt_to_report(
     local_stack: LocalWorkflowStack,  # noqa: F811 - pytest fixture
     monkeypatch: pytest.MonkeyPatch,
+    format_spec: str,
 ) -> None:
-    """The real SDK can format a report and send finish after its last agent crosses the cap."""
+    """The SDK can report either a result or a formatting error after its last agent crosses the cap."""
     local_stack.context.config.models["default"].pricing = ModelPricing(input=1, output=2)
     local_stack.show()
     local_stack.engine.agents = local_stack._agents
@@ -116,13 +121,19 @@ from mindroom.workflow import agent
 
 def main(args):
     answer = agent("Make a finding.")
-    return {"report": f"Finding: {answer.upper()}"}
+    return {"report": f"Finding: {answer.upper():{args['format_spec']}}"}
 """,
+        args={"format_spec": format_spec},
         **_LIMIT,
     )
 
     done = await local_stack.engine.wait(run.run_id)
-    assert (done.state, done.result) == (WorkflowRunState.COMPLETED, {"report": "Finding: DONE"}), done.error
+    if format_spec:
+        assert (done.state, done.result) == (WorkflowRunState.FAILED, None)
+        assert done.error is not None
+        assert "ValueError: Unknown format code 'd'" in done.error
+    else:
+        assert (done.state, done.result) == (WorkflowRunState.COMPLETED, {"report": "Finding: DONE"}), done.error
     assert len(model.requests) == 1
     assert run_usage(local_stack.store, run.run_id)["cost_usd"] == pytest.approx(1.2)
 
@@ -490,6 +501,76 @@ def main(args):
     assert done.result == {"report": ["done", "done"]}
     assert len(model.requests) == 2
     assert run_usage(local_stack.store, run.run_id)["cost_usd"] == pytest.approx(2.4)
+
+
+@pytest.mark.skipif(not background_script_supervision_supported(), reason="Local scripts require process supervision.")
+@pytest.mark.parametrize("first", ["tool", "agent"], ids=["tool_first", "agent_first"])
+@pytest.mark.asyncio
+async def test_reload_cannot_report_over_budget_after_adopting_an_indeterminate_tool(
+    local_stack: LocalWorkflowStack,  # noqa: F811 - pytest fixture
+    monkeypatch: pytest.MonkeyPatch,
+    first: str,
+) -> None:
+    """Catching a partial failure cannot turn an over-budget replay with an uncertain write into a report."""
+    local_stack.context.config.models["default"].pricing = ModelPricing(input=1, output=2)
+    local_stack.show()
+    local_stack.engine.agents = local_stack._agents
+    local_stack.script_agents(monkeypatch)
+    finish_agent = asyncio.Event()
+    model = local_stack.child_script([Await(finish_agent.wait), *_turn(1.2)])
+    local_stack.counting_tool.after_effect = asyncio.Event().wait
+    run = await local_stack.start(
+        """\
+from mindroom.workflow import PartialFailure, agent, parallel, tool
+
+
+def main(args):
+    try:
+        return parallel(lambda: agent("Make a finding"), lambda: tool("counter", "append", line="once"))
+    except PartialFailure as e:
+        return e.ok
+""",
+        **_LIMIT,
+    )
+    agent_key, tool_key = "/0:p0@0", "/0:p1@0"
+    await local_stack.until(lambda: len(model.requests) == 1 and local_stack.counting_tool.lines == ["once"])
+    first_attempt = local_stack.attempt.run_id
+    await local_stack.scripts.revoke(first_attempt, reason=PLUGIN_TOOLS_CHANGED)
+    assert (await local_stack.scripts.reconcile_durable(run_id=first_attempt)).state is ScriptRunState.INTERRUPTED
+    assert (await local_stack.engine.settle(run, replay=True)).state is WorkflowRunState.STARTING
+    saved_tool = local_stack.store.get_node(run.run_id, tool_key)
+    assert saved_tool is not None
+    assert (saved_tool.attempt, saved_tool.state) == (1, WorkflowNodeState.INDETERMINATE)
+
+    finish_agent.set()
+    await local_stack.until(lambda: local_stack.node_job(agent_key).status == "completed")
+    assert _states(local_stack)[agent_key] == "running"
+
+    submit = nodes_module.submit_node
+    first_submitted = asyncio.Event()
+
+    async def ordered_submit(engine: WorkflowEngine, attempt: ScriptRunRecord, request: NodeRequest) -> NodeReceipt:
+        if request.kind in {"agent", "tool"} and request.kind != first:
+            await first_submitted.wait()
+        receipt = await submit(engine, attempt, request)
+        if request.kind == first:
+            first_submitted.set()
+        return receipt
+
+    monkeypatch.setattr(nodes_module, "submit_node", ordered_submit)
+    assert await local_stack.maintain() == [run.run_id]
+    done = await local_stack.engine.wait(run.run_id)
+
+    assert local_stack.counting_tool.lines == ["once"]
+    assert len(model.requests) == 1
+    assert (done.attempt, done.state, done.result, done.error) == (
+        2,
+        WorkflowRunState.INTERRUPTED,
+        None,
+        "Stopped at the cost limit ($1.20 of $1.00).",
+    )
+    assert local_stack.attempt.cancel_requested_at is not None
+    assert local_stack.attempt.cancellation_reason == done.error
 
 
 @pytest.mark.parametrize("blocker", ["failed-agent", "sleep"])

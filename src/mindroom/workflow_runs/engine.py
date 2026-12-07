@@ -514,6 +514,24 @@ class WorkflowEngine:
             for node in nodes
         )
 
+    async def budget_stop_for_report(self, run: WorkflowRun) -> str | None:
+        """Return the cost-limit stop reason if *run* is over budget without a clean current-attempt drain."""
+        if run.state not in SERVED_RUN_STATES or (run.max_cost_usd is None and run.parent_run_id is None):
+            return None
+        if (reason := await asyncio.to_thread(budget_exceeded, self.store, run)) is None:
+            return None
+        if await asyncio.to_thread(self._attempt_completed_cleanly, run.run_id, run.attempt):
+            return None
+        return reason
+
+    def _attempt_completed_cleanly(self, run_id: str, attempt: int) -> bool:
+        """Return whether every node in *attempt* settled as completed."""
+        return all(
+            node.state is WorkflowNodeState.COMPLETED
+            for node in self.store.nodes(run_id, light=True)
+            if node.attempt == attempt
+        )
+
     def _live_handles(self, run_id: str) -> list[DispatchHandle]:
         return [
             node.handle

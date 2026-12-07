@@ -439,6 +439,7 @@ async def _reuse_saved(
         **extra,
     )
     if action == "raise_indeterminate":
+        await engine.check_budget(run)
         return replace(receipt(saved), state=WorkflowNodeState.FAILED)
     if action == "attach":
         if saved.kind == "ask":
@@ -1324,6 +1325,16 @@ async def finish(engine: WorkflowEngine, attempt: ScriptRunRecord, *, result: ob
     script did not reach, takes nothing from the report of the attempt the run serves.
     """
     run = await _current_run(engine, attempt)
+    if (reason := await engine.budget_stop_for_report(run)) is not None:
+        # Revoke durably before telling the script to exit, even if a budget stop is already scheduled.
+        await engine.cancel(
+            run.run_id,
+            reason=reason,
+            state=WorkflowRunState.INTERRUPTED,
+            epoch=run.epoch,
+            budget_stop=True,
+        )
+        raise SupersededAttemptError(reason)
     report = partial(engine.store.update_run, run.run_id, run.epoch, when=SERVED_RUN_STATES)
     await asyncio.to_thread(report, result=result, error=error, finished_at=utc_timestamp())
     engine.spawn(run.run_id, _observe_exit(engine, run.run_id, attempt.run_id))
