@@ -1481,6 +1481,70 @@ def _assert_typing_blocked(response: DesktopResponse, reason: str, *, input_post
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("platform", ["linux", "win32"])
+@pytest.mark.parametrize("lease_expires", [False, True], ids=["active-lease", "expired-lease"])
+async def test_portable_typing_rechecks_control_lease_between_writes(
+    monkeypatch: pytest.MonkeyPatch,
+    platform: str,
+    lease_expires: bool,
+) -> None:
+    """A valid lease sends all text; expiry after the first write prevents sending the suffix."""
+    transport = _stub_bridge_transport(monkeypatch)
+    monkeypatch.setattr("mindroom.desktop.provider.sys.platform", platform)
+    now = NOW_SECONDS
+    writes: list[str] = []
+
+    def write(text: str, *, interval: float) -> None:
+        nonlocal now
+        assert interval == 0.01
+        writes.append(text)
+        if lease_expires and len(writes) == 1:
+            now += 60
+
+    monkeypatch.setitem(
+        sys.modules,
+        "pyautogui",
+        SimpleNamespace(
+            size=lambda: SimpleNamespace(width=1920, height=1080),
+            screenshot=lambda: pytest.fail("Tree-only typing must not capture the screen"),
+            write=write,
+        ),
+    )
+    allowed_app_ids = frozenset({PRIMARY_SCREEN_APP_ID})
+    bridge = DesktopBridge(
+        client=object(),
+        provider=PyAutoGuiDesktopProvider(allowed_app_ids=allowed_app_ids),
+        policy=DesktopBridgePolicy(
+            controller=_CONTROLLER,
+            allowed_requester_ids=frozenset({"@alice:example.org"}),
+            allowed_agent_names=frozenset({"computer"}),
+            allowed_app_ids=allowed_app_ids,
+        ),
+        clock=lambda: NOW_SECONDS,
+        monotonic_clock=lambda: now,
+    )
+    try:
+        bridge.grant_local_control(60)
+        target: dict[str, object] = {"app": PRIMARY_SCREEN_APP_ID, "observation": "tree"}
+        read = _command("get_app_state", request_id="portable-read", sequence=1, parameters=target)
+        await _handle(bridge, _event(read))
+        prefix, suffix = "A" * 32, "suffix"
+        target.update(state_id=_response(transport).result["state"]["state_id"], text=prefix + suffix)
+        await _handle(bridge, _event(_command("type_text", request_id="portable-type", sequence=2, parameters=target)))
+
+        response = _response(transport)
+        if lease_expires:
+            assert writes == [prefix]
+            _assert_typing_blocked(response, "Local desktop control lease has expired.", input_posted=True)
+        else:
+            assert writes == [prefix, suffix]
+            assert response.ok
+            assert response.result["action_completed"] is True
+    finally:
+        bridge.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("action", ["type_text", "batch"])
 @pytest.mark.parametrize(
     ("backend", "stop"),

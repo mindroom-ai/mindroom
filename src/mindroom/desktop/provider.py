@@ -867,8 +867,11 @@ class PyAutoGuiDesktopProvider:
         if sys.platform == "darwin":
             _type_macos_unicode(text, before_chunk=chunk_guard)
         else:
-            chunk_guard()
-            self._pyautogui.write(text, interval=0.01)
+            # PyAutoGUI sleeps between keys without rechecking policy during a write.
+            chunk_size = 32
+            for start in range(0, len(text), chunk_size):
+                chunk_guard()
+                self._pyautogui.write(text[start : start + chunk_size], interval=0.01)
 
     def scroll(
         self,
