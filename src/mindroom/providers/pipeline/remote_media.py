@@ -12,13 +12,10 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
-import httpx2
-
-from mindroom.bounded_bytes import ByteLimitExceededError, collect_bounded_bytes
 from mindroom.llm.errors import InvalidRequest
 from mindroom.llm.media import Audio, File, Image, Video, canonical_mime_type, named_by_resource, url_file_name
 from mindroom.logging_config import get_logger
-from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
+from mindroom.public_fetch import PublicFetchError, fetch_public_url
 from mindroom.redaction import redact_url_credentials
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 
@@ -32,7 +29,6 @@ __all__ = ["remote_media_stream"]
 
 logger = get_logger(__name__)
 
-_DOWNLOAD_TIMEOUT_SECONDS = 30.0
 # Media at a URL larger than this gets the media fallback's note instead of being sent.
 _DOWNLOAD_LIMIT_BYTES = 20 * 1024 * 1024
 
@@ -85,31 +81,24 @@ async def _downloaded[T: (Image, Audio, Video, File)](item: T, kind: MediaKind, 
 async def _download(url: str, kind: MediaKind, provider: str, media_id: str) -> tuple[bytes, str | None]:
     """Return the bytes at ``url`` and the MIME type the server declared, reading at most the download limit.
 
-    The download goes through the model requests' client, so it trusts the same certificates, uses the same proxies,
-    and follows redirects. A failure names the media item ``media_id`` as the rejected one.
+    Only public HTTP(S) destinations are allowed, including redirects. A failure names ``media_id`` as rejected.
     """
     try:
-        async with MODEL_HTTP_CLIENT.stream("GET", url, timeout=_DOWNLOAD_TIMEOUT_SECONDS) as response:
-            response.raise_for_status()
-            data = await collect_bounded_bytes(response.aiter_bytes(), max_bytes=_DOWNLOAD_LIMIT_BYTES)
-            declared = canonical_mime_type(response.headers.get("content-type"))
-    except (httpx2.HTTPError, httpx2.InvalidURL, ByteLimitExceededError) as error:
+        fetched = await fetch_public_url(url, max_bytes=_DOWNLOAD_LIMIT_BYTES, use_env_proxy=True)
+    except PublicFetchError as error:
         _log_unavailable(url, kind, error)
         msg = f"The {kind} at a remote URL could not be downloaded for the model"
         raise InvalidRequest(msg, provider=provider, rejected_media=frozenset({media_id})) from error
-    if not data:
+    if not fetched.content:
         msg = f"The {kind} at a remote URL is empty"
         raise InvalidRequest(msg, provider=provider, rejected_media=frozenset({media_id}))
-    return data, declared
+    return fetched.content, canonical_mime_type(fetched.content_type)
 
 
-def _log_unavailable(url: str, kind: MediaKind, error: Exception) -> None:
-    """Log a failed download by the URL's scheme, host and port, and path (``redact_url_credentials``).
-
-    A refused download logs its status, because the status error's text repeats the whole URL.
-    """
+def _log_unavailable(url: str, kind: MediaKind, error: PublicFetchError) -> None:
+    """Log a failed download without repeating URL credentials, query, or fragment."""
     logged_url = redact_url_credentials(url)
-    if isinstance(error, httpx2.HTTPStatusError):
-        logger.warning("remote_media_unavailable", kind=kind, url=logged_url, status_code=error.response.status_code)
+    if error.status_code is not None:
+        logger.warning("remote_media_unavailable", kind=kind, url=logged_url, status_code=error.status_code)
     else:
         logger.warning("remote_media_unavailable", kind=kind, url=logged_url, error=str(error))

@@ -416,6 +416,117 @@ class TestMatrixRegistration:
             mock_client.set_displayname.assert_called_once_with("Test User")
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("direct", [False, True], ids=["dispatch", "direct"])
+    @pytest.mark.parametrize(
+        ("file_homeserver", "registration_url"),
+        [
+            ("https://a.example", "https://b.example"),
+            (None, "https://b.example"),
+            (" ", "https://b.example"),
+            ("https://matrix.example.com", "HTTPS://MATRIX.EXAMPLE.COM:443"),
+            ("https://a.example/matrix-a", "https://a.example/matrix-b"),
+        ],
+        ids=["configured-server", "default-server", "blank-server", "placeholder", "different-path"],
+    )
+    async def test_registration_rejects_a_file_token_for_another_homeserver(
+        self,
+        direct: bool,
+        file_homeserver: str | None,
+        registration_url: str,
+        tmp_path: Path,
+    ) -> None:
+        """Neither dispatch nor direct token registration can send an env-file token to the wrong server."""
+        file_token = "fixture-file-token"  # noqa: S105
+        file_settings = f"MATRIX_HOMESERVER='{file_homeserver}'\n" if file_homeserver is not None else ""
+        (tmp_path / ".env").write_text(f"{file_settings}MATRIX_REGISTRATION_TOKEN={file_token}\n", encoding="utf-8")
+        runtime_paths = constants_mod.resolve_runtime_paths(
+            config_path=tmp_path / "config.yaml",
+            process_env={} if direct else {"MATRIX_HOMESERVER": registration_url},
+        )
+
+        register_token = matrix_users._register_user_with_token
+        with (
+            patch.object(matrix_users, "_register_user_with_token", wraps=register_token) as register,
+            patch("mindroom.matrix.users.httpx.AsyncClient") as http_client,
+            patch.object(matrix_users, "matrix_client") as nio_client,
+        ):
+            if direct:
+                registration = register(
+                    homeserver=registration_url,
+                    user_id="@test_user:b.example",
+                    username="test_user",
+                    password=TEST_PASSWORD,
+                    display_name="Test User",
+                    registration_token=file_token,
+                    runtime_paths=runtime_paths,
+                )
+            else:
+                homeserver = constants_mod.runtime_matrix_homeserver(runtime_paths)
+                registration = _register_user(homeserver, "test_user", TEST_PASSWORD, "Test User", runtime_paths)
+            with pytest.raises(PermanentMatrixStartupError, match="different homeserver") as exc:
+                await registration
+
+        if not direct:
+            register.assert_not_called()
+        http_client.assert_not_called()
+        nio_client.assert_not_called()
+        message = str(exc.value)
+        assert file_token not in message
+        assert ".env MATRIX_REGISTRATION_TOKEN" in message
+        assert "Export MATRIX_REGISTRATION_TOKEN" in message
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("file_homeserver", "registration_url", "export_token"),
+        [
+            ("https://a.example/", " HTTPS://A.EXAMPLE:443 ", False),
+            ("http://a.example/matrix/", "http://a.example:80/matrix", False),
+            ("https://a.example", "https://b.example", True),
+        ],
+        ids=["equivalent-https", "equivalent-http", "process-token"],
+    )
+    async def test_registration_allows_the_bound_homeserver_or_an_exported_token(
+        self,
+        file_homeserver: str,
+        registration_url: str,
+        export_token: bool,
+        tmp_path: Path,
+    ) -> None:
+        """Equivalent URLs match a file token, and the process can explicitly supply its own token and server."""
+        file_token = "fixture-file-token"  # noqa: S105
+        process_token = "fixture-process-token"  # noqa: S105
+        (tmp_path / ".env").write_text(
+            f"MATRIX_HOMESERVER={file_homeserver}\nMATRIX_REGISTRATION_TOKEN={file_token}\n",
+            encoding="utf-8",
+        )
+        process_env = {"MATRIX_HOMESERVER": registration_url}
+        if export_token:
+            process_env["MATRIX_REGISTRATION_TOKEN"] = process_token
+        runtime_paths = constants_mod.resolve_runtime_paths(
+            config_path=tmp_path / "config.yaml",
+            process_env=process_env,
+        )
+        user_id = "@test_user:matrix.example"
+        captured_requests: list[tuple[str, dict[str, object]]] = []
+
+        with (
+            patch(
+                "mindroom.matrix.users.httpx.AsyncClient",
+                _recording_httpx_async_client(captured_requests, httpx.Response(200, json={"user_id": user_id})),
+            ),
+            patch.object(matrix_users, "_login_existing_user_or_raise_collision", return_value=user_id),
+        ):
+            homeserver = constants_mod.runtime_matrix_homeserver(runtime_paths)
+            assert await _register_user(homeserver, "test_user", TEST_PASSWORD, "Test User", runtime_paths) == user_id
+
+        [(url, payload)] = captured_requests
+        assert url == f"{registration_url.strip().rstrip('/')}/_matrix/client/v3/register"
+        assert payload["auth"] == {
+            "type": "m.login.registration_token",
+            "token": process_token if export_token else file_token,
+        }
+
+    @pytest.mark.asyncio
     async def test_register_user_falls_back_to_matrix_nio_token_flow_on_uiaa_challenge(
         self,
         tmp_path: Path,

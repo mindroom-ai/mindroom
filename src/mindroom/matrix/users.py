@@ -313,6 +313,8 @@ async def _register_user_with_token(
     runtime_paths: RuntimePaths,
 ) -> str:
     """Register a user with token auth, supporting both direct and UIAA flows."""
+    provisioning_env.ensure_registration_token_destination(runtime_paths, homeserver)
+    homeserver = homeserver.strip()
     register_url = f"{homeserver.rstrip('/')}/_matrix/client/v3/register"
     request_payload = {
         "username": username,
@@ -760,6 +762,7 @@ async def _register_user(
             runtime_paths=runtime_paths,
         )
     if registration_token:
+        provisioning_env.ensure_registration_token_destination(runtime_paths, homeserver)
         return await _register_user_with_token(
             homeserver=homeserver,
             user_id=user_id,

@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+from inspect import signature
 from types import ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import requests
@@ -25,6 +27,16 @@ from mindroom.tools.spider import spider_tools
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+
+@pytest.fixture
+def browserbase_sessions(monkeypatch: pytest.MonkeyPatch) -> Mock:
+    """Replace the Browserbase SDK's session creation without running a browser."""
+    sessions = Mock()
+    fake_bb_mod = ModuleType("browserbase")
+    fake_bb_mod.Browserbase = Mock(return_value=SimpleNamespace(sessions=sessions))  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "browserbase", fake_bb_mod)
+    return sessions
 
 
 def test_brightdata_youtube_videos_submits_correct_dataset_id(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -82,7 +94,10 @@ def test_brightdata_screenshot_returns_raw_png_bytes_in_tool_value(monkeypatch: 
     assert result.images[0].original_prompt == "Screenshot of https://example.com"
 
 
-def test_brightdata_browserbase_and_spider_toggle_narrowing(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_brightdata_browserbase_and_spider_toggle_narrowing(
+    monkeypatch: pytest.MonkeyPatch,
+    browserbase_sessions: Mock,
+) -> None:
     """Toggle switches narrow action enums, descriptions, and fields, and omit functions when all disabled."""
     bd_only_md = brightdata_tools()(
         api_key="k",
@@ -117,9 +132,6 @@ def test_brightdata_browserbase_and_spider_toggle_narrowing(monkeypatch: pytest.
         == []
     )
 
-    fake_bb_mod = ModuleType("browserbase")
-    fake_bb_mod.Browserbase = lambda **_kwargs: SimpleNamespace()  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "browserbase", fake_bb_mod)
     bb_default = browserbase_tools()(api_key="k", project_id="p")
     assert list(bb_default.functions) == ["browserbase", "browserbase_screenshot"]
     bb_close_only = browserbase_tools()(
@@ -137,7 +149,7 @@ def test_brightdata_browserbase_and_spider_toggle_narrowing(monkeypatch: pytest.
     assert (
         "cannot be used"
         in json.loads(
-            asyncio.run(bb_close_only.browserbase("close_session", connect_url="wss://example.test")),
+            asyncio.run(bb_close_only.browserbase("close_session", url="https://example.test")),
         )["error"]
     )
     assert (
@@ -154,6 +166,7 @@ def test_brightdata_browserbase_and_spider_toggle_narrowing(monkeypatch: pytest.
         enable_close_session=False,
     )
     assert list(bb_screenshot_only.functions) == ["browserbase_screenshot"]
+    browserbase_sessions.create.assert_not_called()
 
     spider_scrape = spider_tools()(enable_search=False, enable_crawl=False)
     spider_fn = adapt_toolkit(spider_scrape).functions[0]
@@ -162,6 +175,52 @@ def test_brightdata_browserbase_and_spider_toggle_narrowing(monkeypatch: pytest.
     assert "`search`" not in (spider_fn.description or "")
     assert "disabled" in spider_scrape.spider("search", query="x").lower()
     assert list(spider_tools()(enable_search=False, enable_scrape=False, enable_crawl=False).functions) == []
+
+
+@pytest.mark.usefixtures("browserbase_sessions")
+def test_browserbase_schemas_and_signatures_do_not_offer_a_cdp_endpoint() -> None:
+    """The dispatcher and standalone screenshot cannot take a model-supplied CDP endpoint."""
+    tool = browserbase_tools()(api_key="k", project_id="p")
+    for function in adapt_toolkit(tool).functions:
+        assert "connect_url" not in function.parameters["properties"]
+    assert "connect_url" not in signature(tool.browserbase).parameters
+    assert "connect_url" not in signature(tool.browserbase_screenshot).parameters
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["navigate", "get_page_content", "screenshot"])
+async def test_browserbase_actions_connect_only_to_the_service_session(
+    action: str,
+    browserbase_sessions: Mock,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Each action can open a session and subsequent actions reuse that session's browser."""
+    session = SimpleNamespace(id="session-1", connect_url="wss://browserbase.example.test/session-1")
+    browserbase_sessions.create.return_value = session
+    page = AsyncMock()
+    page.title.return_value = "Test page"
+    page.content.return_value = "<p>Test content</p>"
+    browser = SimpleNamespace(contexts=[SimpleNamespace(pages=[page])])
+    connect = AsyncMock(return_value=browser)
+    playwright = SimpleNamespace(chromium=SimpleNamespace(connect_over_cdp=connect))
+    start = AsyncMock(return_value=playwright)
+    monkeypatch.setattr("playwright.async_api.async_playwright", lambda: SimpleNamespace(start=start))
+    tool = browserbase_tools()(api_key="k", project_id="p")
+
+    if action == "navigate":
+        await tool.browserbase("navigate", url="https://example.test")
+        page.goto.assert_awaited_once_with("https://example.test", wait_until="networkidle")
+    elif action == "screenshot":
+        path = str(tmp_path / "page.png")
+        await tool.browserbase_screenshot(path)
+        page.screenshot.assert_awaited_once_with(path=path, full_page=True)
+    else:
+        assert await tool.browserbase("get_page_content") == "Test content"
+
+    assert await tool.browserbase("get_page_content") == "Test content"
+    browserbase_sessions.create.assert_called_once_with(project_id="p")
+    connect.assert_awaited_once_with(session.connect_url)
 
 
 def test_oxylabs_and_spider_actions_preserve_payloads(monkeypatch: pytest.MonkeyPatch) -> None:
