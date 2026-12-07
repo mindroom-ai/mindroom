@@ -254,7 +254,6 @@ async def test_bounds_apply_before_queueing_and_expired_work_releases_slots(
     queued: deque[tuple[_Callback, nio.AuthenticatedToDeviceEvent]] = deque()
     now = [20.0]
     clock = SimpleNamespace(monotonic=lambda: now[0])
-    monkeypatch.setattr("mindroom.command_catalog_receiver.time", clock)
     monkeypatch.setattr("mindroom.matrix.olm_to_device.time", clock)
 
     def wrap(callback: _Callback) -> _Callback:
@@ -289,7 +288,6 @@ async def test_completed_requests_share_a_rate_window_and_tracked_users_expire(
     """Completed lookups still count; inactive users leave the bounded tracking map at window expiry."""
     now = [20.0]
     clock = SimpleNamespace(monotonic=lambda: now[0])
-    monkeypatch.setattr("mindroom.command_catalog_receiver.time", clock)
     monkeypatch.setattr("mindroom.matrix.olm_to_device.time", clock)
     monkeypatch.setattr("mindroom.command_catalog_receiver._MAX_RATE_USERS", 1)
     harness = _setup(tmp_path)
@@ -320,11 +318,35 @@ async def test_deadline_cancels_membership_work(tmp_path: Path, monkeypatch: pyt
         await asyncio.Event().wait()
 
     harness.client.joined_members.side_effect = stall
-    await harness.callback(_request())
+    with capture_logs() as logs:
+        await harness.callback(_request())
+    assert logs == [
+        {
+            "event": "command_catalog_dropped",
+            "log_level": "info",
+            "reason": "timeout",
+            "sender": USER,
+            "room_id": ROOM,
+            "request_id": "r1",
+        },
+    ]
     harness.client.encrypted_to_device.assert_not_awaited()
     harness.client.joined_members.side_effect = None
     await harness.callback(_request())  # Same request can now be admitted again.
     harness.client.encrypted_to_device.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_inner_timeout_is_logged_as_catalog_failure(tmp_path: Path) -> None:
+    """A TimeoutError from the membership read is not the receiver deadline."""
+    harness = _setup(tmp_path)
+    harness.client.joined_members.side_effect = TimeoutError
+    with capture_logs() as logs:
+        await harness.callback(_request())
+    assert logs == [
+        {"event": "command_catalog_failed", "log_level": "warning", "sender": USER, "error_type": "TimeoutError"},
+    ]
+    harness.client.encrypted_to_device.assert_not_awaited()
 
 
 @pytest.mark.asyncio

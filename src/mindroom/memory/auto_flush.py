@@ -25,7 +25,7 @@ from mindroom.constants import tracking_dir
 from mindroom.contacts.turns import contact_session_check
 from mindroom.durable_write import write_json_file_durable
 from mindroom.helper_usage import HelperUsageOwner, record_helper_usage
-from mindroom.history.conversation_text import one_line, utterances
+from mindroom.history.conversation_text import is_draft_run, one_line, utterances
 from mindroom.history.session_runs import (
     DELEGATION_SESSION_PREFIX,
     Cursor,
@@ -180,6 +180,8 @@ def _progress(
 
 def _run_lines(run: AnyRunRecord) -> list[str]:
     """Return what was said in one turn as the ``speaker: text`` lines auto-flush extracts memories from."""
+    if is_draft_run(run):
+        return []  # Do not send draft input or output to a background model with its own tool policy.
     lines: list[str] = []
     for said in utterances(run):
         cleaned = one_line(redact_memory_text(said.unredacted))

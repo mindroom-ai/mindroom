@@ -31,9 +31,11 @@ from mindroom.services.launchd import _generate_plist
 from mindroom.services.launchd import _get_log_args as _get_launchd_log_args
 from mindroom.services.launchd import _get_log_command as _get_launchd_log_command
 from mindroom.services.launchd import _get_service_environment as _get_launchd_service_environment
+from mindroom.services.launchd import _get_service_status as _get_launchd_service_status
 from mindroom.services.launchd import _restart_service as _restart_launchd_service
 from mindroom.services.launchd import _start_service as _start_launchd_service
 from mindroom.services.launchd import _stop_service as _stop_launchd_service
+from mindroom.services.launchd import manager as launchd_manager
 from mindroom.services.manager import get_service_manager
 from mindroom.services.runtime import resolve_service_environment
 from mindroom.services.systemd import _generate_unit_file, _get_unit_name
@@ -384,6 +386,71 @@ def test_systemd_lifecycle_actions_propagate_systemctl_errors(mock_run: MagicMoc
     assert stop_result.message == "Failed to stop service: unit failed"
     assert restart_result.success is False
     assert restart_result.message == "Failed to restart service: unit failed"
+
+
+def test_launchd_service_status_times_out_without_a_verified_pid(tmp_path: Path) -> None:
+    """A stuck launchctl status check is bounded and never reports a live service PID."""
+    plist = tmp_path / "installed.plist"
+    plist.touch()
+    with (
+        patch("mindroom.services.launchd._get_plist_path", return_value=plist),
+        patch("mindroom.services.launchd.os.getuid", return_value=501),
+        patch("mindroom.services.launchd.subprocess.run", side_effect=subprocess.TimeoutExpired("launchctl", 5)) as run,
+    ):
+        assert _get_launchd_service_status() == ServiceStatus(installed=True, running=None)
+    run.assert_called_once_with(
+        ["launchctl", "print", "gui/501/chat.mindroom.local"],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+
+
+@pytest.mark.parametrize(
+    ("args", "expected_exit", "message"),
+    [
+        (["status", "--logs", "0"], 0, "status unknown"),
+        (["start"], 1, "Could not determine whether the service is running"),
+    ],
+)
+def test_launchd_cli_does_not_treat_a_status_timeout_as_stopped(
+    tmp_path: Path,
+    args: list[str],
+    expected_exit: int,
+    message: str,
+) -> None:
+    """Status reports the failed probe and start never bootstraps an unverified job."""
+    plist = tmp_path / "installed.plist"
+    plist.touch()
+    with (
+        patch("mindroom.cli.service._get_service_manager", return_value=launchd_manager),
+        patch("mindroom.services.launchd._get_plist_path", return_value=plist),
+        patch("mindroom.services.launchd.subprocess.run", side_effect=subprocess.TimeoutExpired("launchctl", 5)) as run,
+    ):
+        result = runner.invoke(app, ["service", *args])
+
+    assert result.exit_code == expected_exit, result.output
+    assert message in result.output
+    run.assert_called_once()
+    assert run.call_args.args[0][:2] == ["launchctl", "print"]
+
+
+def test_launchd_stop_attempts_bootout_after_a_status_timeout(tmp_path: Path) -> None:
+    """A timed-out print is not proof the installed service has stopped."""
+    plist = tmp_path / "installed.plist"
+    plist.touch()
+    bootout = ["launchctl", "bootout", "gui/501", str(plist)]
+    with (
+        patch("mindroom.services.launchd._get_plist_path", return_value=plist),
+        patch("mindroom.services.launchd.os.getuid", return_value=501),
+        patch(
+            "mindroom.services.launchd.subprocess.run",
+            side_effect=[subprocess.TimeoutExpired("launchctl", 5), subprocess.CompletedProcess(bootout, 0)],
+        ) as run,
+    ):
+        assert _stop_launchd_service() == ServiceActionResult(success=True, message="Service stopped")
+    assert [c.args[0] for c in run.call_args_list] == [["launchctl", "print", "gui/501/chat.mindroom.local"], bootout]
 
 
 @patch("mindroom.services.launchd.os.getuid", return_value=501)

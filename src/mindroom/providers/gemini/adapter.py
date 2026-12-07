@@ -22,7 +22,7 @@ from pydantic.alias_generators import to_camel
 
 from mindroom.constants import PROVIDER_ENV_KEYS
 from mindroom.credentials.environment import get_secret_from_env
-from mindroom.llm.errors import QUOTA_EXHAUSTED, InvalidRequest, ProviderError
+from mindroom.llm.errors import QUOTA_EXHAUSTED, InvalidRequest, ProviderError, ToolFreeRequestUnsupported
 from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import system_text
 from mindroom.llm.provider import Capabilities, ModelIdentity
@@ -187,9 +187,13 @@ class GeminiProvider:
     def context_key(self, request: ModelRequest) -> str | None:
         """Fingerprint the effective generation config and body overrides that can change cache accounting."""
         extra_body = self.settings.effective_http_extra_body()
-        if "contents" in extra_body or (disables_tools(request.tool_choice) and extra_body):
+        if "contents" in extra_body:
             return None
-        config = self._request_config(replace(request, messages=()), None)
+        try:
+            config = self._request_config(replace(request, messages=()), None)
+        except ToolFreeRequestUnsupported:
+            # Sizing this history must not reject a request that could answer on a different route.
+            return None
         if not isinstance(config, dict):
             config = config.model_dump(mode="json", exclude_none=True, exclude={"http_options"})
         # Typed system text takes precedence; it already contributes through the message prefixes.
@@ -211,7 +215,7 @@ class GeminiProvider:
         gemini_request_parts(
             request.messages[start:],
             parts,
-            tools=self._generation_config(request, None).get("tools", ()),
+            tools=() if request.tool_free_text else self._generation_config(request, None).get("tools", ()),
             server_tool_parts=self._sends_server_tool_parts(request),
             static=not start,
             fallback_model=request.fallback_model,
@@ -220,7 +224,7 @@ class GeminiProvider:
     async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
         """Send one streamed ``generateContent`` request and yield its events.
 
-        Media uploads happen first, so their SDK and transport errors are normalized too.
+        Validate the config before uploading media; normalize SDK and transport errors from both calls.
         """
         timer = TurnTimer(text_decode_only=True)
         reply = GeminiReply()
@@ -236,24 +240,15 @@ class GeminiProvider:
         # The client, which ``client_params`` can switch to Vertex AI, names the route; Vertex AI has no Files API.
         upload = None if client.vertexai else partial(uploaded_file_uri, client, provider=provider)
         try:
-            contents, system_instruction = await format_contents(
+            config = self._request_config(request, system_text(request.messages) or None)
+            contents = await format_contents(
                 request.messages,
                 MediaRoute(provider, upload),
                 # A decision request asks for no server-side tool parts (``without_tool_selection``).
                 server_tool_parts=self._sends_server_tool_parts(request),
                 fallback_model=request.fallback_model,
             )
-            _, injected = apply_request_headers({})
-            routing = (
-                cache_route_stamp(
-                    self.cache_route_key,
-                    self._cache_route_key(injected),
-                    warm_only=request.overrides.warm_cache_only,
-                )
-                if injected
-                else None
-            )
-            config = self._request_config(request, system_instruction, injected)
+            routing = self._dispatch_routing(config, warm_only=request.overrides.warm_cache_only)
             # The request dicts use google-genai's field names; the SDK validates them into its types.
             call = {"model": self.identity.id, "contents": cast("Any", contents), "config": cast("Any", config or None)}
             await request.on_send(_sent_body(call))
@@ -294,23 +289,47 @@ class GeminiProvider:
             raw_stop_reason=reply.finish_reason if resolved_stop in ABNORMAL_STOP_REASONS else None,
         )
 
+    def _dispatch_routing(
+        self,
+        config: dict[str, Any] | GenerateContentConfig,
+        *,
+        warm_only: bool,
+    ) -> str | None:
+        """Apply dynamic headers after media is ready and report any routing change."""
+        _, injected = apply_request_headers({})
+        if not injected:
+            return None
+        if isinstance(config, dict):
+            options = config["http_options"]
+            options["headers"] = merge_gemini_headers(options.get("headers"), injected)
+        elif (http_options := config.http_options) is not None:
+            http_options.headers = merge_gemini_headers(http_options.headers, injected)
+        return cache_route_stamp(self.cache_route_key, self._cache_route_key(injected), warm_only=warm_only)
+
     def _request_config(
         self,
         request: ModelRequest,
         system_instruction: str | list[Any] | None,
-        injected: Mapping[str, str] | None = None,
     ) -> dict[str, Any] | GenerateContentConfig:
-        """Return the generation config of one request; a decision request keeps its function schemas uncallable."""
-        config = self._generation_config(request, system_instruction, injected)
+        """Return the generation config, suppressing tools and rejecting opaque settings when tools are disabled."""
+        config = self._generation_config(request, system_instruction)
         if disables_tools(request.tool_choice):
-            return self._no_tools_config(config, plain_text=request.overrides.plain_text)
+            if self.settings.effective_http_extra_body():
+                msg = "Cannot disable tools with Gemini body overrides. Configure a tool-free model or fallback."
+                raise ToolFreeRequestUnsupported(msg, provider=self.identity.provider)
+            return without_tool_selection(
+                config,
+                vertexai=self._client_params()["vertexai"],
+                provider=self.identity.provider,
+                text_reply=request.tool_free_text,
+                plain_text=request.overrides.plain_text,
+            )
         return config
 
     def _generation_config(
         self,
         request: ModelRequest,
         system_instruction: str | list[Any] | None,
-        injected: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
         """Return the authored and generated generation config of one request, its tools as it sends them."""
         settings = self.settings
@@ -333,9 +352,6 @@ class GeminiProvider:
             **settings.resolved_generation_config(),
             **{key: value for key, value in dedicated.items() if value is not None},
         }
-        if injected:
-            http_options = config["http_options"]
-            http_options["headers"] = merge_gemini_headers(http_options.get("headers"), injected)
         if system_instruction is not None:
             config["system_instruction"] = system_instruction
         if request.output_schema is not None:
@@ -398,18 +414,6 @@ class GeminiProvider:
         elif declarations is not None:
             chosen["tools"] = [declarations]
         return chosen
-
-    def _no_tools_config(self, config: dict[str, Any], *, plain_text: bool) -> dict[str, Any] | GenerateContentConfig:
-        """Keep function schemas but disable function calling and native tools."""
-        settings = self.settings
-        if settings.effective_http_extra_body():
-            msg = "Participation decisions cannot safely apply Gemini body overrides"
-            raise ValueError(msg)
-        return (
-            without_tool_selection(config, vertexai=self._client_params()["vertexai"], plain_text=plain_text)
-            if config or plain_text
-            else config
-        )
 
     def _sdk_client(self) -> Client:
         if self._client is None:

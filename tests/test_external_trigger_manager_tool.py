@@ -166,6 +166,7 @@ async def test_create_trigger_uses_current_context_and_hides_public_key(tmp_path
         "new_thread": False,
         "reopen_on_fire": False,
         "silent": False,
+        "draft_only": False,
         "room_id": "lobby",
         "thread_id": "$thread",
     }
@@ -225,6 +226,7 @@ async def test_private_agent_create_trigger_uses_owner_as_scope_owner(tmp_path: 
         "new_thread": False,
         "reopen_on_fire": False,
         "silent": False,
+        "draft_only": False,
         "room_id": "lobby",
         "thread_id": "$thread",
     }
@@ -262,6 +264,7 @@ async def test_private_agent_create_trigger_accepts_current_dynamic_room(tmp_pat
         "new_thread": False,
         "reopen_on_fire": False,
         "silent": False,
+        "draft_only": False,
         "room_id": "!private:example.org",
         "thread_id": "$thread",
     }
@@ -679,6 +682,7 @@ async def test_admin_can_create_trigger_for_configured_cross_target(tmp_path: Pa
         "new_thread": False,
         "reopen_on_fire": False,
         "silent": False,
+        "draft_only": False,
         "room_id": "other-room",
         "thread_id": "$target-thread",
     }
@@ -756,6 +760,7 @@ async def test_admin_create_trigger_for_private_cross_target_keeps_admin_owner(t
         "new_thread": False,
         "reopen_on_fire": False,
         "silent": False,
+        "draft_only": False,
         "room_id": "other-room",
         "thread_id": None,
     }
@@ -805,6 +810,7 @@ async def test_create_trigger_room_escape_reopen_on_fire_and_room_key_context(tm
             "new_thread": False,
             "reopen_on_fire": True,
             "silent": False,
+            "draft_only": False,
             "room_id": "!lobby:example.org",
             "thread_id": "$thread",
         }

@@ -39,7 +39,8 @@ def desktop_journal_path(storage_root: Path) -> Path:
 
 
 def controller_journal_key(controller: PinnedMatrixDevice) -> str:
-    """Return the canonical controller identity stored in the command journal."""
+    """Encode the pinned device key shared by the journal and the native protocol."""
+    # Preserve the original JSON whitespace and ASCII escaping; these keys are persisted.
     return json.dumps([controller.user_id, controller.device_id, controller.ed25519])
 
 

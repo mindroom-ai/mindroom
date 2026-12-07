@@ -1733,6 +1733,7 @@ depends_on = [
     "mindroom.delegation.cost",
     "mindroom.error_handling",
     "mindroom.history.run_checkpoint",
+    "mindroom.turn_restrictions",
 ]
 visibility = ["mindroom.approval.continuation_runner"]
 
@@ -2999,6 +3000,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.external_triggers.executor"
 depends_on = [
+    "mindroom.turn_restrictions",
     "mindroom.constants",
     "mindroom.external_triggers.models",
     "mindroom.hooks.sender",
@@ -3015,6 +3017,7 @@ depends_on = [
 [[interfaces]]
 from = ["mindroom.external_triggers.executor"]
 expose = [
+    "ExternalTriggerReopenPermissionError",
     "execute_external_trigger",
     "is_external_trigger_owner_joined_target_room",
     "post_external_trigger_notice",
@@ -5031,6 +5034,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.execution_preparation"
 depends_on = [
+    "mindroom.tool_system.context_scope",
     "mindroom.agent_loop",
     "mindroom.constants",
     "mindroom.entity_resolution",
@@ -5261,6 +5265,7 @@ depends_on = [
     "mindroom.history.types",
     "mindroom.llm",
     "mindroom.tool_system.context_bound_streams",
+    "mindroom.tool_system.context_scope",
     "mindroom.logging_config",
     "mindroom.timing",
 ]
@@ -5409,6 +5414,7 @@ depends_on = [
     "mindroom.providers.anthropic.stored_turns",
     "mindroom.providers.cache_ladder",
     "mindroom.providers.claude_wire_blocks",
+    "mindroom.providers.tool_policy",
     "mindroom.model_defaults",
 ]
 visibility = ["mindroom.providers.anthropic.messages"]
@@ -5825,6 +5831,7 @@ depends_on = [
     "mindroom.thread_tags",
     "mindroom.logging_config",
     "mindroom.requester_identity",
+    "mindroom.turn_restrictions",
 ]
 
 [[modules]]
@@ -7596,6 +7603,7 @@ path = "mindroom.desktop.bridge_session"
 depends_on = [
     "mindroom.desktop.bridge",
     "mindroom.desktop.browser_extension_hub",
+    "mindroom.desktop.browser_extension_install",
     "mindroom.desktop.command_journal",
     "mindroom.desktop.filesystem",
     "mindroom.desktop.login_environment",
@@ -8255,6 +8263,7 @@ depends_on = [
     "mindroom.logging_config",
     "mindroom.matrix.room_thread_pages",
     "mindroom.matrix.room_thread_reads",
+    "mindroom.turn_restrictions",
 ]
 
 [[modules]]
@@ -9393,6 +9402,7 @@ depends_on = [
 path = "mindroom.tool_system.context_scope"
 depends_on = []
 visibility = [
+    "mindroom.execution_preparation",
     "mindroom.workflow_runs.peer_delivery",
     "mindroom.agent_loop",
     "mindroom.approval.plugin_decisions",
@@ -9449,6 +9459,7 @@ visibility = [
     "mindroom.delegation.parent_updates",
     "mindroom.delegation.targets",
     "mindroom.history.compaction",
+    "mindroom.history.summary_call",
     "mindroom.oauth.client",
     "mindroom.orchestration.tool_job_runtime",
     "mindroom.plugin_context",
@@ -10452,6 +10463,7 @@ visibility = ["mindroom.thread_summary.automatic"]
 path = "mindroom.thread_summary.automatic"
 depends_on = [
     "mindroom.ai_policy",
+    "mindroom.contacts.turns",
     "mindroom.entity_resolution",
     "mindroom.matrix.conversation_reads",
     "mindroom.matrix.provenance",
@@ -11832,7 +11844,7 @@ from = ["mindroom.matrix.source_provenance"]
 [[interfaces]]
 expose = ["TurnSource"]
 from = ["mindroom.matrix.source_provenance"]
-visibility = ["mindroom.reactive_triggers.dispatch", "mindroom.router.relay"]
+visibility = ["mindroom.external_triggers.executor", "mindroom.reactive_triggers.dispatch", "mindroom.router.relay"]
 
 [[interfaces]]
 expose = ["send_frozen_outcome"]
@@ -12153,6 +12165,7 @@ expose = [
     "get_detached_requester_context",
     "get_tool_runtime_context",
     "tool_runtime_context",
+    "turn_disallows_tools",
 ]
 from = ["mindroom.tool_system.context_scope"]
 
@@ -13548,6 +13561,7 @@ depends_on = [
     "mindroom.llm",
     "mindroom.prompt_message_tags",
     "mindroom.turn_origin",
+    "mindroom.turn_restrictions",
 ]
 visibility = [
     "mindroom.execution_preparation",
@@ -13617,7 +13631,7 @@ visibility = [
 [[modules]]
 path = "mindroom.providers.tool_policy"
 depends_on = []
-visibility = ["mindroom.providers.claude_code", "mindroom.providers.gemini", "mindroom.providers.github_copilot.adapter", "mindroom.providers.ollama.adapter", "mindroom.providers.openai"]
+visibility = ["mindroom.providers.anthropic.prompt_cache", "mindroom.providers.claude_code", "mindroom.providers.gemini", "mindroom.providers.github_copilot.adapter", "mindroom.providers.ollama.adapter", "mindroom.providers.openai"]
 
 # Owned provider adapters (stream-only, over mindroom.llm); the provider registry wires them in.
 [[modules]]
@@ -14559,7 +14573,6 @@ depends_on = [
     "mindroom.desktop.native_messaging_framing",
     "mindroom.desktop.native_protocol",
     "mindroom.desktop.pairing_client",
-    "mindroom.desktop.protocol",
     "mindroom.desktop.session",
     "mindroom.desktop.shell",
     "mindroom.desktop.sso",
@@ -15221,6 +15234,7 @@ path = "mindroom.agent_cli.cli_approval_recovery"
 depends_on = [
     "mindroom.owner_run_options",
     "mindroom.turn_origin",
+    "mindroom.turn_restrictions",
     "mindroom.agent_cli.session",
     "mindroom.agent_cli.delegation",
     "mindroom.agent_cli.events",

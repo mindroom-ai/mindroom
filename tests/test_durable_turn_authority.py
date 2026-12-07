@@ -176,6 +176,9 @@ async def test_tool_job_authority(tmp_path: Path, context: ToolRuntimeContext) -
         wildcard_only = TurnRestrictions(frozenset({ALL_CAPABILITIES}))
         with tool_runtime_context(replace(context, turn_restrictions=wildcard_only)):
             assert job_visible_to_current_follow_up(job)
+            assert not job_visible_to_current_follow_up(denied_job)
+        with tool_runtime_context(replace(context, turn_restrictions=replace(wildcard_only, no_tools=True))):
+            assert job_visible_to_current_follow_up(job)
             assert job_visible_to_current_follow_up(denied_job)
     finally:
         await runtime.shutdown()

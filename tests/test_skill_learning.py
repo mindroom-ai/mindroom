@@ -1155,6 +1155,8 @@ async def test_triage_fits_its_own_context_window_and_preserves_the_correction(
     [request] = triage.requests
     assert triage.request_tokens(request) <= 1_500
     assert request.output_schema is not None
+    assert request.overrides.prompt_cache is False
+    assert request.overrides.prompt_cache_ttl is None
     assert "proposed_rule" in request.messages[0].get_content_string()
     evidence = request.messages[-1].get_content_string()
     assert evidence.startswith("Session digest:\n")
@@ -1495,6 +1497,12 @@ async def test_a_review_creates_views_and_patches_with_only_skill_tools(
     assert (root / "deploy-checks/SKILL.md").read_text().endswith("2. Retry.\n")
     assert all(tools == {"skill", "skill_manage"} for tools in model.offered_tools)
     assert {request.overrides.prompt_cache_ttl for request in model.received} == {"5m"}
+    system = model.received[0].messages[0]
+    assert system.role == "system"
+    assert (
+        "For an existing skill, keep its `description` verbatim unless it no longer accurately "
+        "tells the agent when to load the skill." in system.get_content_string()
+    )
     # Provider adapters must leave tool selection on, or the reviewer can never call skill_manage.
     assert not any(disables_tools(request.tool_choice) for request in model.received)
     evidence = model.requests[0][-1]

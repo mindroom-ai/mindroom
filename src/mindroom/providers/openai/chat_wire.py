@@ -16,7 +16,6 @@ from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from functools import cache
 from typing import TYPE_CHECKING, Any, Literal
-from urllib.parse import urlsplit
 
 from mindroom.llm.errors import MALFORMED_TOOL_CALL, ProviderError, ProviderUnavailable
 from mindroom.llm.messages import is_context_gauge_message, tool_result_view, with_joined_system
@@ -39,10 +38,11 @@ from mindroom.providers.names import (
     is_openrouter_gemini_model,
     is_unpinned_openrouter_route,
 )
+from mindroom.providers.openai.adapter_common import native_tool_kind
 from mindroom.providers.openai.media import chat_audio_part, chat_file_part, chat_image_part, chat_video_part
 from mindroom.providers.openai.schema import strict_response_schema
 from mindroom.providers.openai.tool_ids import chat_call_id, reformat_tool_call_ids
-from mindroom.providers.tool_policy import disable_tool_selection, disables_tools
+from mindroom.providers.tool_policy import disable_tool_selection
 from mindroom.providers.wire_options import merge_body_layers, merge_headers
 
 if TYPE_CHECKING:
@@ -69,8 +69,6 @@ __all__ = [
     "deepseek_request_thinks",
     "folds_chat_tool_context_gauge",
     "function_definition",
-    "is_openrouter_endpoint",
-    "native_tool_kind",
     "sdk_call_kwargs",
     "wraps_openrouter_gemini_tool_results",
 ]
@@ -78,8 +76,6 @@ __all__ = [
 # The two SDK endpoints the OpenAI family calls: ``chat.completions.create`` and ``responses.create``.
 type _SDKEndpoint = Literal["chat", "responses"]
 
-# Groq Compound runs hosted tools on its own, which a decision that must not run tools cannot allow.
-_GROQ_COMPOUND_MODELS = frozenset({"groq/compound", "groq/compound-mini", "compound-beta", "compound-beta-mini"})
 # Cerebras rejects parallel tool calls on this model.
 _CEREBRAS_SERIAL_TOOL_MODEL = "llama-4-scout-17b-16e-instruct"
 # Routes that stream usage in the last chunk unasked; Cerebras does not take the ``stream_options`` that ask for it.
@@ -465,44 +461,6 @@ def _deepseek_thinking(params: dict[str, Any], settings: ChatSettings) -> None:
     params["extra_body"] = {"thinking": switch, **(params.get("extra_body") or {})}
 
 
-def is_openrouter_endpoint(route: str, endpoint: str | None) -> bool:
-    """Recognize either the named route or an OpenRouter host behind an OpenAI-compatible route."""
-    return route == "openrouter" or (urlsplit(endpoint or "").hostname or "").rstrip(".") == "openrouter.ai"
-
-
-def native_tool_kind(params: Mapping[str, Any], model_id: str, *, openrouter: bool = False) -> str | None:
-    """Name the hosted search or tools a Chat request can run regardless of ``tool_choice``."""
-    extra_body = params.get("extra_body")
-    sources = [params, extra_body] if isinstance(extra_body, Mapping) else [params]
-    model_ids = [model_id, *(str(source.get("model", "")) for source in sources)]
-    if any(candidate.casefold() in _GROQ_COMPOUND_MODELS for candidate in model_ids) or any(
-        source.get("compound_custom") is not None for source in sources
-    ):
-        return "Groq Compound tools"
-    model_ids.extend(str(candidate) for source in sources for candidate in source.get("models") or [])
-    if any(source.get("web_search_options") is not None for source in sources) or any(
-        marker in candidate.casefold() for candidate in model_ids for marker in ("-search-api", "-search-preview")
-    ):
-        return "Chat Completions search"
-    if openrouter:
-        if any(source.get("preset") for source in sources) or any(
-            "@preset/" in model.casefold() for model in model_ids
-        ):
-            return "OpenRouter presets"
-        # Disabling the web plugin doesn't disable search performed by the Sonar model itself.
-        if any(model.casefold().startswith("perplexity/sonar") for model in model_ids):
-            return "OpenRouter Sonar search"
-    plugins = (
-        extra_body.get("plugins", params.get("plugins")) if isinstance(extra_body, Mapping) else params.get("plugins")
-    )
-    if any("online" in candidate.casefold().split(":")[1:] for candidate in model_ids) or any(
-        isinstance(plugin, Mapping) and plugin.get("id") == "web" and plugin.get("enabled") is not False
-        for plugin in plugins or []
-    ):
-        return "OpenRouter search"
-    return None
-
-
 def _add_tools(
     params: dict[str, Any],
     tool_dicts: list[dict[str, Any]],
@@ -537,10 +495,15 @@ def configured_chat_native_tool_kind(
     """Detect hosted tools from authored Chat settings without building an adapter or sending a request."""
     params = {key: value for key, value in settings.request_fields().items() if value is not None}
     _authored_body(params, settings, route)
-    return native_tool_kind(params, model_id, openrouter=openrouter)
+    return native_tool_kind(params, model_id, chat_completions=True, openrouter=openrouter)
 
 
-def _add_route_params(params: dict[str, Any], settings: ChatSettings, wire: ChatWire) -> None:
+def _add_route_params(
+    params: dict[str, Any],
+    *,
+    settings: ChatSettings,
+    wire: ChatWire,
+) -> None:
     """Apply authored request parameters, then the route's own rules on top of them."""
     _authored_body(params, settings, wire.route)
     if wire.route == "deepseek":
@@ -616,18 +579,11 @@ def chat_request_kwargs(
     )
     if output_tool:
         params["tool_choice"] = {"type": "function", "function": {"name": STRUCTURED_OUTPUT_TOOL}}
-    _add_route_params(params, settings, wire)
+    _add_route_params(params, settings=settings, wire=wire)
     if plain_text:
         params.pop("response_format", None)
         if isinstance(extra_body := params.get("extra_body"), Mapping):
             params["extra_body"] = {key: value for key, value in extra_body.items() if key != "response_format"}
-    if (
-        disables_tools(tool_choice)
-        and (native := native_tool_kind(params, model_id, openrouter=is_openrouter_endpoint(wire.route, wire.endpoint)))
-        is not None
-    ):
-        msg = f"Tool-free requests cannot disable native {native}"
-        raise ValueError(msg)
     # Inspect the same routing fields as the final body, including SDK extra_body overrides.
     body = merge_body_layers(params, params.get("extra_body")) if wire.route == "openrouter" else params
     params = {

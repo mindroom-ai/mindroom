@@ -40,8 +40,14 @@ _MACOS_DESKTOP_DEPENDENCIES = [
     "pyobjc-framework-cocoa",
 ]
 
-_SETUP_MISSING = "Complete setup in the MindRoom app or run the `mindroom desktop setup` command from your agent chat."
-_SETUP_DISABLED = "Desktop access is disabled in the saved setup. Enable it in the MindRoom app before starting."
+_SETUP_MISSING = (
+    "For GUI setup, open Computer access in MindRoom Chat. For CLI setup, run the `mindroom desktop setup` "
+    "command shown in your agent chat."
+)
+_SETUP_DISABLED = (
+    "Desktop access is disabled in the saved configuration. Rerun `mindroom desktop setup` for CLI use, "
+    "or use Computer access in MindRoom Chat for GUI setup."
+)
 _SHELL_WARNING = (
     "Warning: shell commands run as your user account with its full access, including files outside the "
     "selected folders, the network, and anything your login shell profile exports. Selected folders and the "
@@ -468,7 +474,7 @@ def desktop_setup(
     allow_app: list[str] | None = typer.Option(  # noqa: B008
         None,
         "--allow-app",
-        help="Save allowed app IDs, or choose apps later in the macOS app.",
+        help="Save allowed app IDs for CLI runs. Use Computer access in MindRoom Chat for GUI setup.",
         rich_help_panel="Access",
     ),
     user_id: str | None = _USER_ID_OPTION,
@@ -478,7 +484,7 @@ def desktop_setup(
     config_path: Path | None = _CONFIG_PATH_OPTION,
     storage_path: Path | None = _STORAGE_PATH_OPTION,
 ) -> None:
-    """Pair and save the connection shared with the macOS app."""
+    """Pair and save the desktop connection for CLI use."""
     from mindroom.constants import runtime_matrix_homeserver  # noqa: PLC0415
     from mindroom.desktop.native_config import (  # noqa: PLC0415
         NativeConfigError,
@@ -526,7 +532,7 @@ def desktop_setup(
             previous = load_native_config(path)
             base_revision = previous.revision
         except NativeConfigError as exc:
-            # Setup saves fresh settings, so it also repairs a malformed or exposed file.
+            # Setup can replace malformed JSON but must not overwrite a valid config with unsafe permissions.
             if exc.code not in {"configuration_missing", "configuration_repair_required"}:
                 raise
             previous = None
@@ -561,13 +567,15 @@ def desktop_setup(
     except (DesktopCommandJournalError, DesktopSessionError, ValueError) as exc:
         print_literal("[red]Desktop setup failed:[/red] ", exc, console=_error_console)
         raise typer.Exit(1) from None
-    _console.print("Setup saved for both the terminal and MindRoom app.")
+    _console.print("Desktop connection saved.")
     if not config.has_local_capability:
         _console.print(
-            "In MindRoom, open Computer access and choose apps, folders, or shell access, "
-            "or run `mindroom desktop access`.",
+            "Choose what to share before starting: use `mindroom desktop run --allow-app APPLICATION_ID` for one run, "
+            "or save folder or shell access with `mindroom desktop access --allow-folder PATH` or "
+            "`mindroom desktop access --shell`.",
         )
-    _console.print("After confirming in chat, start access in the app or run `mindroom desktop run`.")
+    _console.print("After confirming in chat, run `mindroom desktop run` to start this connection.")
+    _console.print("To start from MindRoom Chat instead, set up a separate connection under Computer access.")
 
 
 def _build_setup_config(
@@ -677,7 +685,7 @@ def desktop_access(
     config_path: Path | None = _CONFIG_PATH_OPTION,
     storage_path: Path | None = _STORAGE_PATH_OPTION,
 ) -> None:
-    """Save the read-only folders and shell access shared with the macOS app.
+    """Show or save read-only folders and shell access for the CLI bridge.
 
     Options you leave out keep their saved values.
     """
@@ -836,8 +844,7 @@ def desktop_run(
     browser_user_data_dir: Path | None = typer.Option(  # noqa: B008
         None,
         "--browser-user-data-dir",
-        help="Existing browser user-data root containing the profile where the extension is installed.",
-        rich_help_panel="Browser extension",
+        hidden=True,
     ),
     browser_timeout_seconds: int | None = typer.Option(
         None,
@@ -893,6 +900,8 @@ def desktop_run(
     from mindroom.logging_config import setup_logging  # noqa: PLC0415
     from mindroom.matrix.olm_to_device import OlmToDeviceError  # noqa: PLC0415
 
+    if browser_user_data_dir is not None:
+        _error_console.print("[yellow]Warning:[/yellow] --browser-user-data-dir is deprecated and ignored.")
     runtime_paths = _activate_desktop_runtime(config_path, storage_path=storage_path)
     setup_logging(level=log_level.upper(), runtime_paths=runtime_paths)
     try:
@@ -906,14 +915,12 @@ def desktop_run(
             jpeg_quality=jpeg_quality,
             browser_extension=browser_extension,
             browser_executable=browser_executable,
-            browser_user_data_dir=browser_user_data_dir,
             browser_timeout_seconds=browser_timeout_seconds,
         )
         _require_saved_shell_for_auto_approval(config, shell_auto_approve_minutes)
         _validate_browser_options(
             enabled=config.browser.enabled,
             executable_path=config.browser.executable_path if config.browser.enabled else browser_executable,
-            user_data_dir=config.browser.user_data_dir if config.browser.enabled else browser_user_data_dir,
         )
         session = load_desktop_session(desktop_session_path(runtime_paths))
         http_headers = desktop_http_headers(
@@ -962,7 +969,6 @@ def _resolve_run_config(
     jpeg_quality: int | None,
     browser_extension: bool | None,
     browser_executable: Path | None,
-    browser_user_data_dir: Path | None,
     browser_timeout_seconds: int | None,
 ) -> NativeDesktopConfig:
     """Resolve one run without combining a new controller with saved authority."""
@@ -970,6 +976,7 @@ def _resolve_run_config(
         NativeBrowserConfig,
         NativeCaptureConfig,
         NativeConfigError,
+        NativeControllerEntry,
         NativeDesktopConfig,
         load_native_config,
         native_config_path,
@@ -1000,9 +1007,7 @@ def _resolve_run_config(
             config = NativeDesktopConfig(
                 revision=0,
                 enabled=True,
-                controller=controller,
-                allowed_requester_ids=tuple(allow_requester),
-                allowed_agent_names=tuple(allow_agent),
+                controllers=(NativeControllerEntry(controller, tuple(allow_requester), tuple(allow_agent)),),
                 allowed_app_ids=tuple(allow_app),
                 capture=NativeCaptureConfig(),
                 browser=NativeBrowserConfig(),
@@ -1040,9 +1045,6 @@ def _resolve_run_config(
             executable_path=browser_executable.expanduser().resolve()
             if browser_executable is not None
             else config.browser.executable_path,
-            user_data_dir=browser_user_data_dir.expanduser().resolve()
-            if browser_user_data_dir is not None
-            else config.browser.user_data_dir,
             timeout_seconds=browser_timeout_seconds
             if browser_timeout_seconds is not None
             else config.browser.timeout_seconds,
@@ -1050,11 +1052,12 @@ def _resolve_run_config(
     )
     if not config.has_local_capability:
         msg = (
-            "Choose and save apps, folders, or shell access in MindRoom > Computer access, run "
-            "`mindroom desktop access`, or pass --allow-app APPLICATION_ID for this run."
+            "Choose and save apps, folders, or shell access in MindRoom Chat > Computer access, use "
+            "`mindroom desktop run --allow-app APPLICATION_ID` for one run, or save folder or shell access with "
+            "`mindroom desktop access --allow-folder PATH` or `mindroom desktop access --shell` before `mindroom desktop run`."
         )
         raise NativeConfigError("configuration_missing", msg)
-    return NativeDesktopConfig.from_payload(config.to_payload(), validate_browser_paths=False)
+    return config
 
 
 def _require_saved_shell_for_auto_approval(config: NativeDesktopConfig, minutes: int | None) -> None:
@@ -1068,23 +1071,15 @@ def _validate_browser_options(
     *,
     enabled: bool,
     executable_path: Path | None,
-    user_data_dir: Path | None,
 ) -> None:
-    """Reject browser-extension options that cannot describe a usable local profile."""
-    if not enabled and (executable_path is not None or user_data_dir is not None):
+    """Reject a browser executable override that cannot be used."""
+    if not enabled and executable_path is not None:
         _error_console.print(
-            "[red]Error:[/red] --browser-executable and --browser-user-data-dir require --browser-extension.",
+            "[red]Error:[/red] --browser-executable requires --browser-extension.",
         )
         raise typer.Exit(2)
     if executable_path is not None and not executable_path.expanduser().is_file():
         print_literal("[red]Error:[/red] Browser executable does not exist: ", executable_path, console=_error_console)
-        raise typer.Exit(2)
-    if user_data_dir is not None and not user_data_dir.expanduser().is_dir():
-        print_literal(
-            "[red]Error:[/red] Browser user-data directory does not exist: ",
-            user_data_dir,
-            console=_error_console,
-        )
         raise typer.Exit(2)
 
 
@@ -1236,15 +1231,25 @@ def desktop_install_browser_extension(
         _print_plain("Registered Native Messaging manifests:")
         for item in result.manifests:
             print_literal(f"  - {item.browser_name}: ", item.manifest_path, console=_console)
-    else:
+    if not result.inspection["browsers"]:
         _print_plain(
-            "No installed Chromium-family browser profile directories were detected. "
-            "Pass --all-browsers to pre-register manifests.",
+            "No installed Chromium-family browsers were detected. Pass --all-browsers to pre-register manifests.",
         )
+    registration_failed = False
+    for browser in result.inspection["browsers"]:
+        if error := browser["error"]:
+            print_literal(f"{browser['browser_name']}: ", error["message"], console=_error_console)
+            registration_failed = True
+    if registration_failed:
+        raise typer.Exit(1)
     _print_plain(f"Chrome Web Store: {MINDROOM_CHROME_WEB_STORE_URL}")
     _print_plain(
         "Next step: install MindRoom Browser Control from the Chrome Web Store above, or use 'Load unpacked' "
         "in chrome://extensions or brave://extensions with Developer mode enabled, then select the Extension directory.",
+    )
+    _print_plain(
+        "Already using the unpacked extension? Choose Reload in its popup. If there is no prompt, "
+        "reload it once from your browser's extensions page.",
     )
 
 

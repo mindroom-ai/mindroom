@@ -38,7 +38,6 @@ let port = null;
 let instanceId;
 let relayConnected = false;
 let hubBundledVersion = null;
-let hubOutdated = false;
 let isActivePeer = false;
 let paused = false;
 let browserName = "Chromium";
@@ -616,7 +615,6 @@ async function handleRpc(method, params = {}) {
 
 function updateHubInfo(message = {}) {
   hubBundledVersion = typeof message.bundledExtensionVersion === "string" ? message.bundledExtensionVersion : null;
-  hubOutdated = message.outdated === true;
   isActivePeer = message.activePeer === true;
   chrome.runtime.sendMessage?.({ t: "hubInfoChanged" })?.catch(() => {});
 }
@@ -765,6 +763,35 @@ chrome.tabGroups?.onRemoved?.addListener(async (group) => {
   if (changed) persistTabOwnership();
 });
 
+function isNewerVersion(candidate, current) {
+  if (typeof candidate !== "string" || !/^(0|[1-9]\d{0,4})(\.(0|[1-9]\d{0,4})){0,3}$/.test(candidate)) return false;
+  const next = candidate.split(".").map(Number);
+  if (next.some((part) => part > 65535)) return false;
+  const running = current.split(".").map(Number);
+  for (let i = 0; i < 4; i++) {
+    const diff = (next[i] ?? 0) - (running[i] ?? 0);
+    if (diff) return diff > 0;
+  }
+  return false;
+}
+
+async function availableReloadVersion() {
+  const running = chrome.runtime.getManifest();
+  if (!running.key) return null;
+  try {
+    // getSelf needs no management permission. Store installs update through the browser.
+    if ((await chrome.management.getSelf()).installType !== "development") return null;
+    // Chat and the CLI can each replace this file while Chromium still runs the cached manifest.
+    const response = await fetch(chrome.runtime.getURL("manifest.json"), { cache: "no-store" });
+    if (!response.ok) return null;
+    const staged = await response.json();
+    if (staged?.manifest_version === 3 && staged.key === running.key && isNewerVersion(staged.version, running.version)) {
+      return staged.version;
+    }
+  } catch { /* The staged manifest may be absent or incomplete during installation. */ }
+  return null;
+}
+
 async function buildPopupStatus() {
   await ensureOwnershipLoaded();
   const allTabs = await chrome.tabs.query({});
@@ -774,7 +801,7 @@ async function buildPopupStatus() {
   return {
     connected: port !== null, relayConnected, paused, browserName,
     extensionVersion, bundledExtensionVersion: hubBundledVersion,
-    outdated: hubOutdated, isActivePeer,
+    reloadVersion: await availableReloadVersion(), isActivePeer,
     attachedTabs: attachedList,
     agentCreatedCount: agentCreatedTabs.size,
     activeTab: activeTab && typeof activeTab.id === "number" ? tabSummary(activeTab) : null,
@@ -788,6 +815,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     switch (message?.action) {
       case "getStatus":
         return await buildPopupStatus();
+      case "checkReload":
+        return { reloadVersion: await availableReloadVersion() };
       case "togglePause": {
         paused = !paused;
         try { await (localStorageArea ?? sessionStorageArea)?.set({ [PAUSED_STORAGE_KEY]: paused }); } catch { /* best-effort */ }
@@ -833,6 +862,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         sendMessage({ t: "event", method: "extension.activatePeer", params: [] });
         return await buildPopupStatus();
       case "reloadExtension":
+        if (!await availableReloadVersion()) throw new Error("No update is staged for this extension.");
         if (!localStorageArea) throw new Error("Cannot safely reload without local extension storage.");
         await localStorageArea.set({
           [PAUSED_STORAGE_KEY]: paused,

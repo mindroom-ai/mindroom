@@ -42,14 +42,17 @@ from mindroom.providers.identity import model_identity
 from mindroom.providers.model_families import parse_openai_gpt_version
 from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
 from mindroom.providers.names import provider_route
-from mindroom.providers.openai.adapter_common import SDKClients, uses_openai_local_tokenizer
+from mindroom.providers.openai.adapter_common import (
+    SDKClients,
+    is_openrouter_endpoint,
+    native_tool_kind,
+    uses_openai_local_tokenizer,
+)
 from mindroom.providers.openai.chat import ChatAdapter
 from mindroom.providers.openai.chat_wire import (
     ChatWire,
     configured_chat_native_tool_kind,
     deepseek_request_thinks,
-    is_openrouter_endpoint,
-    native_tool_kind,
 )
 from mindroom.providers.openai.codex_auth import (
     CODEX_BASE_URL,

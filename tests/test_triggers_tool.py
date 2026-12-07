@@ -302,6 +302,7 @@ async def test_watch_room_creates_rule_with_origin_default_cursor_and_notify(tmp
         "thread_key_from_event": False,
         "reopen_on_fire": False,
         "silent": False,
+        "draft_only": False,
         "prompt": "Alert me on urgent deploys.",
     }
     assert trigger["triage"] == {
@@ -1491,7 +1492,8 @@ async def test_unified_triggers_schema_size_and_required_arg_validation(tmp_path
     )
     assert len(by_name["triggers_read"].parameters["properties"]) == 8
     write = by_name["triggers_write"]
-    assert len(write.parameters["properties"]) == 43
+    assert len(write.parameters["properties"]) == 44
+    assert write.parameters["properties"]["draft_only"]["type"] == "boolean"
     assert write.parameters["properties"]["silent"] == {"type": "boolean"}
     assert write.parameters["properties"]["triage_judgment"] == {"type": "string"}
     assert write.parameters["properties"]["heartbeat_interval_seconds"] == {"type": "integer"}
@@ -3644,7 +3646,13 @@ async def test_shared_room_can_watch_pr_for_current_agent(tmp_path: Path) -> Non
         ),
     ):
         created = _payload(
-            await TriggersTools().triggers_write(action="watch_pr", repo="acme/demo", number=42, silent=True),
+            await TriggersTools().triggers_write(
+                action="watch_pr",
+                repo="acme/demo",
+                number=42,
+                silent=True,
+                draft_only=False,
+            ),
         )
     assert created["status"] == "ok", created
     assert "silent" not in created["trigger"]
@@ -3654,3 +3662,41 @@ async def test_shared_room_can_watch_pr_for_current_agent(tmp_path: Path) -> Non
         "!lobby:example.org",
         "watcher",
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "create_args",
+    [{"action": "create", "public_key": _PUBLIC_KEY}, {"action": "watch_room", "prompt": "Check."}],
+    ids=["direct", "reactive"],
+)
+async def test_draft_only_target_create_and_update(tmp_path: Path, create_args: dict[str, Any]) -> None:
+    """Both authoring paths default reopen, reject contradictory settings, and report the saved mode."""
+    _record_rooms(tmp_path)
+    tool = TriggersTools()
+    with tool_runtime_context(_context(tmp_path)):
+        create = create_args | {"trigger_id": "tr_draft"}
+        update = {"action": "update", "trigger_id": "tr_draft"}
+        for conflict in ({"reopen_on_fire": False}, {"silent": True}):
+            rejected = _payload(await tool.triggers_write(**create, draft_only=True, **conflict))
+            assert rejected["status"] == "error"
+            assert "Draft-only triggers require" in rejected["message"]
+
+        created = _payload(await tool.triggers_write(**create, draft_only=True))
+        assert created["status"] == "ok", created
+        assert created["trigger"]["target"]["draft_only"] is True
+        assert created["trigger"]["target"]["reopen_on_fire"] is True
+
+        for conflict in ({"reopen_on_fire": False}, {"silent": True}):
+            rejected = _payload(await tool.triggers_write(**update, **conflict))
+            assert rejected["status"] == "error"
+            assert "Draft-only triggers require" in rejected["message"]
+
+        disabled = _payload(await tool.triggers_write(**update, draft_only=False, reopen_on_fire=False))
+        assert disabled["trigger"]["target"]["draft_only"] is False
+        assert disabled["trigger"]["target"]["reopen_on_fire"] is False
+        tightened = _payload(await tool.triggers_write(**update, draft_only=True))
+        assert tightened["trigger"]["target"]["draft_only"] is True
+        assert tightened["trigger"]["target"]["reopen_on_fire"] is True
+        listed = _payload(await tool.triggers_read(action="list"))
+        assert listed["triggers"][0]["target"]["draft_only"] is True

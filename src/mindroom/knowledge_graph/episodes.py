@@ -20,7 +20,7 @@ from mindroom.automations.steps import AUTOMATION_HOOK_PREFIX, is_automation_hoo
 from mindroom.config.knowledge_graph import KNOWLEDGE_GRAPH_SOURCE_ID
 from mindroom.constants import HOOK_SOURCE_RUN_METADATA_KEY
 from mindroom.delegation.state import DELEGATION_FUNCTIONS
-from mindroom.history.conversation_text import one_line, run_requester, utterances
+from mindroom.history.conversation_text import is_draft_run, one_line, run_requester, utterances
 from mindroom.history.session_runs import DELEGATION_SESSION_PREFIX
 from mindroom.knowledge.search import KNOWLEDGE_SEARCH_TOOL_NAME
 from mindroom.knowledge_graph.store import EpisodeInput, EpisodeKind
@@ -190,7 +190,7 @@ def render_episodes(
     """Render one kind of episode from turns in log order, at most ``max_episode_chars`` each, split at run boundaries.
 
     ``names`` names each agent and person, so each speaks under one name and agents never as people, and
-    ``display_names`` holds each person's newest display name in the whole conversation, so a turn stored without one,
+    ``display_names`` holds each person's newest display name outside draft turns, so a turn stored without one,
     such as a stopped turn, names them as earlier turns did.
     """
     # Exploration and delegated prompts come from an agent, and their answers restate the tool results.
@@ -247,10 +247,11 @@ def render_episodes(
 
 
 def newest_display_names(turns: Sequence[LoggedRun]) -> dict[str, str]:
-    """Return the newest display name each sender's messages in ``turns``, in log order, carry."""
+    """Return the newest display name each sender's messages outside draft turns carry, in log order."""
     return {
         said.sender: said.display_name
         for turn in turns
+        if not is_draft_run(turn.run)
         for said in utterances(turn.run)
         if said.sender is not None and said.display_name is not None
     }
@@ -267,6 +268,8 @@ def _episode_items(
     speaker: Callable[[str | None], KnownEntity],
 ) -> list[tuple[str, str | None, KnownEntity]]:
     """Return a run's lines of one kind with who said each or called its tool, and the call each tool result lists."""
+    if is_draft_run(run):
+        return []  # Drafts are not evidence for background extraction.
     if episode_kind == "conversation":
         spoken = [(speaker(said.sender), said.unredacted) for said in utterances(run)]
         # A speaker's name holds no colon, since Graphiti reads a speaker up to the first colon.

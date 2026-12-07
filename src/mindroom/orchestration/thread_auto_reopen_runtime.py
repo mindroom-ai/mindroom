@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from mindroom.logging_config import get_logger
 from mindroom.requester_identity import is_persisted_managed_entity_id
@@ -18,6 +18,7 @@ from mindroom.thread_tags import (
     parse_thread_tag_record,
     remove_thread_tag,
 )
+from mindroom.turn_restrictions import authenticated_content_denials
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -39,6 +40,17 @@ type _ThreadKey = tuple[str, str]
 type _JoinedBot = tuple[AgentBot, nio.AsyncClient]
 
 
+@dataclass(frozen=True, slots=True)
+class _PendingReply:
+    reply_ts: int
+    no_tools: bool
+
+    def coalesce(self, other: _PendingReply | None) -> _PendingReply:
+        if other is None:
+            return self
+        return _PendingReply(max(self.reply_ts, other.reply_ts), self.no_tools or other.no_tools)
+
+
 @dataclass
 class ThreadAutoReopenCoordinator:
     """Clear a thread's ``resolved`` tag when a newer qualifying thread reply arrives."""
@@ -49,7 +61,7 @@ class ThreadAutoReopenCoordinator:
     bots: Callable[[], Mapping[str, AgentBot]]
     retry_delays: tuple[float, ...] = (1.0, 3.0)
     _seen_events: dict[tuple[str, str], None] = field(default_factory=dict, init=False)
-    _pending_ts: dict[_ThreadKey, int] = field(default_factory=dict, init=False)
+    _pending: dict[_ThreadKey, _PendingReply] = field(default_factory=dict, init=False)
     _in_flight: dict[_ThreadKey, asyncio.Task[None]] = field(default_factory=dict, init=False)
     _permission_warned_rooms: set[str] = field(default_factory=set, init=False)
     _stopped: bool = field(default=False, init=False)
@@ -61,7 +73,7 @@ class ThreadAutoReopenCoordinator:
     async def stop(self) -> None:
         """Stop scheduling checks and cancel all in-flight background reopen tasks."""
         self._stopped = True
-        self._pending_ts.clear()
+        self._pending.clear()
         tasks = list(self._in_flight.values())
         self._in_flight.clear()
         for task in tasks:
@@ -82,8 +94,12 @@ class ThreadAutoReopenCoordinator:
             del self._seen_events[next(iter(self._seen_events))]
         self._seen_events[event_key] = None
 
+        # The reply extractor checked the types of both fields.
+        sender = cast("str", source["sender"])
+        content = cast("Mapping[str, object]", source["content"])
+        no_tools = authenticated_content_denials(sender, content, self._is_managed_sender).no_tools
         key = (room_id, root)
-        self._pending_ts[key] = max(self._pending_ts.get(key, -1), origin_server_ts)
+        self._pending[key] = _PendingReply(origin_server_ts, no_tools).coalesce(self._pending.get(key))
         if (existing := self._in_flight.get(key)) is not None and not existing.done():
             return
         self._in_flight[key] = asyncio.create_task(self._process_thread(key), name=f"thread_auto_reopen:{room_id}")
@@ -91,12 +107,12 @@ class ThreadAutoReopenCoordinator:
     async def _process_thread(self, key: _ThreadKey) -> None:
         log = logger.bind(room_id=key[0], thread_root_id=key[1])
         try:
-            while not self._stopped and (reply_ts := self._pending_ts.pop(key, None)) is not None:
+            while not self._stopped and (pending := self._pending.pop(key, None)) is not None:
                 for delay in (0.0, *self.retry_delays):
                     if delay > 0:
                         await asyncio.sleep(delay)
-                        reply_ts = max(reply_ts, self._pending_ts.pop(key, -1))
-                    if self._stopped or await self._attempt_reopen(key, reply_ts, log):
+                        pending = pending.coalesce(self._pending.pop(key, None))
+                    if self._stopped or await self._attempt_reopen(key, pending, log):
                         break
                 else:
                     log.warning("thread_auto_reopen_exhausted", attempts=1 + len(self.retry_delays))
@@ -104,8 +120,8 @@ class ThreadAutoReopenCoordinator:
             if self._in_flight.get(key) is asyncio.current_task():
                 del self._in_flight[key]
 
-    async def _attempt_reopen(self, key: _ThreadKey, reply_ts: int, log: structlog.stdlib.BoundLogger) -> bool:
-        """Check ``resolved`` via one GET and clear if older than ``reply_ts``; return False to retry."""
+    async def _attempt_reopen(self, key: _ThreadKey, pending: _PendingReply, log: structlog.stdlib.BoundLogger) -> bool:
+        """Check ``resolved`` and clear if older than the pending reply; return False to retry."""
         room_id, root = key
         joined = self._joined_bots(room_id)
         if not joined:
@@ -117,9 +133,11 @@ class ThreadAutoReopenCoordinator:
             log.warning("thread_auto_reopen_read_failed", agent=reader_bot.agent_name, error=str(exc))
             return False
         record = None if content is None else parse_thread_tag_record(RESOLVED_THREAD_TAG, content)
-        if record is None or reply_ts <= int(record.set_at.timestamp() * 1000):
+        # A reply admitted during the read participates in the same reopen decision.
+        pending = pending.coalesce(self._pending.get(key))
+        if record is None or pending.reply_ts <= int(record.set_at.timestamp() * 1000):
             return True
-        return await self._clear_resolved(joined, key, record, log)
+        return await self._clear_resolved(joined, key, record, log, pending=pending)
 
     async def _clear_resolved(
         self,
@@ -127,6 +145,8 @@ class ThreadAutoReopenCoordinator:
         key: _ThreadKey,
         record: ThreadTagRecord,
         log: structlog.stdlib.BoundLogger,
+        *,
+        pending: _PendingReply,
     ) -> bool:
         room_id, root = key
         saw_transient = False
@@ -135,7 +155,14 @@ class ThreadAutoReopenCoordinator:
             if room is None or not room.power_levels.can_user_send_state(client.user_id, THREAD_TAGS_EVENT_TYPE):
                 continue
             try:
-                state = await remove_thread_tag(client, room_id, root, RESOLVED_THREAD_TAG, expected_record=record)
+                state = await remove_thread_tag(
+                    client,
+                    room_id,
+                    root,
+                    RESOLVED_THREAD_TAG,
+                    expected_record=record,
+                    no_tools=pending.no_tools,
+                )
             except ThreadTagsPermissionError:
                 log.info("thread_auto_reopen_clear_denied", agent=bot.agent_name)
                 continue

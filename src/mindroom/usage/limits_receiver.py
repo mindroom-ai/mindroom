@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -14,6 +13,7 @@ from mindroom.logging_config import get_logger
 from mindroom.matrix.device_identity import PinnedMatrixDevice
 from mindroom.matrix.olm_to_device import (
     ToDeviceAdmission,
+    ToDeviceDroppedError,
     authenticated_sender_is_current,
     authenticated_sender_matches,
     pinned_authenticated_sender,
@@ -48,14 +48,6 @@ class _Request:
     request_id: str
     room_id: str
     force_refresh: bool
-
-
-class _DroppedError(Exception):
-    """A request this device declines; by design, the client receives no reply."""
-
-    def __init__(self, *, reason: str) -> None:
-        super().__init__(reason)
-        self.reason = reason
 
 
 def _is_request(event: object) -> TypeIs[nio.AuthenticatedToDeviceEvent]:
@@ -162,13 +154,13 @@ class _Receiver:
     ) -> int:
         config = self.config_getter()
         if not is_platform_administrator(event.sender, config, self.paths):
-            raise _DroppedError(reason="not_admin")
+            raise ToDeviceDroppedError(reason="not_admin")
         if not authenticated_sender_is_current(self.client, event) or not authenticated_sender_matches(
             self.client,
             event,
             target,
         ):
-            raise _DroppedError(reason="sender_device_changed")
+            raise ToDeviceDroppedError(reason="sender_device_changed")
         snapshot = await get_provider_usage_snapshot(
             config=config,
             runtime_paths=self.paths,
@@ -177,13 +169,13 @@ class _Receiver:
         content = fit_to_device_budget(snapshot.to_dict(request_id=request.request_id), max_bytes=_MAX_RESPONSE_BYTES)
         # Recheck admin status and pinned sender device immediately before sending the encrypted reply.
         if not is_platform_administrator(event.sender, self.config_getter(), self.paths):
-            raise _DroppedError(reason="not_admin")
+            raise ToDeviceDroppedError(reason="not_admin")
         if not authenticated_sender_is_current(self.client, event) or not authenticated_sender_matches(
             self.client,
             event,
             target,
         ):
-            raise _DroppedError(reason="sender_device_changed")
+            raise ToDeviceDroppedError(reason="sender_device_changed")
         await send_encrypted_to_device(
             self.client,
             target,
@@ -194,42 +186,24 @@ class _Receiver:
         return len(accounts) if isinstance(accounts, list) else 0
 
     async def on_event(self, event: nio.AuthenticatedToDeviceEvent) -> None:
-        request = _parse(event)
-        if request is None:
+        if (request := _parse(event)) is None:
             return
-        key = (event.sender, event.authenticated_sender.device_id, request)
-        admitted = self.admission.active.get(key)
-        if admitted is None:
-            return
-        deadline, target = admitted
-        received = deadline - _DEADLINE_SECONDS
-        deadline_scope = asyncio.timeout(max(0.0, deadline - time.monotonic()))
-        try:
-            async with deadline_scope:
-                account_count = await self._respond(event, request, target)
-        except _DroppedError as dropped:
-            _drop(event, request, dropped.reason, received)
-        except asyncio.CancelledError:
-            _drop(event, request, "cancelled", received)
-            raise
-        except Exception as exc:
-            if isinstance(exc, TimeoutError) and deadline_scope.expired():
-                _drop(event, request, "timeout", received)
-                return
-            logger.warning(
+        await self.admission.run_admitted(
+            (event.sender, event.authenticated_sender.device_id, request),
+            lambda target: self._respond(event, request, target),
+            on_drop=lambda reason, received: _drop(event, request, reason, received),
+            on_error=lambda exc, received: logger.warning(
                 "provider_usage_dropped",
                 reason="error",
                 error_type=type(exc).__name__,
                 **_log_context(event, request, received),
-            )
-        else:
-            logger.info(
+            ),
+            on_answered=lambda count, received: logger.info(
                 "provider_usage_answered",
-                account_count=account_count,
+                account_count=count,
                 **_log_context(event, request, received),
-            )
-        finally:
-            self.admission.active.pop(key, None)
+            ),
+        )
 
 
 def register_provider_usage_receiver(

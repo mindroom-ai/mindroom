@@ -221,6 +221,7 @@ class ModelRequest:
     """One provider request.
 
     ``output_schema`` asks for an answer matching the pydantic class, in the wire format the adapter renders for it.
+    ``tool_free_text`` distinguishes a tool-free reply or summary from a JSON decision that disables tool selection.
     ``deferred_tools`` are the tools kept out of the rendered prompt and how tool search reaches them.
     ``portable_replay`` replays history explicitly instead of continuing provider-stored state, and
     ``native_compaction`` turns on provider-side compaction for routes that support it.
@@ -241,6 +242,7 @@ class ModelRequest:
     messages: Sequence[Message]
     tools: Sequence[ToolSpec] = ()
     tool_choice: ToolChoice | None = None
+    tool_free_text: bool = False
     output_schema: type[BaseModel] | None = None
     overrides: RequestOverrides = RequestOverrides()
     deferred_tools: DeferredTools = DeferredTools()
@@ -264,6 +266,17 @@ class ModelRequest:
             return self
         messages = tuple(message for message in self.messages if message.id != self.optional_tail_id)
         return replace(self, messages=messages, optional_tail_id=None)
+
+    def without_tools(self) -> ModelRequest:
+        """Suppress local, deferred and provider-native tools without touching held prompts."""
+        return replace(
+            self,
+            tools=(),
+            deferred_tools=DeferredTools(),
+            tool_choice="none",
+            tool_free_text=True,
+            prompt_hold=None,
+        )
 
 
 @dataclass(frozen=True, slots=True)

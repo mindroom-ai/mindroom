@@ -181,6 +181,7 @@ _UPDATABLE_FIELDS: tuple[str, ...] = (
     "expires_in_hours",
     "reopen_on_fire",
     "silent",
+    "draft_only",
     "once",
     "enabled",
     "heartbeat_interval_seconds",
@@ -197,6 +198,7 @@ _COMMON_REACTIVE_PARAMS: frozenset[str] = frozenset(
         "thread_key",
         "reopen_on_fire",
         "silent",
+        "draft_only",
         "once",
         "max_fires_per_hour",
         "cooldown_seconds",
@@ -233,6 +235,7 @@ _WRITE_ALLOWED_PARAMS: dict[str, frozenset[str]] = {
             "auto_disable_on_close",
             "reopen_on_fire",
             "silent",
+            "draft_only",
             "poll_interval_seconds",
             "target_agent",
             "target_room_id",
@@ -256,6 +259,7 @@ _WRITE_ALLOWED_PARAMS: dict[str, frozenset[str]] = {
             "new_thread",
             "reopen_on_fire",
             "silent",
+            "draft_only",
             "allowed_kinds",
             "replay_window_seconds",
             "max_body_bytes",
@@ -602,7 +606,8 @@ class TriggersTools(Toolkit):
         target_room_id = args["target_room_id"]
         target_thread_id = args["target_thread_id"]
         new_thread = False if args["new_thread"] is None else args["new_thread"]
-        reopen_on_fire = False if args["reopen_on_fire"] is None else args["reopen_on_fire"]
+        draft_only = bool(args["draft_only"])
+        reopen_on_fire = draft_only if args["reopen_on_fire"] is None else args["reopen_on_fire"]
         is_admin = cls._is_admin(context)
         if not is_admin and target_agent not in (None, context.agent_name):
             msg = "Only external trigger admins can target a different agent or team."
@@ -639,6 +644,7 @@ class TriggersTools(Toolkit):
             new_thread=new_thread,
             reopen_on_fire=reopen_on_fire,
             silent=bool(args["silent"]),
+            draft_only=draft_only,
         )
 
     @classmethod
@@ -672,8 +678,9 @@ class TriggersTools(Toolkit):
         thread_key_from_event = bool(
             defaults and defaults.default_thread_key_from_event and new_thread and thread_key is None,
         )
+        draft_only = bool(args["draft_only"])
         reopen_on_fire = (
-            (defaults.default_reopen_on_fire if defaults is not None else False)
+            (draft_only or (defaults is not None and defaults.default_reopen_on_fire))
             if args["reopen_on_fire"] is None
             else args["reopen_on_fire"]
         )
@@ -757,6 +764,7 @@ class TriggersTools(Toolkit):
             thread_key_from_event=thread_key_from_event,
             reopen_on_fire=reopen_on_fire,
             silent=bool(args["silent"]),
+            draft_only=draft_only,
             prompt=prompt,
         )
 
@@ -1262,6 +1270,7 @@ class TriggersTools(Toolkit):
         thread_key: str | None = None,
         reopen_on_fire: bool | None = None,
         silent: bool | None = None,
+        draft_only: bool | None = None,
         once: bool | None = None,
         max_fires_per_hour: int | None = None,
         cooldown_seconds: int | None = None,
@@ -1287,11 +1296,12 @@ class TriggersTools(Toolkit):
         - `create` (`public_key`, and `trigger_id` outside shared rooms): raw base64/OpenSSH/PEM; `key_id`='default', `allowed_kinds`, `replay_window_seconds`, `max_body_bytes`, `heartbeat_interval_seconds` (30-604800; send `trigger.heartbeat` once per interval, not per poll).
         For polling, prefer `watch_script`; use `create` only for senders that can't run inside MindRoom.
         Before reporting success, have the real watcher process send a test delivery, not your shell.
-        - `update` (`trigger_id`, owner only): patch reactive rule (`enabled` supported; `''` clears `pattern`/`triage_instructions`, `[]` clears `senders`) or direct `heartbeat_interval_seconds` (`0` clears); either can update `silent`.
+        - `update` (`trigger_id`, owner only): patch reactive rule (`enabled` supported; `''` clears `pattern`/`triage_instructions`, `[]` clears `senders`) or direct `heartbeat_interval_seconds` (`0` clears); either can update `silent`, `draft_only`, or `reopen_on_fire`.
         - `set_enabled` (`trigger_id`, `enabled`=False), `delete` (`trigger_id`), `rotate_key` (`trigger_id`, `public_key`, optional `key_id`).
 
         Reactive IDs auto-generate; `room_id`, `target_room_id`, and `target_agent` default to current. `target_thread_id` defaults to current thread in current room (same-room `watch_room`: `'origin'`); `'room'` means main timeline. `new_thread=True` starts a thread (group via `thread_key`); `reopen_on_fire` clears `resolved`.
         `silent=True` wakes without a chat message; `NO_REPLY` suppresses visible output only in this mode. It cannot be combined with `new_thread=True`: use `target_thread_id="room"` or a fixed thread.
+        `draft_only=True` disables all tools for the wake. It requires a visible wake and defaults `reopen_on_fire=True`. `watch_pr` defaults to draft-only when polling, not with a configured webhook. A silent polled PR watch requires explicit `draft_only=False`.
         Limits: `once`, `max_fires_per_hour` (10), `cooldown_seconds` (0), `expires_in_hours` (<=8760).
         Tool-less triage: `triage_instructions`, `triage_judgment` (alias in `judgments`; omit on create or pass `''` to use `judgments.default`), `triage_threshold` (0..1; default 0.8).
         """
@@ -1435,12 +1445,21 @@ class TriggersTools(Toolkit):
         webhook_lookup = (context.requester_id, src.repo, src.events, context.config, context.runtime_paths)
         wh_id = ghpr.find_covering_github_webhook_source(*webhook_lookup)
         src = src.model_copy(update={"webhook_source_id": wh_id})
-        p_def = f"GitHub PR {src.repo}#{src.number} had new activity. Inspect the event data below and take any needed action."
+        draft_only = (wh_id is None) if args["draft_only"] is None else args["draft_only"]
+        review = (
+            "Draft recommended replies or next steps for human confirmation without taking external action."
+            if draft_only
+            else "Take action only if already explicitly authorized for that action; otherwise ask for confirmation first."
+        )
+        p_def = (
+            f"GitHub PR {src.repo}#{src.number} had new activity. Summarize the update from the event data. {review}"
+        )
         p_text = p_def if args["prompt"] is None else _require_non_empty_arg(args["prompt"], "prompt", "watch_pr")
         desc = f"Watch PR {src.repo}#{src.number}" if args["description"] is None else args["description"]
         ta: dict[str, Any] = {
             **args,
             "thread_key": None,
+            "draft_only": draft_only,
             "reopen_on_fire": True if args["reopen_on_fire"] is None else args["reopen_on_fire"],
             "description": desc,
         }
@@ -1792,9 +1811,9 @@ class TriggersTools(Toolkit):
             if any(
                 args[name] is not None
                 for name in _UPDATABLE_FIELDS
-                if name not in {"heartbeat_interval_seconds", "silent"}
+                if name not in {"heartbeat_interval_seconds", "silent", "draft_only", "reopen_on_fire"}
             ):
-                msg = "Only heartbeat_interval_seconds and silent can be updated on direct triggers."
+                msg = "Only heartbeat_interval_seconds, silent, draft_only, and reopen_on_fire can be updated on direct triggers."
                 raise ValueError(msg)
             interval = _validate_heartbeat_interval(interval, allow_clear=True)
             updated_direct = await run_blocking_until_complete(
@@ -1803,6 +1822,8 @@ class TriggersTools(Toolkit):
                     resolved_trigger_id,
                     heartbeat_interval_seconds=... if interval is None else None if interval == 0 else interval,
                     silent=args["silent"],
+                    draft_only=args["draft_only"],
+                    reopen_on_fire=args["reopen_on_fire"],
                     actor_user_id=context.requester_id,
                     config=context.config,
                     authorize=call.store_authorizer,
@@ -2601,7 +2622,9 @@ async def _build_updated_reactive_record(
         _validate_max_fires_per_hour(args["max_fires_per_hour"], policy=policy)
     if args["cooldown_seconds"] is not None:
         _validate_cooldown_seconds(args["cooldown_seconds"])
-    target_updates = {k: args[k] for k in ("prompt", "reopen_on_fire", "silent") if args[k] is not None}
+    target_updates = {k: args[k] for k in ("prompt", "reopen_on_fire", "silent", "draft_only") if args[k] is not None}
+    if args["draft_only"] is True:
+        target_updates.setdefault("reopen_on_fire", True)
     new_target = (
         TriggerTargetSpec.model_validate(existing.target.model_dump() | target_updates)
         if target_updates

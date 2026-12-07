@@ -5,19 +5,21 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, replace
 from typing import TYPE_CHECKING
 
 from mindroom.constants import HOOK_SOURCE_KEY, TURN_RESTRICTIONS_KEY
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Mapping
+    from collections.abc import Callable, Iterable
     from sqlite3 import Row
 
 __all__ = [
     "ALL_CAPABILITIES",
     "AUTOMATION_WRITE_CAPABILITY",
     "DENY_ALL",
+    "NO_TOOLS_DENIAL_MESSAGE",
     "SCRIPT_CHECK_WRITE_CAPABILITY",
     "SLACK_WRITE_CAPABILITY",
     "UNATTENDED_TURN_RESTRICTIONS",
@@ -27,10 +29,12 @@ __all__ = [
     "authenticated_content_denials",
     "decode_stored_turn_restrictions",
     "default_capability_denial_message",
+    "draft_reopen_tombstone",
     "encode_stored_turn_restrictions",
     "extract_derived_turn_restrictions",
     "from_legacy_hook_source",
     "github_allowed_repos_digest",
+    "is_draft_reopen_tombstone",
     "parse_turn_restrictions",
     "restamp_derived_turn_restrictions",
     "turn_restrictions_from_trusted_content",
@@ -40,6 +44,7 @@ ALL_CAPABILITIES = "*"
 AUTOMATION_WRITE_CAPABILITY = "automation:write"
 SCRIPT_CHECK_WRITE_CAPABILITY = "script_check:write"
 SLACK_WRITE_CAPABILITY = "slack:write"
+NO_TOOLS_DENIAL_MESSAGE = "Tools are disabled for this turn. Ask the user to request action in a new message."
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,21 +61,28 @@ class GitHubPRScope:
 
 @dataclass(frozen=True, slots=True)
 class TurnRestrictions:
-    """Capabilities denied by the turn's inputs, with at most one bound PR exception."""
+    """Monotonic limits from the turn's inputs: capability denials or tool-free operation.
+
+    A capability denial can carry one bound PR exception; ``no_tools`` disables all tools and allows no exception.
+    """
 
     denied: frozenset[str] = frozenset()
     github_pr_scope: GitHubPRScope | None = None
+    no_tools: bool = False
 
     def __post_init__(self) -> None:
         """Reject a PR exception unless it can apply to a specific automation denial."""
+        if self.github_pr_scope is not None and self.no_tools:
+            msg = "A GitHub PR exception cannot apply when tools are disabled."
+            raise ValueError(msg)
         if self.github_pr_scope is not None and (self.denies_all or AUTOMATION_WRITE_CAPABILITY not in self.denied):
             msg = "A GitHub PR exception requires an automation write denial and no wildcard."
             raise ValueError(msg)
 
     @property
     def is_restricted(self) -> bool:
-        """Whether any capabilities are denied."""
-        return bool(self.denied)
+        """Whether any capabilities or all tool use are denied."""
+        return bool(self.denied) or self.no_tools
 
     @property
     def denies_all(self) -> bool:
@@ -83,7 +95,9 @@ class TurnRestrictions:
 
     def is_subsumed_by(self, other: TurnRestrictions) -> bool:
         """Whether the other policy covers every denial in this policy."""
-        return other.denies_all or (not self.denies_all and self.denied <= other.denied)
+        return (not self.no_tools or other.no_tools) and (
+            other.denies_all or (not self.denies_all and self.denied <= other.denied)
+        )
 
     def derived(self) -> TurnRestrictions:
         """Keep the denials but drop the exception when crossing a turn boundary."""
@@ -100,15 +114,18 @@ class TurnRestrictions:
     def combine(policies: Iterable[TurnRestrictions | None]) -> TurnRestrictions:
         """Union denials and keep an exception only if all automation denials agree."""
         denied: set[str] = set()
+        no_tools = False
         scopes: set[GitHubPRScope | None] = set()
         for policy in policies:
             if policy is not None:
                 denied.update(policy.denied)
+                no_tools |= policy.no_tools
                 if policy.denies(AUTOMATION_WRITE_CAPABILITY):
                     scopes.add(policy.github_pr_scope)
         return TurnRestrictions(
             frozenset(denied),
-            scopes.pop() if ALL_CAPABILITIES not in denied and len(scopes) == 1 else None,
+            scopes.pop() if not no_tools and ALL_CAPABILITIES not in denied and len(scopes) == 1 else None,
+            no_tools=no_tools,
         )
 
     def to_dict(self) -> dict[str, object] | None:
@@ -116,6 +133,8 @@ class TurnRestrictions:
         if not self.is_restricted:
             return None
         result: dict[str, object] = {"denied": sorted(self.denied)}
+        if self.no_tools:
+            result["no_tools"] = True
         if self.github_pr_scope is not None:
             result["github_pr_scope"] = asdict(self.github_pr_scope)
         return result
@@ -126,7 +145,24 @@ DENY_ALL = TurnRestrictions(frozenset({ALL_CAPABILITIES}))
 UNATTENDED_TURN_RESTRICTIONS = TurnRestrictions(frozenset({SCRIPT_CHECK_WRITE_CAPABILITY}))
 _MALFORMED_TURN_RESTRICTIONS = TurnRestrictions(
     frozenset({ALL_CAPABILITIES, AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY}),
+    no_tools=True,
 )
+
+_DRAFT_REOPEN_TOMBSTONE: dict[str, object] = {TURN_RESTRICTIONS_KEY: TurnRestrictions(no_tools=True).to_dict()}
+
+
+def draft_reopen_tombstone() -> dict[str, object]:
+    """Build the provenance-only state that clears a resolved thread on a draft wake."""
+    return _DRAFT_REOPEN_TOMBSTONE.copy()
+
+
+def is_draft_reopen_tombstone(content: Mapping[str, object]) -> bool:
+    """Match a draft reopen, without treating numeric truth values as a provenance stamp."""
+    return (
+        content == _DRAFT_REOPEN_TOMBSTONE
+        and isinstance(policy := content.get(TURN_RESTRICTIONS_KEY), Mapping)
+        and policy.get("no_tools") is True
+    )
 
 
 def github_allowed_repos_digest(allowed_repos: Iterable[str]) -> str:
@@ -160,13 +196,19 @@ def _parse_scope(raw: object) -> GitHubPRScope:
 
 
 def _parse_restricted(raw: object) -> TurnRestrictions:
-    if not isinstance(raw, dict) or raw.keys() - {"denied", "github_pr_scope"}:
+    if not isinstance(raw, dict) or raw.keys() - {"denied", "github_pr_scope", "no_tools"}:
         raise ValueError
     denied = raw.get("denied")
-    if not isinstance(denied, list) or not denied or not all(isinstance(cap, str) and cap for cap in denied):
+    no_tools = raw.get("no_tools", False)
+    if (
+        not isinstance(no_tools, bool)
+        or not isinstance(denied, list)
+        or not (denied or no_tools)
+        or not all(isinstance(cap, str) and cap for cap in denied)
+    ):
         raise ValueError
     scope = _parse_scope(raw["github_pr_scope"]) if "github_pr_scope" in raw else None
-    return TurnRestrictions(frozenset(denied), scope)
+    return TurnRestrictions(frozenset(denied), scope, no_tools=no_tools)
 
 
 def parse_turn_restrictions(raw: object, *, allow_none: bool = False) -> TurnRestrictions:
@@ -176,7 +218,7 @@ def parse_turn_restrictions(raw: object, *, allow_none: bool = False) -> TurnRes
     try:
         return _parse_restricted(raw)
     except ValueError:
-        logging.getLogger(__name__).warning("Malformed turn restrictions; denying all capabilities")
+        logging.getLogger(__name__).warning("Malformed turn restrictions; denying all tool use")
         return _MALFORMED_TURN_RESTRICTIONS
 
 
@@ -192,7 +234,7 @@ def from_legacy_hook_source(hook_source: object) -> TurnRestrictions:
 
 
 def encode_stored_turn_restrictions(restrictions: TurnRestrictions) -> str | None:
-    """Encode only denials for a durable run; no denials are stored as SQL NULL."""
+    """Encode derived restrictions for a durable run; unrestricted runs are stored as SQL NULL."""
     payload = restrictions.derived().to_dict()
     return json.dumps(payload, separators=(",", ":")) if payload is not None else None
 

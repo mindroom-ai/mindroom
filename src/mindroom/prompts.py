@@ -423,6 +423,7 @@ SKILL_REVIEW_PROMPT = f"""Review the session for durable skill learning. Default
 Reject rules already covered by standing context files, MEMORY.md, or the skill library. A triage hypothesis, if supplied, is unverified; check the evidence yourself.
 1. If a plausible rule fits an existing skill, call skill() first to read that skill and verify the rule is new. Read the exact file before editing it. Only learner-owned workspace skills are writable.
 2. Make one crisp, scoped edit of one to three lines to the best matching skill. Create a small class-level skill only if none fits. A new SKILL.md needs YAML frontmatter with its lowercase hyphenated name, a trigger-first description of at most 60 characters, and `metadata: {{mindroom: {{learned: true}}}}`.
+   For an existing skill, keep its `description` verbatim unless it no longer accurately tells the agent when to load the skill.
 3. Near or over a cap, prune stale or redundant lines in the same edit. Never grow an oversized file or tree, move material into a support file to dodge a cap, or discard valuable rules for a marginal update.
 4. If nothing qualifies, return NO_OP without changing files.
 """

@@ -20,9 +20,10 @@ from mindroom.logging_config import get_logger
 from mindroom.matrix import message_builder
 from mindroom.matrix.mentions import format_entity_mention
 from mindroom.matrix.room_reconciliation import read_room_state
-from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT, TurnSource
 from mindroom.requester_identity import equivalent_requester_ids
-from mindroom.thread_tags import reopen_thread_if_resolved
+from mindroom.thread_tags import ThreadTagsPermissionError, reopen_thread_if_resolved
+from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, TurnRestrictions
 
 if TYPE_CHECKING:
     import nio
@@ -33,7 +34,12 @@ if TYPE_CHECKING:
     from mindroom.external_triggers.store import TriggerDeliverySnapshot
     from mindroom.matrix.conversation_reads import ConversationReader
 
-__all__ = ["execute_external_trigger", "is_external_trigger_owner_joined_target_room", "post_external_trigger_notice"]
+__all__ = [
+    "ExternalTriggerReopenPermissionError",
+    "execute_external_trigger",
+    "is_external_trigger_owner_joined_target_room",
+    "post_external_trigger_notice",
+]
 
 logger = get_logger(__name__)
 
@@ -42,9 +48,18 @@ _EXTERNAL_TRIGGER_KIND_KEY = "io.mindroom.external_trigger.kind"
 _EXTERNAL_TRIGGER_EVENT_ID_KEY = "io.mindroom.external_trigger.event_id"
 
 
-def _build_external_trigger_text(target_text: str, payload: ExternalTriggerPayload) -> str:
-    """Build visible trigger text from a target mention and unmodified request payload."""
-    if payload.title:
+class ExternalTriggerReopenPermissionError(RuntimeError):
+    """A draft-only delivery cannot proceed because Matrix denied the thread reopen."""
+
+
+def _build_external_trigger_text(target_text: str, payload: ExternalTriggerPayload, *, draft_only: bool = False) -> str:
+    """Build visible trigger text from the target, delivery mode and unmodified request payload."""
+    if draft_only:
+        sections = [f"{target_text} {message_builder.DRAFT_ONLY_WAKE_INSTRUCTION}"]
+        if payload.title:
+            sections.append(payload.title)
+        sections.append(payload.message)
+    elif payload.title:
         sections = [
             f"{target_text} {payload.title}",
             payload.message,
@@ -89,8 +104,8 @@ async def execute_external_trigger(
         config,
         runtime_paths,
     )
-    plain_text = _build_external_trigger_text(plain_target, payload)
-    markdown_text = _build_external_trigger_text(markdown_target, payload)
+    plain_text = _build_external_trigger_text(plain_target, payload, draft_only=snapshot.target.draft_only)
+    markdown_text = _build_external_trigger_text(markdown_target, payload, draft_only=snapshot.target.draft_only)
     extra_content = _external_trigger_content_metadata(
         snapshot,
         payload,
@@ -119,8 +134,9 @@ async def execute_external_trigger(
                 room_id,
                 visible_thread_id,
                 requester_user_id=snapshot.owner_user_id,
+                no_tools=snapshot.target.draft_only,
             )
-        except Exception:
+        except Exception as exc:
             logger.warning(
                 "Failed to auto-reopen resolved thread before external trigger delivery",
                 trigger_id=snapshot.trigger_id,
@@ -128,12 +144,19 @@ async def execute_external_trigger(
                 thread_id=visible_thread_id,
                 exc_info=True,
             )
+            if snapshot.target.draft_only:
+                if isinstance(exc, ThreadTagsPermissionError):
+                    msg = "External trigger cannot reopen resolved thread due to insufficient permissions"
+                    raise ExternalTriggerReopenPermissionError(msg) from exc
+                return None
 
     delivered = await send_matrix_message(
         client,
         room_id,
         content,
-        provenance=SYSTEM_OUTPUT,
+        provenance=TurnSource(
+            TurnRestrictions(denied=frozenset({AUTOMATION_WRITE_CAPABILITY}), no_tools=snapshot.target.draft_only),
+        ),
         message_type=message_builder.wake_event_type(silent=snapshot.target.silent),
     )
     if delivered is None:

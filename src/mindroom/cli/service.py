@@ -410,6 +410,8 @@ def service_status(
 
     if not status.installed:
         _console.print("MindRoom service: [dim]not installed[/dim]")
+    elif status.running is None:
+        _console.print("MindRoom service: [yellow]status unknown[/yellow]")
     elif status.running:
         _console.print(f"MindRoom service: [green]running[/green] (pid {status.pid})")
         if _service_pairing_required(manager.get_service_environment()):

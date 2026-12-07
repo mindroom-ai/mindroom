@@ -62,7 +62,7 @@ from mindroom.requester_identity import (
     managed_entity_user_ids,
     resolve_human_requester_alias,
 )
-from mindroom.thread_tags import reopen_thread_if_resolved
+from mindroom.thread_tags import ThreadTagsPermissionError, reopen_thread_if_resolved
 from mindroom.turn_restrictions import (
     ALL_CAPABILITIES,
     AUTOMATION_WRITE_CAPABILITY,
@@ -110,7 +110,7 @@ _POLL_OUTPUT_RESTRICTIONS = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABIL
 class DispatchResult:
     """Outcome of attempting one reactive trigger Matrix delivery."""
 
-    status: Literal["delivered", "retry", "skipped"]
+    status: Literal["delivered", "retry", "skipped", "failed"]
     matrix_event_id: str | None = None
     reason: str | None = None
 
@@ -140,6 +140,8 @@ def _build_reactive_trigger_body(
         f"source={event.source_type}",
         f"kind={event.kind}",
     ]
+    if rule.target.draft_only:
+        context_parts.append("mode=draft_only")
     if triage_reason:
         context_parts.append(f"triage={triage_reason}")
     context_line = "Reactive trigger context: " + ", ".join(context_parts)
@@ -172,6 +174,8 @@ def _build_reactive_trigger_body(
         context_line,
         f"<untrusted_event_data>\n```json\n{payload_json}\n```\n</untrusted_event_data>",
     ]
+    if rule.target.draft_only:
+        sections.insert(1, message_builder.DRAFT_ONLY_WAKE_INSTRUCTION)
     return "\n\n".join(sections)
 
 
@@ -479,6 +483,10 @@ def _check_room_source_sender(
     return None if sender_allowed else DispatchResult(status="skipped", reason="source_sender_not_authorized")
 
 
+def _wake_disallows_tools(rule: ReactiveTriggerRecord, firing: FiringRecord) -> bool:
+    return rule.target.draft_only or firing.event.no_tools
+
+
 async def dispatch_reactive_trigger(
     *,
     rule: ReactiveTriggerRecord,
@@ -529,8 +537,9 @@ async def dispatch_reactive_trigger(
                 rule.target.room_id,
                 visible_thread_id,
                 requester_user_id=rule.owner_user_id,
+                no_tools=_wake_disallows_tools(rule, firing),
             )
-        except Exception:
+        except Exception as exc:
             logger.warning(
                 "Failed to auto-reopen resolved thread before reactive trigger delivery",
                 trigger_id=rule.trigger_id,
@@ -538,6 +547,10 @@ async def dispatch_reactive_trigger(
                 thread_id=visible_thread_id,
                 exc_info=True,
             )
+            if rule.target.draft_only:
+                if isinstance(exc, ThreadTagsPermissionError):
+                    return DispatchResult(status="failed", reason="reopen_thread_permission_denied")
+                return DispatchResult(status="retry", reason="reopen_thread_failed")
 
     content, provenance = _build_dispatch_content(
         rule=rule,
@@ -856,6 +869,8 @@ def _build_dispatch_content(
         ):
             denied |= DENY_ALL.denied
         restrictions = TurnRestrictions(denied=denied)
+    if _wake_disallows_tools(rule, firing):
+        restrictions = TurnRestrictions.combine((restrictions, TurnRestrictions(no_tools=True)))
     if rule.target.silent:
         extra_content.update(
             message_builder.silent_wake_extra_content(

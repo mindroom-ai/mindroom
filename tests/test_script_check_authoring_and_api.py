@@ -75,6 +75,8 @@ from mindroom.turn_origin import SenderKind, TurnIntent, TurnOrigin, TurnTrust
 from mindroom.turn_restrictions import (
     _MALFORMED_TURN_RESTRICTIONS,
     AUTOMATION_WRITE_CAPABILITY,
+    DENY_ALL,
+    NO_TOOLS_DENIAL_MESSAGE,
     SCRIPT_CHECK_WRITE_CAPABILITY,
     TurnRestrictions,
     default_capability_denial_message,
@@ -261,7 +263,8 @@ async def _call(tool: TriggersTools, ctx: ToolRuntimeContext, **kwargs: object) 
             TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY, SCRIPT_CHECK_WRITE_CAPABILITY})),
             id="both",
         ),
-        pytest.param(_MALFORMED_TURN_RESTRICTIONS, id="wildcard"),
+        pytest.param(DENY_ALL, id="wildcard"),
+        pytest.param(_MALFORMED_TURN_RESTRICTIONS, id="malformed"),
     ],
 )
 def test_watch_script_is_refused_before_approval(tmp_path: Path, restrictions: TurnRestrictions) -> None:
@@ -269,7 +272,11 @@ def test_watch_script_is_refused_before_approval(tmp_path: Path, restrictions: T
     context, _ = _make_ctx(tmp_path, turn_restrictions=restrictions)
     function = replace(toolkit_offers(TriggersTools(), "triggers_write"), gate=ToolGate.POLICY)
     arguments = {"action": "watch_script", "prompt": "Notify me", "source": _SRC}
-    message = default_capability_denial_message(SCRIPT_CHECK_WRITE_CAPABILITY)
+    message = (
+        NO_TOOLS_DENIAL_MESSAGE
+        if restrictions.no_tools
+        else default_capability_denial_message(SCRIPT_CHECK_WRITE_CAPABILITY)
+    )
     assert (
         check_turn_restrictions(restrictions, function=function, arguments=arguments, runtime_context=context)
         == message

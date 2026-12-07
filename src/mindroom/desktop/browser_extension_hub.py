@@ -14,11 +14,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
-from mindroom.desktop.browser_extension_install import (
-    bundled_browser_extension_version,
-    is_extension_version_outdated,
-    sync_installed_browser_extension,
-)
+from mindroom.desktop.browser_extension_install import bundled_browser_extension_version, is_extension_version_outdated
 from mindroom.desktop.native_messaging_framing import (
     MAX_FRAME_BYTES,
     ChunkReassembler,
@@ -348,8 +344,6 @@ class BrowserExtensionHub:
         self._bound_socket_inode = (st.st_dev, st.st_ino)
         target_path.chmod(0o600)
         self._bound_socket_path = target_path
-        # Refresh unpacked files before any peer can receive the Reload prompt.
-        sync_installed_browser_extension()
         return target_path
 
     async def stop(self) -> None:
@@ -517,7 +511,7 @@ class BrowserExtensionHub:
                     "t": "hub_info",
                     "bundledExtensionVersion": self._bundled_extension_version,
                     "activePeer": peer.peer_id == self._active_peer_id,
-                    "outdated": is_extension_version_outdated(peer.extension_version, self._bundled_extension_version),
+                    "outdated": False,  # Legacy popups cannot verify what their browser would reload.
                 },
             )
 

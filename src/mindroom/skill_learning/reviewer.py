@@ -185,7 +185,13 @@ async def _triage(
         if evidence is None:
             logger.info("Skill review triage prompt exceeds its input budget", budget_tokens=limit)
             return None
-        result = await complete_prompt(model, evidence, instructions=(prompt,), schema=_TriageDecision)
+        result = await complete_prompt(
+            model,
+            evidence,
+            instructions=(prompt,),
+            schema=_TriageDecision,
+            overrides=RequestOverrides(prompt_cache=False),
+        )
         await record_helper_usage(
             result.usage,
             owner=owner,

@@ -7,7 +7,7 @@ import asyncio
 import time
 from dataclasses import dataclass, field, replace
 from functools import partial
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Literal, Never, cast
 
 import httpx2
 import openai
@@ -24,6 +24,8 @@ from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing, ReasoningConfig
 from mindroom.constants import AI_RUN_METADATA_KEY, resolve_runtime_paths
+from mindroom.error_handling import describe_reply_error
+from mindroom.history.request_size import RequestSizer
 from mindroom.history.summarizer import SummaryModel, summarize_chunk
 from mindroom.history.summary_call import SummaryRetryPolicy, generate_compaction_summary
 from mindroom.llm import errors
@@ -37,8 +39,10 @@ from mindroom.llm.errors import (
     ProviderError,
     ProviderUnavailable,
     RateLimited,
+    ToolFreeRequestUnsupported,
     fails_over,
 )
+from mindroom.llm.media import File, Image
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import (
@@ -59,6 +63,7 @@ from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.providers.anthropic.prompt_cache import prepare_request_body
 from mindroom.providers.credentials import model_with_dashboard_key
 from mindroom.providers.errors import classify_provider_error
+from mindroom.providers.gemini import wire as gemini_wire
 from mindroom.providers.openai.chat_wire import ChatWire, chat_request_kwargs
 from mindroom.providers.openai.errors import provider_error
 from mindroom.providers.openai.response_replay import RESPONSE_OUTPUT_KEY
@@ -77,7 +82,9 @@ from mindroom.providers.registry import _fallback_chain, build_model_provider
 from tests.fakes.request_sizing import PlainRequestSizing
 from tests.fakes.token_counter import fake_token_counter
 from tests.providers.bare_adapter import drain, drain_into
+from tests.providers.gemini_ollama_support import build_adapter as build_gemini_adapter
 from tests.providers.golden_support import pipeline_provider
+from tests.providers.openai_family_support import openai_family_adapter
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterator
@@ -552,6 +559,88 @@ async def test_a_fallback_whose_context_window_the_request_exceeds_is_skipped() 
 
     assert (len(small.requests), len(large.requests)) == (0, 1)
     assert [log["model"] for log in logs if log["event"] == "model_fallback_skipped"] == ["small"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["chat-search", "gemini-cache"])
+async def test_tool_free_reply_fails_over_without_sending_the_incompatible_request(
+    tmp_path: Path,
+    route: Literal["chat-search", "gemini-cache"],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    request = _request().without_tools()
+
+    def unexpected_send(_request: object) -> Never:
+        pytest.fail("The incompatible route must not send a request")
+
+    if route == "chat-search":
+        primary = openai_family_adapter(
+            {
+                "provider": "openai",
+                "api": "chat_completions",
+                "id": "gpt-6-astra",
+                "api_key": "test-key",
+                "extra_kwargs": {"request_params": {"web_search_options": {}}},
+            },
+            tmp_path,
+            unexpected_send,
+        )
+    else:
+        monkeypatch.setattr(gemini_wire, "_INLINE_MEDIA_LIMIT_BYTES", 4)
+        path = tmp_path / "large.pdf"
+        path.write_bytes(b"%PDF-1.7")
+        attachment = File(filepath=str(path), mime_type="application/pdf")
+        request = replace(request, messages=[replace(request.messages[0], files=[attachment])])
+        primary = build_gemini_adapter(
+            {
+                "provider": "google",
+                "id": "gemini-3.1-pro-preview",
+                "api_key": "test-key",
+                "extra_kwargs": {"cached_content": "cachedContents/example"},
+            },
+            tmp_path,
+            unexpected_send,
+        )
+
+    provider = pipeline_provider(primary)
+    assert RequestSizer(provider, configured_provider=None).size(request).tokens > 0
+    with pytest.raises(ToolFreeRequestUnsupported) as exc:
+        await drain(provider, request)
+    assert "Configure a tool-free model or fallback" in describe_reply_error(exc.value).summary
+
+    fallback = _Model("fallback", [_answer("fallback", "Draft reply")])
+    chained = WrappedProvider(
+        provider,
+        partial(fallback_stream, model_name=route, chain=_chain(fallback), cooldown_key=route),
+    )
+    assert _text(await drain(chained, request)) == "Draft reply"
+    [sent] = fallback.requests
+    assert sent.tool_choice == "none"
+    assert sent.tool_free_text
+    assert sent.tools == ()
+    assert sent.deferred_tools == DeferredTools()
+    assert sent.prompt_hold is None
+    assert sent.messages[0].files == request.messages[0].files
+    assert route not in fallback_stage._COOLDOWN_UNTIL
+
+
+@pytest.mark.asyncio
+async def test_media_fallback_does_not_retry_a_tool_free_refusal() -> None:
+    rejection = ToolFreeRequestUnsupported("Native search cannot be disabled", provider="primary")
+    primary = _Model("primary", [[rejection], _answer("primary", "Unexpected media retry")])
+    fallback = _Model("fallback", [_answer("fallback", "Draft reply")])
+    provider = WrappedProvider(
+        pipeline_provider(primary),
+        partial(fallback_stream, model_name="primary", chain=_chain(fallback), cooldown_key="primary"),
+    )
+    image = Image(content=b"image data", format="png")
+    message = Message(role="user", content="Describe the image", images=[image])
+    request = ModelRequest(messages=[message]).without_tools()
+
+    assert _text(await drain(provider, request)) == "Draft reply"
+    [attempt], [sent] = primary.requests, fallback.requests
+    assert attempt.messages[0].images == sent.messages[0].images == [image]
+    assert sent.tool_choice == "none"
 
 
 @pytest.mark.asyncio

@@ -23,12 +23,14 @@ from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message, is_consumable_runtime_event, is_media_follow_up, is_queued_notice_message
 from mindroom.prompt_message_tags import parse_msg_tags
 from mindroom.turn_origin import TurnIntent
+from mindroom.turn_restrictions import extract_derived_turn_restrictions
 
 if TYPE_CHECKING:
     from mindroom.llm.runs import AnyRunRecord
 
 __all__ = [
     "Utterance",
+    "is_draft_run",
     "is_own_thread_message",
     "one_line",
     "own_thread_message",
@@ -97,6 +99,11 @@ def spoken_message(message: Message) -> Message:
 def one_line(text: str) -> str:
     """Join a text's lines and spaces into single spaces, so a line break never starts another speaker's line."""
     return " ".join(text.split())
+
+
+def is_draft_run(run: AnyRunRecord) -> bool:
+    """Return whether a stored turn ran under tool-free restrictions."""
+    return extract_derived_turn_restrictions(run.metadata or {}).no_tools
 
 
 def run_requester(run: AnyRunRecord) -> str | None:

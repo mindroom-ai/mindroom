@@ -3,9 +3,13 @@
 
 from __future__ import annotations
 
-from contextlib import asynccontextmanager
+import asyncio
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import replace
+from functools import partial
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock, Mock, call
 
 import nio
 import pytest
@@ -17,6 +21,8 @@ from mindroom.matrix.client_session import MindRoomAsyncClient
 from mindroom.matrix.device_identity import PinnedMatrixDevice
 from mindroom.matrix.olm_to_device import (
     OlmToDeviceError,
+    ToDeviceAdmission,
+    ToDeviceDroppedError,
     authenticated_sender_matches,
     resolve_pinned_device,
     send_encrypted_to_device,
@@ -27,6 +33,59 @@ if TYPE_CHECKING:
 
 SENDER = "@cloud:example.org"
 RECIPIENT = "@desktop:example.org"
+
+
+@pytest.mark.parametrize(
+    ("failure", "elapsed_in_queue", "expected"),
+    [
+        pytest.param(None, 0.0, call.answered(4, 20.0), id="success"),
+        pytest.param(ToDeviceDroppedError(reason="denied"), 0.0, call.dropped("denied", 20.0), id="declined"),
+        pytest.param(None, 12.0, call.dropped("timeout", 20.0), id="expired-in-queue"),
+        pytest.param(TimeoutError(), 0.0, call.error(TimeoutError, 20.0), id="inner-timeout"),
+        pytest.param(RuntimeError(), 0.0, call.error(RuntimeError, 20.0), id="error"),
+        pytest.param(asyncio.CancelledError(), 0.0, call.dropped("cancelled", 20.0), id="cancelled"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_run_admitted_reports_one_outcome_and_releases_slot(
+    monkeypatch: pytest.MonkeyPatch,
+    failure: BaseException | None,
+    elapsed_in_queue: float,
+    expected: tuple[object, ...],
+) -> None:
+    now = 20.0
+    monkeypatch.setattr("mindroom.matrix.olm_to_device.time", SimpleNamespace(monotonic=lambda: now))
+    admission = ToDeviceAdmission[str](
+        window_seconds=12.0,
+        max_in_flight=1,
+        max_user_in_flight=1,
+        max_user_requests=1,
+        max_rate_users=1,
+    )
+    target = PinnedMatrixDevice(RECIPIENT, "DESKTOP", "fingerprint")
+    key = (target.user_id, target.device_id, "request")
+    assert admission.reserve(key, target) is None
+    now += elapsed_in_queue
+
+    handler = AsyncMock(return_value=4, side_effect=failure)
+    logs = Mock()
+    run = partial(
+        admission.run_admitted,
+        key,
+        handler,
+        on_answered=logs.answered,
+        on_drop=logs.dropped,
+        on_error=lambda exc, received: logs.error(type(exc), received),
+    )
+    with pytest.raises(asyncio.CancelledError) if isinstance(failure, asyncio.CancelledError) else nullcontext():
+        await run()
+    assert not admission.active
+    await run()  # The key is no longer admitted: no work or outcome callback.
+    if elapsed_in_queue >= admission.window_seconds:
+        handler.assert_not_called()
+    else:
+        handler.assert_awaited_once_with(target)
+    assert logs.mock_calls == [expected]
 
 
 @pytest.mark.asyncio

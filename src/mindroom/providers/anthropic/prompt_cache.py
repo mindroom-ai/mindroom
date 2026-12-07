@@ -36,6 +36,7 @@ from mindroom.providers.claude_wire_blocks import (
     as_dict,
 )
 from mindroom.providers.model_families import parse_claude_model
+from mindroom.providers.tool_policy import disable_tool_selection
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -163,23 +164,6 @@ def _with_deferred_tool_search(body: dict[str, Any], deferred_tool_names: frozen
     return {**body, "tools": [{"type": TOOL_SEARCH_TOOL_TYPE, "name": TOOL_SEARCH_TOOL_NAME}, *kept, *deferred]}
 
 
-def _with_tool_choice(body: dict[str, Any], tool_choice: ToolChoice | None) -> dict[str, Any]:
-    """Turn tool selection off for a ``"none"`` request that offers tools; the API rejects a choice without them.
-
-    Tools come from ``tools`` or ``mcp_servers``. The SDK merges ``extra_body`` over the named fields, so those
-    authored there count too, and an authored ``extra_body.tool_choice`` is replaced.
-    """
-    extra_body = body.get("extra_body")
-    effective = {**body, **extra_body} if isinstance(extra_body, dict) else body
-    if tool_choice is None or not (effective.get("tools") or effective.get("mcp_servers")):
-        return body
-    choice = {"type": "none"}
-    prepared = {**body, "tool_choice": choice}
-    if isinstance(extra_body, dict) and "tool_choice" in extra_body:
-        prepared["extra_body"] = {**extra_body, "tool_choice": choice}
-    return prepared
-
-
 def prepare_request_body(
     body: dict[str, Any],
     *,
@@ -210,7 +194,12 @@ def prepare_request_body(
         else PARTNER_MAX_INLINE_IMAGE_BYTES,
     )
     prepared = _with_deferred_tool_search(prepared, deferred_tool_names)
-    prepared = _with_tool_choice(prepared, tool_choice)
+    prepared = disable_tool_selection(
+        prepared,
+        tool_choice,
+        disabled_choice={"type": "none"},
+        tool_fields=("tools", "mcp_servers"),
+    )
     cache_control = prompt_cache_control(extended_cache_time=extended_cache_time) if cache_system_prompt else None
     prepared = _with_system_prompt(prepared, system, cache_control)
     if cache_control is not None:

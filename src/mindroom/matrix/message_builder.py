@@ -29,6 +29,7 @@ from mindroom.matrix.event_info import UNQUOTED_REPLY_RELATION_KEY
 from mindroom.matrix.identity import valid_matrix_server_name
 
 __all__ = [
+    "DRAFT_ONLY_WAKE_INSTRUCTION",
     "build_matrix_edit_content",
     "build_message_content",
     "build_reaction_content",
@@ -39,6 +40,10 @@ __all__ = [
     "silent_wake_extra_content",
     "wake_event_type",
 ]
+
+DRAFT_ONLY_WAKE_INSTRUCTION = (
+    "Draft-only wake: summarize the update and draft next steps for human confirmation. Do not take external action."
+)
 
 # Standard Matrix-safe HTML tags.
 _GENERAL_FORMATTED_BODY_TAGS = frozenset(

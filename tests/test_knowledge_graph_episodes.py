@@ -11,7 +11,7 @@ import pytest
 from mindroom.config.agent import AgentConfig
 from mindroom.config.knowledge_graph import KNOWLEDGE_GRAPH_SOURCE_ID, KnowledgeGraphIngestConfig
 from mindroom.config.main import Config
-from mindroom.constants import HOOK_SOURCE_RUN_METADATA_KEY, TURN_INTENT_RUN_METADATA_KEY
+from mindroom.constants import HOOK_SOURCE_RUN_METADATA_KEY, TURN_INTENT_RUN_METADATA_KEY, TURN_RESTRICTIONS_KEY
 from mindroom.delegation.state import DELEGATION_FUNCTIONS
 from mindroom.knowledge.read_protocol import SearchHit
 from mindroom.knowledge.search import AgentKnowledge, KnowledgeSource, KnowledgeSourceDescription
@@ -129,6 +129,31 @@ def test_conversation_run_renders_speakers_and_a_separate_tool_episode() -> None
     assert tool_results.source_description.startswith(f"tool_results: room {ROOM} thread {THREAD}; calls: get_issue ")
     assert conversation.reference_time == datetime.fromtimestamp(1_760_000_000, UTC)
     assert [item.progress for item in rendered] == [(1, RUN_DONE)] * 2
+
+
+def test_no_tools_draft_runs_are_not_graph_evidence() -> None:
+    """A draft supplies no utterances, display names, or tool evidence to its thread's episodes."""
+    human = _run(
+        "human",
+        prompt=render_msg_tag(sender="@alice:example.test", display_name="Alice", body="When does Atlas ship?"),
+        tools=[_tool("get_issue", "Atlas launch is Friday.")],
+    )
+    draft = _run(
+        "draft",
+        created_at=1_760_000_060,
+        prompt=render_msg_tag(sender="@alice:example.test", display_name="Draft name", body="Draft request."),
+        answer="Unconfirmed draft text.",
+        tools=[_tool("read_page", "Draft observation.")],
+    )
+    draft.metadata = {**(draft.metadata or {}), TURN_RESTRICTIONS_KEY: {"denied": [], "no_tools": True}}
+    runs = [human, draft]
+
+    conversation, tool_results = _episodes(runs, classify_thread(_logged(runs), set()))
+
+    assert conversation.episode.body.splitlines() == ["Alice: When does Atlas ship?", "Mind: Atlas ships Friday."]
+    assert [entity.name for entity in conversation.episode.known_entities] == ["Mind", "Alice"]
+    assert tool_results.episode.body == "call get_issue({}) result: Atlas launch is Friday."
+    assert conversation.progress == tool_results.progress == (1, RUN_DONE)
 
 
 @pytest.mark.parametrize(

@@ -778,9 +778,9 @@ See the [Matrix Desktop Bridge](tools/desktop.md) guide for setup, security, and
 │ --help  -h        Show this message and exit.                                          │
 ╰────────────────────────────────────────────────────────────────────────────────────────╯
 ╭─ Set up and run ───────────────────────────────────────────────────────────────────────╮
-│ setup                       Pair and save the connection shared with the macOS app.    │
-│ access                      Save the read-only folders and shell access shared with    │
-│                             the macOS app.                                             │
+│ setup                       Pair and save the desktop connection for CLI use.          │
+│ access                      Show or save read-only folders and shell access for the    │
+│                             CLI bridge.                                                │
 │ run                         Run the bridge with the saved app, folder, and shell       │
 │                             setup.                                                     │
 │ install-browser-extension   Install the MindRoom browser extension and native host.    │
@@ -801,8 +801,10 @@ See the [Matrix Desktop Bridge](tools/desktop.md) guide for setup, security, and
 
 ### desktop setup
 
-Log in when needed, claim the pairing from `!desktop setup`, and save the connection shared with the macOS app.
-Use `--allow-app` to save app choices at the same time.
+Log in when needed and claim the pairing from `!desktop setup`. Use **Computer access** in **MindRoom Chat** for GUI setup.
+For CLI-only setup, use `--allow-app` to save an app when pairing, or run `mindroom desktop run --allow-app APPLICATION_ID`
+to allow an app for one run. To save access before `mindroom desktop run`, use
+`mindroom desktop access --allow-folder PATH` for a read-only folder or `mindroom desktop access --shell` for shell requests.
 
 <!-- CODE:START -->
 <!-- from mindroom.cli.main import app -->
@@ -819,7 +821,7 @@ Use `--allow-app` to save app choices at the same time.
 
  Usage: root desktop setup [OPTIONS]
 
- Pair and save the connection shared with the macOS app.
+ Pair and save the desktop connection for CLI use.
 
 ╭─ Options ──────────────────────────────────────────────────────────────────────────────╮
 │ --config        -c      PATH  MindRoom config path used for runtime env.               │
@@ -838,8 +840,8 @@ Use `--allow-app` to save app choices at the same time.
 │                                logged-in account. Repeat as needed.                    │
 │ --allow-agent            TEXT  Agent name from the setup message; prompts if omitted.  │
 │                                Repeat as needed.                                       │
-│ --allow-app              TEXT  Save allowed app IDs, or choose apps later in the macOS │
-│                                app.                                                    │
+│ --allow-app              TEXT  Save allowed app IDs for CLI runs. Use Computer access  │
+│                                in MindRoom Chat for GUI setup.                         │
 ╰────────────────────────────────────────────────────────────────────────────────────────╯
 ╭─ Matrix connection ────────────────────────────────────────────────────────────────────╮
 │ --user-id                         TEXT  Expected Matrix user ID; required for password │
@@ -862,7 +864,7 @@ Use `--allow-app` to save app choices at the same time.
 
 ### desktop access
 
-Save read-only folders and shell command requests in the setup shared with the macOS app; omitted options keep the saved values.
+View or save the CLI bridge’s read-only folders and shell access. Omitted options keep their saved values.
 Shell commands run with your full account access; see [Shell Commands](tools/desktop.md#shell-commands) before enabling them.
 
 <!-- CODE:START -->
@@ -880,7 +882,7 @@ Shell commands run with your full account access; see [Shell Commands](tools/des
 
  Usage: root desktop access [OPTIONS]
 
- Save the read-only folders and shell access shared with the macOS app.
+ Show or save read-only folders and shell access for the CLI bridge.
 
  Options you leave out keep their saved values.
 
@@ -967,7 +969,7 @@ Create and privately save the dedicated local desktop Matrix device.
 
 ### desktop run
 
-Run the local bridge with the setup saved by the terminal or macOS app; flags override settings for this run only.
+Run the local bridge with the CLI’s saved setup. Flags override settings for this run only.
 Applications stay observe-only unless `--allow-control` grants a short lease, and with shell requests enabled, each command waits for an answer at this terminal unless `--shell-auto-approve-minutes` is set.
 
 <!-- CODE:START -->
@@ -1040,9 +1042,6 @@ Applications stay observe-only unless `--allow-control` grants a short lease, an
 │ --browser-executable             PATH                       Optional Chrome-family           │
 │                                                             executable path (primarily for   │
 │                                                             profile mode).                   │
-│ --browser-user-data-dir          PATH                       Existing browser user-data root  │
-│                                                             containing the profile where the │
-│                                                             extension is installed.          │
 │ --browser-timeout-seconds        INTEGER RANGE [1<=x<=120]  Local desktop browser call       │
 │                                                             timeout.                         │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────╯

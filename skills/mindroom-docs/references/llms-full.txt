@@ -12042,7 +12042,8 @@ Restricted pages, such as browser settings and the Chrome Web Store, cannot be a
 - **Waiting for MindRoom**: The extension has reached the local Native Messaging host but is waiting for the bridge.
   Start computer access in MindRoom Chat or run `mindroom desktop run` with browser control enabled.
 - **Updates**: Chrome Web Store installs update automatically through the browser.
-  For a manual unpacked install, click **Reload** in the popup when the update banner appears after a newer bundled version is synced.
+  For an unpacked install in the default folder, start computer access with **Browser extension** enabled or run `mindroom desktop install-browser-extension` to sync newer files.
+  Then click **Reload** when the update banner appears in the popup. If the running unpacked version predates this check and shows no banner, reload it once from the browser's extensions page. Later updates can be detected directly from the unpacked files, whether Chat or the CLI staged them.
 
 See [`browser`](https://docs.mindroom.chat/tools/web-scraping-and-browser/#browser) for desktop target configuration and supported actions, and the [Privacy Policy](https://docs.mindroom.chat/privacy/#browser-extension) for what data the extension handles.
 To allow loopback destinations (`localhost`, `*.localhost`, `127.0.0.1`, `[::1]`) in the [desktop browser network checks](#security-model) without also allowing other private destinations, turn on **Allow localhost and loopback sites** in **Settings → This Mac → Browser Control** or set `browser.allow_loopback: true` in the desktop native config and restart the desktop bridge.
@@ -24050,6 +24051,10 @@ Without `silent=True`, `NO_REPLY` does not suppress the reply.
 
 `silent=True` cannot be combined with `new_thread=True`, even when that is the event source's default. Set `target_thread_id="room"` to run on the room timeline, or name a fixed thread. The wake itself does not reopen an existing thread; a visible report or approval can reopen it. A silent GitHub event subscription can use the scoped `watch_pr` exception only when it targets a fixed thread.
 
+## Draft-only delivery
+
+Pass `draft_only=True` on a reactive or direct trigger to keep the wake visible and let the agent draft a reply without tools, including provider-hosted tools. Draft-only triggers reject `silent=True` and `reopen_on_fire=False`. If you omit `reopen_on_fire` when enabling draft-only mode, it defaults to `True`. If an existing target thread cannot be reopened, the trigger does not post the wake.
+
 ## Configuration
 
 The `mindroom config init` starter and new hosted instances give Mind the `triggers` tool with `defer: true`.
@@ -24620,6 +24625,8 @@ Use `triggers_write(action="watch_pr", repo="owner/repo", number=..., events=...
     Later revocation fails closed without falling back to periodic polling.
   - **`"poll"`:** Selected at creation when no covering webhook source exists and `triggers.github_pr_polling_enabled` is `true` (interval clamped to `min_github_pr_poll_interval_seconds..86400`, default `300s`).
     Outside shared rooms, if an authorized source covers the repository but lacks required events, the success result includes `webhook_fallback_hint`; when polling is disabled, the error includes the same hint.
+- **Draft-only default:** New polled watches default to `draft_only=True`; watches backed by a configured webhook default to `False`. Both accept an explicit override. To use `silent=True` on a polled watch, pass `draft_only=False`. The default prompt asks for a summary and either a draft for human review or confirmation before any action not already explicitly authorized.
+- **Existing watches:** Watches keep their saved settings until updated. To enable draft-only mode on an existing watch, run `triggers_write(action="update", trigger_id=..., draft_only=True)`, pass `silent=False` if the watch is silent, and update any action-oriented saved prompt.
 - **CI scope (`"ci"`):** Tracks GitHub Check Runs (fail-fast on failed runs and one all-green notification when every Check Run passes); legacy GitHub Commit Statuses are not tracked.
   Creating a watch returns the seeded baseline in `ci`, plus an actionable `note` when checks already failed, passed, or completed without all passing, when the check list was truncated, or when `head_sha` was unavailable.
   CI notifications fire only for subsequent transitions, not for the seeded baseline.
@@ -25035,21 +25042,32 @@ The agent runs with its configured instructions, model, tools, memory, and subag
 
 ## Example
 
+With `OPENAI_API_KEY` in your environment, run an agent without a config file:
+
 ```python
 import asyncio
-from pathlib import Path
+
+from mindroom.headless import run_agent
+
+print(asyncio.run(run_agent("Explain what a checksum is in one sentence.", model="gpt-6.2-sol")).text)
+```
+
+Use `run_turn()` when you want to run a configured agent:
+
+```python
+import asyncio
 
 from mindroom.headless import run_turn
 
 config = {
     "administrators": ["@me:localhost"],
     "models": {"default": {"provider": "openai", "id": "gpt-6.2-sol"}},
-    "memory": "none",
+    "memory": {"backend": "none"},
     "defaults": {"allow_shell_without_worker": True},
     "agents": {"coder": {"display_name": "Coder", "tools": ["shell", "filesystem"], "delegate_to": ["coder"]}},
 }
 result = asyncio.run(
-    run_turn(config, agent="coder", prompt="Run the tests and fix what fails.", storage=Path("~/.cache/mindroom-runs"), workdir=Path(".")),
+    run_turn(config, agent="coder", prompt="Run the tests and summarize failures.", storage="~/.cache/mindroom-runs", workdir="."),
 )
 print(result.text)
 ```
@@ -25104,7 +25122,7 @@ It cannot be combined with `minimal=True`: workflow scripts select the mode of e
 
 ## Run an agent without a config
 
-Use `await run_agent(prompt, model="gpt-6.2-sol")` or `async with HeadlessSession.from_agent(model="gpt-6.2-sol") as session:` to build an agent without writing config.
+For multiple turns without a config, use `HeadlessSession.from_agent()` to [keep the conversation open](#keep-a-conversation-open).
 `model` is a provider model ID (passed verbatim, including any colons) with `provider="openai"` by default, or a model config mapping like `{"provider": "anthropic", "id": "..."}`.
 Pass `instructions` as a string or a sequence of strings and grant only the `tools` or in-process `toolkits` the agent needs.
 Memory and default tools are disabled, and local shell execution is not opted in.
@@ -25139,14 +25157,29 @@ def show(event):
         print(event.text, end="", flush=True)
 
 
-result = await run_agent("Summarize the previous example.", model="gpt-6.2-sol", schema=Summary, on_event=show)
+async def summarize(text: str):
+    return await run_agent(f"Summarize this text:\n\n{text}", model="gpt-6.2-sol", schema=Summary, on_event=show)
 ```
 
 ## Run a configured team
 
-`await run_team(config, team="reviewers", prompt="Review this proposal.")` runs one configured team turn and returns the leader's answer, with member usage included in the metadata.
-Pass the team name in `team=`, not in `run_turn(agent=...)`.
+`run_team()` runs one configured team turn and returns the leader's answer, with member usage included in the metadata.
+Pass a name from `teams` in `team=`, not in `run_turn(agent=...)`.
 In streamed events `member` is the member's configured agent name, or `None` for the leader.
+
+```python
+from mindroom.headless import HeadlessEvent, HeadlessTextDelta, run_team
+
+
+def show(event: HeadlessEvent) -> None:
+    if isinstance(event, HeadlessTextDelta):
+        print(f"{event.member or 'leader'}: {event.text}")
+
+
+async def review(config, proposal: str):
+    return await run_team(config, team="reviewers", prompt=f"Review this proposal:\n\n{proposal}", on_event=show)
+```
+
 The request limit and structured schema apply to the leader, and shared `request_headers` callbacks identify the team, not individual roster members.
 Configured workflow tools are not exposed inside headless team runs.
 Use explicit storage and `session_id` to reopen a team's conversation.
@@ -25164,6 +25197,29 @@ Set `approval_timeout` in positive seconds to cap the wait; a shorter rule timeo
 Keep sync callbacks short and use async callbacks that respond promptly to cancellation for waits or I/O.
 Denials, timeouts, and callback or policy failures do not execute the gated call, and the model can continue with a refusal.
 Interrupting a pending approval abandons the entire not-yet-dispatched batch.
+
+This example assumes `coder` has the `filesystem` toolkit and a [`tool_approval`](https://docs.mindroom.chat/tool-approval/) rule requires approval for `read_file`.
+
+```python
+from mindroom.headless import HeadlessApprovalDecision, HeadlessApprovalRequest, run_turn
+
+
+def approve(request: HeadlessApprovalRequest) -> bool | HeadlessApprovalDecision:
+    if request.agent == "coder" and request.tool_name == "read_file" and request.arguments.get("path") == "README.md":
+        return True
+    return HeadlessApprovalDecision(False, "Only reading README.md is approved.")
+
+
+async def summarize_readme(config):
+    return await run_turn(
+        config,
+        agent="coder",
+        prompt="Read README.md and summarize it.",
+        workdir=".",
+        on_approval=approve,
+        approval_timeout=30,
+    )
+```
 
 ## Keep a conversation open
 
@@ -25219,6 +25275,9 @@ Give the owner the `workflow` tool and opt in to local execution (for example, `
 Pass either inline `source` or `name`, which loads `workflows/<name>.py` from the owner's MindRoom workspace, not from `workdir`. `args` is a JSON object with finite numbers and defaults to `{}`. `workdir` changes the base for file and shell tools, not the script's workspace. A node can run the owner or an authorized `delegate_to` agent, and can select minimal mode with `agent(..., minimal=True)`. Peer messages and shared state work without a room; `ask_user`, human approvals, and room-only tools are unavailable.
 
 ```python
+import asyncio
+from pathlib import Path
+
 from mindroom.headless import run_workflow
 
 # Use the config above, with "workflow" added to coder's tools.
@@ -30722,9 +30781,9 @@ See the [Matrix Desktop Bridge](https://docs.mindroom.chat/tools/desktop/) guide
 │ --help  -h        Show this message and exit.                                          │
 ╰────────────────────────────────────────────────────────────────────────────────────────╯
 ╭─ Set up and run ───────────────────────────────────────────────────────────────────────╮
-│ setup                       Pair and save the connection shared with the macOS app.    │
-│ access                      Save the read-only folders and shell access shared with    │
-│                             the macOS app.                                             │
+│ setup                       Pair and save the desktop connection for CLI use.          │
+│ access                      Show or save read-only folders and shell access for the    │
+│                             CLI bridge.                                                │
 │ run                         Run the bridge with the saved app, folder, and shell       │
 │                             setup.                                                     │
 │ install-browser-extension   Install the MindRoom browser extension and native host.    │
@@ -30745,8 +30804,10 @@ See the [Matrix Desktop Bridge](https://docs.mindroom.chat/tools/desktop/) guide
 
 ### desktop setup
 
-Log in when needed, claim the pairing from `!desktop setup`, and save the connection shared with the macOS app.
-Use `--allow-app` to save app choices at the same time.
+Log in when needed and claim the pairing from `!desktop setup`. Use **Computer access** in **MindRoom Chat** for GUI setup.
+For CLI-only setup, use `--allow-app` to save an app when pairing, or run `mindroom desktop run --allow-app APPLICATION_ID`
+to allow an app for one run. To save access before `mindroom desktop run`, use
+`mindroom desktop access --allow-folder PATH` for a read-only folder or `mindroom desktop access --shell` for shell requests.
 
 <!-- CODE:START -->
 <!-- from mindroom.cli.main import app -->
@@ -30763,7 +30824,7 @@ Use `--allow-app` to save app choices at the same time.
 
  Usage: root desktop setup [OPTIONS]
 
- Pair and save the connection shared with the macOS app.
+ Pair and save the desktop connection for CLI use.
 
 ╭─ Options ──────────────────────────────────────────────────────────────────────────────╮
 │ --config        -c      PATH  MindRoom config path used for runtime env.               │
@@ -30782,8 +30843,8 @@ Use `--allow-app` to save app choices at the same time.
 │                                logged-in account. Repeat as needed.                    │
 │ --allow-agent            TEXT  Agent name from the setup message; prompts if omitted.  │
 │                                Repeat as needed.                                       │
-│ --allow-app              TEXT  Save allowed app IDs, or choose apps later in the macOS │
-│                                app.                                                    │
+│ --allow-app              TEXT  Save allowed app IDs for CLI runs. Use Computer access  │
+│                                in MindRoom Chat for GUI setup.                         │
 ╰────────────────────────────────────────────────────────────────────────────────────────╯
 ╭─ Matrix connection ────────────────────────────────────────────────────────────────────╮
 │ --user-id                         TEXT  Expected Matrix user ID; required for password │
@@ -30806,7 +30867,7 @@ Use `--allow-app` to save app choices at the same time.
 
 ### desktop access
 
-Save read-only folders and shell command requests in the setup shared with the macOS app; omitted options keep the saved values.
+View or save the CLI bridge’s read-only folders and shell access. Omitted options keep their saved values.
 Shell commands run with your full account access; see [Shell Commands](https://docs.mindroom.chat/tools/desktop/#shell-commands) before enabling them.
 
 <!-- CODE:START -->
@@ -30824,7 +30885,7 @@ Shell commands run with your full account access; see [Shell Commands](https://d
 
  Usage: root desktop access [OPTIONS]
 
- Save the read-only folders and shell access shared with the macOS app.
+ Show or save read-only folders and shell access for the CLI bridge.
 
  Options you leave out keep their saved values.
 
@@ -30911,7 +30972,7 @@ Create and privately save the dedicated local desktop Matrix device.
 
 ### desktop run
 
-Run the local bridge with the setup saved by the terminal or macOS app; flags override settings for this run only.
+Run the local bridge with the CLI’s saved setup. Flags override settings for this run only.
 Applications stay observe-only unless `--allow-control` grants a short lease, and with shell requests enabled, each command waits for an answer at this terminal unless `--shell-auto-approve-minutes` is set.
 
 <!-- CODE:START -->
@@ -30984,9 +31045,6 @@ Applications stay observe-only unless `--allow-control` grants a short lease, an
 │ --browser-executable             PATH                       Optional Chrome-family           │
 │                                                             executable path (primarily for   │
 │                                                             profile mode).                   │
-│ --browser-user-data-dir          PATH                       Existing browser user-data root  │
-│                                                             containing the profile where the │
-│                                                             extension is installed.          │
 │ --browser-timeout-seconds        INTEGER RANGE [1<=x<=120]  Local desktop browser call       │
 │                                                             timeout.                         │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────╯

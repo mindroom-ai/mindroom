@@ -387,6 +387,8 @@ def test_desktop_setup_rotates_pairing_id_and_access_preserves_it(
 
     setup = runner.invoke(desktop_app, _SETUP_ARGS)
     assert setup.exit_code == 0, setup.output
+    assert "run `mindroom desktop run` to start this connection" in setup.output
+    assert "set up a separate connection under Computer access" in " ".join(setup.output.split())
     first = load_native_config(path).controllers[0]
     assert first.pairing_id is not None
 
@@ -403,33 +405,40 @@ def test_desktop_setup_rotates_pairing_id_and_access_preserves_it(
     assert saved.controllers == (second,)
 
 
-@pytest.mark.parametrize(("content", "mode", "saved_revision"), [("{", 0o600, 0), (None, 0o644, 1)])
+@pytest.mark.parametrize("exposed", [False, True])
 @pytest.mark.usefixtures("cli_runtime")
-def test_desktop_setup_repairs_malformed_or_exposed_config(
+def test_desktop_setup_repairs_malformed_but_not_exposed_config(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    content: str | None,
-    mode: int,
-    saved_revision: int,
+    exposed: bool,
 ) -> None:
-    """Setup saves fresh settings over a file the load error says saving can repair."""
+    """Setup can repair malformed JSON, but only owner permissions should change on a valid exposed file."""
     save_desktop_session(
         tmp_path / "desktop_bridge" / "matrix_session.json",
         DesktopMatrixSession("https://matrix.example.org", "@alice:example.org", "DESKTOP", "saved-token"),
     )
     path = native_config_path(tmp_path)
-    if content is None:
+    if exposed:
         save_native_config(path, replace(_run_config(roots=()), revision=0), expected_revision=0)
+        path.chmod(0o644)
     else:
-        path.write_text(content, encoding="utf-8")
-    path.chmod(mode)
-    monkeypatch.setattr(desktop_cli, "_claim_pairing", MagicMock(return_value="VERIFY123"))
+        path.write_text("{", encoding="utf-8")
+        path.chmod(0o600)
+    original = path.read_bytes()
+    claim = MagicMock(return_value="VERIFY123")
+    monkeypatch.setattr(desktop_cli, "_claim_pairing", claim)
 
     result = runner.invoke(desktop_app, _SETUP_ARGS)
 
+    if exposed:
+        assert result.exit_code == 1
+        assert "chmod 600" in result.output
+        assert path.read_bytes() == original
+        claim.assert_not_called()
+        return
     assert result.exit_code == 0, result.output
     saved = load_native_config(path)
-    assert saved.revision == saved_revision + 1
+    assert saved.revision == 1
     assert saved.controller == PinnedMatrixDevice("@computer:example.org", "CLOUD", "cloud-fingerprint")
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
@@ -483,10 +492,15 @@ def test_desktop_setup_asks_for_access_while_only_a_browser_is_saved(
         tmp_path / "desktop_bridge" / "matrix_session.json",
         DesktopMatrixSession("https://matrix.example.org", "@alice:example.org", "DESKTOP", "saved-token"),
     )
-    saved = replace(
-        _run_config(roots=(), shell_enabled=shell_enabled),
-        revision=0,
+    base = _run_config(roots=(), shell_enabled=shell_enabled)
+    entry = replace(
+        base.controllers[0],
         controller=PinnedMatrixDevice("@computer:example.org", "CLOUD", "cloud-fingerprint"),
+    )
+    saved = replace(
+        base,
+        revision=0,
+        controllers=(entry,),
         browser=NativeBrowserConfig(enabled=True),
     )
     save_native_config(native_config_path(tmp_path), saved, expected_revision=0)
@@ -496,7 +510,9 @@ def test_desktop_setup_asks_for_access_while_only_a_browser_is_saved(
 
     assert result.exit_code == 0, result.output
     assert load_native_config(native_config_path(tmp_path)).shell.enabled is shell_enabled
-    assert ("open Computer access" in result.output) is not shell_enabled
+    output = " ".join(result.output.split())
+    assert ("Choose what to share before starting" in output) is not shell_enabled
+    assert ("mindroom desktop run --allow-app APPLICATION_ID" in output) is not shell_enabled
 
 
 @pytest.mark.parametrize(
@@ -691,7 +707,6 @@ def test_browser_profile_paths_need_extension_mode_and_must_exist(
         desktop_cli._validate_browser_options(
             enabled=enabled,
             executable_path=tmp_path / executable,
-            user_data_dir=None,
         )
 
     assert exc_info.value.exit_code == 2
@@ -1085,20 +1100,18 @@ def test_desktop_run_prints_its_errors_whole_on_one_line(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """A failed bridge and missing browser profile paths print their error and path whole on one line."""
+    """A failed bridge and missing browser executable print their error and path whole on one line."""
     text = str(narrow_markup_dir)
     _stub_run_command(monkeypatch, narrow_markup_dir)
     monkeypatch.setattr(desktop_cli, "_run_bridge", AsyncMock(side_effect=ValueError(f"Cannot read {text}")))
 
     failed = runner.invoke(desktop_app, _RUN_ARGS).stderr.splitlines()
-    for executable, profile in ((narrow_markup_dir / "browser", None), (None, narrow_markup_dir / "profile")):
-        with pytest.raises(typer.Exit):
-            desktop_cli._validate_browser_options(enabled=True, executable_path=executable, user_data_dir=profile)
+    with pytest.raises(typer.Exit):
+        desktop_cli._validate_browser_options(enabled=True, executable_path=narrow_markup_dir / "browser")
 
     assert f"Desktop bridge failed: Cannot read {text}" in failed
     errors = capsys.readouterr().err.splitlines()
     assert f"Error: Browser executable does not exist: {narrow_markup_dir / 'browser'}" in errors
-    assert f"Error: Browser user-data directory does not exist: {narrow_markup_dir / 'profile'}" in errors
 
 
 @pytest.mark.usefixtures("narrow_runtime")
@@ -1345,3 +1358,24 @@ def test_desktop_run_accepts_jpeg_quality_20_and_rejects_19(
 
     bad = runner.invoke(desktop_app, [*_RUN_ARGS, "--jpeg-quality", "19"])
     assert bad.exit_code == 2
+
+
+def test_install_browser_extension_exits_nonzero_on_partial_registration(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A successful registration remains visible when another detected browser fails."""
+    blocked = tmp_path / "NativeMessagingHosts"
+    blocked.touch()
+    installable = tmp_path / "chromium" / "NativeMessagingHosts" / "chat.mindroom.browser.json"
+    monkeypatch.setattr(
+        "mindroom.desktop.browser_extension_install._browser_manifest_paths",
+        lambda **_: [("Chrome", blocked / "chat.mindroom.browser.json", None), ("Chromium", installable, None)],
+    )
+
+    result = runner.invoke(desktop_app, ["install-browser-extension", "--extension-dir", str(tmp_path / "extension")])
+
+    assert result.exit_code == 1, result.output
+    assert "Chrome:" in result.stderr
+    assert "Chromium:" in result.stdout
+    assert installable.is_file()

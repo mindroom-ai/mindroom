@@ -25,12 +25,16 @@ from mindroom.turn_restrictions import (
     _MALFORMED_TURN_RESTRICTIONS,
     ALL_CAPABILITIES,
     AUTOMATION_WRITE_CAPABILITY,
+    DENY_ALL,
+    NO_TOOLS_DENIAL_MESSAGE,
     SLACK_WRITE_CAPABILITY,
     GitHubPRScope,
     TurnRestrictions,
     default_capability_denial_message,
+    draft_reopen_tombstone,
     from_legacy_hook_source,
     github_allowed_repos_digest,
+    is_draft_reopen_tombstone,
     parse_turn_restrictions,
     turn_restrictions_from_trusted_content,
 )
@@ -80,10 +84,43 @@ def test_meet_and_bound_scope() -> None:
     assert parse_turn_restrictions(malformed) == _MALFORMED_TURN_RESTRICTIONS
     assert stamped({}, TurnOutput(policy)) == {TURN_RESTRICTIONS_KEY: policy.derived().to_dict()}
 
+    tool_ban = TurnRestrictions(no_tools=True)
+    assert tool_ban.is_restricted
+    assert not tool_ban.denied
+    assert tool_ban.derived() == tool_ban
+    assert not tool_ban.is_subsumed_by(DENY_ALL)
+    assert not DENY_ALL.no_tools
+    combined = TurnRestrictions.combine([policy, tool_ban])
+    assert combined == TurnRestrictions(_AUTOMATION, no_tools=True)
+    assert combined == TurnRestrictions.combine([tool_ban, policy])
+    assert tool_ban.is_subsumed_by(combined)
+    assert not combined.is_subsumed_by(tool_ban)
+    assert tool_ban.to_dict() == {"denied": [], "no_tools": True}
+    assert parse_turn_restrictions(tool_ban.to_dict()) == tool_ban
+    assert parse_turn_restrictions(combined.to_dict()) == combined
+    assert parse_turn_restrictions({"denied": [AUTOMATION_WRITE_CAPABILITY], "no_tools": False}).to_dict() == {
+        "denied": [AUTOMATION_WRITE_CAPABILITY],
+    }
+    with pytest.raises(ValueError, match="cannot apply when tools are disabled"):
+        replace(policy, no_tools=True)
+    assert parse_turn_restrictions((policy.to_dict() or {}) | {"no_tools": True}) == _MALFORMED_TURN_RESTRICTIONS
+
 
 @pytest.mark.parametrize(
     "value",
-    [None, [], {}, "invalid", {"denied": []}, {"denied": [3]}, {"denied": ["automation:write"], "github_pr_scope": {}}],
+    [
+        None,
+        [],
+        {},
+        "invalid",
+        {"denied": []},
+        {"denied": [3]},
+        {"denied": ["automation:write"], "github_pr_scope": {}},
+        {"denied": [], "no_tools": False},
+        {"no_tools": True},
+        {"denied": ["automation:write"], "no_tools": "false"},
+        {"denied": [], "no_tools": 1},
+    ],
 )
 def test_bad_wire_metadata_fails_closed(value: object) -> None:
     """Malformed policies grant neither write capability."""
@@ -111,19 +148,41 @@ def test_legacy_is_read_only_without_typed_metadata() -> None:
     )
 
 
-@pytest.mark.parametrize("required", ["plugin:charge", (AUTOMATION_WRITE_CAPABILITY, "plugin:charge")])
-def test_trusted_matrix_null_denies_every_capability(required: str | tuple[str, ...]) -> None:
-    """Neither a built-in denial nor a plugin denial can be waived under a malformed policy."""
+def test_draft_reopen_tombstone_requires_a_boolean_stamp() -> None:
+    """Recognize only the canonical tombstone with a real boolean flag."""
+    tombstone = draft_reopen_tombstone()
+    assert is_draft_reopen_tombstone(tombstone)
+    assert draft_reopen_tombstone() is not tombstone
+    assert not is_draft_reopen_tombstone({TURN_RESTRICTIONS_KEY: {"denied": [], "no_tools": 1}})
+    assert not is_draft_reopen_tombstone({**tombstone, "note": "not a removal"})
+
+
+def test_trusted_matrix_null_denies_every_capability() -> None:
+    """A malformed restriction stamp disables all tools, including tools without a declared capability."""
     policy = turn_restrictions_from_trusted_content({TURN_RESTRICTIONS_KEY: None})
     assert policy.denies_all
+    assert policy.no_tools
     assert all(policy.denies(name) for name in (AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY, "plugin:charge"))
+
+    @tool
+    def mutate() -> None:
+        """Use a tool with no named capability."""
+
+    assert check_turn_restrictions(policy, function=adapt_callable(mutate), arguments={}, runtime_context=Mock()) == (
+        NO_TOOLS_DENIAL_MESSAGE
+    )
+
+
+@pytest.mark.parametrize("required", ["plugin:charge", (AUTOMATION_WRITE_CAPABILITY, "plugin:charge")])
+def test_wildcard_denial_cannot_be_waived_by_a_verifier(required: str | tuple[str, ...]) -> None:
+    """A blanket capability denial blocks plugin capabilities without asking the verifier."""
     verifier = Mock(return_value=None)
 
     @tool(required_capability=required, capability_verifier=verifier)
     def mutate() -> None:
         """Use the plugin capability."""
 
-    assert check_turn_restrictions(policy, function=adapt_callable(mutate), arguments={}, runtime_context=Mock()) == (
+    assert check_turn_restrictions(DENY_ALL, function=adapt_callable(mutate), arguments={}, runtime_context=Mock()) == (
         default_capability_denial_message("plugin:charge")
     )
     verifier.assert_not_called()
@@ -151,10 +210,11 @@ def test_capability_verifier_can_waive_only_primary_requirement() -> None:
 
 
 @pytest.mark.asyncio
-async def test_detached_capability_refusal_precedes_approval(tmp_path: Path) -> None:
+@pytest.mark.parametrize("no_tools", [False, True])
+async def test_detached_capability_refusal_precedes_approval(tmp_path: Path, *, no_tools: bool) -> None:
     """Detached calls cannot use conversation exceptions or pause for approval."""
 
-    @tool(required_capability=AUTOMATION_WRITE_CAPABILITY, capability_verifier=lambda *_args: None)
+    @tool(required_capability=None if no_tools else AUTOMATION_WRITE_CAPABILITY, capability_verifier=lambda *_: None)
     def mutate() -> Never:
         """Never run from an external event."""
         pytest.fail("Policy must prevent the tool body")
@@ -169,7 +229,7 @@ async def test_detached_capability_refusal_precedes_approval(tmp_path: Path) -> 
         isolated_membership_index(),
         lambda: config,
         None,
-        turn_restrictions=TurnRestrictions(_AUTOMATION),
+        turn_restrictions=TurnRestrictions(_AUTOMATION, no_tools=no_tools),
     )
     approval = AsyncMock()
     with detached_requester_context(authority):

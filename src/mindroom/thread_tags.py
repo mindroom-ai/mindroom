@@ -23,6 +23,7 @@ from mindroom.matrix.room_reconciliation import read_room_creators
 from mindroom.matrix.room_thread_pages import room_thread_mode_from_state_events
 from mindroom.matrix.room_thread_reads import enumerate_room_thread_root_ids
 from mindroom.matrix.state_failures import StateFailure, state_failure
+from mindroom.turn_restrictions import draft_reopen_tombstone, is_draft_reopen_tombstone
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable
@@ -58,6 +59,7 @@ __all__ = [
     "coerce_tag_name",
     "get_thread_tag_content",
     "get_thread_tags",
+    "is_thread_tag_tombstone",
     "list_tagged_threads",
     "normalize_tag_name",
     "parse_thread_tag_record",
@@ -470,6 +472,11 @@ def parse_thread_tag_state_key(state_key: object) -> tuple[str, str] | None:
     return thread_root_id, tag
 
 
+def is_thread_tag_tombstone(content: Mapping[str, object]) -> bool:
+    """Recognize an empty removal or the provenance-only removal emitted by a draft reopen."""
+    return not content or is_draft_reopen_tombstone(content)
+
+
 def _thread_tag_record_content(record: ThreadTagRecord) -> dict[str, object]:
     """Build one canonical serialized tag payload for equality checks."""
     return cast("dict[str, object]", record.model_dump(mode="json", exclude_none=True))
@@ -540,18 +547,23 @@ async def _put_thread_tag_state(
     record: ThreadTagRecord | None,
     *,
     error_prefix: str,
+    no_tools: bool = False,
 ) -> None:
     """Write one tag state event and fail on Matrix errors."""
+    # Observers can follow a draft removal even if the wake never posts or the process restarts.
+    content = _thread_tag_record_content(record) if record is not None else draft_reopen_tombstone() if no_tools else {}
     response = await client.room_put_state(
         room_id=room_id,
         event_type=THREAD_TAGS_EVENT_TYPE,
-        content=_thread_tag_record_content(record) if record is not None else {},
+        content=content,
         state_key=_thread_tag_state_key(thread_root_id, tag),
     )
     if isinstance(response, nio.RoomPutStateResponse):
         return
 
     msg = f"{error_prefix} for {thread_root_id} tag {tag!r} in {room_id}: {response}"
+    if isinstance(response, nio.RoomPutStateError) and state_failure(response) is StateFailure.REFUSED:
+        raise ThreadTagsPermissionError(msg)
     raise ThreadTagsError(msg)
 
 
@@ -685,7 +697,7 @@ def _parse_room_thread_tags(room_id: str, state_events: Sequence[Mapping[str, An
 
         thread_root_id, tag = parsed_state_key
         observed_thread_root_ids.update(_observed_root_ids(thread_root_id, tag))
-        if not content:
+        if is_thread_tag_tombstone(content):
             per_tag_tombstones_by_thread.setdefault(thread_root_id, set()).add(tag)
             continue
 
@@ -793,7 +805,7 @@ async def get_thread_tag_content(
         msg = f"{failure}: {response}"
         raise ThreadTagsError(msg)
     content = response.content
-    if not isinstance(content, dict) or not content:
+    if not isinstance(content, dict) or is_thread_tag_tombstone(content):
         return None
     return cast("dict[str, Any]", content)
 
@@ -987,6 +999,7 @@ async def remove_thread_tag(
     *,
     requester_user_id: str | None = None,
     expected_record: ThreadTagRecord | None = None,
+    no_tools: bool = False,
 ) -> ThreadTagsState:
     """Remove one tag from the persisted thread state.
 
@@ -1004,6 +1017,7 @@ async def remove_thread_tag(
             tag,
             requester_user_id=requester_user_id,
             expected_record=expected_record,
+            no_tools=no_tools,
         )
 
 
@@ -1031,8 +1045,9 @@ async def _remove_thread_tag_under_lock(
     thread_root_id: str,
     tag: str,
     *,
-    requester_user_id: str | None = None,
-    expected_record: ThreadTagRecord | None = None,
+    requester_user_id: str | None,
+    expected_record: ThreadTagRecord | None,
+    no_tools: bool,
 ) -> ThreadTagsState:
     """Remove one tag while the caller holds the thread mutation lock."""
     normalized_thread_root_id = _require_non_empty_string(
@@ -1082,6 +1097,7 @@ async def _remove_thread_tag_under_lock(
             normalized_tag,
             None,
             error_prefix="Failed to update thread tags state",
+            no_tools=no_tools,
         )
         removed_state = existing_state.model_copy(
             update={"tags": {name: record for name, record in existing_state.tags.items() if name != normalized_tag}},
@@ -1115,10 +1131,12 @@ async def reopen_thread_if_resolved(
     thread_root_id: str,
     *,
     requester_user_id: str | None = None,
+    no_tools: bool = False,
 ) -> bool:
     """Remove the ``resolved`` tag from a thread if currently set.
 
     Fast-paths with one state GET so open threads incur zero extra reads or writes.
+    ``no_tools`` stamps a removal so its observers cannot wake an unrestricted turn.
     """
     normalized_thread_root_id = _require_non_empty_string(
         thread_root_id,
@@ -1142,8 +1160,12 @@ async def reopen_thread_if_resolved(
         RESOLVED_THREAD_TAG,
         requester_user_id=requester_user_id,
         expected_record=record,
+        no_tools=no_tools,
     )
-    return RESOLVED_THREAD_TAG not in state.tags
+    if RESOLVED_THREAD_TAG in state.tags:
+        msg = f"Thread {normalized_thread_root_id} in {room_id} is still resolved after a concurrent tag change."
+        raise ThreadTagsError(msg)
+    return True
 
 
 async def list_tagged_threads(

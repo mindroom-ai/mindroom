@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import io
 import json
+import os
 import re
 import shutil
 import stat
@@ -20,12 +21,14 @@ import httpx
 import pytest
 from PIL import Image
 from playwright.async_api import Error as PlaywrightError
+from playwright.async_api import async_playwright
 
 from mindroom.browser.cdp_session import detach_cdp_session
 from mindroom.browser.page_controller import BrowserTabRegistry
-from mindroom.browser.page_snapshot import record_active_dialog
+from mindroom.browser.page_snapshot import give_chromium_a_short_tmpdir, record_active_dialog
 from mindroom.desktop.browser_contract import PlaywrightBrowserError
 from mindroom.desktop.browser_extension_hub import BrowserExtensionHub, ExtensionPeer, ExtensionRPCError
+from mindroom.desktop.browser_extension_install import _bundled_browser_extension_dir
 from mindroom.desktop.extension_cdp_relay import ExtensionCDPRelay
 from mindroom.desktop.filesystem import DesktopFilesystem
 from mindroom.desktop.local_browser import _LocalPlaywrightDesktopBrowser
@@ -1320,7 +1323,7 @@ _BG_CREATE_ENV_JS = r"""
 const fs = require("fs"), vm = require("vm");
 const assert = require("node:assert/strict");
 
-function createEnv({ withTabGroups = true, existingGroups = [], windowTypes = {}, groupFailModes = [], sharedTabs, sharedGroups, sessionStore, localStore, onWindowsGet, failLocalRemove = false } = {}) {
+function createEnv({ withTabGroups = true, existingGroups = [], windowTypes = {}, groupFailModes = [], sharedTabs, sharedGroups, sessionStore, localStore, onWindowsGet, failLocalRemove = false, installType = "development", readDiskManifest = () => null } = {}) {
   const tabs = sharedTabs || new Map([[1, { id: 1, windowId: 1, active: true, url: "https://user.example", title: "User Tab" }]]);
   let nextTabId = Math.max(9, ...tabs.keys()) + 1;
   const groups = sharedGroups || new Map(existingGroups.map((g) => [g.id, { ...g }]));
@@ -1355,8 +1358,10 @@ function createEnv({ withTabGroups = true, existingGroups = [], windowTypes = {}
       onCreated: makeEv(listeners.created), onUpdated: makeEv(listeners.updated), onRemoved: makeEv(listeners.removed),
     },
     windows: { get: async (id) => { if (onWindowsGet) await onWindowsGet(id); return { id, type: windowTypes[id] || "normal" }; }, update: async () => {} },
+    management: { getSelf: async () => ({ installType }) },
     runtime: {
-      getManifest: () => ({ version: "1.1" }),
+      getManifest: () => ({ version: "1.1", key: "unpacked-key" }),
+      getURL: (path) => `chrome-extension://test/${path}`,
       reload: () => { calls.reload++; sessionStore?.clear(); },
       connectNative: () => port,
       onMessage: makeEv(listeners.msg), onStartup: { addListener: noop }, onInstalled: { addListener: noop },
@@ -1414,6 +1419,12 @@ function createEnv({ withTabGroups = true, existingGroups = [], windowTypes = {}
   }
   const sandbox = {
     TextEncoder, TextDecoder, URL, crypto, btoa, atob, clearTimeout,
+    fetch: async (url, options) => {
+      assert.equal(url, "chrome-extension://test/manifest.json");
+      assert.equal(options.cache, "no-store");
+      const manifest = readDiskManifest();
+      return { ok: manifest !== null, json: async () => manifest };
+    },
     setTimeout: (fn) => { fn(); return 0; },
     setInterval: () => 0, clearInterval: noop, navigator: { userAgent: "Chrome/135" }, chrome,
   };
@@ -1467,6 +1478,7 @@ _BG_TAB_GROUPS_HARNESS = (
 (async () => {
   const e1 = createEnv({
     localStore: new Map(),
+    readDiskManifest: () => ({ manifest_version: 3, version: "1.2.0", key: "unpacked-key" }),
     windowTypes: { 1: "normal", 2: "popup" },
     groupFailModes: ["Tabs cannot be edited right now (user may be dragging a tab)."],
   });
@@ -1570,7 +1582,9 @@ _BG_TAB_GROUPS_HARNESS = (
   let popupListener;
   let current = false;
   let attached = false;
+  await e1.api.handleIncomingMessage({ t: "relay_status", connected: true });
   const popupSandbox = {
+    setInterval: () => 0,
     document: { getElementById: (id) => domIds[id], createElement: (tag) => makeEl(tag) },
     chrome: {
       runtime: {
@@ -1584,7 +1598,7 @@ _BG_TAB_GROUPS_HARNESS = (
             ok: true,
             status: {
               connected: true, relayConnected: true, paused: false, browserName: "Chrome",
-              outdated: !current, bundledExtensionVersion: "1.2.0", isActivePeer: !current,
+              reloadVersion: current ? null : "1.2.0", isActivePeer: !current,
               agentCreatedCount: msg.action === "closeAgentTabs" ? 0 : 1,
               attachedTabs: [
                 { tabId: 1, title: "User", url: "https://u.test", agentCreated: false, attachable: true, attached: true },
@@ -2014,7 +2028,8 @@ async def test_extension_reload_preserves_pause_instance_and_live_tab_ownership(
         + r"""
 (async () => {
   const sessionStore = new Map(), localStore = new Map();
-  const first = createEnv({ sessionStore, localStore });
+  const first = createEnv({ sessionStore, localStore, readDiskManifest: () => ({ manifest_version: 3, version: "1.2.0", key: "unpacked-key" }) });
+  await first.api.handleIncomingMessage({ t: "relay_status", connected: true });
   const agent = await first.api.handleRpc("tabs.create", { url: "https://agent.example" });
   const kept = await first.api.handleRpc("tabs.create", { url: "https://kept.example" });
   const stale = await first.api.handleRpc("tabs.create", { url: "https://stale.example" });
@@ -2104,7 +2119,7 @@ async def test_extension_uses_hub_info_and_coalesces_debugger_attach() -> None:
   for (const outdated of [false, true]) {
     await e.api.handleIncomingMessage({ t: "hub_info", bundledExtensionVersion: "1.2.0", activePeer: true, outdated });
     const { status } = await e.popupMsg({ action: "getStatus" });
-    assert.equal(status.outdated, outdated);
+    assert.equal(status.reloadVersion, null); // An older helper cannot verify which files would reload.
     assert.equal(status.isActivePeer, true);
     assert.equal(status.bundledExtensionVersion, "1.2.0");
   }
@@ -2131,7 +2146,7 @@ async def test_extension_uses_hub_info_and_coalesces_debugger_attach() -> None:
   await e.api.handleIncomingMessage({ t: "relay_status", connected: false });
   const checkReset = async () => {
     const { status } = await e.popupMsg({ action: "getStatus" });
-    assert(!status.relayConnected && !status.isActivePeer && !status.outdated);
+    assert(!status.relayConnected && !status.isActivePeer && !status.reloadVersion);
     assert.equal(status.bundledExtensionVersion, null);
   };
   await checkReset();
@@ -2143,6 +2158,93 @@ async def test_extension_uses_hub_info_and_coalesces_debugger_attach() -> None:
 })();
 """,
     )
+
+
+@pytest.mark.asyncio
+async def test_reload_is_verified_against_each_extensions_own_manifest() -> None:
+    """An unpacked update is independent of the installer; store and unchanged copies cannot reload it."""
+    await _run_extension_js_harness(
+        _BG_CREATE_ENV_JS
+        + r"""
+(async () => {
+  const manifest = (version, key = "unpacked-key") => ({ manifest_version: 3, version, key });
+  let staged = manifest("1.1.0");
+  const managed = createEnv({ localStore: new Map(), readDiskManifest: () => staged });
+  const store = createEnv({ localStore: new Map(), installType: "normal", readDiskManifest: () => staged });
+  const otherUnpacked = createEnv({ localStore: new Map(), readDiskManifest: () => manifest("1.1") });
+  const peers = [managed, store, otherUnpacked];
+  for (const peer of peers) {
+    await peer.api.handleIncomingMessage({ t: "relay_status", connected: true });
+    assert.equal((await peer.popupMsg({ action: "getStatus" })).status.reloadVersion, null);
+  }
+
+  // Chat copies the newer bundle, without a stamp or a message from the helper.
+  staged = manifest("1.10.0");
+  assert.equal((await managed.popupMsg({ action: "checkReload" })).status.reloadVersion, "1.10.0");
+  for (const peer of [store, otherUnpacked]) {
+    assert.equal((await peer.popupMsg({ action: "getStatus" })).status.reloadVersion, null);
+    assert(!(await peer.popupMsg({ action: "reloadExtension" })).ok);
+    assert.equal(peer.calls.reload, 0);
+  }
+  assert((await managed.popupMsg({ action: "reloadExtension" })).ok);
+  assert.equal(managed.calls.reload, 1);
+  // A stale popup must not trigger Reload after the update is removed or replaced.
+  for (const replacement of [null, manifest("1.0"), manifest("1.2", "another-key"), manifest("1.99999")]) {
+    staged = replacement;
+    assert(!(await managed.popupMsg({ action: "reloadExtension" })).ok);
+    assert.equal(managed.calls.reload, 1);
+  }
+  console.log("{}");
+})();
+""",
+    )
+
+
+@pytest.mark.asyncio
+async def test_unpacked_popup_detects_chat_first_update_in_chromium(tmp_path: Path) -> None:
+    """Copy only the bundle files, just as Chat can do without a running helper."""
+    bundle = _bundled_browser_extension_dir()
+    installed = shutil.copytree(bundle, tmp_path / "extension")
+    manifest_file = installed / "manifest.json"
+    manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+    manifest_file.write_text(json.dumps({**manifest, "version": "1.0.0"}), encoding="utf-8")
+
+    launch_options: dict[str, Any] = {}
+    give_chromium_a_short_tmpdir(launch_options)
+    async with async_playwright() as playwright:
+        # Branded Chrome cannot sideload extensions; CI provisions the full Playwright Chromium build.
+        if os.environ.get("GITHUB_ACTIONS") != "true" and not Path(playwright.chromium.executable_path).is_file():
+            pytest.skip("Run `uv run playwright install --no-shell chromium` to test unpacked extensions")
+        context = await playwright.chromium.launch_persistent_context(
+            tmp_path / "profile",
+            channel="chromium",
+            args=[f"--disable-extensions-except={installed}", f"--load-extension={installed}"],
+            ignore_default_args=["--disable-extensions"],
+            timeout=10_000,
+            **launch_options,
+        )
+        try:
+            worker = next(iter(context.service_workers), None) or await context.wait_for_event(
+                "serviceworker",
+                timeout=10_000,
+            )
+            popup = await context.new_page()
+            await popup.goto(worker.url.rsplit("/", 1)[0] + "/popup.html")
+            await popup.locator("#version-label").filter(has_text="v1.0.0").wait_for()
+            assert not await popup.locator("#update-banner").is_visible()
+
+            shutil.copytree(bundle, installed, dirs_exist_ok=True)
+
+            await (
+                popup.locator("#update-text")
+                .filter(has_text=f"Extension v{manifest['version']} available")
+                .wait_for(
+                    timeout=10_000,
+                )
+            )
+            assert await popup.locator("#version-label").inner_text() == "v1.0.0"
+        finally:
+            await context.close()
 
 
 @pytest.mark.asyncio

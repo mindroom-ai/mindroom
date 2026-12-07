@@ -52,6 +52,7 @@ from mindroom.llm.errors import (
     ProviderError,
     ProviderUnavailable,
     RateLimited,
+    ToolFreeRequestUnsupported,
     WarmCacheUnavailableError,
 )
 from mindroom.llm.media import Audio, File, Image, Video
@@ -3952,6 +3953,23 @@ async def test_decisions_disable_tool_selection_after_authored_overrides(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("route", sorted(_DECISION_ROUTES))
+@pytest.mark.parametrize("nested", [False, True], ids=["request-params", "extra-body"])
+async def test_tool_free_reply_discards_authored_choice(tmp_path: Path, route: str, *, nested: bool) -> None:
+    model_config = deepcopy(_DECISION_ROUTES[route][0])
+    params = {"tool_choice": "required"}
+    model_config["extra_kwargs"] = {"request_params": {"extra_body": params} if nested else params}
+    kind = "responses" if model_config.get("api") == "responses" else "text"
+    built = _Built(tmp_path, model_config, _decision_reply(kind))
+
+    await _turn(built, ModelRequest(messages=[_user()], tools=[_DECISION_TOOL]).without_tools())
+
+    assert not built.body().get("tools")
+    assert "tool_choice" not in built.body()
+    assert params == {"tool_choice": "required"}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("tool_type", ["web_search", "code_interpreter", "mcp", "file_search"])
 async def test_responses_decisions_disable_authored_hosted_tools(tmp_path: Path, tool_type: str) -> None:
     """Authored hosted tools stay in the request but cannot run, because the decision selects no tool."""
@@ -3961,6 +3979,62 @@ async def test_responses_decisions_disable_authored_hosted_tools(tmp_path: Path,
 
     assert decision["tool_choice"] == "none"
     assert decision["tools"] == regular["tools"] == [{"type": tool_type}]
+
+    draft_root = tmp_path / "draft"
+    draft_root.mkdir()
+    built = _Built(draft_root, model_config, _decision_reply("responses"))
+    draft = ModelRequest(
+        messages=[_user()],
+        tools=[_DECISION_TOOL],
+        deferred_tools=DeferredTools(names=frozenset({_DECISION_TOOL.name})),
+    ).without_tools()
+    await _turn(built, draft)
+    assert built.body(0)["tools"] == [{"type": tool_type}]
+    assert built.body(0)["tool_choice"] == "none"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("suffix", "params"),
+    [
+        (":online", {}),
+        ("", {"plugins": [{"id": "web"}]}),
+        ("", {"extra_body": {"web_search_options": {}}}),
+    ],
+    ids=["online-model", "web-plugin", "web-search-options"],
+)
+async def test_openrouter_responses_refuses_non_disableable_search(
+    tmp_path: Path,
+    suffix: str,
+    params: dict[str, Any],
+) -> None:
+    """OpenRouter search options can run independently of the Responses tool selector."""
+    config = {
+        **_OPENROUTER_RESPONSES,
+        "id": _OPENROUTER_RESPONSES["id"] + suffix,
+        "extra_kwargs": {"base_url": "https://openrouter.ai/api/v1", "request_params": params},
+    }
+    built = _Built(tmp_path, config, _decision_reply("responses"))
+
+    with pytest.raises(ToolFreeRequestUnsupported, match="OpenRouter search"):
+        await _turn(built, ModelRequest(messages=[_user()], tool_choice="none"))
+    assert built.requests == []
+
+
+@pytest.mark.asyncio
+async def test_openrouter_responses_disables_ordinary_hosted_tools(tmp_path: Path) -> None:
+    """The hosted tools declared in the Responses tool list still respect its selector."""
+    tools = [{"type": "web_search"}]
+    config = {
+        **_OPENROUTER_RESPONSES,
+        "extra_kwargs": {"base_url": "https://openrouter.ai/api/v1", "request_params": {"tools": tools}},
+    }
+    built = _Built(tmp_path, config, _decision_reply("responses"))
+
+    await _turn(built, ModelRequest(messages=[_user()], tool_choice="none"))
+
+    assert built.body()["tool_choice"] == "none"
+    assert built.body()["tools"] == tools
 
 
 @pytest.mark.asyncio
@@ -4040,7 +4114,7 @@ async def test_decisions_fail_before_sending_on_routes_whose_hosted_search_alway
 ) -> None:
     built = _Built(tmp_path, model_config, _chat_reply())
 
-    with pytest.raises(ValueError, match=error):
+    with pytest.raises(ToolFreeRequestUnsupported, match=error):
         await _turn(built, ModelRequest(messages=[_user()], tools=[_DECISION_TOOL], tool_choice="none"))
 
     assert built.requests == []
@@ -4048,14 +4122,14 @@ async def test_decisions_fail_before_sending_on_routes_whose_hosted_search_alway
 
 @pytest.mark.asyncio
 async def test_tool_free_chat_rejects_presets_on_an_openai_compatible_openrouter_endpoint(tmp_path: Path) -> None:
-    """The Chat wire guard recognizes the endpoint even when configured as provider openai."""
+    """The Chat adapter guard recognizes the endpoint even when configured as provider openai."""
     config = {
         **_OPENAI_CHAT,
         "id": "openai/gpt-5@preset/writer",
         "extra_kwargs": {"base_url": "https://openrouter.ai/api/v1/"},
     }
     built = _Built(tmp_path, config, _chat_reply())
-    with pytest.raises(ValueError, match="Tool-free requests cannot disable native OpenRouter presets"):
+    with pytest.raises(ToolFreeRequestUnsupported, match="native OpenRouter presets"):
         await _turn(built, ModelRequest(messages=[_user()], tool_choice="none"))
     assert not built.requests
 

@@ -1,7 +1,7 @@
-"""A decision request's tool policy: ``tool_choice="none"``, which keeps the tool schemas but allows no tool use.
+"""Wire policy for ``tool_choice="none"``: never select a tool, even if the request keeps tool schemas.
 
-Participation decisions and judgments ask this way and are answered by one JSON object, so an adapter may also turn
-off provider-managed tools, or request JSON output, where its provider does not reliably honour a disabled selection.
+Participation decisions and judgments expect JSON; a draft reply does not. An adapter may also need to turn off
+provider-managed tools where its provider does not reliably honour a disabled selection.
 """
 
 from __future__ import annotations
@@ -21,21 +21,31 @@ def disables_tools(tool_choice: ToolChoice | None) -> bool:
     return tool_choice == "none"
 
 
-def disable_tool_selection(request_params: dict[str, Any], tool_choice: ToolChoice | None) -> dict[str, Any]:
-    """Apply a decision request's policy to an OpenAI-style request, keeping its tool schemas.
+def disable_tool_selection(
+    request_params: dict[str, Any],
+    tool_choice: ToolChoice | None,
+    *,
+    disabled_choice: str | dict[str, str] = "none",
+    tool_fields: tuple[str, ...] = ("tools",),
+) -> dict[str, Any]:
+    """Disable tool selection, omitting the choice entirely if no tools are offered.
 
-    Tools the authored ``extra_body`` adds get ``tool_choice`` "none" too, since the SDK merges it after the named fields.
+    The SDK merges ``extra_body`` over the named fields, so it can both supply tools and override the choice.
     """
     if not disables_tools(tool_choice):
         return request_params
     extra_body = request_params.get("extra_body")
-    tools = request_params.get("tools")
-    if isinstance(extra_body, dict):
-        tools = extra_body.get("tools", tools)
-    if not tools:
-        return request_params
-    request_params["tool_choice"] = "none"
+    effective = {**request_params, **extra_body} if isinstance(extra_body, dict) else request_params
+    choice = disabled_choice if any(effective.get(field) for field in tool_fields) else None
+    prepared = dict(request_params)
     if isinstance(extra_body, dict) and "tool_choice" in extra_body:
-        # SDKs merge extra_body after normal fields. Copy before overriding it.
-        request_params["extra_body"] = {**extra_body, "tool_choice": "none"}
-    return request_params
+        extra_body = dict(extra_body)
+        extra_body.pop("tool_choice")
+        if choice is not None:
+            extra_body["tool_choice"] = choice
+        prepared["extra_body"] = extra_body
+    if choice is None:
+        prepared.pop("tool_choice", None)
+    else:
+        prepared["tool_choice"] = choice
+    return prepared

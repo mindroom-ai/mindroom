@@ -126,6 +126,7 @@ class TriggerRow:
     script_check: ScriptCheckSummary | None = None
     source_id: str | None = None
     paused_reason: str | None = None
+    draft_only: bool = False
 
 
 class UpdateRoomTriggerRequest(BaseModel):
@@ -534,6 +535,7 @@ def _build_trigger_row(
         thread_mode=thread_mode,
         reopen_on_fire=False if redacted else target.reopen_on_fire,
         silent=not redacted and target.silent,
+        draft_only=not redacted and target.draft_only,
         enabled=enabled,
         disabled_reason=disabled_reason,
         once=once,

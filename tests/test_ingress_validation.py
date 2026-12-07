@@ -288,6 +288,7 @@ def test_only_trusted_ingress_reads_policy_and_binds_a_per_fire_scope_once(tmp_p
     assert not validator.classify_source("@user:localhost", source, room_id=room_id).restrictions.is_restricted
     assert validator.classify_source(sender, source, room_id=room_id).restrictions == TurnRestrictions(
         _MALFORMED_TURN_RESTRICTIONS.denied | {SCRIPT_CHECK_WRITE_CAPABILITY},
+        no_tools=True,
     )
 
 
