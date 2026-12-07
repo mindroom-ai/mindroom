@@ -417,7 +417,7 @@ class DesktopBridge:
         init=False,
         repr=False,
     )
-    _parked_browser_input: dict[asyncio.Task[object], tuple[str, bool]] = field(
+    _parked_browser_input: dict[asyncio.Task[object], tuple[str, _ControlGrant | None]] = field(
         default_factory=dict,
         init=False,
         repr=False,
@@ -538,11 +538,20 @@ class DesktopBridge:
             self.display_sleep_assertion.release(force_all=True)
 
     def _controls_idle(self) -> bool:
-        return not self._active_controls and not any(control for _, control in self._parked_browser_input.values())
+        return not self._active_controls and not any(
+            self._parked_control_active(key, grant) for key, grant in self._parked_browser_input.values()
+        )
 
-    def _stop_idle_escape_monitor(self) -> None:
+    def _parked_control_active(self, controller_key: str, expected_grant: _ControlGrant | None) -> bool:
+        return (
+            expected_grant is not None
+            and controller_key in self._controllers
+            and self._control_grants.get(controller_key) is expected_grant
+        )
+
+    def _stop_idle_escape_monitor(self, *, force: bool = False) -> None:
         # Called with the control lock: a later scope must not start before this nonjoining stop.
-        if self._controls_idle():
+        if (force or self._escape_kill_switch_armed) and self._controls_idle():
             self._escape_kill_switch_armed = False
             self._escape_monitor.stop(wait=False)
 
@@ -568,7 +577,7 @@ class DesktopBridge:
                 self._active_controls.pop(operation, None)
                 if not self._active_controls:
                     self._user_interrupted_event.clear()
-                self._stop_idle_escape_monitor()
+                self._stop_idle_escape_monitor(force=first)
 
     def _on_physical_escape(self) -> None:
         with self._control_lock:
@@ -579,6 +588,9 @@ class DesktopBridge:
             if (sleeper := self._batch_sleep_task) is not None:
                 sleeper.get_loop().call_soon_threadsafe(sleeper.cancel)
             self._escape_pending = True
+            parked_keys = {
+                key for key, grant in self._parked_browser_input.values() if self._parked_control_active(key, grant)
+            }
             # Keep the leases but invalidate dialog consent, even after re-observation clears the latch.
             self._control_grants = {key: replace(grant) for key, grant in self._control_grants.items()}
             for operation, key in self._active_controls.items():
@@ -586,11 +598,12 @@ class DesktopBridge:
                     operation.get_loop().call_soon_threadsafe(operation.cancel, _BROWSER_ESCAPE)
             for operation, key in self._active_controls.items():
                 self._interrupted_controllers.setdefault(key, set()).add("native" if operation is None else "browser")
-            for key in {key for key, control in self._parked_browser_input.values() if control}:
+            for key in parked_keys:
                 self._interrupted_controllers.setdefault(key, set()).add("browser")
             for (key, _), command in self._in_flight.items():
                 if (domain := _interruption_domain(command)) is not None:
                     self._interrupted_controllers.setdefault(key, set()).add(domain)
+            self._stop_idle_escape_monitor()
         logger.info("desktop_control_interrupted_by_user_escape")
 
     def _match_controller(self, event: AuthenticatedToDeviceEvent) -> str | None:
@@ -997,6 +1010,7 @@ class DesktopBridge:
                 expires_at_ms=None if duration_seconds is None else round((self.clock() + duration_seconds) * 1000),
                 computer=computer,
             )
+            self._stop_idle_escape_monitor()
         return self.local_status()
 
     def grant_control(
@@ -1023,6 +1037,7 @@ class DesktopBridge:
             else:
                 self._revoked_computer_controllers.discard(controller_key)
                 self._control_grants.pop(controller_key, None)
+            self._stop_idle_escape_monitor()
         return self.local_status()
 
     def revoke_control(self, controller_key: str | None = None) -> dict[str, object]:
@@ -1034,6 +1049,7 @@ class DesktopBridge:
         if controllers and not self._accepting:
             msg = "The desktop bridge is stopping."
             raise ValueError(msg)
+        # The policy requires a primary controller; an empty live map is used only before unpaired shutdown.
         next_policy = self.policy
         if controllers:
             next_policy = replace(
@@ -1060,9 +1076,12 @@ class DesktopBridge:
                 self._retired_interruptions.add(key)
                 if self._clear_interruption(key):
                     self._retired_interruptions.remove(key)
-        for key in invalidated_keys:
-            if key not in new_map and self._journal.retire_controller_responses(key):
-                self._capacity_available.set()
+                if key not in new_map and self._journal.retire_controller(
+                    key,
+                    exclude_request_ids={request_id for owner, request_id in self._in_flight if owner == key},
+                ):
+                    self._capacity_available.set()
+            self._stop_idle_escape_monitor()
 
         def caller_allowed(request: DesktopShellRequest) -> bool:
             entry = new_map.get(request.controller_key)
@@ -1160,7 +1179,12 @@ class DesktopBridge:
         # The other lane can cancel this start while pin verification yields.
         if command.action == "run_shell" and not self._shell_start_queued(command, controller_key):
             return None
-        policy_error = pin_error if pin_error is not None else self._policy_error(command, controller_key)
+        current = self._controllers.get(controller_key)
+        policy_error = (
+            "Desktop controller pairing changed before execution."
+            if current is not None and current.pairing_id != controller.pairing_id
+            else pin_error or self._policy_error(command, controller_key)
+        )
         if policy_error is not None:
             return self._error_response(command, policy_error)
         try:
@@ -1884,23 +1908,31 @@ class DesktopBridge:
             browser_image=result.image,
         )
 
-    def _park_browser_input(self, controller_key: str, control: bool, task: asyncio.Task[object]) -> None:
+    def _park_browser_input(
+        self,
+        controller_key: str,
+        expected_grant: _ControlGrant | None,
+        task: asyncio.Task[object],
+    ) -> None:
         with self._control_lock:
             if task.done():
                 return
             if not self._accepting:
                 task.cancel()
                 return
-            self._parked_browser_input[task] = (controller_key, control)
+            self._parked_browser_input[task] = (controller_key, expected_grant)
             task.add_done_callback(self._browser_input_finished)
 
     def _browser_input_finished(self, task: asyncio.Task[object]) -> None:
         with self._control_lock:
             self._parked_browser_input.pop(task, None)
-            if self._escape_kill_switch_armed:
-                self._stop_idle_escape_monitor()
+            self._stop_idle_escape_monitor()
 
-    def _browser_input_check(self, command: DesktopCommand, controller_key: str) -> Callable[[], None]:
+    def _browser_input_check(
+        self,
+        command: DesktopCommand,
+        controller_key: str,
+    ) -> tuple[Callable[[], None], _ControlGrant | None]:
         control = command.action == "browser_control"
         with self._control_lock:
             pairing = self._controllers[controller_key].pairing_id
@@ -1923,7 +1955,7 @@ class DesktopBridge:
                     return
             raise BrowserInputDeniedError(msg)
 
-        return check
+        return check, grant if control else None
 
     async def _run_browser_action(  # noqa: C901 - classify refusals, dry cancellation, and in-flight interruption
         self,
@@ -1942,10 +1974,11 @@ class DesktopBridge:
                 msg = "Desktop command expired before local execution."
                 raise BrowserInputDeniedError(msg)
 
+        check_input, expected_grant = self._browser_input_check(command, controller_key)
         guard = BrowserInputGuard(
-            self._browser_input_check(command, controller_key),
+            check_input,
             lambda: not self._accepting,
-            partial(self._park_browser_input, controller_key, control),
+            partial(self._park_browser_input, controller_key, expected_grant),
             check_deadline=check_deadline,
         )
 
@@ -3217,6 +3250,7 @@ class DesktopBridge:
             event_type=DESKTOP_RESPONSE_EVENT_TYPE,
             content=content,
             authorize=authorize,
+            delivery_key=delivery_id,
         )
         return state_id
 

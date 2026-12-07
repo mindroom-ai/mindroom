@@ -15,6 +15,7 @@ from mindroom.desktop.legacy_command_journal import parse_legacy_records
 from mindroom.desktop.protocol import DesktopCommand, DesktopResponse
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
     from pathlib import Path
 
     from mindroom.matrix.device_identity import PinnedMatrixDevice
@@ -42,6 +43,16 @@ def controller_journal_key(controller: PinnedMatrixDevice) -> str:
     """Encode the pinned device key shared by the journal and the native protocol."""
     # Preserve the original JSON whitespace and ASCII escaping; these keys are persisted.
     return json.dumps([controller.user_id, controller.device_id, controller.ed25519])
+
+
+def retire_offline_controller(storage_root: Path, controller_key: str) -> bool:
+    """Retire a removed controller's work even when the desktop bridge is not running."""
+    path = desktop_journal_path(storage_root)
+    legacy_path = path.with_name("command_journal.json")
+    if not _existing_private_journal(path) and not _existing_private_journal(legacy_path, allow_dangling_symlink=True):
+        return False
+    with closing(DesktopCommandJournal.load(path, controller_key=controller_key, legacy_path=legacy_path)) as journal:
+        return journal.retire_controller(controller_key)
 
 
 def check_controller_binding(storage_root: Path) -> None:
@@ -453,13 +464,31 @@ class DesktopCommandJournal:
             is not None
         )
 
-    def retire_controller_responses(self, controller_key: str) -> bool:
-        """Release outbox capacity for a removed controller without erasing replay receipts."""
+    def retire_controller(self, controller_key: str, *, exclude_request_ids: Collection[str] = ()) -> bool:
+        """Retire removed-controller work without erasing execution or replay history."""
         with self._database:
             retired = self._database.execute(
                 "UPDATE responses SET delivered=1 WHERE controller_key=? AND delivered=0",
                 (controller_key,),
             ).rowcount
+            for entry in self.queued(controller_key):
+                command = entry.command
+                assert command is not None
+                if command.request_id in exclude_request_ids:
+                    continue
+                response = DesktopResponse(
+                    request_id=command.request_id,
+                    session_id=command.session_id,
+                    ok=False,
+                    result={"action_outcome": "not_sent"},
+                    error="Desktop controller was removed before the command was sent.",
+                )
+                delivery_id = self._queue_response(response, controller_key, delivered=True)
+                self._database.execute(
+                    "UPDATE commands SET state='completed',delivery_id=? WHERE controller_key=? AND request_id=?",
+                    (delivery_id, controller_key, command.request_id),
+                )
+                retired += 1
             if retired:
                 self._prune_delivered_responses()
         return bool(retired)
@@ -607,4 +636,5 @@ __all__ = [
     "check_controller_binding",
     "controller_journal_key",
     "desktop_journal_path",
+    "retire_offline_controller",
 ]

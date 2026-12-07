@@ -17,13 +17,12 @@ from importlib.metadata import PackageNotFoundError
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Literal
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock
 
 import nio
 import pytest
 import pytest_asyncio
 from nio import AuthenticatedDevice, AuthenticatedToDeviceEvent
-from nio.crypto.to_device import EncryptedToDevice
 
 from mindroom import __version__
 from mindroom.browser import cdp_targeting, page_act, page_snapshot
@@ -2563,6 +2562,7 @@ async def test_parked_browser_input_still_needs_live_authority(  # noqa: C901, P
                 now = command.expires_at_ms / 1000
             elif fence == "regrant":
                 bridge.revoke_local_control()
+                assert not bridge._escape_kill_switch_armed
                 bridge.grant_local_control(60)
                 other = browser_bridge(FakeBrowserProvider())
                 await _handle(other, _event(_browser_action("navigate", targetId=target)))
@@ -2578,6 +2578,8 @@ async def test_parked_browser_input_still_needs_live_authority(  # noqa: C901, P
                 if fence != "escape-regrant":
                     await asyncio.to_thread(bridge._on_physical_escape)
                 assert not bridge._user_interrupted_event.is_set()
+                assert not bridge._escape_kill_switch_armed
+                stop_monitor.assert_called_once_with(wait=False)
                 assert bridge._is_controller_interrupted(key, "browser")
                 assert not parked.cancelling()
                 if fence == "reobserve":
@@ -2586,6 +2588,7 @@ async def test_parked_browser_input_still_needs_live_authority(  # noqa: C901, P
                     assert not bridge._is_controller_interrupted(key, "browser")
                 elif fence == "escape-regrant":
                     bridge.grant_local_control(60)
+                    await asyncio.to_thread(bridge._on_physical_escape)  # The dialog is still parked.
                     assert not bridge._is_controller_interrupted(key, "browser")
                 if fence in {"reobserve", "escape-regrant"}:
                     await _send(bridge, "get_app_state", 3, app=APP_ID, observation="tree")
@@ -2600,7 +2603,8 @@ async def test_parked_browser_input_still_needs_live_authority(  # noqa: C901, P
             assert page.actions == ([("fill",), submit] if fence == "none" else [("fill",)])
             if fence != "stop":
                 assert not bridge._escape_kill_switch_armed
-                stop_monitor.assert_called_once_with(wait=False)
+                if fence not in {"reobserve", "escape-regrant"}:
+                    stop_monitor.assert_called_once_with(wait=False)
             dialog.accept.assert_not_awaited()
             dialog.dismiss.assert_not_awaited()
     finally:
@@ -2625,7 +2629,7 @@ async def test_finishing_parked_input_during_control_entry_keeps_escape_armed(
     loop = asyncio.get_running_loop()
     with bridge._active_control_scope(key):
         parked = asyncio.create_task(resume.wait())
-        bridge._park_browser_input(key, True, parked)
+        bridge._park_browser_input(key, bridge._control_grants[key], parked)
         parked.add_done_callback(lambda _task: finished.set())
 
     lock = bridge._control_lock
@@ -4144,6 +4148,79 @@ def _two_controller_bridge(
 
 
 @pytest.mark.asyncio
+async def test_esc_never_relatches_removed_controller_with_parked_input() -> None:
+    """A stale dialog neither keeps the tap armed nor shares a surviving controller's Esc latch."""
+    bridge, a, b, _, policy_b = _two_controller_bridge(provider=FakeProvider())
+    a_key, b_key = map(controller_journal_key, (a, b))
+    monitor = _ArmedEscapeMonitor(bridge._on_physical_escape)
+    bridge._escape_monitor = monitor
+    bridge.grant_local_control(60, controller_key=a_key)
+    bridge.grant_local_control(60, controller_key=b_key)
+    resume = asyncio.Event()
+    parked = asyncio.create_task(resume.wait())
+    try:
+        with bridge._active_control_scope(a_key):
+            bridge._park_browser_input(a_key, bridge._control_grants[a_key], parked)
+        assert bridge._escape_kill_switch_armed
+        bridge.update_controllers((policy_b,))
+        assert not bridge._escape_kill_switch_armed
+        assert not parked.done()
+        with bridge._active_control_scope(b_key):
+            await asyncio.to_thread(bridge._on_physical_escape)
+            assert bridge._is_controller_interrupted(b_key, "native")
+            assert a_key not in bridge._interrupted_controllers
+        bridge.grant_local_control(60, controller_key=b_key)
+        assert not bridge._user_interrupted
+    finally:
+        resume.set()
+        await parked
+        bridge.close()
+    assert a_key not in bridge._interrupted_controllers
+    assert not bridge._user_interrupted
+
+
+@pytest.mark.asyncio
+async def test_selected_command_cannot_cross_a_removed_pairing(
+    transport: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An excluded command that is awaiting pin verification must not run under a new pairing."""
+    provider = FakeProvider()
+    bridge, a, _, policy_a, policy_b = _two_controller_bridge(provider=provider)
+    key = controller_journal_key(a)
+    entered, resume = asyncio.Event(), asyncio.Event()
+
+    async def verify(_client: object, _device: PinnedMatrixDevice) -> None:
+        entered.set()
+        await resume.wait()
+
+    monkeypatch.setattr(desktop_bridge_module, "resolve_pinned_device", verify)
+    command = _command(
+        "get_app_state",
+        requester_id=ALICE,
+        agent_name="agent_a",
+        parameters={"app": APP_ID, "observation": "tree"},
+    )
+    await bridge.on_to_device_event(_event(command, a))
+    try:
+        async with asyncio.timeout(3), asyncio.TaskGroup() as group:
+            group.create_task(_execute(bridge))
+            await entered.wait()
+            bridge.update_controllers((policy_b,))
+            assert bridge._journal.get(command.request_id, key).state == "queued"
+            bridge.update_controllers((policy_b, replace(policy_a, pairing_id="repaired")))
+            resume.set()
+        receipt = bridge._journal.get(command.request_id, key)
+        assert receipt.state == "completed"
+        assert "pairing changed" in receipt.response.error
+        assert not provider.calls
+        assert await bridge._deliver_pending()
+        assert not _response(transport).ok
+    finally:
+        bridge.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("phase", ["queued", "started", "escape", "live-outbox", "restart-outbox"])
 async def test_removed_controller_releases_shared_journal_capacity(  # noqa: PLR0915 - shared admission and replay assertions
     transport: AsyncMock,
@@ -4209,7 +4286,8 @@ async def test_removed_controller_releases_shared_journal_capacity(  # noqa: PLR
         receipt = bridge._journal.get(old.request_id, a_key)
         assert receipt.state == "completed"
         assert receipt.response.ok is (phase in {"started", "live-outbox", "restart-outbox"})
-        assert receipt.response.result.get("action_outcome") == {"started": "unknown", "escape": "not_sent"}.get(phase)
+        expected = "unknown" if phase == "started" else "not_sent" if phase in {"queued", "escape"} else None
+        assert receipt.response.result.get("action_outcome") == expected
         transport.assert_not_awaited()
         bridge.update_controllers((policy_b, replace(policy_a, pairing_id="new-pairing")))
         await _handle(bridge, _event(replace(old, sequence=3), a))
@@ -4988,16 +5066,11 @@ async def test_screenshot_scope_is_rechecked_during_real_encrypted_delivery(  # 
         try:
             bridge._journal.queue_response(screenshot, key)
             assert bridge._scope_observation_reply(screenshot, key)[0].screenshot == MEDIA
-            with patch.object(
-                EncryptedToDevice,
-                "encrypt",
-                autospec=True,
-                side_effect=EncryptedToDevice.encrypt,
-            ) as encrypt:
-                assert await bridge._deliver_pending()
-            assert encrypt.call_count == int(phase == "handoff") + int(not remove)
+            assert await bridge._deliver_pending()
             assert changed
             assert not bridge._journal.pending_responses_with_controller()
+            if (session := client._durable_session) is not None:
+                assert session._outbound.crypto._pending() is None
             if remove:
                 assert not sent()
                 # Re-pair and prove neither the crypto outbox nor the journal replays that reply.
@@ -5005,6 +5078,8 @@ async def test_screenshot_scope_is_rechecked_during_real_encrypted_delivery(  # 
                 bridge._journal.queue_response(DesktopResponse("next", "session", True, {}), key)
                 assert await bridge._deliver_pending()
             (put,) = sent()
+            # A claimed one-time key was applied and reused, not discarded on authorization failure.
+            assert sum(req["path"].endswith("/keys/claim") for req in requests) == 1
             encrypted = put["body"]["messages"][target.user_id][target.device_id]
             replies: list[nio.AuthenticatedToDeviceEvent] = []
             peer.add_to_device_callback(replies.append, nio.AuthenticatedToDeviceEvent)

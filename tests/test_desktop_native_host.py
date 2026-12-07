@@ -3111,6 +3111,72 @@ async def test_native_shutdown_flushes_only_still_paired_outcomes(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["last-live", "stopped", "drained-runtime"])
+async def test_unpair_then_repair_cannot_revive_old_journal_work(  # noqa: PLR0915 - exercise the same end-to-end restart
+    bridge_transport: AsyncMock,
+    offline_runtime_session: _OfflineMatrix,
+    tmp_path: Path,
+    empty_selected_root: Path,
+    mode: str,
+) -> None:
+    """Removing a controller revokes queued work and its former outbox even if the runtime is gone."""
+    config = _folder_config(empty_selected_root)
+    _seed_config(tmp_path, config.to_payload())
+    path = native_config_path(_account_root(tmp_path))
+    host = _offline_host(tmp_path, offline_runtime_session)
+    try:
+        await host.handle(_request("start"))
+        bridge = offline_runtime_session.bridge()
+        controller = config.controller
+        key = controller_journal_key(controller)
+        queued = DesktopCommand.from_content(
+            _status_event(controller, "@person:example.org", "assistant").source["content"],
+        )
+        finished = replace(queued, request_id="finished", sequence=2)
+        bridge._journal.admit(queued, "queued-fingerprint", key)
+        bridge._journal.admit(finished, "finished-fingerprint", key)
+        response = DesktopResponse(finished.request_id, finished.session_id, True, {})
+        bridge._journal.remember_response(finished, "finished-fingerprint", response, key)
+        if mode != "last-live":
+            bridge_transport.side_effect = OlmToDeviceError("transport unavailable")
+            if mode == "stopped":
+                await host.handle(_request("stop"))
+            else:
+                runtime = host._slots.accounts[_ACCOUNT_KEY].runtime
+                assert isinstance(runtime, _NativeBridgeRuntime)
+                await runtime._required_session().close()
+            bridge_transport.assert_awaited()
+            bridge_transport.reset_mock(side_effect=True)
+
+        saved = load_native_config(path)
+        await host.handle(_request("remove_controller", expected_revision=saved.revision, controller_key=key))
+        bridge_transport.assert_not_awaited()
+        unpaired = load_native_config(path)
+        assert not unpaired.controllers
+        # Save a new pairing of the same pin and restart, retaining the private journal.
+        new_entry = replace(saved.controllers[0], pairing_id=None)
+        repair = replace(config, controllers=(), revision=unpaired.revision, enabled=False)
+        repair = replace(repair.with_upserted_controller(new_entry), enabled=True)
+        save_native_config(path, repair, expected_revision=unpaired.revision)
+        await host.handle(_request("start"))
+        reopened = offline_runtime_session.bridge()
+        await reopened._execute_pending(shell_starts=False)
+        assert not await reopened._deliver_pending()
+        bridge_transport.assert_not_awaited()
+        receipt = reopened._journal.get(queued.request_id, key)
+        assert receipt is not None
+        assert receipt.state == "completed"
+        assert receipt.response is not None
+        assert not receipt.response.ok
+        assert receipt.response.result["action_outcome"] == "not_sent"
+        assert receipt.command_fingerprint == "queued-fingerprint"
+        assert reopened._journal.sequence_error(queued, key) is not None
+        assert reopened._journal.get(finished.request_id, key).response == response
+    finally:
+        await host.shutdown()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("target_index", [0, 1], ids=["primary", "secondary"])
 async def test_live_repair_revokes_only_target_grants(
     offline_runtime_session: _OfflineMatrix,

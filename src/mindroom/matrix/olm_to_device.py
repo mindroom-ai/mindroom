@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from collections import OrderedDict
 from contextlib import nullcontext
 from dataclasses import dataclass, field
+from hashlib import sha256
 from typing import TYPE_CHECKING
 
 import nio
@@ -83,16 +85,25 @@ async def send_encrypted_to_device(
     event_type: str,
     content: Mapping[str, object],
     authorize: Callable[[], bool] | None = None,
+    delivery_key: str | None = None,
 ) -> None:
     """Let NIO own pinned encryption and retries, optionally gated by live policy."""
+    message = nio.ToDeviceMessage(event_type, target.user_id, target.device_id, dict(content))
     if authorize is None:
         scope = nullcontext(None)
     elif isinstance(client, MindRoomAsyncClient):
-        scope = client.scoped_to_device_send(authorize)
+        digest = None
+        if delivery_key is not None:
+            canonical = json.dumps(
+                [delivery_key, target.user_id, target.device_id, target.ed25519, event_type, message.content],
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            digest = sha256(canonical.encode()).hexdigest()[:32]
+        scope = client.scoped_to_device_send(authorize, delivery_digest=digest)
     else:
         msg = "Scoped encrypted delivery requires MindRoomAsyncClient."
         raise OlmToDeviceError(msg)
-    message = nio.ToDeviceMessage(event_type, target.user_id, target.device_id, dict(content))
     try:
         with scope as tx_id:
             transaction = {} if tx_id is None else {"tx_id": tx_id}
@@ -106,6 +117,12 @@ async def send_encrypted_to_device(
     if isinstance(response, nio.ToDeviceError):
         msg = f"Encrypted Matrix delivery failed for {target.user_id} {target.device_id}: {response}"
         raise OlmToDeviceError(msg)
+
+
+def retire_pending_encrypted_to_device(client: nio.AsyncClient) -> None:
+    """Drop obsolete desktop ciphertext before startup verification can replay it."""
+    if isinstance(client, MindRoomAsyncClient):
+        client.retire_pending_encrypted_to_device()
 
 
 def authenticated_sender_is_current(client: nio.AsyncClient, event: nio.ToDeviceEvent) -> bool:
@@ -258,5 +275,6 @@ __all__ = [
     "pinned_authenticated_sender",
     "register_admitted_to_device_callback",
     "resolve_pinned_device",
+    "retire_pending_encrypted_to_device",
     "send_encrypted_to_device",
 ]

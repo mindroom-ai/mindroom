@@ -20,7 +20,7 @@ from mindroom.desktop.session import open_desktop_client, prepare_desktop_client
 from mindroom.desktop.shell import DesktopShell
 from mindroom.desktop.transport import DesktopTransport
 from mindroom.logging_config import get_logger
-from mindroom.matrix.olm_to_device import resolve_pinned_device
+from mindroom.matrix.olm_to_device import resolve_pinned_device, retire_pending_encrypted_to_device
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Collection, Mapping
@@ -178,6 +178,7 @@ async def start_desktop_bridge_session(
                 )
         client.add_to_device_callback(bridge.on_to_device_event, AuthenticatedToDeviceEvent)
         resources.callback(client.to_device_callbacks.remove, client.to_device_callbacks[-1])
+        retire_pending_encrypted_to_device(client)
         for entry in config.controllers[1:]:
             await deps.verify_controller(client, entry.controller)
         await deps.prepare_client(client, config.controller)

@@ -24,6 +24,7 @@ from mindroom.desktop.command_journal import (
     DesktopCommandJournalError,
     check_controller_binding,
     controller_journal_key,
+    retire_offline_controller,
 )
 from mindroom.desktop.local_dashboard import local_dashboard_configuration
 from mindroom.desktop.login_method import DesktopLoginMethod
@@ -529,8 +530,8 @@ class _NativeDesktopHost:
             updated = current.with_removed_controller(entry.controller)
             saved = _save_slot_config(slot, updated, expected_revision)
             runtime = slot.runtime
-            if runtime is not None:
-                runtime.update_controllers(saved)
+            if runtime is None or runtime.update_controllers(saved) is None:
+                retire_offline_controller(slot.runtime_paths.storage_root, removed_key)
             if not saved.controllers:
                 slot.pairing_state = "unpaired"
                 await self._stop_slots([slot])
@@ -1131,13 +1132,11 @@ class _NativeBridgeRuntime:
         """Verify one pinned controller device on this running Matrix client."""
         await self._required_session().verify_controller(entry.controller)
 
-    def update_controllers(self, config: NativeDesktopConfig) -> dict[str, object]:
-        """Hot-reload live bridge controllers from saved config without restarting the session."""
-        if not config.controllers and self._live_session() is None:
-            return self.status()  # A faulted runtime that has drained has no surviving authority.
-        session = self._required_session()
+    def update_controllers(self, config: NativeDesktopConfig) -> dict[str, object] | None:
+        """Hot-reload live controllers, or return None once the journal is no longer open."""
         self._config = config
-        return session.update_controllers(config)
+        session = self._live_session()
+        return session.update_controllers(config) if session is not None else None
 
     # The coordinator calls these methods through NativeBridgeRuntimeProtocol.
     async def pair_controller(self, controller: PinnedMatrixDevice, *, code: str) -> dict[str, str]:  # privata: ignore

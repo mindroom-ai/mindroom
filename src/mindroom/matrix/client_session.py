@@ -16,7 +16,6 @@ import nio
 from nio.client.async_client import client_session
 from nio.client.base_client import _SyncItem, logged_in_async
 from nio.durable.codec import freeze_event
-from nio.durable.transport import Transport
 from nio.store.database import DefaultStore, SqliteStore
 from yarl import URL
 
@@ -38,6 +37,8 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from nio.client.async_client import AsyncDataT
+    from nio.durable.client import DurableSync
+    from nio.durable.crypto import CryptoRequest
 
 
 logger = get_logger(__name__)
@@ -58,35 +59,6 @@ class _ScopedToDeviceSend:
 
 
 _SCOPED_TO_DEVICE_SEND: ContextVar[_ScopedToDeviceSend | None] = ContextVar("matrix_scoped_to_device", default=None)
-
-
-def _scoped_key_preparation(client: nio.AsyncClient, method: str, path: str) -> _ScopedToDeviceSend | None:
-    scope = _SCOPED_TO_DEVICE_SEND.get()
-    if (
-        scope is not None
-        and scope.client is client
-        and method == "POST"
-        and path.partition("?")[0].endswith(("/keys/query", "/keys/claim"))
-    ):
-        return scope
-    return None
-
-
-class _ScopedDurableTransport(Transport):
-    async def request(
-        self,
-        method: str,
-        path: str,
-        body: str | None = None,
-        *,
-        request_timeout: float | None = None,
-        max_bytes: int | None = None,
-    ) -> bytes:
-        """Check again after durable nio reads the body, before it applies keys and encrypts."""
-        result = await super().request(method, path, body, request_timeout=request_timeout, max_bytes=max_bytes)
-        if (scope := _scoped_key_preparation(self.client, method, path)) is not None:
-            scope.check()
-        return result
 
 
 class _RetiredScopedResponse:
@@ -218,7 +190,6 @@ class MindRoomAsyncClient(nio.AsyncClient):
 
     _process_shutdown_transport_fenced = False
     _transport_failure_logged = False
-    _attempted_scoped_send: _ScopedToDeviceSend | None = None
 
     @property
     def config(self) -> nio.AsyncClientConfig:
@@ -237,56 +208,53 @@ class MindRoomAsyncClient(nio.AsyncClient):
         return self._process_shutdown_transport_fenced
 
     @contextmanager
-    def scoped_to_device_send(self, authorize: Callable[[], bool]) -> Iterator[str]:
-        """Bind live authorization to a single encrypted transaction in this task."""
-        # Durable nio bypasses the client's keys_query/keys_claim methods.
-        if (session := self._durable_session) is not None and not isinstance(
-            session._transport,
-            _ScopedDurableTransport,
-        ):
-            session._transport = _ScopedDurableTransport(self, session.config.max_response_bytes)
-        scope = _ScopedToDeviceSend(self, f"{_SCOPED_TO_DEVICE_PREFIX}{uuid4()}", authorize)
+    def scoped_to_device_send(
+        self,
+        authorize: Callable[[], bool],
+        *,
+        delivery_digest: str | None = None,
+    ) -> Iterator[str]:
+        """Bind live authorization to one encrypted transaction, including exact retries."""
+        scope = _ScopedToDeviceSend(self, f"{_SCOPED_TO_DEVICE_PREFIX}{delivery_digest or uuid4()}", authorize)
         token = _SCOPED_TO_DEVICE_SEND.set(scope)
         try:
             scope.check()
             yield scope.tx_id
         finally:
             _SCOPED_TO_DEVICE_SEND.reset(token)
-            if self._pending_encrypted_to_device is None:
-                self._attempted_scoped_send = None
 
     def _scoped_to_device(self) -> _ScopedToDeviceSend | None:
         scope = _SCOPED_TO_DEVICE_SEND.get()
         return scope if scope is not None and scope.client is self else None
 
+    @staticmethod
+    def _retire_durable_request(session: DurableSync, request: CryptoRequest) -> None:
+        # Consume the unsendable ciphertext just as nio would consume an acknowledged
+        # request; only the application journal retries it.
+        outbound = session._outbound
+        with outbound.transaction():
+            _, observations = outbound.crypto.apply(request, {})
+            if observations:
+                session._publish_records(tuple(freeze_event(_SyncItem("to_device", event)) for event in observations))
+        session._changed.set()
+
+    def retire_pending_encrypted_to_device(self) -> None:
+        """Retire a legacy or scoped encrypted reply before desktop startup starts crypto I/O."""
+        if (session := self._durable_session) is not None:
+            crypto = session._outbound.crypto
+            if (pending := crypto._pending()) is not None and crypto.encrypted_fingerprint() is not None:
+                self._retire_durable_request(session, pending[0])
+
     def _authorize_to_device_handoff(self, tx_id: str) -> None:
         scope = self._scoped_to_device()
-        attempted = self._attempted_scoped_send
-        owner = scope if scope is not None and scope.tx_id == tx_id else attempted
-        if owner is not None and owner.tx_id == tx_id and owner.authorize():
-            if self._durable_session is None:
-                self._attempted_scoped_send = owner
+        if scope is not None and scope.tx_id == tx_id and scope.authorize():
             return
-
-        # Nio 1.4.7 retains ciphertext before entering send(). Retire only the
-        # matching operation; key-preparation requests and unrelated work stay intact.
         if (session := self._durable_session) is not None:
-            outbound = session._outbound
-            pending = outbound.crypto._pending()
+            pending = session._outbound.crypto._pending()
             if pending is not None and pending[0].request_id == tx_id:
-                # Consume the unsendable ciphertext just as nio would consume
-                # an acknowledged request; only the application journal retries it.
-                with outbound.transaction():
-                    _, observations = outbound.crypto.apply(pending[0], {})
-                    if observations:
-                        session._publish_records(tuple(freeze_event(_SyncItem("to_device", e)) for e in observations))
-                session._changed.set()
-        else:
-            pending_memory = self._pending_encrypted_to_device
-            if pending_memory is not None and pending_memory[0] == tx_id:
-                self._pending_encrypted_to_device = None
-            if attempted is not None and attempted.tx_id == tx_id:
-                self._attempted_scoped_send = None
+                self._retire_durable_request(session, pending[0])
+        elif self._pending_encrypted_to_device is not None and self._pending_encrypted_to_device[0] == tx_id:
+            self._pending_encrypted_to_device = None
         raise MatrixToDeviceSendAbortedError
 
     async def keys_query(self, user_set: Iterable[str] | None = None) -> nio.KeysQueryResponse | nio.KeysQueryError:
@@ -360,12 +328,6 @@ class MindRoomAsyncClient(nio.AsyncClient):
             self._log_transport_failure(exc)
             raise
         self._transport_failure_logged = False
-        if (scope := _scoped_key_preparation(self, method, path)) is not None:
-            try:
-                scope.check()
-            except MatrixToDeviceSendAbortedError:
-                response.release()
-                raise
         return response
 
     @client_session

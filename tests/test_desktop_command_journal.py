@@ -123,8 +123,8 @@ def test_retired_responses_release_outbox_and_session_capacity(
         journal.queue_response(orphan, "removed")
         with pytest.raises(DesktopCommandJournalError, match="session journal reached capacity"):
             journal.admit(second, FINGERPRINT, "active")
-        assert journal.retire_controller_responses("removed")
-        assert not journal.retire_controller_responses("removed")
+        assert journal.retire_controller("removed")
+        assert not journal.retire_controller("removed")
         assert journal.pending_responses_with_controller() == []
         assert journal._database.execute("SELECT COUNT(*) FROM responses").fetchone()[0] == 1
         assert journal.get(COMMAND.request_id, "removed").response == RESPONSE
