@@ -8,11 +8,16 @@ from __future__ import annotations
 
 import base64
 import json
+import ssl
 from dataclasses import replace
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
+import httpcore
 import httpx
 import pytest
+from cryptography.hazmat.primitives.serialization import Encoding
+from httpcore2 import _ssl as model_tls
 from structlog.testing import capture_logs
 
 from mindroom import public_fetch
@@ -32,6 +37,7 @@ from tests.providers.golden_support import (
     sse_response,
 )
 from tests.public_fetch_helpers import public_dns, serve_routes
+from tests.test_helpers import make_test_ca
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -166,6 +172,60 @@ async def test_ollama_receives_downloaded_images(tmp_path: Path, monkeypatch: py
 
     await complete(_provider("ollama", tmp_path, wire), ModelRequest(messages=[message]))
 
+    assert wire.body()["messages"][-1]["images"] == [_b64(_PNG)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("proxy_scheme", [None, "http", "https"], ids=["direct", "http-proxy", "https-proxy"])
+async def test_remote_media_trusts_a_system_ca_not_in_certifi(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    proxy_scheme: str | None,
+) -> None:
+    """The OS trust store applies to the media server and the HTTPS proxy, not just model API requests."""
+    ca, _ = make_test_ca("Remote media test CA")
+    cafile = tmp_path / "system-ca.pem"
+    cafile.write_bytes(ca.public_bytes(Encoding.PEM))
+    ca_der = ca.public_bytes(Encoding.DER)
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    monkeypatch.delenv("SSL_CERT_DIR", raising=False)
+    # Simulate an OS bundle containing a private CA without modifying the host trust store.
+    paths = ssl.get_default_verify_paths()._replace(openssl_cafile=str(cafile), openssl_capath=str(tmp_path / "certs"))
+    monkeypatch.setattr(ssl, "get_default_verify_paths", lambda: paths)
+    monkeypatch.setattr(model_tls, "platform", SimpleNamespace(system=lambda: "Linux"))
+    assert ca_der not in httpx.create_ssl_context().get_ca_certs(binary_form=True)
+
+    public_dns(monkeypatch)
+    proxies = {"https://": f"{proxy_scheme}://proxy.test:8443"} if proxy_scheme else {}
+    monkeypatch.setattr(public_fetch, "get_environment_proxies", lambda: proxies)
+    tls_hosts: list[str | None] = []
+
+    class CACheckingStream(httpcore.AsyncMockStream):
+        async def start_tls(
+            self,
+            ssl_context: ssl.SSLContext,
+            server_hostname: str | None = None,
+            timeout: float | None = None,  # noqa: ASYNC109 - Matches the httpcore interface.
+        ) -> httpcore.AsyncNetworkStream:
+            del timeout
+            tls_hosts.append(server_hostname)
+            assert ssl_context.verify_mode == ssl.CERT_REQUIRED
+            assert ssl_context.check_hostname
+            assert ca_der in ssl_context.get_ca_certs(binary_form=True)
+            return self
+
+    async def connect(_backend: httpcore.AnyIOBackend, *_args: object, **_kwargs: object) -> CACheckingStream:
+        responses = [b"HTTP/1.1 200 Connection established\r\n\r\n"] if proxy_scheme else []
+        responses.append(f"HTTP/1.1 200 OK\r\nContent-Length: {len(_PNG)}\r\n\r\n".encode() + _PNG)
+        return CACheckingStream(responses)
+
+    monkeypatch.setattr(httpcore.AnyIOBackend, "connect_tcp", connect)
+    wire = Wire(FAMILIES["ollama"].reply())
+    message = Message(role="user", content="Look", images=[Image(url="https://media.test/photo.png")])
+
+    await complete(_provider("ollama", tmp_path, wire), ModelRequest(messages=[message]))
+
+    assert tls_hosts == (["proxy.test", "media.test"] if proxy_scheme == "https" else ["media.test"])
     assert wire.body()["messages"][-1]["images"] == [_b64(_PNG)]
 
 

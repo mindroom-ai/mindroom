@@ -14,7 +14,8 @@ from mindroom.bounded_bytes import ByteLimitExceededError, collect_bounded_bytes
 from mindroom.server_fetch_url import ServerFetchAsyncHTTPTransport, ServerFetchUrlError, validate_server_fetch_url
 
 if TYPE_CHECKING:
-    from collections.abc import Coroutine
+    import ssl
+    from collections.abc import Callable, Coroutine
 
 __all__ = [
     "CONNECT_TIMEOUT_SECONDS",
@@ -69,13 +70,21 @@ class _ProxyTransport(httpx.AsyncHTTPTransport):
         return await super().handle_async_request(request)
 
 
-def _proxy_mounts() -> dict[str, httpx.AsyncBaseTransport | None]:
+def _proxy_mounts(ssl_context: ssl.SSLContext | None) -> dict[str, httpx.AsyncBaseTransport | None]:
     # HTTPX ignores the proxy environment once a transport is given, so its own routing map is reused here:
     # scheme selection and NO_PROXY keep their meaning, and a bypassed host keeps the guarded direct dial.
-    return {
-        pattern: None if proxy is None else _ProxyTransport(proxy=proxy)
-        for pattern, proxy in get_environment_proxies().items()
-    }
+    mounts: dict[str, httpx.AsyncBaseTransport | None] = {}
+    for pattern, proxy in get_environment_proxies().items():
+        if proxy is None:
+            mounts[pattern] = None
+            continue
+        proxy_url = httpx.URL(proxy)
+        proxy_context = ssl_context if proxy_url.scheme == "https" else None
+        mounts[pattern] = _ProxyTransport(
+            proxy=httpx.Proxy(proxy_url, ssl_context=proxy_context),
+            verify=ssl_context or True,
+        )
+    return mounts
 
 
 async def _read_final_response(response: httpx.Response, max_bytes: int) -> PublicFetchResult:
@@ -94,14 +103,20 @@ async def _read_final_response(response: httpx.Response, max_bytes: int) -> Publ
     return PublicFetchResult(url=str(response.url), content_type=response.headers.get("content-type"), content=content)
 
 
-async def _fetch(url: str, max_bytes: int, use_env_proxy: bool, user_agent: str | None) -> PublicFetchResult:
+async def _fetch(
+    url: str,
+    max_bytes: int,
+    use_env_proxy: bool,
+    user_agent: str | None,
+    ssl_context: ssl.SSLContext | None,
+) -> PublicFetchResult:
     headers = {"Accept-Encoding": "identity"}
     if user_agent is not None:
         headers["User-Agent"] = user_agent
     async with (
         httpx.AsyncClient(
-            transport=ServerFetchAsyncHTTPTransport(),
-            mounts=_proxy_mounts() if use_env_proxy else None,
+            transport=ServerFetchAsyncHTTPTransport(verify=ssl_context or True),
+            mounts=_proxy_mounts(ssl_context) if use_env_proxy else None,
             headers=headers,
             timeout=httpx.Timeout(None, connect=CONNECT_TIMEOUT_SECONDS),
         ) as client,
@@ -129,6 +144,7 @@ async def fetch_public_url(
     max_bytes: int,
     use_env_proxy: bool = False,
     user_agent: str | None = None,
+    ssl_context_factory: Callable[[], ssl.SSLContext] | None = None,
 ) -> PublicFetchResult:
     """Fetch a public HTTP(S) URL with GET, following up to ten redirects, within one 30-second deadline.
 
@@ -139,10 +155,12 @@ async def fetch_public_url(
     With `use_env_proxy`, a hop goes through the proxy that `HTTP_PROXY`, `HTTPS_PROXY`, or `ALL_PROXY` names, unless
     `NO_PROXY` excludes it; that proxy resolves the hostname again itself, so it must refuse private addresses too.
     `user_agent` replaces HTTPX's `User-Agent` header on every hop.
+    `ssl_context_factory`, when given, supplies the verifying TLS context for the destination and any HTTPS proxy.
     Every failure raises `PublicFetchError`.
     """
     try:
-        return await _fetch(url, max_bytes, use_env_proxy, user_agent)
+        ssl_context = ssl_context_factory() if ssl_context_factory is not None else None
+        return await _fetch(url, max_bytes, use_env_proxy, user_agent, ssl_context)
     except TimeoutError:
         msg = f"The fetch did not finish within {_DEADLINE_SECONDS:g} seconds."
         raise PublicFetchError(msg, code="timeout") from None
@@ -156,7 +174,7 @@ async def fetch_public_url(
     except (httpx.InvalidURL, idna.IDNAError):
         msg = "The URL is not allowed for a public fetch (invalid_url)."
         raise PublicFetchError(msg, code="url_not_allowed") from None
-    except httpx.HTTPError as error:
+    except (httpx.HTTPError, OSError) as error:
         msg = f"The request failed ({error.__class__.__name__})."
         raise PublicFetchError(msg, code="request_failed") from None
 

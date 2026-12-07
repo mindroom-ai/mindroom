@@ -12,6 +12,8 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
+import httpx2
+
 from mindroom.llm.errors import InvalidRequest
 from mindroom.llm.media import Audio, File, Image, Video, canonical_mime_type, named_by_resource, url_file_name
 from mindroom.logging_config import get_logger
@@ -82,9 +84,15 @@ async def _download(url: str, kind: MediaKind, provider: str, media_id: str) -> 
     """Return the bytes at ``url`` and the MIME type the server declared, reading at most the download limit.
 
     Only public HTTP(S) destinations are allowed, including redirects. A failure names ``media_id`` as rejected.
+    Use the model clients' TLS trust policy for both proxied and direct downloads.
     """
     try:
-        fetched = await fetch_public_url(url, max_bytes=_DOWNLOAD_LIMIT_BYTES, use_env_proxy=True)
+        fetched = await fetch_public_url(
+            url,
+            max_bytes=_DOWNLOAD_LIMIT_BYTES,
+            use_env_proxy=True,
+            ssl_context_factory=httpx2.create_ssl_context,
+        )
     except PublicFetchError as error:
         _log_unavailable(url, kind, error)
         msg = f"The {kind} at a remote URL could not be downloaded for the model"
