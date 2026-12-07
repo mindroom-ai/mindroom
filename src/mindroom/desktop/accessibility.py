@@ -539,7 +539,7 @@ class DesktopApp:
         return {"id": self.app_id, "name": self.name, "running": self.running}
 
 
-type DesktopAppScope = Literal["saved_apps", "computer", "computer_control_ended"]
+type DesktopAppScope = Literal["saved_apps", "computer", "computer_control_ended", "stopped"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -1236,6 +1236,7 @@ class _MacAccessibilityBackend:
         )
 
     def _remember_state(self, stored: _StoredMacState, *, replace_state_id: str | None = None) -> None:
+        self._require_allowed(stored.public.app_id)
         if replace_state_id is not None:
             self._states.pop(replace_state_id, None)
         self._prune_states()
@@ -2623,6 +2624,7 @@ class _MacAccessibilityBackend:
         window_id: int | None = None,
         include_windows: bool = False,
     ) -> _StoredMacState:
+        self._require_allowed(app_id)
         resolved = self._resolve_window(
             app_id,
             expected_pid=expected_pid,
@@ -2643,6 +2645,7 @@ class _MacAccessibilityBackend:
             and sum(1 for el in elements if _is_interactive_element(el)) <= SPARSE_TREE_INTERACTIVE_THRESHOLD
             and self._ensure_app_ax_enabled(resolved.application, app_id, allow_unlisted_probe=True)
         ):
+            self._require_allowed(app_id)
             elements, references, identities, truncated, raw_window_title = self._flatten_tree(
                 resolved.window_element,
                 app_element=app_element,
@@ -3710,6 +3713,8 @@ class _ScreenshotOnlyAccessibilityBackend:
 
 def _require_allowed_app(app_id: str, allowed_app_ids: frozenset[str]) -> None:
     scope = _live_app_scope()
+    if scope == "stopped":
+        raise AccessibilityError(os_safety.OBSERVATION_STOPPED_ERROR)
     if refusal := app_access_refusal(
         app_id,
         allowed_app_ids=allowed_app_ids,

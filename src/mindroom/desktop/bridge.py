@@ -64,6 +64,7 @@ from mindroom.desktop.observations import (
     redact_accessibility_state,
 )
 from mindroom.desktop.os_safety import (
+    OBSERVATION_STOPPED_ERROR,
     USER_INTERRUPTED_ERROR,
     AppAccessRefusal,
     DesktopGUIError,
@@ -1108,7 +1109,7 @@ class DesktopBridge:
         )
         scope = (
             desktop_app_scope(
-                lambda: self._app_scope(controller_key),
+                lambda: self._app_scope(controller_key) if self._accepting else "stopped",
                 input_refusal=lambda app_id: self._app_input_refusal(app_id, controller_key),
             )
             if uses_app_scope
@@ -1420,15 +1421,13 @@ class DesktopBridge:
             return execution
         previous_fingerprint = execution.previous_fingerprint if mode != "screenshot" else None
         use_change_aware_wait = previous_fingerprint is not None
-        if not use_change_aware_wait and settle_ms > 0:
-            blocked = self._follow_up_guard(command, execution, app_id, controller_key, mode=mode)
-            if blocked is not None:
-                return blocked
+        blocked = self._follow_up_guard(command, execution, app_id, controller_key, mode=mode)
+        if blocked is None and not use_change_aware_wait and settle_ms > 0:
             deadline = self._poll_deadline_monotonic(command, mode=mode)
             sleep_seconds = min(settle_ms / 1000.0, max(0.0, deadline - self.monotonic_clock()))
             if sleep_seconds > 0.0:
                 await self.sleep(sleep_seconds)
-        blocked = self._follow_up_guard(command, execution, app_id, controller_key, mode=mode)
+                blocked = self._follow_up_guard(command, execution, app_id, controller_key, mode=mode)
         if blocked is not None:
             return blocked
         wait_budget_ms = 0
@@ -1445,6 +1444,8 @@ class DesktopBridge:
                 deadline_monotonic=deadline,
             )
         except Exception:
+            if refused := self._observation_refused(command, execution.result, app_id, controller_key):
+                return refused
             logger.exception(
                 "desktop_control_follow_up_state_failed",
                 request_id=command.request_id,
@@ -2446,7 +2447,11 @@ class DesktopBridge:
             f"Desktop batch completed {completed_steps} of {total_steps} steps before step {failed_index} "
             f"({failed_action}) failed: {error_text} Do not repeat the completed steps automatically; "
         )
-        if isinstance(error, AppAccessRefusal) or self._app_access_refusal(app_id, controller_key):
+        if (
+            not self._accepting
+            or isinstance(error, AppAccessRefusal)
+            or self._app_access_refusal(app_id, controller_key)
+        ):
             warning += "no follow-up observation was taken. Request get_app_state once access is safe before deciding the next step."
             return success_response(command, result={**result, "follow_up_state": "skipped", "warning": warning})
         return _Execution(
@@ -2558,7 +2563,7 @@ class DesktopBridge:
         controller_key: str,
     ) -> AppAccessRefusal | str | None:
         if not self._accepting:
-            return "Desktop access stopped before a new observation could be taken."
+            return OBSERVATION_STOPPED_ERROR
         if refusal := self._app_access_refusal(app_id, controller_key):
             return refusal
         if round(self.clock() * 1000) >= command.expires_at_ms:
@@ -2826,6 +2831,10 @@ class DesktopBridge:
         recorded = receipt.get("result") if isinstance(receipt, dict) else None
         nested = receipt if isinstance(receipt, dict) and isinstance(recorded, dict) else None
         payload = recorded if isinstance(recorded, dict) else result
+        if isinstance(apps := payload.get("apps"), list):
+            scoped = {**payload, "apps": self._scoped_inventory(apps, controller_key)}
+            wrapped = {**result, "response": {**nested, "result": scoped}} if nested is not None else scoped
+            return replace(response, result=wrapped), None
         state = payload.get("state")
         app = state.get("app") if isinstance(state, dict) else None
         keep_screenshot = False
@@ -2854,6 +2863,18 @@ class DesktopBridge:
         if not keep_screenshot:
             safe_receipt.pop("screenshot", None)
         return replace(response, result={**result, "response": safe_receipt}), None
+
+    def _scoped_inventory(self, apps: list[object], controller_key: str) -> list[object]:
+        with self._control_lock:
+            allowed_app_ids = self.policy.allowed_app_ids
+            all_apps = self._app_scope(controller_key) == "computer"
+        return [
+            app
+            for app in apps
+            if isinstance(app, dict)
+            and isinstance(app_id := app.get("id"), str)
+            and app_targetable(app_id, allowed_app_ids, all_apps=all_apps)
+        ]
 
     def _finalize_app_response(
         self,
@@ -2908,8 +2929,8 @@ class DesktopBridge:
             include_bounds=include_bounds,
         )
         with self._control_lock:
-            if not self._observation_allowed(observed_state.app_id, controller_key):
-                return success_response(command, result=_without_app_observation(result))
+            if refused := self._observation_refused(command, result, observed_state.app_id, controller_key):
+                return refused
             if fitted is None:
                 return self._bounded_fallback_response(
                     command,
