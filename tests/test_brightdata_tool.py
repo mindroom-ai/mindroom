@@ -205,7 +205,10 @@ async def test_browserbase_actions_connect_only_to_the_service_session(
     connect = AsyncMock(return_value=browser)
     playwright = SimpleNamespace(chromium=SimpleNamespace(connect_over_cdp=connect))
     start = AsyncMock(return_value=playwright)
-    monkeypatch.setattr("playwright.async_api.async_playwright", lambda: SimpleNamespace(start=start))
+    fake_async_api = ModuleType("playwright.async_api")
+    fake_async_api.async_playwright = lambda: SimpleNamespace(start=start)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "playwright", ModuleType("playwright"))
+    monkeypatch.setitem(sys.modules, "playwright.async_api", fake_async_api)
     tool = browserbase_tools()(api_key="k", project_id="p")
 
     if action == "navigate":
