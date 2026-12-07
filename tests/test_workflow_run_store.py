@@ -117,6 +117,7 @@ def test_connections_are_reused_per_thread_and_closed_by_the_store(open_store: O
             assert connection.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
             assert connection.execute("PRAGMA synchronous").fetchone()[0] == 2  # FULL
             assert connection.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+            assert connection.execute("PRAGMA cache_size").fetchone()[0] == -16384
             return connection
 
     main = take_connection()
@@ -130,6 +131,43 @@ def test_connections_are_reused_per_thread_and_closed_by_the_store(open_store: O
     for connection in (main, other):
         with pytest.raises(sqlite3.ProgrammingError, match="closed"):
             connection.execute("SELECT 1")
+
+
+def test_get_run_reuses_a_decoded_run_without_sharing_mutable_payloads(open_store: OpenStore, tmp_path: Path) -> None:
+    """An unchanged run is selected once, and its cached JSON cannot be mutated by readers."""
+    store = open_store(tmp_path / "w.sqlite3")
+    store.reserve_run(_run(args={"items": ["original"]}))
+    queries: list[str] = []
+    with store.read_connection() as connection:
+        connection.set_trace_callback(queries.append)
+        try:
+            args = store.get_run(_RUN_A).args
+            assert isinstance(args, dict)
+            args["items"].append("edited")
+            assert store.get_run(_RUN_A).args == {"items": ["original"]}
+        finally:
+            connection.set_trace_callback(None)
+    assert sum("SELECT * FROM workflow_runs" in query for query in queries) == 1
+
+
+def test_get_run_observes_commits_and_respects_open_transactions(open_store: OpenStore, tmp_path: Path) -> None:
+    """A cached row never hides a write or leaks rolled-back state."""
+    store = open_store(tmp_path / "w.sqlite3")
+    other = open_store(store.database_path)
+    run, _ = store.reserve_run(_run())
+    assert store.get_run(_RUN_A) == run
+    committed = store.update_run(_RUN_A, run.epoch, title="local")
+    assert store.get_run(_RUN_A) == committed
+    committed = other.update_run(_RUN_A, committed.epoch, title="other connection")
+    assert store.get_run(_RUN_A) == committed
+    with store.write_transaction() as connection:
+        connection.execute("UPDATE workflow_runs SET title = 'uncommitted'")
+        assert store.get_run(_RUN_A).title == "uncommitted"
+        connection.rollback()
+    assert store.get_run(_RUN_A) == committed
+    store.close()
+    with pytest.raises(WorkflowRunStoreError, match="closed"):
+        store.get_run(_RUN_A)
 
 
 def test_workflow_hot_path_indexes_are_available(open_store: OpenStore, tmp_path: Path) -> None:

@@ -9,8 +9,9 @@ import sqlite3
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, fields, replace
 from datetime import datetime
+from functools import lru_cache
 from threading import Condition, local
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from mindroom.durable_write import create_directory_durable, write_json_file_durable
 from mindroom.redaction import redact_sensitive_data, redact_sensitive_text
@@ -148,6 +149,7 @@ class WorkflowRunStore:
         self._local = _ThreadConnection()
         self._connections: set[sqlite3.Connection] = set()
         self._connection_use = Condition()
+        self._run_cache = lru_cache(maxsize=16)(_select_versioned_run)
         self._active = 0
         self._closed = False
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -164,6 +166,7 @@ class WorkflowRunStore:
         with self._connection_use:
             self._closed = True
             self._connection_use.wait_for(lambda: not self._active)
+            self._run_cache.cache_clear()
             for connection in self._connections:
                 connection.close()
             self._connections.clear()
@@ -217,7 +220,21 @@ class WorkflowRunStore:
     def get_run(self, run_id: str) -> WorkflowRun:
         """Return one run, or raise `WorkflowRunNotFoundError`."""
         with self.read_connection() as connection:
-            return _select_run(connection, run_id)
+            if connection.in_transaction:
+                return _select_run(connection, run_id)
+            # Detached workflows can write through other stores and processes. Check before selecting, and only
+            # compare data_version on the same connection. It does not count this connection's own writes.
+            version = connection.execute("PRAGMA data_version").fetchone()[0]
+            run = self._run_cache(connection, run_id, version, connection.total_changes)
+            # The record is frozen, but its decoded JSON can contain mutable containers.
+            return replace(
+                run,
+                execution_identity=_copy_decoded_json(run.execution_identity),
+                persona=_copy_decoded_json(run.persona),
+                args=_copy_decoded_json(run.args),
+                claims=_copy_decoded_json(run.claims),
+                result=_copy_decoded_json(run.result),
+            )
 
     def run_at_origin(self, origin: str) -> WorkflowRun | None:
         """Read the reservation for a durable invocation without checking its source or arguments again."""
@@ -790,6 +807,7 @@ class WorkflowRunStore:
                 connection.create_function("octet_length", 1, _octet_length, deterministic=True)
             connection.execute("PRAGMA synchronous = FULL")
             connection.execute("PRAGMA foreign_keys = ON")
+            connection.execute("PRAGMA cache_size = -16384")
         except BaseException:
             connection.close()
             raise
@@ -821,14 +839,26 @@ class WorkflowRunStore:
         with self.read_connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             # SQLite's context manager also rolls back when COMMIT itself fails, keeping the connection reusable.
-            with connection:
-                yield connection
+            try:
+                with connection:
+                    yield connection
+            finally:
+                self._run_cache.cache_clear()
         if changed is not None and self.on_change is not None:
             self.on_change(changed)
 
 
 def _dumps(value: object) -> str:
     return json.dumps(value, separators=(",", ":"))
+
+
+def _copy_decoded_json[T](value: T) -> T:
+    """Copy a JSON tree's containers, reusing its immutable keys and scalars."""
+    if isinstance(value, dict):
+        return cast("T", {key: _copy_decoded_json(item) for key, item in value.items()})
+    if isinstance(value, list):
+        return cast("T", [_copy_decoded_json(item) for item in value])
+    return value
 
 
 def _column(field_name: str, json_fields: frozenset[str]) -> str:
@@ -895,6 +925,16 @@ def _select_run(connection: sqlite3.Connection, run_id: str) -> WorkflowRun:
     if row is None:
         raise WorkflowRunNotFoundError(run_id)
     return _run_from_row(row)
+
+
+def _select_versioned_run(
+    connection: sqlite3.Connection,
+    run_id: str,
+    _data_version: int,
+    _total_changes: int,
+) -> WorkflowRun:
+    """Use the connection's counters as part of the cache key, not the query."""
+    return _select_run(connection, run_id)
 
 
 def _write_run(connection: sqlite3.Connection, run: WorkflowRun, changes: dict[str, object]) -> WorkflowRun:
