@@ -6,7 +6,7 @@ import asyncio
 import re
 import socket
 from contextlib import closing
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, cast
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -15,11 +15,11 @@ import pytest
 from fastapi.routing import APIRoute
 
 from mindroom.agent_cli.session import CliAuthenticationError
-from mindroom.api import listener as listener_api
 from mindroom.api import main as api_main
 from mindroom.api.script_gateway import serve_script_gateway_listener
 from mindroom.constants import RuntimePaths
 from mindroom.script_runs.models import ScriptCallRecord, ScriptCallState, ScriptToolGrant
+from tests.listener_helpers import record_listener_sockets
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -83,20 +83,6 @@ class _CliRegistry:
         if authorization != "Bearer grant":
             raise CliAuthenticationError
         return _CliOwner()
-
-
-def record_listener_sockets(monkeypatch: pytest.MonkeyPatch) -> list[tuple[socket.socket, int]]:
-    """Record sockets and bound ports so tests can check closure even after the OS reuses a port."""
-    created: list[tuple[socket.socket, int]] = []
-    create_server = listener_api.socket.create_server
-
-    def record_create_server(*args: Any, **kwargs: Any) -> socket.socket:  # noqa: ANN401 - forward socket options
-        sock = create_server(*args, **kwargs)
-        created.append((sock, int(sock.getsockname()[1])))
-        return sock
-
-    monkeypatch.setattr(listener_api.socket, "create_server", record_create_server)
-    return created
 
 
 @pytest.fixture
@@ -317,21 +303,21 @@ async def test_listener_closes_when_the_context_body_raises(
 
 
 @pytest.mark.asyncio
-async def test_listener_is_absent_without_a_configured_port(tmp_path: Path) -> None:
+async def test_listener_is_absent_without_a_configured_port(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Deployments that do not opt in keep a single primary API listener."""
     runtime_paths = _runtime_paths(tmp_path, {})
-    with patch("mindroom.api.listener.socket.create_server") as create_server:
-        async with serve_script_gateway_listener(
-            runtime_paths,
-            host="127.0.0.1",
-            broker=None,
-            log_level="INFO",
-            agent_cli_registry=None,
-            workflow_engine=None,
-        ):
-            pass
+    created = record_listener_sockets(monkeypatch)
+    async with serve_script_gateway_listener(
+        runtime_paths,
+        host="127.0.0.1",
+        broker=None,
+        log_level="INFO",
+        agent_cli_registry=None,
+        workflow_engine=None,
+    ):
+        pass
 
-    create_server.assert_not_called()
+    assert created == []
 
 
 @pytest.mark.asyncio

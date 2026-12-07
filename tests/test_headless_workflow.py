@@ -59,6 +59,7 @@ from mindroom.workflow_runs.store import WorkflowRunStore, WorkflowRunStoreError
 from tests.budget_helpers import budget_monitor_with_spend
 from tests.conftest import install_model_providers, publish_hook_plugin
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
+from tests.listener_helpers import record_listener_sockets
 from tests.providers.golden_support import Wire
 from tests.test_headless import _header_config, _last_tool_result, _Reply, _run_headers, _wire_reply
 from tests.test_headless_mcp_minimal import (  # noqa: F401
@@ -71,6 +72,7 @@ from tests.test_headless_mcp_minimal import (  # noqa: F401
 )
 
 if TYPE_CHECKING:
+    import socket
     from collections.abc import AsyncIterator, Callable
     from pathlib import Path
 
@@ -728,13 +730,22 @@ async def _wait_for_process_exit(pid: int) -> None:
             await asyncio.sleep(0.03)
 
 
-async def _closed_socket_and_dead_process(info: dict[str, Any]) -> None:
+def _active_workflow_listener_count() -> int:
+    return sum(task.get_name() == "headless_workflow_gateway" for task in asyncio.all_tasks())
+
+
+async def _assert_workflow_teardown(
+    info: dict[str, Any],
+    sockets: list[tuple[socket.socket, int]],
+    *,
+    remaining_listeners: int = 0,
+) -> None:
+    port = urlsplit(info["url"]).port
+    assert port is not None
+    [sock] = [sock for sock, bound_port in sockets if bound_port == port]
+    assert sock.fileno() == -1
+    assert _active_workflow_listener_count() == remaining_listeners
     await _wait_for_process_exit(info["pid"])
-    url = urlsplit(info["url"])
-    assert url.hostname is not None
-    assert url.port is not None
-    with pytest.raises(ConnectionRefusedError):
-        await asyncio.open_connection(url.hostname, url.port)
 
 
 async def _assert_isolated_capabilities(
@@ -764,6 +775,7 @@ async def test_shared_storage_isolates_jobs_headers_workdirs_and_mcp(
     mcp_script: Path,  # noqa: F811 - imported fixture
 ) -> None:
     """Both roots keep live jobs while a foreign bearer is rejected and one root is independently cancelled."""
+    created = record_listener_sockets(monkeypatch)
     storage = tmp_path / "storage"
     left, right = tmp_path / "left", tmp_path / "right"
     for workdir in (left, right):
@@ -828,12 +840,13 @@ def main(args):
         left_run.cancel()
         with pytest.raises(asyncio.CancelledError):
             await left_run
-        await _closed_socket_and_dead_process(li)
+        await _assert_workflow_teardown(li, created, remaining_listeners=1)  # The right workflow is still serving.
         await _wait_for_process_exit(int((left / "shell.pid").read_text()))
         assert _assert_stopped(storage, li["attempt"]) is WorkflowRunState.CANCELLED
         assert not right_run.done()
         (right / "release").touch()
         result = await right_run
+    assert _active_workflow_listener_count() == 0
     assert (result.state, result.error) == (WorkflowRunState.COMPLETED, None), result
     assert isinstance(result.result, list)
     assert "right:script" in str(result.result[0])
@@ -1004,8 +1017,13 @@ async def test_bad_workflow_arguments(tmp_path: Path, options: dict[str, Any], m
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("termination", ["silent", "deadline", "caller"])
-async def test_workflow_process_and_socket_are_settled(tmp_path: Path, termination: str) -> None:
+async def test_workflow_process_and_socket_are_settled(
+    tmp_path: Path,
+    termination: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A shim exit without /finish, a deadline, and caller cancellation all settle the owned attempt."""
+    created = record_listener_sockets(monkeypatch)
     storage, marker = tmp_path / "storage", tmp_path / "ready.json"
     source = (
         _READY_SOURCE
@@ -1043,7 +1061,7 @@ def main(args):
             assert result.state is expected
             assert ("max_wall_seconds" if termination == "deadline" else "without") in (result.error or "")
     info = json.loads(marker.read_text())
-    await _closed_socket_and_dead_process(info)
+    await _assert_workflow_teardown(info, created)
     assert _assert_stopped(storage, info["attempt"]) is expected
 
 
@@ -1312,7 +1330,9 @@ asyncio.run(run_workflow(json.loads(config), agent="coder", storage=Path(storage
             assert recovered.attempt == live.attempt
     assert not list((directory / "locks").glob("*.lock"))
     info = json.loads(ready.read_text())
-    await _closed_socket_and_dead_process(info)
+    # The OS closes the caller's sockets on exit; only the worker needs a separate check.
+    assert caller.returncode is not None
+    await _wait_for_process_exit(info["pid"])
     assert _assert_stopped(storage, info["attempt"]) is recovered.state
 
 
@@ -1464,6 +1484,7 @@ async def test_cancelling_a_send_drains_its_workflow_and_keeps_the_session_usabl
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Cancellation drains both the script process and its waiting model node before another send starts."""
+    created = record_listener_sockets(monkeypatch)
     marker = tmp_path / "ready.json"
     node_started = asyncio.Event()
 
@@ -1491,7 +1512,7 @@ async def test_cancelling_a_send_drains_its_workflow_and_keeps_the_session_usabl
             with pytest.raises(asyncio.CancelledError):
                 await send
         info = json.loads(marker.read_text())
-        await _closed_socket_and_dead_process(info)
+        await _assert_workflow_teardown(info, created)
         assert _assert_stopped(tmp_path, info["attempt"]) is WorkflowRunState.CANCELLED
         assert not list((tmp_path / "control_state" / "workflow_runs" / "locks").iterdir())
         assert (await session.send("Continue")).text == "Still here"

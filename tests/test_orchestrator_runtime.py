@@ -39,7 +39,6 @@ from mindroom import runtime_shutdown as runtime_shutdown_module
 from mindroom.agent_cli.session import CliAuthenticationError, CliOperationOwner
 from mindroom.api import config_lifecycle as api_config_lifecycle
 from mindroom.api import main as api_main
-from mindroom.api import startup_probes
 from mindroom.api.app_state import app_state as get_app_state
 from mindroom.approval.manager import (
     _ApprovalStartupSweep,
@@ -127,8 +126,8 @@ from tests.conftest import (
     runtime_paths_for,
     swap_fleet_bot,
 )
+from tests.listener_helpers import record_listener_sockets, record_probe_sockets
 from tests.matrix_state_helpers import save_matrix_state
-from tests.test_script_gateway_listener import record_listener_sockets
 
 
 def test_running_entity_client_returns_only_running_bot_clients(tmp_path: Path) -> None:
@@ -624,14 +623,7 @@ async def test_probes_see_a_live_process_that_is_not_ready_while_conversation_st
         finder.bind(("127.0.0.1", 0))
         port = finder.getsockname()[1]
     seen: dict[str, httpx.Response] = {}
-    created: list[tuple[socket.socket, int]] = []
-    server_bind = startup_probes._ProbeServer.server_bind
-
-    def record_server_bind(server: startup_probes._ProbeServer) -> None:
-        server_bind(server)
-        created.append((server.socket, int(server.socket.getsockname()[1])))
-
-    monkeypatch.setattr(startup_probes._ProbeServer, "server_bind", record_server_bind)
+    created = record_probe_sockets(monkeypatch)
 
     async def convert(_runtime_paths: object) -> None:
         async with httpx.AsyncClient(trust_env=False) as client:
@@ -663,8 +655,9 @@ async def test_probes_see_a_live_process_that_is_not_ready_while_conversation_st
         503,
         {"status": "starting", "detail": "Converting conversation storage"},
     )
-    assert any(bound_port == port for _, bound_port in created)
-    assert all(sock.fileno() == -1 for sock, _ in created)
+    [(probe_sock, bound_port)] = created
+    assert bound_port == port
+    assert probe_sock.fileno() == -1
 
 
 @pytest.mark.asyncio

@@ -54,9 +54,9 @@ from mindroom.tool_system.runtime_context import (
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, durable_conversation_scope
 from tests.conftest import install_model_providers
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
+from tests.listener_helpers import record_listener_sockets
 from tests.minimal_agent_fixtures import ScriptedProvider, offered_tools
 from tests.test_headless import _header_config, _model_server, _run_headers, _sent, _sent_run
-from tests.test_script_gateway_listener import record_listener_sockets
 
 if TYPE_CHECKING:
     from pathlib import Path
