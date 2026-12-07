@@ -16305,6 +16305,7 @@ depends_on = [
     "mindroom.knowledge.search",
     "mindroom.knowledge_graph.store",
     "mindroom.redaction",
+    "mindroom.turn_restrictions",
 ]
 
 [[modules]]
