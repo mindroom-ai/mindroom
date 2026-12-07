@@ -60,6 +60,8 @@ from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.events import (
     CollectedStreamPresentation,
     FailedReply,
+    StreamingLifecycleSuspensionError,
+    StreamingPresentation,
     StructuredStreamChunk,
     serialize_tool_trace_entry,
     strip_visible_tool_markers,
@@ -97,8 +99,6 @@ __all__ = [
     "ProgressWriteAhead",
     "StreamCompletion",
     "StreamingDeliveryError",
-    "StreamingLifecycleSuspensionError",
-    "StreamingPresentation",
     "send_streaming_response",
     "stream_progress_edits",
     "strip_matching_visible_tool_markers",
@@ -106,28 +106,6 @@ __all__ = [
 
 _INTERRUPTED_RESPONSE_NOTE = INTERRUPTED_RESPONSE_NOTE
 _STREAM_ERROR_RESPONSE_NOTE = STREAM_ERROR_RESPONSE_NOTE
-
-
-@dataclass(frozen=True, slots=True)
-class StreamingPresentation:
-    """The suspending span's ordered answer and, for a stream, its acknowledged whole reply body."""
-
-    response_text: str
-    acknowledged_body: str | None = None
-    tool_trace: tuple[ToolTraceEntry, ...] = ()
-    state: dict[str, object] | None = None
-
-
-class StreamingLifecycleSuspensionError(Exception):
-    """A response-stream exit that must reach the lifecycle owner unchanged."""
-
-    def __init__(self, *args: object) -> None:
-        super().__init__(*args)
-        self.presentation: StreamingPresentation | None = None
-
-    def capture_presentation(self, presentation: StreamingPresentation) -> None:
-        """Attach the last transport-committed presentation before handoff."""
-        self.presentation = presentation
 
 
 @dataclass(frozen=True, slots=True)

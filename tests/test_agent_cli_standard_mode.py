@@ -227,7 +227,6 @@ def test_mixed_route_nested_toolkit_partitions_functions_by_actual_route(
             runtime.config,
             runtime.runtime_paths,
             execution_identity=runtime.execution_identity,
-            outside_matrix=False,
             knowledge=None,
             model=turn_model(runtime.config, runtime.runtime_paths, "helper"),
             provider=ScriptedModel([]),

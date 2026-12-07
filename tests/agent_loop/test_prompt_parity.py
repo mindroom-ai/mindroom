@@ -27,6 +27,7 @@ from mindroom.config.models import DefaultsConfig, ModelConfig
 from mindroom.llm.messages import Message, system_text
 from mindroom.prompts import AGENT_IDENTITY_CONTEXT_TEMPLATE
 from mindroom.tool_system.plugins import config_plugins
+from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.agno_parity.golden_files import render
 from tests.agno_parity.prompt_scenarios import (
     FIXTURE_DIR,
@@ -187,17 +188,15 @@ def test_agent_markdown_format_uses_matrix_rules_only_inside_matrix(
         model=turn_model(config, runtime_paths, "general"),
         knowledge=None,
         plugins=plugins,
-        outside_matrix=False,
     )
     outside_build = create_agent(
         "general",
         config,
         runtime_paths,
-        execution_identity=None,
+        execution_identity=ToolExecutionIdentity("openai_compat", "general", None, None, None, None, None),
         model=turn_model(config, runtime_paths, "general"),
         knowledge=None,
         plugins=plugins,
-        outside_matrix=True,
     )
     plain_build = create_agent(
         "plain",
@@ -207,7 +206,6 @@ def test_agent_markdown_format_uses_matrix_rules_only_inside_matrix(
         model=turn_model(config, runtime_paths, "plain"),
         knowledge=None,
         plugins=plugins,
-        outside_matrix=False,
     )
 
     matrix_text = system_text(prompt_for_turn(matrix_build))
@@ -249,7 +247,6 @@ def test_agent_markdown_format_uses_matrix_rules_only_inside_matrix(
         model=turn_model(config, runtime_paths, "general"),
         knowledge=None,
         plugins=plugins,
-        outside_matrix=False,
     )
     tool_text = system_text(prompt_for_turn(tool_build))
     assert _MATRIX_MARKDOWN_OUTPUT_FORMAT in tool_text
