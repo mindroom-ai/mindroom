@@ -141,6 +141,7 @@ async def _observe_guard_decision(
             classify=lambda sender, _source: make_ingress_facts(sender),
             is_handled=is_handled,
             for_another_participant=AsyncMock(return_value=False),
+            has_command_claim=AsyncMock(return_value=False),
             logger=logger,
         )
     else:
@@ -154,6 +155,7 @@ async def _observe_guard_decision(
             classify=lambda sender, _source: make_ingress_facts(sender),
             is_handled=is_handled,
             for_another_participant=AsyncMock(return_value=False),
+            has_command_claim=AsyncMock(return_value=False),
             logger=logger,
         )
     assert skipped
@@ -1394,6 +1396,7 @@ async def test_supersession_forward_chain_requires_every_exact_link(tmp_path: Pa
         classify=lambda sender, _source: make_ingress_facts(sender),
         is_handled=AsyncMock(return_value=frozenset()),
         for_another_participant=AsyncMock(return_value=False),
+        has_command_claim=AsyncMock(return_value=False),
         logger=cast("structlog.stdlib.BoundLogger", logger),
     )
     await JournalDispatcher(

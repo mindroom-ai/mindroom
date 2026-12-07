@@ -51,10 +51,11 @@ from mindroom.path_confinement import open_directory_within_root, open_regular_f
 from mindroom.timing import emit_elapsed_timing
 
 from .ids import normalize_attachment_id
-from .legacy_attachments import legacy_attachment_source, open_legacy_attachment_source
+from .legacy_attachments import adopt_legacy_attachment, migrate_legacy_attachment_records
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Sequence
+    from typing import BinaryIO
 
     from mindroom.llm.media import File
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
@@ -72,6 +73,7 @@ __all__ = [
     "format_voice_transcript_attachment_guidance",
     "load_attachment",
     "mentions_attachments",
+    "migrate_legacy_attachments",
     "parent_attachment_refs_in_history",
     "parse_attachment_ids_from_event_source",
     "parse_attachment_ids_from_thread_history",
@@ -762,6 +764,11 @@ async def wait_for_attachment_cleanup_tasks() -> bool:
     return await wait_for_background_tasks(owner=_ATTACHMENT_CLEANUP_TASK_OWNER)
 
 
+def _is_retained_attachment_path(local_path: object, *, incoming_media: Path) -> bool:
+    """Check whether metadata already names the current retained directory, without filesystem I/O."""
+    return isinstance(local_path, str) and Path(local_path).parent == incoming_media
+
+
 def _retain_media_copy(
     source_fd: int,
     media_fd: int,
@@ -780,12 +787,22 @@ def _retain_media_copy(
         )
     except FileNotFoundError:
         already_retained = False
-    hasher = hashlib.sha256()
-    size_bytes = 0
     output_context = (
         contextlib.nullcontext() if already_retained else atomic_write_file_at(media_fd, media_name, file_mode=0o600)
     )
-    with os.fdopen(source_fd, "rb", closefd=False) as source, output_context as output:
+    with output_context as output:
+        return _hash_media_file(source_fd, expected_sha256=expected_sha256, output=output)
+
+
+def _hash_media_file(
+    source_fd: int,
+    *,
+    expected_sha256: str | None,
+    output: BinaryIO | None = None,
+) -> tuple[int, str]:
+    hasher = hashlib.sha256()
+    size_bytes = 0
+    with os.fdopen(source_fd, "rb", closefd=False) as source:
         for chunk in iter(partial(source.read, 65536), b""):
             size_bytes += len(chunk)
             if media_size_exceeds_limit(size_bytes):
@@ -794,10 +811,11 @@ def _retain_media_copy(
             hasher.update(chunk)
             if output is not None:
                 output.write(chunk)
-        if expected_sha256 is not None and hasher.hexdigest() != expected_sha256:
-            message = "Attachment file no longer matches its recorded content."
-            raise ValueError(message)
-    return size_bytes, hasher.hexdigest()
+    digest = hasher.hexdigest()
+    if expected_sha256 is not None and digest != expected_sha256:
+        message = "Attachment file no longer matches its recorded content."
+        raise ValueError(message)
+    return size_bytes, digest
 
 
 def _retained_media_name(attachment_id: str, mime_type: str | None) -> str:
@@ -1159,57 +1177,101 @@ async def register_audio_attachment(
     )
 
 
-def _discard_unadoptable_legacy_record(storage_path: Path, attachment_id: str) -> None:
-    """Remove a legacy record that can never verify, so retention sweeps and later turns stop retrying it."""
-    with contextlib.suppress(OSError):
-        _attachment_record_path(storage_path, attachment_id).unlink(missing_ok=True)
+def _verify_retained_media_file(candidate_fd: int, media_fd: int, candidate_name: str, *, expected_sha256: str) -> None:
+    """Verify that the named copy still refers to the opened bytes, without rewriting it."""
+    if not os.path.samestat(
+        os.fstat(candidate_fd),
+        os.stat(candidate_name, dir_fd=media_fd, follow_symlinks=False),
+    ):
+        msg = "Attachment file changed before its retained copy could be verified."
+        raise ValueError(msg)
+    _hash_media_file(candidate_fd, expected_sha256=expected_sha256)
 
 
-def _adopt_legacy_attachment(
+def _relocated_retained_attachment_path(local_path: str, content_sha256: object, incoming_media: Path) -> Path | None:
+    """Verify retained bytes at the new root; raise if an I/O error prevents checking for a match."""
+    source_path = Path(local_path)
+    candidate_name = source_path.name
+    if (
+        source_path.parent.name != incoming_media.name
+        or candidate_name in {"", ".", ".."}
+        or not isinstance(content_sha256, str)
+        or not content_sha256
+    ):
+        return None
+
+    try:
+        with (
+            open_directory_within_root(incoming_media) as media_fd,
+            open_regular_file_within_root(media_fd, Path(candidate_name)) as candidate_fd,
+        ):
+            _verify_retained_media_file(candidate_fd, media_fd, candidate_name, expected_sha256=content_sha256)
+    except ValueError:
+        return None  # Wrong file type or contents (including size).
+    except OSError as exc:
+        if exc.errno in {errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.EISDIR}:
+            return None
+        raise
+    return incoming_media / candidate_name
+
+
+def _retain_legacy_attachment_media(
+    storage_path: Path,
+    attachment_id: str,
+    source_fd: int,
+    mime_type: str | None,
+    expected_sha256: str,
+) -> Path:
+    media_name = _retained_media_name(attachment_id, mime_type)
+    media_dir = _prepare_retained_media_dir(storage_path)
+    with open_directory_within_root(media_dir) as media_fd:
+        _retain_media_copy(source_fd, media_fd, media_name, expected_sha256=expected_sha256)
+    return media_dir / media_name
+
+
+def _recover_attachment_record(
     storage_path: Path,
     attachment_id: str,
     raw_payload: dict[str, Any],
+    incoming_media: Path,
+    *,
+    blockers: list[str] | None = None,
 ) -> dict[str, Any] | None:
-    """Retain a verified copy of a legacy record's in-place file and point the record at it."""
-    source = legacy_attachment_source(raw_payload)
-    if source is None:
-        logger.warning("Legacy attachment record has no verifiable source", attachment_id=attachment_id)
-        _discard_unadoptable_legacy_record(storage_path, attachment_id)
-        return None
-    source_path, content_sha256 = source
-    mime_type = raw_payload.get("mime_type")
-    media_name = _retained_media_name(attachment_id, mime_type if isinstance(mime_type, str) else None)
-    source_opened = False
+    """Recover a moved copy before treating the old path as a legacy in-place source."""
+
+    def persist(payload: dict[str, Any]) -> bool:
+        saved = _persist_attachment_record(storage_path, attachment_id, payload)
+        if not saved and blockers is not None:
+            blockers.append(f"attachments: could not save {attachment_id}")
+        return saved
+
     try:
-        with open_legacy_attachment_source(source_path) as source_fd:
-            source_opened = True
-            media_dir = _prepare_retained_media_dir(storage_path)
-            with open_directory_within_root(media_dir) as media_fd:
-                _retain_media_copy(source_fd, media_fd, media_name, expected_sha256=content_sha256)
-    except (OSError, ValueError) as exc:
+        relocated = _relocated_retained_attachment_path(
+            raw_payload["local_path"],
+            raw_payload.get("content_sha256"),
+            incoming_media,
+        )
+    except OSError as exc:
+        if blockers is not None:
+            blockers.append(f"attachments: could not verify {attachment_id}")
         logger.warning(
-            "Legacy attachment cannot be adopted into retained media",
+            "Could not verify relocated retained attachment; leaving record for retry",
             attachment_id=attachment_id,
-            path=str(source_path),
             error=str(exc),
         )
-        # Rejected bytes, a missing source, or a link on its path never becomes the registered file again;
-        # retained-media errors, such as a full disk while copying, leave the record for a later load.
-        if isinstance(exc, ValueError) or (
-            not source_opened and exc.errno in {errno.ENOENT, errno.ENOTDIR, errno.ELOOP}
-        ):
-            _discard_unadoptable_legacy_record(storage_path, attachment_id)
         return None
-    filename = raw_payload.get("filename")
-    adopted_payload = {
-        **raw_payload,
-        "local_path": str(media_dir / media_name),
-        "filename": filename if isinstance(filename, str) and filename else source_path.name,
-    }
-    if not _persist_attachment_record(storage_path, attachment_id, adopted_payload):
-        return None
-    logger.info("Adopted legacy attachment into retained media", attachment_id=attachment_id)
-    return adopted_payload
+    if relocated is None:
+        return adopt_legacy_attachment(
+            _attachment_record_path(storage_path, attachment_id),
+            raw_payload,
+            retain_media=partial(_retain_legacy_attachment_media, storage_path, attachment_id),
+            persist=persist,
+            blockers=blockers,
+        )
+
+    updated = {**raw_payload, "local_path": str(relocated)}
+    # Leave the record for a later load if the write fails; legacy adoption could delete it.
+    return updated if persist(updated) else None
 
 
 def load_attachment(storage_path: Path, attachment_id: str) -> AttachmentRecord | None:  # noqa: PLR0911
@@ -1234,13 +1296,17 @@ def load_attachment(storage_path: Path, attachment_id: str) -> AttachmentRecord 
     local_path = raw_payload.get("local_path")
     if kind not in {"audio", "file", "image", "video"} or not isinstance(local_path, str) or not local_path:
         return None
-    # Only primary-owned retained media is readable; a path elsewhere may be replaceable by sandboxed code.
-    if Path(local_path).parent != _incoming_media_dir(storage_path.resolve()):
-        adopted_payload = _adopt_legacy_attachment(storage_path, normalized_attachment_id, raw_payload)
-        if adopted_payload is None:
+    incoming_media = _incoming_media_dir(storage_path.resolve())
+    if not _is_retained_attachment_path(local_path, incoming_media=incoming_media):
+        raw_payload = _recover_attachment_record(
+            storage_path,
+            normalized_attachment_id,
+            raw_payload,
+            incoming_media,
+        )
+        if raw_payload is None:
             return None
-        raw_payload = adopted_payload
-        local_path = adopted_payload["local_path"]
+        local_path = raw_payload["local_path"]
 
     filename = raw_payload.get("filename")
     mime_type = raw_payload.get("mime_type")
@@ -1268,6 +1334,31 @@ def load_attachment(storage_path: Path, attachment_id: str) -> AttachmentRecord 
         content_sha256=content_sha256 if isinstance(content_sha256, str) else None,
         created_at=created_at if isinstance(created_at, str) else None,
     )
+
+
+def migrate_legacy_attachments(storage_path: Path, *, blockers: list[str] | None = None) -> None:
+    """Repair relocated retained records and adopt legacy in-place records at startup."""
+    incoming_media = _incoming_media_dir(storage_path.resolve())
+
+    def migrate(path: Path) -> bool:
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (RecursionError, ValueError):
+            return False  # Invalid legacy metadata is left alone.
+        if not isinstance(payload, dict) or payload.get("kind") not in {"audio", "file", "image", "video"}:
+            return False
+        local_path = payload.get("local_path")
+        if (
+            not isinstance(local_path, str)
+            or not local_path
+            or _is_retained_attachment_path(local_path, incoming_media=incoming_media)
+        ):
+            return False
+        return (
+            _recover_attachment_record(storage_path, path.stem, payload, incoming_media, blockers=blockers) is not None
+        )
+
+    migrate_legacy_attachment_records(_attachments_dir(storage_path), migrate=migrate, blockers=blockers)
 
 
 def resolve_attachments(storage_path: Path, attachment_ids: list[str]) -> list[AttachmentRecord]:

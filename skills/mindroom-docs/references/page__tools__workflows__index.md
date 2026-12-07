@@ -70,13 +70,14 @@ workflow_read(action="help")
 workflow_read(action="list")
 workflow_read(action="get", run_id=..., nodes="active", messages=False, include_source=False)
 workflow_read(action="node", run_id=..., node_id="n4")
-workflow_write(action="start", source=None, path=None, name=None, args=None, title=None, max_concurrent=16, resource_profile=None, max_cost_usd=None)
+workflow_write(action="start", source=None, path=None, name=None, args=None, title=None, description=None, max_concurrent=16, resource_profile=None, max_cost_usd=None)
 workflow_write(action="cancel", run_id=...)
 workflow_write(action="resume", run_id=..., source=None, path=None, rerun=None, max_cost_usd=None)
 workflow_write(action="save", run_id=..., name=..., description=None)
 ```
 
 - `action="start"` takes exactly one of `source` (inline Python), `path` (a file in the agent's workspace), or `name` (a saved workflow under `workflows/<name>.py`) and returns `{job_id, run_id, status, title}` at once.
+  `description` explains the goal on the run card and defaults to the first non-empty line of the script's module docstring.
   The report reaches the agent through the [background job](https://docs.mindroom.chat/tools/agent-orchestration/#background-jobs) of the run, in full; a failed run delivers the last 4 KiB of the script's output and traceback.
   `max_cost_usd` stops the run as `interrupted` at that cost so it can be resumed with a higher limit; see [Cost Limit](#cost-limit).
   Start and edited resume compile the resolved Python before changing a run or launching a worker, reporting syntax errors and obvious `main(args)` mistakes without executing the script.
@@ -90,6 +91,7 @@ workflow_write(action="save", run_id=..., name=..., description=None)
   See [Cost](#cost) for `usage`.
 - `action="node"` inspects a single call by its display ID and returns its state, request, result or error, and links.
   Oversized requests, results, and error messages are returned as text previews ending in `... [truncated]`.
+  Pass `mindroom_output_path` to save the complete, untruncated detail as typed JSON instead of returning a preview.
   Use the request and links to check the effects of an `indeterminate` call before naming it in `rerun`.
 - `action="cancel"` stops the run's script and ends the run `cancelled`; its finished calls stay saved.
   Cancelling the run's job, for example with `!cancel_job`, does the same.
@@ -98,6 +100,11 @@ workflow_write(action="save", run_id=..., name=..., description=None)
 - `action="resume"` starts the next attempt of a run that has ended and returns the same handle, with the ID of a new job; see [Resume A Run](#resume-a-run).
 - `action="list"` returns this conversation's recent runs for the calling agent and requester, plus the saved workflows in the agent's workspace (`name`, `description`, `args`).
 - `action="save"` saves an owned run's script to `workflows/<name>.py` so `workflow_write(action="start", name=...)` or `run(name, args)` can run it again; see [Saved Workflows](#saved-workflows).
+
+Each node returned by `get` or `node` includes `started_at`, `ended_at`, and `duration_seconds`.
+The duration is wall-clock submit-to-settle time in seconds, rounded to three decimal places, or `null` while unsettled or if the timestamps are missing or invalid.
+It includes queueing and waits; parallel calls overlap, so do not sum their durations to measure the run.
+Cached nodes keep the timestamps from the attempt that produced them.
 
 A run belongs to the agent and the requester that started it.
 Another requester, or another agent, gets `No workflow run <id> in your runs.` for its ID, exactly as for an ID that does not exist.
@@ -155,6 +162,7 @@ def main(args):
 - `sleep_until(when)` pauses only the calling branch until a timezone-aware `datetime` or an ISO 8601 timestamp with a timezone.
   Use a fixed timestamp or derive it from workflow `now()` so the deadline does not move on replay.
 - `phase(title)` groups the calls that follow, and `log(text)` adds a progress line to the run.
+- `status(text)` replaces the progress text on the live run card without adding a log entry; `status(None)` or `status("")` clears it.
 - `run(name, args=None)` executes the saved workflow `workflows/<name>.py` inline inside the current run and returns what its `main(args)` returns; see [Saved Workflows](#saved-workflows).
 - `now()` returns the current UTC time and `random()` a float in `[0, 1)`; both are saved, so a resumed run gets the same values again.
 - `shell(..., cached=False)` and `tool(..., cached=False)` run again on every resume; use it for a check of something outside the run.
@@ -218,6 +226,8 @@ A turn that may not start, for example because the model name is unknown or the 
 If `name="reviewer"` is a configured agent but `agent_name` is omitted, the run logs `name="reviewer" only labels or addresses the node; it does not select an agent. Use agent_name="reviewer" to run that agent.`
 Stopping one agent from the Sub-agents panel fails only that call with kind `cancelled`; the run goes on.
 An agent that had started a tool call ends `indeterminate` instead, however its turn ended: it failed, it ran out of its `timeout`, or it was stopped, alone or with its run.
+On an indeterminate agent call, `exc.cause == "timeout"` explains that the turn ran out of time; `exc.cause` is otherwise `None`.
+`exc.kind` still governs replay safety: `indeterminate` means check for side effects before retrying, regardless of `exc.cause`.
 No resume runs it again without `rerun`.
 A turn whose record shows that it started no tool call keeps its kind and runs again on resume.
 A Stop while background jobs are off cannot read an agent's turn, so an agent that was given a job ends `indeterminate` then too.
@@ -261,8 +271,27 @@ It needs no special tool, so it works with every model, in standard and in minim
   A resume runs it again, unless one of its turns started a tool call: then the call is `indeterminate`, as any call that may have written.
   The same holds when a further turn fails, is cancelled, times out or is cut off by a restart: what an earlier turn did still counts.
 - `schema` and `output_path` cannot be used together, since the file would hold an answer before it is checked.
-  Such a call fails with kind `schema` before any agent starts; return the value and write it from the script.
+  Such a call fails with kind `schema` before any agent starts.
 - The schema is part of what the call is, so a resume with another schema runs the call again.
+
+To persist validated JSON, get the value from `agent()` and save it with a separate replay-safe `tool()` call:
+
+```python
+import json
+
+from mindroom.workflow import agent, tool
+
+value = agent("Summarize the report.\n\n" + draft, schema={"type": "string"})
+receipt = tool("filesystem.write_file", path="summary.json", content=json.dumps(value, indent=2))
+if not isinstance(receipt, str) or not receipt.startswith("Wrote "):
+    raise RuntimeError(receipt)
+```
+
+Avoid script-level `open()` for writes: the script runs again on replay.
+Check for the `Wrote …` confirmation because `filesystem.write_file` returns errors as text.
+The write requires the owning agent's `filesystem` toolkit; if it is unavailable, use `shell()` for the write instead.
+The full node request, including the encoded content, must fit within 1 MiB; for larger data, have `shell()` work with workspace files rather than embedding the data in its request.
+Like any cached `tool()` node, a resume reuses the saved receipt rather than rewriting a manually deleted file unless you rerun that node.
 
 ## Sessions
 
@@ -341,14 +370,14 @@ Every agent running inside a workflow automatically receives the run-scoped `wor
 
 ```text
 send_peer_message(to, text)        send to an agent's name, "*" (all unfinished agents), or "script"
-read_peer_messages(wait_seconds=0) return {messages: [{from, text, sent_at}], note?}; waits for the first one
+read_peer_messages(wait_seconds=0) return unread {messages: [{from, text, sent_at}], note?}; wait if wait_seconds > 0
 list_peers()                       return id, name, status and label of every current agent and session in the run
-get_shared_state(key=None)         read one shared-state key or all keys
-set_shared_state(key, value)       write a JSON value under key (last write wins)
+get_shared_state(key=None)         read one key with its version, or all keys as {key: value}
+set_shared_state(key, value, expected_version=None)  write a JSON value, optionally requiring a version match
 ask_user(question, options=None)   ask the run's requester with the same question card as the script
 ```
 
-The script participates under the name `script` with `send(to, text)`, `inbox(wait_seconds=0)` (returns `{messages: [{from, text, sent_at}], note?}`), `state.get(key, default=None)` and `state.set(key, value)`.
+The script participates under the name `script` with `send(to, text)` and `inbox(wait_seconds=0)` (returns `{messages: [{from, text, sent_at}], note?}`).
 
 ```python
 from mindroom.workflow import agent, parallel
@@ -356,13 +385,13 @@ from mindroom.workflow import agent, parallel
 def main(args):
     fe, be = parallel([
         lambda: agent(
-            "Build the frontend. Message 'backend' to agree on the API contract, "
-            "wait with read_peer_messages(wait_seconds=600) for their reply, then implement.",
+            "Message 'backend' to agree on the API contract. If their reply hasn't arrived, "
+            "wait with read_peer_messages(wait_seconds=20). Then build the frontend.",
             name="frontend",
         ),
         lambda: agent(
-            "Build the backend. Wait for 'frontend' with read_peer_messages(wait_seconds=600), "
-            "agree on the API contract, then implement.",
+            "Agree on the API contract with 'frontend'. If you haven't received their proposal, "
+            "wait with read_peer_messages(wait_seconds=20). Then build the backend.",
             name="backend",
         ),
     ])
@@ -373,8 +402,13 @@ def main(args):
   A message sent to a name that no agent holds yet is held (`held: true`) and delivered when an agent with that name starts, so parallel start order does not matter.
   When multiple agents share a name, each gets its own copy, and `"*"` reaches every unfinished agent other than the sender.
   Sending to a name whose agents have all finished fails with `'<name>' has finished and will not read this. Use spawn() to keep an agent you want to talk to.`
-- **Exactly once.** Every peer message, read cursor update, and shared-state operation runs in a single transaction keyed by its operation ID.
-  A provider retry of the same tool call returns the saved result without sending twice or advancing the cursor twice; a reused call ID in a continued turn or with different arguments is a new operation.
+- **Delivery.** Running agents that can read peer mail without approval receive unread messages before their next model step without polling.
+  Messages are delivered in order and acknowledged when the model answers. Mail that does not fit in the request stays unread.
+  Mail that arrives during a final reply can prompt one extra step if it fits and the agent has requests left.
+  `read_peer_messages()` only returns mail the agent has not already received; use `wait_seconds` when it needs to wait for new mail.
+  Between `spawn()` turns, waiting mail is added to the next `session.send()` prompt and marked read before the model answers, without the next-step delivery checks.
+- **Exactly once.** Peer sends, explicit inbox reads, and shared-state operations run in transactions keyed by their operation IDs.
+  A provider retry of the same tool call returns the saved result without repeating the operation; a reused call ID in a continued turn or with different arguments is a new operation.
   Script `send`, `inbox`, `state.get` and `state.set` calls are saved as run nodes and replayed on resume like other SDK calls.
 - **Reruns.** When an agent runs again as a new generation, unread outgoing messages from its earlier generation are withdrawn, and the new generation starts its read cursor at 0 so it sees what its predecessor saw.
 - **Waiting.** `read_peer_messages(wait_seconds)` and `inbox(wait_seconds)` wake on the first message and end when mail arrives or after `wait_seconds`.
@@ -385,6 +419,19 @@ def main(args):
 - **Visibility.** Everything workflow agents say or send each other is visible to the room, so run workflows in a private room for private work.
   Graph frames and the finished run card carry message-count `edges` (`{"from", "to", "kind": "message", "count"}`) and bounded, redacted peer message previews (`messages`), plus bounded, redacted result `preview` text on completed `agent`, `turn` and `tool` nodes; `shared_state` never enters the workflow graph or run card.
   Peer tool calls and results appear in the room's Sub-agents feed like any tool call (redacted and capped), and `workflow_read(action="get", run_id=..., messages=True)` returns the full uncapped message history and shared state to the run's owner.
+
+### Updating a key that peers can also write
+
+In a script, `state.get(key, default=None)` returns the value or the default if absent.
+Use `state.get_versioned(key)` for `{found, value, version}` or `get_shared_state(key)` in a child agent for the same fields plus `key`.
+A missing key has `found: false`, `value: null`, and `version: 0`; a key that stores JSON `null` still has `found: true`.
+
+Both `state.set(key, value, expected_version=...)` and `set_shared_state` accept `0` to create only if absent or a positive integer to update only on a match.
+Pass the JSON value directly, not a `json.dumps` string.
+A successful write reports `{key, saved: true, version}` with the new version: `1` for a new key, or one higher for an update.
+On conflict, nothing is overwritten and you receive `{key, saved: false, conflict: true, version}`.
+Before retrying, read the key again with `state.get_versioned(key)` or `get_shared_state(key)` and recompute the update from the returned value and version.
+Omit `expected_version` for last-write-wins, in which case `state.set` still returns `None`.
 
 ## Runs Inside Runs
 
@@ -428,6 +475,18 @@ A script can start agents and runs through `tool()` as well.
   So does a subagent of a run's agent whose cost is not known, whatever the agent's other subagents cost.
 - An agent whose turn had ended before a restart is counted for the attempt that started it, not for the one that read its answer.
 - Each call that asked a model shows its own `usage` in `nodes`.
+
+`breakdown` covers the whole run, regardless of the `nodes` filter.
+
+- `by_phase` shows usage, call counts by state, and wall-clock timing; the end and duration stay `null` while any call or child run in the phase is active.
+- `by_model` groups usage by each workflow call's configured model name, including any `@effort` suffix;
+  `null` means the model was not recorded.
+  `nested` rolls up child runs' usage, and its `calls` counts child runs with usage rather than their individual calls.
+- `earlier attempts` holds usage from previous generations of rerun calls and from calls no longer shown.
+  In `by_phase`, it also includes child runs no longer shown or started by a previous generation of a rerun call.
+  Other child runs contribute usage and timing to their phase without adding to its call count.
+- Each grouping shows up to 20 buckets by cost and folds the rest into `other`, preserving the run-wide usage totals.
+  `top_nodes` shows up to five current calls with usage, highest cost first.
 
 ### Cost Limit
 
@@ -661,11 +720,11 @@ One script process runs for at most 30 days; a run with working time left then c
 ## Saved Workflows
 
 A saved workflow is a Python file at `workflows/<name>.py` in the agent's workspace, where `<name>` matches `[a-z0-9][a-z0-9_-]{0,63}`.
-Its description is the first line of its module docstring, and an optional top-level literal `ARGS = {"base": "Branch to compare against"}` documents its arguments.
+Its description is the first non-empty line of its module docstring, and an optional top-level literal `ARGS = {"base": "Branch to compare against"}` documents its arguments.
 `workflow_read(action="list")` and the `!workflows` command read both with Python's `ast` module and never import or execute the file.
 
 - `workflow_write(action="save", run_id=..., name=..., description=None)` writes an owned run's script to `workflows/<name>.py` through a confined, atomic, no-clobber write.
-  When the script has no module docstring and `description` is given, MindRoom adds one.
+  If the script has no module docstring, MindRoom adds one from the explicit `description` or, when omitted, the run's description.
   Saving the exact same content again succeeds; if the file already exists with different content, it refuses with `workflows/<name>.py already exists with different content. Pick another name or edit the file.`
 - `workflow_write(action="start", name=...)` reads `workflows/<name>.py` through the same confined, no-follow path check as `path=` and snapshots the bytes at start, so later edits do not affect a running attempt.
 - Inside a script, `run(name, args=None)` fetches `workflows/<name>.py` from the workflow gateway, which snapshots the file's bytes and SHA-256 once per attempt.

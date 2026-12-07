@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import sys
 from collections import OrderedDict, UserList
 from dataclasses import replace
@@ -32,6 +33,7 @@ from mindroom.desktop.accessibility import (
     _element_signature,
     _MacAccessibilityBackend,
     _ScreenshotOnlyAccessibilityBackend,
+    desktop_app_scope,
     matches_wait_condition,
     state_fingerprint,
 )
@@ -733,6 +735,50 @@ def test_mac_launches_only_the_exact_allowlisted_bundle_id_in_background(monkeyp
     assert launched.activation_options == []
 
 
+@pytest.mark.parametrize("stop_at", ["bundle-lookup", "open-completion", "readiness-backoff"])
+def test_mac_launch_stops_native_operations_at_live_boundaries(monkeypatch: pytest.MonkeyPatch, stop_at: str) -> None:
+    """Stop prevents a new launch or unhide and bounds readiness after a successful launch."""
+    backend, services, workspace = _fake_mac_backend()
+    _install_fake_appkit(monkeypatch)
+    workspace.applications = []
+    services.window, services.windows = None, []
+    launched = FakeRunningApplication(active=False)
+    launched.hidden = stop_at == "open-completion"
+    stopped = False
+
+    def stop_access() -> None:
+        nonlocal stopped
+        stopped = True
+
+    def open_app(_url: object, _cfg: FakeOpenConfiguration, handler: Callable[[object, object], None]) -> None:
+        workspace.applications.append(launched)
+        if stop_at == "open-completion":
+            stop_access()
+        handler(launched, None)
+
+    workspace.open_hook = open_app
+    monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", lambda _seconds: stop_access())
+    with desktop_app_scope(lambda: "stopped" if stopped else "saved_apps"):
+        if stop_at == "bundle-lookup":
+            lookup = workspace.URLForApplicationWithBundleIdentifier_
+
+            def stop_during_lookup(app_id: str) -> object:
+                stop_access()
+                return lookup(app_id)
+
+            monkeypatch.setattr(workspace, "URLForApplicationWithBundleIdentifier_", stop_during_lookup)
+            with pytest.raises(AccessibilityError, match="Desktop access stopped") as exc:
+                backend.launch_app("com.example.Editor")
+            assert type(exc.value) is AccessibilityError
+        else:
+            backend.launch_app("com.example.Editor")
+
+    assert stopped
+    assert len(workspace.open_calls) == (stop_at != "bundle-lookup")
+    assert launched.unhide_calls == 0
+    assert services.collection_count == (stop_at == "readiness-backoff")
+
+
 def test_mac_launch_rejects_invalid_and_uninstalled_bundle_id_before_request() -> None:
     """Invalid or uninstalled bundle IDs fail definitively before any NSWorkspace launch side effect."""
     backend, _, workspace = _fake_mac_backend()
@@ -818,6 +864,38 @@ def test_mac_chromium_ax_enablement_caches_by_pid_and_launch_date(monkeypatch: p
     backend.get_app_state("com.example.Editor")
     backend.get_app_state("com.example.Editor")
     assert services.app_attribute_calls == [(("app", 99), "AXManualAccessibility", True)]
+
+
+@pytest.mark.parametrize("attribute", ["AXManualAccessibility", "AXEnhancedUserInterface"])
+def test_mac_stop_during_ax_enablement_read_prevents_the_write(
+    monkeypatch: pytest.MonkeyPatch,
+    attribute: str,
+) -> None:
+    """Fence the write after a blocking read of either enablement attribute."""
+    backend, services, workspace = _fake_mac_backend()
+    app_id = workspace.applications[0].bundle_id = "com.google.Chrome"
+    backend._allowed_app_ids = frozenset({app_id})
+    read_attribute = services.AXUIElementCopyAttributeValue
+    stopped = False
+    writes_before_stop = []
+    if attribute == "AXEnhancedUserInterface":
+        services.app_attribute_errors["AXManualAccessibility"] = -25205
+        writes_before_stop.append((("app", 42), "AXManualAccessibility", True))
+
+    def stop_in_enablement_read(reference: object, name: str, unused: object) -> tuple[int, object | None]:
+        nonlocal stopped
+        if name == attribute:
+            stopped = True
+        return read_attribute(reference, name, unused)
+
+    monkeypatch.setattr(services, "AXUIElementCopyAttributeValue", stop_in_enablement_read)
+    with desktop_app_scope(lambda: "stopped" if stopped else "saved_apps"), pytest.raises(AccessibilityError) as exc:
+        backend.get_app_state(app_id)
+
+    assert stopped
+    assert exc.value.refusal is not None
+    assert exc.value.refusal.reason == "desktop_stopped"
+    assert services.app_attribute_calls == writes_before_stop
 
 
 def test_mac_element_scroll_rejects_bounds_outside_allowed_window() -> None:
@@ -1023,8 +1101,9 @@ class NamedRunningApplication(FakeRunningApplication):
         return self.policy
 
 
-def test_all_apps_backend_lists_and_admits_every_running_app_but_mindroom() -> None:
-    """Computer scope reaches any app and the primary screen, never MindRoom's own windows, and ends with the flag."""
+@pytest.mark.asyncio
+async def test_all_apps_backend_lists_and_admits_every_running_app_but_mindroom() -> None:
+    """Computer scope reaches any app and the primary screen, never MindRoom's own windows, and ends with the live grant."""
     backend, _, workspace = _fake_mac_backend()
     workspace.applications = [
         NamedRunningApplication("com.example.Terminal"),
@@ -1035,36 +1114,66 @@ def test_all_apps_backend_lists_and_admits_every_running_app_but_mindroom() -> N
     assert [app.app_id for app in backend.list_apps()] == ["com.example.Editor"]  # Saved apps only.
     with pytest.raises(AccessibilityError, match="allowlist"):
         backend.get_app_state(PRIMARY_SCREEN_APP_ID)
-    backend.all_apps = True
+    live = True
+    with desktop_app_scope(lambda: "computer" if live else "saved_apps"):
+        assert [app.to_result() for app in backend.list_apps()] == [
+            {"id": "com.example.Editor", "name": "com.example.Editor", "running": False},
+            {"id": "com.example.Terminal", "name": "com.example.Terminal", "running": True},
+            {"id": PRIMARY_SCREEN_APP_ID, "name": "Primary Screen", "running": True},
+        ]
+        state = await asyncio.to_thread(backend.get_app_state, PRIMARY_SCREEN_APP_ID)
+        backend._require_allowed("com.example.NotRunning")
+        backend._require_allowed("com.example.BackgroundAgent")
+        with pytest.raises(AccessibilityError, match="allowlist"):
+            backend._require_allowed("chat.mindroom.menubar")
+        live = False
+        with pytest.raises(AccessibilityError, match="allowlist"):
+            await asyncio.to_thread(backend.prepare_capture, PRIMARY_SCREEN_APP_ID, state.state_id)
+        live = True
 
-    assert [app.to_result() for app in backend.list_apps()] == [
-        {"id": "com.example.Editor", "name": "com.example.Editor", "running": False},
-        {"id": "com.example.Terminal", "name": "com.example.Terminal", "running": True},
-        {"id": PRIMARY_SCREEN_APP_ID, "name": "Primary Screen", "running": True},
-    ]
-    state = backend.get_app_state(PRIMARY_SCREEN_APP_ID)
-    backend._require_allowed("com.example.NotRunning")
-    backend._require_allowed("com.example.BackgroundAgent")
     with pytest.raises(AccessibilityError, match="allowlist"):
-        backend._require_allowed("chat.mindroom.menubar")
-    backend.all_apps = False
-
-    with pytest.raises(AccessibilityError, match="allowlist"):
-        backend.prepare_capture(PRIMARY_SCREEN_APP_ID, state.state_id)
+        await asyncio.to_thread(backend.prepare_capture, PRIMARY_SCREEN_APP_ID, state.state_id)
 
 
-def test_screenshot_only_backend_reaches_the_primary_screen_only_while_all_apps_is_set() -> None:
+@pytest.mark.parametrize("stop_at_entry", [True, False], ids=["before-enumeration", "during-enumeration"])
+def test_mac_app_inventory_checks_live_scope_before_reading_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    stop_at_entry: bool,
+) -> None:
+    """Stop bars the inventory from starting or reading app metadata after NSWorkspace returns."""
+    backend, _, workspace = _fake_mac_backend()
+    stopped = stop_at_entry
+    enumerated = False
+
+    def enumerate_apps() -> list[FakeRunningApplication]:
+        nonlocal stopped, enumerated
+        enumerated = stopped = True
+        return workspace.applications
+
+    monkeypatch.setattr(workspace, "runningApplications", enumerate_apps)
+    monkeypatch.setattr(workspace.applications[0], "localizedName", lambda: pytest.fail("Read name after Stop"))
+    with desktop_app_scope(lambda: "stopped" if stopped else "saved_apps"), pytest.raises(AccessibilityError) as exc:
+        backend.list_apps()
+
+    assert exc.value.refusal is not None
+    assert exc.value.refusal.reason == "desktop_stopped"
+    assert enumerated is not stop_at_entry
+
+
+def test_screenshot_only_backend_reaches_the_primary_screen_only_in_computer_scope() -> None:
     """Portable pixel mode gains the primary screen, and no semantic app, from computer scope."""
     backend = _ScreenshotOnlyAccessibilityBackend(frozenset({"com.example.Editor"}), lambda: (1920, 1080))
 
     with pytest.raises(AccessibilityError, match="allowlist"):
         backend.get_app_state(PRIMARY_SCREEN_APP_ID)
-    backend.all_apps = True
-
-    assert [app.app_id for app in backend.list_apps()] == ["com.example.Editor", PRIMARY_SCREEN_APP_ID]
-    assert backend.get_app_state(PRIMARY_SCREEN_APP_ID).app_id == PRIMARY_SCREEN_APP_ID
-    with pytest.raises(AccessibilityError, match="only on macOS"):
-        backend.get_app_state("com.example.Terminal")
+    with desktop_app_scope(lambda: "computer"):
+        assert [app.app_id for app in backend.list_apps()] == ["com.example.Editor", PRIMARY_SCREEN_APP_ID]
+        assert backend.get_app_state(PRIMARY_SCREEN_APP_ID).app_id == PRIMARY_SCREEN_APP_ID
+        with pytest.raises(AccessibilityError, match="only on macOS"):
+            backend.get_app_state("com.example.Terminal")
+    with desktop_app_scope(lambda: "stopped"), pytest.raises(AccessibilityError, match="Desktop access stopped"):
+        backend.list_apps()
 
 
 def test_screenshot_only_backend_requires_explicit_primary_screen_allowlist() -> None:
@@ -1494,6 +1603,29 @@ def test_mac_flatten_skips_empty_string_containers_and_keeps_empty_textfields() 
     assert settable_calls["writable-cell"] == 1
     nested_idx = next(el.index for el in stored.public.elements if el.name == "Nested")
     assert stored.identities[nested_idx].ancestors == ("window-1", "empty-group")
+
+
+def test_mac_stop_during_sparse_tree_walk_prevents_ax_enablement(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stop during the first walk must prevent the write itself, not just the follow-up walk."""
+    backend, services, _ = _fake_mac_backend()
+    services.attributes["window-1"][services.kAXChildrenAttribute] = UserList(["button"])
+    read_attribute = services.AXUIElementCopyAttributeValue
+    stopped = False
+
+    def stop_during_walk(reference: object, attribute: str, unused: object) -> tuple[int, object | None]:
+        nonlocal stopped
+        if reference == "button":
+            stopped = True
+        return read_attribute(reference, attribute, unused)
+
+    monkeypatch.setattr(services, "AXUIElementCopyAttributeValue", stop_during_walk)
+    with desktop_app_scope(lambda: "stopped" if stopped else "saved_apps"), pytest.raises(AccessibilityError) as exc:
+        backend.get_app_state("com.example.Editor")
+
+    assert stopped
+    assert exc.value.refusal is not None
+    assert exc.value.refusal.reason == "desktop_stopped"
+    assert services.app_attribute_calls == []
 
 
 def test_mac_flatten_avoids_duplicate_label_and_action_ipcs() -> None:

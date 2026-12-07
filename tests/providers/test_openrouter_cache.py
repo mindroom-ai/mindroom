@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import json
 from copy import deepcopy
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from mindroom.hooks.enrichment import render_transient_context
-from mindroom.llm.messages import Message, system_text
-from mindroom.llm.provider import ModelRequest, RequestOverrides, ToolSpec, TurnCompleted
+from mindroom.hooks.enrichment import render_transient_context, runtime_enrichment_message
+from mindroom.llm.messages import CONTEXT_GAUGE_KEY, Message, system_text
+from mindroom.llm.provider import ModelRequest, RequestOverrides, ToolSpec, TurnCompleted, complete
+from mindroom.providers.openai.chat import ChatAdapter
 from tests.providers.openai_family_support import golden_provider
 
 if TYPE_CHECKING:
@@ -158,6 +160,55 @@ async def test_a_tool_loop_request_extends_the_previous_boundary(tmp_path: Path)
         {"type": "text", "text": "Look something up.", "cache_control": _ONE_HOUR},
     ]
     assert "cache_control" not in json.dumps(payload["messages"][2])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model_id", "override", "ladder"),
+    [
+        ("anthropic/claude-fable-5.2", None, True),
+        ("openrouter/auto", "~anthropic/claude-sonnet-latest", False),
+        ("anthropic/claude-fable-5.2", "deepseek/deepseek-v4.1-flash-1017", True),
+    ],
+    ids=["claude", "claude-override", "configured-claude-ladder"],
+)
+async def test_openrouter_claude_keeps_a_meter_outside_the_tool_breakpoint(
+    tmp_path: Path,
+    model_id: str,
+    override: str | None,
+    ladder: bool,
+) -> None:
+    """Only the result takes the breakpoint, and toggling caching does not move the meter into the tool result."""
+    extra_kwargs: dict[str, Any] = {"api_key": "test-key"}
+    if override is not None:
+        extra_kwargs["extra_body"] = {"model": override}
+    model_config = {"provider": "openrouter", "id": model_id, "extra_kwargs": extra_kwargs}
+    reply = {"status": 200, "headers": {"content-type": "text/event-stream"}, "sse": _STREAM}
+    built = golden_provider({"input": {"model_config": model_config}, "response_raw": reply}, tmp_path)
+    adapter = built.adapter
+    assert isinstance(adapter, ChatAdapter)
+    meter = runtime_enrichment_message(CONTEXT_GAUGE_KEY, "[meter] ctx ~2k | step 4", event="notice")
+    prefix = [Message(role="system", content=_SHARED), Message(role="user", content="Look something up.")]
+    request = ModelRequest(messages=[*prefix, *_lookup("call_1"), meter])
+    uncached = replace(request, overrides=RequestOverrides(prompt_cache=False))
+
+    for attempt, marked in ((request, ladder), (uncached, False)):
+        await complete(adapter, attempt)
+        payload = json.loads(built.requests[-1].content)
+        assert payload["messages"][-2:] == [
+            {
+                "role": "tool",
+                "tool_call_id": "call_1",
+                "content": [{"type": "text", "text": "Lookup result.", "cache_control": _ONE_HOUR}]
+                if marked
+                else "Lookup result.",
+            },
+            {"role": "user", "content": [{"type": "text", "text": meter.content}] if marked else meter.content},
+        ]
+        assert adapter.takes_system_update(attempt) is marked
+    assert (adapter.context_key(request) != adapter.context_key(uncached)) is ladder
+    for start in (0, 2):
+        assert adapter.request_tokens(request, start=start) == adapter.request_tokens(uncached, start=start)
 
 
 @pytest.mark.asyncio

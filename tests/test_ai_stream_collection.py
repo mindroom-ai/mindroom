@@ -376,14 +376,15 @@ async def test_a_collector_whose_update_fails_closes_the_stream_before_the_failu
     """The stream's producer stops when its collector fails, not whenever the abandoned stream is collected."""
     closed: list[bool] = []
 
-    async def stream() -> AsyncGenerator[object]:
+    async def stream() -> AsyncGenerator[TextDelta]:
         try:
             yield TextDelta("Working.")
             yield TextDelta(" More.")
         finally:
             closed.append(True)
 
-    async def fail() -> None:
+    async def fail(chunk: TextDelta) -> None:
+        assert chunk == TextDelta("Working.")
         msg = "delivery failed"
         raise RuntimeError(msg)
 
@@ -428,12 +429,13 @@ async def test_a_collected_team_pause_keeps_the_document_state_its_resume_restor
         yield StructuredStreamChunk(content="Team document.", tool_trace=[], presentation_state=state)
         raise pause
 
-    with pytest.raises(ResponsePausedForApproval):
+    with pytest.raises(ResponsePausedForApproval) as raised:
         await collect_streamed_response_content(
             stream(),
             presentation=CollectedStreamPresentation(show_tool_calls=True),
         )
 
+    assert raised.value is pause
     assert pause.presentation is not None
     assert (pause.presentation.response_text, pause.presentation.state) == ("Team document.", state)
 

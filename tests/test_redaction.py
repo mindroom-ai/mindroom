@@ -16,12 +16,14 @@ import pytest
 from pydantic import BaseModel, ConfigDict
 
 from mindroom import redaction
+from mindroom.constants import REDACTION_MAX_TEXT_INPUT_CHARS
 from mindroom.egress_broker.env import broker_execution_env
 from mindroom.egress_broker.tokens import TokenSigner, WorkerClaims
 from mindroom.redaction import (
     REDACTED,
     REDACTION_FAILED,
     redact_config_text,
+    redact_document_text,
     redact_log_event,
     redact_sensitive_data,
     redact_sensitive_text,
@@ -383,17 +385,18 @@ def test_redact_sensitive_data_tolerates_malformed_ipv6_url() -> None:
     assert "http://[" in message
 
 
-def test_redact_sensitive_text_fails_closed_when_internal_redaction_raises(
+def test_text_redaction_fails_closed_when_internal_redaction_raises(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A redaction bug must suppress output instead of escaping into application code."""
 
-    def raise_redaction_error(_value: str) -> str:
+    def raise_redaction_error(_value: str, **_kwargs: object) -> str:
         raise RuntimeError
 
     monkeypatch.setattr(redaction, "_redact_secret_assignments", raise_redaction_error)
 
     assert redact_sensitive_text("password=hunter2") == REDACTION_FAILED
+    assert redact_document_text("password=hunter2") == (REDACTION_FAILED, True)
 
 
 def test_redact_log_event_fails_closed_when_structured_redaction_raises(
@@ -719,6 +722,169 @@ def test_redact_sensitive_text_fails_closed_on_oversized_unbounded_input() -> No
     value = "ordinary diagnostic text " * 100_000
 
     assert redact_sensitive_text(value) == REDACTION_FAILED
+
+
+def test_document_redaction_has_a_separate_input_limit() -> None:
+    """Only bounded document callers can scan text beyond the ordinary redaction limit."""
+    value = "A plain line.\n".ljust(REDACTION_MAX_TEXT_INPUT_CHARS + 1, "x")
+    at_text_limit = value[:-1]
+    assert redact_sensitive_text(at_text_limit) == redact_config_text(at_text_limit) == at_text_limit
+    assert redact_sensitive_text(value) == redact_config_text(value) == REDACTION_FAILED
+    assert redact_document_text(value) == (value, False)
+    assert redact_document_text(value, max_input_chars=len(value)) == (value, False)
+    assert redact_document_text(value, max_input_chars=len(value) - 1) == (REDACTION_FAILED, True)
+    assert redact_document_text("", max_input_chars=-1) == (REDACTION_FAILED, True)
+
+
+def test_document_redaction_does_not_confuse_literal_failure_marker_with_an_error() -> None:
+    """The failure flag describes the operation, not the output text."""
+    assert redact_document_text(REDACTION_FAILED) == (REDACTION_FAILED, False)
+
+
+@pytest.mark.parametrize("header", ["|-", ">2+", "|+2 # folded value", "&example !!str >-"])
+def test_document_redaction_withholds_yaml_block_scalars_under_sensitive_keys(header: str) -> None:
+    """Without a reliable document boundary, withhold the scalar and flag missing evidence."""
+    body = "\r\n  example value\r\nother: trailing text\r\n"
+    text = f'  "password": {header}{body}'
+    assert redact_document_text(text) == (f'  "password": {REDACTED}', True)
+    legacy = text if header.startswith("&") else f'  "password": {REDACTED}{body}'
+    assert redact_sensitive_text(text) == redact_config_text(text) == legacy
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        pytest.param("# comment\n  |-\n  synthetic-value\nnext: ok", id="comment"),
+        pytest.param("&a # comment\n  synthetic-value\nnext: ok", id="anchor-comment"),
+        pytest.param("&shared\n  |-\n    synthetic-value\nnext: ok", id="anchored-block"),
+        pytest.param("&a\n  synthetic-value\nnext: ok", id="anchored-plain"),
+        pytest.param("&a   \n  synthetic-value", id="anchor-trailing-spaces"),
+        pytest.param("!str\n  |-\n    synthetic-value\nnext: ok", id="tagged-block"),
+        pytest.param("!str \r\n  |-\r\n    synthetic-value\r\nnext: ok", id="tag-crlf"),
+    ],
+)
+def test_document_redaction_withholds_yaml_values_on_a_later_line(tail: str) -> None:
+    """A comment or node property can precede the sensitive value on a later line."""
+    assert redact_document_text(f"password: {tail}") == (f"password: {REDACTED}", True)
+
+
+@pytest.mark.parametrize(
+    ("prefix", "value"),
+    [("password: ", "!mysecret"), ("password:", "#not-a-comment"), ("password= ", "# not YAML")],
+)
+def test_document_redaction_keeps_the_next_line_after_single_line_values(prefix: str, value: str) -> None:
+    """Ordinary one-line assignments must not trigger multiline withholding."""
+    assert redact_document_text(f"{prefix}{value}\nnext: ok") == (f"{prefix}{REDACTED}\nnext: ok", False)
+
+
+@pytest.mark.parametrize("unit", ["password=&a&", "password: &a:"], ids=["query", "colon"])
+def test_document_redaction_stays_linear_over_many_anchor_like_values(unit: str) -> None:
+    """YAML lookahead must not rescan the same long non-whitespace suffix per assignment."""
+    line = unit * (256_000 // len(unit))
+    with cpu_budget(0.5):
+        redacted = redact_document_text(f"{line} password=example")
+
+    assert redacted == (f"{line} password={REDACTED}", False)
+
+
+@pytest.mark.parametrize(
+    ("before_boundary", "after_boundary", "expected", "incomplete"),
+    [
+        pytest.param(
+            "-----BEGIN PRIVATE KEY-----\n",
+            "synthetic-secret\n-----END PRIVATE KEY-----\nLast rule.\n",
+            f"{REDACTED}\nLast rule.\n",
+            False,
+            id="closed-pem",
+        ),
+        pytest.param(
+            "-----BEGIN PRIVATE KEY-----\n",
+            "synthetic-secret\nLast rule.\n",
+            REDACTED,
+            True,
+            id="unclosed-pem",
+        ),
+        pytest.param(
+            "curl -u \\\n",
+            " admin:synthetic-secret https://example.test\nLast rule.\n",
+            f"curl -u \\\n admin:{REDACTED} https://example.test\nLast rule.\n",
+            False,
+            id="continued-curl",
+        ),
+        pytest.param(
+            'echo "password:" \\\r\n',
+            " synthetic-secret > config\nLast rule.\n",
+            f'echo "password:" \\\r\n {REDACTED} > config\nLast rule.\n',
+            False,
+            id="continued-echo",
+        ),
+        pytest.param(
+            'password="first\\\n',
+            'synthetic-secret"\nLast rule.\n',
+            f'password="{REDACTED}"\nLast rule.\n',
+            False,
+            id="continued-assignment",
+        ),
+        pytest.param(
+            'password="',
+            "synthetic-secret\nLast rule.\n",
+            f'password="{REDACTED}',
+            True,
+            id="unclosed-assignment",
+        ),
+        pytest.param(
+            "password=",
+            "synthetic-secret",
+            f"password={REDACTED}",
+            False,
+            id="single-line-assignment-at-eof",
+        ),
+        pytest.param(
+            "When asked for a password:\n",
+            "\nLast rule.\n",
+            f"When asked for a password:\n\n{REDACTED}",
+            True,
+            id="blank-line-after-heading",
+        ),
+        pytest.param(
+            "Authorization\n\n",
+            "Bearer synthetic-secret\nLast rule.\n",
+            f"Authorization\n\nBearer {REDACTED}\nLast rule.\n",
+            False,
+            id="labeled-bearer",
+        ),
+        pytest.param(
+            "invalid API key provided:\n",
+            "synthetic-secret\nLast rule.\n",
+            f"invalid API key provided:\n{REDACTED}\nLast rule.\n",
+            False,
+            id="labeled-api-key",
+        ),
+        pytest.param(
+            "https://admin:",
+            "x" * REDACTION_MAX_TEXT_INPUT_CHARS + "@example.test\nLast rule.\n",
+            "https://***@example.test\nLast rule.\n",
+            False,
+            id="long-url",
+        ),
+        pytest.param(
+            'ssh testbox "export PASSWORD=',
+            'example"\nLast rule.\n',
+            f'ssh testbox "export PASSWORD={REDACTED}"\nLast rule.\n',
+            False,
+            id="ssh-command",
+        ),
+    ],
+)
+def test_document_redaction_keeps_credential_context_across_the_text_limit(
+    before_boundary: str,
+    after_boundary: str,
+    expected: str,
+    incomplete: bool,
+) -> None:
+    """Scan the whole document without treating 64 KiB as an end-of-input boundary."""
+    prefix = "Earlier rule.\n".ljust(REDACTION_MAX_TEXT_INPUT_CHARS - len(before_boundary) - 1) + "\n"
+    assert redact_document_text(prefix + before_boundary + after_boundary) == (prefix + expected, incomplete)
 
 
 @pytest.mark.parametrize(

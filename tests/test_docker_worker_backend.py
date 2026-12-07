@@ -42,6 +42,7 @@ from mindroom.constants import (
 )
 from mindroom.credentials.manager import CredentialsManager, sync_shared_credentials_to_worker
 from mindroom.orchestration.script_checks import script_check_launch_timeout_seconds
+from mindroom.orchestration.storage_preparation import prepare_runtime_storage
 from mindroom.personal_agents import _append_personal_agent_roster_entry, _write_personal_agent_roster
 from mindroom.private_storage.private_instance_identity_store import ensure_private_instance_identity
 from mindroom.runtime_env_policy import (
@@ -3722,6 +3723,68 @@ def _move_control_record_into_mounted_root(storage_root: Path, worker_key: str, 
     control_metadata_path.parent.parent.rmdir()
 
 
+@pytest.mark.asyncio
+async def test_startup_adopts_docker_records_but_not_local_worker_records(tmp_path: Path) -> None:
+    """Sharing a workers directory does not make local worker metadata a retired Docker record."""
+    paths = test_runtime_paths(tmp_path)
+    root = paths.storage_root
+    docker_key = "v1:default:unscoped:agent_a"
+    local_key = "v1:default:unscoped:agent_b"
+    explicit_non_docker_key = "v1:default:unscoped:agent_c"
+    for key, fields in (
+        (docker_key, {"backend_name": "docker", "container_name": "untrusted"}),
+        (local_key, {"backend_name": "local_sandbox_runner", "endpoint": "https://example.org"}),
+        (explicit_non_docker_key, {"backend_name": "local", "container_name": "untrusted"}),
+    ):
+        mounted = worker_root_path(root, key) / "metadata" / "worker.json"
+        mounted.parent.mkdir(parents=True)
+        mounted.write_text(json.dumps({"worker_key": key, **fields}), encoding="utf-8")
+
+    await prepare_runtime_storage(paths)
+
+    adopted = json.loads(_control_metadata_path(root, docker_key).read_bytes())
+    assert adopted["worker_key"] == docker_key
+    assert adopted["container_name"] != "untrusted"
+    assert not _control_metadata_path(root, local_key).parents[1].exists()
+    assert not _control_metadata_path(root, explicit_non_docker_key).parents[1].exists()
+
+
+@pytest.mark.asyncio
+async def test_startup_skips_corrupt_docker_records_and_adopts_healthy_peers(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Review the whole tree at startup even when mounted or control records cannot be decoded."""
+    paths = test_runtime_paths(tmp_path)
+    root = paths.storage_root
+    healthy_key = "v1:default:unscoped:agent_a"
+    healthy = worker_root_path(root, healthy_key) / "metadata" / "worker.json"
+    healthy.parent.mkdir(parents=True)
+    healthy.write_text(json.dumps({"worker_key": healthy_key, "container_name": "untrusted"}), encoding="utf-8")
+    nested = b'{"worker_key":' + b"[" * 65536 + b"0" + b"]" * 65536 + b"}"
+    bad_records = {
+        worker_root_path(root, "v1:default:unscoped:agent_b") / "metadata" / "worker.json": nested,
+        worker_root_path(root, "v1:default:unscoped:agent_c") / "metadata" / "worker.json": (
+            b'{"worker_key":"\\ud800","container_name":"untrusted"}'
+        ),
+        worker_root_path(root, "v1:default:unscoped:agent_d") / "metadata" / "worker.json": b'{"worker_key":"\xff"}',
+        _control_metadata_path(root, "v1:default:unscoped:agent_e"): nested,
+    }
+    for path, record in bad_records.items():
+        path.parent.mkdir(parents=True)
+        path.write_bytes(record)
+
+    await prepare_runtime_storage(paths)
+
+    assert {path: path.read_bytes() for path in bad_records} == bad_records
+    adopted = json.loads(_control_metadata_path(root, healthy_key).read_bytes())
+    assert adopted["worker_key"] == healthy_key
+    assert adopted["container_name"] != "untrusted"
+    assert adopted["status"] == "idle"
+    assert sum("Skipping unreadable legacy Docker worker record" in msg for msg in caplog.messages) == 3
+    assert sum("Skipping unreadable Docker control record" in msg for msg in caplog.messages) == 1
+
+
 def test_docker_backend_adopts_legacy_mounted_worker_records(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -3818,11 +3881,12 @@ def test_docker_backend_skips_unverifiable_legacy_worker_records(
     _move_control_record_into_mounted_root(tmp_path, _TEST_UNSCOPED_WORKER_KEY, {})
     victim_record = worker_root_path(tmp_path, victim_key) / "metadata" / "worker.json"
     attacker_record = worker_root_path(tmp_path, _TEST_UNSCOPED_WORKER_KEY) / "metadata" / "worker.json"
+    released = victim_record.read_bytes()
     victim_record.unlink()
     if tampering == "foreign_key":
-        attacker_record.write_text(json.dumps({"worker_key": victim_key}), encoding="utf-8")
+        attacker_record.write_bytes(released)
     elif tampering == "symlinked_record":
-        victim_record.write_text(json.dumps({"worker_key": victim_key}), encoding="utf-8")
+        victim_record.write_bytes(released)
         attacker_record.unlink()
         attacker_record.symlink_to(victim_record)
     else:
@@ -4283,6 +4347,35 @@ def test_docker_worker_concurrent_tag_update_converges_each_ensure_on_the_pulled
     backend.ensure_worker(_spec(backend, recovering_key), now=1.0)
     backend.ensure_worker(_spec(backend, stale_reader_key), now=1.0)
     assert len(fake_client.containers.created_containers) == created_count
+
+
+def test_docker_worker_lookup_does_not_wait_for_another_cold_start(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A lookup of a ready worker must not inspect a worker still waiting for readiness."""
+    backend, fake_client, _sync_calls = _backend(monkeypatch, tmp_path)
+    running = backend.ensure_worker(_spec(backend, _TEST_UNSCOPED_WORKER_KEY), now=0.0)
+    starting_spec = _spec(backend, "v1:default:unscoped:research")
+    waiting_for_ready = threading.Event()
+    release_start = threading.Event()
+
+    def wait_for_ready(_container: _FakeContainer, **_kwargs: object) -> None:
+        waiting_for_ready.set()
+        assert release_start.wait(timeout=5.0)
+
+    monkeypatch.setattr(backend, "_wait_for_ready", wait_for_ready)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        start = executor.submit(backend.ensure_worker, starting_spec, now=1.0)
+        try:
+            assert waiting_for_ready.wait(timeout=5.0)
+            fake_client.containers.get_calls.clear()
+            query = executor.submit(backend.get_worker, running.worker_key, now=1.0)
+            assert query.result(timeout=1.0) == running
+            assert fake_client.containers.get_calls == [backend._container_name_for_worker(running.worker_key)]
+        finally:
+            release_start.set()
+        assert start.result(timeout=5.0).status == "ready"
 
 
 def test_docker_backend_cleanup_reaps_abandoned_failed_container(

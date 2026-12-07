@@ -321,7 +321,12 @@ class _CopilotSessions(SessionRegistry[LiveSession]):
     ) -> LiveSession:
         """Start and verify a dedicated process using a new slot or the predecessor's slot."""
         options = _LaunchOptions(provider, storage_root, model, api_key, cli_path, reasoning_effort)
-        live = await self.open(provider, partial(_launch, options, system, tools), replaces=replaces)
+        live = await self.open(
+            provider,
+            partial(_launch, options, system, tools),
+            storage_root=storage_root,
+            replaces=replaces,
+        )
         assert live is not None
         return live
 
@@ -337,7 +342,7 @@ class _CopilotSessions(SessionRegistry[LiveSession]):
     ) -> None:
         """Verify authentication and model access without creating a session or sending a prompt."""
         options = _LaunchOptions(provider, storage_root, model, api_key, cli_path, reasoning_effort)
-        await self.open(provider, partial(_launch, options))
+        await self.open(provider, partial(_launch, options), storage_root=storage_root)
 
 
 SESSIONS = _CopilotSessions("github_copilot", "GitHub Copilot")

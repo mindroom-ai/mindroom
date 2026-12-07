@@ -104,6 +104,9 @@ class WorkerBackend(WorkerBackendDefaults, Protocol):
     def touch_worker(self, worker_key: str, *, now: float | None = None) -> WorkerHandle | None:
         """Update last-used bookkeeping for *worker_key*."""
 
+    def get_worker(self, worker_key: str, *, now: float | None = None) -> WorkerHandle | None:
+        """Read one existing worker without refreshing its last use."""
+
     def list_workers(self, *, include_idle: bool = True, now: float | None = None) -> list[WorkerHandle]:
         """List known workers."""
 

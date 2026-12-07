@@ -302,6 +302,12 @@ class EventJournalStore:
         """Return the owner saved for one room event's purpose, saving none."""
         return await self.backend.read(lambda t: room_claims.saved_owner(t, room_id, event_id, purpose))
 
+    async def command_events_among(self, room_id: str, event_ids: tuple[str, ...]) -> frozenset[str]:
+        """Return claimed command events in this history, regardless of which bot owned them."""
+        if not event_ids:
+            return frozenset()
+        return await self.backend.read(lambda t: room_claims.command_events_among(t, room_id, event_ids))
+
     async def generation(self, *, new_generation: str) -> str:
         """Return this database's identity, minting it the first time it is opened.
 

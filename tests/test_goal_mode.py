@@ -13,7 +13,7 @@ from mindroom.agent_loop.run import run_agent
 from mindroom.ai_runtime import queued_message_signal_context, reply_ended_for_follow_up
 from mindroom.cancellation import request_task_cancel
 from mindroom.constants import OWNER_RUN_METADATA_KEY
-from mindroom.goal_mode import GOAL_CONTINUATION_NOTICE_TEXT
+from mindroom.goal_mode import GOAL_CONTINUATION_NOTICE_TEXT, START_GOAL_TOOL_OFFER
 from mindroom.history.conversation_text import utterances
 from mindroom.history.mid_turn_compaction import _layout
 from mindroom.history.request_messages import build_resume_request
@@ -49,6 +49,41 @@ if TYPE_CHECKING:
 
 _GOAL = "Check the deployment."
 _OWNER = OwnerRun(OwnerRunOption.GOAL, "$goal")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("arguments", [{}, {"goal": "\t\n"}, {"goal": 3}, {"goal": "Check", "extra": 1}, None])
+async def test_proposal_requires_valid_arguments_and_an_exclusive_batch(arguments: dict[str, object] | None) -> None:
+    """Invalid proposals give the model ordinary tool errors rather than suspending for a card."""
+    proposal = START_GOAL_TOOL_OFFER.project()
+    [function] = proposal.functions
+    assert function.definition().parameters == {
+        "type": "object",
+        "properties": {"goal": {"type": "string", "minLength": 1}},
+        "required": ["goal"],
+        "additionalProperties": False,
+    }
+    batch = [tool_call("start_goal", "proposal", **(arguments if arguments is not None else {"goal": "Check"}))]
+    if arguments is None:
+        batch.append(tool_call("echo", "ordinary", text="other call"))
+    model = ScriptedModel([calls(*batch), answer("No goal started.")])
+    _, run = await collect(
+        run_agent(
+            spec(model, proposal, toolkit(echo)),
+            [Message(role="user", content=_GOAL)],
+            ctx=context(),
+            persist=None,
+            request_template=EMPTY_REQUEST,
+            hooks=LoopHooks(),
+        ),
+    )
+    assert run.status is RunStatus.completed
+    assert run.tools is not None
+    first = run.tools[0]
+    assert first.is_error
+    assert not first.is_paused
+    assert not first.stop_after_call
+    assert (first.result or "").startswith("Call start_goal alone" if arguments is None else "Invalid tool arguments")
 
 
 async def _run_goal(

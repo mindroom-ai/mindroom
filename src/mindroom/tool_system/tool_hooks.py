@@ -25,7 +25,6 @@ from mindroom.ai_policy import (
     refresh_active_ai_policy_scope,
     require_tags_allowed,
     restricted_ai_policy_scope,
-    with_ai_policy_scope,
 )
 from mindroom.background_tasks import wait_for_future_until_complete
 from mindroom.config.resolution import authored_tool_entries
@@ -61,8 +60,14 @@ from mindroom.tool_jobs.execution_authority import check_current_execution_autho
 from mindroom.tool_system.call_record import record_call, tool_call_summary, tool_call_summary_only
 from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
 from mindroom.tool_system.declarations import is_ai_service_tool
+from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.progress import tool_progress_through
-from mindroom.tool_system.runtime_context import current_execution_identity, current_plugins, live_runtime_config
+from mindroom.tool_system.runtime_context import (
+    current_execution_identity,
+    current_plugins,
+    custom_event_scope,
+    live_runtime_config,
+)
 from mindroom.tool_system.tool_calls import ToolCallTiming, record_tool_failure, record_tool_success
 from mindroom.tool_system.tool_environment import (
     ToolEnvironment,
@@ -96,6 +101,8 @@ __all__ = [
     "SyncToolCompletionTracker",
     "build_tool_hook_middleware",
     "dispatch_external_tool_hooks",
+    "given_secret_masker",
+    "implicit_tool_read_allowed",
     "mask_given_secret_text",
     "owned_sync_tool_completion",
     "resolve_tool_batch_hooks",
@@ -249,6 +256,14 @@ class _ResolvedToolContext:
         """Read the live runtime config, or fall back to the resolved snapshot when detached."""
         return live_runtime_config() or self.config
 
+    def restriction_denial(self, function: ToolFunction, arguments: Mapping[str, Any]) -> str | None:
+        return check_turn_restrictions(
+            self.turn_restrictions,
+            function=function,
+            arguments=arguments,
+            runtime_context=get_tool_runtime_context(),
+        )
+
     @property
     def agent_name(self) -> str | None:
         return None if self.execution_identity is None else self.execution_identity.agent_name or None
@@ -303,6 +318,15 @@ class _ResolvedToolContext:
     def call_hook_context_kwargs(self, event_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         """Return the fields the before-call and after-call hook contexts of this call share."""
         return {**self.turn_hook_context_kwargs(event_name), "arguments": arguments}
+
+    def custom_event_context_kwargs(self, event_name: str) -> dict[str, Any]:
+        """Return a detached custom event's fields using the tool hooks' snapshot and attribution."""
+        return self.hooks.context_kwargs(
+            event_name,
+            config=self.config,
+            runtime_paths=self.runtime_paths,
+            correlation_id=self.correlation_id,
+        ) | {"room_id": self.room_id, "thread_id": self.thread_id, "sender_id": self.requester_id}
 
     def record_kwargs(self) -> dict[str, Any]:
         return {
@@ -397,6 +421,35 @@ def resolve_tool_batch_hooks(
         runtime_paths=runtime_paths,
         origin=None,
     )
+
+
+def implicit_tool_read_allowed(
+    function: ToolFunction,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    *,
+    detached_registry: HookRegistry | None,
+    live: Config | None,
+    provider_facing: bool = False,
+) -> bool:
+    """Allow a read without a tool call only when no call policy could gate or transform its default result."""
+    fallback = HookBindings() if detached_registry is None else HookBindings(registry=detached_registry)
+    resolved = _resolve_tool_context(
+        None,
+        detached_hooks=lambda: fallback,
+        config=config,
+        runtime_paths=runtime_paths,
+        origin=None,
+    )
+    events = (EVENT_TOOL_BEFORE_CALL, EVENT_TOOL_ENVIRONMENT, EVENT_TOOL_RESULT_TRANSFORM)
+    if provider_facing:
+        events = (*events, EVENT_TOOL_BEFORE_BATCH)
+    if resolved.restriction_denial(function, {}) is not None or any(map(resolved.hooks.registry.has_hooks, events)):
+        return False
+    # Without pinned context hooks, also honor policies added since the tools were assembled.
+    if resolved.hooks is fallback:
+        return not any(map(config_plugins(live or config, runtime_paths).hooks.has_hooks, events))
+    return True
 
 
 async def run_sync_tool_entrypoint(call: Callable[[], _ToolHookResult]) -> _ToolHookResult:
@@ -771,38 +824,22 @@ def _live_tool_ai_policy_scope(config: Config) -> AbstractContextManager[object]
     return _tool_ai_policy_scope(active, identity.agent_name if identity else None)
 
 
-@with_ai_policy_scope(lambda *, config, **_: _live_tool_ai_policy_scope(config))
 async def _execute_bridge(  # noqa: C901, PLR0915
     function: ToolFunction,
     func: Callable[..., Awaitable[_ToolHookResult]],
     args: dict[str, Any],
-    *,
-    detached_hooks: HookBindings,
+    resolved_context: _ResolvedToolContext,
     config: Config,
-    runtime_paths: RuntimePaths,
-    origin: BackgroundScriptToolOrigin | None,
     approval_gate: _ToolApprovalGate | None,
+    timing: _ToolBridgeTiming,
 ) -> _ToolHookResult:
     tool_name, registered_toolkit = function.name, function.registered_toolkit
-    timing = _ToolBridgeTiming(started_at=time.perf_counter())
-    job_checkpoint()
-    resolved_context = _resolve_tool_context(
-        current_execution_identity(),
-        detached_hooks=lambda: detached_hooks,
-        config=config,
-        runtime_paths=runtime_paths,
-        origin=origin,
-    )
+    origin = resolved_context.origin
     admitted_config = resolved_context.current_config
     _require_live_ai_tool_policy(resolved_context, registered_toolkit, config, admitted_config)
 
     def restriction_refusal(arguments: Mapping[str, Any]) -> ToolOutcome | None:
-        denial = check_turn_restrictions(
-            resolved_context.turn_restrictions,
-            function=function,
-            arguments=arguments,
-            runtime_context=get_tool_runtime_context(),
-        )
+        denial = resolved_context.restriction_denial(function, arguments)
         return turn_restrictions_refusal(function, denial) if denial is not None else None
 
     if (refusal := restriction_refusal(args)) is not None:
@@ -1007,9 +1044,17 @@ def _given_secret_masker(given: Mapping[str, str], *, broker_token: str | None =
     return masked_text
 
 
-async def mask_given_secret_text(text: str, identity: ToolExecutionIdentity, runtime_paths: RuntimePaths) -> str:
+async def given_secret_masker(
+    identity: ToolExecutionIdentity | None,
+    runtime_paths: RuntimePaths,
+) -> Callable[[str], str]:
     """Mask issued CLI and broker tokens and exact copies of active conversation secrets."""
-    return _given_secret_masker(await _given_secrets(identity, runtime_paths))(text)
+    return _given_secret_masker(await _given_secrets(identity, runtime_paths))
+
+
+async def mask_given_secret_text(text: str, identity: ToolExecutionIdentity, runtime_paths: RuntimePaths) -> str:
+    """Mask one string using the conversation's current secrets."""
+    return (await given_secret_masker(identity, runtime_paths))(text)
 
 
 def _mask_tool_value(value: ToolValue, mask: Callable[[str], str], *, mask_structured: bool) -> ToolValue:
@@ -1163,33 +1208,34 @@ async def dispatch_external_tool_hooks(
         origin=None,
     )
     hook_registry = resolved.hooks.registry
-    if before:
-        declined = None
-        if hook_registry.has_hooks(EVENT_TOOL_BEFORE_CALL):
-            declined = await _run_before_hooks(
+    with custom_event_scope(resolved.hooks, resolved.custom_event_context_kwargs):
+        if before:
+            declined = None
+            if hook_registry.has_hooks(EVENT_TOOL_BEFORE_CALL):
+                declined = await _run_before_hooks(
+                    resolved_context=resolved,
+                    arguments=deepcopy(arguments),
+                    tool_name=tool_name,
+                )
+            if declined is None and registered_toolkit is not None and hook_registry.has_hooks(EVENT_TOOL_ENVIRONMENT):
+                _, declined = await _collect_environment(
+                    resolved_context=resolved,
+                    arguments=deepcopy(arguments),
+                    tool_name=tool_name,
+                    registered_toolkit=registered_toolkit,
+                    timing=_ToolBridgeTiming(started_at=time.perf_counter()),
+                )
+            return declined
+        if hook_registry.has_hooks(EVENT_TOOL_AFTER_CALL):
+            await _emit_after_call(
                 resolved_context=resolved,
                 arguments=deepcopy(arguments),
                 tool_name=tool_name,
+                result=result,
+                error=error,
+                blocked=blocked,
+                duration_ms=duration_ms,
             )
-        if declined is None and registered_toolkit is not None and hook_registry.has_hooks(EVENT_TOOL_ENVIRONMENT):
-            _, declined = await _collect_environment(
-                resolved_context=resolved,
-                arguments=deepcopy(arguments),
-                tool_name=tool_name,
-                registered_toolkit=registered_toolkit,
-                timing=_ToolBridgeTiming(started_at=time.perf_counter()),
-            )
-        return declined
-    if hook_registry.has_hooks(EVENT_TOOL_AFTER_CALL):
-        await _emit_after_call(
-            resolved_context=resolved,
-            arguments=deepcopy(arguments),
-            tool_name=tool_name,
-            result=result,
-            error=error,
-            blocked=blocked,
-            duration_ms=duration_ms,
-        )
     return None
 
 
@@ -1214,18 +1260,22 @@ def build_tool_hook_middleware(
     """
 
     async def middleware(call: ToolCall, call_next: ToolNext) -> object:
+        function, args = call.function, call.arguments
+
         async def run(**arguments: Any) -> object:  # noqa: ANN401 - the hook chain passes arguments as kwargs
             return await call_next(arguments)
 
-        return await _execute_bridge(
-            call.function,
-            run,
-            call.arguments,
-            detached_hooks=detached_hooks,
-            config=config,
-            runtime_paths=runtime_paths,
-            origin=origin,
-            approval_gate=approval_gate,
-        )
+        with _live_tool_ai_policy_scope(config):
+            timing = _ToolBridgeTiming(started_at=time.perf_counter())
+            job_checkpoint()
+            resolved = _resolve_tool_context(
+                current_execution_identity(),
+                detached_hooks=lambda: detached_hooks,
+                config=config,
+                runtime_paths=runtime_paths,
+                origin=origin,
+            )
+            with custom_event_scope(resolved.hooks, resolved.custom_event_context_kwargs):
+                return await _execute_bridge(function, run, args, resolved, config, approval_gate, timing)
 
     return middleware

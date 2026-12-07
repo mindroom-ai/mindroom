@@ -35,7 +35,7 @@ from mindroom.memory.functions import MemoryPromptParts
 from mindroom.post_response_effects import PostResponseEffectsDeps, ResponseOutcome, apply_post_response_effects
 from mindroom.providers import registry as provider_registry
 from mindroom.providers.identity import model_identity
-from mindroom.teams.envelope import PreparedTeamExecution
+from mindroom.teams.envelope import _PreparedTeamExecution
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, agent_workspace_root_path
 from mindroom.turn_model import TeamTurnModelSelection
@@ -463,14 +463,14 @@ def test_openai_compat_agent_completion_budgets_mapped_requesters(
 
 
 def _memberless_team(leader: ScriptedModel | None = None) -> BuiltTeam:
-    """Return what ``_build_team`` builds for a team whose leader answers on its own: no members materialized."""
+    """Return what ``_build_detached_team`` builds for a team whose leader answers on its own: no members materialized."""
     model = leader or ScriptedModel([answer("Team answer")])
     return built_team(team_spec("super-team", "Super Team", model, "You lead the team.", ()))
 
 
-def _prepared_team_turn() -> PreparedTeamExecution:
+def _prepared_team_turn() -> _PreparedTeamExecution:
     """Return a prepared team turn of one prompt, with no history to replay."""
-    return PreparedTeamExecution(
+    return _PreparedTeamExecution(
         turn=TurnMessages(prompt=Message(role="user", content="Build it"), context=()),
         history=(),
         summary=None,
@@ -484,9 +484,9 @@ def _prepared_team_turn() -> PreparedTeamExecution:
 def test_openai_compat_team_completion_budgets_priced_models(tmp_path: Path, stream: bool) -> None:
     with (
         _openai_client(tmp_path, _openai_config(), authenticated=True) as client,
-        patch("mindroom.api.openai_compat._build_team", return_value=_memberless_team()) as build,
+        patch("mindroom.teams.envelope._build_detached_team", return_value=_memberless_team()) as build,
         patch(
-            "mindroom.api.openai_compat._prepare_openai_team_execution",
+            "mindroom.teams.envelope._prepare_materialized_team_execution",
             new=AsyncMock(return_value=_prepared_team_turn()),
         ) as prepare,
     ):
@@ -499,7 +499,7 @@ def test_openai_compat_team_completion_budgets_priced_models(tmp_path: Path, str
     assert reply.status_code == 200
     expected = TeamTurnModelSelection(team_model_name="luna", member_model_names={"general": "luna", "code": "local"})
     assert build.call_args.kwargs["models"] == expected
-    assert prepare.await_args.kwargs["team_model_name"] == "luna"
+    assert prepare.await_args.kwargs["runtime_model"].model_name == "luna"
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -518,9 +518,9 @@ def test_openai_compat_completion_adds_its_cost_for_its_requester(
         _openai_client(tmp_path, config, authenticated=True) as client,
         patch.object(monitor, "response_finished") as response_finished,
         patch("mindroom.ai.build_memory_prompt_parts", new=AsyncMock(return_value=MemoryPromptParts())),
-        patch("mindroom.api.openai_compat._build_team", return_value=_memberless_team(luna)),
+        patch("mindroom.teams.envelope._build_detached_team", return_value=_memberless_team(luna)),
         patch(
-            "mindroom.api.openai_compat._prepare_openai_team_execution",
+            "mindroom.teams.envelope._prepare_materialized_team_execution",
             new=AsyncMock(return_value=_prepared_team_turn()),
         ),
     ):

@@ -19,6 +19,7 @@ from mindroom.llm.prompt_cache import prompt_activity_window
 from mindroom.llm.provider import ModelRequest, answering_identity
 from mindroom.llm.request_identity import is_v2_stamp, message_digest
 from mindroom.native_compaction import checkpoint_items
+from mindroom.providers.names import is_unpinned_openrouter_route
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -335,12 +336,7 @@ def pin_warm_dispatch(
             raise WarmCacheUnavailableError(reason)
         # OpenRouter can select a different model independently of MindRoom's fallback chain.
         model_id = model.identity.id
-        if (
-            body.get("model", model_id) != model_id
-            or model_id.startswith("openrouter/")
-            or "@preset/" in model_id
-            or any(key in body for key in ("models", "fallbacks", "route", "preset"))
-        ):
+        if body.get("model", model_id) != model_id or is_unpinned_openrouter_route(model_id, body):
             reason = "model_not_pinned"
             raise WarmCacheUnavailableError(reason)
         await request.on_send(body)

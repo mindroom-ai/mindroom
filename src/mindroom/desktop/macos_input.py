@@ -189,8 +189,10 @@ def _post_pid_mouse(
     _deliver_pid_event(api, target.pid, event, attach_auth_message=False)
 
 
-def _activate_window(pid: int, window_id: int | None) -> None:
+def _activate_window(pid: int, window_id: int | None, *, before_focus: Callable[[], None] | None = None) -> None:
     if window_id is not None:
+        if before_focus is not None:
+            before_focus()
         macos_skylight.activate_without_raise(pid, window_id)
         time.sleep(0.05)
 
@@ -225,6 +227,7 @@ def _post_pid_key(
     modifiers: Sequence[str] = (),
     focus_window: bool = False,
     unicode_chunk: str | None = None,
+    before_focus: Callable[[], None] | None = None,
     before_deliver: Callable[[], None] | None = None,
 ) -> None:
     api = _quartz()
@@ -260,7 +263,7 @@ def _post_pid_key(
             _stamp_window_fields(api, event, pid, window_id)
         events.append(event)
     if focus_window:
-        _activate_window(pid, window_id)
+        _activate_window(pid, window_id, before_focus=before_focus)
     if before_deliver is not None:
         before_deliver()
     _deliver_pid_event(api, pid, events[0], attach_auth_message=True)
@@ -506,6 +509,7 @@ def type_text_background(
     text: str,
     *,
     before_chunk: Callable[[], None],
+    before_focus: Callable[[], None],
 ) -> None:
     """Post bounded UTF-16 Unicode chunks directly to one background PID on keycode 0."""
     for index, chunk in enumerate(chunk_utf16(text)):
@@ -515,6 +519,7 @@ def type_text_background(
             window_id=window_id,
             unicode_chunk=chunk,
             focus_window=index == 0,
+            before_focus=before_focus,
             before_deliver=before_chunk,
         )
 

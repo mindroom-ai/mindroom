@@ -34,7 +34,7 @@ from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_sources import ResponseSources
 from mindroom.response_turn import CompletedApprovalRun, PausedAttempt
 from mindroom.tool_system.context_scope import get_tool_runtime_context
-from mindroom.tool_system.runtime_context import emit_custom_event, tool_runtime_context
+from mindroom.tool_system.runtime_context import custom_event_scope, emit_custom_event, tool_runtime_context
 from tests.bot_helpers import _noop_typing_indicator
 from tests.conftest import (
     delivered_matrix_side_effect,
@@ -277,7 +277,7 @@ async def test_a_custom_event_from_tool_code_carries_the_turn_ids_of_its_call(tm
         parent_turn_id="turn-parent",
     )
 
-    with tool_runtime_context(context):
+    with tool_runtime_context(context), custom_event_scope():
         await emit_custom_event("turn-ids", "demo:turn_probe", {})
 
     assert seen == [("demo:turn_probe", "turn-child", "turn-parent")]

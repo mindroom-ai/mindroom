@@ -26,6 +26,7 @@ from mindroom.turn_restrictions import TurnRestrictions
 from mindroom.workflow_runs.limits import WorkflowLimits, ceiling, validate_max_cost_usd
 from mindroom.workflow_runs.models import WorkflowRun, new_workflow_run_id
 from mindroom.workflow_runs.nodes import resolve_source
+from mindroom.workflow_runs.saved import source_description
 from mindroom.workflow_runs.store import WorkflowRunStoreError
 
 if TYPE_CHECKING:
@@ -143,6 +144,8 @@ async def reserve_workflow(
     require_workflow_placement(context.config, context.runtime_paths)
     raw = await resolve_source(engine, context, arguments) if source is None else source
     text = preflight_source(raw)
+    raw_desc = arguments.get("description")
+    description = (str(raw_desc).strip() if raw_desc is not None else "") or source_description(text)
     hours = limits.max_runtime_hours
     parent = engine.store.get_run(outer[0]) if outer else None
     restrictions = TurnRestrictions.combine((context.turn_restrictions, parent.turn_restrictions if parent else None))
@@ -156,8 +159,9 @@ async def reserve_workflow(
         # The tools a narrowed agent was left with are the run's, whatever its agent has, and a run inside a
         # run has no more than that run.
         persona=ceiling(context, parent.persona if parent else None),
-        # Kept whole: a frame that shows it shortens it.
+        # Kept whole: a frame that shows them shortens them.
         title=str(title) if title else None,
+        description=description,
         source=text,
         source_digest=hashlib.sha256(text.encode()).hexdigest(),
         args=arguments.get("args"),

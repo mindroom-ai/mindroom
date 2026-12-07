@@ -50,6 +50,10 @@ if TYPE_CHECKING:
 type ResumeEvents = Callable[[RunEvent], None]
 
 
+class _PrepareWire(Protocol):
+    async def __call__(self, spec: AgentSpec, hooks: LoopHooks, *, run: RunContext) -> tuple[AgentSpec, LoopHooks]: ...
+
+
 @dataclass(frozen=True, slots=True)
 class ResumeDecisions:
     """What one resume answers: the approved calls, the denied calls with the reasons given, and the external results.
@@ -138,6 +142,7 @@ def resume_from_session(
     model_name: str,
     compaction_requests: dict[HistoryScope, str | None] | None = None,
     tool_output_reader: ToolOutputReader | None = None,
+    prepare_wire: _PrepareWire | None = None,
 ) -> AsyncIterator[RunEvent]:
     """Resume ``paused`` where ``storage`` stores it with ``decisions``: the history ``plan`` replays, then the request.
 
@@ -164,21 +169,36 @@ def resume_from_session(
         replay_plan=plan,
         history_settings=settings,
     )
-    return resume_agent(
-        spec,
-        paused,
-        request,
-        approved=decisions.approved,
-        denied=decisions.denied,
-        # An agent's run waits only for calls of its own; a result naming a member answers none of them.
-        external_results={
-            call_id: result for (member, call_id), result in decisions.external_results.items() if member is None
-        },
-        context=context,
-        hooks=hooks,
-        persist=persist,
-        request_template=template,
-    )
+
+    def start(wire: AgentSpec, loop_hooks: LoopHooks, run: RunContext) -> AsyncIterator[RunEvent]:
+        return resume_agent(
+            wire,
+            paused,
+            request,
+            approved=decisions.approved,
+            denied=decisions.denied,
+            # An agent's run waits only for calls of its own; a result naming a member answers none of them.
+            external_results={
+                call_id: result for (member, call_id), result in decisions.external_results.items() if member is None
+            },
+            context=lambda _run_id: run,
+            hooks=loop_hooks,
+            persist=persist,
+            request_template=template,
+        )
+
+    run = context(paused.run_id)
+    if prepare_wire is None:
+        return start(spec, hooks, run)
+
+    async def bound(prepare: _PrepareWire) -> AsyncIterator[RunEvent]:
+        wire, loop_hooks = await prepare(spec, hooks, run=run)
+        events = start(wire, loop_hooks, run)
+        async with closing_async_stream(events):
+            async for event in events:
+                yield event
+
+    return bound(prepare_wire)
 
 
 def with_resumed_turn_log_context[EventT](
@@ -252,7 +272,8 @@ class ResumeRunner:
     """Whether the resumed run owns its reply, as a top-level approval's does; a delegated child's does not."""
     continue_after_text: tuple[ContinueAfterTextHook, ...] = ()
     checkpoints: bool = False
-    """Whether the resume saves checkpoints: a paused reply's approval settles from the paused row, so its does not."""
+    """Whether to checkpoint work before another request, including a goal's completion receipt."""
+    prepare_wire: _PrepareWire | None = None
     on_usage_updated: Callable[[AnyRunRecord, Sequence[Message]], None] | None = None
     """Receives the live record and messages as the resumed run's usage, model, or tool calls advance."""
     on_login_fallback: Callable[[ModelSelected], None] | None = None
@@ -334,6 +355,7 @@ class ResumeRunner:
             model_name=self.model_name,
             compaction_requests=self._compaction_requests,
             tool_output_reader=self._tool_output_reader,
+            prepare_wire=self.prepare_wire,
         )
         return with_resumed_turn_log_context(events)
 

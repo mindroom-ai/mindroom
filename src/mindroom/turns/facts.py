@@ -22,6 +22,7 @@ from mindroom.turn_restrictions import TurnRestrictions
 
 if TYPE_CHECKING:
     from mindroom.commands.parsing import Command
+    from mindroom.tool_system.plugins import ConfigPlugins
 
 __all__ = ["IngressFacts", "RunIdentity", "command_for", "is_voice_echo", "source_disposition_for"]
 
@@ -75,9 +76,14 @@ class IngressFacts:
     aimed_at_owner: bool = False
     # Whether contact admission refused the event; only an active contact's agents can take turns in its room.
     contact_refused: bool = False
+    # The contact room assigned its local owner as requester, not an authenticated managed reply delegating to them.
+    contact_owner_substituted: bool = False
     physical_sender_is_human: bool = False
     restrictions: TurnRestrictions = field(default_factory=TurnRestrictions)
     silent: bool = False
+    # Keep the command resolver and its handlers on the same generation through async dispatch.
+    command_plugins: ConfigPlugins | None = field(default=None, compare=False, repr=False)
+    recovering_command: bool = False
 
     @property
     def routed_event_id(self) -> str | None:
@@ -91,7 +97,7 @@ class IngressFacts:
 
     @property
     def run_requester_id(self) -> str:
-        """Return who the turn runs as: the acting requester when an entity wrote it for one, else the lane requester."""
+        """Return who the turn runs as, including a delegate's requester or the contact room's owner."""
         return self.acting_requester_id or self.lane_requester_id
 
     @property
@@ -198,7 +204,13 @@ def command_for(facts: IngressFacts, command_text: str, source_count: int = 1) -
     """
     if source_count != 1 or facts.source_kind != MESSAGE_SOURCE_KIND or facts.aimed_at_owner:
         return None
-    return command_parser.parse(command_text, facts.mention_names)
+    resolver = facts.command_plugins.commands.canonical_plugin_name if facts.command_plugins is not None else None
+    return command_parser.parse(
+        command_text,
+        facts.mention_names,
+        # The journal has a command claim even if reload removed the spelling. Never route it to a model on replay.
+        resolve_plugin_name=(lambda token: token.lower()) if facts.recovering_command else resolver,
+    )
 
 
 def _recognize_source_disposition(text: str) -> SourceDisposition | None:

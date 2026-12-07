@@ -458,6 +458,7 @@ class CredentialsManager:
             declared: Credentials the environment declares, read for a service with no saved document.
 
         """
+        self.unreadable_env_copy_count = 0
         self.base_path = Path(base_path)
         self.shared_base_path = self.base_path if shared_base_path is None else Path(shared_base_path)
         self.current_worker_key = current_worker_key
@@ -850,7 +851,7 @@ def get_runtime_credentials_manager(runtime_paths: RuntimePaths) -> CredentialsM
                 declared=declared,
             )
             if key.declaring_env_digest is not None:
-                remove_environment_copies(manager, declared_services=declared)
+                manager.unreadable_env_copy_count = remove_environment_copies(manager, declared_services=declared)
             _credentials_managers[key] = manager
         return manager
 

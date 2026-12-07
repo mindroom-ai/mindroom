@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import shutil
 import sqlite3
 from contextlib import contextmanager, suppress
@@ -54,6 +55,7 @@ __all__ = [
     "matches_detached_owner",
     "owned_run",
     "redact_json_text",
+    "sum_usage",
 ]
 
 _BUSY_TIMEOUT_SECONDS = 10
@@ -92,11 +94,12 @@ type UsageTotals = dict[str, float | bool]
 
 @dataclass(frozen=True, slots=True)
 class UsageSummary:
-    """One read of a run's usage ledger: run totals, one attempt's cost, per-node sums, and priced own-turn costs."""
+    """One read of a run's usage ledger, including sums by node and generation."""
 
     totals: UsageTotals
     attempt_cost_usd: float
     by_node: dict[str, UsageTotals]
+    by_generation: dict[tuple[str, int], UsageTotals]
     turn_costs: list[float]
 
 
@@ -537,7 +540,7 @@ class WorkflowRunStore:
         attempt: int | None = None,
         current_generations: Mapping[str, int] | None = None,
     ) -> UsageSummary:
-        """Read *run_id*'s usage ledger once: totals, optional *attempt* cost, per-node sums, and priced own turns."""
+        """Read *run_id*'s ledger once; *current_generations* scopes only the per-node sums."""
         with self.read_connection() as connection:
             rows = connection.execute(
                 "SELECT key, generation, turn, attempt, usage_json FROM workflow_usage WHERE run_id = ?",
@@ -546,6 +549,7 @@ class WorkflowRunStore:
         all_entries: list[dict[str, Any]] = []
         attempt_entries: list[dict[str, Any]] = []
         by_key: dict[str, list[dict[str, Any]]] = {}
+        by_generation: dict[tuple[str, int], list[dict[str, Any]]] = {}
         turn_costs: list[float] = []
         for row in rows:
             used = json.loads(row["usage_json"])
@@ -554,14 +558,16 @@ class WorkflowRunStore:
                 attempt_entries.append(used)
             if current_generations is None or current_generations.get(row["key"]) == row["generation"]:
                 by_key.setdefault(row["key"], []).append(used)
+            by_generation.setdefault((row["key"], row["generation"]), []).append(used)
             if "sub:" not in str(row["turn"]) and (cost := used.get("cost_usd")) is not None:
                 turn_costs.append(cost)
-        totals = _totals(all_entries)
-        attempt_cost = float(totals["cost_usd"]) if attempt is None else float(_totals(attempt_entries)["cost_usd"])
+        totals = sum_usage(all_entries)
+        attempt_cost = float(totals["cost_usd"]) if attempt is None else float(sum_usage(attempt_entries)["cost_usd"])
         return UsageSummary(
             totals=totals,
             attempt_cost_usd=attempt_cost,
-            by_node={key: _totals(entries) for key, entries in by_key.items()},
+            by_node={key: sum_usage(entries) for key, entries in by_key.items()},
+            by_generation={key: sum_usage(entries) for key, entries in by_generation.items()},
             turn_costs=turn_costs,
         )
 
@@ -595,6 +601,12 @@ class WorkflowRunStore:
                 "SELECT run_id, attempt, ?, ? FROM workflow_runs WHERE run_id = ?",
                 (utc_timestamp(), text, run_id),
             )
+
+    def set_status(self, run_id: str, epoch: int, text: str | None) -> None:
+        """Replace the live progress text for the holder of *epoch*."""
+        with self.write_transaction(run_id) as connection:
+            _fenced(connection, run_id, epoch)
+            connection.execute("UPDATE workflow_runs SET status_text = ? WHERE run_id = ?", (text, run_id))
 
     def log(self, run_id: str, limit: int = 50, *, attempt: int | None = None) -> list[str]:
         """Return the newest *limit* lines of a run's log, oldest first; optional *attempt* narrows to one attempt."""
@@ -981,22 +993,23 @@ def _reservation_digest(run: WorkflowRun) -> str:
     )
 
 
-def _totals(entries: Iterable[dict[str, Any]]) -> UsageTotals:
+def sum_usage(entries: Iterable[dict[str, Any]]) -> UsageTotals:
     """Sum usage entries; an entry without a price makes the cost a lower bound."""
     totals: UsageTotals = {
         "input_tokens": 0,
         "output_tokens": 0,
         "tool_calls": 0,
-        "cost_usd": 0.0,
     }
+    costs: list[float] = []
     cost_unknown = False
     for entry in entries:
         for name in ("input_tokens", "output_tokens", "tool_calls"):
             totals[name] += entry.get(name) or 0
         if (cost := entry.get("cost_usd")) is not None:
-            totals["cost_usd"] += cost
+            costs.append(cost)
         cost_unknown |= cost is None or entry.get("cost_unknown") is True
     totals["cost_unknown"] = cost_unknown
+    totals["cost_usd"] = math.fsum(costs)
     return totals
 
 
@@ -1018,7 +1031,7 @@ _SCHEMA_STATEMENTS = (
         parent_run_id TEXT, parent_node_key TEXT, depth INTEGER NOT NULL,
         epoch INTEGER NOT NULL, owner TEXT, claims_json TEXT NOT NULL,
         agent_name TEXT NOT NULL, owner_user_id TEXT NOT NULL, room_id TEXT NOT NULL, thread_root_event_id TEXT,
-        execution_identity_json TEXT NOT NULL, persona_json TEXT NOT NULL, title TEXT,
+        execution_identity_json TEXT NOT NULL, persona_json TEXT NOT NULL, title TEXT, description TEXT, status_text TEXT,
         source TEXT NOT NULL, source_digest TEXT NOT NULL, previous_source_digest TEXT, args_json TEXT NOT NULL,
         max_concurrent INTEGER NOT NULL, max_cost_usd REAL, large INTEGER NOT NULL, resource_profile TEXT,
         runtime_seconds_left REAL, state TEXT NOT NULL, attempt INTEGER NOT NULL, idle_resumes INTEGER NOT NULL,
@@ -1102,6 +1115,7 @@ _SCHEMA_STATEMENTS = (
         run_id TEXT NOT NULL REFERENCES workflow_runs(run_id) ON DELETE CASCADE,
         key TEXT NOT NULL,
         value_json TEXT NOT NULL,
+        version INTEGER NOT NULL DEFAULT 1,
         PRIMARY KEY (run_id, key)
     )
     """,
@@ -1219,11 +1233,37 @@ def _add_run_turn_restrictions(connection: sqlite3.Connection) -> None:
         connection.execute("ALTER TABLE workflow_runs ADD COLUMN turn_restrictions_json TEXT")
 
 
+# LEGACY_COMPAT: Workflow schema v4 and earlier before run descriptions and live progress text.
+# Legacy format: No description or status_text columns.
+# Last legacy release: v2026.12.222; unreleased schema v5 writes both columns.
+# Handling: Add nullable columns in place, leaving existing runs without a description or live progress text.
+# Coverage: tests/test_workflow_run_store.py::test_v4_migration_adds_run_description_and_status.
+def _add_run_description_and_status(connection: sqlite3.Connection) -> None:
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(workflow_runs)")}
+    if "description" not in columns:
+        connection.execute("ALTER TABLE workflow_runs ADD COLUMN description TEXT")
+    if "status_text" not in columns:
+        connection.execute("ALTER TABLE workflow_runs ADD COLUMN status_text TEXT")
+
+
+# LEGACY_COMPAT: Workflow schema v5 and earlier stored unversioned shared state.
+# Legacy format: workflow_state has no version column; recorded peer results have no version.
+# Last legacy release: v2026.12.223; unreleased schema v6 versions shared state.
+# Handling: Start existing keys at version 1 without changing values or inventing versions for historical results.
+# Coverage: tests/test_workflow_run_store.py::test_migration_adds_state_versions_without_changing_recorded_results.
+def _add_state_version(connection: sqlite3.Connection) -> None:
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(workflow_state)")}
+    if "version" not in columns:
+        connection.execute("ALTER TABLE workflow_state ADD COLUMN version INTEGER NOT NULL DEFAULT 1")
+
+
 # Each entry upgrades the database by one schema version; the stored version is how many have run.
 _MIGRATIONS: tuple[Callable[[sqlite3.Connection], None] | None, ...] = (
     _create_schema,
     _add_log_attempt,
     None,  # v3 added hook_source; v4 can read it when already present but no longer creates it.
     _add_run_turn_restrictions,
+    _add_run_description_and_status,
+    _add_state_version,
 )
 SCHEMA_VERSION = len(_MIGRATIONS)

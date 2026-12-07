@@ -1,4 +1,4 @@
-"""Capability-authenticated routes a workflow attempt's script calls: its run, its nodes, its log and its report."""
+"""Capability-authenticated routes for a workflow attempt: its run, its nodes, progress and report."""
 
 from __future__ import annotations
 
@@ -37,6 +37,7 @@ __all__ = [
     "router",
     "run_info",
     "saved_source",
+    "set_status",
     "submit_node",
 ]
 
@@ -59,6 +60,10 @@ class _NodeBody(_WireModel):
 
 class _LogBody(_WireModel):
     text: str
+
+
+class _StatusBody(_WireModel):
+    text: str | None = None
 
 
 class _FinishBody(_WireModel):
@@ -202,6 +207,18 @@ async def append_log(request: Request, authenticated: _Attempt) -> Response:
         return body
     with _refusals():
         await nodes.append_log(engine, attempt, body.text)
+    return JSONResponse({})
+
+
+@router.post("/status")
+async def set_status(request: Request, authenticated: _Attempt) -> Response:
+    """Replace or clear the run's live progress text."""
+    engine, attempt = authenticated
+    body = await _read(request, _StatusBody, _MAX_REQUEST_BYTES)
+    if isinstance(body, Response):
+        return body
+    with _refusals():
+        await nodes.set_status(engine, attempt, body.text)
     return JSONResponse({})
 
 

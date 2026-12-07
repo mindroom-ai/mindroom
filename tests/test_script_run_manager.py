@@ -212,7 +212,7 @@ class _WorkerBackend:
     handles: dict[str, WorkerHandle] = field(default_factory=dict)
     specs: list[WorkerSpec] = field(default_factory=list)
     saw_starting: bool = False
-    list_worker_thread_ids: list[int] = field(default_factory=list)
+    get_worker_thread_ids: list[int] = field(default_factory=list)
     retired_worker_keys: list[str] = field(default_factory=list)
     retire_failures: list[BaseException] = field(default_factory=list)
 
@@ -245,8 +245,12 @@ class _WorkerBackend:
 
     def list_workers(self, *, include_idle: bool = True, now: float | None = None) -> list[WorkerHandle]:
         del include_idle, now
-        self.list_worker_thread_ids.append(threading.get_ident())
         return list(self.handles.values())
+
+    def get_worker(self, worker_key: str, *, now: float | None = None) -> WorkerHandle | None:
+        del now
+        self.get_worker_thread_ids.append(threading.get_ident())
+        return self.handles.get(worker_key)
 
     def touch_worker(self, worker_key: str, *, now: float | None = None) -> WorkerHandle | None:
         del now
@@ -789,19 +793,34 @@ async def test_local_launch_puts_mindroom_agent_first_on_the_script_path(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An unsafe-local script finds the `mindroom-agent` installed beside MindRoom's interpreter."""
+    """An unsafe-local script finds `mindroom-agent` without inheriting the service virtualenv."""
+    service_venv = tmp_path / "service-venv"
+    service_bin = service_venv / "bin"
+    service_bin.mkdir(parents=True)
+    monkeypatch.setattr(sys, "prefix", str(service_venv))
+    monkeypatch.setattr(sys, "base_prefix", str(tmp_path / "base-python"))
+    monkeypatch.setattr(sys, "executable", str(service_bin / "python"))
+    monkeypatch.setenv("VIRTUAL_ENV", str(service_venv))
+    monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", str(service_venv))
+    monkeypatch.setenv("UV_ACTIVE", "1")
+    monkeypatch.setenv("PATH", os.pathsep.join((str(service_bin), os.defpath)))
     manager, _backend, _client = _manager(tmp_path, mode="local")
-    launched_paths: list[str] = []
+    launched_envs: list[dict[str, str]] = []
 
     async def launch_local(*args: object, **kwargs: object) -> ShellRunResult:
-        launched_paths.append(cast("dict[str, str]", kwargs["env"])["PATH"])
+        launched_envs.append(cast("dict[str, str]", kwargs["env"]))
         return await _started(*args, **kwargs)
 
     _fake_local_supervisor(monkeypatch, launch=launch_local)
+    context = _context(tmp_path, mode="local")
 
-    await manager.run(_context(tmp_path, mode="local"), source="print('ok')\n")
+    await manager.run(context, source="print('ok')\n")
 
-    assert [path.split(os.pathsep)[0] for path in launched_paths] == [str(Path(sys.executable).parent)]
+    (env,) = launched_envs
+    assert {name: env[name] for name in ("VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT", "UV_ACTIVE") if name in env} == {}
+    launcher_bin = context.runtime_paths.storage_root / "agent_cli_bin"
+    assert env["PATH"] == os.pathsep.join((str(launcher_bin), os.defpath))
+    assert os.access(launcher_bin / "mindroom-agent", os.X_OK)
 
 
 @pytest.mark.asyncio
@@ -2212,8 +2231,8 @@ async def test_worker_lookup_is_offloaded_from_event_loop(tmp_path: Path) -> Non
 
     await manager.status(context, run_id=run.run_id)
 
-    assert backend.list_worker_thread_ids
-    assert all(thread_id != event_loop_thread for thread_id in backend.list_worker_thread_ids)
+    assert backend.get_worker_thread_ids
+    assert all(thread_id != event_loop_thread for thread_id in backend.get_worker_thread_ids)
 
 
 def test_worker_workspace_symlink_cannot_escape_primary_storage(tmp_path: Path) -> None:

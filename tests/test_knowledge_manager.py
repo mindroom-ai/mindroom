@@ -7,6 +7,7 @@ import base64
 import contextvars
 import fcntl
 import gc
+import hashlib
 import json
 import os
 import signal
@@ -58,6 +59,7 @@ from mindroom.config.agent import AgentConfig, AgentPrivateConfig, AgentPrivateK
 from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.knowledge import KnowledgeBaseConfig, KnowledgeGitConfig
 from mindroom.config.main import Config
+from mindroom.config.memory import MemoryConfig, MemorySearchConfig
 from mindroom.config.resolution import memory_search
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import (
@@ -116,7 +118,7 @@ from mindroom.knowledge.index_metadata import (
 )
 from mindroom.knowledge.index_reader import PublishedIndexReader
 from mindroom.knowledge.indexing_config import IndexingSettings, indexing_settings_key, knowledge_git_dir
-from mindroom.knowledge.legacy_chroma_storage import chroma_era_shared_base_ids
+from mindroom.knowledge.legacy_chroma_storage import chroma_era_refreshes
 from mindroom.knowledge.manager import KnowledgeManager
 from mindroom.knowledge.readers import ensure_reader_available
 from mindroom.knowledge.redaction import credential_free_url_identity, redact_credentials_in_text
@@ -146,16 +148,20 @@ from mindroom.knowledge.status import (
     knowledge_base_refreshing,
     reconcile_knowledge_mode_transition_states,
 )
-from mindroom.knowledge.utils import KnowledgeAvailabilityDetail, resolve_agent_knowledge_access
+from mindroom.knowledge.utils import KnowledgeAvailabilityDetail, _resolve_agent_knowledge_access
 from mindroom.knowledge.vector_store import KnowledgeCollection, _KnowledgeIndexTooLargeError, list_collection_names
 from mindroom.knowledge.watch import KnowledgeSourceWatcher, _shared_poll_targets
 from mindroom.logging_config import subprocess_logging_env
 from mindroom.memory_scope_ids import agent_scope_user_id
 from mindroom.orchestrator import _MultiAgentOrchestrator
-from mindroom.runtime_resolution import resolve_agent_runtime
+from mindroom.runtime_resolution import resolve_agent_runtime, resolve_agent_storage
 from mindroom.tool_system.context_scope import detached_requester_context
 from mindroom.tool_system.runtime_context import DetachedRequesterContext
-from mindroom.tool_system.worker_routing import ToolExecutionIdentity, agent_workspace_root_path
+from mindroom.tool_system.worker_routing import (
+    ToolExecutionIdentity,
+    agent_workspace_root_path,
+    build_requester_execution_identity,
+)
 from tests.agent_tool_helpers import call_entrypoint
 from tests.api.conftest import publish_api_config
 from tests.authorization_helpers import isolated_membership_index
@@ -351,6 +357,7 @@ class _RecordingScheduler(KnowledgeRefreshScheduler):
         execution_identity: ToolExecutionIdentity | None,
         force_reindex: bool = False,
         waiter: asyncio.Future[KnowledgeRefreshResult] | None = None,
+        policy_agent: str | None = None,
     ) -> None:
         assert not force_reindex
         assert waiter is None
@@ -359,6 +366,7 @@ class _RecordingScheduler(KnowledgeRefreshScheduler):
             config=config,
             runtime_paths=runtime_paths,
             execution_identity=execution_identity,
+            policy_agent=policy_agent,
         )
 
 
@@ -413,7 +421,7 @@ def _scheduled_file_memory_overlay(
 ) -> tuple[str, Config]:
     scheduler = _RecordingScheduler()
 
-    resolution = resolve_agent_knowledge_access(
+    resolution = _resolve_agent_knowledge_access(
         agent_name,
         config,
         runtime_paths,
@@ -445,7 +453,7 @@ async def test_file_memory_overlay_query_returns_memory_markdown_hit(tmp_path: P
     base_id, effective_config = _scheduled_file_memory_overlay("helper", config, runtime_paths)
     await refresh_knowledge_binding(base_id, config=effective_config, runtime_paths=runtime_paths)
 
-    knowledge = resolve_agent_knowledge_access("helper", config, runtime_paths).knowledge
+    knowledge = _resolve_agent_knowledge_access("helper", config, runtime_paths).knowledge
     assert knowledge is not None
     documents = await knowledge.asearch(query_marker, 5)
 
@@ -638,8 +646,8 @@ async def test_file_memory_knowledge_is_cross_agent_isolated(tmp_path: Path) -> 
     await refresh_knowledge_binding(alpha_base_id, config=alpha_config, runtime_paths=runtime_paths)
     await refresh_knowledge_binding(beta_base_id, config=beta_config, runtime_paths=runtime_paths)
 
-    alpha_knowledge = resolve_agent_knowledge_access("alpha", config, runtime_paths).knowledge
-    beta_knowledge = resolve_agent_knowledge_access("beta", config, runtime_paths).knowledge
+    alpha_knowledge = _resolve_agent_knowledge_access("alpha", config, runtime_paths).knowledge
+    beta_knowledge = _resolve_agent_knowledge_access("beta", config, runtime_paths).knowledge
     assert alpha_knowledge is not None
     assert beta_knowledge is not None
     alpha_own = await alpha_knowledge.asearch(alpha_marker, 5)
@@ -715,8 +723,8 @@ async def test_retained_knowledge_search_rechecks_live_embedder_policy(
     assert expected_reader is not None
     embed = AsyncMock(wraps=expected_reader.embedder.aembed)
     monkeypatch.setattr(expected_reader.embedder, "aembed", embed)
-    knowledge = resolve_agent_knowledge_access("helper", config, paths).knowledge
-    resolved_again = resolve_agent_knowledge_access("helper", config, paths).knowledge
+    knowledge = _resolve_agent_knowledge_access("helper", config, paths).knowledge
+    resolved_again = _resolve_agent_knowledge_access("helper", config, paths).knowledge
     assert knowledge is not None
     assert resolved_again is not None
     assert knowledge.sources[0].index is resolved_again.sources[0].index is expected_reader
@@ -782,7 +790,7 @@ async def test_default_merged_search_budget_is_bounded_while_representing_source
 
     monkeypatch.setattr(knowledge_utils, "get_published_index", _published_result_index)
 
-    knowledge = resolve_agent_knowledge_access("helper", config, runtime_paths).knowledge
+    knowledge = _resolve_agent_knowledge_access("helper", config, runtime_paths).knowledge
     assert knowledge is not None
     documents = await knowledge.asearch("anything")
 
@@ -825,7 +833,7 @@ async def test_narrowed_agent_knowledge_searches_only_the_named_bases(
     resolution = (
         await knowledge_utils.resolve_agent_knowledge_access_async("helper", config, runtime_paths, only=only)
         if asynchronous
-        else resolve_agent_knowledge_access("helper", config, runtime_paths, only=only)
+        else _resolve_agent_knowledge_access("helper", config, runtime_paths, only=only)
     )
 
     knowledge = resolution.knowledge
@@ -894,7 +902,7 @@ def test_missing_shared_knowledge_schedules_refresh_and_returns_none(tmp_path: P
     )
     scheduler = _RecordingScheduler(refreshing=False)
 
-    knowledge = resolve_agent_knowledge_access(
+    knowledge = _resolve_agent_knowledge_access(
         "helper",
         config,
         runtime_paths_for(config),
@@ -912,7 +920,7 @@ def test_unpublished_knowledge_logs_info_and_keeps_semantic_availability_notice(
     config = _config(tmp_path, bases={"docs": tmp_path / "docs"}, agent_bases=["docs"])
 
     with capture_logs() as logs:
-        resolution = resolve_agent_knowledge_access("helper", config, runtime_paths_for(config))
+        resolution = _resolve_agent_knowledge_access("helper", config, runtime_paths_for(config))
 
     assert resolution.knowledge is None
     assert resolution.unavailable == {
@@ -955,7 +963,7 @@ async def test_knowledge_binding_failure_is_not_reported_as_initializing(tmp_pat
         resolution = (
             await knowledge_utils.resolve_agent_knowledge_access_async("helper", config, runtime_paths)
             if asynchronous
-            else resolve_agent_knowledge_access("helper", config, runtime_paths)
+            else _resolve_agent_knowledge_access("helper", config, runtime_paths)
         )
 
     assert resolution.knowledge is None
@@ -991,7 +999,7 @@ def test_failed_knowledge_still_warns_alongside_unpublished_scope(tmp_path: Path
         record_refresh_failed(key, error="refresh failed")
 
     with capture_logs() as logs:
-        resolution = resolve_agent_knowledge_access("helper", config, runtime_paths)
+        resolution = _resolve_agent_knowledge_access("helper", config, runtime_paths)
 
     expected_availability = (
         KnowledgeAvailability.CONFIG_MISMATCH if failure == "config_mismatch" else KnowledgeAvailability.REFRESH_FAILED
@@ -1019,7 +1027,7 @@ def test_file_mode_knowledge_skips_semantic_lookup_and_refresh(
     monkeypatch.setattr(knowledge_utils, "get_published_index", get_published_index)
     scheduler = _RecordingScheduler(refreshing=False)
 
-    resolution = resolve_agent_knowledge_access(
+    resolution = _resolve_agent_knowledge_access(
         "helper",
         config,
         runtime_paths_for(config),
@@ -1043,7 +1051,7 @@ def test_initializing_knowledge_skips_duplicate_initial_load_when_scheduler_is_a
     runtime_paths = runtime_paths_for(config)
     scheduler = _RecordingScheduler(refreshing=True)
 
-    knowledge = resolve_agent_knowledge_access("helper", config, runtime_paths, refresh_scheduler=scheduler).knowledge
+    knowledge = _resolve_agent_knowledge_access("helper", config, runtime_paths, refresh_scheduler=scheduler).knowledge
 
     assert knowledge is None
     scheduler.is_refreshing.assert_called_with(
@@ -1061,7 +1069,7 @@ def test_real_refresh_scheduler_without_running_loop_does_not_mark_active(tmp_pa
     scheduler = KnowledgeRefreshScheduler()
 
     assert (
-        resolve_agent_knowledge_access("helper", config, runtime_paths, refresh_scheduler=scheduler).knowledge is None
+        _resolve_agent_knowledge_access("helper", config, runtime_paths, refresh_scheduler=scheduler).knowledge is None
     )
     scheduler.schedule_refresh("docs", config=config, runtime_paths=runtime_paths)
     refresh_target = knowledge_registry.resolve_refresh_target("docs", config=config, runtime_paths=runtime_paths)
@@ -1378,8 +1386,8 @@ async def test_ready_index_access_does_not_refresh_unchanged_sources(tmp_path: P
     await refresh_knowledge_binding("docs", config=config, runtime_paths=runtime_paths)
     scheduler = _RecordingScheduler(refreshing=False)
 
-    knowledge = resolve_agent_knowledge_access("helper", config, runtime_paths, refresh_scheduler=scheduler).knowledge
-    second_knowledge = resolve_agent_knowledge_access(
+    knowledge = _resolve_agent_knowledge_access("helper", config, runtime_paths, refresh_scheduler=scheduler).knowledge
+    second_knowledge = _resolve_agent_knowledge_access(
         "helper",
         config,
         runtime_paths,
@@ -1421,7 +1429,7 @@ async def test_shared_local_watch_index_refreshes_on_access_without_blocking_rea
     scheduler = KnowledgeRefreshScheduler()
 
     try:
-        knowledge = resolve_agent_knowledge_access(
+        knowledge = _resolve_agent_knowledge_access(
             "helper",
             config,
             runtime_paths,
@@ -1441,7 +1449,7 @@ async def test_shared_local_watch_index_refreshes_on_access_without_blocking_rea
             async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
                 while True:
                     await asyncio.sleep(0.01)
-                    refreshed = resolve_agent_knowledge_access("helper", config, runtime_paths).knowledge
+                    refreshed = _resolve_agent_knowledge_access("helper", config, runtime_paths).knowledge
                     if refreshed is not None and [
                         document.content for document in await refreshed.asearch("shared", 5)
                     ] == ["shared local new"]:
@@ -1463,7 +1471,7 @@ async def test_shared_local_watch_schedule_refresh_on_access_is_throttled(tmp_pa
     runtime_paths = runtime_paths_for(config)
     await refresh_knowledge_binding("docs", config=config, runtime_paths=runtime_paths)
     scheduler = _RecordingScheduler(refreshing=False)
-    resolution = resolve_agent_knowledge_access("helper", config, runtime_paths, refresh_scheduler=scheduler)
+    resolution = _resolve_agent_knowledge_access("helper", config, runtime_paths, refresh_scheduler=scheduler)
     assert resolution.knowledge is not None
     assert resolution.unavailable == {
         "docs": KnowledgeAvailabilityDetail(
@@ -1474,7 +1482,7 @@ async def test_shared_local_watch_schedule_refresh_on_access_is_throttled(tmp_pa
 
     doc.write_text("shared local new", encoding="utf-8")
     await refresh_knowledge_binding("docs", config=config, runtime_paths=runtime_paths)
-    resolution = resolve_agent_knowledge_access("helper", config, runtime_paths, refresh_scheduler=scheduler)
+    resolution = _resolve_agent_knowledge_access("helper", config, runtime_paths, refresh_scheduler=scheduler)
     refreshed_knowledge = resolution.knowledge
 
     assert refreshed_knowledge is not None
@@ -1483,7 +1491,7 @@ async def test_shared_local_watch_schedule_refresh_on_access_is_throttled(tmp_pa
     ]
     assert resolution.unavailable == {}
     for _ in range(2):
-        resolution = resolve_agent_knowledge_access("helper", config, runtime_paths, refresh_scheduler=scheduler)
+        resolution = _resolve_agent_knowledge_access("helper", config, runtime_paths, refresh_scheduler=scheduler)
         assert resolution.knowledge is not None
         assert resolution.unavailable == {}
 
@@ -1566,7 +1574,7 @@ async def test_shared_local_watch_file_event_marks_stale_and_schedules_refresh(
     # The watcher records the change beside the publication and never rewrites the publication itself.
     assert publication_path(_storage(config, runtime_paths)).read_bytes() == publication_bytes
     assert _refresh_state_for_key(key) == "stale"
-    resolution = resolve_agent_knowledge_access("helper", config, runtime_paths)
+    resolution = _resolve_agent_knowledge_access("helper", config, runtime_paths)
     assert resolution.knowledge is not None
     refresh_scheduler.schedule_refresh.assert_called_once()
     assert refresh_scheduler.schedule_refresh.call_args.args == ("docs",)
@@ -1728,13 +1736,15 @@ def test_chroma_era_shared_bases_convert_smallest_first(tmp_path: Path) -> None:
             ),
         )
 
-    assert chroma_era_shared_base_ids(config, runtime_paths) == ["small", "big"]
+    assert [refresh.target.base_id for refresh in chroma_era_refreshes(config, runtime_paths)] == ["small", "big"]
 
 
+@pytest.mark.parametrize("stop_while_refreshing", [False, True])
 @pytest.mark.asyncio
 async def test_source_watcher_sync_converts_chroma_era_bases_once(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    stop_while_refreshing: bool,
 ) -> None:
     """Watcher sync schedules one refresh for a base Chroma published, so its conversion starts at boot; an owned base gets none."""
     config = _config(
@@ -1758,25 +1768,259 @@ async def test_source_watcher_sync_converts_chroma_era_bases_once(
         )
     refreshed: list[str] = []
     release = asyncio.Event()
+    cancelled = asyncio.Event()
 
     async def _fake_refresh(base_id: str, **_kwargs: object) -> None:
         refreshed.append(base_id)
-        await release.wait()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
 
     monkeypatch.setattr("mindroom.knowledge.refresh_runner.refresh_knowledge_binding_in_subprocess", _fake_refresh)
     scheduler = KnowledgeRefreshScheduler()
     source_watcher = KnowledgeSourceWatcher(scheduler, runtime_paths)
 
-    await source_watcher.sync(config)
+    await source_watcher.schedule_chroma_migrations(config)
     await _wait_until(lambda: bool(refreshed), "the Chroma-era base was not refreshed")
     # A config reload syncs again while the conversion runs; that must not queue a second conversion.
     await source_watcher.sync(config)
-    release.set()
-    await _wait_until(lambda: not scheduler._tasks, "the conversion did not finish")
+    if not stop_while_refreshing:
+        release.set()
+        await _wait_until(lambda: not scheduler._tasks, "the conversion did not finish")
     await source_watcher.stop()
     await scheduler.shutdown()
 
     assert refreshed == ["legacy"]
+    assert not scheduler._tasks
+    assert cancelled.is_set() == stop_while_refreshing
+
+
+@pytest.mark.asyncio
+async def test_startup_rebuilds_released_private_chroma_storage(tmp_path: Path) -> None:
+    """Ignore linked old indexes, rebuild from source only, and never enqueue again after publication."""
+    paths = test_runtime_paths(tmp_path)
+    config = bind_runtime_paths(
+        Config(
+            agents={
+                "agent_a": AgentConfig(
+                    display_name="Agent A",
+                    private=AgentPrivateConfig(per="user", knowledge=AgentPrivateKnowledgeConfig(path="knowledge")),
+                ),
+            },
+        ),
+        paths,
+    )
+    base = config.resolve_agent("agent_a").policy.private_knowledge_base_id
+    assert base is not None
+    identity = build_requester_execution_identity(
+        agent_name="agent_a",
+        runtime_paths=paths,
+        requester_id="@owner:localhost",
+    )
+    key = resolve_published_index_key(
+        base,
+        config=config,
+        runtime_paths=paths,
+        execution_identity=identity,
+        create=True,
+    )
+    source = Path(key.knowledge_path)
+    source.mkdir(parents=True, exist_ok=True)
+    (source / "note.md").write_text("Rebuild this workspace document", encoding="utf-8")
+    state_root = resolve_agent_storage("agent_a", config, paths, identity).state_root
+    digest = hashlib.sha256(f"{base}:{source}".encode()).hexdigest()[:8]
+    released = state_root / "knowledge_db" / f"__agent_private___agent_a_{digest}"
+    released.parent.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "chroma.sqlite3").write_bytes(b"not trusted data")
+    released.symlink_to(outside, target_is_directory=True)
+    assert not chroma_era_refreshes(config, paths)
+    released.unlink()
+    released.mkdir()
+    (released / "chroma.sqlite3").symlink_to(outside / "chroma.sqlite3")
+    assert not chroma_era_refreshes(config, paths)
+    (released / "chroma.sqlite3").unlink()
+    (released / "chroma.sqlite3").mkdir()
+    (released / "indexing_settings.json").write_bytes(b"intentionally not JSON")
+
+    scheduler = KnowledgeRefreshScheduler()
+    watcher = KnowledgeSourceWatcher(scheduler, paths)
+    try:
+        await watcher.schedule_chroma_migrations(config)
+        assert scheduler._tasks
+        await _wait_until(lambda: not scheduler._tasks, "The private index refresh did not finish")
+        publication = load_publication(published_index_storage_path(key))
+        assert publication is not None
+        assert publication.settings.vector_store
+        assert publication.indexed_count == 1
+        assert (released / "indexing_settings.json").read_bytes() == b"intentionally not JSON"
+        await watcher.schedule_chroma_migrations(config)
+        assert not scheduler._tasks
+    finally:
+        await watcher.stop()
+        await scheduler.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_chroma_startup_schedules_verified_private_and_file_memory_refreshes(tmp_path: Path) -> None:
+    """Keep the exact config overlay and requester for every publication, ignoring unverified private indexes."""
+    paths = test_runtime_paths(tmp_path)
+    config = bind_runtime_paths(
+        Config(
+            agents={
+                "agent_a": AgentConfig(display_name="Agent A"),
+                "agent_b": AgentConfig(
+                    display_name="Agent B",
+                    private=AgentPrivateConfig(per="user", knowledge=AgentPrivateKnowledgeConfig(path="knowledge")),
+                ),
+            },
+            knowledge_bases={"shared": KnowledgeBaseConfig(path=str(tmp_path / "shared"), watch=False)},
+            memory=MemoryConfig(backend="file", search=MemorySearchConfig(mode="semantic")),
+        ),
+        paths,
+    )
+    verified = build_requester_execution_identity(
+        agent_name="agent_b",
+        runtime_paths=paths,
+        requester_id="@verified:localhost",
+    )
+    unverified = build_requester_execution_identity(
+        agent_name="agent_b",
+        runtime_paths=paths,
+        requester_id="@unverified:localhost",
+    )
+    private = config.resolve_agent("agent_b").policy.private_knowledge_base_id
+    assert private is not None
+    resolve_agent_runtime("agent_b", config, paths, verified, create=True)
+    shared_memory = resolve_agent_file_memory_knowledge("agent_a", config, paths, None)
+    private_memory = resolve_agent_file_memory_knowledge("agent_b", config, paths, verified)
+    orphan_memory = resolve_agent_file_memory_knowledge("agent_b", config, paths, unverified)
+    assert shared_memory is not None
+    assert private_memory is not None
+    assert orphan_memory is not None
+    for count, base_id, effective, identity in (
+        (50, "shared", config, None),
+        (10, shared_memory.base_id, shared_memory.config, None),
+        (3, private, config, verified),
+        (5, private_memory.base_id, private_memory.config, verified),
+        (1, private, config, unverified),
+        (1, orphan_memory.base_id, orphan_memory.config, unverified),
+    ):
+        key = resolve_published_index_key(base_id, config=effective, runtime_paths=paths, execution_identity=identity)
+        save_publication(
+            published_index_storage_path(key),
+            new_publication(
+                settings=replace(key.indexing_settings, vector_store=""),
+                collection="legacy",
+                indexed_count=count,
+                source_signature="published",
+                published_revision=None,
+            ),
+        )
+
+    scheduler = _RecordingScheduler()
+    watcher = KnowledgeSourceWatcher(scheduler, paths)
+    await watcher.sync(config)
+    await watcher.stop()
+
+    scheduled = cast("MagicMock", scheduler.schedule_refresh).call_args_list
+    assert [call.args[0] for call in scheduled] == [private, private_memory.base_id, shared_memory.base_id, "shared"]
+    assert [call.kwargs["execution_identity"] for call in scheduled] == [verified, verified, None, None]
+    assert [call.kwargs["policy_agent"] for call in scheduled] == ["agent_b", "agent_b", "agent_a", None]
+    for refresh, memory in zip(scheduled[1:3], (private_memory, shared_memory), strict=True):
+        assert refresh.kwargs["config"].runtime_knowledge_base_overlay(memory.base_id) == (
+            memory.config.runtime_knowledge_base_overlay(memory.base_id)
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reload", ["incoming-denial", "published-denial", "embedder-change", "compatible"])
+async def test_queued_chroma_refresh_rechecks_the_agents_allowlist(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reload: str,
+) -> None:
+    """A non-private agent's queued file-memory conversion can be vetoed even without global AI policy."""
+    paths = test_runtime_paths(tmp_path)
+    agents = ("first", "second")
+    config = bind_runtime_paths(
+        Config(
+            agents={name: AgentConfig(display_name=name, allow_ai_tags=["remote", "local"]) for name in agents},
+            memory=MemoryConfig(backend="file", search=MemorySearchConfig(mode="semantic")),
+        ),
+        paths,
+    )
+    config.memory.embedder.tags = ["remote"]
+    base_ids = []
+    for count, agent in enumerate(agents, start=1):
+        memory = resolve_agent_file_memory_knowledge(agent, config, paths, None)
+        assert memory is not None
+        base_ids.append(memory.base_id)
+        key = resolve_published_index_key(memory.base_id, config=memory.config, runtime_paths=paths)
+        save_publication(
+            published_index_storage_path(key),
+            new_publication(
+                settings=replace(key.indexing_settings, vector_store=""),
+                collection="legacy",
+                indexed_count=count,
+                source_signature="published",
+                published_revision=None,
+            ),
+        )
+    live = incoming = config
+    scheduler = KnowledgeRefreshScheduler(
+        max_concurrent_refreshes=1,
+        config_provider=lambda: live,
+        policy_config_provider=lambda: incoming,
+    )
+    watcher = KnowledgeSourceWatcher(scheduler, paths)
+    first_started, release_first = asyncio.Event(), asyncio.Event()
+    launched: dict[str, Config] = {}
+
+    async def refresh(base_id: str, *, config: Config, **_kwargs: object) -> None:
+        launched[base_id] = config
+        if base_id == base_ids[0]:
+            first_started.set()
+            await release_first.wait()
+
+    monkeypatch.setattr(knowledge_refresh_runner, "refresh_knowledge_binding_in_subprocess", refresh)
+    try:
+        await watcher.schedule_chroma_migrations(config)
+        await asyncio.wait_for(first_started.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
+        assert list(launched) == base_ids[:1]
+        incoming = config.model_copy(deep=True)
+        if reload.endswith("denial"):
+            incoming.agents["second"].allow_ai_tags = ["local"]
+        elif reload == "embedder-change":
+            incoming.memory.embedder.config.model = "text-embedding-3-large"
+        else:
+            incoming.agents["second"].display_name = "Reloaded agent"
+        if reload != "incoming-denial":
+            live = incoming
+
+        with capture_logs() as logs:
+            release_first.set()
+            await _wait_until(lambda: not scheduler._tasks, "The queued refresh did not settle")
+
+        if reload == "compatible":
+            assert list(launched) == base_ids
+            dispatched = launched[base_ids[1]]
+            assert dispatched.agents["second"].display_name == "Reloaded agent"
+            assert dispatched.runtime_knowledge_base_overlay(base_ids[1]) is not None
+            return
+        assert list(launched) == base_ids[:1]
+        assert any(
+            entry["event"] == "Background knowledge refresh failed"
+            and entry["base_id"] == base_ids[1]
+            and isinstance(entry["exc_info"], AIPolicyError)
+            for entry in logs
+        )
+    finally:
+        await watcher.stop()
+        await scheduler.shutdown()
 
 
 @pytest.mark.asyncio
@@ -1789,7 +2033,7 @@ async def test_schedule_refresh_on_access_reports_stale_while_scheduler_is_activ
     runtime_paths = runtime_paths_for(config)
     await refresh_knowledge_binding("docs", config=config, runtime_paths=runtime_paths)
     scheduler = _RecordingScheduler(refreshing=True)
-    resolution = resolve_agent_knowledge_access("helper", config, runtime_paths, refresh_scheduler=scheduler)
+    resolution = _resolve_agent_knowledge_access("helper", config, runtime_paths, refresh_scheduler=scheduler)
     knowledge = resolution.knowledge
 
     assert knowledge is not None
@@ -1817,8 +2061,8 @@ async def test_stale_index_metadata_schedules_refresh_without_source_scan(tmp_pa
     key = resolve_published_index_key("docs", config=config, runtime_paths=runtime_paths)
     knowledge_registry.mark_published_index_stale(key, reason="test_stale")
     scheduler = _RecordingScheduler(refreshing=False)
-    resolution = resolve_agent_knowledge_access("helper", config, runtime_paths, refresh_scheduler=scheduler)
-    second_resolution = resolve_agent_knowledge_access("helper", config, runtime_paths, refresh_scheduler=scheduler)
+    resolution = _resolve_agent_knowledge_access("helper", config, runtime_paths, refresh_scheduler=scheduler)
+    second_resolution = _resolve_agent_knowledge_access("helper", config, runtime_paths, refresh_scheduler=scheduler)
     knowledge = resolution.knowledge
 
     assert knowledge is not None
@@ -1844,7 +2088,7 @@ async def test_stale_index_skips_duplicate_refresh_when_scheduler_is_active(tmp_
     key = resolve_published_index_key("docs", config=config, runtime_paths=runtime_paths)
     knowledge_registry.mark_published_index_stale(key, reason="test_stale")
     scheduler = _RecordingScheduler(refreshing=True)
-    resolution = resolve_agent_knowledge_access("helper", config, runtime_paths, refresh_scheduler=scheduler)
+    resolution = _resolve_agent_knowledge_access("helper", config, runtime_paths, refresh_scheduler=scheduler)
     knowledge = resolution.knowledge
 
     assert knowledge is not None
@@ -1864,7 +2108,7 @@ async def test_dashboard_delete_keeps_last_good_best_effort_until_refresh(tmp_pa
     config = _config(tmp_path, bases={"docs": docs_path}, agent_bases=["docs"])
     runtime_paths = runtime_paths_for(config)
     await refresh_knowledge_binding("docs", config=config, runtime_paths=runtime_paths)
-    initial_knowledge = resolve_agent_knowledge_access("helper", config, runtime_paths).knowledge
+    initial_knowledge = _resolve_agent_knowledge_access("helper", config, runtime_paths).knowledge
     assert initial_knowledge is not None
     assert {document.content for document in await initial_knowledge.asearch("anything", 5)} == {
         "deleted secret",
@@ -1880,7 +2124,7 @@ async def test_dashboard_delete_keeps_last_good_best_effort_until_refresh(tmp_pa
 
     key = resolve_published_index_key("docs", config=config, runtime_paths=runtime_paths)
     record_refresh_failed(key, error="refresh failed after delete")
-    stale_knowledge = resolve_agent_knowledge_access("helper", config, runtime_paths).knowledge
+    stale_knowledge = _resolve_agent_knowledge_access("helper", config, runtime_paths).knowledge
 
     assert stale_knowledge is not None
     assert {document.content for document in await stale_knowledge.asearch("anything", 5)} == {
@@ -1900,7 +2144,7 @@ async def test_dashboard_replacement_upload_keeps_last_good_best_effort_until_re
     config = _config(tmp_path, bases={"docs": docs_path}, agent_bases=["docs"])
     runtime_paths = runtime_paths_for(config)
     await refresh_knowledge_binding("docs", config=config, runtime_paths=runtime_paths)
-    initial_knowledge = resolve_agent_knowledge_access("helper", config, runtime_paths).knowledge
+    initial_knowledge = _resolve_agent_knowledge_access("helper", config, runtime_paths).knowledge
     assert initial_knowledge is not None
     assert {document.content for document in await initial_knowledge.asearch("anything", 5)} == {
         "replaced secret",
@@ -1917,7 +2161,7 @@ async def test_dashboard_replacement_upload_keeps_last_good_best_effort_until_re
     )
     assert response.status_code == 200
 
-    pending_knowledge = resolve_agent_knowledge_access("helper", config, runtime_paths).knowledge
+    pending_knowledge = _resolve_agent_knowledge_access("helper", config, runtime_paths).knowledge
     assert pending_knowledge is not None
     assert {document.content for document in await pending_knowledge.asearch("anything", 5)} == {
         "replaced secret",
@@ -1926,7 +2170,7 @@ async def test_dashboard_replacement_upload_keeps_last_good_best_effort_until_re
 
     key = resolve_published_index_key("docs", config=config, runtime_paths=runtime_paths)
     record_refresh_failed(key, error="refresh failed after replacement")
-    filtered_knowledge = resolve_agent_knowledge_access("helper", config, runtime_paths).knowledge
+    filtered_knowledge = _resolve_agent_knowledge_access("helper", config, runtime_paths).knowledge
 
     assert (docs_path / "guide.md").read_text(encoding="utf-8") == "replacement content"
     assert filtered_knowledge is not None
@@ -1999,8 +2243,8 @@ async def test_ready_index_access_never_recomputes_source_signature(
 
     _forbid_corpus_scans(monkeypatch, "READY request lookup must not recompute knowledge source signatures")
 
-    assert resolve_agent_knowledge_access("helper", config, runtime_paths).knowledge is not None
-    assert resolve_agent_knowledge_access("helper", config, runtime_paths).knowledge is not None
+    assert _resolve_agent_knowledge_access("helper", config, runtime_paths).knowledge is not None
+    assert _resolve_agent_knowledge_access("helper", config, runtime_paths).knowledge is not None
 
 
 def test_knowledge_file_listing_rejects_symlink_file_escape(tmp_path: Path) -> None:
@@ -2641,7 +2885,7 @@ async def test_index_metadata_without_source_signature_is_unavailable_and_schedu
     payload.pop("source_signature", None)
     publication_file.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
     scheduler = _RecordingScheduler(refreshing=False)
-    resolution = resolve_agent_knowledge_access("helper", config, runtime_paths, refresh_scheduler=scheduler)
+    resolution = _resolve_agent_knowledge_access("helper", config, runtime_paths, refresh_scheduler=scheduler)
     knowledge = resolution.knowledge
 
     assert knowledge is None
@@ -2668,7 +2912,7 @@ async def test_successful_publish_clears_stale_refresh_state(tmp_path: Path) -> 
     (docs_path / "doc.md").write_text("index updated", encoding="utf-8")
     await refresh_knowledge_binding("docs", config=config, runtime_paths=runtime_paths)
 
-    resolution = resolve_agent_knowledge_access("helper", config, runtime_paths)
+    resolution = _resolve_agent_knowledge_access("helper", config, runtime_paths)
     knowledge = resolution.knowledge
 
     assert knowledge is not None
@@ -3576,7 +3820,7 @@ def test_passwordless_ssh_username_change_invalidates_published_index(tmp_path: 
     scheduler = _RecordingScheduler(refreshing=False)
 
     lookup = get_published_index("docs", config=changed_config, runtime_paths=runtime_paths)
-    resolution = resolve_agent_knowledge_access("helper", changed_config, runtime_paths, refresh_scheduler=scheduler)
+    resolution = _resolve_agent_knowledge_access("helper", changed_config, runtime_paths, refresh_scheduler=scheduler)
     knowledge = resolution.knowledge
 
     assert lookup.reader is None
@@ -3817,7 +4061,7 @@ async def test_git_ready_index_schedules_refresh_after_poll_interval(
     _backdate_last_refresh(key)
     scheduler = _RecordingScheduler(refreshing=False)
     _forbid_corpus_scans(monkeypatch, "git ready access should not scan the local corpus")
-    resolution = resolve_agent_knowledge_access("helper", config, runtime_paths, refresh_scheduler=scheduler)
+    resolution = _resolve_agent_knowledge_access("helper", config, runtime_paths, refresh_scheduler=scheduler)
     knowledge = resolution.knowledge
 
     assert knowledge is not None
@@ -3869,7 +4113,7 @@ async def test_private_git_schedule_refresh_on_access_honors_poll_interval(
     monkeypatch.setattr(GitKnowledgeSource, "sync", _sync_success)
     await refresh_knowledge_binding(base_id, config=config, runtime_paths=runtime_paths, execution_identity=identity)
     scheduler = _RecordingScheduler(refreshing=False)
-    resolution = resolve_agent_knowledge_access(
+    resolution = _resolve_agent_knowledge_access(
         "helper",
         config,
         runtime_paths,
@@ -3883,7 +4127,7 @@ async def test_private_git_schedule_refresh_on_access_honors_poll_interval(
 
     _backdate_last_refresh(key)
     scheduler = _RecordingScheduler(refreshing=False)
-    resolution = resolve_agent_knowledge_access(
+    resolution = _resolve_agent_knowledge_access(
         "helper",
         config,
         runtime_paths,
@@ -3983,13 +4227,13 @@ async def test_existing_published_index_is_used_while_refresh_runs(
     refresh_task = asyncio.create_task(refresh_knowledge_binding("docs", config=config, runtime_paths=runtime_paths))
     await started.wait()
 
-    knowledge = resolve_agent_knowledge_access("helper", config, runtime_paths).knowledge
+    knowledge = _resolve_agent_knowledge_access("helper", config, runtime_paths).knowledge
     assert knowledge is not None
     assert [document.content for document in await knowledge.asearch("index", 5)] == ["old index"]
 
     release.set()
     await refresh_task
-    knowledge = resolve_agent_knowledge_access("helper", config, runtime_paths).knowledge
+    knowledge = _resolve_agent_knowledge_access("helper", config, runtime_paths).knowledge
     assert knowledge is not None
     assert [document.content for document in await knowledge.asearch("index", 5)] == ["new index"]
 
@@ -4035,7 +4279,7 @@ async def test_cancelled_refresh_keeps_unpublished_candidate_for_resume(
     assert candidate.name in cancelled_candidate_collections
     assert candidate.meta().stage == "building"
     assert _publication(config, runtime_paths) == published_before
-    knowledge = resolve_agent_knowledge_access("helper", config, runtime_paths).knowledge
+    knowledge = _resolve_agent_knowledge_access("helper", config, runtime_paths).knowledge
     assert knowledge is not None
     assert [document.content for document in await knowledge.asearch("cancel", 5)] == ["cancel stable"]
 
@@ -4709,7 +4953,7 @@ async def test_failed_refresh_preserves_last_good_index(tmp_path: Path, monkeypa
     assert result.index_published is False
     assert result.last_error == "candidate failed"
 
-    resolution = resolve_agent_knowledge_access("helper", config, runtime_paths)
+    resolution = _resolve_agent_knowledge_access("helper", config, runtime_paths)
     knowledge = resolution.knowledge
 
     assert _availabilities(resolution.unavailable) == {"docs": KnowledgeAvailability.REFRESH_FAILED}
@@ -4741,7 +4985,7 @@ async def test_metadata_save_failure_after_candidate_index_keeps_serving_last_go
     assert result.index_published is False
     assert result.last_error == "metadata commit failed"
 
-    resolution = resolve_agent_knowledge_access("helper", config, runtime_paths)
+    resolution = _resolve_agent_knowledge_access("helper", config, runtime_paths)
     knowledge = resolution.knowledge
 
     assert _availabilities(resolution.unavailable) == {"docs": KnowledgeAvailability.REFRESH_FAILED}
@@ -4763,12 +5007,12 @@ async def test_partial_refresh_after_cached_index_updates_failed_availability(
     config = _config(tmp_path, bases={"docs": docs_path}, agent_bases=["docs"])
     runtime_paths = runtime_paths_for(config)
     await refresh_knowledge_binding("docs", config=config, runtime_paths=runtime_paths)
-    assert resolve_agent_knowledge_access("helper", config, runtime_paths).knowledge is not None
+    assert _resolve_agent_knowledge_access("helper", config, runtime_paths).knowledge is not None
     (docs_path / "bad.md").write_text("bad candidate", encoding="utf-8")
     monkeypatch.setattr(FileIndexer, "_index_file", _skip_bad_file)
 
     result = await refresh_knowledge_binding("docs", config=config, runtime_paths=runtime_paths)
-    resolution = resolve_agent_knowledge_access("helper", config, runtime_paths)
+    resolution = _resolve_agent_knowledge_access("helper", config, runtime_paths)
     knowledge = resolution.knowledge
 
     assert result.index_published is False
@@ -4790,7 +5034,7 @@ async def test_embedder_config_mismatch_returns_no_incompatible_index(tmp_path: 
     changed_config = config.model_copy(deep=True)
     changed_config.memory.embedder.config.model = "text-embedding-3-large"
     scheduler = _RecordingScheduler(refreshing=False)
-    resolution = resolve_agent_knowledge_access("helper", changed_config, runtime_paths, refresh_scheduler=scheduler)
+    resolution = _resolve_agent_knowledge_access("helper", changed_config, runtime_paths, refresh_scheduler=scheduler)
     knowledge = resolution.knowledge
 
     assert knowledge is None
@@ -4814,11 +5058,11 @@ async def test_config_mismatch_refresh_cooldown_is_settings_aware(tmp_path: Path
     scheduler = _RecordingScheduler(refreshing=False)
 
     assert (
-        resolve_agent_knowledge_access("helper", changed_config, runtime_paths, refresh_scheduler=scheduler).knowledge
+        _resolve_agent_knowledge_access("helper", changed_config, runtime_paths, refresh_scheduler=scheduler).knowledge
         is not None
     )
     assert (
-        resolve_agent_knowledge_access("helper", newer_config, runtime_paths, refresh_scheduler=scheduler).knowledge
+        _resolve_agent_knowledge_access("helper", newer_config, runtime_paths, refresh_scheduler=scheduler).knowledge
         is not None
     )
 
@@ -4841,11 +5085,11 @@ async def test_initializing_refresh_cooldown_is_settings_aware(tmp_path: Path) -
     scheduler = _RecordingScheduler(refreshing=False)
 
     assert (
-        resolve_agent_knowledge_access("helper", changed_config, runtime_paths, refresh_scheduler=scheduler).knowledge
+        _resolve_agent_knowledge_access("helper", changed_config, runtime_paths, refresh_scheduler=scheduler).knowledge
         is None
     )
     assert (
-        resolve_agent_knowledge_access("helper", newer_config, runtime_paths, refresh_scheduler=scheduler).knowledge
+        _resolve_agent_knowledge_access("helper", newer_config, runtime_paths, refresh_scheduler=scheduler).knowledge
         is None
     )
 
@@ -4870,7 +5114,12 @@ async def test_cold_failed_refresh_cooldown_is_settings_aware(tmp_path: Path) ->
     scheduler = _RecordingScheduler(refreshing=False)
 
     for access_config in (changed_config, newer_config):
-        resolution = resolve_agent_knowledge_access("helper", access_config, runtime_paths, refresh_scheduler=scheduler)
+        resolution = _resolve_agent_knowledge_access(
+            "helper",
+            access_config,
+            runtime_paths,
+            refresh_scheduler=scheduler,
+        )
         assert _availabilities(resolution.unavailable) == {"docs": KnowledgeAvailability.REFRESH_FAILED}
 
     assert scheduler.schedule_refresh.call_count == 2
@@ -4892,7 +5141,7 @@ async def test_refresh_failed_detail_carries_persisted_last_error(tmp_path: Path
     )
     scheduler = _RecordingScheduler(refreshing=False)
 
-    resolution = resolve_agent_knowledge_access("helper", config, runtime_paths, refresh_scheduler=scheduler)
+    resolution = _resolve_agent_knowledge_access("helper", config, runtime_paths, refresh_scheduler=scheduler)
 
     detail = resolution.unavailable["docs"]
     assert detail.availability is KnowledgeAvailability.REFRESH_FAILED
@@ -4926,10 +5175,10 @@ async def test_failed_git_refresh_cooldown_is_credentials_service_aware(tmp_path
     scheduler = _RecordingScheduler(refreshing=False)
 
     assert (
-        resolve_agent_knowledge_access("helper", config, runtime_paths, refresh_scheduler=scheduler).knowledge is None
+        _resolve_agent_knowledge_access("helper", config, runtime_paths, refresh_scheduler=scheduler).knowledge is None
     )
     assert (
-        resolve_agent_knowledge_access("helper", changed_config, runtime_paths, refresh_scheduler=scheduler).knowledge
+        _resolve_agent_knowledge_access("helper", changed_config, runtime_paths, refresh_scheduler=scheduler).knowledge
         is None
     )
 
@@ -4962,10 +5211,10 @@ async def test_failed_git_refresh_cooldown_is_embedded_userinfo_aware(tmp_path: 
     scheduler = _RecordingScheduler(refreshing=False)
 
     assert (
-        resolve_agent_knowledge_access("helper", config, runtime_paths, refresh_scheduler=scheduler).knowledge is None
+        _resolve_agent_knowledge_access("helper", config, runtime_paths, refresh_scheduler=scheduler).knowledge is None
     )
     assert (
-        resolve_agent_knowledge_access("helper", changed_config, runtime_paths, refresh_scheduler=scheduler).knowledge
+        _resolve_agent_knowledge_access("helper", changed_config, runtime_paths, refresh_scheduler=scheduler).knowledge
         is None
     )
 
@@ -5002,7 +5251,12 @@ async def test_stale_or_failed_index_reports_chunking_config_mismatch_before_coo
     scheduler = _RecordingScheduler(refreshing=False)
 
     for access_config in (changed_config, newer_config):
-        resolution = resolve_agent_knowledge_access("helper", access_config, runtime_paths, refresh_scheduler=scheduler)
+        resolution = _resolve_agent_knowledge_access(
+            "helper",
+            access_config,
+            runtime_paths,
+            refresh_scheduler=scheduler,
+        )
         assert resolution.knowledge is not None
         assert _availabilities(resolution.unavailable) == {"docs": KnowledgeAvailability.CONFIG_MISMATCH}
 
@@ -5054,7 +5308,7 @@ async def test_corpus_changing_config_mismatch_returns_no_index(
     changed_config = config.model_copy(deep=True)
     mutate(changed_config)
     scheduler = _RecordingScheduler(refreshing=False)
-    resolution = resolve_agent_knowledge_access("helper", changed_config, runtime_paths, refresh_scheduler=scheduler)
+    resolution = _resolve_agent_knowledge_access("helper", changed_config, runtime_paths, refresh_scheduler=scheduler)
     knowledge = resolution.knowledge
 
     assert knowledge is None
@@ -5075,7 +5329,7 @@ async def test_skip_hidden_change_on_directory_base_returns_no_index(tmp_path: P
     changed_config = config.model_copy(deep=True)
     changed_config.knowledge_bases["docs"].skip_hidden = False
     scheduler = _RecordingScheduler(refreshing=False)
-    resolution = resolve_agent_knowledge_access(
+    resolution = _resolve_agent_knowledge_access(
         "helper",
         changed_config,
         runtime_paths,
@@ -5144,7 +5398,7 @@ def test_lookup_failure_after_binding_resolution_schedules_repair_refresh(tmp_pa
     key = resolve_published_index_key("docs", config=config, runtime_paths=runtime_paths)
     publish(key, collection="broken_collection")
     scheduler = _RecordingScheduler(refreshing=False)
-    resolution = resolve_agent_knowledge_access("helper", config, runtime_paths, refresh_scheduler=scheduler)
+    resolution = _resolve_agent_knowledge_access("helper", config, runtime_paths, refresh_scheduler=scheduler)
     knowledge = resolution.knowledge
 
     assert knowledge is None
@@ -5181,7 +5435,7 @@ def test_published_index_handle_open_failure_degrades_and_schedules_repair_refre
     monkeypatch.setattr("mindroom.knowledge.registry._build_published_index_reader", _broken_reader)
 
     with capture_logs() as logs:
-        resolution = resolve_agent_knowledge_access("helper", config, runtime_paths, refresh_scheduler=scheduler)
+        resolution = _resolve_agent_knowledge_access("helper", config, runtime_paths, refresh_scheduler=scheduler)
 
     assert any(log.get("exc_info") for log in logs) is not policy_blocked
     assert resolution.knowledge is None
@@ -5534,7 +5788,7 @@ async def test_cold_refresh_exception_surfaces_failed_availability_and_backoff(
     scheduler = _RecordingScheduler(refreshing=False)
 
     for _ in range(2):
-        resolution = resolve_agent_knowledge_access("helper", config, runtime_paths, refresh_scheduler=scheduler)
+        resolution = _resolve_agent_knowledge_access("helper", config, runtime_paths, refresh_scheduler=scheduler)
         assert resolution.knowledge is None
         assert _availabilities(resolution.unavailable) == {"docs": KnowledgeAvailability.REFRESH_FAILED}
 
@@ -5575,7 +5829,7 @@ async def test_api_delete_marks_index_stale_and_keeps_last_good_best_effort(tmp_
     main.initialize_api_app(main.app, runtime_paths)
     publish_api_config(main.app, config)
     await refresh_knowledge_binding("docs", config=config, runtime_paths=runtime_paths)
-    before_delete = resolve_agent_knowledge_access("helper", config, runtime_paths).knowledge
+    before_delete = _resolve_agent_knowledge_access("helper", config, runtime_paths).knowledge
     assert before_delete is not None
     assert [document.content for document in await before_delete.asearch("delete", 5)] == ["delete me now"]
 
@@ -5584,7 +5838,7 @@ async def test_api_delete_marks_index_stale_and_keeps_last_good_best_effort(tmp_
     client = TestClient(main.app, base_url="http://localhost")
 
     response = client.delete("/api/knowledge/bases/docs/files/guide.md")
-    resolution = resolve_agent_knowledge_access("helper", config, runtime_paths)
+    resolution = _resolve_agent_knowledge_access("helper", config, runtime_paths)
     after_delete = resolution.knowledge
 
     assert response.status_code == 200
@@ -5615,7 +5869,7 @@ async def test_api_replacement_upload_marks_index_stale_and_keeps_last_good_best
         "/api/knowledge/bases/docs/upload",
         files=[("files", ("guide.md", b"new upload", "text/markdown"))],
     )
-    resolution = resolve_agent_knowledge_access("helper", config, runtime_paths)
+    resolution = _resolve_agent_knowledge_access("helper", config, runtime_paths)
     knowledge = resolution.knowledge
 
     assert response.status_code == 200
@@ -5654,7 +5908,7 @@ async def test_api_upload_failure_does_not_commit_earlier_staged_writes(
     )
 
     assert response.status_code == 413
-    resolution = resolve_agent_knowledge_access("helper", config, runtime_paths)
+    resolution = _resolve_agent_knowledge_access("helper", config, runtime_paths)
     knowledge = resolution.knowledge
     assert knowledge is not None
     assert resolution.unavailable == {}
@@ -7665,13 +7919,13 @@ async def test_private_agent_knowledge_publishes_isolated_indexes(tmp_path: Path
 
     await refresh_knowledge_binding(base_id, config=config, runtime_paths=runtime_paths, execution_identity=identity_a)
     await refresh_knowledge_binding(base_id, config=config, runtime_paths=runtime_paths, execution_identity=identity_b)
-    knowledge_a = resolve_agent_knowledge_access(
+    knowledge_a = _resolve_agent_knowledge_access(
         "helper",
         config,
         runtime_paths,
         execution_identity=identity_a,
     ).knowledge
-    knowledge_b = resolve_agent_knowledge_access(
+    knowledge_b = _resolve_agent_knowledge_access(
         "helper",
         config,
         runtime_paths,
@@ -7732,7 +7986,7 @@ async def test_private_agent_knowledge_schedules_refresh_when_source_changes(
     scheduler = _RecordingScheduler(refreshing=False)
 
     _forbid_corpus_scans(monkeypatch, "private READY access should not scan the local corpus")
-    resolution = resolve_agent_knowledge_access(
+    resolution = _resolve_agent_knowledge_access(
         "helper",
         config,
         runtime_paths,
@@ -7791,6 +8045,7 @@ def test_private_agent_knowledge_refresh_cooldowns_are_bounded(tmp_path: Path) -
             config=config,
             runtime_paths=runtime_paths,
             execution_identity=identity,
+            policy_agent="helper",
             lookup=get_published_index(
                 base_id,
                 config=config,
@@ -7981,7 +8236,7 @@ async def test_cached_reader_rebuilds_when_the_same_embedder_credential_service_
     assert second.key == first.key
     assert second.publication == first.publication
     assert knowledge_registry._published_indexes[second.key].embedder_client_signature == signature
-    knowledge = resolve_agent_knowledge_access("helper", live, paths).knowledge
+    knowledge = _resolve_agent_knowledge_access("helper", live, paths).knowledge
     assert knowledge is not None
     authority = DetachedRequesterContext(
         "@user:example.org",

@@ -630,9 +630,7 @@ async def test_handle_command_reload_plugins_requires_admin_and_uses_callback(tm
     reload_plugins.assert_awaited_once()
     assert "demo-plugin" in admin_context.send_response.await_args.args[0]
 
-    user_context = make_test_command_handler_context(
-        **{**admin_context.__dict__, "config": Config(administrators=[])},
-    )
+    user_context = replace(admin_context, config=Config(administrators=[]))
     await handle_command(
         context=user_context,
         room=room,

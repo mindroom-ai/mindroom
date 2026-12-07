@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, TypeIs, cast
@@ -16,8 +15,10 @@ from mindroom.config.models import split_model_reference
 from mindroom.logging_config import get_logger
 from mindroom.matrix.device_identity import PinnedMatrixDevice
 from mindroom.matrix.olm_to_device import (
-    authenticated_sender_is_current,
+    ToDeviceAdmission,
     authenticated_sender_matches,
+    pinned_authenticated_sender,
+    register_admitted_to_device_callback,
     send_encrypted_to_device,
 )
 from mindroom.model_catalog import ModelCatalog
@@ -26,11 +27,12 @@ from mindroom.thread_models import resolve_thread_model_override
 from mindroom.turn_model import resolve_inherited_model
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Callable
 
     from mindroom.agent_reply_membership import AgentReplyMembershipIndex
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.matrix.olm_to_device import ToDeviceCallbackWrapper
     from mindroom.model_selection_scope import ModelPickerScope
 
 __all__ = ["register_model_catalog_receiver"]
@@ -39,8 +41,6 @@ _REQUEST_TYPE = "io.mindroom.models.request"
 _RESPONSE_TYPE = "io.mindroom.models.response"
 _DEADLINE_SECONDS = 12.0
 _MAX_IN_FLIGHT = 8
-# One Matrix account may log in any number of devices, so per-user limits keep
-# it from holding the whole shared pool.
 _MAX_USER_IN_FLIGHT = 4
 _MAX_USER_REQUESTS = 8
 _MAX_RATE_USERS = 1024
@@ -144,16 +144,15 @@ class _Receiver:
         self.config_getter = config_getter
         self.membership_index = membership_index
         self.catalog = ModelCatalog(client=client, runtime_paths=runtime_paths)
-        self.active: dict[tuple[str, str, _Request], tuple[float, PinnedMatrixDevice]] = {}
-        self.rates: OrderedDict[str, list[float]] = OrderedDict()
+        self.admission = ToDeviceAdmission[_Request](
+            window_seconds=_DEADLINE_SECONDS,
+            max_in_flight=_MAX_IN_FLIGHT,
+            max_user_in_flight=_MAX_USER_IN_FLIGHT,
+            max_user_requests=_MAX_USER_REQUESTS,
+            max_rate_users=_MAX_RATE_USERS,
+        )
 
-    def _target(self, event: nio.AuthenticatedToDeviceEvent) -> PinnedMatrixDevice | None:
-        if not authenticated_sender_is_current(self.client, event):
-            return None
-        identity = event.authenticated_sender
-        return PinnedMatrixDevice(identity.user_id, identity.device_id, identity.ed25519)
-
-    def admit(self, event: nio.AuthenticatedToDeviceEvent) -> bool:  # noqa: C901, PLR0911
+    def admit(self, event: nio.AuthenticatedToDeviceEvent) -> bool:
         """Reserve bounded work synchronously, before the task wrapper queues it."""
         if not _is_request(event):
             return False
@@ -163,28 +162,11 @@ class _Receiver:
         # One device answers per room, so a client sees one runtime there.
         if not self.answers_in_room(request.room_id):
             return _drop(event, request, "not_room_poster")
-        target = self._target(event)
-        if target is None:
+        if (target := pinned_authenticated_sender(self.client, event, PinnedMatrixDevice)) is None:
             return _drop(event, request, "unknown_sender_device")
         key = (event.sender, event.authenticated_sender.device_id, request)
-        if key in self.active:
-            return _drop(event, request, "duplicate_in_flight")
-        if len(self.active) >= _MAX_IN_FLIGHT:
-            return _drop(event, request, "rate_limited_global")
-        if sum(sender == event.sender for sender, _, _ in self.active) >= _MAX_USER_IN_FLIGHT:
-            return _drop(event, request, "rate_limited_user_inflight")
-        now = time.monotonic()
-        while self.rates and next(iter(self.rates.values()))[-1] <= now - _DEADLINE_SECONDS:
-            self.rates.popitem(last=False)
-        if event.sender not in self.rates and len(self.rates) >= _MAX_RATE_USERS:
-            return _drop(event, request, "rate_limited_global_users")
-        recent = [stamp for stamp in self.rates.get(event.sender, []) if stamp > now - _DEADLINE_SECONDS]
-        if len(recent) >= _MAX_USER_REQUESTS:
-            return _drop(event, request, "rate_limited_user_window")
-        self.rates[event.sender] = [*recent, now]
-        self.rates.move_to_end(event.sender)
-        self.active[key] = (now + _DEADLINE_SECONDS, target)
-        return True
+        reason = self.admission.reserve(key, target)
+        return True if reason is None else _drop(event, request, reason)
 
     async def _scope(
         self,
@@ -283,7 +265,7 @@ class _Receiver:
         if request is None:
             return
         key = (event.sender, event.authenticated_sender.device_id, request)
-        admitted = self.active.get(key)
+        admitted = self.admission.active.get(key)
         if admitted is None:
             return
         deadline, target = admitted
@@ -316,7 +298,7 @@ class _Receiver:
         else:
             logger.info("model_catalog_answered", model_count=model_count, **_log_context(event, request, received))
         finally:
-            self.active.pop(key, None)
+            self.admission.active.pop(key, None)
 
 
 def register_model_catalog_receiver(
@@ -326,10 +308,7 @@ def register_model_catalog_receiver(
     config_getter: Callable[[], Config],
     membership_index: AgentReplyMembershipIndex,
     answers_in_room: Callable[[str], bool],
-    callback_wrapper: Callable[
-        [Callable[[nio.AuthenticatedToDeviceEvent], Awaitable[None]]],
-        Callable[..., Awaitable[None]],
-    ],
+    callback_wrapper: ToDeviceCallbackWrapper,
 ) -> None:
     """Register discovery on this bot's device, which answers where ``answers_in_room``, before any task is made."""
     receiver = _Receiver(
@@ -339,10 +318,9 @@ def register_model_catalog_receiver(
         membership_index=membership_index,
         answers_in_room=answers_in_room,
     )
-    wrapped = callback_wrapper(receiver.on_event)
-
-    async def on_event(event: nio.AuthenticatedToDeviceEvent) -> None:
-        if receiver.admit(event):
-            await wrapped(event)
-
-    client.add_to_device_callback(on_event, nio.AuthenticatedToDeviceEvent)
+    register_admitted_to_device_callback(
+        client,
+        admit=receiver.admit,
+        on_event=receiver.on_event,
+        callback_wrapper=callback_wrapper,
+    )

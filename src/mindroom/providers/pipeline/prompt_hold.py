@@ -41,6 +41,7 @@ from difflib import SequenceMatcher
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, cast
 
+from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.file_locks import advisory_file_lock
 from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message
@@ -337,7 +338,7 @@ async def prompt_hold_stream(inner: ModelProvider, request: ModelRequest) -> Asy
     version = None
     if path is not None:
         if request.prompt_hold_pin is None:
-            sent, version = await asyncio.to_thread(_commit, inner, request)
+            sent, version = await run_blocking_until_complete(_commit, inner, request)
         else:
             sent = await asyncio.to_thread(held_request, inner, request, pins=True)
     events = inner.stream(sent)
@@ -345,7 +346,7 @@ async def prompt_hold_stream(inner: ModelProvider, request: ModelRequest) -> Asy
         async for event in events:
             if sent is not request and isinstance(event, TurnCompleted) and not event.message.meta.attempt_rewritten:
                 if path is not None and version is not None:
-                    await asyncio.to_thread(_touch_completed_hold, path, version)
+                    await run_blocking_until_complete(_touch_completed_hold, path, version)
                 # The identity of the request as it was sent, which reading the hold again would not surely give.
                 identity = (await asyncio.to_thread(_identities, inner, request, sent))[-1]
                 if identity is not None:

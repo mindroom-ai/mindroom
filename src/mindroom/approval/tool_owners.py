@@ -14,10 +14,12 @@ from mindroom.authorization import (
 )
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.desktop.credentials import has_ready_self_service_desktop
+from mindroom.matrix.state import resolve_room_aliases, resolve_room_id
 from mindroom.mcp.toolkit import require_mcp_server_manager
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.tool_system.agent_tools import resolve_agent_tools, turn_keeps_room_tools
 from mindroom.tool_system.plugins import config_plugins
+from mindroom.tool_system.runtime_context import DetachedToolRuntime
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Mapping, Sequence
@@ -28,10 +30,12 @@ if TYPE_CHECKING:
     from mindroom.llm.runs import RunRequirement
     from mindroom.tool_system.agent_tool_calls import PreparedAgentToolBinding, PreparedAgentToolCatalog
     from mindroom.tool_system.registry import ToolRegistry
+    from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.tool_access import ToolKey
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity
 
 __all__ = [
+    "agent_rooms_preserved",
     "authorize_prepared_tool_call",
     "check_prepared_catalog_authority",
     "require_original_toolkit",
@@ -102,7 +106,7 @@ _NON_CATALOG_DEFAULTS_FIELDS = frozenset(
 )
 
 # `AgentConfig` fields of an agent's own entry that never affect the toolkits a prepared catalog built or their
-# permissions (its `rooms` are checked separately as a subset on reload). Every other field of the entry, including
+# permissions (its `rooms` are checked separately for the active room). Every other field of the entry, including
 # any added later, stays included in `_catalog_authority` (fail-closed).
 _NON_CATALOG_AGENT_FIELDS = frozenset(
     {
@@ -321,12 +325,13 @@ def _catalog_authority(config: Config, agent_name: str) -> dict[str, Any] | None
     ``_NON_CATALOG_AGENT_FIELDS``, or ``_NON_CATALOG_ROUTER_FIELDS``—including fields added later—remains
     part of the catalog's authority.
 
-    ``agents`` keeps only this agent's own entry (with ``rooms`` subset-checked on reload), ``personal_agents`` keeps
-    only this agent's own template, ``teams`` is re-checked live in ``_prepared_requester_allowed``, and
-    ``tool_approval`` is checked per called key in ``_call_approval_authority``. Tools that read excluded fields on
-    invocation (``debug.log_llm_requests``, ``triggers``, ``judgments``, ``timezone``, ``tool_trace_preview``) read
-    ``current_config`` live; ``thread_mode`` and ``room_thread_modes`` shape Matrix reply threading rather than tool
-    permissions.
+    ``agents`` keeps only this agent's own entry (with room removals checked against the active room),
+    ``personal_agents`` keeps this agent's template metadata: its ``agent`` fields and ``users`` overrides are
+    already reflected in the expanded agent entry. ``teams`` is re-checked live in ``_prepared_requester_allowed``,
+    and ``tool_approval`` is checked per called key in ``_call_approval_authority``.
+    Tools that consult excluded fields (``debug.log_llm_requests``, ``triggers``, ``judgments``, ``timezone``,
+    ``tool_trace_preview``) read ``current_config`` live; ``thread_mode`` and ``room_thread_modes`` shape Matrix
+    reply threading rather than tool permissions.
     """
     agent = config.agents.get(agent_name)
     if agent is None:
@@ -344,9 +349,7 @@ def _catalog_authority(config: Config, agent_name: str) -> dict[str, Any] | None
         **dump,
         "agent": agent.model_dump(exclude=set(_NON_CATALOG_AGENT_FIELDS) | {"rooms"}),
         "personal_agent_template": (
-            own_template.model_dump(exclude={"agent": set(_NON_CATALOG_AGENT_FIELDS)})
-            if own_template is not None
-            else None
+            own_template.model_dump(exclude={"agent", "users"}) if own_template is not None else None
         ),
         "private": {
             name: value.get(agent_name) if name in _PER_AGENT_PRIVATE_FIELDS else value
@@ -372,16 +375,38 @@ def _call_approval_authority(
     )
 
 
+def agent_rooms_preserved(original: Config, current: Config, agent_name: str) -> bool:
+    """Check that the agent still exists and has not lost any of its original rooms."""
+    old_agent, current_agent = original.agents.get(agent_name), current.agents.get(agent_name)
+    return old_agent is not None and current_agent is not None and set(old_agent.rooms) <= set(current_agent.rooms)
+
+
+def _active_room_not_removed(old_rooms: list[str], new_rooms: list[str], context: ToolRuntimeContext) -> bool:
+    """Allow dropping only known room IDs that the new list keeps or that are outside this turn."""
+    dropped = set(old_rooms).difference(new_rooms)
+    if not dropped:
+        return True
+
+    def is_room_id(room: str) -> bool:
+        return room.startswith("!") and len(room) > 1 and not any(char.isspace() for char in room)
+
+    retained = set(resolve_room_aliases(new_rooms, context.runtime_paths))
+    active = resolve_room_id(context.room_id, context.runtime_paths)
+    active_resolved = is_room_id(active)
+    return all(
+        is_room_id(room) and (room in retained or (active_resolved and room != active))
+        for room in resolve_room_aliases(list(dropped), context.runtime_paths)
+    )
+
+
 def check_prepared_catalog_authority(catalog: PreparedAgentToolCatalog, *, key: ToolKey | str) -> Config:
     """Return the current config if it still permits the prepared catalog and key."""
-    context = catalog.runtime_context
-    if context is None:
-        detached = catalog.detached_authority
-        assert detached is not None
-        if detached.context.config_provider() is not detached.context.config:
+    context = catalog.authority
+    if isinstance(context, DetachedToolRuntime):
+        if context.authority.config_provider() is not context.config:
             msg = "Current configuration no longer permits this prepared CLI call"
             raise PermissionError(msg)
-        return detached.context.config
+        return context.config
     current = context.current_config
     if current is context.config:
         return current
@@ -390,7 +415,7 @@ def check_prepared_catalog_authority(catalog: PreparedAgentToolCatalog, *, key: 
     if (
         old_agent is None
         or current_agent is None
-        or not set(old_agent.rooms) <= set(current_agent.rooms)
+        or not _active_room_not_removed(old_agent.rooms, current_agent.rooms, context)
         or _call_approval_authority(current, config_plugins(current, context.runtime_paths).tools, key, catalog)
         != _call_approval_authority(context.config, context.plugins.tools, key, catalog)
         or _catalog_authority(current, actor) != _catalog_authority(context.config, actor)
@@ -401,22 +426,22 @@ def check_prepared_catalog_authority(catalog: PreparedAgentToolCatalog, *, key: 
 
 
 def _prepared_requester_allowed(catalog: PreparedAgentToolCatalog, config: Config) -> bool:
-    context = catalog.runtime_context
-    if context is not None:
+    context = catalog.authority
+    if not isinstance(context, DetachedToolRuntime):
         actor = context.agent_name
         responders = {actor}
         if catalog.allow_team_member and not context.is_delegated_child:
             recipient = context.recipient
             original_team = context.config.teams.get(recipient)
             if original_team is not None:
-                # A configured team grants its actual members. A removed team or lost room invalidates
+                # A configured team grants its actual members. A removed team or lost active room invalidates
                 # the prepared authority; never fall back to the member's independent access.
                 team = config.teams.get(recipient)
                 if (
                     team is None
                     or actor not in original_team.agents
                     or actor not in team.agents
-                    or not set(original_team.rooms) <= set(team.rooms)
+                    or not _active_room_not_removed(original_team.rooms, team.rooms, context)
                 ):
                     return False
             # Use the original relationship: a newly configured team cannot grant access to a prepared call.
@@ -430,15 +455,13 @@ def _prepared_requester_allowed(catalog: PreparedAgentToolCatalog, config: Confi
             context.require_agent_reply_memberships(),
             require_resolved_membership=True,
         )
-    detached = catalog.detached_authority
-    assert detached is not None
     return is_sender_allowed_for_responder(
-        detached.context.requester_id,
+        context.requester_id,
         catalog.agent_name,
         None,
         config,
-        detached.context.runtime_paths,
-        detached.context.agent_reply_memberships,
+        context.runtime_paths,
+        context.authority.agent_reply_memberships,
     )
 
 
@@ -457,7 +480,7 @@ async def authorize_prepared_tool_call(
     ``required_approval_tool_names`` before rebuilding the agent.
     """
     catalog = binding.catalog
-    context = catalog.runtime_context
+    tool_function_filter = catalog.authority.tool_function_filter
     config = check_prepared_catalog_authority(catalog, key=binding.key)
     # The reserved namespace is assigned only to functions generated for this agent's
     # build. Never accept a binding the catalog does not own or use the namespace to
@@ -478,11 +501,7 @@ async def authorize_prepared_tool_call(
         current_worker_target != expected_worker_target
         or sandbox_placement_changed
         or not _prepared_requester_allowed(catalog, config)
-        or (
-            context is not None
-            and context.tool_function_filter is not None
-            and not context.tool_function_filter(binding.function)
-        )
+        or (tool_function_filter is not None and not tool_function_filter(binding.function))
     ):
         msg = "Current authorization no longer permits this prepared CLI call"
         raise PermissionError(msg)

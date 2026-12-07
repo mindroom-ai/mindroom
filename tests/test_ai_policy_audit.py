@@ -30,7 +30,7 @@ from mindroom.credentials.manager import CredentialsManager
 from mindroom.embeddings.embedder_health import embedder_in_use
 from mindroom.knowledge import utils as knowledge_utils
 from mindroom.knowledge.file_memory_knowledge import resolve_agent_file_memory_knowledge
-from mindroom.knowledge.utils import _agent_knowledge_base_ids, resolve_agent_knowledge_access
+from mindroom.knowledge.utils import _agent_knowledge_base_ids, _resolve_agent_knowledge_access
 from mindroom.matrix_rtc.call_backends import resolve_voice_backend
 from mindroom.orchestration.config_warnings import warn_about_config_risks
 from mindroom.origins import normalized_origin
@@ -1183,7 +1183,7 @@ def test_parity_semantic_reranker_and_embedder_consumers(
     monkeypatch.setattr(knowledge_utils, "_lookup_knowledge_for_base", ready_lookup)
     overlay = resolve_agent_file_memory_knowledge("mind", config, paths, _IDENTITY)
     bases = _agent_knowledge_base_ids("mind", config, overlay.base_id if overlay else None, None)
-    knowledge = resolve_agent_knowledge_access("mind", config, paths, execution_identity=_IDENTITY).knowledge
+    knowledge = _resolve_agent_knowledge_access("mind", config, paths, execution_identity=_IDENTITY).knowledge
     sources = {source.description.base_id for source in knowledge.sources} if knowledge is not None else set()
     policy = config.get_agent_policies()["mind"]
     assert policy.private_agent_knowledge_enabled is (consumer == "private-semantic-kb")
@@ -1195,7 +1195,7 @@ def test_parity_semantic_reranker_and_embedder_consumers(
     assert runtime_reranks is expected_reranks
     if expected_reranks:
         disabled = config.model_copy(update={"reranker": None})
-        unranked = resolve_agent_knowledge_access("mind", disabled, paths, execution_identity=_IDENTITY).knowledge
+        unranked = _resolve_agent_knowledge_access("mind", disabled, paths, execution_identity=_IDENTITY).knowledge
         assert unranked is not None
         assert unranked.reranker is None
     embeds = embedder_in_use(config)

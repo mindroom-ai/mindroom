@@ -8,7 +8,10 @@ from typing import TYPE_CHECKING
 
 from mindroom.history.types import HistoryScope
 from mindroom.runtime_resolution import record_private_instance_owner, resolve_agent_storage
-from mindroom.session_storage.legacy_agno3_conversion import convert_conversation_database
+from mindroom.session_storage.legacy_agno3_conversion import (
+    convert_conversation_database,
+    migrate_configured_conversation_storage,
+)
 from mindroom.session_storage.legacy_session_columns import upgrade_layout
 from mindroom.session_storage.preflight import session_storage_preflight
 from mindroom.session_storage.schema import (
@@ -126,10 +129,21 @@ def agent_session_database_path(
     return TableNames(agent_name).database_path(resolved_storage.session_state_root)
 
 
+async def prepare_configured_conversation_storage(
+    runtime_paths: RuntimePaths,
+    config: Config,
+    *,
+    blockers: list[str] | None = None,
+) -> None:
+    """Prepare existing configured agent and team databases before translating older progress cursors."""
+    await migrate_configured_conversation_storage(runtime_paths, config, agent_session_database_path, blockers=blockers)
+
+
 __all__ = [
     "agent_session_database_path",
     "create_agent_state_storage",
     "create_session_storage",
     "create_state_storage",
+    "prepare_configured_conversation_storage",
     "prepare_conversation_database",
 ]

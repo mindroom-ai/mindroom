@@ -71,7 +71,7 @@ from mindroom.knowledge.registry import (
     resolve_published_index_key,
 )
 from mindroom.knowledge.status import get_knowledge_index_status
-from mindroom.knowledge.utils import resolve_agent_knowledge_access
+from mindroom.knowledge.utils import _resolve_agent_knowledge_access
 from mindroom.knowledge.vector_store import KnowledgeCollection, StoredRow, list_collection_names
 from mindroom.llm.errors import ProviderUnavailable
 from mindroom.model_defaults import SENTENCE_TRANSFORMERS_DEFAULT
@@ -2214,7 +2214,7 @@ async def test_config_mismatched_index_stays_unavailable_until_the_candidate_pub
     lookup = get_published_index("docs", config=changed_config, runtime_paths=runtime_paths)
     assert lookup.availability is KnowledgeAvailability.CONFIG_MISMATCH
     assert lookup.reader is None, "incompatible vectors must not be queryable"
-    resolution = resolve_agent_knowledge_access("helper", changed_config, runtime_paths)
+    resolution = _resolve_agent_knowledge_access("helper", changed_config, runtime_paths)
     assert resolution.knowledge is None
 
     embedder.short_batch = True

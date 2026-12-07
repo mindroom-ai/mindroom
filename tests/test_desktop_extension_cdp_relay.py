@@ -549,7 +549,11 @@ async def test_page_guard_callers_share_inflight_installation(tmp_path: Path) ->
             context=Mock(new_cdp_session=AsyncMock(return_value=Mock(send=AsyncMock(), detach=AsyncMock()))),
         ),
     )
-    provider = _LocalPlaywrightDesktopBrowser(mode="extension", output_dir=tmp_path)
+    provider = _LocalPlaywrightDesktopBrowser(
+        mode="extension",
+        output_dir=tmp_path,
+        extension_hub=BrowserExtensionHub(),
+    )
 
     async def join_installation() -> None:
         waiting.set()
@@ -835,8 +839,8 @@ async def test_extension_e2e_active_peer_switching_and_failover_across_two_brows
 async def test_extension_binds_pages_by_current_cdp_identity() -> None:
     """Out-of-order readiness preserves listed IDs; a closed tab or stale relay cannot bind a Page."""
     registry = BrowserTabRegistry(fallback_active_on_close=False, fallback_to_any_tab=False, retire_on_page_close=False)
-    controller = ExtensionBrowserController(registry)
     relay, peer, _, _ = _make_fake_relay_with_announced_tab()
+    controller = ExtensionBrowserController(registry, extension_hub=Mock(spec=BrowserExtensionHub, active_peer=peer))
     relay.list_tabs = AsyncMock(return_value=[{"tabId": tab, "attachable": True} for tab in (7, 8, 10)])
     controller.relay = relay
     first, second, closed = [entry["targetId"] for entry in await controller.list_tabs()]
@@ -2162,9 +2166,12 @@ async def test_extension_target_id_recovers_from_catalogue_and_is_retired_on_rem
 ) -> None:
     """A slow shared attach can bind a catalogue ID, and only removal retires it."""
     registry = BrowserTabRegistry(retire_on_page_close=False)
-    controller = ExtensionBrowserController(registry)
     relay = AsyncMock(spec=ExtensionCDPRelay)
     relay.peer = Mock(instance_id="chrome-1", connected=True)
+    controller = ExtensionBrowserController(
+        registry,
+        extension_hub=Mock(spec=BrowserExtensionHub, active_peer=relay.peer),
+    )
     controller.relay = cast("ExtensionCDPRelay", relay)
     relay.list_tabs.return_value = [
         {"tabId": 7, "attachable": True, "active": False, "agentCreated": True},
@@ -2239,8 +2246,13 @@ async def test_explicit_read_rechecks_unbound_page_for_announced_tab(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Retry proof on a new read without a new Page event, and never publish a different tab's proof."""
-    provider = _LocalPlaywrightDesktopBrowser(mode="extension", output_dir=tmp_path, call_timeout_seconds=1)
     relay, _, session, calls = _make_fake_relay_with_announced_tab()
+    provider = _LocalPlaywrightDesktopBrowser(
+        mode="extension",
+        output_dir=tmp_path,
+        call_timeout_seconds=1,
+        extension_hub=Mock(spec=BrowserExtensionHub, active_peer=relay.peer),
+    )
     relay._emit_attached(session)
     other = relay._register_tab_session(8, {"targetInfo": {"targetId": "other"}})
     relay._emit_attached(other)

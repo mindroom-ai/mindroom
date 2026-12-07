@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Literal
 from mindroom.agent_policy import PRIVATE_KNOWLEDGE_BASE_ID_PREFIX
 from mindroom.ai_policy import AIPolicyError
 from mindroom.background_tasks import run_blocking_until_complete
+from mindroom.config.resolution import agent_policy
 from mindroom.embeddings.factory import create_configured_embedder, embedder_client_signature
 from mindroom.knowledge.availability import KnowledgeAvailability
 from mindroom.knowledge.index_metadata import (
@@ -34,11 +35,18 @@ from mindroom.knowledge.indexing_config import (
 )
 from mindroom.knowledge.vector_store import KnowledgeCollection
 from mindroom.logging_config import get_logger
+from mindroom.requester_identity import agent_execution_instances
 from mindroom.runtime_resolution import resolve_knowledge_binding
 from mindroom.tool_system.dependencies import ensure_optional_deps
-from mindroom.tool_system.worker_routing import shared_storage_root, written_by_other_workers
+from mindroom.tool_system.worker_routing import (
+    shared_storage_root,
+    written_by_other_workers,
+)
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
+
+    from mindroom.config.knowledge import KnowledgeBaseConfig
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.knowledge.index_reader import PublishedIndexReader
@@ -51,6 +59,7 @@ __all__ = [
     "KnowledgeSourceRoot",
     "PublishedIndexKey",
     "PublishedIndexResolution",
+    "configured_knowledge_instances",
     "get_published_index",
     "index_availability",
     "index_refresh_state",
@@ -169,6 +178,33 @@ def _published_index_key_from_binding(
             knowledge_path,
         ),
     )
+
+
+def configured_knowledge_instances(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    *,
+    include: Callable[[KnowledgeBaseConfig], bool],
+) -> Iterator[tuple[str, ToolExecutionIdentity | None]]:
+    """List shared bases and generated private bases for primary-verified owners only."""
+    for base_id, base in config.knowledge_bases.items():
+        try:
+            if config.get_private_knowledge_base_agent(base_id) is None and include(base):
+                yield base_id, None
+        except Exception as exc:
+            logger.warning("Could not enumerate a configured knowledge base", base_id=base_id, error=str(exc))
+    private_bases: dict[str, str] = {}
+    for agent in config.agents:
+        try:
+            if (base_id := agent_policy(config, agent).private_knowledge_base_id) is not None and include(
+                config.get_knowledge_base_config(base_id),
+            ):
+                private_bases[agent] = base_id
+        except Exception as exc:
+            logger.warning("Could not enumerate a private knowledge base", agent=agent, error=str(exc))
+    for agent, identity in agent_execution_instances(config, runtime_paths, private_bases):
+        if identity is not None:
+            yield private_bases[agent], identity
 
 
 def _resolve_published_index_key_and_binding(

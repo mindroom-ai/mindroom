@@ -1,4 +1,4 @@
-"""Tool-event formatting and metadata helpers for Matrix messages."""
+"""Reply stream events, presentation state, and tool trace formatting."""
 
 from __future__ import annotations
 
@@ -35,6 +35,8 @@ __all__ = [
     "CollectedStreamPresentation",
     "FailedReply",
     "StreamInputChunk",
+    "StreamingLifecycleSuspensionError",
+    "StreamingPresentation",
     "StreamingToolTracker",
     "StructuredStreamChunk",
     "ToolTraceEntry",
@@ -128,6 +130,28 @@ class ToolTraceEntry:
     call: ReportedCall | None = field(default=None, compare=False, repr=False)
     # Unix seconds when the tool call started in a live stream; only live frames emit it, never durable writes.
     started_at: float | None = field(default=None, compare=False)
+
+
+@dataclass(frozen=True, slots=True)
+class StreamingPresentation:
+    """The suspending span's ordered answer and, for a stream, its acknowledged whole reply body."""
+
+    response_text: str
+    acknowledged_body: str | None = None
+    tool_trace: tuple[ToolTraceEntry, ...] = ()
+    state: dict[str, object] | None = None
+
+
+class StreamingLifecycleSuspensionError(Exception):
+    """A response-stream exit that must reach the lifecycle owner unchanged."""
+
+    def __init__(self, *args: object) -> None:
+        super().__init__(*args)
+        self.presentation: StreamingPresentation | None = None
+
+    def capture_presentation(self, presentation: StreamingPresentation) -> None:
+        """Attach the last transport-committed presentation before handoff."""
+        self.presentation = presentation
 
 
 @dataclass(slots=True)

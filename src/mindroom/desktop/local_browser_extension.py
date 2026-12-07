@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 from weakref import WeakKeyDictionary
@@ -12,7 +11,7 @@ from weakref import WeakKeyDictionary
 from mindroom.browser.cdp_session import detach_cdp_session
 from mindroom.browser.input_authority import check_browser_input, mark_browser_dispatch
 from mindroom.desktop.browser_contract import PlaywrightBrowserError
-from mindroom.desktop.browser_extension_hub import BrowserExtensionHub, ExtensionRPCError
+from mindroom.desktop.browser_extension_hub import ExtensionRPCError
 from mindroom.desktop.extension_cdp_relay import ExtensionCDPRelay
 from mindroom.desktop.native_messaging_framing import MINDROOM_CHROME_WEB_STORE_URL
 
@@ -22,6 +21,7 @@ if TYPE_CHECKING:
     from playwright.async_api import Page
 
     from mindroom.browser import page_controller as pc
+    from mindroom.desktop.browser_extension_hub import BrowserExtensionHub
 
 _EXTENSION_ATTACH_PAGE_TIMEOUT_SECONDS = 15.0
 
@@ -33,7 +33,7 @@ class ExtensionBrowserController:
         self,
         registry: pc.BrowserTabRegistry,
         *,
-        extension_hub: BrowserExtensionHub | None = None,
+        extension_hub: BrowserExtensionHub,
         call_timeout_seconds: float = 90.0,
         scoped_cleanup: bool = False,
         is_closing: Callable[[], bool] = lambda: False,
@@ -43,7 +43,6 @@ class ExtensionBrowserController:
         self._registry = registry
         self._allow_private_networks, self._allow_loopback = allow_private_networks, allow_loopback
         self._hub = extension_hub
-        self._owns_hub = False
         self._call_timeout_seconds = call_timeout_seconds
         self._scoped_cleanup = scoped_cleanup
         self._known_tab_ids: set[int] = set()
@@ -60,27 +59,18 @@ class ExtensionBrowserController:
         self._page_ready: dict[int, asyncio.Event] = {}
         self._target_ownership: dict[str, bool] = {}
 
-    def _has_connected_peer(self) -> bool:
-        """Return whether an extension peer is currently connected to the hub."""
-        return self._hub is not None and self._hub.active_peer is not None
-
     def is_relay_for_active_peer(self) -> bool:
         """Return whether the running relay is still bound to the hub's active extension peer."""
         return not self._is_closing() and (
-            self.relay is not None
-            and self.relay.peer.connected
-            and (self._hub is None or self._hub.active_peer is self.relay.peer)
+            self.relay is not None and self.relay.peer.connected and self._hub.active_peer is self.relay.peer
         )
 
     def should_auto_connect(self) -> bool:
         """Return whether an action should auto-connect the zero-attach relay."""
-        return not self.user_disconnected and self._has_connected_peer()
+        return not self.user_disconnected and self._hub.active_peer is not None
 
     async def start_relay(self, *, on_relay_invalidated: Callable[[ExtensionCDPRelay], None]) -> str:
         """Start an authenticated loopback ``ExtensionCDPRelay`` bound to the active extension peer."""
-        if self._hub is None:
-            self._hub = BrowserExtensionHub()
-            self._owns_hub = True
         if not self._hub.running:
             try:
                 await self._hub.start()
@@ -136,7 +126,7 @@ class ExtensionBrowserController:
         return ws_url
 
     def _target_id_for_chrome_tab(self, chrome_tab_id: int) -> str:
-        peer = self.relay.peer if self.relay is not None else self._hub.active_peer if self._hub is not None else None
+        peer = self.relay.peer if self.relay is not None else self._hub.active_peer
         if peer is not None:
             scope = peer.instance_id or peer.peer_id
             candidate = hashlib.sha256(f"{scope}:{chrome_tab_id}".encode()).hexdigest()[:12]
@@ -479,13 +469,6 @@ class ExtensionBrowserController:
         self._target_ownership.clear()
         relay, self.relay = self.relay, None
         return relay, targets
-
-    async def stop_owned_hub(self) -> None:
-        """Stop the fallback ``BrowserExtensionHub`` if this controller created it."""
-        if self._owns_hub and self._hub is not None:
-            hub, self._hub, self._owns_hub = self._hub, None, False
-            with suppress(Exception):
-                await hub.stop()
 
 
 __all__ = ["ExtensionBrowserController"]

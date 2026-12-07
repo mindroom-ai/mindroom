@@ -130,14 +130,17 @@ def changed(node: WorkflowNode, outcome: Outcome) -> bool:
     return same_as is not None and not (state is WorkflowNodeState.COMPLETED and result_digest(result) == same_as)
 
 
-def indeterminate(node: WorkflowNode, said: object = None) -> Outcome:
+def indeterminate(node: WorkflowNode, said: object = None, *, cause: str | None = None) -> Outcome:
     """Return the end of a call that may have run, with what its tool *said* when it failed after it was invoked."""
     message = (
         f"This call may already have run (attempt {node.attempt}). Check its effect; "
         f'to run it again call workflow_write(action="resume", run_id=..., rerun=["n{node.seq}"]).'
     )
     message = f"{said}\n\n{message}" if said else message
-    return WorkflowNodeState.INDETERMINATE, None, {"kind": "indeterminate", "message": message}
+    error: dict[str, object] = {"kind": "indeterminate", "message": message}
+    if cause is not None:
+        error["cause"] = cause
+    return WorkflowNodeState.INDETERMINATE, None, error
 
 
 def unless_proven(node: WorkflowNode, started: bool | None, safe: Outcome, said: object = None) -> Outcome:

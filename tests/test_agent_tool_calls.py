@@ -17,8 +17,9 @@ import pytest
 
 from mindroom.agent_loop.spec import RunContext, UnstoredSession
 from mindroom.agent_loop.tools import offered_toolkits
+from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.approval import tool_owners as approval_tools
-from mindroom.config.agent import AgentConfig
+from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.calls import CallsConfig, LiveCallProfile
@@ -28,6 +29,7 @@ from mindroom.config.personal_agents import PersonalAgentInstance, PersonalAgent
 from mindroom.config.personal_rooms import PersonalRoomsConfig
 from mindroom.config.slack import SlackConfig
 from mindroom.llm.media import Image
+from mindroom.matrix.state import MatrixState
 from mindroom.mcp.config import MCPServerConfig
 from mindroom.message_target import MessageTarget
 from mindroom.session_storage.types import ConversationSession
@@ -38,15 +40,23 @@ from mindroom.tool_system.context_scope import current_call, current_tool_call, 
 from mindroom.tool_system.declarations import ApprovalAlias, ToolCategory, ToolFileAccess, ToolMetadata
 from mindroom.tool_system.progress import structured_tool_result
 from mindroom.tool_system.registry import ToolRegistry
-from mindroom.tool_system.runtime_context import call_progress_sink_scope, current_execution_identity
+from mindroom.tool_system.runtime_context import (
+    DetachedRequesterContext,
+    DetachedToolRuntime,
+    call_progress_sink_scope,
+    current_execution_identity,
+)
 from mindroom.tool_system.tool_access import ToolKey, UnknownToolError
 from mindroom.tool_system.tool_function import AdaptedToolkit, ToolFunction, ToolGate, ToolOutcome, ToolValue
 from mindroom.tool_system.tool_hooks import run_async_entrypoint_blocking_call
 from mindroom.tool_system.toolkits import adapt_callable, adapt_toolkit
+from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, TurnRestrictions, default_capability_denial_message
 from mindroom.workers.placements import DedicatedWorkerPlacement, dedicated_worker_placement
+from tests.access_schema_support import with_responder_access
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.conftest import gc_paused, make_conversation_reader_mock, make_relation_lookup, test_runtime_paths
+from tests.matrix_state_helpers import save_matrix_state
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -154,6 +164,87 @@ def test_a_catalog_cannot_be_built_for_a_run_without_a_session(tmp_path: Path) -
             store=None,
             middleware=(),
             max_tool_calls_per_turn=None,
+        )
+
+
+def test_detached_catalog_keeps_its_session_placement(tmp_path: Path) -> None:
+    """The catalog resolves placement in the headless turn's session."""
+    config = Config(agents={"helper": AgentConfig(display_name="Helper")})
+    requester = "@alice:test"
+    session = ConversationSession(session_id="session", kind="agent", owner_id="helper")
+    identity = ToolExecutionIdentity("headless", "helper", requester, None, None, None, session.session_id)
+    paths = test_runtime_paths(tmp_path)
+    requester_context = DetachedRequesterContext(
+        requester,
+        config,
+        paths,
+        AgentReplyMembershipIndex(),
+        lambda: config,
+        None,
+    )
+    authority = DetachedToolRuntime(requester_context, identity)
+    catalog = agent_tool_calls.PreparedAgentToolCatalog(
+        run=RunContext(run_id="run", user_id=requester, session=session),
+        authority=authority,
+        store=None,
+        middleware=(),
+        max_tool_calls_per_turn=None,
+    )
+
+    placement = DedicatedWorkerPlacement("c" * 32)
+    assert catalog.worker_target().placement is None
+    with dedicated_worker_placement(session.session_id, placement):
+        assert catalog.worker_target().placement == placement
+    assert catalog.worker_target().placement is None
+
+
+@pytest.mark.asyncio
+async def test_detached_authorizer_enforces_the_prepared_catalog_filter(tmp_path: Path) -> None:
+    """A roomless requester with access still cannot invoke a filtered prepared function."""
+    requester = "@alice:test"
+    config = with_responder_access(
+        Config(agents={"helper": AgentConfig(display_name="Helper")}),
+        "helper",
+        users=[requester],
+    )
+    session = ConversationSession(session_id="session", kind="agent", owner_id="helper")
+    identity = ToolExecutionIdentity("headless", "helper", requester, None, None, None, session.session_id)
+    authority = DetachedRequesterContext(
+        requester,
+        config,
+        test_runtime_paths(tmp_path),
+        AgentReplyMembershipIndex(),
+        lambda: config,
+        None,
+    )
+    catalog = agent_tool_calls.PreparedAgentToolCatalog(
+        run=RunContext(run_id="run", user_id=requester, session=session),
+        authority=DetachedToolRuntime(
+            authority,
+            identity,
+            tool_function_filter=lambda function: function.name == "keep",
+        ),
+        store=None,
+        middleware=(),
+        max_tool_calls_per_turn=None,
+    )
+
+    def keep() -> str:
+        return "kept"
+
+    def drop() -> str:
+        return "dropped"
+
+    await catalog.prepare(_authored([_toolkit("actions", keep, drop)], {}))
+    target = catalog.worker_target()
+    await approval_tools.authorize_prepared_tool_call(
+        await catalog.bind(ToolKey("agent", "keep")),
+        expected_worker_target=target,
+    )
+    with pytest.raises(PermissionError, match="no longer permits this prepared CLI call"):
+        await approval_tools.authorize_prepared_tool_call(
+            await catalog.bind(ToolKey("agent", "drop")),
+            expected_worker_target=target,
         )
 
 
@@ -1115,6 +1206,67 @@ async def test_a_prepared_cli_call_survives_the_placement_its_subagent_turn_adds
         await approval_tools.authorize_prepared_tool_call(binding, expected_worker_target=expected)
 
 
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize(
+    ("dropped", "replacement", "permitted"),
+    [
+        ("!room-b:example.test", None, True),
+        ("room-b", None, True),
+        ("room-a", "!room-a:example.test", True),
+        ("room-a", None, False),
+        ("#unresolved:example.test", None, False),
+    ],
+)
+async def test_prepared_team_call_room_reload(
+    tmp_path: Path,
+    dropped: str,
+    replacement: str | None,
+    permitted: bool,
+) -> None:
+    """A prepared team member call keeps its team grant only when the active room is not revoked."""
+
+    def action() -> str:
+        return "executed"
+
+    catalog = await _catalog(tmp_path, [_function(action)])
+    runtime = catalog.runtime_context
+    assert runtime is not None
+    room_a = "!room-a:example.test"
+    room_b = "!room-b:example.test"
+    state = MatrixState()
+    state.add_room("room-a", room_a, "", "Room A")
+    state.add_room("room-b", room_b, "", "Room B")
+    save_matrix_state(state, runtime.runtime_paths)
+    kept = room_b if dropped == "room-a" else room_a
+    config = Config(
+        agents={"helper": AgentConfig(display_name="Helper")},
+        teams={"crew": TeamConfig(display_name="Crew", role="Help", agents=["helper"], rooms=[kept, dropped])},
+    )
+    current = with_responder_access(config, "crew", users=[runtime.requester_id])
+    runtime = replace(
+        runtime,
+        config=config,
+        config_provider=lambda: current,
+        target=replace(runtime.target, room_id=room_a),
+        transport_agent_name="crew",
+    )
+    catalog.authority = runtime
+    catalog.allow_team_member = True
+    binding = await catalog.bind(ToolKey("actions", "action"))
+    expected_target = catalog.worker_target()
+    await approval_tools.authorize_prepared_tool_call(binding, expected_worker_target=expected_target)
+
+    current = config.model_copy(deep=True)
+    current.teams["crew"].rooms = [kept] if replacement is None else [kept, replacement]
+    authorize = approval_tools.authorize_prepared_tool_call(binding, expected_worker_target=expected_target)
+    if permitted:
+        await authorize
+    else:
+        with pytest.raises(PermissionError, match="no longer permits"):
+            await authorize
+
+
 def _remove_helper(config: Config) -> None:
     del config.agents["helper"]
 
@@ -1161,6 +1313,7 @@ _CONFIG_EDITS: dict[str, tuple[Callable[[Config], object], bool]] = {
     "room_model_added": (lambda config: config.room_models.__setitem__("lobby", "spare"), True),
     "own_room_appended": (lambda config: config.agents["helper"].rooms.append("new-room"), True),
     "own_room_removed": (lambda config: config.agents["helper"].rooms.remove("lobby"), False),
+    "own_active_room_removed": (lambda config: config.agents["helper"].rooms.remove("!room:test"), False),
     "memory_search_exclude": (lambda config: config.memory.search.exclude.append("archive/**"), False),
     "default_tools": (lambda config: setattr(config.defaults, "tools", ["calculator"]), False),
     "default_worker_routing": (lambda config: setattr(config.defaults, "worker_scope", "user"), False),
@@ -1283,7 +1436,12 @@ async def test_a_prepared_cli_call_survives_config_edits_that_leave_its_agent_un
     catalog = await _catalog(tmp_path, [_function(action)])
     config = Config(
         agents={
-            "helper": AgentConfig(display_name="Helper", tools=["shell"], instructions=["Be brief."], rooms=["lobby"]),
+            "helper": AgentConfig(
+                display_name="Helper",
+                tools=["shell"],
+                instructions=["Be brief."],
+                rooms=["!room:test", "lobby"],
+            ),
             "other": AgentConfig(display_name="Other", instructions=["Be thorough."]),
         },
         models={

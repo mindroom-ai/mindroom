@@ -24,7 +24,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Self, cast
+from typing import TYPE_CHECKING, Self, TypedDict, cast, overload
 
 from mindroom.script_runs.launch_contract import ENTRY_ENV, RUN_ID_ENV
 from mindroom.script_runs.transport import (
@@ -70,6 +70,7 @@ __all__ = [
     "sleep_until",
     "spawn",
     "state",
+    "status",
     "tool",
 ]
 
@@ -114,11 +115,16 @@ _BAD_LIMIT = "max_concurrent must be a whole number of at least 1."
 
 
 class WorkflowError(RuntimeError):
-    """Base error; `kind` is a stable word and the message says what to do next."""
+    """Base error; `kind` governs replay safety and the message says what to do next.
 
-    def __init__(self, message: str, *, kind: str = "failed") -> None:
+    `cause` is optional diagnostic metadata: `"timeout"` on an indeterminate agent call explains why it stopped.
+    With `kind == "indeterminate"`, always check for side effects before retrying, regardless of `cause`.
+    """
+
+    def __init__(self, message: str, *, kind: str = "failed", cause: str | None = None) -> None:
         super().__init__(message)
         self.kind = kind
+        self.cause = cause
 
 
 class AgentError(WorkflowError):
@@ -137,10 +143,11 @@ class ToolError(WorkflowError):
         message: str,
         *,
         kind: str = "failed",
+        cause: str | None = None,
         call_id: str | None = None,
         status: str | None = None,
     ) -> None:
-        super().__init__(message, kind=kind)
+        super().__init__(message, kind=kind, cause=cause)
         self.call_id = call_id
         self.status = status
 
@@ -288,6 +295,9 @@ class _Gateway:
     def log(self, text: str) -> None:
         self._request("POST", "log", {"text": text})
 
+    def status(self, text: str | None) -> None:
+        self._request("POST", "status", {"text": text})
+
     def finish(self, *, result: object = None, error: str | None = None) -> None:
         self._request("POST", "finish", {"result": result} if error is None else {"error": error})
 
@@ -357,7 +367,12 @@ def _failure(receipt: dict[str, object], error_type: type[WorkflowError]) -> Wor
     """Return what a call whose node ended without a result raises: its message, and its kind to branch on."""
     details = cast("dict[str, object]", receipt.get("error") or {})
     message = str(details.get("message") or f"The call ended {receipt['state']}.")
-    return error_type(message, kind=str(details.get("kind") or receipt["state"]))
+    raw_cause = details.get("cause")
+    return error_type(
+        message,
+        kind=str(details.get("kind") or receipt["state"]),
+        cause=raw_cause if isinstance(raw_cause, str) and raw_cause else None,
+    )
 
 
 def _check_options(function: str, given: Iterable[str], allowed: frozenset[str]) -> None:
@@ -1008,6 +1023,13 @@ def log(text: str) -> None:
     _gateway().log(str(text))
 
 
+def status(text: str | None) -> None:
+    """Replace the run's live progress text, or clear it with None or an empty string."""
+    _current_lane("status")
+    normalized = None if text is None else str(text).strip() or None
+    _gateway().status(normalized)
+
+
 def now() -> datetime:
     """Return the current UTC time, remembered across resume."""
     _require_durable("now")
@@ -1035,22 +1057,53 @@ def inbox(wait_seconds: float = 0) -> dict[str, object]:
     return cast("dict[str, object]", _call("inbox", {"wait_seconds": wait}))
 
 
-class state:  # noqa: N801 - public SDK namespace matching the spec (`state.get` / `state.set`).
+class _VersionedState(TypedDict):
+    found: bool
+    value: object
+    version: int
+
+
+class state:  # noqa: N801 - public SDK namespace.
     """The run's shared values, also readable and writable by its agents."""
 
     @staticmethod
     def get(key: str, default: object = None) -> object:
-        """Return the shared JSON value stored under *key* directly, or *default* when absent (unlike agent get_shared_state, which returns {key, found, value})."""
+        """Return the shared JSON value stored under *key* directly, or *default* when absent."""
         _current_lane("state")
         entry = cast("dict[str, object]", _call("state", {"op": "get", "key": str(key)}))
         return entry["value"] if entry.get("found") else default
 
     @staticmethod
-    def set(key: str, value: object) -> None:
-        """Store any JSON value (pass the value directly; don't json.dumps it) under *key* in shared state; last write wins, so pick one writer per key."""
+    def get_versioned(key: str) -> _VersionedState:
+        """Return {found, value, version}; an absent key has value None and version 0."""
+        _current_lane("state")
+        # A distinct call digest prevents replaying a historical state.get result that has no version.
+        return cast("_VersionedState", _call("state", {"op": "get_versioned", "key": str(key)}))
+
+    @staticmethod
+    @overload
+    def set(key: str, value: object, *, expected_version: None = None) -> None: ...
+
+    @staticmethod
+    @overload
+    def set(key: str, value: object, *, expected_version: int) -> dict[str, object]: ...
+
+    @staticmethod
+    def set(key: str, value: object, *, expected_version: int | None = None) -> dict[str, object] | None:
+        """Write a JSON value under *key* and return None when unconditional.
+
+        With *expected_version*, create only if absent (0) or update only on a match (>0).
+        Return {key, saved, version} on success or {key, saved: False, conflict: True, version} on conflict.
+        On conflict, call state.get_versioned(key) again before retrying.
+        """
         _current_lane("state")
         json.dumps(value, allow_nan=False)
-        _call("state", {"op": "set", "key": str(key), "value": value})
+        # A distinct operation makes older gateways reject CAS instead of writing unconditionally.
+        args = {"op": "set" if expected_version is None else "set_versioned", "key": str(key), "value": value}
+        if expected_version is not None:
+            args["expected_version"] = expected_version
+        result = _call("state", args)
+        return None if expected_version is None else cast("dict[str, object]", result)
 
 
 def _submit_group(

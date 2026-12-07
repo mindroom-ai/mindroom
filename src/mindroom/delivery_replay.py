@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import secrets
+import stat
 from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -30,6 +31,13 @@ __all__ = [
 # Every claim rewrites its scope's replay file, so one scope must not grow it without bound;
 # the limit applies separately to its nonces, event ids, and thread keys.
 _MAX_LIVE_CLAIMS_PER_SCOPE = 10_000
+
+
+def _lstat_mode(path: Path) -> int:
+    try:
+        return path.lstat().st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return 0
 
 
 class DeliveryEventClaim(StrEnum):
@@ -294,10 +302,10 @@ class DeliveryReplayStore:
         try:
             if (
                 path is None
-                or path.parent.is_symlink()
-                or not path.is_file(follow_symlinks=False)
-                or path.with_name(f"{path.name}.lock").is_symlink()
-                or self.root.is_symlink()
+                or stat.S_ISLNK(_lstat_mode(path.parent))
+                or not stat.S_ISREG(_lstat_mode(path))
+                or stat.S_ISLNK(_lstat_mode(path.with_name(f"{path.name}.lock")))
+                or stat.S_ISLNK(_lstat_mode(self.root))
             ):
                 return False
             self._split_legacy_store()
@@ -324,7 +332,11 @@ class DeliveryReplayStore:
 
     def _split_legacy_store(self) -> None:
         legacy_path = self.legacy_shared_file
-        if legacy_path is None or not legacy_path.exists():
+        if legacy_path is None:
+            return
+        try:
+            legacy_path.stat()
+        except (FileNotFoundError, NotADirectoryError):
             return
         legacy_lock_path = legacy_path.with_name(f"{legacy_path.name}.lock")
         with advisory_file_lock(legacy_lock_path):

@@ -853,22 +853,20 @@ class WorkflowEngine:
                         self.launched.pop(attempt, None)
                         self._wake_run_nodes(run.run_id)
 
-                end = asyncio.ensure_future(
-                    asyncio.to_thread(
-                        self.store.update_run,
-                        run.run_id,
-                        run.epoch,
-                        state=state,
-                        error=error,
-                        finished_at=at,
-                        runtime_seconds_left=current.runtime_seconds_left if left is None else left,
-                        previous_source_digest=(
-                            current.previous_source_digest
-                            if previous_source_digest is _UNSET
-                            else previous_source_digest
-                        ),
+                commit_end = partial(
+                    self.store.update_run,
+                    run.run_id,
+                    run.epoch,
+                    state=state,
+                    error=error,
+                    finished_at=at,
+                    runtime_seconds_left=current.runtime_seconds_left if left is None else left,
+                    previous_source_digest=(
+                        current.previous_source_digest if previous_source_digest is _UNSET else previous_source_digest
                     ),
                 )
+                commit_end = partial(commit_end, status_text=None) if state is WorkflowRunState.STARTING else commit_end
+                end = asyncio.ensure_future(asyncio.to_thread(commit_end))
                 # What is kept per attempt goes with the write: a task cancelled at the commit leaves none of it behind.
                 end.add_done_callback(forget)
                 ended_run = await asyncio.shield(end)
@@ -1014,6 +1012,7 @@ class WorkflowEngine:
             owner=owner,
             job_id=job_id,
             script_run_id=None,
+            status_text=None,
             result=None,
             error=None,
             finished_at=None,
@@ -1140,6 +1139,10 @@ class WorkflowEngine:
         outer = self.store.get_run(str(child.parent_run_id))
         key = f"{child.parent_node_key}/{child.run_id}"
         existing = self.store.get_node(outer.run_id, key)
+        links = {"child_run_id": child.run_id}
+        parent = self.store.get_node(outer.run_id, child.parent_node_key) if child.parent_node_key is not None else None
+        if parent is not None:
+            links["parent_generation"] = str(parent.generation)
         group = WorkflowNode(
             run_id=outer.run_id,
             key=key,
@@ -1154,7 +1157,7 @@ class WorkflowEngine:
             attempt=outer.attempt,
             label=child.title or "workflow",
             started_at=utc_timestamp(),
-            links={"child_run_id": child.run_id},
+            links=links,
         )
         with suppress(SupersededAttemptError):
             await asyncio.to_thread(self.store.put_node, group, outer.epoch)

@@ -2,18 +2,23 @@
 
 from __future__ import annotations
 
+import asyncio
+import errno
+import hashlib
 import json
 import math
 import sqlite3
 from contextlib import closing
 from pathlib import Path
 from typing import TYPE_CHECKING
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 from structlog.testing import capture_logs
 
-from mindroom.config.agent import AgentConfig
+from mindroom.attachments.storage import _recover_attachment_record, load_attachment, register_local_attachment
+from mindroom.config.agent import AgentConfig, TeamConfig
+from mindroom.config.knowledge import KnowledgeBaseConfig, KnowledgeGitConfig
 from mindroom.config.knowledge_graph import KnowledgeGraphConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
@@ -23,7 +28,10 @@ from mindroom.delivery_replay import DeliveryReplayStoreError
 from mindroom.event_journal import turn_rows
 from mindroom.event_journal.legacy_ledger import import_all_legacy_ledger_files
 from mindroom.external_triggers.store import external_trigger_replay_store
+from mindroom.history.session_context import scope_session_database_path
 from mindroom.history.session_runs import matrix_turns
+from mindroom.history.types import HistoryScope
+from mindroom.knowledge.indexing_config import knowledge_git_dir
 from mindroom.knowledge_graph.episodes import RUN_DONE
 from mindroom.knowledge_graph.ingestion import migrate_legacy_knowledge_graph_ingestion_state
 from mindroom.knowledge_graph.scope import graph_scope
@@ -33,19 +41,25 @@ from mindroom.matrix.sync_continuity import migrate_legacy_sync_continuity_files
 from mindroom.mcp_gateway.store import GatewayOAuthStore, migrate_existing_gateway_oauth_store
 from mindroom.memory.auto_flush import migrate_legacy_auto_flush_state
 from mindroom.oauth.spotify import migrate_legacy_spotify_credentials
-from mindroom.orchestration.storage_preparation import prepare_runtime_storage
+from mindroom.orchestration.storage_preparation import prepare_configured_storage, prepare_runtime_storage
 from mindroom.orchestrator import _MultiAgentOrchestrator, main
+from mindroom.reactive_triggers.store import ReactiveTriggerStore, reactive_trigger_db_path
 from mindroom.session_storage.agent_storage import (
     agent_session_database_path,
     create_agent_state_storage,
     create_session_storage,
+    prepare_configured_conversation_storage,
 )
-from mindroom.session_storage.schema import LOG_VERSION, layout_version, quote_identifier
+from mindroom.session_storage.schema import LOG_VERSION, TableNames, layout_version, quote_identifier
+from mindroom.session_storage.store import connect_by_name, open_prepared_conversation_store
 from mindroom.session_storage.types import ConversationSession
-from mindroom.tool_system.worker_routing import agent_state_root_path
+from mindroom.slack.legacy_watch_migration import migrate_startup_slack_watches
+from mindroom.storage_format import finalize_storage_format
+from mindroom.tool_system.worker_routing import agent_state_root_path, worker_dir_name, worker_root_path
 from tests.conftest import seed_session
 
 if TYPE_CHECKING:
+    import os
     from collections.abc import Iterator
 
     from mindroom.constants import RuntimePaths
@@ -75,7 +89,42 @@ async def test_fresh_storage_migrations_do_not_initialize_stores(tmp_path: Path)
     assert migrate_legacy_sync_continuity_files(root) == 0
     assert await migrate_legacy_auto_flush_state(paths, Config()) == 0
     assert await migrate_legacy_knowledge_graph_ingestion_state(paths, Config()) == 0
+    await prepare_configured_conversation_storage(paths, Config())
+    await migrate_startup_slack_watches(paths, Config())
+    assert not reactive_trigger_db_path(paths.control_state_root).exists()
     assert not root.exists()
+
+
+async def test_startup_database_connection_does_not_create_a_missing_file(tmp_path: Path) -> None:
+    """A candidate may disappear after discovery, but the startup connection cannot recreate it."""
+    database = tmp_path / "sessions" / "agent_a.db"
+    database.parent.mkdir()
+    with pytest.raises(sqlite3.OperationalError, match="unable to open database file"):
+        connect_by_name(database, create=False)
+    assert not database.exists()
+
+
+@pytest.mark.parametrize("vanishes", [False, True])
+async def test_read_only_database_open_treats_a_file_disappearing_after_stat_as_missing(
+    tmp_path: Path,
+    vanishes: bool,
+) -> None:
+    """A real SQLite error is not suppressed if the file still exists."""
+    database = tmp_path / "agent_a.db"
+    database.touch()
+
+    def connect(*_args: object, **_kwargs: object) -> None:
+        if vanishes:
+            database.unlink()
+        msg = "unable to open database file"
+        raise sqlite3.OperationalError(msg)
+
+    with patch("mindroom.session_storage.store.sqlite3.connect", side_effect=connect):
+        if vanishes:
+            assert open_prepared_conversation_store(database) is None
+        else:
+            with pytest.raises(sqlite3.OperationalError, match="unable to open database file"):
+                open_prepared_conversation_store(database)
 
 
 async def test_startup_skips_unreadable_graph_ingestion_directory(
@@ -254,6 +303,7 @@ async def test_post_config_migrations_run_before_the_runtime_is_created(tmp_path
 
     def inspect_state(**_kwargs: object) -> None:
         assert not queue.exists()
+        assert not (root / "tracking" / "storage_format.json").exists()  # Journal binding is still pending.
         assert json.loads(flush.read_bytes())["scopes"]["agents/off"]["session"]["seq"] is None
         assert "recheck_at" not in json.loads(graph.read_bytes())["sessions"]["session"]
         assert not list(root.rglob("*.db"))
@@ -443,16 +493,16 @@ async def test_bridge_boot_upgrades_normalized_agent_db_before_resolving_legacy_
     assert json.loads(graph.read_bytes())["sessions"]["healthy"]["markers"]["conversation"] == [covered.seq, RUN_DONE]
 
 
-@pytest.mark.parametrize("agent_order", [("off", "off_"), ("off_", "off")], ids=["active-first", "active-last"])
-async def test_progress_keeps_history_markers_when_configured_agent_scopes_collide(
+@pytest.mark.parametrize("agent_order", [("agent_a", "agent_b"), ("agent_b", "agent_a")])
+async def test_startup_keeps_history_markers_when_configured_agents_share_a_workspace(
     tmp_path: Path,
     agent_order: tuple[str, str],
 ) -> None:
-    """Do not choose between two logs for one progress file, even if only one agent currently uses it."""
+    """Never assume the only existing DB's cursor can be reused by an agent that has not replied yet."""
     paths = _paths(tmp_path)
     agents = {
-        "off": AgentConfig(display_name="Active", memory_backend="file", knowledge_graph=True),
-        "off_": AgentConfig(display_name="Inactive", memory_backend="none", knowledge_graph=False),
+        "agent_a": AgentConfig(display_name="Agent A", memory_backend="none", knowledge_graph=False),
+        "agent_b": AgentConfig(display_name="Agent B", memory_backend="file", knowledge_graph=True),
     }
     config = Config(
         agents={name: agents[name] for name in agent_order},
@@ -460,40 +510,166 @@ async def test_progress_keeps_history_markers_when_configured_agent_scopes_colli
         knowledge_graph=KnowledgeGraphConfig(model="test"),
     )
     config.memory.auto_flush.enabled = True
-    assert config.knowledge_graph_agents() == ["off"]
-    active = create_session_storage("off", config, paths, None)
-    inactive = create_session_storage("off_", config, paths, None)
-    assert active.path.parent == inactive.path.parent
-    assert active.path != inactive.path
-    _seed_turns(active, "history", "covered", "later")
-    _seed_turns(inactive, "history", "unrelated", "more-unrelated")
+    workspace = paths.storage_root / "agents" / "agent_a"
+    workspace.mkdir(parents=True)
+    workspace.with_name("agent_b").symlink_to(workspace, target_is_directory=True)
+    owner = create_session_storage("agent_a", config, paths, None)
+    _seed_turns(owner, "history", "covered", "later")
+    peer_db = agent_session_database_path("agent_b", config, paths, None)
+    assert owner.path.parent == peer_db.parent
+    assert not peer_db.exists()
 
-    flush, graph = _legacy_progress_files(paths, config, "off", history="covered")
-    assert graph.stem == graph_scope("off_", config, paths, None).graph_name
+    flush, graph = _legacy_progress_files(paths, config, "agent_a", history="covered", second="older")
+    assert graph.stem == graph_scope("agent_b", config, paths, None).graph_name
     flush_payload = json.loads(flush.read_bytes())
     graph_payload = json.loads(graph.read_bytes())
-    flush_payload["scopes"]["agents/off"]["independent"] = {"marker": [], "recheck_at": 1}
-    graph_payload["sessions"]["independent"] = {"markers": {"conversation": [7, RUN_DONE]}, "recheck_at": 1}
+    flush_payload["scopes"]["agents/agent_a"]["empty"] = {"marker": []}
+    flush_payload["scopes"]["agents/agent_a"]["current"] = {"seq": 7, "recheck_at": 1}
+    graph_payload["sessions"]["empty"] = {"markers": {}, "recheck_at": 1}
+    graph_payload["sessions"]["current"] = {"markers": {"conversation": [7, RUN_DONE]}, "recheck_at": 1}
     _write(flush, flush_payload)
     _write(graph, graph_payload)
 
-    with capture_logs() as logs:
-        assert await migrate_legacy_auto_flush_state(paths, config) == 1
-        assert await migrate_legacy_knowledge_graph_ingestion_state(paths, config) == 1
+    class ReachedRuntimeError(Exception):
+        pass
 
-    warnings = [log for log in logs if log["log_level"] == "warning"]
-    assert [(log["event"], log.get("scope", log.get("graph"))) for log in warnings] == [
-        ("Memory auto-flush migration found an ambiguous scope", "agents/off"),
-        ("Knowledge graph migration found an ambiguous scope", graph.stem),
+    with (
+        patch("mindroom.orchestrator.setup_logging"),
+        patch("mindroom.orchestrator.load_startup_config", return_value=config),
+        patch("mindroom.orchestrator._MultiAgentOrchestrator", side_effect=ReachedRuntimeError),
+        patch("mindroom.memory.legacy_auto_flush.open_prepared_conversation_store", side_effect=AssertionError),
+        patch("mindroom.knowledge_graph.legacy_ingestion.open_prepared_conversation_store", side_effect=AssertionError),
+        capture_logs() as logs,
+        pytest.raises(ReachedRuntimeError),
+    ):
+        await main(log_level="INFO", runtime_paths=paths, api=False)
+
+    warnings = [log for log in logs if log["log_level"] == "warning" and "unresolved_count" in log]
+    assert warnings == [
+        {
+            "event": "Memory auto-flush legacy cursors unresolved in a shared workspace",
+            "log_level": "warning",
+            "scope": "agents/agent_a",
+            "unresolved_count": 2,
+        },
+        {
+            "event": "Knowledge graph legacy cursors unresolved in a shared workspace",
+            "log_level": "warning",
+            "graph": graph.stem,
+            "unresolved_count": 2,
+        },
     ]
-    flush_entries = json.loads(flush.read_bytes())["scopes"]["agents/off"]
+    flush_entries = json.loads(flush.read_bytes())["scopes"]["agents/agent_a"]
     graph_entries = json.loads(graph.read_bytes())["sessions"]
-    assert flush_entries["history"] == flush_payload["scopes"]["agents/off"]["history"]
-    assert graph_entries["history"] == graph_payload["sessions"]["history"]
-    assert flush_entries["independent"]["seq"] is None
-    assert graph_entries["independent"]["markers"] == {"conversation": [7, RUN_DONE]}
-    assert "recheck_at" not in flush_entries["independent"]
-    assert "recheck_at" not in graph_entries["independent"]
+    for session in ("history", "second"):
+        assert flush_entries[session] == flush_payload["scopes"]["agents/agent_a"][session]
+        assert graph_entries[session] == graph_payload["sessions"][session]
+    assert flush_entries["empty"]["seq"] is None
+    assert "marker" not in flush_entries["empty"]
+    assert flush_entries["current"]["seq"] == 7
+    assert "recheck_at" not in flush_entries["current"]
+    assert graph_entries["empty"]["markers"] == {}
+    assert "recheck_at" not in graph_entries["empty"]
+    assert graph_entries["current"]["markers"] == {"conversation": [7, RUN_DONE]}
+    assert "recheck_at" not in graph_entries["current"]
+    assert not peer_db.exists()
+
+    blockers = await prepare_configured_storage(paths, config)
+    assert f"knowledge_graph: unresolved shared-workspace legacy cursors in {graph.stem}" in blockers
+    [volume] = finalize_storage_format(paths, blockers=blockers)
+    assert not volume.stamp_path.exists()
+
+
+@pytest.mark.parametrize(
+    ("fixture_path", "before"),
+    [
+        ("conversation_layout_3/agent_code.sql", 3),
+        ("legacy_agno3/storage/agent_code.sql", None),
+    ],
+)
+async def test_post_config_sweep_upgrades_a_released_sibling_database(
+    tmp_path: Path,
+    fixture_path: str,
+    before: int | None,
+) -> None:
+    """Only the config-aware sweep finds a released DB whose name does not match the shared directory."""
+    paths = _paths(tmp_path)
+    config = Config(agents={name: AgentConfig(display_name=name) for name in ("agent_a", "alias_agent")})
+    workspace = paths.storage_root / "agents" / "agent_a"
+    workspace.mkdir(parents=True)
+    workspace.with_name("alias_agent").symlink_to(workspace, target_is_directory=True)
+    database = agent_session_database_path("alias_agent", config, paths, None)
+    database.parent.mkdir()
+    fixture = Path(__file__).parent / "fixtures" / fixture_path
+    names = TableNames("alias_agent")
+    with closing(sqlite3.connect(database)) as db:
+        db.executescript(fixture.read_text(encoding="utf-8").replace("code_sessions", names.sessions))
+    await prepare_runtime_storage(paths)
+    with closing(sqlite3.connect(database)) as db:
+        assert layout_version(db, names) == before
+    await prepare_configured_conversation_storage(paths, config)
+    with closing(sqlite3.connect(database)) as db:
+        assert layout_version(db, names) == LOG_VERSION
+
+
+@pytest.mark.parametrize("inaccessible", [False, True])
+async def test_post_config_sweep_upgrades_an_empty_configured_team_database(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    inaccessible: bool,
+) -> None:
+    """Config supplies the owner absent from an empty pre-v4 database, without initializing a missing store."""
+    paths = _paths(tmp_path)
+    config = Config(
+        agents={"helper": AgentConfig(display_name="Helper")},
+        teams={name: TeamConfig(display_name=name, role="Help", agents=["helper"]) for name in ("crew", "fresh")},
+    )
+    scope = HistoryScope(kind="team", scope_id="crew")
+    names = TableNames.of_team(scope)
+    database = scope_session_database_path(scope=scope, config=config, runtime_paths=paths, execution_identity=None)
+    missing = scope_session_database_path(
+        scope=HistoryScope(kind="team", scope_id="fresh"),
+        config=config,
+        runtime_paths=paths,
+        execution_identity=None,
+    )
+    database.parent.mkdir(parents=True)
+    fixture = Path(__file__).parent / "fixtures" / "conversation_layout_3" / "team_crew.sql"
+    with closing(sqlite3.connect(database)) as db, db:
+        db.executescript(fixture.read_text(encoding="utf-8"))
+        db.execute("PRAGMA foreign_keys = ON")
+        db.execute(f"DELETE FROM {quote_identifier(names.sessions)}")  # noqa: S608
+    if inaccessible:
+        lstat = Path.lstat
+
+        def deny_sessions(path: Path) -> os.stat_result:
+            if path in {database, database.parent}:
+                raise PermissionError(errno.EACCES, "cannot access sessions", path)
+            return lstat(path)
+
+        with monkeypatch.context() as denied:
+            denied.setattr(Path, "lstat", deny_sessions)
+            pre = await prepare_runtime_storage(paths)
+            post = await prepare_configured_storage(paths, config)
+            assert any(blocker.startswith("conversation_storage: skipped") for blocker in pre)
+            assert "conversation_storage: skipped team crew: PermissionError" in post
+            [status] = finalize_storage_format(paths, blockers=(*pre, *post))
+            assert not status.stamp_path.exists()
+    await prepare_runtime_storage(paths)
+    with closing(sqlite3.connect(database)) as db:
+        assert layout_version(db, names) == 3
+
+    blockers = await prepare_configured_storage(paths, config)
+    assert not blockers
+    assert finalize_storage_format(paths, blockers=blockers)[0].status == "current"
+
+    with closing(sqlite3.connect(database)) as db:
+        assert layout_version(db, names) == LOG_VERSION
+        assert db.execute(f"SELECT owner_kind, owner_id FROM {quote_identifier(names.log_meta)}").fetchone() == (  # noqa: S608
+            "team",
+            "crew",
+        )
+    assert not missing.exists()
 
 
 async def test_progress_does_not_guess_the_owner_when_a_removed_agents_database_remains(tmp_path: Path) -> None:
@@ -567,3 +743,388 @@ async def test_journal_bind_imports_removed_and_disabled_agents_before_bots_star
         assert await import_all_legacy_ledger_files(journal, storage_path=root) == 0
     finally:
         await runtime.stop()
+
+
+async def test_startup_adopts_attachments_without_loading_current_records(tmp_path: Path) -> None:
+    """Reuse the lazy loader's verified copy and deletion rules; current and linked records are not loaded."""
+    paths = _paths(tmp_path)
+    root = paths.storage_root
+    source = tmp_path / "source.md"
+    source.write_bytes(b"Attachment content")
+    attachments = root / "attachments"
+    legacy = {
+        "kind": "file",
+        "local_path": str(source),
+        "content_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+    }
+    good = _write(attachments / "good.json", legacy)
+    bad = _write(attachments / "bad.json", {**legacy, "content_sha256": "wrong"})
+    current = _write(attachments / "current.json", {**legacy, "local_path": str(root / "incoming_media" / "current")})
+    broken = attachments / "broken.json"
+    broken.write_text("{", encoding="utf-8")
+    outside = _write(tmp_path / "outside.json", legacy)
+    (attachments / "linked.json").symlink_to(outside)
+
+    with patch("mindroom.attachments.storage._recover_attachment_record", wraps=_recover_attachment_record) as recover:
+        await prepare_runtime_storage(paths)
+    assert {call.args[1] for call in recover.call_args_list} == {"good", "bad"}
+    retained = Path(json.loads(good.read_bytes())["local_path"])
+    assert retained.parent == root / "incoming_media"
+    assert retained.read_bytes() == source.read_bytes()
+    assert not bad.exists()
+    assert broken.read_bytes() == b"{"
+    assert json.loads(outside.read_bytes()) == legacy
+    mtimes = [path.stat().st_mtime_ns for path in (good, current, outside)]
+    await prepare_runtime_storage(paths)
+    assert [path.stat().st_mtime_ns for path in (good, current, outside)] == mtimes
+
+
+async def test_startup_rewrites_retained_attachments_after_storage_is_moved(tmp_path: Path) -> None:
+    """A restored storage root retains attachment IDs, context and bytes regardless of the retained naming scheme."""
+    original_root = tmp_path / "original"
+    paths = _paths(tmp_path)
+    records = []
+    for index, retained_name in enumerate((None, "matrix_event_media.txt")):
+        source = tmp_path / f"source_{index}.txt"
+        source.write_bytes(f"contents {index}".encode())
+        record = await asyncio.to_thread(
+            register_local_attachment,
+            original_root,
+            source,
+            kind="file",
+            filename=f"attachment_{index}.txt",
+            mime_type="text/plain",
+            room_id="!room:example.org",
+            thread_id="$thread",
+            retained_name=retained_name,
+        )
+        assert record is not None
+        records.append((record, source.read_bytes()))
+    assert records[0][0].local_path.name.startswith("att_")
+    assert records[1][0].local_path.name == "matrix_event_media.txt"
+    original_root.rename(paths.storage_root)
+    assert not original_root.exists()
+
+    # Relocation must only rewrite metadata, never recopy or rename retained bytes.
+    with patch("mindroom.attachments.storage.atomic_write_file_at", side_effect=AssertionError):
+        await prepare_runtime_storage(paths)
+
+    media = paths.storage_root / "incoming_media"
+    assert {entry.name for entry in media.iterdir()} == {record.local_path.name for record, _ in records}
+    for original, data in records:
+        relocated = media / original.local_path.name
+        expected = {**original.to_payload(), "local_path": str(relocated)}
+        metadata = paths.storage_root / "attachments" / f"{original.attachment_id}.json"
+        assert json.loads(metadata.read_bytes()) == expected
+        loaded = load_attachment(paths.storage_root, original.attachment_id)
+        assert loaded is not None
+        assert loaded.to_payload() == expected
+        assert loaded.local_path.read_bytes() == data
+
+
+@pytest.mark.parametrize(
+    ("opener", "error_number"),
+    [("open_regular_file_within_root", errno.EACCES), ("open_directory_within_root", errno.EMFILE)],
+)
+async def test_startup_keeps_moved_attachment_when_retained_media_is_temporarily_unreadable(
+    tmp_path: Path,
+    opener: str,
+    error_number: int,
+) -> None:
+    """A failed probe at the new root must not discard metadata by looking under the old root."""
+    original_root = tmp_path / "original"
+    source = tmp_path / "notes.txt"
+    source.write_bytes(b"restored attachment")
+    record = await asyncio.to_thread(
+        register_local_attachment,
+        original_root,
+        source,
+        kind="file",
+        room_id="!room:example.org",
+    )
+    assert record is not None
+    paths = _paths(tmp_path)
+    original_root.rename(paths.storage_root)
+    metadata = paths.storage_root / "attachments" / f"{record.attachment_id}.json"
+    original_bytes = metadata.read_bytes()
+
+    # Inject the open failure so the permission case is exercised even if pytest runs as root.
+    with (
+        patch(f"mindroom.attachments.storage.{opener}", side_effect=OSError(error_number, "temporary open failure")),
+        capture_logs() as logs,
+    ):
+        await prepare_runtime_storage(paths)
+
+    assert metadata.read_bytes() == original_bytes
+    assert any(
+        entry["event"] == "Could not verify relocated retained attachment; leaving record for retry"
+        and entry["log_level"] == "warning"
+        and entry["attachment_id"] == record.attachment_id
+        for entry in logs
+    )
+    loaded = load_attachment(paths.storage_root, record.attachment_id)
+    assert loaded is not None
+    assert loaded.attachment_id == record.attachment_id
+    assert loaded.room_id == record.room_id
+    assert loaded.local_path == paths.storage_root / "incoming_media" / record.local_path.name
+    assert loaded.local_path.read_bytes() == b"restored attachment"
+
+
+async def test_startup_converts_docker_worker_disk_records_without_a_daemon(tmp_path: Path) -> None:
+    """Adopt verified keys only, keeping the mounted file inert and an existing control record authoritative."""
+    paths = _paths(tmp_path)
+    root = paths.storage_root
+    worker_a = "v1:default:unscoped:agent_a"
+    worker_b = "v1:default:unscoped:agent_b"
+    worker_c = "v1:default:unscoped:agent_c"
+    control = root / "workers" / ".mindroom-worker-control"
+    mounted = {"worker_key": worker_a, "status": "running", "worker_id": "untrusted", "container_name": "untrusted"}
+    legacy = _write(worker_root_path(root, worker_a) / "metadata" / "worker.json", mounted)
+    _write(worker_root_path(root, worker_b) / "metadata" / "worker.json", mounted)
+    _write(worker_root_path(root, worker_c) / "metadata" / "worker.json", {"worker_key": worker_c, "status": "failed"})
+    current = {"worker_key": worker_c, "status": "idle", "startup_count": 7}
+    old_control = _write(control / worker_dir_name(worker_c) / "metadata" / "worker.json", {**current, "host_port": 9})
+    adopted = control / worker_dir_name(worker_a) / "metadata" / "worker.json"
+
+    with patch("mindroom.workers.backends.docker._load_docker_client_and_errors", side_effect=AssertionError):
+        await prepare_runtime_storage(paths)
+        fresh = json.loads(adopted.read_bytes())
+        assert (fresh["worker_key"], fresh["status"], fresh["startup_count"]) == (worker_a, "idle", 0)
+        assert fresh["worker_id"] == fresh["container_name"] != "untrusted"
+        assert json.loads(legacy.read_bytes()) == mounted
+        assert json.loads(old_control.read_bytes()) == current
+        assert not (control / worker_dir_name(worker_b)).exists()
+        mtimes = [path.stat().st_mtime_ns for path in (adopted, old_control)]
+        await prepare_runtime_storage(paths)
+        assert [path.stat().st_mtime_ns for path in (adopted, old_control)] == mtimes
+
+
+@pytest.mark.parametrize("invalid", ["workers-link", "control-link", "control-file"])
+async def test_startup_warns_once_for_unsafe_docker_worker_directories(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    invalid: str,
+) -> None:
+    """An unsafe root skips all Docker metadata migration with one warning, not a failure per worker."""
+    paths = _paths(tmp_path)
+    workers = paths.storage_root / "workers"
+    control = workers / ".mindroom-worker-control"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    if invalid == "workers-link":
+        workers.parent.mkdir()
+        workers.symlink_to(outside, target_is_directory=True)
+    else:
+        workers.mkdir(parents=True)
+        if invalid == "control-link":
+            control.symlink_to(outside, target_is_directory=True)
+        else:
+            control.write_bytes(b"not a directory")
+
+    await prepare_runtime_storage(paths)
+
+    warnings = [record for record in caplog.records if record.name.endswith(".legacy_docker_worker_metadata")]
+    [warning] = warnings
+    assert warning.levelname == "WARNING"
+    assert warning.getMessage().startswith("Skipping legacy Docker worker metadata:")
+    assert not list(outside.iterdir())
+
+
+async def test_post_config_adopts_local_git_and_slack_without_starting_their_services(tmp_path: Path) -> None:
+    """Network setup is neither needed nor attempted to resume Git adoption or commit Slack watches."""
+    paths = _paths(tmp_path)
+    assert paths.control_state_root is not None
+    worktree = tmp_path / "checkout"
+    worktree.mkdir()
+    git_dir = knowledge_git_dir(paths.storage_root, worktree)
+    staging = git_dir.with_name(git_dir.name + ".adopting")
+    staging.mkdir(parents=True)
+    (staging / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (worktree / "doc.md").write_text("Keep the checkout", encoding="utf-8")
+    config = Config(
+        knowledge_bases={
+            "docs": KnowledgeBaseConfig(
+                path=str(worktree),
+                git=KnowledgeGitConfig(repo_url="https://example.org/unreachable.git"),
+            ),
+        },
+    )
+    watch = {
+        "room_id": "!room:example.org",
+        "owner_id": "@owner:example.org",
+        "agent_name": "agent_a",
+        "team_id": "T01234567",
+        "slack_user_id": "U01234567",
+        "mentions": True,
+    }
+    watches = _write(paths.control_state_root / "slack" / "watches.json", {"watches": {"example": watch}})
+
+    class ReachedRuntimeError(Exception):
+        pass
+
+    def inspect_state(**_kwargs: object) -> None:
+        assert (git_dir / "HEAD").read_text(encoding="utf-8") == "ref: refs/heads/main\n"
+        assert not staging.exists()
+        assert (worktree / "doc.md").read_text(encoding="utf-8") == "Keep the checkout"
+        assert not watches.exists()
+        assert json.loads(watches.with_name("watches.json.migrated").read_bytes()) == {"watches": {"example": watch}}
+        assert ReactiveTriggerStore(paths).get_trigger("slack_watch_example") is not None
+        raise ReachedRuntimeError
+
+    with (
+        patch("mindroom.orchestrator.load_startup_config", return_value=config),
+        patch("mindroom.orchestrator._MultiAgentOrchestrator", side_effect=inspect_state),
+        patch("mindroom.knowledge.git_source.GitKnowledgeSource._run_git", side_effect=AssertionError),
+        pytest.raises(ReachedRuntimeError),
+    ):
+        await main(log_level="INFO", runtime_paths=paths, api=False)
+
+
+@pytest.mark.parametrize("failure", [None, "bind", "read", "pre_config", "post_config"])
+async def test_runtime_finalizes_after_journal_binding_and_ledger_import(tmp_path: Path, failure: str | None) -> None:
+    """A clean import stamps before serving; refusal or retryable I/O leaves v0 for the next start."""
+    paths = _paths(tmp_path)
+    root = paths.storage_root
+    payload = {
+        "schema_version": 1,
+        "records": {
+            "$event": {
+                "anchor_event_id": "$event",
+                "source_event_ids": ["$event"],
+                "completed": True,
+                "timestamp": 1,
+            },
+        },
+    }
+    ledger = _write(root / "tracking" / "old_responded.json", payload)
+    malformed = _write(root / "tracking" / "malformed_responded.json", {})
+    malformed.write_text("{")
+    stamp = root / "tracking" / "storage_format.json"
+    config = Config()
+    if failure == "pre_config":
+        _write(root / "mcp_gateway" / "oauth.sqlite3", "unreadable database")
+    elif failure == "post_config":
+        config = Config(agents={"live": AgentConfig(display_name="Live")})
+        _write(
+            root / "tracking" / "memory_auto_flush.json",
+            {"scopes": {"agents/live": {"session": {"marker": [1, "r"]}}}},
+        )
+
+    class ReachedBotStartupError(Exception):
+        pass
+
+    async def start(runtime: _MultiAgentOrchestrator) -> None:
+        if failure == "read":
+            assert ledger.exists()
+        else:
+            assert ledger.with_suffix(".json.imported").is_file()
+            assert await runtime.event_journal_store().turn_records("old").read(turn_rows.is_answered, "$event")
+        assert malformed.exists()
+        assert stamp.exists() is (failure is None)
+        raise ReachedBotStartupError
+
+    with (
+        patch("mindroom.orchestrator.load_startup_config", return_value=config),
+        patch.object(_MultiAgentOrchestrator, "start", start),
+    ):
+        if failure == "bind":
+            with (
+                patch("mindroom.orchestrator.bind_event_journal", side_effect=RuntimeError("journal unavailable")),
+                pytest.raises(RuntimeError, match="journal unavailable"),
+            ):
+                await main(log_level="INFO", runtime_paths=paths, api=False)
+        elif failure == "read":
+            with (
+                patch("mindroom.event_journal.legacy_ledger._read_ledger", side_effect=PermissionError("denied")),
+                pytest.raises(ReachedBotStartupError),
+            ):
+                await main(log_level="INFO", runtime_paths=paths, api=False)
+        elif failure == "post_config":
+            with (
+                patch(
+                    "mindroom.memory.legacy_auto_flush.open_prepared_conversation_store",
+                    side_effect=sqlite3.OperationalError("database temporarily locked"),
+                ) as open_db,
+                pytest.raises(ReachedBotStartupError),
+            ):
+                await main(log_level="INFO", runtime_paths=paths, api=False)
+            open_db.assert_called_once_with(agent_session_database_path("live", config, paths, None))
+        else:
+            with pytest.raises(ReachedBotStartupError):
+                await main(log_level="INFO", runtime_paths=paths, api=False)
+    assert stamp.exists() is (failure is None)
+
+
+@pytest.mark.parametrize(
+    ("case", "retryable"),
+    [
+        ("malformed", False),
+        ("invalid_shape", False),
+        ("missing_db", False),
+        ("mixed_markers", False),
+        ("file_io", True),
+        ("db_open", True),
+        ("db_read", True),
+    ],
+)
+async def test_only_retryable_graph_failures_block_finalization(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    retryable: bool,
+) -> None:
+    """Historical files never block; an active graph blocks only when it has retryable work."""
+    paths = _paths(tmp_path)
+    config = Config(agents={"off": AgentConfig(display_name="Off")})
+    directory = paths.storage_root / "knowledge_graph" / "ingestion"
+    old_name = graph_scope("off", config, paths, None).graph_name
+    marker = {"markers": {"conversation": [10, "old_run", RUN_DONE]}}
+    historical = _write(
+        directory / f"{old_name}.json",
+        {"sessions": {"history": marker, "metadata": {"recheck_at": 1}}},
+    )
+    config.knowledge_graph.generation += 1
+    active_name = graph_scope("off", config, paths, None).graph_name
+    assert active_name != old_name
+    active = directory / f"{active_name}.json"
+    _write(active, {"sessions": {"history": marker}})
+    if case == "malformed":
+        active.write_text("{")
+    elif case == "invalid_shape":
+        active.write_text("[]")
+    elif case == "mixed_markers":
+        create_session_storage("off", config, paths, None)
+        _write(active, {"sessions": {"history": {"markers": {**marker["markers"], "tools": [1, RUN_DONE]}}}})
+    elif case == "file_io":
+        lstat = Path.lstat
+
+        def deny_read(path: Path) -> os.stat_result:
+            if path == active:
+                raise PermissionError(errno.EACCES, "cannot read ingestion progress", path)
+            return lstat(path)
+
+        monkeypatch.setattr(Path, "lstat", deny_read)
+    elif case == "db_open":
+        monkeypatch.setattr(
+            "mindroom.knowledge_graph.legacy_ingestion.open_prepared_conversation_store",
+            Mock(side_effect=sqlite3.OperationalError("database temporarily locked")),
+        )
+    elif case == "db_read":
+        create_session_storage("off", config, paths, None)
+        monkeypatch.setattr(
+            "mindroom.knowledge_graph.legacy_ingestion.matrix_turns",
+            Mock(side_effect=sqlite3.OperationalError("cannot read session log")),
+        )
+
+    blockers = await prepare_configured_storage(paths, config)
+    [status] = finalize_storage_format(paths, blockers=blockers)
+    historical_sessions = json.loads(historical.read_bytes())["sessions"]
+    assert historical_sessions["history"] == marker
+    assert "recheck_at" not in historical_sessions["metadata"]
+    if retryable:
+        assert len(blockers) == 1
+        assert active_name in blockers[0]
+        assert status.status == "older_supported"
+    else:
+        assert not blockers
+        assert status.status == "current"

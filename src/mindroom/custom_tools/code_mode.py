@@ -32,7 +32,6 @@ from mindroom.redaction import redact_sensitive_text
 from mindroom.tool_system.agent_tool_calls import (
     AgentToolCallMedia,
     AgentToolCallStep,
-    HeadlessToolAuthority,
     PreparedAgentToolCatalog,
     execute_agent_tool_call,
 )
@@ -43,7 +42,7 @@ from mindroom.tool_system.context_scope import get_detached_requester_context, g
 from mindroom.tool_system.invocation import client_tool_result
 from mindroom.tool_system.media_transport import MAX_MEDIA_BYTES, MAX_MEDIA_COUNT, MAX_TOTAL_MEDIA_BYTES
 from mindroom.tool_system.progress import structured_tool_result, tool_progress_reporter
-from mindroom.tool_system.runtime_context import current_execution_identity, current_plugins
+from mindroom.tool_system.runtime_context import DetachedToolRuntime, current_execution_identity, current_plugins
 from mindroom.tool_system.tool_access import ToolKey, UnknownToolError, search_tool_metadata, tool_definition
 from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT, BoundToolRun, ToolOutcome
 from mindroom.tool_system.tool_hooks import mask_given_secret_text
@@ -201,7 +200,7 @@ class _CodeModeSession:
                 identity = current_execution_identity()
                 if detached is None or identity is None or identity.channel != "headless":
                     raise RuntimeError(_UNAVAILABLE)
-                authority = HeadlessToolAuthority(detached, identity)
+                authority = DetachedToolRuntime(detached, identity)
             elif authority.agent_reply_memberships is None:
                 raise RuntimeError(_UNAVAILABLE)
             else:

@@ -90,6 +90,7 @@ _EXPORTS = [
     "BeforeResponseContext",
     "BoundTurnRerunner",
     "CancelledResponseContext",
+    "CommandContext",
     "CompactionHookContext",
     "Config",
     "ConfigField",
@@ -190,6 +191,7 @@ _EXPORTS = [
     "automation_threads",
     "build_model_provider",
     "build_oauth_connect_instruction",
+    "command",
     "complete_prompt",
     "config_plugins",
     "current_call",
@@ -267,6 +269,10 @@ _SIGNATURES = {
     "Audio": "(*, id, url, filepath, content, format, mime_type, duration, sample_rate, channels, transcript, expires_at, metadata)",
     "BeforeResponseContext": f"({_HOOK}, draft, *, {_HOOK_HELPERS})",
     "CancelledResponseContext": f"({_HOOK}, info, *, {_HOOK_HELPERS}, run)",
+    "CommandContext": (
+        "(room_id, thread_id, sender_id, requester_id, event_id, command_name, args_text, raw_text, agent_name, "
+        "is_admin, logger, plugin_context)"
+    ),
     "CompactionHookContext": (
         f"({_HOOK}, agent_name, scope, room_id, thread_id, transcript, session_id, token_count_before, "
         f"token_count_after, compaction_summary, *, {_HOOK_HELPERS}, workspace_root, kind, mode, summary_model, "
@@ -435,6 +441,7 @@ _SIGNATURES = {
     "automation_threads": "(runtime_paths)",
     "build_model_provider": "(config, runtime_paths, model_name, *, execution_identity, purpose)",
     "build_oauth_connect_instruction": "(provider, connect_url)",
+    "command": "(name, *, description, syntax, aliases, side_effects, admin_only, allow_entity_for_human)",
     "complete_prompt": "(provider, prompt, *, instructions, schema, overrides, tool_choice, run_id)",
     "config_plugins": "(config, runtime_paths)",
     "current_call": "()",
@@ -825,7 +832,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 57), "c60ca72696b2e7ee893aae18e5e00a2cd93994b1a1f8ddfc2141de748f9f1d82")
+_PINNED_VERSION = ((1, 58), "14d798a9e9bbdf754bd4bd6bee8bddf54fb1c7581518096bcc1254b5abe0cfbc")
 
 
 def _is_enum(obj: object) -> bool:

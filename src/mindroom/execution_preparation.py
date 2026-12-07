@@ -50,6 +50,7 @@ from mindroom.llm.message_meta import EMPTY_META, MessageMeta
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest
 from mindroom.matrix.client_visible_messages import replace_visible_message
+from mindroom.matrix.event_types import WORKFLOW_RUN_CONTENT_KEY
 from mindroom.media_inputs import MediaInputs
 from mindroom.memory.prompting import strip_user_turn_time_prefix
 from mindroom.prompt_message_tags import render_msg_tag
@@ -105,10 +106,11 @@ _HOOK_OUTPUT_LABEL = "[posted automatically by hook {hook_source}, not written b
 _AUTHORSHIP_CLAIM_KEYS = (ORIGINAL_SENDER_KEY, SOURCE_KIND_KEY)
 # Notices that are not turns: lifecycle notices describe the runtime, a Chat UI request is a tool
 # call's fallback text for other clients (answers and error reports name the canvas themselves),
-# and a thread summary is the thread's title.
+# a thread summary is the thread's title, and workflow run cards are live status views of runs the agent inspects via tools.
 _NON_TURN_NOTICE_CONTENT_KEYS = (
     *NON_TURN_META_NOTICE_CONTENT_KEYS,
     THREAD_SUMMARY_CONTENT_KEY,
+    WORKFLOW_RUN_CONTENT_KEY,
 )
 
 
@@ -1044,7 +1046,7 @@ async def _prepare_execution_context_common(
         pipeline_timing.mark("prompt_assembly_ready")
 
     return _PreparedExecutionContext(
-        turn=final_messages,
+        turn=final_messages.with_history_prompt(ctx.prompt if ctx.preserve_raw_prompt else None),
         unseen_event_ids=unseen_event_ids,
         prepared_history=prepared_history,
         media=media,
@@ -1069,7 +1071,6 @@ async def prepare_agent_execution_context(
     current_timestamp_ms: float | None,
     current_event_id: str | None,
     current_prompt_is_structured: bool,
-    outside_matrix: bool,
     pipeline_timing: DispatchPipelineTiming | None,
     pruned_tool_output_version: int = PRUNED_TOOL_OUTPUT_VERSION,
 ) -> _PreparedExecutionContext:
@@ -1080,7 +1081,9 @@ async def prepare_agent_execution_context(
     """
     agent_name = ctx.entity_label
     response_sender = None
-    if not outside_matrix:
+    if ctx.outside_matrix:
+        current_sender_id = None
+    else:
         response_sender_id = entity_identity_registry(config, runtime_paths).current_ids.get(agent_name)
         response_sender = response_sender_id.full_id if response_sender_id is not None else None
     offered = PreparedTools(functions=build.spec.model_functions).specs()

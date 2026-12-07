@@ -565,8 +565,8 @@ await emit_custom_event("my-plugin", "todo:item_completed", {"item_id": "123"})
 - Event names must match `^[a-z0-9_.-]+(:[a-z0-9_.-]+)+$`, so they need at least one colon.
 - The namespaces `message`, `system`, `agent`, `bot`, `compaction`, `schedule`, `reaction`, `room`, `config`, `session`, `tool`, `contact`, `judgment`, `turn`, and `approval` are reserved.
 - Custom events run as observers.
-- Only code running during a tool call in the primary MindRoom process can emit them, which includes `tool:before_call` and `tool:after_call` hooks and custom-event hooks triggered by that call.
-- Hooks running outside a tool call and tools running in workers cannot emit them.
+- Code in the primary MindRoom process can emit them during an active tool call or durable external tool-hook phase, including `tool:before_call`, `tool:after_call`, and any custom-event hooks triggered by that call or phase.
+- Code cannot emit them after the call or phase returns or from a worker.
 - Emissions nested more than 3 levels deep are dropped with a warning.
 
 ## Errors and timeouts

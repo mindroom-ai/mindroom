@@ -439,9 +439,13 @@ Do not report or "fix" these; they are deliberate.
   Counting them would rotate the session about every ten seconds while a reply streams, each rotation sharing a new key with every device.
 - A [temporary secret](../tools/execution-and-coding.md#temporary_secrets) reaches the shell commands of the conversation whose requester gave it, in a worker too, and MindRoom removes it from tool results only on a best-effort basis; the requester accepts with each card that the agent's commands hold the value.
   A value kept for 24 hours lies unencrypted in a file of the primary, as the credential store's files do.
+  Next-step workflow peer delivery masks issued capability tokens and exact copies of the receiving conversation's active secrets before the model or its transcript sees the mail.
+  Next-step delivery leaves mail unread for the explicit tool when turn restrictions deny the read or the tool registry has before-call, environment, or result-transform hooks.
+  Before-batch hooks also defer delivery when the read tool is offered to the model.
 - A skill review sends a bounded digest of scoped conversation evidence and an index of workspace-confined context files; it redacts credentials on a best-effort basis. Both model stages use the `memory` AI policy purpose; see [What a review sees](../skills.md#what-a-review-sees).
   The check that refuses skill files holding a literal credential is a heuristic for common formats; a miss is not a vulnerability, because skills live in the agent's own workspace next to the conversation history that already held the value.
-- Operator skill compaction sends bounded workspace skill text (also best-effort redacted) and a standing context index under the same `memory` policy, and requires `--force` to apply a rewrite based on truncated evidence.
+- Skill compaction sends bounded workspace skill text (also best-effort redacted) and a standing context index under the same `memory` policy.
+  It withholds files that still match the skill write guard after redaction, and only an operator using `--force` can apply a rewrite based on incomplete evidence.
   Through no-follow descriptors, `--apply` backs up replaced or removed text files in `skills/.backups/<stamp>/<skill>/` and writes replacements atomically per file in place, preserving existing file modes and leaving hidden entries, opaque assets, and special entries untouched.
   Compaction refuses to classify more than 64 MiB of active files per skill.
 - Automatic skill learning trusts the `metadata.mindroom` frontmatter flags and the provenance and usage in `skills/.usage.json` inside the workspace, which worker code can change; that only lets it make the learner edit or archive skills worker code could already change itself.

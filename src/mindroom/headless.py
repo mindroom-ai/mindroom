@@ -3,21 +3,41 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
+from contextvars import ContextVar
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
 from sys import float_info
 from threading import Lock
 from time import monotonic
-from typing import TYPE_CHECKING, Any, Literal, Self, cast
+from typing import TYPE_CHECKING, Any, Literal, Self, TypedDict, Unpack, cast, overload
 from uuid import uuid4
 
-from mindroom._headless_config import HeadlessConfigError, load_and_check_plugins, validate_config, validated_config
+from pydantic import BaseModel, PydanticUserError, ValidationError
+
+from mindroom._headless_approvals import (
+    ApprovalHandler,
+    HeadlessApprovalDecision,
+    HeadlessApprovalRequest,
+    InlineApprovals,
+)
+from mindroom._headless_config import (
+    HeadlessConfigError,
+    build_ad_hoc_agent_config,
+    headless_storage,
+    load_and_check_plugins,
+    reachable_agents,
+    validate_config,
+    validated_config,
+)
 from mindroom._headless_gateway import agent_cli_scope
+from mindroom._headless_team import run_detached_team
 from mindroom._headless_workflow import (
     execute_tool_workflow,
     execute_workflow,
@@ -39,17 +59,22 @@ from mindroom.constants import AI_RUN_METADATA_KEY
 from mindroom.delegation.lifecycle import detached_child_run_scope, running_child_run
 from mindroom.delegation.steering import MAX_STEERING_CHARS, SteeringMailbox
 from mindroom.entity_resolution import persist_offline_entity_accounts
+from mindroom.history.session_context import scope_session_database_path
+from mindroom.history.types import HistoryScope
 from mindroom.hooks.context import HookBindings
 from mindroom.hooks.registry import HookRegistryState
+from mindroom.llm.events import ToolCompleted, ToolProgress, ToolStarted
 from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message
+from mindroom.llm.provider import ReasoningDelta, TextDelta
 from mindroom.llm.request_context import bind_request_headers
 from mindroom.mcp.errors import MCPConnectionError, MCPError
 from mindroom.mcp.toolkit import mcp_server_manager_scope
+from mindroom.providers.live_sessions import temporary_storage_live_sessions
 from mindroom.providers.model_http_client import aclose_model_http_client
+from mindroom.redaction import redact_sensitive_text
 from mindroom.response_turn import TurnSinks, detached_turn_context
 from mindroom.script_runs.manager import ScriptRunManagerError
-from mindroom.session_storage.agent_storage import agent_session_database_path
 from mindroom.tool_jobs.instances import background_runtime_scope
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.output_files import tool_workdir
@@ -65,6 +90,7 @@ from mindroom.usage.storage import carry_request_usage
 from mindroom.workflow_runs.limits import run_usage, validate_max_cost_usd
 from mindroom.workflow_runs.start import validate_max_concurrent
 from mindroom.workflow_runs.store import WorkflowRunStoreError
+from mindroom.workflow_runs.structured import SchemaError, check_schema, extract_json, schema_prompt, validation_error
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator
@@ -73,6 +99,8 @@ if TYPE_CHECKING:
 
     from pydantic import JsonValue
 
+    from mindroom._headless_config import ValidatedConfig
+    from mindroom.agent_loop.build import InlineToolApproval
     from mindroom.agent_loop.model_loop import LoopState, TextContinuation
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -80,6 +108,7 @@ if TYPE_CHECKING:
     from mindroom.llm.provider import TurnCompleted
     from mindroom.mcp.manager import MCPServerManager
     from mindroom.tool_system.authoring import Toolkit
+    from mindroom.tool_system.events import StreamInputChunk
     from mindroom.tool_system.plugins import ConfigPlugins
     from mindroom.tool_system.registry import ToolRegistry
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
@@ -88,16 +117,28 @@ if TYPE_CHECKING:
 
 
 __all__ = [
+    "ApprovalHandler",
+    "EventHandler",
+    "HeadlessApprovalDecision",
+    "HeadlessApprovalRequest",
     "HeadlessConfigError",
     "HeadlessError",
+    "HeadlessEvent",
+    "HeadlessReasoningDelta",
     "HeadlessResult",
     "HeadlessRun",
     "HeadlessSession",
     "HeadlessStopReason",
+    "HeadlessTextDelta",
+    "HeadlessToolCompleted",
+    "HeadlessToolProgress",
+    "HeadlessToolStarted",
     "HeadlessWorkflowNode",
     "HeadlessWorkflowResult",
     "HeadlessWorkflowUsage",
     "RequestHeadersSpec",
+    "run_agent",
+    "run_team",
     "run_turn",
     "run_workflow",
     "validate_config",
@@ -105,6 +146,101 @@ __all__ = [
 
 
 type HeadlessStopReason = Literal["completed", "max_model_calls", "max_tool_calls", "interrupted", "error"]
+
+
+@dataclass(frozen=True, slots=True)
+class HeadlessTextDelta:
+    """Visible assistant text; ``separate`` starts a new prose segment."""
+
+    text: str
+    separate: bool = False
+    member: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class HeadlessReasoningDelta:
+    """Reasoning text from an opted-in stream."""
+
+    text: str
+    member: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class HeadlessToolStarted:
+    """A tool call was announced, with a detached snapshot of its arguments."""
+
+    tool_call_id: str
+    tool_name: str
+    arguments: dict[str, Any]
+    member: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class HeadlessToolProgress:
+    """The latest progress reported for a running call."""
+
+    tool_call_id: str
+    tool_name: str
+    message: str
+    member: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class HeadlessToolCompleted:
+    """A tool call returned or was refused."""
+
+    tool_call_id: str
+    tool_name: str
+    result: str
+    is_error: bool
+    member: str | None = None
+
+
+type HeadlessEvent = (
+    HeadlessTextDelta | HeadlessReasoningDelta | HeadlessToolStarted | HeadlessToolProgress | HeadlessToolCompleted
+)
+type EventHandler = Callable[[HeadlessEvent], Awaitable[None] | None]
+type _Schema = Mapping[str, Any] | type[BaseModel]
+
+
+class _Events:
+    def __init__(self, observer: EventHandler, include_reasoning: bool) -> None:
+        self._observer = observer
+        self._include_reasoning = include_reasoning
+        self._names: dict[tuple[str | None, str], str] = {}
+
+    async def emit(
+        self,
+        chunk: StreamInputChunk,
+        *,
+        member: str | None = None,
+        run_id: str | None = None,
+    ) -> None:
+        event: HeadlessEvent
+        match chunk:
+            case TextDelta(text=text, separate=separate):
+                event = HeadlessTextDelta(text, separate, member)
+            case ReasoningDelta(text=text) if self._include_reasoning:
+                event = HeadlessReasoningDelta(text, member)
+            case ToolStarted(call=call):
+                self._names[run_id, call.tool_call_id] = call.tool_name
+                event = HeadlessToolStarted(call.tool_call_id, call.tool_name, deepcopy(call.tool_args or {}), member)
+            case ToolProgress(tool_call_id=call_id, text=text) if name := self._names.get((run_id, call_id)):
+                event = HeadlessToolProgress(call_id, name, text, member)
+            case ToolCompleted(call=call):
+                self._names.pop((run_id, call.tool_call_id), None)
+                event = HeadlessToolCompleted(
+                    call.tool_call_id,
+                    call.tool_name,
+                    call.result or "",
+                    call.is_error is True,
+                    member,
+                )
+            case _:
+                return
+        response = self._observer(event)
+        if inspect.isawaitable(response):
+            await response
 
 
 @dataclass(frozen=True, slots=True)
@@ -154,19 +290,68 @@ class HeadlessError:
 
 
 @dataclass(frozen=True)
-class HeadlessResult:
+class HeadlessResult[ParsedT = Any]:
     """How one headless turn ended: its reply text, and whether the turn completed or failed with that text."""
 
     text: str
     completed: bool
     failed: bool
-    # The tool calls the agent itself made in the attempt that ended the turn; a subagent's calls are not counted.
+    # Calls in the final attempt, including configured team members but not delegated subagents.
     tool_calls: int
     run_metadata: Mapping[str, Any]
     stop_reason: HeadlessStopReason = "completed"
     model_calls: int = 0
     error: HeadlessError | None = None
     undelivered_steers: tuple[str, ...] = ()
+    parsed: ParsedT | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _StructuredOutput:
+    schema: dict[str, Any]
+    model: type[BaseModel] | None
+    model_prompt: str
+
+    @classmethod
+    def prepare(cls, schema: _Schema | None, prompt: str) -> Self | None:
+        if schema is None:
+            return None
+        model = schema if isinstance(schema, type) and issubclass(schema, BaseModel) else None
+        try:
+            if model is not None:
+                snapshot = deepcopy(model.model_json_schema())
+            elif isinstance(schema, Mapping):
+                snapshot = deepcopy(dict(schema))
+            else:
+                msg = "schema must be a JSON Schema mapping or a Pydantic model class"
+                raise ValueError(msg)
+            # Reject non-JSON extensions, cycles and non-finite values before starting the turn.
+            json.dumps(snapshot, allow_nan=False)
+            check_schema(snapshot)
+        except (AttributeError, TypeError, PydanticUserError, RecursionError) as exc:
+            msg = "schema must be a JSON-serializable JSON Schema"
+            raise ValueError(msg) from exc
+        return cls(snapshot, model, schema_prompt(prompt, snapshot))
+
+    def validate(self, result: HeadlessResult) -> HeadlessResult:
+        if result.stop_reason != "completed":
+            return result
+        try:
+            value = extract_json(result.text)
+            problem = validation_error(value, self.schema)
+            if problem is None:
+                if self.model is not None:
+                    value = self.model.model_validate_json(json.dumps(value, allow_nan=False))
+                return replace(result, parsed=value)
+        except (SchemaError, ValidationError, RecursionError) as exc:
+            problem = "JSON value is too deeply nested" if isinstance(exc, RecursionError) else str(exc)
+        return replace(
+            result,
+            completed=False,
+            failed=True,
+            stop_reason="error",
+            error=HeadlessError("invalid_structured_output", redact_sensitive_text(problem, max_length=500)),
+        )
 
 
 @dataclass(frozen=True)
@@ -225,14 +410,12 @@ async def _headless_model_connections() -> AsyncIterator[None]:
 async def _headless_mcp_scope(
     config: Config,
     runtime_paths: RuntimePaths,
-    agent: str,
+    reachable: frozenset[str],
     tools: ToolRegistry,
 ) -> AsyncIterator[MCPServerManager | None]:
     """Own only the MCP sessions the lead and its reachable subagents can use."""
     server_ids = {
-        tools.mcp_server_id(tool)
-        for name in config.get_agent_delegation_closure(agent)
-        for tool in resolve_agent_tools(config, name, tools).tool_names
+        tools.mcp_server_id(tool) for name in reachable for tool in resolve_agent_tools(config, name, tools).tool_names
     }
     servers = {
         sid: server
@@ -321,6 +504,15 @@ def _validate_model_call_limit(limit: int | None) -> None:
         raise HeadlessConfigError(["max_model_calls must be an integer >= 1 or None"])
 
 
+def _validate_approval(handler: ApprovalHandler | None, timeout: float | None, *, minimal: bool = False) -> None:
+    if handler is not None and minimal:
+        raise HeadlessConfigError(["on_approval cannot be used with minimal=True"])
+    if timeout is not None and (
+        isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 < timeout <= float_info.max
+    ):
+        raise HeadlessConfigError(["approval_timeout must be positive and finite"])
+
+
 @dataclass(frozen=True, slots=True)
 class _OpenSession:
     stack: AsyncExitStack
@@ -329,6 +521,18 @@ class _OpenSession:
     workdir: Path | None
     tools: ToolRegistry
     mcp: MCPServerManager | None
+    reachable: frozenset[str]
+
+    def approval_plan(
+        self,
+        handler: ApprovalHandler | None,
+        timeout: float | None,
+        interrupted: asyncio.Event | None,
+    ) -> InlineToolApproval | None:
+        if handler is None:
+            return None
+        config, paths = self.authority.config, self.authority.runtime_paths
+        return InlineApprovals(config, paths, self.tools, handler, timeout, interrupted).plan
 
 
 @dataclass(slots=True)
@@ -400,15 +604,133 @@ def _reserve_conversation(database: Path, session_id: str) -> Iterator[None]:
             _OPEN_CONVERSATIONS.remove(key)
 
 
+async def _open_session(
+    validate: Callable[..., ValidatedConfig],
+    storage: str | Path | None,
+    *,
+    session_id: str,
+    minimal: bool = False,
+) -> _OpenSession:
+    async with AsyncExitStack() as stack:
+        root = Path(stack.enter_context(headless_storage(storage)))
+        config, paths, workdir, identity, local = validate(storage=root, temporary_storage=storage is None)
+        name = identity.agent_name
+        database = scope_session_database_path(
+            scope=HistoryScope(kind="team" if name in config.teams else "agent", scope_id=name),
+            config=config,
+            runtime_paths=paths,
+            execution_identity=identity,
+        )
+        stack.enter_context(_reserve_conversation(database.resolve(), session_id))
+        plugins = load_and_check_plugins(config, paths, identity, local, minimal=minimal)
+        persist_offline_entity_accounts(config, paths)
+        authority = await stack.enter_async_context(_requester_context(config, paths, identity, plugins=plugins))
+        reachable = reachable_agents(config, name)
+        tools = plugins.tools
+        mcp = await stack.enter_async_context(_headless_mcp_scope(config, paths, reachable, tools))
+        await stack.enter_async_context(_headless_model_connections())
+        if storage is None:
+            await stack.enter_async_context(temporary_storage_live_sessions(paths.storage_root))
+        return _OpenSession(stack.pop_all(), authority, identity, workdir, tools, mcp, reachable)
+
+
+@asynccontextmanager
+async def _turn_scope(
+    opened: _OpenSession,
+    authority: DetachedRequesterContext,
+    request_headers: RequestHeadersSpec | None,
+    *,
+    minimal: bool = False,
+) -> AsyncIterator[None]:
+    config, paths, identity = authority.config, authority.runtime_paths, opened.identity
+    async with agent_cli_scope(
+        config,
+        paths,
+        identity,
+        minimal=minimal,
+        tools=opened.tools,
+        reachable=opened.reachable,
+    ):
+        with (
+            mcp_server_manager_scope(opened.mcp),
+            detached_authority_scope(authority, identity),
+            detached_child_run_scope(),
+            tool_workdir(opened.workdir),
+            background_runtime_scope(paths, None),
+            _headers_scope(identity.agent_name, request_headers),
+        ):
+            yield
+
+
+def _session_id(session_id: str | None) -> str:
+    if session_id is not None and not is_headless_session_id(session_id):
+        msg = "session_id must be 'headless:' followed by 32 lowercase hexadecimal characters"
+        raise ValueError(msg)
+    return session_id if session_id is not None else f"headless:{uuid4().hex}"
+
+
+_ACTIVE_SENDS: ContextVar[tuple[_TurnControl, ...]] = ContextVar("headless_active_sends", default=())
+
+
+class _RuntimeOptions(TypedDict, total=False):
+    storage: str | Path | None
+    config_dir: str | Path | None
+    hooks: Sequence[HookCallback]
+    workdir: str | Path | None
+    requester_id: str | None
+    request_headers: RequestHeadersSpec | None
+    max_model_calls: int | None
+    on_approval: ApprovalHandler | None
+    approval_timeout: float | None
+
+
+class _AgentOptions(_RuntimeOptions, total=False):
+    minimal: bool
+
+
+class _SendOptions(TypedDict, total=False):
+    max_model_calls: int | None
+    request_headers: RequestHeadersSpec | None
+    on_event: EventHandler | None
+    include_reasoning: bool
+
+
+class _TurnOptions(_AgentOptions, total=False):
+    toolkits: Sequence[Toolkit] | Mapping[str, Sequence[Toolkit]]
+    on_event: EventHandler | None
+    include_reasoning: bool
+
+
+class _RunAgentOptions(_AgentOptions, total=False):
+    on_event: EventHandler | None
+    include_reasoning: bool
+    provider: str
+    instructions: str | Sequence[str]
+    tools: Sequence[str]
+    toolkits: Sequence[Toolkit]
+    session_id: str | None
+
+
+class _RunTeamOptions(_RuntimeOptions, total=False):
+    toolkits: Sequence[Toolkit] | Mapping[str, Sequence[Toolkit]]
+    on_event: EventHandler | None
+    include_reasoning: bool
+    session_id: str | None
+
+
 class HeadlessSession:
-    """An async context manager for sequential, steerable turns in one headless conversation."""
+    """An async context manager for sequential, steerable turns in one headless conversation.
+
+    Omit storage for an invocation-owned temporary directory. An optional approval callback decides only the
+    foreground call it receives; it cannot pause a run for approval in another process.
+    """
 
     def __init__(
         self,
         config: Mapping[str, Any],
         *,
         agent: str,
-        storage: str | Path,
+        storage: str | Path | None = None,
         config_dir: str | Path | None = None,
         toolkits: Sequence[Toolkit] | Mapping[str, Sequence[Toolkit]] = (),
         hooks: Sequence[HookCallback] = (),
@@ -418,17 +740,19 @@ class HeadlessSession:
         minimal: bool = False,
         max_model_calls: int | None = None,
         session_id: str | None = None,
+        on_approval: ApprovalHandler | None = None,
+        approval_timeout: float | None = None,
     ) -> None:
         _validate_model_call_limit(max_model_calls)
-        if session_id is not None and not is_headless_session_id(session_id):
-            msg = "session_id must be 'headless:' followed by 32 lowercase hexadecimal characters"
-            raise ValueError(msg)
-        self._session_id = session_id if session_id is not None else f"headless:{uuid4().hex}"
+        _validate_approval(on_approval, approval_timeout, minimal=minimal)
+        self._session_id = _session_id(session_id)
+        self._storage = storage
+        self._on_approval = on_approval
+        self._approval_timeout = approval_timeout
         self._validate = partial(
             validated_config,
             config,
             agent=agent,
-            storage=Path(storage),
             config_dir=None if config_dir is None else Path(config_dir),
             toolkits=toolkits,
             hooks=hooks,
@@ -441,9 +765,49 @@ class HeadlessSession:
         self._request_headers = request_headers
         self._max_model_calls = max_model_calls
         self._loop: asyncio.AbstractEventLoop | None = None
+        self._entering = False
         self._open: _OpenSession | None = None
-        self._closing = False
+        self._close_task: asyncio.Task[None] | None = None
         self._active: _TurnControl | None = None
+
+    @classmethod
+    def from_agent(
+        cls,
+        *,
+        model: str | Mapping[str, Any],
+        provider: str = "openai",
+        instructions: str | Sequence[str] = (),
+        tools: Sequence[str] = (),
+        toolkits: Sequence[Toolkit] = (),
+        storage: str | Path | None = None,
+        config_dir: str | Path | None = None,
+        hooks: Sequence[HookCallback] = (),
+        workdir: str | Path | None = None,
+        session_id: str | None = None,
+        requester_id: str | None = None,
+        request_headers: RequestHeadersSpec | None = None,
+        minimal: bool = False,
+        max_model_calls: int | None = None,
+        on_approval: ApprovalHandler | None = None,
+        approval_timeout: float | None = None,
+    ) -> Self:
+        """Create a single-agent session without authoring config; model IDs are passed through verbatim."""
+        return cls(
+            build_ad_hoc_agent_config(model, provider, instructions, tools, requester_id=requester_id),
+            agent="agent",
+            toolkits=toolkits,
+            storage=storage,
+            config_dir=config_dir,
+            hooks=hooks,
+            workdir=workdir,
+            session_id=session_id,
+            requester_id=requester_id,
+            request_headers=request_headers,
+            minimal=minimal,
+            max_model_calls=max_model_calls,
+            on_approval=on_approval,
+            approval_timeout=approval_timeout,
+        )
 
     @property
     def session_id(self) -> str:
@@ -456,17 +820,16 @@ class HeadlessSession:
             msg = "HeadlessSession can only be entered once"
             raise RuntimeError(msg)
         self._loop = asyncio.get_running_loop()
-        validated, paths, workdir, identity, local = self._validate()
-        database = agent_session_database_path(identity.agent_name, validated, paths, identity).resolve()
-        async with AsyncExitStack() as stack:
-            stack.enter_context(_reserve_conversation(database, self.session_id))
-            plugins = load_and_check_plugins(validated, paths, identity, local, minimal=self._minimal)
-            persist_offline_entity_accounts(validated, paths)
-            tools = plugins.tools
-            authority = await stack.enter_async_context(_requester_context(validated, paths, identity, plugins=plugins))
-            mcp = await stack.enter_async_context(_headless_mcp_scope(validated, paths, identity.agent_name, tools))
-            await stack.enter_async_context(_headless_model_connections())
-            self._open = _OpenSession(stack.pop_all(), authority, identity, workdir, tools, mcp)
+        self._entering = True
+        try:
+            self._open = await _open_session(
+                self._validate,
+                self._storage,
+                session_id=self.session_id,
+                minimal=self._minimal,
+            )
+        finally:
+            self._entering = False
         return self
 
     async def __aexit__(
@@ -475,22 +838,39 @@ class HeadlessSession:
         _exc: BaseException | None,
         _tb: TracebackType | None,
     ) -> None:
-        """Release resources on the entering loop, cancelling and draining any active send first."""
+        """Close this session when leaving its context."""
+        await self.close()
+
+    async def close(self) -> None:
+        """Release resources on the entering loop, cancelling and draining any active send first.
+
+        If startup is still pending, this raises RuntimeError. Wait for entry to finish or cancel and await it first.
+        """
         if self._loop is None:
             msg = "HeadlessSession was not entered"
             raise RuntimeError(msg)
         self._check_loop()
-        self._closing = True
-        opened, self._open = self._open, None
-        if opened is None:
-            return
+        if self._entering:
+            msg = "HeadlessSession cannot be closed while starting"
+            raise RuntimeError(msg)
+        if self._active is not None and any(active is self._active for active in _ACTIVE_SENDS.get()):
+            msg = "HeadlessSession cannot be closed from its active send"
+            raise RuntimeError(msg)
+        if (opened := self._open) is not None:
+            self._open = None
+            self._close_task = asyncio.create_task(self._teardown(opened))
+        if self._close_task is not None:
+            await wait_for_future_until_complete(self._close_task)
+
+    async def _teardown(self, opened: _OpenSession) -> None:
         try:
-            if (active := self._active) is not None and active.task is not asyncio.current_task():
+            if (active := self._active) is not None:
                 active.settle()
                 active.task.cancel()
-                await wait_for_future_until_complete(active.send_finished)
+                # The send task may join this teardown in __aexit__; wait for the send, not the task.
+                await active.send_finished
         finally:
-            await run_coroutine_until_complete(opened.stack.aclose())
+            await opened.stack.aclose()
 
     def _check_loop(self) -> None:
         if asyncio.get_running_loop() is not self._loop:
@@ -498,11 +878,38 @@ class HeadlessSession:
             raise RuntimeError(msg)
 
     def _require_open(self) -> _OpenSession:
-        if self._closing or self._open is None:
+        if self._open is None:
             msg = "HeadlessSession is not open"
             raise RuntimeError(msg)
         self._check_loop()
         return self._open
+
+    @overload
+    async def send[ModelT: BaseModel](
+        self,
+        prompt: str,
+        *,
+        schema: type[ModelT],
+        **options: Unpack[_SendOptions],
+    ) -> HeadlessResult[ModelT]: ...
+
+    @overload
+    async def send(
+        self,
+        prompt: str,
+        *,
+        schema: Mapping[str, Any],
+        **options: Unpack[_SendOptions],
+    ) -> HeadlessResult[JsonValue]: ...
+
+    @overload
+    async def send(
+        self,
+        prompt: str,
+        *,
+        schema: _Schema | None = None,
+        **options: Unpack[_SendOptions],
+    ) -> HeadlessResult: ...
 
     async def send(
         self,
@@ -510,12 +917,41 @@ class HeadlessSession:
         *,
         max_model_calls: int | None = None,
         request_headers: RequestHeadersSpec | None = None,
+        on_event: EventHandler | None = None,
+        include_reasoning: bool = False,
+        schema: _Schema | None = None,
     ) -> HeadlessResult:
-        """Answer a prompt in this conversation; ``None`` options inherit the session defaults."""
+        """Answer a prompt, optionally observing live events and validating the final text against a schema.
+
+        The observer runs in stream order and may be sync or async. Its errors abort the turn and propagate.
+        Reasoning text is opt-in; the returned result is authoritative, not a concatenation of all events.
+        """
         opened = self._require_open()
         if self._active is not None:
             msg = "HeadlessSession already has an active send"
             raise RuntimeError(msg)
+        structured = _StructuredOutput.prepare(schema, prompt)
+        return await self._send(
+            opened,
+            prompt,
+            max_model_calls=max_model_calls,
+            request_headers=request_headers,
+            on_event=on_event,
+            include_reasoning=include_reasoning,
+            structured=structured,
+        )
+
+    async def _send(
+        self,
+        opened: _OpenSession,
+        prompt: str,
+        *,
+        max_model_calls: int | None = None,
+        request_headers: RequestHeadersSpec | None = None,
+        on_event: EventHandler | None,
+        include_reasoning: bool,
+        structured: _StructuredOutput | None,
+    ) -> HeadlessResult:
         _validate_model_call_limit(max_model_calls)
         identity, authority = opened.identity, opened.authority
         agent, config, paths = identity.agent_name, authority.config, authority.runtime_paths
@@ -523,19 +959,11 @@ class HeadlessSession:
         budget = ModelCallBudget(limit) if limit is not None else None
         effective_headers = self._request_headers if request_headers is None else request_headers
         headers = partial(_headers_scope, agent, effective_headers)
-        if not workflow_problems(config, paths):
-            authority = replace(
-                authority,
-                workflow_host=HeadlessWorkflowHost(
-                    lead=identity,
-                    execute=partial(execute_tool_workflow, workdir=opened.workdir, mcp=opened.mcp, headers=headers),
-                    recover=recover_tool_workflows,
-                ),
-            )
         task = asyncio.current_task()
         assert task is not None
         control = _TurnControl(task)
         self._active = control
+        token = _ACTIVE_SENDS.set((*_ACTIVE_SENDS.get(), control))
         try:
             model = resolve_turn_model(config, paths, ModelScope(entity=agent), TurnBudget(None, identity.requester_id))
             turn = detached_turn_context(
@@ -545,22 +973,42 @@ class HeadlessSession:
                 model_name=model.model_name,
                 prompt=prompt,
             )
-            async with agent_cli_scope(config, paths, identity, minimal=self._minimal, tools=opened.tools):
-                with (
-                    mcp_server_manager_scope(opened.mcp),
-                    detached_authority_scope(authority, identity),
-                    detached_child_run_scope(),
-                    tool_workdir(opened.workdir),
-                    background_runtime_scope(paths, None),
-                    headers(),
-                ):
-                    result = await ai_response(
-                        replace(turn, show_tool_calls=False, agent_mode="minimal" if self._minimal else "standard"),
-                        paths,
-                        config,
-                        sinks=TurnSinks(model_call_budget=budget, loop_control=control),
-                    )
+            if not workflow_problems(config, paths):
+                authority = replace(
+                    authority,
+                    workflow_host=HeadlessWorkflowHost(
+                        lead=identity,
+                        correlation_id=turn.correlation_id,
+                        execute=partial(execute_tool_workflow, workdir=opened.workdir, mcp=opened.mcp, headers=headers),
+                        recover=recover_tool_workflows,
+                    ),
+                )
+            observer = None if on_event is None else _Events(on_event, include_reasoning).emit
+            async with _turn_scope(opened, authority, effective_headers, minimal=self._minimal):
+                result = await ai_response(
+                    replace(
+                        turn,
+                        show_tool_calls=False,
+                        show_reasoning=include_reasoning,
+                        agent_mode="minimal" if self._minimal else "standard",
+                        model_prompt=None if structured is None else structured.model_prompt,
+                        preserve_raw_prompt=structured is not None,
+                    ),
+                    paths,
+                    config,
+                    sinks=TurnSinks(
+                        model_call_budget=budget,
+                        loop_control=control,
+                        inline_tool_approval=opened.approval_plan(
+                            self._on_approval,
+                            self._approval_timeout,
+                            control.interrupted,
+                        ),
+                    ),
+                    on_update=observer,
+                )
         finally:
+            _ACTIVE_SENDS.reset(token)
             undelivered = control.steering.close()
             self._active = None
             control.send_finished.set_result(None)
@@ -569,7 +1017,7 @@ class HeadlessSession:
             result.failed.error_info if result.failed is not None else None
         )
         failed = result.stop_reason == "error"
-        return HeadlessResult(
+        reply = HeadlessResult(
             text=result.text,
             completed=not failed,
             failed=failed,
@@ -580,6 +1028,7 @@ class HeadlessSession:
             error=HeadlessError(type=error["kind"], message=error["summary"]) if error else None,
             undelivered_steers=undelivered,
         )
+        return reply if structured is None else structured.validate(reply)
 
     def steer(self, message: str) -> None:
         """Queue a note for the active send's next model request."""
@@ -604,11 +1053,44 @@ class HeadlessSession:
 
     def interrupt(self) -> bool:
         """Signal the active send to stop at a safe boundary; return false when idle or closed."""
-        if self._closing or (control := self._active) is None or control.steering.closed:
+        if self._open is None or (control := self._active) is None or control.steering.closed:
             return False
         self._check_loop()
         control.interrupted.set()
         return True
+
+
+@overload
+async def run_turn[ModelT: BaseModel](
+    config: Mapping[str, Any],
+    *,
+    agent: str,
+    prompt: str,
+    schema: type[ModelT],
+    **options: Unpack[_TurnOptions],
+) -> HeadlessResult[ModelT]: ...
+
+
+@overload
+async def run_turn(
+    config: Mapping[str, Any],
+    *,
+    agent: str,
+    prompt: str,
+    schema: Mapping[str, Any],
+    **options: Unpack[_TurnOptions],
+) -> HeadlessResult[JsonValue]: ...
+
+
+@overload
+async def run_turn(
+    config: Mapping[str, Any],
+    *,
+    agent: str,
+    prompt: str,
+    schema: _Schema | None = None,
+    **options: Unpack[_TurnOptions],
+) -> HeadlessResult: ...
 
 
 async def run_turn(
@@ -616,7 +1098,7 @@ async def run_turn(
     *,
     agent: str,
     prompt: str,
-    storage: str | Path,
+    storage: str | Path | None = None,
     config_dir: str | Path | None = None,
     toolkits: Sequence[Toolkit] | Mapping[str, Sequence[Toolkit]] = (),
     hooks: Sequence[HookCallback] = (),
@@ -625,12 +1107,18 @@ async def run_turn(
     request_headers: RequestHeadersSpec | None = None,
     minimal: bool = False,
     max_model_calls: int | None = None,
+    on_event: EventHandler | None = None,
+    include_reasoning: bool = False,
+    schema: _Schema | None = None,
+    on_approval: ApprovalHandler | None = None,
+    approval_timeout: float | None = None,
 ) -> HeadlessResult:
-    """Answer ``prompt`` in a new headless conversation, as the requester or first administrator.
+    """Answer ``prompt`` in a new conversation, using temporary storage unless a path is supplied.
 
-    With ``minimal=True``, the lead agent reaches its tools through Bash. ``max_model_calls`` limits lead requests.
-    Cancelling the call cancels the turn and its running tool calls.
+    With ``minimal=True``, the lead agent reaches its tools through Bash and cannot use inline approvals.
+    ``max_model_calls`` limits lead requests. Cancelling the call drains the turn and its running tools.
     """
+    structured = _StructuredOutput.prepare(schema, prompt)
     async with HeadlessSession(
         config,
         agent=agent,
@@ -643,8 +1131,202 @@ async def run_turn(
         request_headers=request_headers,
         minimal=minimal,
         max_model_calls=max_model_calls,
+        on_approval=on_approval,
+        approval_timeout=approval_timeout,
     ) as session:
-        return await session.send(prompt)
+        return await session._send(
+            session._require_open(),
+            prompt,
+            on_event=on_event,
+            include_reasoning=include_reasoning,
+            structured=structured,
+        )
+
+
+@overload
+async def run_agent[ModelT: BaseModel](
+    prompt: str,
+    *,
+    model: str | Mapping[str, Any],
+    schema: type[ModelT],
+    **options: Unpack[_RunAgentOptions],
+) -> HeadlessResult[ModelT]: ...
+
+
+@overload
+async def run_agent(
+    prompt: str,
+    *,
+    model: str | Mapping[str, Any],
+    schema: Mapping[str, Any],
+    **options: Unpack[_RunAgentOptions],
+) -> HeadlessResult[JsonValue]: ...
+
+
+@overload
+async def run_agent(
+    prompt: str,
+    *,
+    model: str | Mapping[str, Any],
+    schema: _Schema | None = None,
+    **options: Unpack[_RunAgentOptions],
+) -> HeadlessResult: ...
+
+
+async def run_agent(
+    prompt: str,
+    *,
+    model: str | Mapping[str, Any],
+    provider: str = "openai",
+    instructions: str | Sequence[str] = (),
+    tools: Sequence[str] = (),
+    toolkits: Sequence[Toolkit] = (),
+    storage: str | Path | None = None,
+    config_dir: str | Path | None = None,
+    hooks: Sequence[HookCallback] = (),
+    workdir: str | Path | None = None,
+    session_id: str | None = None,
+    requester_id: str | None = None,
+    request_headers: RequestHeadersSpec | None = None,
+    minimal: bool = False,
+    max_model_calls: int | None = None,
+    on_event: EventHandler | None = None,
+    include_reasoning: bool = False,
+    schema: _Schema | None = None,
+    on_approval: ApprovalHandler | None = None,
+    approval_timeout: float | None = None,
+) -> HeadlessResult:
+    """Run a single agent without authoring config. Toolkits are borrowed and memory is disabled."""
+    structured = _StructuredOutput.prepare(schema, prompt)
+    async with HeadlessSession.from_agent(
+        model=model,
+        provider=provider,
+        instructions=instructions,
+        tools=tools,
+        toolkits=toolkits,
+        storage=storage,
+        config_dir=config_dir,
+        hooks=hooks,
+        workdir=workdir,
+        session_id=session_id,
+        requester_id=requester_id,
+        request_headers=request_headers,
+        minimal=minimal,
+        max_model_calls=max_model_calls,
+        on_approval=on_approval,
+        approval_timeout=approval_timeout,
+    ) as session:
+        return await session._send(
+            session._require_open(),
+            prompt,
+            on_event=on_event,
+            include_reasoning=include_reasoning,
+            structured=structured,
+        )
+
+
+@overload
+async def run_team[ModelT: BaseModel](
+    config: Mapping[str, Any],
+    *,
+    team: str,
+    prompt: str,
+    schema: type[ModelT],
+    **options: Unpack[_RunTeamOptions],
+) -> HeadlessResult[ModelT]: ...
+
+
+@overload
+async def run_team(
+    config: Mapping[str, Any],
+    *,
+    team: str,
+    prompt: str,
+    schema: Mapping[str, Any],
+    **options: Unpack[_RunTeamOptions],
+) -> HeadlessResult[JsonValue]: ...
+
+
+@overload
+async def run_team(
+    config: Mapping[str, Any],
+    *,
+    team: str,
+    prompt: str,
+    schema: _Schema | None = None,
+    **options: Unpack[_RunTeamOptions],
+) -> HeadlessResult: ...
+
+
+async def run_team(
+    config: Mapping[str, Any],
+    *,
+    team: str,
+    prompt: str,
+    storage: str | Path | None = None,
+    config_dir: str | Path | None = None,
+    toolkits: Sequence[Toolkit] | Mapping[str, Sequence[Toolkit]] = (),
+    hooks: Sequence[HookCallback] = (),
+    workdir: str | Path | None = None,
+    requester_id: str | None = None,
+    request_headers: RequestHeadersSpec | None = None,
+    max_model_calls: int | None = None,
+    on_event: EventHandler | None = None,
+    include_reasoning: bool = False,
+    schema: _Schema | None = None,
+    on_approval: ApprovalHandler | None = None,
+    approval_timeout: float | None = None,
+    session_id: str | None = None,
+) -> HeadlessResult:
+    """Run one configured team turn; the result's text is only the leader's answer, not the members' prose."""
+    _validate_model_call_limit(max_model_calls)
+    _validate_approval(on_approval, approval_timeout)
+    structured = _StructuredOutput.prepare(schema, prompt)
+    session_id = _session_id(session_id)
+    opened = await _open_session(
+        partial(
+            validated_config,
+            config,
+            agent=team,
+            config_dir=None if config_dir is None else Path(config_dir),
+            toolkits=toolkits,
+            hooks=hooks,
+            workdir=None if workdir is None else Path(workdir),
+            requester_id=requester_id,
+            minimal=False,
+            session_id=session_id,
+            team=True,
+        ),
+        storage,
+        session_id=session_id,
+    )
+    try:
+        observer = None if on_event is None else _Events(on_event, include_reasoning).emit
+        async with _turn_scope(opened, opened.authority, request_headers):
+            turn = await run_detached_team(
+                opened.authority.config,
+                opened.authority.runtime_paths,
+                opened.identity,
+                prompt,
+                session_id=session_id,
+                max_model_calls=max_model_calls,
+                model_prompt=None if structured is None else structured.model_prompt,
+                observe=observer,
+                inline_tool_approval=opened.approval_plan(on_approval, approval_timeout, None),
+            )
+        result = HeadlessResult(
+            text=turn.text,
+            completed=turn.error is None,
+            failed=turn.error is not None,
+            tool_calls=turn.metadata.get(AI_RUN_METADATA_KEY, {}).get("tools", {}).get("count", 0),
+            run_metadata=turn.metadata,
+            stop_reason=turn.stop_reason,
+            model_calls=turn.model_calls,
+            error=HeadlessError(*turn.error) if turn.error is not None else None,
+        )
+        return result if structured is None else structured.validate(result)
+    finally:
+        await run_coroutine_until_complete(opened.stack.aclose())
 
 
 def _workflow_arguments(
@@ -743,7 +1425,7 @@ async def run_workflow(
             async with (
                 _requester_context(validated, paths, identity, plugins=plugins) as authority,
                 _headless_model_connections(),
-                _headless_mcp_scope(validated, paths, agent, plugins.tools) as mcp,
+                _headless_mcp_scope(validated, paths, reachable_agents(validated, agent), plugins.tools) as mcp,
             ):
                 with mcp_server_manager_scope(mcp):
                     async with execute_workflow(

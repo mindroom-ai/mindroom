@@ -4,71 +4,26 @@ from __future__ import annotations
 
 import asyncio
 import json
-from contextlib import contextmanager
-from contextvars import ContextVar
-from functools import partial
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
+
+from pydantic import StrictInt  # noqa: TC002 - resolved at runtime by tool argument validation
 
 from mindroom.delegation.lifecycle import running_child_run
 from mindroom.delegation.state import child_execution_identity
 from mindroom.tool_system.authoring import Toolkit
-from mindroom.tool_system.context_scope import current_tool_call, get_tool_runtime_context
+from mindroom.tool_system.context_scope import current_tool_call
 from mindroom.workflow_runs.interactions import ask_child_question, peer_send, wait_for_messages
+from mindroom.workflow_runs.peer_delivery import workflow_peer_engine
 from mindroom.workflow_runs.peers import NodeRef, get_state, list_peers, peer_op_id, set_state, valid_wait_seconds
 from mindroom.workflow_runs.store import WorkflowRunStoreError
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
-
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from mindroom.workflow_runs.engine import WorkflowEngine
     from mindroom.workflow_runs.models import WorkflowNode
 
-__all__ = ["WorkflowPeerTools", "workflow_peer_engine_scope"]
-
-_PEER_ENGINE: ContextVar[WorkflowEngine | None] = ContextVar("headless_workflow_peer_engine", default=None)
-
-
-@contextmanager
-def workflow_peer_engine_scope(engine: WorkflowEngine) -> Iterator[None]:
-    """Bind a roomless workflow's own peer service to its invocation."""
-    token = _PEER_ENGINE.set(engine)
-    try:
-        yield
-    finally:
-        _PEER_ENGINE.reset(token)
-
-
-def _bind(
-    op: str = "",
-    args: object = None,
-    *,
-    bound_run_id: str,
-    bound_node_key: str,
-) -> tuple[WorkflowEngine, str, WorkflowNode, NodeRef, str]:
-    """Resolve engine, run, node, ref, and deterministic op_id strictly from the child agent's own binding."""
-    obs, ctx = running_child_run(), get_tool_runtime_context()
-    engine = (
-        ctx.orchestrator.workflow_engine if ctx is not None and ctx.orchestrator is not None else _PEER_ENGINE.get()
-    )
-    if not obs or not obs.child.workflow_run_id or not obs.child.workflow_node_key or engine is None:
-        msg = "workflow_peers tools can only be called by an agent inside a workflow run."
-        raise WorkflowRunStoreError(msg)
-    if obs.child.workflow_run_id != bound_run_id or obs.child.workflow_node_key != bound_node_key:
-        msg = "workflow_peers tools can only be called by the bound workflow node."
-        raise WorkflowRunStoreError(msg)
-    run_id, key = obs.child.workflow_run_id, obs.child.workflow_node_key
-    node = engine.store.get_node(run_id, key)
-    if node is None:
-        msg = f"Workflow node {key} is no longer available."
-        raise WorkflowRunStoreError(msg)
-    gen = obs.child.workflow_generation or node.generation
-    ref = NodeRef(key, gen, node.name or f"n{node.seq}", node.session_key)
-    call = current_tool_call()
-    model_run = (call.context.run_id if call and call.context.run_id else obs.child.run_id) or ""
-    call_id = call.context.call_id if call and call.context.call_id else uuid4().hex
-    return engine, run_id, node, ref, peer_op_id(key, gen, model_run, call_id, op, args) if op else ""
+__all__ = ["WorkflowPeerTools"]
 
 
 class WorkflowPeerTools(Toolkit):
@@ -101,12 +56,15 @@ class WorkflowPeerTools(Toolkit):
             *([self.ask_user] if human_questions else []),
         ]
         instructions = (
-            "You are inside a workflow run. Use send_peer_message(to, text) and "
-            "read_peer_messages(wait_seconds=0) (returns only unread mail and advances your cursor; prefer short "
-            "waits of 10 to 30 s in a bounded loop) to talk with peers by name ('*' for all live peers, "
+            "You are inside a workflow run. When peer reads are allowed without approval, unread mail that fits "
+            "is delivered before your next model step. "
+            "Use read_peer_messages(wait_seconds=...) when you need to wait for new mail; it returns only mail "
+            "you have not received. Prefer short waits (10 to 30 s) in a bounded loop. Use send_peer_message(to, text) "
+            "to talk with peers by name ('*' for all live peers, "
             "'script' for the script), list_peers() to inspect peers, get_shared_state()/set_shared_state() "
-            "for shared JSON values (pass the value directly; don't json.dumps it; last write wins, so pick one writer per key), "
-            "to coordinate with peers."
+            "for shared JSON values (pass values directly; don't json.dumps them). If peers can write the same key, "
+            "read its version and pass it as expected_version when writing. On conflict, read it again with "
+            "get_shared_state(key) before retrying."
         )
         if human_questions:
             instructions += " Use ask_user(question, options=None) to ask the requester."
@@ -123,7 +81,25 @@ class WorkflowPeerTools(Toolkit):
         )
 
     def _bound(self, op: str = "", args: object = None) -> tuple[WorkflowEngine, str, WorkflowNode, NodeRef, str]:
-        return _bind(op, args, bound_run_id=self._run_id, bound_node_key=self._node_key)
+        """Resolve engine, run, node, ref, and deterministic op_id strictly from the child agent's own binding."""
+        obs, engine = running_child_run(), workflow_peer_engine()
+        if not obs or not obs.child.workflow_run_id or not obs.child.workflow_node_key or engine is None:
+            msg = "workflow_peers tools can only be called by an agent inside a workflow run."
+            raise WorkflowRunStoreError(msg)
+        if obs.child.workflow_run_id != self._run_id or obs.child.workflow_node_key != self._node_key:
+            msg = "workflow_peers tools can only be called by the bound workflow node."
+            raise WorkflowRunStoreError(msg)
+        run_id, key = obs.child.workflow_run_id, obs.child.workflow_node_key
+        node = engine.store.get_node(run_id, key)
+        if node is None:
+            msg = f"Workflow node {key} is no longer available."
+            raise WorkflowRunStoreError(msg)
+        gen = obs.child.workflow_generation or node.generation
+        ref = NodeRef(key, gen, node.name or f"n{node.seq}", node.session_key)
+        call = current_tool_call()
+        model_run = (call.context.run_id if call and call.context.run_id else obs.child.run_id) or ""
+        call_id = call.context.call_id if call and call.context.call_id else uuid4().hex
+        return engine, run_id, node, ref, peer_op_id(key, gen, model_run, call_id, op, args) if op else ""
 
     async def send_peer_message(self, to: str, text: str) -> str:
         """Send a message to a peer by name, '*' (all unfinished peers), or 'script' (up to 1 MiB)."""
@@ -131,7 +107,7 @@ class WorkflowPeerTools(Toolkit):
         return json.dumps(await peer_send(engine, run_id, op_id=op_id, sender=ref, to=to, text=text))
 
     async def read_peer_messages(self, wait_seconds: float = 0) -> str:
-        """Return only unread messages since your last read (advancing the cursor) as `{"messages": [{"from", "text", "sent_at"}], "note"?: ...}`.
+        """Return mail not yet delivered automatically or by an earlier read as `{"messages": [{"from", "text", "sent_at"}], "note"?: ...}`.
 
         Waiting (`wait_seconds > 0`) releases your concurrency slot and ends when mail arrives or after `wait_seconds`
         with `"messages": []` and `"note": "No message arrived within <N> s."`. Prefer short waits (10 to 30 s) in a bounded loop over one long wait.
@@ -149,16 +125,33 @@ class WorkflowPeerTools(Toolkit):
         return json.dumps({"peers": await asyncio.to_thread(list_peers, engine.store, run_id)})
 
     async def get_shared_state(self, key: str | None = None) -> str:
-        """Read one shared-state key (`{"key", "found", "value"}`) or all keys (`{key: value, ...}`) when `key` is omitted."""
+        """Read one key as {key, found, value, version} (version 0 if absent), or all keys as {key: value} if omitted."""
         engine, run_id, _, _, op_id = self._bound("get_shared_state", {"key": key})
         val = await asyncio.to_thread(get_state, engine.store, run_id, op_id=op_id, key=key)
         return json.dumps(val if key is None else {"key": key, **val})
 
-    async def set_shared_state(self, key: str, value: Any) -> str:  # noqa: ANN401 - arbitrary JSON value
-        """Write any JSON value (dict, list, or primitive; pass the value directly, don't json.dumps it; up to 1 MiB) under `key`. Last write wins, so pick one writer per key."""
-        engine, run_id, _, _, op_id = self._bound("set_shared_state", {"key": key, "value": value})
-        call = partial(set_state, engine.store, run_id, op_id=op_id, key=key, value=value)
-        return json.dumps(await asyncio.to_thread(call))
+    async def set_shared_state(self, key: str, value: Any, expected_version: StrictInt | None = None) -> str:  # noqa: ANN401 - arbitrary JSON value
+        """Write a JSON value directly (up to 1 MiB); return {key, saved: true, version} on success.
+
+        Use expected_version=0 to create only if absent, a positive version to update only on a match,
+        or omit it for last-write-wins. On conflict returns {key, saved: false, conflict: true, version};
+        read the key again with get_shared_state(key) before retrying.
+        """
+        args = {"key": key, "value": value}
+        # Keep the same operation ID for retries of unconditional writes recorded before versioning.
+        if expected_version is not None:
+            args["expected_version"] = expected_version
+        engine, run_id, _, _, op_id = self._bound("set_shared_state", args)
+        result = await asyncio.to_thread(
+            set_state,
+            engine.store,
+            run_id,
+            op_id=op_id,
+            key=key,
+            value=value,
+            expected_version=expected_version,
+        )
+        return json.dumps(result)
 
     async def ask_user(self, question: str, options: list[str] | None = None) -> str:
         """Ask the workflow requester a question in the thread and wait for their answer."""

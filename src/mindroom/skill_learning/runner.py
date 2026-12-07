@@ -16,7 +16,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Protocol
 
 from mindroom.background_tasks import create_background_task, retry_delay_seconds, run_blocking_until_complete
-from mindroom.constants import SKILL_REVIEW_NOTICE_CONTENT_KEY, SKIP_MENTIONS_KEY
+from mindroom.constants import DEFAULT_COMPACTION_TIMEOUT_SECONDS, SKILL_REVIEW_NOTICE_CONTENT_KEY, SKIP_MENTIONS_KEY
 from mindroom.entity_resolution import persisted_bot_user_ids
 from mindroom.history.run_visibility import is_model_history_visible_run
 from mindroom.llm.request_context import bind_llm_request_log_context
@@ -63,15 +63,16 @@ logger = get_logger(__name__)
 # Diff characters a notice carries per file and in total, so the event stays far below Matrix's 64 KiB limit.
 _NOTICE_FILE_DIFF_CHARS = 4_000
 _NOTICE_DIFF_CHARS = 12_000
-_MAX_PENDING_CONVERSATIONS = 1024
+_MAX_RECENT_ENTRIES = 1024
 _MIN_COMPACTION_ERROR_BACKOFF_SECONDS = 300
-_MIN_AUTO_COMPACTION_TIMEOUT_SECONDS = 300
+_MIN_AUTO_COMPACTION_TIMEOUT_SECONDS = int(DEFAULT_COMPACTION_TIMEOUT_SECONDS)
+_INITIAL_SKILL_COMPACTION_BACKOFF_SECONDS = 3_600
 
 
 def _store_recent[K, T](entries: OrderedDict[K, T], key: K, value: T) -> None:
     entries[key] = value
     entries.move_to_end(key)
-    if len(entries) > _MAX_PENDING_CONVERSATIONS:
+    if len(entries) > _MAX_RECENT_ENTRIES:
         entries.popitem(last=False)
 
 
@@ -153,6 +154,8 @@ class _WorkspaceCompactionState:
     agent: str
     next_at: float = float("-inf")
     failures: int = 0
+    # Keep recent failures in retry order, keyed by (directory, editor alias or None for publication).
+    skill_backoff: OrderedDict[tuple[str, str | None], tuple[int, float]] = field(default_factory=OrderedDict)
 
 
 @dataclass
@@ -300,6 +303,7 @@ class SkillReviewRunner:
                 continue
             state.next_at = float("-inf") if state.failures else state.next_at
             state.failures = 0
+            state.skill_backoff.clear()
 
     def begin_shutdown(self) -> None:
         """Fence new reviews and notice sends before the first shutdown await."""
@@ -421,6 +425,9 @@ class SkillReviewRunner:
 
         def on_applied(outcome: AutoCompactionOutcome) -> None:
             # Record success before reload can reset failure backoff.
+            for key in tuple(state.skill_backoff):
+                if key[0] == outcome.directory:
+                    del state.skill_backoff[key]
             cool_off()
             logger.info(
                 "Automatically compacted learned skill",
@@ -434,17 +441,28 @@ class SkillReviewRunner:
         with bound_log_context(**log_context), bind_llm_request_log_context(**log_context):
             try:
                 settings = config.agents[scope.agent].skill_learning
+                model_name = editor_model_name(config, self.runtime_paths, scope.agent, scope.identity)
+                relevant_failures = [
+                    (directory, next_at)
+                    for (directory, alias), (_, next_at) in state.skill_backoff.items()
+                    if alias is None or alias == model_name
+                ]
+                now = time.monotonic()
                 outcome = await compact_recent_oversized_skill(
                     config,
                     self.runtime_paths,
                     scope.agent,
                     skills_root=skills_root,
-                    model_name=editor_model_name(config, self.runtime_paths, scope.agent, scope.identity),
+                    model_name=model_name,
                     session_id=scope.session,
                     identity=scope.identity,
                     can_apply=lambda: self._is_current(scope.agent, lifetime),
                     timeout_seconds=max(settings.timeout_seconds, _MIN_AUTO_COMPACTION_TIMEOUT_SECONDS),
                     on_applied=on_applied,
+                    excluded_directories=frozenset(
+                        directory for directory, next_at in relevant_failures if now < next_at
+                    ),
+                    retry_order=tuple(directory for directory, _ in relevant_failures),
                 )
             except Exception as exc:
                 outcome = AutoCompactionOutcome(
@@ -458,13 +476,26 @@ class SkillReviewRunner:
                 logger.info("Skill changed during automatic compaction; leaving it alone", skill=outcome.name)
             elif outcome.status == "error":
                 state.agent = scope.agent
-                state.failures += 1
-                backoff = retry_delay_seconds(
-                    state.failures,
-                    initial_delay_seconds=_MIN_COMPACTION_ERROR_BACKOFF_SECONDS,
-                    max_delay_seconds=AUTO_COMPACTION_COOLDOWN_SECONDS,
-                )
-                state.next_at = time.monotonic() + backoff
+                now = time.monotonic()
+                if outcome.directory is None:
+                    state.failures += 1
+                    backoff = retry_delay_seconds(
+                        state.failures,
+                        initial_delay_seconds=_MIN_COMPACTION_ERROR_BACKOFF_SECONDS,
+                        max_delay_seconds=AUTO_COMPACTION_COOLDOWN_SECONDS,
+                    )
+                    state.next_at = now + backoff
+                else:
+                    state.failures = 0
+                    state.next_at = now
+                    key = outcome.directory, outcome.retry_model
+                    count = state.skill_backoff.get(key, (0, 0.0))[0] + 1
+                    backoff = retry_delay_seconds(
+                        count,
+                        initial_delay_seconds=_INITIAL_SKILL_COMPACTION_BACKOFF_SECONDS,
+                        max_delay_seconds=AUTO_COMPACTION_COOLDOWN_SECONDS,
+                    )
+                    _store_recent(state.skill_backoff, key, (count, now + backoff))
                 _store_recent(self._compaction_state, skills_root, state)
                 logger.warning(
                     "Automatic skill compaction failed",

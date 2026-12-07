@@ -32,6 +32,7 @@ __all__ = [
     "FILE_MEMORY_ENTRYPOINT_HEADER_TEMPLATE",
     "FILE_MEMORY_ENTRYPOINT_KEPT_COPY_NOTICE",
     "HEADLESS_AGENT_IDENTITY_CONTEXT_TEMPLATE",
+    "HEADLESS_TEAM_LEADER_IDENTITY_CONTEXT_TEMPLATE",
     "HIDDEN_TOOL_CALLS_PROMPT",
     "INLINE_MEDIA_FALLBACK_PROMPT",
     "INTERACTIVE_QUESTION_PROMPT",
@@ -124,12 +125,17 @@ Model: {model_provider} (`{model_id}`).
 {openai_compat_history_guidance}Follow your assigned role and any leader-assigned subtasks.
 """
 
-# The agent's identity in a headless run, which answers one prompt from another program, with no conversation history.
+# Headless may resume a saved session; its identity has no Matrix or /v1 fallback-history guidance.
 HEADLESS_AGENT_IDENTITY_CONTEXT_TEMPLATE = """## Your Identity
 You are {display_name}, the MindRoom agent `{agent_name}`, answering a prompt from another program.
 Model: {model_provider} (`{model_id}`).
 Follow your assigned role and any leader-assigned subtasks.
 """
+
+HEADLESS_TEAM_LEADER_IDENTITY_CONTEXT_TEMPLATE = """## Your Identity
+You are {display_name}, the MindRoom team answering a prompt from another program.
+You lead its members, hand them work, and write the team's answer.
+{team_purpose}"""
 
 # The team leader's identity in the OpenAI-compatible API, which has no Matrix chatroom, history format, or mentions.
 OPENAI_COMPAT_TEAM_LEADER_IDENTITY_CONTEXT_TEMPLATE = """## Your Identity
@@ -668,6 +674,7 @@ PROMPT_TEMPLATE_FIELDS = MappingProxyType(
         ),
         "SUBAGENT_IDENTITY_CONTEXT_TEMPLATE": frozenset({"display_name", "agent_name", "caller", "guidance"}),
         "TEAM_LEADER_IDENTITY_CONTEXT_TEMPLATE": frozenset({"display_name", "team_purpose"}),
+        "HEADLESS_TEAM_LEADER_IDENTITY_CONTEXT_TEMPLATE": frozenset({"display_name", "team_purpose"}),
         "OPENAI_COMPAT_TEAM_LEADER_IDENTITY_CONTEXT_TEMPLATE": frozenset(
             {"display_name", "team_purpose", "openai_compat_history_guidance"},
         ),

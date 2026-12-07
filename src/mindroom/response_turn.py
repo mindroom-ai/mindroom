@@ -30,6 +30,7 @@ from uuid import uuid4
 
 from mindroom import ai_runtime
 from mindroom.agent_cli.lifetime import CliTurnLifetime
+from mindroom.agent_cli.session import reload_stop_text
 from mindroom.ai_run_metadata import (
     build_terminal_note_ai_run_metadata_content,
     merge_usage,
@@ -60,12 +61,17 @@ from mindroom.llm.request_context import bind_llm_request_log_context
 from mindroom.llm.runs import RunRequirement, RunStatus, ToolExecution
 from mindroom.logging_config import get_logger
 from mindroom.owner_run_options import owner_run_metadata
-from mindroom.streaming import StreamingLifecycleSuspensionError, StreamingPresentation
 from mindroom.tool_jobs.consumption import finalize_consumption, set_consumption_storage
 from mindroom.tool_jobs.execution_scope import owned_tool_execution
 from mindroom.tool_system.context_bound_streams import closing_async_stream, context_bound_async_stream
 from mindroom.tool_system.context_scope import get_tool_runtime_context
-from mindroom.tool_system.events import CollectedStreamPresentation, FailedReply
+from mindroom.tool_system.events import (
+    CollectedStreamPresentation,
+    FailedReply,
+    StreamingLifecycleSuspensionError,
+    StreamingPresentation,
+    StreamInputChunk,
+)
 from mindroom.tool_system.runtime_context import retained_runtime_attachment_ids
 from mindroom.turn_continuation import TURN_CONTINUATION_LIMIT, continuation_decision_from_tools, stopped_calls
 from mindroom.usage.storage import carry_request_usage
@@ -73,7 +79,7 @@ from mindroom.usage.storage import carry_request_usage
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 
-    from mindroom.agent_loop.build import AgentBuild
+    from mindroom.agent_loop.build import AgentBuild, InlineToolApproval
     from mindroom.agent_loop.model_loop import ModelCallBudget, TurnLoopControl
     from mindroom.agent_modes import AgentMode
     from mindroom.constants import RuntimePaths
@@ -97,10 +103,10 @@ if TYPE_CHECKING:
     from mindroom.providers.login_notices import FallbackLoginNotice
     from mindroom.reply_ai_run_progress import ReplyAiRunProgress
     from mindroom.timing import DispatchPipelineTiming
-    from mindroom.tool_system.events import StreamInputChunk, ToolTraceEntry
+    from mindroom.tool_system.events import ToolTraceEntry
     from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
-    from mindroom.turn_continuation import ModelSwitchContinuation
+    from mindroom.turn_continuation import AttemptContinuation
     from mindroom.usage.storage import IndependentUsageKind
     from mindroom.workers.models import WorkerSandboxConfig
 
@@ -331,7 +337,7 @@ class TurnContinuationRunState:
             active_current_timestamp_ms=None,
             active_current_prompt_is_structured=False,
             active_current_event_id=None,
-            active_model_name=active_model_name,
+            active_model_name=active_model_name or self.active_model_name,
         )
 
     def _after_wake_fold(self, *, prompt_folded: bool) -> TurnContinuationRunState:
@@ -415,6 +421,7 @@ class ResponseTurnContext:
     # The current message: what the requester wrote, and the model-facing prompt around it when it differs.
     prompt: str = ""
     model_prompt: str | None = None
+    preserve_raw_prompt: bool = False
     prompt_meta: MessageMeta = EMPTY_META
     current_timestamp_ms: float | None = None
     # Whether the current prompt already carries trusted message tags.
@@ -446,6 +453,7 @@ class ResponseTurnContext:
     # A caller-owned agent build reused across sequential turns, as a voice call does.
     reusable_build: AgentBuild | None = None
     owner_run: OwnerRun | None = None
+    goal_start_invocation: str | None = None
 
     @property
     def outside_matrix(self) -> bool:
@@ -516,6 +524,7 @@ class TurnSinks:
     live_ai_run: ReplyAiRunProgress | None = None
     model_call_budget: ModelCallBudget | None = None
     loop_control: TurnLoopControl | None = None
+    inline_tool_approval: InlineToolApproval | None = None
 
 
 @dataclass(frozen=True)
@@ -633,6 +642,7 @@ class CompletedAttempt:
     # The run's own calls, read from its record, and the control calls its hidden CLI calls made.
     tool_executions: tuple[ToolExecution, ...] = ()
     owner_run: OwnerRun | None = None
+    goal_started: bool = False
     control_calls: tuple[ReportedCall, ...] = ()
     completed_tools: tuple[ToolTraceEntry, ...] = ()
     # Builds the run metadata the reply publishes when the attempt ends the turn: its usage adds the turn's spent
@@ -687,11 +697,11 @@ class ResponsePausedForApproval(StreamingLifecycleSuspensionError):  # noqa: N81
         self.paused = paused
 
 
-async def collect_streamed_response_content(
-    response_stream: AsyncIterator[StreamInputChunk],
+async def collect_streamed_response_content[ChunkT: StreamInputChunk](
+    response_stream: AsyncIterator[ChunkT],
     *,
     presentation: CollectedStreamPresentation,
-    on_update: Callable[[], Awaitable[None]] | None = None,
+    on_update: Callable[[ChunkT], Awaitable[None]] | None = None,
 ) -> tuple[str, list[ToolTraceEntry]]:
     """Collect a turn's stream into its presentation owner, retaining pending text and tool state.
 
@@ -703,7 +713,7 @@ async def collect_streamed_response_content(
             async for chunk in response_stream:
                 presentation.apply_chunk(chunk)
                 if on_update is not None:
-                    await on_update()
+                    await on_update(chunk)
     except ResponsePausedForApproval as error:
         # The collected presentation, a team's document state included, is what the approval card shows.
         error.capture_presentation(
@@ -1195,13 +1205,13 @@ class _CompletedAttemptFollowup:
 
     retry_empty: bool = False
     quiet_empty: bool = False
-    model_switch: ModelSwitchContinuation | None = None
+    continuation: AttemptContinuation | None = None
     limit_message: str | None = None
 
     @property
     def will_continue(self) -> bool:
         """Whether the turn still needs to make another attempt."""
-        return self.retry_empty or self.model_switch is not None
+        return self.retry_empty or self.continuation is not None
 
 
 def discard_empty_reply_messages(record: AnyRunRecord) -> None:
@@ -1218,10 +1228,11 @@ def completed_attempt_followup(
     is_empty: bool,
     tool_executions: Sequence[ToolExecution] = (),
     control_calls: Sequence[ReportedCall] = (),
+    goal_started: bool = False,
 ) -> _CompletedAttemptFollowup:
     """Use the same follow-up rules before persisting an attempt and when settling it."""
     budget = run.model_call_budget
-    if budget is not None and budget.stops_response:
+    if reload_stop_text(control_calls) or (budget is not None and budget.stops_response):
         return _CompletedAttemptFollowup()
     if is_empty:
         quiet = ctx.allow_no_report_response or ai_runtime.reply_ended_for_follow_up()
@@ -1235,10 +1246,15 @@ def completed_attempt_followup(
         (*stopped_calls(tool_executions), *control_calls),
         original_prompt="" if run.record.prompt_folded else continuation.original_prompt,
         continuation_count=run.continuation_count,
+        goal_started=goal_started,
     )
     if decision.continuation is not None and budget is not None and budget.stop_if_exhausted(entity=ctx.entity_label):
-        return _CompletedAttemptFollowup()
-    return _CompletedAttemptFollowup(model_switch=decision.continuation, limit_message=decision.limit_message)
+        return _CompletedAttemptFollowup(
+            limit_message="Goal mode was approved, but this turn reached its model-call limit."
+            if goal_started
+            else None,
+        )
+    return _CompletedAttemptFollowup(continuation=decision.continuation, limit_message=decision.limit_message)
 
 
 def _settle_completed_attempt(
@@ -1250,7 +1266,7 @@ def _settle_completed_attempt(
     """Settle one completed attempt into a record/deliver plan or a continuation."""
     if resolution.owner_run is not None:
         continuation = replace(continuation, owner_run=resolution.owner_run)
-        run.run_metadata = owner_run_metadata(run.run_metadata, resolution.owner_run)
+        run.run_metadata = owner_run_metadata(_interrupted_run_metadata(ctx, run), resolution.owner_run)
     settled = _CompletionSettle(
         keep_going=False,
         continuation=continuation,
@@ -1265,8 +1281,9 @@ def _settle_completed_attempt(
         is_empty=resolution.is_empty,
         tool_executions=resolution.tool_executions,
         control_calls=resolution.control_calls,
+        goal_started=resolution.goal_started,
     )
-    if run.model_call_budget is not None and run.model_call_budget.stops_response:
+    if run.model_call_budget is not None and run.model_call_budget.stops_response and followup.limit_message is None:
         return settled
     if resolution.is_empty:
         if followup.quiet_empty:
@@ -1281,11 +1298,14 @@ def _settle_completed_attempt(
             continuation=continuation,
             response_text=ai_runtime.EMPTY_RESPONSE_NOTICE,
         )
-    if (switch := followup.model_switch) is not None:
+    if (next_attempt := followup.continuation) is not None:
         _drop_spent_attempt(ctx, run, resolution)
         return _CompletionSettle(
             keep_going=True,
-            continuation=continuation.advance(continuation_prompt=switch.prompt, active_model_name=switch.model_name),
+            continuation=continuation.advance(
+                continuation_prompt=next_attempt.prompt,
+                active_model_name=next_attempt.model_name,
+            ),
         )
     if followup.limit_message is not None:
         if not resolution.has_visible_content:

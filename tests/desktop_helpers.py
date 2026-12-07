@@ -18,6 +18,7 @@ from mindroom.desktop.accessibility import (
     AccessibilityState,
     DesktopApp,
     DesktopRect,
+    _computer_scope_active,
     _filter_accessibility_state,
 )
 from mindroom.desktop.bridge import DesktopBridge
@@ -192,7 +193,6 @@ class FakeProvider:
     """Record the local operations requested of the GUI provider."""
 
     calls: list[tuple[str, object]] = field(default_factory=list)
-    all_apps: bool = False
     running_apps: list[DesktopApp] = field(default_factory=list)
     screenshot_error: bool = False
     click_error: bool = False
@@ -212,14 +212,10 @@ class FakeProvider:
             "accessibility": {"available": True, "backend": "fake"},
         }
 
-    def set_all_apps(self, enabled: bool) -> None:
-        """Remember the scope the bridge last gave the provider's own target checks."""
-        self.all_apps = enabled
-
     def list_apps(self) -> list[DesktopApp]:
         """Return the configured fake application, and with every app in scope the other running ones."""
         self.calls.append(("list_apps", None))
-        return [DesktopApp(APP_ID, "Editor", True), *(self.running_apps if self.all_apps else [])]
+        return [DesktopApp(APP_ID, "Editor", True), *(self.running_apps if _computer_scope_active() else [])]
 
     def launch_app(self, app_id: str) -> None:
         """Record one exact allowlisted application launch."""

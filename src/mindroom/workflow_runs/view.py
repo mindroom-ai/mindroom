@@ -22,6 +22,8 @@ from mindroom.logging_config import get_logger
 from mindroom.matrix.event_types import WORKFLOW_RUN_CONTENT_KEY
 from mindroom.redaction import redact_sensitive_text
 from mindroom.script_runs.faults import capture
+from mindroom.script_runs.models import TERMINAL_SCRIPT_RUN_STATES
+from mindroom.script_runs.store import ScriptRunNotFoundError
 from mindroom.workflow_runs.answers import notice, notice_fits, send_notice
 from mindroom.workflow_runs.graph import (
     AGENT_KINDS,
@@ -36,6 +38,7 @@ from mindroom.workflow_runs.graph import (
 from mindroom.workflow_runs.interactions import retry_question_cards
 from mindroom.workflow_runs.limits import run_usage
 from mindroom.workflow_runs.models import (
+    SERVED_RUN_STATES,
     TERMINAL_RUN_STATES,
     UNSETTLED_NODE_STATES,
     WorkflowRunState,
@@ -65,7 +68,7 @@ _LARGE_RUN_AGENTS = 25
 _LARGE = "Large run: {agents} agents, about ${projected:.2f} projected."
 _ERROR_CHARS = 200
 
-type _Built = tuple[WorkflowRun, list[WorkflowNode], dict[str, Any], Graph]
+type _Built = tuple[WorkflowRun, list[WorkflowNode], dict[str, Any], Graph, bool]
 
 
 def _card_content(run: WorkflowRun, meta: dict[str, Any], phases: list[str]) -> dict[str, Any]:
@@ -84,6 +87,7 @@ def _card_content(run: WorkflowRun, meta: dict[str, Any], phases: list[str]) -> 
         "requester": run.owner_user_id,
         "phases": phases,
         **{key: meta[key] for key in fields},
+        **{key: meta[key] for key in ("description", "status_text") if key in meta},
         "error": error,
     }
 
@@ -99,9 +103,10 @@ def _card_text(content: dict[str, Any]) -> str:
     if failed := counts.get("failed", 0) + counts.get("indeterminate", 0):
         numbers += f", {failed} failed"
     stop = content["job_id"] and not terminal
-    return f"{title} {content['status']}: {numbers}." + (
+    body = f"{title} {content['status']}: {numbers}." + (
         f" Stop it with !cancel_job {content['job_id']}." if stop else ""
     )
+    return f"{body}\n{description}" if (description := content.get("description")) else body
 
 
 def _fitted_card(
@@ -199,7 +204,7 @@ class RunViews:
         if built is None:
             self._forget(run_id)
             return
-        run, nodes, usage, graph = built
+        run, nodes, usage, graph, show_status = built
         agents = sum(node.kind in AGENT_KINDS for node in nodes)
         context = self.engine.authorize(run)
         authorized = context is not None and not isinstance(context, str)
@@ -210,7 +215,7 @@ class RunViews:
         if large and not run.large:
             text = _LARGE.format(agents=agents, projected=usage["projected_cost_usd"])
             await asyncio.to_thread(self._mark_large, run, text)
-        meta = graph_meta(run, nodes, usage, large=large)
+        meta = graph_meta(run, nodes, usage, large=large, show_status=show_status)
         shown = False
         account = self.engine.served_by(run) if authorized else None
         client = self.client(account) if account is not None else None
@@ -309,7 +314,21 @@ class RunViews:
             omitted_messages=omitted_messages,
             previews=store.node_previews(run_id),
         )
-        return run, nodes, usage, graph
+        return run, nodes, usage, graph, run.status_text is not None and self._attempt_is_live(run)
+
+    def _attempt_is_live(self, run: WorkflowRun) -> bool:
+        """An attempt must still belong to this engine and not have stopped before recovery."""
+        script_run_id = run.script_run_id
+        if (
+            run.state not in SERVED_RUN_STATES
+            or script_run_id is None
+            or self.engine.launched.get(script_run_id) != run.epoch
+        ):
+            return False
+        with suppress(ScriptRunNotFoundError):
+            attempt = self.engine.scripts.store.get_run(script_run_id)
+            return attempt.state not in TERMINAL_SCRIPT_RUN_STATES
+        return False
 
     async def _card(self, run: WorkflowRun, meta: dict[str, Any], graph: Graph, client: nio.AsyncClient) -> bool:
         """Post the run's card, once, or edit it; return whether the card now says what there is to say.

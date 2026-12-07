@@ -250,7 +250,7 @@ async def test_a_team_setup_value_error_redacts_secrets_in_reply_and_fallback(
     api_key = "sk-ant-api03-supersecret1234567890"
     bearer_value = "bearer-credential-987654321"
 
-    def fail_resolve(*_args: object, **_kwargs: object) -> object:
+    async def fail_resolve(*_args: object, **_kwargs: object) -> object:
         msg = f"Team setup failed with {api_key} and Bearer {bearer_value}"
         raise ValueError(msg)
 

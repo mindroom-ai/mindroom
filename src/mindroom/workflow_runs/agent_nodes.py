@@ -51,7 +51,7 @@ from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
 from mindroom.script_runs.models import utc_timestamp
 from mindroom.tool_jobs.runtime import JobAccessError
-from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_execution_scope
+from mindroom.tool_system.runtime_context import DetachedToolRuntime, ToolRuntimeContext, tool_execution_scope
 from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT
 from mindroom.tool_system.worker_routing import parse_tool_execution_identity_payload
 from mindroom.workflow_runs.graph import redacted_title
@@ -63,6 +63,7 @@ from mindroom.workflow_runs.models import (
     WorkflowNode,
     WorkflowNodeState,
 )
+from mindroom.workflow_runs.peer_delivery import peer_continuation_answer
 from mindroom.workflow_runs.replay import (
     NO_AGENTS,
     OWNER_NOT_READY,
@@ -141,7 +142,10 @@ _NARROWING = frozenset({"tools", "skills", "knowledge"})
 _STOPPED_JOB_STATUSES = frozenset({"cancel_requested", "cancelled", "denied"})
 _NOT_READABLE_YET = "The agent of this call cannot be read yet. Try again in a moment."
 _NARROWS_WITH_SYSTEM = "tools, skills and knowledge narrow a copy only together with system_prompt=."
-_SCHEMA_WITH_OUTPUT_PATH = "schema and output_path cannot be used together: return the value and write it."
+_SCHEMA_WITH_OUTPUT_PATH = (
+    "schema and output_path cannot be used together: return the value, then save it with "
+    'tool("filesystem.write_file", path=..., content=json.dumps(value, indent=2)).'
+)
 _INTERRUPTED = "The agent was stopped before it started a tool call. A resume runs it again."
 _NO_ANSWER = "The agent's turn left no record of how it ended."
 _NODE_ENDED = "The call ended before its agent started."
@@ -153,11 +157,20 @@ _CORRECTION = "Your answer did not match the schema: {error}. Reply with only th
 _NO_MATCH = "Agent '{name}' did not return JSON matching the schema after {turns} attempts. Last error: {error}."
 _CORRECTING = "The agent of this call is correcting its answer. Try again in a moment."
 _EARLIER_TURN = "cut:"
+_TIMED_OUT = "The agent did not finish in time and was stopped."
+_WORKFLOW_TIMED_OUT_KEY = "workflow_timed_out"
 
-# How one agent turn ended: `completed` and its answer, or the kind of its error and what to tell the script.
-type _ChildOutcome = tuple[str, str]
 # Ledger entries one agent turn adds: (ledger_key, attempt, usage_payload).
 type _TurnUsage = list[tuple[int | str, int, dict[str, object]]]
+
+
+@dataclass(frozen=True, slots=True)
+class _ChildOutcome:
+    """A completed turn's answer, or the kind and diagnostic of a turn that ended without one."""
+
+    kind: str
+    text: str
+    cause: str | None = None
 
 
 class AgentNodeError(Exception):
@@ -385,7 +398,9 @@ def _prepare_turn_spec(
         config=authorized,
         runtime_paths=paths,
         depth=run.depth,
-        budget_monitor=context.budget_monitor if isinstance(context, ToolRuntimeContext) else None,
+        budget_monitor=(
+            context.budget_monitor if isinstance(context, ToolRuntimeContext) else context.authority.budget_monitor
+        ),
         model=target.model,
         agent_mode=target.agent_mode,
         previous=previous,
@@ -396,6 +411,15 @@ def _prepare_turn_spec(
     )
     child.workflow_run_id, child.workflow_node_key, child.workflow_generation = run.run_id, node.key, node.generation
     orchestrator = context.orchestrator if isinstance(context, ToolRuntimeContext) else None
+    run_child = (
+        partial(
+            run_delegated_child_response,
+            correlation_id=context.correlation_id,
+            tool_function_filter=context.tool_function_filter,
+        )
+        if isinstance(context, DetachedToolRuntime)
+        else run_delegated_child_response
+    )
     spec = delegation_call_job(
         child,
         job_id=job_id,
@@ -404,7 +428,7 @@ def _prepare_turn_spec(
         parent_run_id=None,
         tool_name=tool_name,
         arguments=call_args,
-        run_child=run_delegated_child_response,
+        run_child=run_child,
         prompt=prompt,
         config=authorized,
         runtime_paths=paths,
@@ -580,13 +604,13 @@ async def await_child(  # noqa: C901
         # job it never admitted did nothing. One it has since deleted may have done anything.
         if may_have_written(None if node.handle.dispatched else False):
             return (
-                ("indeterminate", "The agent's job record is no longer retained."),
+                _ChildOutcome("indeterminate", "The agent's job record is no longer retained."),
                 unreadable_turn_usage(node),
                 None,
             )
-        return ("interrupted", _INTERRUPTED), [], None
+        return _ChildOutcome("interrupted", _INTERRUPTED), [], None
     # What the turn has left of its working time, as the node's handle says: an earlier wait may have used some.
-    handle, loop, timed_out, claim = node.handle, asyncio.get_running_loop(), False, None
+    handle, loop = node.handle, asyncio.get_running_loop()
     # The reason an earlier waiter showed, which this one must see change or end.
     waiting_reason = (node.waiting_on or "approval") if node.state is WorkflowNodeState.WAITING else None
     left = handle.work_left
@@ -608,7 +632,7 @@ async def await_child(  # noqa: C901
         except JobAccessError as exc:
             # A read that is denied says nothing of what the turn did, so its call is not one to run again: the
             # runtime holds the job, which may have started before its handle got the mark that it was handed over.
-            return ("indeterminate", str(exc)), unreadable_turn_usage(node), None
+            return _ChildOutcome("indeterminate", str(exc)), unreadable_turn_usage(node), None
         job, claim = waited.job, waited.claim
         if left is not None and not waiting:
             left -= loop.time() - since
@@ -627,17 +651,13 @@ async def await_child(  # noqa: C901
             waiting_reason = reason
             await on_waiting(reason, left)
         elif not waiting and left is not None and left <= 0 and job.status not in TERMINAL_STATUSES:
-            # Asked once; the job's end then says what the turn had done.
-            timed_out, left = True, None
-            await jobs.request_cancel(job_id)
+            # Ask once, also retrying a stalled cancellation drain without relabeling an earlier Stop.
+            left = None
+            await jobs.request_cancel(job_id, adapter_patch={_WORKFLOW_TIMED_OUT_KEY: True})
         else:
             # The job cannot be read yet, or its live wait is not established at startup.
             await asyncio.sleep(RECHECK_SECONDS)
-    outcome, usage, claim = await _read_claimed_job(job, claim, runtime, run, node)
-    if timed_out and outcome[0] == "cancelled":
-        # Only a turn that had started no tool call: one that had is not run again because its time ran out.
-        outcome = ("timeout", "The agent did not finish in time and was stopped.")
-    return outcome, usage, claim
+    return await _read_claimed_job(job, claim, runtime, run, node)
 
 
 async def _read_claimed_job(
@@ -657,7 +677,11 @@ async def _read_claimed_job(
             logger.exception("workflow_agent_outcome_unreadable", run_id=node.run_id, key=node.key)
             cost = delegation_child(job).cost_usd
             usage = unreadable_turn_usage(node, cost=cost, attempt=_final_attempt(job, run, node))
-            return ("indeterminate", str(exc)), usage, None
+            if job.status in ("cancelled", "failed") and job.adapter.get(_WORKFLOW_TIMED_OUT_KEY) is True:
+                failure = job.result if job.status == "failed" else None
+                diagnostic = "\n\n".join(part for part in (failure, str(exc)) if part)
+                return _timed_out_indeterminate(diagnostic), usage, None
+            return _ChildOutcome("indeterminate", str(exc)), usage, None
         raise
     return outcome, usage, claim
 
@@ -692,6 +716,28 @@ def _job_turns(job: BackgroundJob) -> list[DelegationChild]:
 
 def _final_attempt(job: BackgroundJob, reading: WorkflowRun, node: WorkflowNode) -> int:
     return reading.attempt if job.adapter.get(SPENT_RUNS_KEY) else node.attempt
+
+
+def _timed_out_indeterminate(diagnostic: str) -> _ChildOutcome:
+    text = f"{_TIMED_OUT}\n\n{diagnostic}" if diagnostic else _TIMED_OUT
+    return _ChildOutcome("indeterminate", text, cause="timeout")
+
+
+def _deadline_outcome(
+    job: BackgroundJob,
+    text: str,
+    *,
+    stopped: str | None,
+    could_have_written: bool,
+) -> _ChildOutcome | None:
+    if stopped or job.adapter.get(_WORKFLOW_TIMED_OUT_KEY) is not True:
+        return None
+    if job.status == "cancelled":
+        kind = "indeterminate" if could_have_written else "timeout"
+        return _ChildOutcome(kind, _TIMED_OUT, cause="timeout" if could_have_written else None)
+    if job.status == "failed" and could_have_written:
+        return _timed_out_indeterminate(job.result or text)
+    return None
 
 
 async def _job_outcome(
@@ -757,7 +803,11 @@ async def _job_outcome(
     stopped = reload_stopped_child_result(child, record) if record is not None else None
     if job.status == "completed" and not stopped:
         # A turn that completed without a record to read its answer from did what nobody can say.
-        outcome = ("indeterminate", _NO_ANSWER) if record is None else ("completed", record.handover_content or "")
+        outcome = (
+            _ChildOutcome("indeterminate", _NO_ANSWER)
+            if record is None
+            else _ChildOutcome("completed", peer_continuation_answer(record, structured="schema" in node.request))
+        )
         return outcome, usage
     # An unread run may have written; a call still waiting for approval has not started.
     made = any(
@@ -766,12 +816,29 @@ async def _job_outcome(
         for tool in tools
     )
     unread = None in records[:-1] or (record is None and job.status == "interrupted")
-    if may_have_written(None if unread else made):
-        if job.status == "interrupted":
-            # The delegation's restart advice does not apply once the workflow node is settled.
-            return ("indeterminate", "The agent's turn was interrupted by a runtime restart or shutdown."), usage
-        return ("indeterminate", stopped or text), usage
-    return ((job.status, text) if job.status in ("cancelled", "failed") else ("interrupted", _INTERRUPTED)), usage
+    could_have_written = may_have_written(None if unread else made)
+    deadline = _deadline_outcome(
+        job,
+        text,
+        stopped=stopped,
+        could_have_written=could_have_written or bool(node.links.get("made")),
+    )
+    if deadline is not None:
+        return deadline, usage
+    if could_have_written:
+        # The delegation's restart advice does not apply once the workflow node is settled.
+        diagnostic = (
+            "The agent's turn was interrupted by a runtime restart or shutdown."
+            if job.status == "interrupted"
+            else stopped or text
+        )
+        return _ChildOutcome("indeterminate", diagnostic), usage
+    outcome = (
+        _ChildOutcome(job.status, text)
+        if job.status in ("cancelled", "failed")
+        else _ChildOutcome("interrupted", _INTERRUPTED)
+    )
+    return outcome, usage
 
 
 def _did_model_work(run: RunRecord, used: RunMetrics | None) -> bool:
@@ -916,8 +983,7 @@ def _answer_outcome(node: WorkflowNode, text: str, *, last: bool, made: bool, st
 
 def _turn_outcome(
     node: WorkflowNode,
-    kind: str,
-    text: str,
+    outcome: _ChildOutcome,
     *,
     last: bool,
     made: bool,
@@ -928,13 +994,15 @@ def _turn_outcome(
     A turn that did not complete ends the call. Whatever ended it proves nothing of a tool call that an earlier
     turn of the call made, so such a call is not run again unasked.
     """
+    kind, text = outcome.kind, outcome.text
     if kind == "completed":
         return _answer_outcome(node, text, last=last, made=made, stopping=stopping)
     if kind == "indeterminate" or node.links.get("made"):
         if kind == "interrupted":
             # Only the correction turn didn't start a tool call; the earlier turn may already have written.
             return indeterminate(node)
-        return indeterminate(node, text or None)
+        cause = "timeout" if kind == "timeout" else outcome.cause
+        return indeterminate(node, text or None, cause=cause)
     state = WorkflowNodeState.CANCELLED if kind == "cancelled" else WorkflowNodeState.FAILED
     return state, None, {"kind": kind, "message": text}
 
@@ -1051,13 +1119,13 @@ async def _settle_turn(
     try:
         waits = partial(node_waits, engine, node, epoch) if block else None
         with entity_ai_policy_scope(runtime.config, run.agent_name):
-            (kind, text), usage, claim = await await_child(run, node, runtime, on_waiting=waits)
+            child_outcome, usage, claim = await await_child(run, node, runtime, on_waiting=waits)
     except ScriptRuntimeUnavailableError:
         raise
     except Exception as exc:
         logger.exception("workflow_agent_outcome_unreadable", run_id=node.run_id, key=node.key)
         # What the turn did is unknown, so its call is not one to run again without being asked to.
-        (kind, text), usage, claim = ("indeterminate", str(exc)), unreadable_turn_usage(node), None
+        child_outcome, usage, claim = _ChildOutcome("indeterminate", str(exc)), unreadable_turn_usage(node), None
     # A further turn keeps whether an earlier one made a potentially mutating call.
     turn = int(node.links.get("turn", 1))
     made = bool(node.links.get("made")) or any(used.get("mutating_tool_calls") for _, _, used in usage)
@@ -1068,8 +1136,7 @@ async def _settle_turn(
             await write_turn_usage(engine.store, node, epoch, usage)
             outcome: Outcome | str | WorkflowNode = _turn_outcome(
                 node,
-                kind,
-                text,
+                child_outcome,
                 last=turn >= SCHEMA_TURNS,
                 made=made,
                 stopping=engine.is_stopping(node.run_id),

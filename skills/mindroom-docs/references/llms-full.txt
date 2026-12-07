@@ -856,19 +856,14 @@ On Apple devices, `Cmd` is `⌘` and `Option` is `⌥`.
 
 # macOS App
 
-The MindRoom macOS app is a native window with a menu bar companion for two independent roles:
-
-- **Local agents** run MindRoom on this Mac and connect to your Matrix chat account.
-- **Computer access** lets a paired agent running elsewhere observe or control selected applications, read selected folders, and request shell commands that you approve on this Mac.
-
-Use either role, or both; starting one does not start the other.
+Use the MindRoom macOS app to run local agents and models, open their dashboard, and install or launch MindRoom Chat.
+Use [MindRoom Chat](#computer-access) to give an agent access to this Mac.
 
 ## Requirements
 
 - macOS 14 Sonoma or later on an Apple silicon Mac; Intel Macs are not supported.
 - Network access to install the MindRoom runtime and reach your Matrix server.
-- For local agents, a model provider credential, local model, or supported provider login.
-- For computer access, a Desktop-enabled MindRoom agent; application access also needs the macOS permissions in the [Desktop guide](https://docs.mindroom.chat/tools/desktop/).
+- A model provider credential, local model, or supported provider login for local agents.
 
 ## Install
 
@@ -877,7 +872,7 @@ brew install --cask mindroom-ai/tap/mindroom
 ```
 
 Open **MindRoom** from Applications or Spotlight.
-The window has **Overview**, **Chat**, **Dashboard**, **Local agents**, **Computer access**, and **Settings** sections, and Overview shows the status of each role.
+The window has **Overview**, **Chat**, **Dashboard**, **Local agents**, **Computer access**, and **Settings** sections, and Overview shows the local-agent status.
 
 ## Chat in the App
 
@@ -889,12 +884,13 @@ Use **Open in Browser** to use your browser session or a sign-in provider that r
 
 ## Install MindRoom Chat
 
-MindRoom Chat is the separate chat app for the Mac, with voice messages, Quick Capture, and its own updates.
-On **Overview**, select **Install MindRoom Chat**, or choose **Install MindRoom Chat…** from the menu bar.
+MindRoom Chat is the separate chat app for the Mac, with Computer Access, voice messages, Quick Capture, and its own updates.
+Select **Install MindRoom Chat** in **Overview** or **Computer access**, or choose **Install MindRoom Chat…** from the menu bar.
 MindRoom downloads the newest release from GitHub, checks that it is the notarized MindRoom Chat signed by MindRoom, and copies it to `/Applications/MindRoom Chat.app`, or to `~/Applications` when you cannot write to `/Applications`.
 It installs only into a folder that just you and this Mac's administrators can change.
 It then opens the app, and the button and menu item change to **Open MindRoom Chat**.
-If MindRoom Chat is already on this Mac, from the Mac App Store, Homebrew, or a disk image, MindRoom opens that copy and installs nothing.
+If MindRoom Chat is already on this Mac, from the Mac App Store, Homebrew, or a disk image, MindRoom uses that copy and installs nothing.
+If the installed copy lacks Computer Access, **Update MindRoom Chat…** in **Computer access** opens the Chat releases page instead of launching the app.
 MindRoom checks the copy's signature first; if **Overview** says a copy was not opened because it is not the MindRoom Chat that MindRoom publishes, remove the app at the path it names and install again.
 MindRoom never replaces or updates MindRoom Chat; the app updates itself.
 The **Chat** section keeps working with or without it.
@@ -975,7 +971,7 @@ Run the Matrix server separately from this app.
 ### Open the Dashboard
 
 While the service runs, **Open Dashboard** opens the local dashboard in the app for agent and model configuration.
-The app signs in with `MINDROOM_API_KEY` from `~/.mindroom/.env` and uses `MINDROOM_URL` from the same file, defaulting to `http://127.0.0.1:8765`.
+The app signs in with `MINDROOM_API_KEY` from the `.env` next to the local service's configuration (normally `~/.mindroom/.env`) and uses `MINDROOM_URL` from the same file, defaulting to `http://127.0.0.1:8765`.
 `MINDROOM_URL` must be an HTTP loopback URL (`localhost`, `127.0.0.1`, or `[::1]`) with an explicit port; otherwise the app reports `Local dashboard address is invalid. Check MINDROOM_URL and retry.`
 The key is sent only to this Mac's MindRoom service, so if the dashboard cannot connect while the service is starting, select **Reload**.
 After changing `MINDROOM_URL` or `MINDROOM_API_KEY`, select **Reload** in Dashboard.
@@ -983,107 +979,28 @@ The dashboard session is separate from Chat and ends when the app quits.
 
 ## Computer Access
 
-Computer access uses the Desktop Helper bundled with the app and does not need the local-agent runtime or service.
-The **Computer access** section has a summary and four steps: **Connect**, **Access**, **Permissions**, and **Start**.
-The summary shows **Not connected**, **Connection saved · Access off**, or **Connected**, and always names the next required action.
-
-In MindRoom Chat for macOS, the **Give Mac Access** button in the room header pairs your Mac without importing JSON setup data.
-
-1. In a private chat with your Desktop-enabled agent, send `!desktop setup` and copy its JSON setup data.
-2. In **Connect**, paste it into **Setup data** and select **Import Setup**.
-3. Check the homeserver, Matrix account, controller fingerprint, requester, and agent before signing in, because the setup data chooses which server receives your sign-in.
-   The app reuses a matching saved Matrix login; otherwise choose **Sign In with Browser** or the password option.
-4. Confirm the values again and select **Save and Connect**.
-5. Copy the displayed confirmation command into the same agent chat, and after the agent confirms pairing, select **I’ve Confirmed in Chat**.
-   If the app closes before this step, request fresh setup data and repeat **Connect**; the saved login is kept.
-6. In **Access**, choose **Applications**, **Read-only folders**, or **Shell commands**, and save each choice.
-   For applications, search and check the ones to allow, then select **Save App Access**; search accepts partial and reordered words, such as `chr goo` for Google Chrome.
-   The list shows running apps and apps in standard folders; use **Add App…** to choose an application from another location.
-   For folders and shell commands, see [Folders and Shell Commands](#folders-and-shell-commands).
-7. If you saved applications, allow Accessibility and Screen Recording in **Permissions** with **Request** or **Open Settings**, restart the app if macOS requires it, and select **Check Again**.
-   Without saved applications, **Permissions** shows **Not needed**.
-8. Select **Start Observe Only**, or **Start Access** when folders or shell commands are saved.
-
-Start needs at least one saved application, folder, or shell choice.
-**Save App Access** and **Save Folder and Shell Access** each update their own choices without changing the other.
-For homeservers behind Cloudflare Access, install `cloudflared`; see [Homeservers Behind an Identity-Aware Proxy](https://docs.mindroom.chat/tools/desktop/#homeservers-behind-an-identity-aware-proxy).
-
-### Control Applications
-
-Applications start observe-only.
-**Grant Control…** shows the identities, allowed applications, and duration for confirmation, and control ends when that lease expires; it is never renewed at launch or restart.
-**Revoke Now** removes input authority while observation continues, and **Stop Access** ends the session.
-Controlling a terminal, a scripting or automation app, the primary screen, or a browser or Matrix client signed in as you gives the agent your own authority; see [Security Model](https://docs.mindroom.chat/tools/desktop/#security-model).
-Optional browser settings and redacted diagnostics are in expandable sections; see the [Desktop guide](https://docs.mindroom.chat/tools/desktop/#use-the-signed-in-browser-profile) for browser-extension setup.
-
-### Full Control of This Mac
-
-**Full control of this Mac**, at the top of **Computer access**, lets the primary controller's allowed agents see and use every app and the primary screen with no expiry.
-Turning it on asks once for confirmation, names the primary controller's agents and shows all paired controllers and their allowlists, adds the primary screen to the saved apps if needed, makes MindRoom open at login, and starts access.
-The status reads **Full control** while the grant is live.
-If macOS needs approval for the login item, the app says so under the switch; allow it under System Settings > General > Login Items.
-While full control is on, **Settings** > **Open menu bar app at login** stays on and cannot be changed there.
-If the connection changes while the confirmation is open, full control is not turned on; review the connection and confirm again.
-At later launches, including after a restart or reboot, MindRoom starts access by itself and grants full control again if it has consent for the unchanged pairing.
-MindRoom stores consent in macOS Keychain, bound to the signed and provisioned release; unsigned or unprovisioned builds cannot enable Full Control.
-
-Full control gives the agent your own authority over everything you can do at this Mac: Terminal, scripting apps, System Settings, password managers, and browsers and chat apps signed in as you.
-It does not add folder or shell access, which stay separate, and it never targets MindRoom's own app by name, though the agent can still click MindRoom's windows through the primary screen.
-macOS still needs Accessibility and Screen Recording for MindRoom.
-
-Turn the switch off, or select **Revoke Now** or **Revoke Computer Control**, to end it and keep it off.
-Turning it off removes the login item only if full control added it; a login item you chose yourself stays.
-**Stop Access** ends it until you start access again or MindRoom next opens.
-Connecting the Mac to another agent, or removing the primary screen from the saved apps, turns it off.
-
-### Folders and Shell Commands
-
-In **Access**, **Read-only folders** lists the folders agents may list and read; **Add Folder…** adds one and **Remove** drops one.
-**Shell commands** has one switch, **Allow shell command requests**.
-Save both with **Save Folder and Shell Access**; while access runs, **Stop and Save…** stops it first after confirmation.
-Approved shell commands run with your full macOS account access; read [Shell Commands](https://docs.mindroom.chat/tools/desktop/#shell-commands) before enabling them.
-
-While access runs with shell requests allowed, each request appears, unless auto-approval is active, on an approval card in the window and in a separate approval window that does not take keyboard focus.
-Closing that window or choosing **Later** leaves the request waiting until it expires.
-**Approve Once** and **Approve & Allow…** become available one second after a request appears.
-Choose **Reject**, **Approve Once**, or **Approve & Allow…** with **5 Minutes**, **15 Minutes**, **60 Minutes**, or **Until I Stop**; without a waiting request, **Allow Without Asking…** offers the same durations.
-Both auto-approval choices ask for confirmation and list the agents and requesters they cover; see [Local Approval](https://docs.mindroom.chat/tools/desktop/#local-approval) for what auto-approval allows.
-While a command waits, every window section shows a **Review Command** bar and the menu bar shows **Command waiting** with **Review Command…**, which opens the card but never approves.
-**Revoke Shell Access** ends auto-approval, rejects a waiting request, and stops running commands.
-**Background commands** lists commands still running after their first reply, with a **Kill** button for each.
-
-### Use the Terminal with the App
-
-The app and `mindroom desktop setup` share the same saved setup in `~/.mindroom`; an open app picks up terminal setup while access is stopped.
-You can save folders and shell access with `mindroom desktop access` and start from either the app or `mindroom desktop run`.
-Stop the bridge in the interface that started it before starting it in the other.
-A terminal `--config` or `--storage-path` override creates a separate setup that the app does not use.
-
-### Fix Computer Access Problems
-
-- **Permission shows Not allowed yet although System Settings shows MindRoom enabled**: quit and reopen MindRoom.
-  If you replaced the signed release with a local build, reinstall the signed release or remove the old permission entry and approve the current copy, then select **Check Again**.
-- **Access fails to start**: **View Details** shows the full error, recovery advice, and redacted diagnostics to copy for support.
-- **Connection or TLS certificate errors**: your saved setup is kept, so check the network or update the app and select **Start Access** again; you do not need to sign in or pair again.
-
-See the [Desktop guide](https://docs.mindroom.chat/tools/desktop/) for pairing recovery and device rotation.
+Computer Access is built into **MindRoom Chat** for macOS, not the MindRoom menu bar app or its embedded Chat section.
+In **Computer access**, select **Open MindRoom Chat** or [install it](#install-mindroom-chat) if it is missing.
+In MindRoom Chat, open a room with a Desktop-enabled agent and select **Give Mac Access** in the room header to pair your Mac.
+The agent can run elsewhere; you do not need the local-agent runtime or service on this Mac.
+See the [Desktop guide](https://docs.mindroom.chat/tools/desktop/) for permissions, access options, and troubleshooting.
 
 ## Window, Menu Bar, and Login
 
 Closing the window keeps the app and its background work running in the menu bar; reopen it with **Open MindRoom…** or by opening the app again.
-The menu shows local-agent and computer-access status as shortcuts to their sections, plus chat, dashboard, start and stop, **Revoke Computer Control** while control is active, **Revoke Shell Access** while shell auto-approval or a command is active, settings, and quit actions.
+The menu shows local-agent status and start and stop actions, shortcuts to Chat and Dashboard, and a **Computer Access…** shortcut to the MindRoom Chat handoff.
 
 **Settings** > **Open menu bar app at login** launches the menu app at login.
-Local agents start at login through their own launchd service, while computer access needs an explicit start in the app unless full control is on.
+Local agents start at login through their own background service.
 
-**Quit MindRoom** stops computer access but leaves the local-agent service running; use **Stop Local Agents** to stop it.
+**Quit MindRoom** leaves the local-agent service running; use **Stop Local Agents** to stop it.
 Let a running runtime action finish before quitting.
 
 ## Updates
 
 **Settings** separates app updates from runtime updates:
 
-- **Check App Updates…** updates the app, including the bundled Desktop Helper.
+- **Check App Updates…** updates the app.
 - **Update Local Runtime** installs the runtime release that matches the app version; `uv tool upgrade mindroom` does not move the runtime off that version.
 - **Apply Runtime to Service…** reinstalls the background service on the updated runtime and starts or restarts local agents after confirmation.
 
@@ -5531,7 +5448,9 @@ Review log lines carry `kind: skill_learning`, so you can filter logs for them.
 After a successful skill review, MindRoom can compact one oversized, unpinned learner-owned skill per workspace every 24 hours, independently of the review cooldown.
 Automatic backup timestamps preserve this limit across restarts.
 It considers skills actually used in the past 14 days, newest use first, and skips any skill whose evidence would be truncated.
+If a skill fails to compact, other eligible skills take priority; a failure specific to the plan only delays retries of that skill with the same editor model.
 Automatic compaction uses the review's editor model, logs its result without posting to chat, and keeps up to five text backups per skill under `skills/.backups/auto/`, separate from CLI backups.
+Automatic compaction allows up to 600 seconds for planning, or longer if `skill_learning.timeout_seconds` is higher.
 
 Use `mindroom skills compact` to review and shrink oversized learner-owned skills without editing pinned, human-owned, or installed skills.
 Start with one skill and inspect the proposed change:
@@ -5544,7 +5463,7 @@ The default is a dry run: it calls the model and reports proposed sizes without 
 Without `--skill`, the command considers every learner-owned skill in the selected agent's workspace; use `--force` to include skills already within their caps.
 For a private agent, pass `--requester` with the Matrix user ID that owns the workspace.
 Compaction uses `--model`, then `skill_learning.model`, then the agent's configured model, subject to the `memory` [AI policy](https://docs.mindroom.chat/configuration/#ai-policy-ai_policy).
-The model reads the skill and its text support files up to its evidence budget, along with the standing context index.
+The evidence budget for the skill, its text support files, and the standing context index scales with the model's context window up to 800,000 characters.
 If the preview warns that evidence was truncated, the model may have missed rules; see [the compaction flags](https://docs.mindroom.chat/cli/#skills-compact) before applying.
 
 To rewrite the skill, stop the instance or ensure nothing else is editing the workspace, then add `--apply`.
@@ -6017,6 +5936,9 @@ The model sees `/goal` or `!goal` exactly as you wrote it, as part of your messa
 You can use it in text, a media caption, or a transcribed voice message. Agents and automations cannot activate it on your behalf.
 If you send `/goal` without a task, MindRoom replies with usage guidance without calling a model; edit the message to add your task.
 If MindRoom groups the bare modifier with another message containing a task, it uses both together instead.
+
+An agent can also propose a goal using `start_goal`; goal mode starts in the same reply only if you accept its approval card.
+For team leaders, use `/goal` directly.
 
 ## `/hi`
 
@@ -7952,7 +7874,7 @@ Helper work adds tokens without adding runs, including retries and rejected outp
 | `memory_auto_flush` | Background memory auto-flush extraction |
 | `memory_extraction` | Mem0 memory extraction from conversations, the `memory` tool, and voice-call transcripts, when its LLM provider reports tokens; a team's conversation memory is reported under `system:internal` |
 | `claude_agent` | Each Claude Code turn run by the `claude_agent` tool, for its main conversation's responses but not the subagents it starts or requests Claude Code makes for itself, such as compaction summaries and session titles; it appears in totals but not in request rows |
-| `skill_learning` | Automatic [skill reviews](https://docs.mindroom.chat/skills/) |
+| `skill_learning` | Automatic [skill reviews](https://docs.mindroom.chat/skills/#automatic-skill-learning) and [skill compaction](https://docs.mindroom.chat/skills/#compacting-learned-skills); CLI skill compaction, including dry runs, is reported under `system:internal` |
 | `knowledge_graph` | Fact extraction for the [knowledge graph](https://docs.mindroom.chat/knowledge-graph/) |
 | `listening` | Silent turns of a [listening agent](https://docs.mindroom.chat/configuration/agents/#listening), which no requester asked for |
 | `realtime_voice` | Speech-model tokens of a realtime voice call, one request per response |
@@ -10864,13 +10786,14 @@ workflow_read(action="help")
 workflow_read(action="list")
 workflow_read(action="get", run_id=..., nodes="active", messages=False, include_source=False)
 workflow_read(action="node", run_id=..., node_id="n4")
-workflow_write(action="start", source=None, path=None, name=None, args=None, title=None, max_concurrent=16, resource_profile=None, max_cost_usd=None)
+workflow_write(action="start", source=None, path=None, name=None, args=None, title=None, description=None, max_concurrent=16, resource_profile=None, max_cost_usd=None)
 workflow_write(action="cancel", run_id=...)
 workflow_write(action="resume", run_id=..., source=None, path=None, rerun=None, max_cost_usd=None)
 workflow_write(action="save", run_id=..., name=..., description=None)
 ```
 
 - `action="start"` takes exactly one of `source` (inline Python), `path` (a file in the agent's workspace), or `name` (a saved workflow under `workflows/<name>.py`) and returns `{job_id, run_id, status, title}` at once.
+  `description` explains the goal on the run card and defaults to the first non-empty line of the script's module docstring.
   The report reaches the agent through the [background job](https://docs.mindroom.chat/tools/agent-orchestration/#background-jobs) of the run, in full; a failed run delivers the last 4 KiB of the script's output and traceback.
   `max_cost_usd` stops the run as `interrupted` at that cost so it can be resumed with a higher limit; see [Cost Limit](#cost-limit).
   Start and edited resume compile the resolved Python before changing a run or launching a worker, reporting syntax errors and obvious `main(args)` mistakes without executing the script.
@@ -10884,6 +10807,7 @@ workflow_write(action="save", run_id=..., name=..., description=None)
   See [Cost](#cost) for `usage`.
 - `action="node"` inspects a single call by its display ID and returns its state, request, result or error, and links.
   Oversized requests, results, and error messages are returned as text previews ending in `... [truncated]`.
+  Pass `mindroom_output_path` to save the complete, untruncated detail as typed JSON instead of returning a preview.
   Use the request and links to check the effects of an `indeterminate` call before naming it in `rerun`.
 - `action="cancel"` stops the run's script and ends the run `cancelled`; its finished calls stay saved.
   Cancelling the run's job, for example with `!cancel_job`, does the same.
@@ -10892,6 +10816,11 @@ workflow_write(action="save", run_id=..., name=..., description=None)
 - `action="resume"` starts the next attempt of a run that has ended and returns the same handle, with the ID of a new job; see [Resume A Run](#resume-a-run).
 - `action="list"` returns this conversation's recent runs for the calling agent and requester, plus the saved workflows in the agent's workspace (`name`, `description`, `args`).
 - `action="save"` saves an owned run's script to `workflows/<name>.py` so `workflow_write(action="start", name=...)` or `run(name, args)` can run it again; see [Saved Workflows](#saved-workflows).
+
+Each node returned by `get` or `node` includes `started_at`, `ended_at`, and `duration_seconds`.
+The duration is wall-clock submit-to-settle time in seconds, rounded to three decimal places, or `null` while unsettled or if the timestamps are missing or invalid.
+It includes queueing and waits; parallel calls overlap, so do not sum their durations to measure the run.
+Cached nodes keep the timestamps from the attempt that produced them.
 
 A run belongs to the agent and the requester that started it.
 Another requester, or another agent, gets `No workflow run <id> in your runs.` for its ID, exactly as for an ID that does not exist.
@@ -10949,6 +10878,7 @@ def main(args):
 - `sleep_until(when)` pauses only the calling branch until a timezone-aware `datetime` or an ISO 8601 timestamp with a timezone.
   Use a fixed timestamp or derive it from workflow `now()` so the deadline does not move on replay.
 - `phase(title)` groups the calls that follow, and `log(text)` adds a progress line to the run.
+- `status(text)` replaces the progress text on the live run card without adding a log entry; `status(None)` or `status("")` clears it.
 - `run(name, args=None)` executes the saved workflow `workflows/<name>.py` inline inside the current run and returns what its `main(args)` returns; see [Saved Workflows](#saved-workflows).
 - `now()` returns the current UTC time and `random()` a float in `[0, 1)`; both are saved, so a resumed run gets the same values again.
 - `shell(..., cached=False)` and `tool(..., cached=False)` run again on every resume; use it for a check of something outside the run.
@@ -11012,6 +10942,8 @@ A turn that may not start, for example because the model name is unknown or the 
 If `name="reviewer"` is a configured agent but `agent_name` is omitted, the run logs `name="reviewer" only labels or addresses the node; it does not select an agent. Use agent_name="reviewer" to run that agent.`
 Stopping one agent from the Sub-agents panel fails only that call with kind `cancelled`; the run goes on.
 An agent that had started a tool call ends `indeterminate` instead, however its turn ended: it failed, it ran out of its `timeout`, or it was stopped, alone or with its run.
+On an indeterminate agent call, `exc.cause == "timeout"` explains that the turn ran out of time; `exc.cause` is otherwise `None`.
+`exc.kind` still governs replay safety: `indeterminate` means check for side effects before retrying, regardless of `exc.cause`.
 No resume runs it again without `rerun`.
 A turn whose record shows that it started no tool call keeps its kind and runs again on resume.
 A Stop while background jobs are off cannot read an agent's turn, so an agent that was given a job ends `indeterminate` then too.
@@ -11055,8 +10987,27 @@ It needs no special tool, so it works with every model, in standard and in minim
   A resume runs it again, unless one of its turns started a tool call: then the call is `indeterminate`, as any call that may have written.
   The same holds when a further turn fails, is cancelled, times out or is cut off by a restart: what an earlier turn did still counts.
 - `schema` and `output_path` cannot be used together, since the file would hold an answer before it is checked.
-  Such a call fails with kind `schema` before any agent starts; return the value and write it from the script.
+  Such a call fails with kind `schema` before any agent starts.
 - The schema is part of what the call is, so a resume with another schema runs the call again.
+
+To persist validated JSON, get the value from `agent()` and save it with a separate replay-safe `tool()` call:
+
+```python
+import json
+
+from mindroom.workflow import agent, tool
+
+value = agent("Summarize the report.\n\n" + draft, schema={"type": "string"})
+receipt = tool("filesystem.write_file", path="summary.json", content=json.dumps(value, indent=2))
+if not isinstance(receipt, str) or not receipt.startswith("Wrote "):
+    raise RuntimeError(receipt)
+```
+
+Avoid script-level `open()` for writes: the script runs again on replay.
+Check for the `Wrote …` confirmation because `filesystem.write_file` returns errors as text.
+The write requires the owning agent's `filesystem` toolkit; if it is unavailable, use `shell()` for the write instead.
+The full node request, including the encoded content, must fit within 1 MiB; for larger data, have `shell()` work with workspace files rather than embedding the data in its request.
+Like any cached `tool()` node, a resume reuses the saved receipt rather than rewriting a manually deleted file unless you rerun that node.
 
 ## Sessions
 
@@ -11135,14 +11086,14 @@ Every agent running inside a workflow automatically receives the run-scoped `wor
 
 ```text
 send_peer_message(to, text)        send to an agent's name, "*" (all unfinished agents), or "script"
-read_peer_messages(wait_seconds=0) return {messages: [{from, text, sent_at}], note?}; waits for the first one
+read_peer_messages(wait_seconds=0) return unread {messages: [{from, text, sent_at}], note?}; wait if wait_seconds > 0
 list_peers()                       return id, name, status and label of every current agent and session in the run
-get_shared_state(key=None)         read one shared-state key or all keys
-set_shared_state(key, value)       write a JSON value under key (last write wins)
+get_shared_state(key=None)         read one key with its version, or all keys as {key: value}
+set_shared_state(key, value, expected_version=None)  write a JSON value, optionally requiring a version match
 ask_user(question, options=None)   ask the run's requester with the same question card as the script
 ```
 
-The script participates under the name `script` with `send(to, text)`, `inbox(wait_seconds=0)` (returns `{messages: [{from, text, sent_at}], note?}`), `state.get(key, default=None)` and `state.set(key, value)`.
+The script participates under the name `script` with `send(to, text)` and `inbox(wait_seconds=0)` (returns `{messages: [{from, text, sent_at}], note?}`).
 
 ```python
 from mindroom.workflow import agent, parallel
@@ -11150,13 +11101,13 @@ from mindroom.workflow import agent, parallel
 def main(args):
     fe, be = parallel([
         lambda: agent(
-            "Build the frontend. Message 'backend' to agree on the API contract, "
-            "wait with read_peer_messages(wait_seconds=600) for their reply, then implement.",
+            "Message 'backend' to agree on the API contract. If their reply hasn't arrived, "
+            "wait with read_peer_messages(wait_seconds=20). Then build the frontend.",
             name="frontend",
         ),
         lambda: agent(
-            "Build the backend. Wait for 'frontend' with read_peer_messages(wait_seconds=600), "
-            "agree on the API contract, then implement.",
+            "Agree on the API contract with 'frontend'. If you haven't received their proposal, "
+            "wait with read_peer_messages(wait_seconds=20). Then build the backend.",
             name="backend",
         ),
     ])
@@ -11167,8 +11118,13 @@ def main(args):
   A message sent to a name that no agent holds yet is held (`held: true`) and delivered when an agent with that name starts, so parallel start order does not matter.
   When multiple agents share a name, each gets its own copy, and `"*"` reaches every unfinished agent other than the sender.
   Sending to a name whose agents have all finished fails with `'<name>' has finished and will not read this. Use spawn() to keep an agent you want to talk to.`
-- **Exactly once.** Every peer message, read cursor update, and shared-state operation runs in a single transaction keyed by its operation ID.
-  A provider retry of the same tool call returns the saved result without sending twice or advancing the cursor twice; a reused call ID in a continued turn or with different arguments is a new operation.
+- **Delivery.** Running agents that can read peer mail without approval receive unread messages before their next model step without polling.
+  Messages are delivered in order and acknowledged when the model answers. Mail that does not fit in the request stays unread.
+  Mail that arrives during a final reply can prompt one extra step if it fits and the agent has requests left.
+  `read_peer_messages()` only returns mail the agent has not already received; use `wait_seconds` when it needs to wait for new mail.
+  Between `spawn()` turns, waiting mail is added to the next `session.send()` prompt and marked read before the model answers, without the next-step delivery checks.
+- **Exactly once.** Peer sends, explicit inbox reads, and shared-state operations run in transactions keyed by their operation IDs.
+  A provider retry of the same tool call returns the saved result without repeating the operation; a reused call ID in a continued turn or with different arguments is a new operation.
   Script `send`, `inbox`, `state.get` and `state.set` calls are saved as run nodes and replayed on resume like other SDK calls.
 - **Reruns.** When an agent runs again as a new generation, unread outgoing messages from its earlier generation are withdrawn, and the new generation starts its read cursor at 0 so it sees what its predecessor saw.
 - **Waiting.** `read_peer_messages(wait_seconds)` and `inbox(wait_seconds)` wake on the first message and end when mail arrives or after `wait_seconds`.
@@ -11179,6 +11135,19 @@ def main(args):
 - **Visibility.** Everything workflow agents say or send each other is visible to the room, so run workflows in a private room for private work.
   Graph frames and the finished run card carry message-count `edges` (`{"from", "to", "kind": "message", "count"}`) and bounded, redacted peer message previews (`messages`), plus bounded, redacted result `preview` text on completed `agent`, `turn` and `tool` nodes; `shared_state` never enters the workflow graph or run card.
   Peer tool calls and results appear in the room's Sub-agents feed like any tool call (redacted and capped), and `workflow_read(action="get", run_id=..., messages=True)` returns the full uncapped message history and shared state to the run's owner.
+
+### Updating a key that peers can also write
+
+In a script, `state.get(key, default=None)` returns the value or the default if absent.
+Use `state.get_versioned(key)` for `{found, value, version}` or `get_shared_state(key)` in a child agent for the same fields plus `key`.
+A missing key has `found: false`, `value: null`, and `version: 0`; a key that stores JSON `null` still has `found: true`.
+
+Both `state.set(key, value, expected_version=...)` and `set_shared_state` accept `0` to create only if absent or a positive integer to update only on a match.
+Pass the JSON value directly, not a `json.dumps` string.
+A successful write reports `{key, saved: true, version}` with the new version: `1` for a new key, or one higher for an update.
+On conflict, nothing is overwritten and you receive `{key, saved: false, conflict: true, version}`.
+Before retrying, read the key again with `state.get_versioned(key)` or `get_shared_state(key)` and recompute the update from the returned value and version.
+Omit `expected_version` for last-write-wins, in which case `state.set` still returns `None`.
 
 ## Runs Inside Runs
 
@@ -11222,6 +11191,18 @@ A script can start agents and runs through `tool()` as well.
   So does a subagent of a run's agent whose cost is not known, whatever the agent's other subagents cost.
 - An agent whose turn had ended before a restart is counted for the attempt that started it, not for the one that read its answer.
 - Each call that asked a model shows its own `usage` in `nodes`.
+
+`breakdown` covers the whole run, regardless of the `nodes` filter.
+
+- `by_phase` shows usage, call counts by state, and wall-clock timing; the end and duration stay `null` while any call or child run in the phase is active.
+- `by_model` groups usage by each workflow call's configured model name, including any `@effort` suffix;
+  `null` means the model was not recorded.
+  `nested` rolls up child runs' usage, and its `calls` counts child runs with usage rather than their individual calls.
+- `earlier attempts` holds usage from previous generations of rerun calls and from calls no longer shown.
+  In `by_phase`, it also includes child runs no longer shown or started by a previous generation of a rerun call.
+  Other child runs contribute usage and timing to their phase without adding to its call count.
+- Each grouping shows up to 20 buckets by cost and folds the rest into `other`, preserving the run-wide usage totals.
+  `top_nodes` shows up to five current calls with usage, highest cost first.
 
 ### Cost Limit
 
@@ -11455,11 +11436,11 @@ One script process runs for at most 30 days; a run with working time left then c
 ## Saved Workflows
 
 A saved workflow is a Python file at `workflows/<name>.py` in the agent's workspace, where `<name>` matches `[a-z0-9][a-z0-9_-]{0,63}`.
-Its description is the first line of its module docstring, and an optional top-level literal `ARGS = {"base": "Branch to compare against"}` documents its arguments.
+Its description is the first non-empty line of its module docstring, and an optional top-level literal `ARGS = {"base": "Branch to compare against"}` documents its arguments.
 `workflow_read(action="list")` and the `!workflows` command read both with Python's `ast` module and never import or execute the file.
 
 - `workflow_write(action="save", run_id=..., name=..., description=None)` writes an owned run's script to `workflows/<name>.py` through a confined, atomic, no-clobber write.
-  When the script has no module docstring and `description` is given, MindRoom adds one.
+  If the script has no module docstring, MindRoom adds one from the explicit `description` or, when omitted, the run's description.
   Saving the exact same content again succeeds; if the file already exists with different content, it refuses with `workflows/<name>.py already exists with different content. Pick another name or edit the file.`
 - `workflow_write(action="start", name=...)` reads `workflows/<name>.py` through the same confined, no-follow path check as `path=` and snapshots the bytes at start, so later edits do not affect a running attempt.
 - Inside a script, `run(name, args=None)` fetches `workflows/<name>.py` from the workflow gateway, which snapshots the file's bytes and SHA-256 once per attempt.
@@ -11788,7 +11769,7 @@ The `desktop` tool lets a cloud-hosted MindRoom agent use a local computer witho
 It can inspect and operate explicitly allowlisted applications, read explicitly selected folders, and run shell commands that a person at the computer approves.
 Applications, [read-only folders](#read-only-folders), and [shell commands](#shell-commands) are separate local choices, and each starts disabled.
 The computer runs an outbound Matrix client, and commands and responses are end-to-end encrypted between the paired devices.
-Pair from MindRoom Chat for macOS, the [MindRoom macOS app](https://docs.mindroom.chat/installation/macos-app/#computer-access), or the terminal. They share the same saved setup.
+Pair from [MindRoom Chat for macOS on Apple silicon](https://docs.mindroom.chat/installation/macos-app/#computer-access) or from a terminal.
 
 ## Requirements
 
@@ -11840,15 +11821,15 @@ To drive the user's signed-in browser, also configure the [`browser`](https://do
 
 ## 2. Pair the Computer
 
-**In MindRoom Chat for macOS**, click the **Give Mac Access** button (shown as **Mac Access** once connected) in the room header, or send `/desktop` with no subcommand. Follow the prompts in the access sheet.
+**In MindRoom Chat for macOS**, click the **Give Mac Access** button (shown as **Mac Access** once connected) in the room header, or send `/desktop` with no subcommand.
+Follow the prompts in the access sheet; there is no setup command or pairing code to copy.
 
 **In a browser or another client**, or if you prefer the terminal, use the manual pairing flow:
 
 1. In a private Matrix room containing only you and one Desktop-enabled agent, plus the owner account if it is in the room, send `!desktop setup`.
-   The reply contains setup data for the macOS app, an equivalent `mindroom desktop setup` command, and a short-lived pairing code.
+   The reply contains a `mindroom desktop setup` command with a short-lived pairing code.
    The pairing code is a secret, so MindRoom refuses `!desktop` when any other member or pending invite is in the room or when it cannot confirm the room's membership.
-2. In the MindRoom macOS app, paste the reply's JSON setup data into **Computer access** and follow the [Computer Access steps](https://docs.mindroom.chat/installation/macos-app/#computer-access).
-   In a terminal, run the full `mindroom desktop setup` command from the reply once; it reuses a saved Desktop Matrix session or logs in first, then claims the pairing.
+2. In a terminal on the computer you want to pair, run the full `mindroom desktop setup` command from the reply once; it reuses a saved Desktop Matrix session or logs in first, then claims the pairing.
    With a dedicated bridge account, change only the command's `--user-id` to that account; its `--allow-requester` keeps your chat account as the user allowed to drive the agent on this computer.
    Add `--allow-app com.apple.TextEdit` to save an app choice at the same time.
 3. Copy the printed `!desktop confirm <code> <verification>` command back into the same chat.
@@ -11904,7 +11885,7 @@ mindroom desktop login \
 ```
 
 `cloudflared` opens the browser whenever Access needs authentication, and MindRoom never saves the Access token.
-The session remembers the choice, so later `mindroom desktop run` commands and the macOS app need no flag.
+The session remembers the choice, so later `mindroom desktop run` commands need no flag.
 For a session saved without it, `mindroom desktop run --cloudflare-access` enables Access for that run only.
 
 Two environment variables on the MindRoom server change what `!desktop setup` prints:
@@ -11942,7 +11923,8 @@ Applications, read-only folders, and shell commands are saved separately, and th
 
 ### Choose Applications
 
-Save applications in the macOS app's **Access** step or with repeated `--allow-app` on `mindroom desktop setup`; `--allow-app` on `mindroom desktop run` applies to that run only.
+In MindRoom Chat, pick applications under **Mac Access → Choose limits…**.
+In the terminal, save them with repeated `--allow-app` on `mindroom desktop setup`; `--allow-app` on `mindroom desktop run` applies to that run only.
 On macOS, use exact bundle identifiers such as `com.apple.TextEdit` or `com.brave.Browser`; you can look one up without granting access:
 
 ```bash
@@ -11955,7 +11937,7 @@ Controlling `primary-screen`, a terminal emulator, a scripting or automation app
 
 ### Choose Folders and Shell Access from the Terminal
 
-Choose folders and shell access in the macOS app's **Access** step, or save them from the terminal:
+Choose folders and shell access under **Mac Access → Choose limits…** in MindRoom Chat, or save them from the terminal:
 
 ```bash
 mindroom desktop access --allow-folder ~/Documents/project-notes --shell
@@ -11967,14 +11949,15 @@ It requires completed setup and never starts the bridge or grants auto-approval.
 
 ## 4. Run the Local Bridge
 
-Start the bridge from the macOS app or with:
+MindRoom Chat starts access when pairing completes.
+For a terminal pairing, start the bridge with:
 
 ```bash
 mindroom desktop run
 ```
 
-The command uses the same saved controller, allowlists, folders, shell setting, browser settings, and capture settings as the macOS app.
-Stop the bridge in the interface that started it before switching interfaces.
+The command uses the saved terminal setup.
+Stop access in the interface that started it before switching to the other pairing method.
 Saved changes take effect on the next start.
 Wait for `Desktop bridge online` before sending work when you need confirmation that startup completed.
 
@@ -11986,7 +11969,8 @@ The `!desktop confirm` reply prints a `mindroom desktop run` command with these 
 ### Grant Application Control
 
 Applications start observe-only.
-To allow input, a person at the computer grants a control lease with **Grant Control…** in the macOS app or by restarting the terminal bridge with `--allow-control`:
+To allow input in MindRoom Chat, choose timed control in **Mac Access → Choose limits…**.
+In the terminal, start or restart the bridge with `--allow-control`:
 
 ```bash
 mindroom desktop run --allow-control --lease-minutes 15
@@ -11994,21 +11978,16 @@ mindroom desktop run --allow-control --lease-minutes 15
 
 `--lease-minutes` defaults to 15 and accepts 1 to 60.
 After the lease expires, the bridge keeps observing but rejects every control action until a person grants another lease.
-The macOS app can grant or revoke without restarting; the terminal requires a new invocation.
-Leases are never saved or renewed automatically, so a restarted bridge is observe-only again.
+Timed leases are not saved or renewed automatically.
 
 ### Full Control
 
-**Full control of this Mac** in the macOS app gives the primary controller's allowed agents control of the `primary-screen` target and all apps except the [exclusions below](#security-model) with no expiry, until a person turns it off.
-Consent is stored in macOS Keychain, bound to the signed and provisioned MindRoom release, not in an app preference or the bridge's setup.
-Unsigned builds and builds without the Keychain entitlement cannot enable Full Control.
-Each time access starts for that pairing, the app grants the running bridge control until revoked over the whole computer, and at launch the app starts access by itself.
+**Full Access** in MindRoom Chat lets the selected agent see and control the `primary-screen` target and all apps except the [exclusions below](#security-model), and run shell commands without asking, including after restart.
+To remove it, use **Revoke All Access** in the Computer Access menu bar item, or remove the agent in **Settings → This Mac**.
 While that grant is live, `list_apps` returns the permitted saved apps, permitted running apps with a Dock icon, and `primary-screen`, and `status` reports `control_scope` as `computer`.
 A list too long for one reply keeps `primary-screen` and the apps that fit, and sets `apps_truncated`; a permitted installed app can be targeted by bundle ID even when the list omits it.
-When the grant ends, the bridge is observe-only for the saved apps again, and an action that was still running returns its receipt without a new observation of an app that is no longer saved.
-**Revoke** in the macOS app or its menu ends it at once and clears consent, **Stop Access** ends it until access starts again, and turning the switch off does both.
-Changing which controller is primary, changing any paired controller or its allowed agents or requesters, or removing `primary-screen` from the saved apps clears consent.
-Full control does not enable folders, shell commands, or the browser extension, and `mindroom desktop run` does not offer it.
+An action still running when a grant ends returns its receipt without a new observation of an app that is no longer authorized.
+Full Access does not set up the browser extension, and `mindroom desktop run` does not offer persistent Full Access.
 Only a person at the computer can turn it on; no chat message, agent, or cloud setting can.
 
 ### Approve Shell Commands in the Terminal
@@ -12043,7 +12022,7 @@ To use **Browser extension** mode:
    For a manual unpacked install, find the synced folder using **Open Extension Folder** or **Copy Path** in MindRoom Chat (under **Manual / developer install (unpacked)** if shown, otherwise directly in the extension card), or use the directory printed by `mindroom desktop install-browser-extension`.
    Open the browser's extensions page (`chrome://extensions` or `brave://extensions`), turn on **Developer mode**, click **Load unpacked**, and select that folder.
    Enable **Allow access to file URLs** on the extension's details page only if you want agents to access `file://` pages or upload local files through the browser.
-3. **Start the bridge.** Start computer access in the macOS app, or run `mindroom desktop run --browser-extension` from a terminal.
+3. **Start the bridge.** Pair an agent from **Mac Access** in MindRoom Chat, or run `mindroom desktop run --browser-extension` from a terminal.
    The flag sets `browser.enabled` to `true` for that run; it does not switch a saved `profile` or `cdp` mode to `extension`.
    For this setup, `browser.mode` must be `extension`.
    If browser control is already enabled in that mode, `mindroom desktop run` uses your saved settings.
@@ -12071,7 +12050,7 @@ For app-level control of the browser window, or for Safari and other browsers, a
 
 ## Security Model
 
-- **Control is local**: Applications are observe-only until a person at the computer grants a control lease in the macOS app's **Computer access** section or the local terminal, or turns on [full control](#full-control) in the macOS app.
+- **Control is local**: Applications are observe-only until a person at the computer grants timed control in MindRoom Chat or the local terminal, or grants [Full Access](#full-control) in MindRoom Chat.
 - **Exact identities**: The bridge accepts commands only from the paired cloud agent device, for locally allowed requesters, agents, and apps, and rejects expired or replayed commands.
 - **Local allowlists**: Subject to the exclusions below, MindRoom can only list, launch, inspect, capture, or control locally selected apps unless full control is live.
   An allowed app can still open a link or document in another app, which the bridge cannot then inspect or control unless that app is also allowlisted.
@@ -12084,7 +12063,7 @@ For app-level control of the browser window, or for Safari and other browsers, a
   Password-manager extensions in an allowlisted browser remain reachable through that browser.
   A visible third-party password manager does not block `primary-screen` screenshots or input, so close or hide its windows if you do not want the agent to see or interact with them.
 - **No remote authority**: Cloud configuration, chat messages, and model output cannot enable control or full control, extend a lease, change local allowlists or folders, enable shell commands, or approve one.
-- **Ending or interrupting control**: **Revoke** in the macOS app or its menu, **Stop Access**, or stopping the terminal bridge ends a control lease; the pointer position never does.
+- **Ending or interrupting control**: Revoking access in MindRoom Chat or stopping the terminal bridge ends a control lease; the pointer position never does.
   On macOS, when Accessibility event-tap monitoring is available, pressing physical `Esc` during an active desktop control action or batch immediately aborts in-flight control and returns `interrupted_by_user` with `requires_requery` so the agent stops and re-observes before resuming, without revoking idle leases or triggering on MindRoom's own synthetic `Esc` keypresses.
 - **Local audit log**: The bridge logs each completed or rejected command without its parameters, values, or typed text.
 - **One bridge per session**: While a shell command waits for local approval, the bridge refuses GUI input, app launches, and browser control so its own agents cannot interfere with the approval.
@@ -12185,7 +12164,7 @@ A saved folder that no longer exists makes startup fail with `Cannot open local 
     Neither the selected folders nor the working directory confine it, and it is not a sandbox.
     Approve only commands you would run yourself, and run the bridge in a dedicated operating-system account when you need stronger isolation.
 
-Enable shell requests locally with **Allow shell command requests** in the macOS app's **Access** step or with `mindroom desktop access --shell`.
+Enable shell requests locally under **Mac Access → Choose limits…** in MindRoom Chat or with `mindroom desktop access --shell`.
 
 The `desktop` toolkit exposes `run_desktop_shell(args, tail=100, kill_after=None, cwd=None)` alongside `desktop_read(...)` and `desktop_control(...)`:
 
@@ -12201,24 +12180,25 @@ Commands or working directories padded with long runs of whitespace, invisible c
 
 ### Local Approval
 
-Every `run_desktop_shell` request waits for a decision from the person at the computer, on the macOS app's approval card or at the `mindroom desktop run` terminal prompt, unless auto-approval is active.
+Every `run_desktop_shell` request waits for a decision from the person at the computer, in MindRoom Chat's local approval window or at the `mindroom desktop run` terminal prompt, unless auto-approval is active.
 The approver sees the exact command, working directory, requester, agent, expiry, and command length, with invisible and control characters escaped and a warning for look-alike non-ASCII characters.
 The choices are reject, approve once, or approve and also auto-approve later commands for 5, 15, or 60 minutes or until shell access is revoked or the bridge stops.
 A chat message, the agent, or cloud configuration cannot approve a command or grant auto-approval.
 A request nobody answers within 120 seconds expires, and rejected or expired requests never run.
 
-!!! warning "Auto-approval covers every allowed caller"
-    Timed and until-stopped auto-approval approves every shell command from all locally allowed requesters and agents, not only the command that prompted it.
-    Auto-approval is never saved: it ends when its time runs out, when you revoke shell access, or when the bridge stops, and a restarted bridge asks for each command again.
+!!! warning "Auto-approval covers later commands"
+    Auto-approval approves all later commands it covers, not only the command that prompted it.
+    In the terminal it covers every locally allowed caller and ends when its time runs out or the bridge stops.
+    In MindRoom Chat you choose shell approval per paired agent; Full Access approves its commands even after restart until revoked.
 
-In the macOS app, **Allow Without Asking…** grants auto-approval before any request arrives; in the terminal, use `--shell-auto-approve-minutes`.
+To grant timed auto-approval before any request arrives, use **Choose limits…** in MindRoom Chat or `--shell-auto-approve-minutes` in the terminal.
 Revoking shell access or stopping the bridge also rejects a waiting request and kills every running command.
 
 ### Handles
 
 A command still running after its short initial wait continues on the computer as a bridge handle managed automatically by `run_desktop_shell` (and by the enclosing managed `job` once it runs past 120 seconds).
 Handles belong to the requester and agent that started them, and checking or stopping your own handle needs no approval.
-The macOS app lists every handle with its requester, agent, command preview, elapsed time, and state, and can kill running ones.
+In MindRoom Chat, use **Settings → This Mac** to review and stop running commands.
 
 The bridge keeps at most 16 handles; a new command drops the handle that finished longest ago, and is refused if all 16 are still running.
 Finished output is kept until it is read in full or dropped for a newer command.
@@ -12290,10 +12270,11 @@ Adding a rule matching `run_desktop_shell` adds a chat confirmation before a she
   `--replace` does not revoke the old device by itself.
   If a `browser` tool uses the desktop target, update its `device_id` and `device_ed25519` settings to the new device, or its calls fail.
 - **Add or change cloud controllers**: The v2 command journal (`commands.sqlite3`) and `v: 2` native config isolate command history and allowlists per controller inside one storage directory, so a single bridge can serve multiple paired cloud controllers or rotate an existing controller device without switching `--storage-path`.
-  Use the native helper's `upsert_controller` and `remove_controller` actions (used by MindRoom Chat) to add or remove controllers while keeping existing saved access intact. Run `mindroom desktop setup` (or the legacy macOS menu bar app) to re-pair or rotate an existing controller in place, or to replace a single-controller setup; when multiple controllers are configured, adding another agent requires `upsert_controller` or MindRoom Chat.
+  In MindRoom Chat, use **Give Mac Access** in the new agent's room to add another pairing without removing existing access.
+  Run `mindroom desktop setup` to re-pair or rotate an existing terminal controller in place, or to replace a single-controller terminal setup.
 - **Identity mismatch**: A device ID or Ed25519 mismatch is a hard failure; treat it as a rotation or possible substitution and do not bypass it.
-- **Stop**: `Ctrl+C` in the terminal or **Stop Access** in the macOS app stops the bridge and its shell commands.
-  **Stop Access** blocks fresh browser input at the driver handoff, including follow-up input in an action paused at a JavaScript dialog. **Revoke** also blocks new input under the revoked grant; re-granting control does not resume that action.
+- **Stop**: Press `Ctrl+C` to stop the terminal bridge and its shell commands, or use **Revoke All Access** in the MindRoom Chat Computer Access menu bar item to remove all pairings there.
+  Stopping the bridge or revoking control blocks new browser input, including follow-up input in an action paused at a JavaScript dialog; re-granting control does not resume that action.
   If browser startup or tab setup is already in progress, the helper lets it finish or reach its existing browser timeout, then cleans up before reporting that access has stopped.
   An app action or browser input already handed off can still take effect. If the outcome is unknown, observe local state before deciding what to do next; do not retry automatically.
 - **Stronger isolation**: Run the bridge in a dedicated operating-system account and expose only a non-sensitive desktop session.
@@ -20463,9 +20444,13 @@ Do not report or "fix" these; they are deliberate.
   Counting them would rotate the session about every ten seconds while a reply streams, each rotation sharing a new key with every device.
 - A [temporary secret](https://docs.mindroom.chat/tools/execution-and-coding/#temporary_secrets) reaches the shell commands of the conversation whose requester gave it, in a worker too, and MindRoom removes it from tool results only on a best-effort basis; the requester accepts with each card that the agent's commands hold the value.
   A value kept for 24 hours lies unencrypted in a file of the primary, as the credential store's files do.
+  Next-step workflow peer delivery masks issued capability tokens and exact copies of the receiving conversation's active secrets before the model or its transcript sees the mail.
+  Next-step delivery leaves mail unread for the explicit tool when turn restrictions deny the read or the tool registry has before-call, environment, or result-transform hooks.
+  Before-batch hooks also defer delivery when the read tool is offered to the model.
 - A skill review sends a bounded digest of scoped conversation evidence and an index of workspace-confined context files; it redacts credentials on a best-effort basis. Both model stages use the `memory` AI policy purpose; see [What a review sees](https://docs.mindroom.chat/skills/#what-a-review-sees).
   The check that refuses skill files holding a literal credential is a heuristic for common formats; a miss is not a vulnerability, because skills live in the agent's own workspace next to the conversation history that already held the value.
-- Operator skill compaction sends bounded workspace skill text (also best-effort redacted) and a standing context index under the same `memory` policy, and requires `--force` to apply a rewrite based on truncated evidence.
+- Skill compaction sends bounded workspace skill text (also best-effort redacted) and a standing context index under the same `memory` policy.
+  It withholds files that still match the skill write guard after redaction, and only an operator using `--force` can apply a rewrite based on incomplete evidence.
   Through no-follow descriptors, `--apply` backs up replaced or removed text files in `skills/.backups/<stamp>/<skill>/` and writes replacements atomically per file in place, preserving existing file modes and leaving hidden entries, opaque assets, and special entries untouched.
   Compaction refuses to classify more than 64 MiB of active files per skill.
 - Automatic skill learning trusts the `metadata.mindroom` frontmatter flags and the provenance and usage in `skills/.usage.json` inside the workspace, which worker code can change; that only lets it make the learner edit or archive skills worker code could already change itself.
@@ -20955,8 +20940,8 @@ It does not parse `SKILL.md` contents or evaluate skill eligibility, and it does
 
 `PLUGIN_API_VERSION` in `mindroom.plugin_api` is the version, as `(major, minor)`, of what this page and [Hooks](https://docs.mindroom.chat/hooks/) let plugins use: the manifest format, and the names they say to import from `mindroom.plugin_api` and the other modules they name.
 A change that only adds to the API bumps the minor version, so a plugin written for an earlier minor of the same major keeps working.
-Plugin API 1.57 adds optional `tool_choice` to `complete_prompt`.
-`HelperResult` also reports the provider's normalized `stop_reason` and the `fallback_model` alias when one answered.
+Plugin API 1.58 adds the optional `tool_choice` parameter to `complete_prompt`.
+It also adds `stop_reason`, the provider's normalized stop reason, and `fallback_model`, the alias of the fallback model that answered, to `HelperResult`.
 A breaking change, one that removes or changes anything a plugin uses, bumps the major version.
 Anything a major bump removes or changes is first deprecated for at least 30 days, announced in this section with the date from which it may go.
 The hook filter `agents=(ROUTER_AGENT_NAME,)` is deprecated since plugin API 1.33 and may go from 2027-01-01; a hook says [`scope="room"` or `scope="service"`](https://docs.mindroom.chat/hooks/#the-hook-decorator) instead.
@@ -22292,7 +22277,7 @@ async def greeting(ctx: Annotated[PluginContext, Depends(plugin_context)]) -> di
 
 Each call returns the context of the config MindRoom serves at that moment, so a long-lived websocket calls `plugin_context(websocket)` again to see a later config reload; a reload that changes `plugins:`, such as this plugin's `settings`, closes the websocket instead, and the reconnected client reads the new settings.
 
-A tool calls `current_plugin_context(plugin_name)` from `mindroom.plugin_api` with its plugin's manifest `name`, during a tool call in a Matrix conversation or in an OpenAI-compatible API request whose API key is [mapped to a user](https://docs.mindroom.chat/openai-api/#requester-identities-and-delegation).
+A tool calls `current_plugin_context(plugin_name)` from `mindroom.plugin_api` with its plugin's manifest `name`, during a Matrix conversation, a headless turn, or an OpenAI-compatible API request whose API key is [mapped to a user](https://docs.mindroom.chat/openai-api/#requester-identities-and-delegation).
 Anywhere else, such as in the MCP gateway or a worker, it raises `RuntimeError`, so a tool that uses it sets [`requires_primary_runtime=True`](#decorator-fields).
 A plugin that uses its context states `"mindroom_plugin_api": "1.4"` in its manifest, so an older MindRoom skips it with a clear reason.
 
@@ -23037,6 +23022,27 @@ An agent whose code execution tools run in the primary process instead of a work
 Plugins can ship typed event hooks for message enrichment, response transformation, lifecycle observation, tool-call gating, reactions, schedules, and custom events.
 See [Hooks](https://docs.mindroom.chat/hooks/) for the `@hook` decorator, events, execution modes, timeouts and errors, the hook context and Matrix helpers, and testing.
 
+## Chat commands
+
+Use `@command` from `mindroom.plugin_api` in the plugin's tools or hooks module, and declare `"mindroom_plugin_api": "1.57"` in its manifest.
+
+```python
+from mindroom.plugin_api import CommandContext, command
+
+
+@command("greet", description="Send a greeting", syntax="/greet [name]", aliases=("hello",))
+async def greet(ctx: CommandContext) -> str:
+    return f"Hello, {ctx.args_text or 'there'}!"
+```
+
+Room users can run `/greet` or `!greet` and find it under `/help` or `/help greet`.
+Names and aliases are case-insensitive and cannot shadow another command or built-in, even if they differ only by hyphens or underscores.
+Return text to reply in the same conversation, or `None` to finish without sending a reply.
+Use `ctx.plugin_context` for this plugin's settings and state directory.
+Set `admin_only=True` to require a platform administrator and `allow_entity_for_human=True` to let an agent run the command on a person's behalf.
+A contact counterparty cannot invoke a plugin command as the room's local owner, and a turn carrying capability denials cannot invoke one at all.
+Set `side_effects=True` for a command that changes state so recovery does not repeat an interrupted invocation.
+
 ## Automations
 
 An automation is a check a plugin runs on each agent's cron schedule; when the check finds work, the agent answers a visible prompt, and code steps decide what happens after each answer.
@@ -23774,8 +23780,8 @@ await emit_custom_event("my-plugin", "todo:item_completed", {"item_id": "123"})
 - Event names must match `^[a-z0-9_.-]+(:[a-z0-9_.-]+)+$`, so they need at least one colon.
 - The namespaces `message`, `system`, `agent`, `bot`, `compaction`, `schedule`, `reaction`, `room`, `config`, `session`, `tool`, `contact`, `judgment`, `turn`, and `approval` are reserved.
 - Custom events run as observers.
-- Only code running during a tool call in the primary MindRoom process can emit them, which includes `tool:before_call` and `tool:after_call` hooks and custom-event hooks triggered by that call.
-- Hooks running outside a tool call and tools running in workers cannot emit them.
+- Code in the primary MindRoom process can emit them during an active tool call or durable external tool-hook phase, including `tool:before_call`, `tool:after_call`, and any custom-event hooks triggered by that call or phase.
+- Code cannot emit them after the call or phase returns or from a worker.
 - Emissions nested more than 3 levels deep are dropped with a warning.
 
 ## Errors and timeouts
@@ -24820,7 +24826,9 @@ Use signed triggers for reusable integrations that need a stable identity.
 # OpenAI-Compatible API
 
 MindRoom serves an OpenAI-compatible chat completions API at `/v1`, so any chat frontend that speaks the OpenAI protocol (LibreChat, Open WebUI, LobeChat, ChatBox, BoltAI, and others) can use MindRoom agents and teams as selectable models.
-Each request runs the selected agent with its configured tools, instructions, memory, and knowledge bases, without Matrix.
+Each request runs the selected agent or team with its configured tools, instructions, and knowledge bases, without Matrix.
+Agents can recall configured memories, and [session history](#session-continuity) works without Matrix.
+Automatic Mem0 extraction and skill review run only on Matrix turns.
 To run an agent from a Python program without `mindroom run`, use [headless runs](https://docs.mindroom.chat/headless/) instead.
 
 ## Setup
@@ -25021,7 +25029,7 @@ Errors use the OpenAI error format with an HTTP status, message, and `code`.
 
 # Headless Runs
 
-A headless run answers one prompt with a configured MindRoom agent from another Python program, with no Matrix homeserver and no `mindroom run`.
+A headless run answers a prompt with a MindRoom agent or team from another Python program, with no Matrix homeserver and no `mindroom run`.
 Use it for scripts and CI jobs that hand an agent a task, for evaluation harnesses that compare agents and models on the same tasks, and for embedding an agent in another application.
 The agent runs with its configured instructions, model, tools, memory, and subagents, in the calling process and on the caller's event loop.
 
@@ -25048,14 +25056,14 @@ print(result.text)
 
 ## API
 
-`mindroom.headless.run_turn(config, *, agent, prompt, storage, config_dir=None, toolkits=(), hooks=(), workdir=None, requester_id=None, request_headers=None, minimal=False, max_model_calls=None)` is a coroutine that returns a `HeadlessResult`.
+`mindroom.headless.run_turn(config, *, agent, prompt, ...)` starts a new conversation with a configured agent and returns a `HeadlessResult`.
 
 | Argument | Meaning |
 |---|---|
 | `config` | A mapping with what `config.yaml` holds, validated as MindRoom validates `config.yaml`. |
 | `agent` | The configured agent that answers. |
 | `prompt` | The message it answers. |
-| `storage` | The directory where MindRoom keeps the run's state: sessions, saved tool outputs, subagent records, and the agent's workspace. |
+| `storage` | Directory for history, outputs, and workspaces. Omit it or pass `None` to use temporary storage. |
 | `config_dir` | The directory for relative plugin paths and `.env`, defaulting to `storage`; no `config.yaml` is needed unless a tool reads or edits it. |
 | `toolkits`, `hooks` | In-process [toolkit grants and hook callbacks](#in-process-tools-and-hooks) for this invocation only. |
 | `workdir` | The existing directory where `shell` runs and `filesystem` resolves paths, for the agent and its subagents; without it they work in the agent's workspace under `storage`. |
@@ -25067,7 +25075,9 @@ print(result.text)
 Provider API keys come from the process environment, or from `.env` in `config_dir`.
 Give headless runs a storage of their own: `mindroom run` with its default password accounts cannot start on a storage a headless run used.
 [Budgets](https://docs.mindroom.chat/budgets/) do not count a headless run's spend, so only a `monthly_limit_usd` of `0` switches a priced model to the `fallback_model`.
-Each `run_turn()` call starts a new conversation, and the agent does not write memories on its own after the turn.
+Temporary storage lasts through the whole call or open session and is removed after its resources close, including on error or cancellation.
+Pass `storage` explicitly if you need to keep history or workspace files, or use a caller-owned `workdir` for files you want to keep.
+`run_workflow()` always requires explicit storage.
 
 `HeadlessResult` has these fields:
 
@@ -25075,25 +25085,89 @@ Each `run_turn()` call starts a new conversation, and the agent does not write m
 |---|---|
 | `text` | The reply, without tool calls. |
 | `completed` | Whether the turn ended without an error, including budget stops and interrupts. |
-| `failed` | Whether `stop_reason` is `"error"`, with `text` as the error reply. |
-| `tool_calls` | How many tool calls the agent itself made in the attempt that ended the turn; its subagents' calls are not counted. |
+| `failed` | Whether `stop_reason` is `"error"`. For invalid structured output, `text` is still the original reply. |
+| `tool_calls` | How many tool calls the lead and, for `run_team()`, the configured members made in the final attempt; delegated subagents' calls are not counted. |
 | `run_metadata` | The run metadata MindRoom stores with a reply, including the model, usage, and cost. |
 | `stop_reason` | `"completed"`, `"max_model_calls"`, `"max_tool_calls"`, `"interrupted"`, or `"error"`. |
 | `model_calls` | The number of lead model requests started, including requests that were interrupted or failed. Provider retries or fallbacks, subagents, and compaction do not count. |
 | `error` | A `HeadlessError` with a classified `type` and user-facing `message`, or `None`. |
 | `undelivered_steers` | A tuple of steering notes the turn did not send to the model, in enqueue order. |
+| `parsed` | The validated JSON value or Pydantic instance when `schema` is supplied and the reply matches; otherwise `None`. |
 
 The model budget applies across retries and continuations of the same turn. A reply that finishes on the last allowed request is still `"completed"`; the reason is `"max_model_calls"` when the budget prevents another request. Budget stops and interrupts preserve settled text and tool calls, even if the turn has no final text. They are completed results, not errors.
 
 Cancelling the call, directly or through `asyncio.timeout`, stops the turn, its subagents, and any shell command still running before the cancellation reaches the caller.
 
-`mindroom.headless.validate_config(config, *, agent, storage, config_dir=None, toolkits=(), hooks=(), workdir=None, requester_id=None, minimal=False, workflow=False)` returns the validated config without opening a listener, discovering MCP tools, running hooks, or calling a model.
+`mindroom.headless.validate_config(config, *, agent, storage=None, config_dir=None, toolkits=(), hooks=(), workdir=None, requester_id=None, minimal=False, workflow=False)` returns the validated config without opening a listener, discovering MCP tools, running hooks, or calling a model.
 Use `workflow=True` to check workflow requirements.
 It cannot be combined with `minimal=True`: workflow scripts select the mode of each agent node.
 
+## Run an agent without a config
+
+Use `await run_agent(prompt, model="gpt-6.2-sol")` or `async with HeadlessSession.from_agent(model="gpt-6.2-sol") as session:` to build an agent without writing config.
+`model` is a provider model ID (passed verbatim, including any colons) with `provider="openai"` by default, or a model config mapping like `{"provider": "anthropic", "id": "..."}`.
+Pass `instructions` as a string or a sequence of strings and grant only the `tools` or in-process `toolkits` the agent needs.
+Memory and default tools are disabled, and local shell execution is not opted in.
+
+## Stream events and validate the answer
+
+`run_turn()`, `run_agent()`, `run_team()`, and `session.send()` take an optional `on_event` callback.
+It receives `HeadlessTextDelta`, `HeadlessToolStarted`, `HeadlessToolProgress`, and `HeadlessToolCompleted` events as they happen, plus `HeadlessReasoningDelta` when you opt in with `include_reasoning=True`.
+Callbacks may be synchronous or asynchronous and run in order; the next event waits for the current callback.
+Tool argument dictionaries are detached copies, and raising in an event callback stops the turn and propagates the exception.
+Do not call `send()` or `close()` on the same session from a callback.
+Await the result for the terminal text and status; there are no terminal stream events.
+
+Pass `schema=` as a JSON Schema mapping or a Pydantic `BaseModel` subclass to validate the final answer.
+MindRoom checks the schema before starting the turn, keeps the original prompt in history, and streams only raw events, never partial parsed values.
+For a completed answer that does not match, `error.type` is `"invalid_structured_output"`; the raw text and usage remain available and no retry is made.
+Budget stops, interruptions, and provider errors are not validated.
+
+```python
+from pydantic import BaseModel
+
+from mindroom.headless import HeadlessTextDelta, run_agent
+
+
+class Summary(BaseModel):
+    title: str
+    takeaways: list[str]
+
+
+def show(event):
+    if isinstance(event, HeadlessTextDelta):
+        print(event.text, end="", flush=True)
+
+
+result = await run_agent("Summarize the previous example.", model="gpt-6.2-sol", schema=Summary, on_event=show)
+```
+
+## Run a configured team
+
+`await run_team(config, team="reviewers", prompt="Review this proposal.")` runs one configured team turn and returns the leader's answer, with member usage included in the metadata.
+Pass the team name in `team=`, not in `run_turn(agent=...)`.
+In streamed events `member` is the member's configured agent name, or `None` for the leader.
+The request limit and structured schema apply to the leader, and shared `request_headers` callbacks identify the team, not individual roster members.
+Configured workflow tools are not exposed inside headless team runs.
+Use explicit storage and `session_id` to reopen a team's conversation.
+
+## Decide tool approvals inline
+
+Pass `on_approval` to `HeadlessSession`, `from_agent()`, `run_turn()`, `run_agent()`, or `run_team()` to decide gated tool calls in process.
+The sync or async callback receives a `HeadlessApprovalRequest` containing the tool, its detached arguments, and the current agent and requester.
+Return `True` to approve that call only, `False` to deny, or `HeadlessApprovalDecision(False, "Reason for denying")` to give the agent a reason.
+The callback applies only to foreground native tool calls from a standard agent or configured team member; it does not grant approvals inside Code Mode, delegated subagents, or workflow jobs.
+It cannot be used with `minimal=True`, and there is no pause and resume across processes.
+Without a callback gated calls remain hidden or refused.
+
+Set `approval_timeout` in positive seconds to cap the wait; a shorter rule timeout takes precedence, and if neither is set, `tool_approval.timeout_days` applies.
+Keep sync callbacks short and use async callbacks that respond promptly to cancellation for waits or I/O.
+Denials, timeouts, and callback or policy failures do not execute the gated call, and the model can continue with a refusal.
+Interrupting a pending approval abandons the entire not-yet-dispatched batch.
+
 ## Keep a conversation open
 
-`HeadlessSession(config, *, agent, storage, ...)` accepts the same options as `run_turn()` except `prompt`, plus an optional `session_id`.
+`HeadlessSession(config, *, agent, storage=None, ...)` takes the connection, approval, and turn-default options from `run_turn()`, plus an optional `session_id`.
 It reuses the conversation history, plugins, MCP connections, and model connection lease across sends.
 Each open session has its own `session_id` and only supports one active `send()` at a time, on the event loop that opened it.
 
@@ -25108,8 +25182,8 @@ async def converse(config):
         return first, follow_up
 ```
 
-`send(prompt, *, max_model_calls=None, request_headers=None)` returns a `HeadlessResult`.
-A non-`None` option overrides the session default for that send only.
+`send(prompt, *, max_model_calls=None, request_headers=None, schema=None, on_event=None, include_reasoning=False)` returns a `HeadlessResult`.
+Passing `max_model_calls` or `request_headers` overrides the session default for that send only.
 The model-call limit uses the send override first, then the session default, then the agent's configured limit.
 
 To reopen a saved conversation, keep `session.session_id` and pass it to `HeadlessSession(..., session_id=saved_id)` with the same storage, agent, and requester.
@@ -25121,7 +25195,7 @@ Omit `session_id` for a fresh conversation; `run_turn()` always starts one.
 
 Call `session.steer("Focus on short names")` from another task on the same loop **while a send is active**. Steering joins the next request as a user message. If the model is about to finish with text, queued steering can cause another request if the budget permits. Blank notes, notes longer than 4,000 characters after trimming, and notes that exceed the channel limit raise `ValueError`. Notes already included in a started request remain in the persisted conversation if the turn is interrupted. Unread notes are returned in `undelivered_steers` and are not carried into the next send.
 
-Call `session.interrupt()` to stop an active send cleanly. It can stop a stream before output commits. Otherwise the turn keeps committed prose and lets any already-admitted tool batch settle, without starting another batch. It returns `True` if it signalled an active send, or `False` while idle or closed. Await the same `send()` for the `"interrupted"` result before sending again. Exiting the session while a send is active cancels the task awaiting `send()` and waits for the send to finish cleanup before releasing session resources. Unlike cancelling the task, interrupting returns a result and leaves the conversation ready for the next prompt.
+Call `session.interrupt()` to stop an active send cleanly. It can stop a stream before output commits. Otherwise the turn keeps committed prose and lets any already-admitted tool batch settle, without starting another batch. It returns `True` if it signalled an active send, or `False` while idle or closed. Await the same `send()` for the `"interrupted"` result before sending again. Calling `await session.close()` or exiting the session while a send is active cancels the task awaiting `send()` and waits for the send to finish cleanup before releasing session resources. Unlike cancelling the task, interrupting returns a result and leaves the conversation ready for the next prompt.
 
 ## Let an agent run a workflow
 
@@ -25196,13 +25270,13 @@ def request_headers(run: HeadlessRun) -> dict[str, str]:
 
 ## What headless runs refuse
 
-`run_turn`, `run_workflow`, and `validate_config` raise `HeadlessConfigError` before the model is called when the config needs a Matrix room or a running MindRoom.
+`run_turn`, `run_team`, `run_workflow`, and `validate_config` raise `HeadlessConfigError` before the model is called when the config needs a Matrix room or a running MindRoom.
 Its `problems` attribute lists every reason, and each names the setting to change.
-The checks cover the agent and every agent it can reach through `delegate_to`.
+The checks cover the agent or team roster and every agent they can reach through `delegate_to`.
 
 | Refused | Why |
 |---|---|
-| A team as `agent` | Headless runs answer with one agent. |
+| A team as `agent` | Use `run_team(team=...)` instead. |
 | Tools that run in a worker, through `worker_tools` or the sandbox settings | Every tool of a headless run runs in the calling process. |
 | `shell` without `defaults.allow_shell_without_worker: true` | Without it, every command the agent runs returns an error. |
 | OAuth-backed [MCP](https://docs.mindroom.chat/mcp/) servers | A running MindRoom manages their OAuth connections. |
@@ -25210,13 +25284,15 @@ The checks cover the agent and every agent it can reach through `delegate_to`.
 | A requester who is not in `administrators`, or no administrators | Without a room, only administrators pass every shared agent's responder access, which delegation checks. |
 | A `storage` holding Matrix account credentials, such as one `mindroom run` set up | Headless runs record accounts without credentials, which would stop that instance from starting. |
 
-Memory runs headless: [Mem0](https://docs.mindroom.chat/memory/) memories are recalled into the turn, and file memory is read as in Matrix; set `memory: none` to run without memory.
-As in the [OpenAI-compatible API](https://docs.mindroom.chat/openai-api/#limitations), tools that need a Matrix room, such as `scheduler`, and tool functions that a [tool approval](https://docs.mindroom.chat/tool-approval/) rule gates are hidden from the agent.
+Headless turns recall [Mem0](https://docs.mindroom.chat/memory/) memories and read file memory as in Matrix; set `memory: none` to run without memory.
+[`HeadlessSession`](#keep-a-conversation-open) retains session history across turns, but automatic Mem0 extraction and skill review run only on Matrix turns.
+As in the [OpenAI-compatible API](https://docs.mindroom.chat/openai-api/#limitations), tools that need a Matrix room, such as `scheduler`, are hidden from the agent.
 
 ## MCP servers
 
 Headless turns can use non-OAuth [MCP](https://docs.mindroom.chat/mcp/) servers over `stdio`, `sse`, or `streamable-http`.
-MindRoom connects only to enabled servers used by the lead or its reachable subagents. `run_turn()` and `run_workflow()` disconnect on exit, including on cancellation. `HeadlessSession` reuses its MCP connections across `send()` calls and closes them when the session exits.
+MindRoom connects only to enabled servers used by the agent or team roster and their reachable subagents.
+One-shot runs disconnect on exit, including on cancellation. `HeadlessSession` reuses its MCP connections across `send()` calls and closes them when the session exits.
 If discovery fails for one of those servers, `required: true` raises an `MCPConnectionError` before the first model request; optional servers contribute no tools while unavailable.
 `validate_config` checks the settings without connecting to any server.
 
@@ -25232,7 +25308,7 @@ Headless runs with enabled plugins cannot run in a process that already runs Min
 
 ## In-process tools and hooks
 
-Pass `toolkits=[toolkit]` to grant a [`Toolkit`](https://docs.mindroom.chat/plugins/#tools-module) instance to the lead and its self-copies, or `toolkits={"coder": [toolkit], "reviewer": [other_toolkit]}` to grant instances to named agents.
+Pass `toolkits=[toolkit]` to grant a [`Toolkit`](https://docs.mindroom.chat/plugins/#tools-module) instance to the lead and its self-copies (all configured members for `run_team()`), or use `toolkits={"coder": [toolkit], "reviewer": [other_toolkit]}` for specific agents.
 The grant does not need a matching config `tools` entry, but an entry can set function filters or defer the toolkit to Code Mode.
 Different agents may have different instances with the same name, but a grant cannot reuse a built-in, plugin, or MCP toolkit's name.
 These functions are available to standard and minimal agents, Code Mode, and workflow `tool()` calls under the usual tool restrictions.
@@ -26787,9 +26863,12 @@ Runtime `.env` values and provider API keys such as `OPENAI_API_KEY` and `ANTHRO
 
 To pass more variables to `shell`, set the shell tool's `extra_env_passthrough` to exact names or glob patterns of exported process variables; it does not match config-adjacent `.env` entries.
 Everything that matches passes through, including service tokens and provider credentials, except MindRoom's own control variables such as credential seeds, Docker and Kubernetes worker backend settings, `MINDROOM_CREDENTIALS_ENCRYPTION_KEY`, and any name starting with `MINDROOM_SANDBOX_`.
+`extra_env_passthrough` also excludes the host's `UV_PROJECT_ENVIRONMENT` and `UV_ACTIVE`, even when a wildcard matches them.
+Outside sandbox mode, workspace hooks and explicit per-call settings can still select a separate environment; the launch environment drops settings that target the running service's virtualenv.
 Use `shell_path_prepend` to add directories, such as wrapper directories, ahead of the existing `PATH`.
 Both options are documented with the [shell tool](https://docs.mindroom.chat/tools/execution-and-coding/#shell).
 A plugin's [`tool:environment` hook](https://docs.mindroom.chat/hooks/#shell-command-environment-toolenvironment) can also set, remove, or pass through variables for one call's commands.
+The runner makes `mindroom-agent` and `apply_patch` available to worker shells and background scripts through a launcher directory, without adding its virtualenv to `PATH`.
 
 ### Workspace home contract
 
@@ -29440,7 +29519,68 @@ Always back up configuration and persistent storage before replacing the running
 MindRoom migrates storage automatically when it starts. There is no migration command to run and nothing to click.
 When a future release declares a higher supported upgrade floor, it will direct older deployments to the designated bridge release. Start MindRoom once on that bridge release and let startup finish before upgrading further. Follow the same hop when restoring a backup from before the floor.
 
+Startup adopts eligible local attachments, Slack watches, Git checkouts, and Docker worker records without requiring those features to run.
+Legacy knowledge indexes, including verified private knowledge and file-memory indexes, are queued for conversion at startup and can finish in the background.
+Private knowledge bases created before v2026.10.53 lack the primary's owner mirror; MindRoom adopts them on the requester's next verified turn rather than trusting worker-writable storage at startup.
+Per-room overrides from v2026.11.511 or earlier (`tracking/room_*.json`) move to Matrix room state on each room's first turn.
+
+Before upgrading beyond the bridge, watch the `knowledge_refresh` completion logs (`Knowledge refresh subprocess completed`) and confirm every semantic `publication.json` has a nonempty `settings.vector_store`.
+If multiple configured agents share a workspace, startup logs unresolved legacy cursors that depend on conversation history and leaves them unchanged rather than guessing which agent's history they track.
+Keep the pre-upgrade backup and investigate these warnings before advancing past the bridge.
+
 The bridge moves legacy Spotify tokens out of the `spotify` credential document and into the OAuth database, leaving tool settings in place. If you roll back to a release that reads tokens from that document, the Spotify connection will need to be re-established there unless you restore its pre-bridge credentials backup.
+
+## Storage format and upgrade hops
+
+MindRoom records each storage volume's format in `tracking/storage_format.json`. The stamp records the format, the MindRoom release that wrote it, and the time it was written. A separate `MINDROOM_SESSION_STORAGE_PATH` has its own stamp; mount both volumes before starting and back up and restore them together.
+
+- **Fresh storage** has no MindRoom runtime state. Logs, configuration and agent workspaces alone do not make a primary volume an existing install. MindRoom stamps fresh storage after startup migrations and the journal import finish without blockers.
+- **Existing storage without a stamp** is pre-v1 (v0). The v1 bridge still accepts it and stamps it after the startup migrations converge. If a conversion is skipped or pending, `storage_format_stamp_withheld` lists the blockers. Resolve them and restart before proceeding with the upgrade. Background Chroma knowledge conversion is separate and does not delay the stamp.
+- **Storage older than the release supports** stops startup before migration. Stop all writers and back up the volumes. Follow the [bridge steps below](#running-a-bridge-release) for both upgrades and restored backups.
+- **Storage newer than the release supports** also stops startup. Install a release that supports the stored version or restore the coordinated backup from before the upgrade. Downgrading in place is unsupported, even if the older binary predates the format check.
+
+The format gate protects `mindroom run`; offline utilities such as `mindroom journal adopt` are not covered. A storage root configured as a broken symlink is reported as corrupt rather than silently recreated.
+
+Run `mindroom doctor` to see each volume's format and any needed upgrade hops. It does not write format stamps and skips checks that could modify storage when a volume is incompatible or corrupt. Do not delete or edit a stamp to bypass a refusal. Fix inaccessible paths or invalid symlinks, or restore a known-good backup.
+
+### Running a bridge release
+
+Run the bridge releases named in the error in order, using the same configuration and storage volumes.
+Replace the example version `2026.12.300` below with the release named for each hop.
+PyPI uses bare CalVer; GHCR image tags have a leading `v`.
+
+**CLI (`uvx`):** Stop the current process, keep your usual `.env` beside `config.yaml`, and use the existing storage path and `MINDROOM_SESSION_STORAGE_PATH` if you have a separate session volume.
+
+```bash
+uvx mindroom==2026.12.300 run --config /path/to/config.yaml --storage-path /path/to/mindroom_data
+```
+
+For optional extras such as `postgres`, use `uvx --from 'mindroom[postgres]==2026.12.300' mindroom run ...` with the same flags.
+
+**Docker / Docker Compose:** Stop the existing container before starting the bridge with the same volumes, env file, and other options.
+For example, if you use the default bind mounts:
+
+```bash
+docker stop mindroom
+docker run --rm -d --name mindroom-bridge -p 8765:8765 \
+  -v ./config.yaml:/app/config.yaml:ro -v ./mindroom_data:/app/mindroom_data \
+  --env-file .env ghcr.io/mindroom-ai/mindroom:v2026.12.300
+```
+
+Follow `docker logs -f mindroom-bridge` to verify that startup and any background conversions finish cleanly before running `docker stop mindroom-bridge`.
+
+For Compose, run `docker compose stop mindroom`, change the service's `image` to `ghcr.io/mindroom-ai/mindroom:v2026.12.300` without changing its volumes or `env_file`, then run `docker compose up -d mindroom`.
+
+**Kubernetes / Helm:** Upgrade the existing `mindroom-runtime` release using the chart from the bridge release (or a compatible chart) with your existing values, pinning `image.tag` and clearing any pinned `image.digest`:
+
+```bash
+helm upgrade mindroom-runtime ./cluster/k8s/runtime --namespace mindroom -f runtime-values.yaml \
+  --set-string image.tag=v2026.12.300 --set-string image.digest= --wait --timeout 10m
+```
+
+For each hop, wait for startup and any release-specific background conversions noted [above](#automatic-startup-migrations-and-upgrade-hops) (such as `knowledge_refresh` for vector-store conversion) to finish cleanly.
+Confirm the expected `format_version` in `tracking/storage_format.json` on every volume before stopping or replacing the bridge.
+Only then proceed to the next hop or upgrade to the target release.
 
 ## Upgrading to the top-level `judgments` registry
 
@@ -29508,7 +29648,7 @@ That start also checks again every copy a `Left` warning named, so first remove 
 
 ## Upgrading to progress kept in conversation order
 
-This upgrade needs no action: conversation databases convert at the first start without a backup. Memory auto-flush and knowledge-graph ingestion then convert progress at startup, leaving history-dependent cursors untouched if their conversation database is missing or not ready. The `exploration` automation still converts its progress on its next check.
+This upgrade needs no action: conversation databases convert at the first start without a backup. Memory auto-flush and knowledge-graph ingestion then convert progress at startup, leaving history-dependent cursors untouched if their conversation database is missing, not ready, or ambiguous because multiple agents share a workspace. The `exploration` automation still converts its progress on its next check.
 
 ### Going back from progress kept in conversation order
 

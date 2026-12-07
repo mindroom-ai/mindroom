@@ -119,7 +119,7 @@ async def test_agent_starts_a_nested_run_inline_and_gets_its_report(stack: Workf
         "group",
         "@0",
         _RUNNING,
-        {"child_run_id": child.run_id},
+        {"child_run_id": child.run_id, "parent_generation": "1"},
     )
     assert group.handle is not None
     assert (group.handle.kind, group.handle.ref) == ("run", child.run_id)

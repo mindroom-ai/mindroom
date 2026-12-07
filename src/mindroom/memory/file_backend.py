@@ -15,10 +15,12 @@ from zoneinfo import ZoneInfo
 
 from mindroom.ai_policy import AIPolicyError, require_embedder_allowed
 from mindroom.atomic_file import atomic_write_bytes_at, existing_file_mode
+from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.config.resolution import entity_timezone, memory_search
 from mindroom.embeddings.errors import classified_embedder_error
+from mindroom.knowledge.refresh_policy import file_memory_refresh_allowed
 from mindroom.knowledge.retrieval import Candidate, Selection, o200k_tokens, retrieve
-from mindroom.knowledge.utils import configured_reranker, file_memory_refresh_allowed
+from mindroom.knowledge.utils import configured_reranker
 from mindroom.logging_config import get_logger
 from mindroom.memory_scope_ids import agent_scope_user_id
 from mindroom.path_confinement import open_directory_within_root, open_regular_file_within_root
@@ -471,6 +473,7 @@ def _schedule_semantic_refresh(
         runtime_paths=runtime_paths,
         search_config=search_config,
         execution_identity=execution_identity,
+        agent_name=agent_name,
     )
 
 
@@ -806,8 +809,14 @@ class FileMemoryBackend:
     ) -> None:
         """Append one file-backed memory for an agent scope."""
         del metadata  # File memory entries persist plain text only.
-        scope = await asyncio.to_thread(_agent_scope, agent_name, config, self.runtime_paths, execution_identity)
-        await asyncio.to_thread(_append_scope_memory_entry, scope, content)
+        scope = await run_blocking_until_complete(
+            _agent_scope,
+            agent_name,
+            config,
+            self.runtime_paths,
+            execution_identity,
+        )
+        await run_blocking_until_complete(_append_scope_memory_entry, scope, content)
         _schedule_semantic_refresh(agent_name, scope, config, self.runtime_paths, execution_identity)
         logger.info("File memory added", agent=agent_name)
 
@@ -842,7 +851,7 @@ class FileMemoryBackend:
         above the reranker's threshold, and keeps the hybrid selection if
         reranking fails or takes over two seconds.
         """
-        agent_scope, *teams = await asyncio.to_thread(
+        agent_scope, *teams = await run_blocking_until_complete(
             _visible_scopes,
             agent_name,
             config,
@@ -878,6 +887,7 @@ class FileMemoryBackend:
                     search_config=search_config,
                     limit=candidate_limit,
                     execution_identity=execution_identity,
+                    agent_name=agent_name,
                 )
             except AIPolicyError as exc:
                 degraded_reason = str(exc)
@@ -933,7 +943,13 @@ class FileMemoryBackend:
         execution_identity: ToolExecutionIdentity | None = None,
     ) -> list[MemoryResult]:
         """List file-backed memories stored for an agent."""
-        scope = await asyncio.to_thread(_agent_scope, agent_name, config, self.runtime_paths, execution_identity)
+        scope = await run_blocking_until_complete(
+            _agent_scope,
+            agent_name,
+            config,
+            self.runtime_paths,
+            execution_identity,
+        )
         results, _ = await asyncio.to_thread(_load_scope_id_entries, scope)
         if len(results) >= limit:
             return results[:limit]
@@ -953,7 +969,13 @@ class FileMemoryBackend:
         execution_identity: ToolExecutionIdentity | None = None,
     ) -> MemoryResult | None:
         """Return one file-backed memory of a scope the agent reads."""
-        scopes = await asyncio.to_thread(_visible_scopes, agent_name, config, self.runtime_paths, execution_identity)
+        scopes = await run_blocking_until_complete(
+            _visible_scopes,
+            agent_name,
+            config,
+            self.runtime_paths,
+            execution_identity,
+        )
         return await asyncio.to_thread(_first_scope_memory, scopes, memory_id)
 
     async def update(
@@ -990,8 +1012,14 @@ class FileMemoryBackend:
         execution_identity: ToolExecutionIdentity | None,
     ) -> None:
         """Rewrite one memory of the first scope holding it, or remove it when ``content`` is None."""
-        scopes = await asyncio.to_thread(_visible_scopes, agent_name, config, self.runtime_paths, execution_identity)
-        if (scope := await asyncio.to_thread(_replace_in_first_scope, scopes, memory_id, content)) is None:
+        scopes = await run_blocking_until_complete(
+            _visible_scopes,
+            agent_name,
+            config,
+            self.runtime_paths,
+            execution_identity,
+        )
+        if (scope := await run_blocking_until_complete(_replace_in_first_scope, scopes, memory_id, content)) is None:
             raise MemoryNotFoundError(memory_id)
         if scope == scopes[0]:
             # Semantic search indexes the agent's own scope only.
@@ -1017,7 +1045,7 @@ class FileMemoryBackend:
             await self.add(condensed_prompt, caller, config, execution_identity=execution_identity)
             return
         scope = team_scope(team_user_id(caller), self.runtime_paths)
-        await asyncio.to_thread(_append_scope_memory_entry, scope, condensed_prompt)
+        await run_blocking_until_complete(_append_scope_memory_entry, scope, condensed_prompt)
         logger.info("File team memory added", team_id=scope.user_id)
 
     @timed("system_prompt_assembly.memory_file_entrypoint_load")

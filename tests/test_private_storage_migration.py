@@ -681,13 +681,17 @@ async def test_previously_colliding_requesters_keep_distinct_state(tmp_path: Pat
 @pytest.mark.asyncio
 async def test_missing_configured_session_volume_blocks_startup(tmp_path: Path) -> None:
     """A typo or missing mounted session volume must not silently discard the mirror."""
-    migration = importlib.import_module("mindroom.private_storage.legacy_private_storage")
+    preparation = importlib.import_module("mindroom.orchestration.storage_preparation")
     paths = _paths(tmp_path)
     source = _seed(paths, _OLD, _REQUESTER)
-    paths = replace(paths, process_env={"MINDROOM_SESSION_STORAGE_PATH": str(tmp_path / "missing")})
+    missing = tmp_path / "missing"
+    paths = replace(paths, process_env={"MINDROOM_SESSION_STORAGE_PATH": str(missing)})
     with pytest.raises(ValueError, match="volume is missing"):
-        await migration.migrate_private_storage(paths)
+        await preparation.prepare_runtime_storage(paths)
     assert source.exists()
+    assert not missing.exists()
+    assert not (paths.storage_root / "tracking" / "private_storage_migrated.json").exists()
+    assert not (paths.storage_root / "tracking" / "storage_format.json").exists()
 
 
 @pytest.mark.asyncio

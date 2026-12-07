@@ -63,7 +63,7 @@ class MemberEvent:
     member_id: str
     member_name: str
     run_id: str
-    event: TextDelta | ReasoningDelta | ToolStarted | ToolCompleted
+    event: TextDelta | ReasoningDelta | ToolStarted | ToolProgress | ToolCompleted
 
 
 type TeamRunEvent = RunEvent | MemberEvent
@@ -413,7 +413,12 @@ class _MemberRuns:
         if self.on_usage_updated is not None:
             self.on_usage_updated()
 
-    async def _finish(self, member: TeamMember, run_id: str, stream: AsyncIterator[RunEvent]) -> RunRecord:
+    async def _finish(
+        self,
+        member: TeamMember,
+        run_id: str,
+        stream: AsyncIterator[RunEvent],
+    ) -> RunRecord:
         """Forward the member's events and return the terminal record its loop stored however it ended.
 
         A member whose run fails is stored ``ERROR`` by its loop and still reaches the leader, with the reason its
@@ -423,8 +428,7 @@ class _MemberRuns:
         try:
             async with closing_async_stream(stream):
                 async for event in stream:
-                    # A team reply shows no member's live tool output.
-                    if not isinstance(event, RunFinished | ToolProgress):
+                    if not isinstance(event, RunFinished):
                         self.emit(MemberEvent(member.id, member.name, run_id, event))
         except Exception as error:
             logger.warning(

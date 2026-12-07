@@ -18,6 +18,7 @@ from mindroom.agent_cli.turn import LiveTurnTools
 from mindroom.approval.tool_owners import authorize_prepared_tool_call, check_prepared_catalog_authority
 from mindroom.tool_jobs.execution import agent_tool_middleware
 from mindroom.tool_system.agent_tool_calls import PreparedAgentToolCatalog, UnknownToolkitError
+from mindroom.tool_system.runtime_context import DetachedToolRuntime
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping
@@ -31,9 +32,9 @@ if TYPE_CHECKING:
     from mindroom.llm.runs import RunRecord
     from mindroom.response_turn import ResponseTurnContext
     from mindroom.run_storage import RunStorage
-    from mindroom.tool_system.agent_tool_calls import HeadlessToolAuthority, PreparedAgentToolBinding
+    from mindroom.tool_system.agent_tool_calls import PreparedAgentToolBinding
     from mindroom.tool_system.output_files import ToolOutputFilePolicy
-    from mindroom.tool_system.runtime_context import ToolRuntimeContext
+    from mindroom.tool_system.runtime_context import ToolExecutionContext
     from mindroom.tool_system.tool_access import ToolKey
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 
@@ -53,7 +54,7 @@ def tool_catalog(
     build: AgentBuild,
     *,
     run: RunContext,
-    authority: ToolRuntimeContext | HeadlessToolAuthority,
+    authority: ToolExecutionContext,
     storage: RunStorage,
     record: RunRecord | None = None,
 ) -> PreparedAgentToolCatalog:
@@ -157,7 +158,8 @@ def bind_response_owner(
     minted and no registry entry is created: Bash runs purely inside the isolated sandbox pod.
     """
     runtime = catalog.runtime_context
-    detached = catalog.detached_authority
+    authority = catalog.authority
+    detached = authority if isinstance(authority, DetachedToolRuntime) else None
     endpoint = headless_agent_cli_endpoint(detached.execution_identity) if detached is not None else None
     shell_options: _ShellEndpointOptions = {"headless_base_url": endpoint.base_url} if endpoint is not None else {}
     registry = endpoint.registry if endpoint is not None else None

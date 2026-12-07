@@ -972,6 +972,7 @@ async def test_slack_turn_reaches_the_agent_with_its_hook_source_and_requester(h
             matrix_id=matrix_id,
             conversation_reader=make_conversation_reader_mock(),
             relations=make_relation_lookup(),
+            claimed_command_events=AsyncMock(return_value=frozenset()),
         ),
     )
 

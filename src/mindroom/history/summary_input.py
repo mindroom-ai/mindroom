@@ -8,7 +8,9 @@ from typing import TYPE_CHECKING
 
 from mindroom.constants import (
     AI_RUN_METADATA_KEY,
+    CONTINUED_RUNS_METADATA_KEY,
     DIRECT_CHILD_RUNS_KEY,
+    GOAL_START_INVOCATION_METADATA_KEY,
     MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY,
     OWNER_RUN_METADATA_KEY,
     PRIOR_USAGE_BY_RUN_METADATA_KEY,
@@ -16,6 +18,9 @@ from mindroom.constants import (
     RECEIVED_DELEGATIONS_KEY,
     SUBAGENT_COST_RUN_METADATA_KEY,
     SUBAGENT_RECEIPTS_RUN_METADATA_KEY,
+    WORKFLOW_PEER_ACK_SEQS,
+    WORKFLOW_PEER_CONTINUED,
+    WORKFLOW_PEER_CONTINUED_ANSWER,
 )
 from mindroom.history.conversation_text import spoken_message
 from mindroom.history.message_content import media_payload_snapshot, message_media_entries, render_message_content
@@ -46,6 +51,8 @@ _SUMMARY_METADATA_OMIT_KEYS = frozenset(
         # The run's own messages already carry its prompts.
         MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY,
         OWNER_RUN_METADATA_KEY,
+        GOAL_START_INVOCATION_METADATA_KEY,
+        CONTINUED_RUNS_METADATA_KEY,
         COMPACTED_REQUESTS_METADATA_KEY,
         PRIOR_USAGE_BY_RUN_METADATA_KEY,
         PRIOR_USAGE_RUN_METADATA_KEY,
@@ -53,6 +60,9 @@ _SUMMARY_METADATA_OMIT_KEYS = frozenset(
         DIRECT_CHILD_RUNS_KEY,
         RECEIVED_DELEGATIONS_KEY,
         SUBAGENT_RECEIPTS_RUN_METADATA_KEY,
+        WORKFLOW_PEER_ACK_SEQS,
+        WORKFLOW_PEER_CONTINUED,
+        WORKFLOW_PEER_CONTINUED_ANSWER,
         # LEGACY_COMPAT: Run metadata stored with the route's ``model_params``.
         # Legacy format: the metadata of every Matrix agent and team run holds ``model_params``, the route's
         #   non-secret settings, which nothing read.

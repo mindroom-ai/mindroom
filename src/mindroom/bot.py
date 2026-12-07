@@ -17,6 +17,7 @@ from nio import AuthenticatedToDeviceEvent
 from mindroom.approval.inbound import handle_tool_approval_response_event
 from mindroom.bot_room_lifecycle import BotRoomLifecycle, BotRoomLifecycleDeps
 from mindroom.bot_runtime_view import BotRuntimeState, RunPhase
+from mindroom.command_catalog_receiver import register_command_catalog_receiver
 from mindroom.config.resolution import entity_timezone
 from mindroom.contacts.turns import contact_room
 from mindroom.desktop.pairing_receiver import register_desktop_pairing_receiver
@@ -485,6 +486,7 @@ class AgentBot:
                 matrix_id=runtime_matrix_id,
                 conversation_reader=self._conversation_reader,
                 relations=self._relations,
+                claimed_command_events=self._journal_store.command_events_among,
             ),
         )
         self._inbound_turn_normalizer = InboundTurnNormalizer(
@@ -743,6 +745,7 @@ class AgentBot:
                 runtime=self._runtime_view,
                 logger=self.logger,
                 runtime_paths=self.runtime_paths,
+                agent_name=self.agent_name,
                 normalizer=self._inbound_turn_normalizer,
                 turn_policy=self._turn_policy,
                 turn_store=self._turn_store,
@@ -1952,12 +1955,17 @@ class AgentBot:
                 nio.PowerLevelsEvent,
             )
             await self._register_call_manager_callbacks(client)
+            callback_wrapper = partial(_create_best_effort_task_wrapper, owner=self._runtime_view)
+
+            def answers_in_room(room_id: str) -> bool:
+                return self.orchestrator.room_poster(room_id) is self
+
             register_desktop_pairing_receiver(
                 self.config,
                 client=client,
                 agent_name=self.agent_name,
                 runtime_paths=self.runtime_paths,
-                callback_wrapper=partial(_create_best_effort_task_wrapper, owner=self._runtime_view),
+                callback_wrapper=callback_wrapper,
                 config_getter=lambda: self.config,
                 membership_index=self._runtime_view.agent_reply_memberships,
             )
@@ -1966,22 +1974,30 @@ class AgentBot:
                 runtime_paths=self.runtime_paths,
                 config_getter=lambda: self.config,
                 membership_index=self._runtime_view.agent_reply_memberships,
-                answers_in_room=lambda room_id: self.orchestrator.room_poster(room_id) is self,
-                callback_wrapper=partial(_create_best_effort_task_wrapper, owner=self._runtime_view),
+                answers_in_room=answers_in_room,
+                callback_wrapper=callback_wrapper,
+            )
+            register_command_catalog_receiver(
+                client=client,
+                runtime_paths=self.runtime_paths,
+                config_getter=lambda: self.config,
+                membership_index=self._runtime_view.agent_reply_memberships,
+                answers_in_room=answers_in_room,
+                callback_wrapper=callback_wrapper,
             )
             register_provider_usage_receiver(
                 client=client,
                 runtime_paths=self.runtime_paths,
                 config_getter=lambda: self.config,
-                answers_in_room=lambda room_id: self.orchestrator.room_poster(room_id) is self,
-                callback_wrapper=partial(_create_best_effort_task_wrapper, owner=self._runtime_view),
+                answers_in_room=answers_in_room,
+                callback_wrapper=callback_wrapper,
             )
             await register_email_invite_receiver(
                 client=client,
                 agent_name=self.agent_name,
                 runtime_paths=self.runtime_paths,
                 config_getter=lambda: self.config,
-                callback_wrapper=partial(_create_best_effort_task_wrapper, owner=self._runtime_view),
+                callback_wrapper=callback_wrapper,
             )
             await self.refresh_presence()
             self.running = True
