@@ -103,8 +103,9 @@ async def record_system_usage(
     *,
     runtime_paths: RuntimePaths,
     kind: IndependentUsageKind,
+    requester_id: str | None = None,
 ) -> None:
-    """Persist one internal provider result under an admin-only, content-free source that names no requester."""
+    """Persist one provider result under an admin-only, content-free source, with its requester when known."""
     try:
         session_root = resolve_session_state_root(runtime_paths.storage_root, runtime_paths)
         owner = HelperUsageOwner(
@@ -116,6 +117,6 @@ async def record_system_usage(
             session_id=kind,
             initial_session=new_scope_session(session_id=kind, scope=SYSTEM_USAGE_OWNER),
         )
-        await record_helper_usage(usage, owner=owner, kind=kind, requester_id=None)
+        await record_helper_usage(usage, owner=owner, kind=kind, requester_id=requester_id)
     except Exception as exc:
         logger.warning("system_usage_recording_failed", kind=kind, error_type=type(exc).__name__)

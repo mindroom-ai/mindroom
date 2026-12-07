@@ -37,7 +37,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
-__all__ = ["BudgetMonitor", "budget_model", "budget_user_id"]
+__all__ = ["BudgetMonitor", "budget_model", "budget_user_id", "is_priced_model"]
 
 logger = get_logger(__name__)
 
@@ -64,7 +64,7 @@ def budget_user_id(user_id: str, config: Config, runtime_paths: RuntimePaths) ->
     return resolve_human_requester_alias(user_id, config, runtime_paths)
 
 
-def _is_priced(config: Config, model_name: str) -> bool:
+def is_priced_model(config: Config, model_name: str) -> bool:
     """Return whether usage of this model adds spend: whether it or another entry with its identity has prices."""
     model_config = config.models.get(model_name)
     if model_config is None:
@@ -131,7 +131,7 @@ def budget_model(
         return model_name
     # A fallback that names no level is that model at any level, so a reference to one keeps the level it names.
     # Unpriced models add no tracked spend, so swapping them could only raise cost.
-    if _is_budget_fallback_ref(config, model_name, budgets.fallback_model) or not _is_priced(config, model_name):
+    if _is_budget_fallback_ref(config, model_name, budgets.fallback_model) or not is_priced_model(config, model_name):
         return model_name
     canonical_requester_id = budget_user_id(requester_id, config, runtime_paths)
     if canonical_requester_id is None:
@@ -232,6 +232,7 @@ class BudgetMonitor:
     tick_seconds: float = _TICK_SECONDS
     caps: BudgetCaps = field(init=False)
     _snapshot: SpendSnapshot | None = field(default=None, init=False)
+    _snapshot_fingerprint: str | None = field(default=None, init=False)
     # The scan fingerprint of the config the latest sync applied.
     _synced_fingerprint: str | None = field(default=None, init=False)
     # Costs of finished replies per canonical requester that the snapshot does not cover: those recorded before the
@@ -247,7 +248,13 @@ class BudgetMonitor:
         self._loop = SupervisedLoop("budget_monitor", self._run)
 
     async def sync(self, config: Config) -> None:
-        """Start the refresh loop once; rescan on the first sync and when ``config`` changes what a scan counts."""
+        """Refresh when enabled and forget the last scan when budgets are disabled."""
+        if config.budgets is None:
+            self._snapshot = self._snapshot_fingerprint = self._synced_fingerprint = None
+            self._wake.clear()
+            # An in-flight scan predates usage recorded with budgets off and must not publish after re-enable.
+            await self._loop.stop()
+            return
         fingerprint = _scan_fingerprint(config, self.runtime_paths)
         previous, self._synced_fingerprint = self._synced_fingerprint, fingerprint
         self._loop.start()
@@ -284,6 +291,13 @@ class BudgetMonitor:
     async def stop(self) -> None:
         """Stop the refresh loop; the last snapshot stays readable."""
         await self._loop.stop()
+
+    def spend_ready_for(self, config: Config) -> bool:
+        """Whether the completed scan covers this UTC month and the caller's pricing and usage scope."""
+        return self._current_snapshot() is not None and self._snapshot_fingerprint == _scan_fingerprint(
+            config,
+            self.runtime_paths,
+        )
 
     def _spend_usd(self, user_id: str) -> float:
         """Return a canonical requester's month-to-date spend, or zero until a scan of this month completed."""
@@ -389,7 +403,7 @@ class BudgetMonitor:
 
     async def _scan(self, *, requested: bool) -> None:
         config = self.config_provider()
-        if config is None:
+        if config is None or config.budgets is None:
             return
         # The scan covers the replies recorded until now. A reply that finishes while it runs stays counted until the
         # next scan, though the scan may already have read its usage; that counts it twice for a while, which only
@@ -398,12 +412,13 @@ class BudgetMonitor:
             self._costs_before_scan[user_id] = self._costs_before_scan.get(user_id, 0.0) + cost_usd
         self._costs_since_scan = {}
         try:
+            fingerprint = _scan_fingerprint(config, self.runtime_paths)
             snapshot, scan_seconds = await asyncio.to_thread(self._collect, config, self.clock())
         except Exception:
             # Usage storage is external state; keep enforcing the last good scan and the replies since it started.
             logger.warning("budget_scan_failed", exc_info=True)
             return
-        self._snapshot = snapshot
+        self._snapshot, self._snapshot_fingerprint = snapshot, fingerprint
         self._costs_before_scan = {}
         logger.info(
             "budget_scan_completed",

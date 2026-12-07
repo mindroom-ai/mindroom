@@ -497,10 +497,12 @@ def without_tool_selection(
     vertexai: bool,
     provider: str,
     text_reply: bool,
+    plain_text: bool,
 ) -> GenerateContentConfig:
     """Remove native tools when selection is disabled; a text reply also drops function schemas and JSON mode.
 
-    A decision keeps function schemas uncallable and requests JSON, except on Vertex AI with function declarations.
+    A decision keeps function schemas uncallable and requests JSON, except on Vertex AI with function declarations
+    or when the caller explicitly requests plain text.
     """
     generation_config = GenerateContentConfig.model_validate(config)
     if generation_config.cached_content:
@@ -522,7 +524,7 @@ def without_tool_selection(
     # Accepted risk: models that reject JSON output with declarations, or JSON output at all (reportedly
     # older Gemini models and Gemma), fail every check closed, the same outcome as a leaked function call.
     # Vertex AI acceptance beside declarations is unverified, so Vertex gets JSON only without them.
-    json_output = not text_reply and not (vertexai and declaration_tools)
+    json_output = not (text_reply or plain_text or (vertexai and declaration_tools))
     # The authored output schema does not shape a text reply or a decision.
     return generation_config.model_copy(
         update={

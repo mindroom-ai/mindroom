@@ -456,7 +456,7 @@ def _base_params(settings: ResponsesSettings, request: ModelRequest) -> dict[str
     text: dict[str, Any] = {}
     if settings.verbosity is not None:
         text["verbosity"] = settings.verbosity
-    if (schema := request.output_schema) is not None:
+    if not request.overrides.plain_text and (schema := request.output_schema) is not None:
         text["format"] = {
             "type": "json_schema",
             "name": schema.__name__,
@@ -494,6 +494,15 @@ def _add_replay_policy(params: dict[str, Any], request: ModelRequest) -> None:
         ]
 
 
+def _without_text_format(params: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(text := params.get("text"), Mapping) or "format" not in text:
+        return params
+    result = {key: value for key, value in params.items() if key != "text"}
+    if remaining := {key: value for key, value in text.items() if key != "format"}:
+        result["text"] = remaining
+    return result
+
+
 def responses_request_kwargs(
     *,
     model_id: str,
@@ -524,6 +533,10 @@ def responses_request_kwargs(
     )
     if wire.route == "codex":
         _codex_params(params, settings, wire)
+    if request.overrides.plain_text:
+        params = _without_text_format(params)
+        if isinstance(body := params.get("extra_body"), dict):
+            params["extra_body"] = _without_text_format(body)
     formatted_input = _responses_input(
         replay,
         cache_system_prompt=settings.cache_system_prompt and request.overrides.prompt_cache,

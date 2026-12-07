@@ -7,7 +7,7 @@ that has no key before any request fails.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from mindroom.config.models import split_model_reference
 from mindroom.config.schema_hints import ENV_PLACEHOLDER_PATTERN
@@ -50,6 +50,9 @@ _ALTERNATIVE_AUTH_KWARGS: dict[str, tuple[str, ...]] = {
 _KEYLESS_ROUTES = frozenset({"bedrock_claude", "claude_code", "codex", "kimi", "synthetic", "vertexai_claude"})
 
 
+# Native SDK fallbacks read these from the process, not from MindRoom's shared credential store.
+_SDK_NATIVE_CREDENTIAL_ENV = {"anthropic": ("ANTHROPIC_AUTH_TOKEN",), "google": ("GEMINI_API_KEY",)}
+
 _AUTH_HEADERS = frozenset({"authorization", "x-api-key"})
 # The OpenAI SDK routes with model API-key settings, not the Codex CLI credential route.
 _OPENAI_SDK_ROUTES = frozenset(
@@ -74,13 +77,20 @@ def model_with_dashboard_key(model_name: str, model_config: ModelConfig, runtime
     return model_config
 
 
+def _client_params(model: ModelConfig) -> Mapping[str, Any]:
+    params = (model.extra_kwargs or {}).get("client_params")
+    return params if isinstance(params, Mapping) else {}
+
+
 def own_api_key(model_config: ModelConfig) -> str | None:
     """Return the key a model's config sets, if any.
 
     ``extra_kwargs.client_params.api_key`` wins over ``api_key`` and ``extra_kwargs.api_key``, because the provider
     clients take ``client_params`` over every other client option.
     """
-    client_params = (model_config.extra_kwargs or {}).get("client_params") or {}
+    client_params = _client_params(model_config)
+    if provider_route(model_config.provider) == "anthropic" and "api_key" in client_params:
+        return client_params["api_key"]
     return client_params.get("api_key") or model_config.configured_api_key()
 
 
@@ -146,7 +156,8 @@ def uses_alternative_auth(model_config: ModelConfig, runtime_paths: RuntimePaths
     if provider == "google":
         return gemini_uses_vertexai(model_config, runtime_paths)
     extra_kwargs = model_config.extra_kwargs or {}
-    return any(extra_kwargs.get(name) for name in _ALTERNATIVE_AUTH_KWARGS.get(provider, ()))
+    client_params = _client_params(model_config)
+    return any(client_params.get(name, extra_kwargs.get(name)) for name in _ALTERNATIVE_AUTH_KWARGS.get(provider, ()))
 
 
 def model_api_key(model_config: ModelConfig, runtime_paths: RuntimePaths) -> str | None:
@@ -228,7 +239,10 @@ def model_uses_own_credential(model_name: str, model_config: ModelConfig, runtim
         (route == "anthropic" and env_auth_header_override(route, runtime_paths))
         or own_api_key(model_config)
         or uses_alternative_auth(model_config, runtime_paths)
-        or dashboard_api_key(model_name, runtime_paths),
+        or (
+            not (route == "anthropic" and "api_key" in _client_params(model_config))
+            and dashboard_api_key(model_name, runtime_paths)
+        ),
     )
 
 
@@ -237,7 +251,8 @@ def model_uses_shared_provider_key(model_name: str, model_config: ModelConfig, r
     route = provider_route(model_config.provider)
     client_params = (model_config.extra_kwargs or {}).get("client_params")
     return not (
-        _model_has_auth_header_override(model_config)
+        (route == "anthropic" and "api_key" in _client_params(model_config))
+        or _model_has_auth_header_override(model_config)
         or env_auth_header_override(route, runtime_paths, client_params)
         or model_uses_own_credential(model_name, model_config, runtime_paths)
     )
@@ -247,7 +262,7 @@ def missing_model_api_key_provider(config: Config, runtime_paths: RuntimePaths, 
     """Return the provider service a configured model needs a key for when none resolves, else None.
 
     A model needs no shared key when ``model_uses_own_credential`` holds; otherwise the shared
-    provider key (including its env-var-named twin) must resolve. Only providers that
+    provider key (including its env-var-named twin) or a native SDK process credential must resolve. Only providers that
     authenticate with one API key are checked, and unknown model names are left to config
     validation.
     """
@@ -259,6 +274,14 @@ def missing_model_api_key_provider(config: Config, runtime_paths: RuntimePaths, 
         return None
     if model_uses_own_credential(model_name, model_config, runtime_paths):
         return None
-    if get_api_key_for_provider(provider, runtime_paths=runtime_paths):
+    native_variables = _SDK_NATIVE_CREDENTIAL_ENV.get(provider, ())
+    if provider == "anthropic" and "api_key" in (client_params := _client_params(model_config)):
+        # A null SDK key allows process discovery, but still overrides shared or dashboard credentials.
+        native_variables = (*native_variables, PROVIDER_ENV_KEYS[provider]) if client_params["api_key"] is None else ()
+    elif get_api_key_for_provider(provider, runtime_paths=runtime_paths):
         return None
+    for name in native_variables:
+        value = runtime_paths.process_env.get(name, "").strip()
+        if value and not ENV_PLACEHOLDER_PATTERN.fullmatch(value):
+            return None
     return provider

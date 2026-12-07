@@ -1363,6 +1363,7 @@ _CONFIG_EDITS: dict[str, tuple[Callable[[Config], object], bool]] = {
         True,
     ),
     "thread_summary_model": (lambda config: setattr(config.defaults, "thread_summary_model", "spare"), True),
+    "composer_edit_model": (lambda config: setattr(config.defaults, "composer_edit_model", "spare"), True),
     "room_thread_summary_model": (lambda config: config.room_thread_summary_models.__setitem__("lobby", "spare"), True),
     "router_model": (lambda config: setattr(config.router, "model", "spare"), True),
     "defaults_compaction": (

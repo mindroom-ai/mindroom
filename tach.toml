@@ -1283,6 +1283,7 @@ depends_on = [
     "mindroom.logging_config",
 ]
 visibility = [
+    "mindroom.api.composer",
     "mindroom.api.dictation",
     "mindroom.call_transcripts",
     "mindroom.response_turn",
@@ -1554,6 +1555,7 @@ depends_on = [
     "mindroom.providers.names",
 ]
 visibility = [
+    "mindroom.api.composer",
     "mindroom.api.provider_setup",
     "mindroom.cli.config",
     "mindroom.cli.doctor",
@@ -3363,6 +3365,7 @@ depends_on = [
     "mindroom.api.agent_cli",
     "mindroom.api.config_reload",
     "mindroom.api.response_activity",
+    "mindroom.api.composer",
     "mindroom.api.client_sessions",
     "mindroom.api.computers",
     "mindroom.api.mcp_gateway",
@@ -16944,23 +16947,56 @@ path = "mindroom.api.bounded_form"
 depends_on = ["mindroom.bounded_bytes"]
 
 [[modules]]
+path = "mindroom.api.composer"
+depends_on = [
+    "mindroom.agent_loop.helper",
+    "mindroom.ai_policy",
+    "mindroom.api.app_state",
+    "mindroom.api.composer_access",
+    "mindroom.api.config_lifecycle",
+    "mindroom.budgets.monitor",
+    "mindroom.budgets.pricing",
+    "mindroom.config.models",
+    "mindroom.helper_usage",
+    "mindroom.llm",
+    "mindroom.logging_config",
+    "mindroom.plugin_http",
+    "mindroom.providers.credentials",
+    "mindroom.providers.openai",
+    "mindroom.providers.registry",
+    "mindroom.requester_identity",
+    "mindroom.tool_system.worker_routing",
+]
+visibility = ["mindroom.api.main"]
+
+[[modules]]
+path = "mindroom.api.composer_access"
+depends_on = [
+    "mindroom.agent_reply_membership",
+    "mindroom.api.app_state",
+    "mindroom.api.auth",
+    "mindroom.authorization",
+    "mindroom.constants",
+    "mindroom.entity_resolution",
+    "mindroom.logging_config",
+    "mindroom.requester_identity",
+]
+visibility = ["mindroom.api.composer", "mindroom.api.dictation"]
+
+[[modules]]
 path = "mindroom.api.dictation"
 depends_on = [
     "mindroom.ai_policy",
     "mindroom.api.app_state",
-    "mindroom.api.auth",
     "mindroom.api.bounded_form",
+    "mindroom.api.composer_access",
     "mindroom.api.config_lifecycle",
     "mindroom.constants",
-    "mindroom.entity_resolution",
     "mindroom.helper_usage",
     "mindroom.plugin_http",
     "mindroom.voice.handler",
     "mindroom.voice.wav",
-    "mindroom.agent_reply_membership",
-    "mindroom.authorization",
     "mindroom.logging_config",
-    "mindroom.requester_identity",
 ]
 
 [[modules]]

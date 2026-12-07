@@ -28,6 +28,7 @@ from mindroom.api.auth import router as auth_router
 from mindroom.api.auth_user import AuthUser  # noqa: TC001 - FastAPI resolves route annotations.
 from mindroom.api.budgets import router as budgets_router
 from mindroom.api.client_sessions import router as client_sessions_router
+from mindroom.api.composer import router as composer_router
 from mindroom.api.computers import active_computer_worker_keys, withdraw_computer_runtime
 from mindroom.api.computers import router as computers_router
 from mindroom.api.config_lifecycle import ApiSnapshot, ApiState
@@ -137,6 +138,7 @@ _NATIVE_SIGN_IN_PATH = f"{connections_native_router.prefix}/"
 # Paths a Matrix web client calls from its own origin with a bearer token and no cookies, and the paths under them.
 _CALL_TRANSCRIPTS_PATH = "/api/call-transcripts"
 _DICTATION_PATH = "/api/dictation"
+_COMPOSER_PATH = "/api/composer"
 _CLIENT_ORIGIN_PATHS = (
     "/api/computers",
     OWNED_AGENTS_PATH,
@@ -146,6 +148,7 @@ _CLIENT_ORIGIN_PATHS = (
     _CALL_TRANSCRIPTS_PATH,
     "/api/calls",
     _DICTATION_PATH,
+    _COMPOSER_PATH,
     "/api/rooms",
     "/api/github",
 )
@@ -173,8 +176,8 @@ def _is_client_origin_path(path: str) -> bool:
 
 
 def _client_origin_expose_headers(path: str) -> tuple[str, ...]:
-    """Return the headers a client on another origin may read on ``path``: call transcripts and dictation say when to try again."""
-    if path.startswith((f"{_CALL_TRANSCRIPTS_PATH}/", f"{_DICTATION_PATH}/")):
+    """Return the headers a client on another origin may read, including retry timing on rate-limited features."""
+    if path.startswith((f"{_CALL_TRANSCRIPTS_PATH}/", f"{_DICTATION_PATH}/", f"{_COMPOSER_PATH}/")):
         return ("WWW-Authenticate", "Retry-After")
     return ("WWW-Authenticate",)
 
@@ -390,6 +393,7 @@ def initialize_api_app(api_app: FastAPI, runtime_paths: constants.RuntimePaths) 
     elif config_lifecycle.publish_runtime_paths(app_state.api_state, runtime_paths):
         app_state.external_trigger_runtime = None
         app_state.dictation_limiter = None
+        app_state.composer_limiter = None
         withdraw_computer_runtime(api_app)
     config_lifecycle.register_api_app(api_app)
 
@@ -580,6 +584,7 @@ app.include_router(client_sessions_router)  # Authenticates with a Matrix OpenID
 app.include_router(call_transcripts_router)  # Authenticates client sessions; 404 while call transcripts are off.
 app.include_router(voice_calls_router)  # Authenticates client sessions.
 app.include_router(dictation_router)  # Authenticates client sessions; 404 while dictation is off.
+app.include_router(composer_router)  # Authenticates client sessions.
 app.include_router(workspace_files_router)  # Authenticates client sessions.
 app.include_router(agent_profiles_router)  # Authenticates client sessions.
 app.include_router(room_triggers_router)  # Authenticates client sessions.

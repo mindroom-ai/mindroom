@@ -38,6 +38,7 @@ from mindroom.providers.names import (
     is_openrouter_gemini_model,
     is_unpinned_openrouter_route,
 )
+from mindroom.providers.openai.adapter_common import native_tool_kind
 from mindroom.providers.openai.media import chat_audio_part, chat_file_part, chat_image_part, chat_video_part
 from mindroom.providers.openai.schema import strict_response_schema
 from mindroom.providers.openai.tool_ids import chat_call_id, reformat_tool_call_ids
@@ -64,6 +65,7 @@ __all__ = [
     "chat_request_kwargs",
     "chat_stop_reason",
     "chat_turn_error",
+    "configured_chat_native_tool_kind",
     "deepseek_request_thinks",
     "folds_chat_tool_context_gauge",
     "function_definition",
@@ -104,6 +106,7 @@ class ChatWire:
     route: str
     system_role: Literal["system", "developer"]
     replay_reasoning_content: bool | None = None
+    endpoint: str | None = None
 
     @property
     def replays_reasoning_content(self) -> bool:
@@ -476,6 +479,25 @@ def _add_tools(
         params["parallel_tool_calls"] = settings.parallel_tool_calls
 
 
+def _authored_body(params: dict[str, Any], settings: ChatSettings, route: str) -> None:
+    params.update(settings.request_params or {})
+    if route == "openrouter" and settings.models:
+        params["extra_body"] = {**(params.get("extra_body") or {}), "models": settings.models}
+
+
+def configured_chat_native_tool_kind(
+    model_id: str,
+    settings: ChatSettings,
+    *,
+    route: str,
+    openrouter: bool = False,
+) -> str | None:
+    """Detect hosted tools from authored Chat settings without building an adapter or sending a request."""
+    params = {key: value for key, value in settings.request_fields().items() if value is not None}
+    _authored_body(params, settings, route)
+    return native_tool_kind(params, model_id, chat_completions=True, openrouter=openrouter)
+
+
 def _add_route_params(
     params: dict[str, Any],
     *,
@@ -483,9 +505,7 @@ def _add_route_params(
     wire: ChatWire,
 ) -> None:
     """Apply authored request parameters, then the route's own rules on top of them."""
-    params.update(settings.request_params or {})
-    if wire.route == "openrouter" and settings.models:
-        params["extra_body"] = {**(params.get("extra_body") or {}), "models": settings.models}
+    _authored_body(params, settings, wire.route)
     if wire.route == "deepseek":
         _deepseek_thinking(params, settings)
     if wire.route == "kimi" and settings.prompt_cache_key:
@@ -537,12 +557,15 @@ def chat_request_kwargs(
     wire: ChatWire,
     provider: str,
     fallback_model: str | None = None,
+    plain_text: bool = False,
 ) -> dict[str, Any]:
     """Return the ``chat.completions.create`` keyword arguments for one streamed request.
 
     Fields the SDK names are its keywords and the rest travel in ``extra_body`` (``sdk_call_kwargs``). ``provider``
     names the adapter in the error for an attachment file that cannot be read.
     """
+    if plain_text:
+        output_schema = None
     response_format = _response_format(output_schema, structured_output, strict=settings.strict_output)
     fields = {**settings.request_fields(), "response_format": response_format}
     params = {key: value for key, value in fields.items() if value is not None}
@@ -557,6 +580,10 @@ def chat_request_kwargs(
     if output_tool:
         params["tool_choice"] = {"type": "function", "function": {"name": STRUCTURED_OUTPUT_TOOL}}
     _add_route_params(params, settings=settings, wire=wire)
+    if plain_text:
+        params.pop("response_format", None)
+        if isinstance(extra_body := params.get("extra_body"), Mapping):
+            params["extra_body"] = {key: value for key, value in extra_body.items() if key != "response_format"}
     # Inspect the same routing fields as the final body, including SDK extra_body overrides.
     body = merge_body_layers(params, params.get("extra_body")) if wire.route == "openrouter" else params
     params = {

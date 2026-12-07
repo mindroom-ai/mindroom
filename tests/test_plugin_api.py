@@ -309,7 +309,7 @@ _SIGNATURES = {
     "FinalResponseDraft": "(response_text, response_kind, envelope)",
     "FinalResponseTransformContext": f"({_HOOK}, draft, *, {_HOOK_HELPERS})",
     "GoogleWorkspaceConfig": "(*, name, display_name, client_config_service, allowed_hosted_domains, services)",
-    "HelperResult": "(*, content, usage)",
+    "HelperResult": "(*, content, usage, stop_reason, fallback_model)",
     "HookBindings": (
         "(registry, registry_state, message_sender, matrix_admin, room_state_querier, room_state_putter, "
         "agent_message_snapshot_reader, runtime_started_at)"
@@ -442,7 +442,7 @@ _SIGNATURES = {
     "build_model_provider": "(config, runtime_paths, model_name, *, execution_identity, purpose)",
     "build_oauth_connect_instruction": "(provider, connect_url)",
     "command": "(name, *, description, syntax, aliases, side_effects, admin_only, allow_entity_for_human)",
-    "complete_prompt": "(provider, prompt, *, instructions, schema, overrides, run_id)",
+    "complete_prompt": "(provider, prompt, *, instructions, schema, overrides, tool_choice, run_id)",
     "config_plugins": "(config, runtime_paths)",
     "current_call": "()",
     "current_execution_identity": "()",
@@ -832,7 +832,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 57), "5158ad4659972b4f52eea4ec13efcf08b006259f55d0f814e6f5935751a6fa5a")
+_PINNED_VERSION = ((1, 58), "14d798a9e9bbdf754bd4bd6bee8bddf54fb1c7581518096bcc1254b5abe0cfbc")
 
 
 def _is_enum(obj: object) -> bool:

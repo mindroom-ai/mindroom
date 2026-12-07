@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, cast
 
@@ -127,7 +128,7 @@ from mindroom.token_counting.requests import route_request_tokens
 from mindroom.tool_system.dependencies import ensure_optional_deps, optional_dependency_environment
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Collection, Mapping, Sequence
+    from collections.abc import AsyncIterator, Collection, Sequence
 
     import httpx2
     from anthropic.lib.bedrock import AsyncAnthropicBedrockMantle
@@ -630,8 +631,9 @@ class ClaudeProvider:
             route=route,
             manual_thinking=manual_thinking,
         )
-        output_format = self._output_format(request.output_schema)
-        output_tool = structured_output_tools(self.capabilities.structured_output, request.output_schema)
+        schema = None if overrides.plain_text else request.output_schema
+        output_format = self._output_format(schema)
+        output_tool = structured_output_tools(self.capabilities.structured_output, schema)
         # Vertex rejects the tool-level strict field.
         strict_allowed = self.route != "vertexai_claude"
         tools = format_claude_tools((*request.tools, *output_tool), strict_allowed=strict_allowed)
@@ -672,6 +674,8 @@ class ClaudeProvider:
             cache_system_prompt=cache_system_prompt,
             automatic_breakpoint=settings.effective_cache_control() is not None,
         )
+        if overrides.plain_text:
+            _drop_output_format(body)
         if output_tool:
             body = {**body, "tool_choice": {"type": "tool", "name": STRUCTURED_OUTPUT_TOOL}}
         if request.compact_on_demand:
@@ -979,6 +983,26 @@ def _structured_output(route: ClaudeRouteKind, model_id: str, settings: ClaudeSe
         return "native"
     manual_thinking = (settings.effective_thinking() or {}).get("type") == "enabled"
     return "forced_tool" if supports_forced_tool_use(model_id, manual_thinking=manual_thinking) else "json_mode"
+
+
+def _drop_output_format(body: dict[str, Any]) -> None:
+    """Remove formatting from the effective output config without reviving settings shadowed by a raw body."""
+    extra = body.get("extra_body") or {}
+    output = extra.get("output_config", body.get("output_config"))
+    if not isinstance(output, Mapping) or "format" not in output:
+        return
+    remaining = {key: value for key, value in output.items() if key != "format"}
+    body.pop("output_config", None)
+    if "output_config" in extra:
+        raw = {key: value for key, value in extra.items() if key != "output_config"}
+        if remaining:
+            raw["output_config"] = remaining
+        if raw:
+            body["extra_body"] = raw
+        else:
+            body.pop("extra_body", None)
+    elif remaining:
+        body["output_config"] = remaining
 
 
 def _with_on_demand_compaction(body: dict[str, Any], *, warm_cache_only: bool) -> dict[str, Any]:

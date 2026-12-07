@@ -42,9 +42,18 @@ from mindroom.providers.identity import model_identity
 from mindroom.providers.model_families import parse_openai_gpt_version
 from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
 from mindroom.providers.names import provider_route
-from mindroom.providers.openai.adapter_common import SDKClients, uses_openai_local_tokenizer
+from mindroom.providers.openai.adapter_common import (
+    SDKClients,
+    is_openrouter_endpoint,
+    native_tool_kind,
+    uses_openai_local_tokenizer,
+)
 from mindroom.providers.openai.chat import ChatAdapter
-from mindroom.providers.openai.chat_wire import ChatWire, deepseek_request_thinks
+from mindroom.providers.openai.chat_wire import (
+    ChatWire,
+    configured_chat_native_tool_kind,
+    deepseek_request_thinks,
+)
 from mindroom.providers.openai.codex_auth import (
     CODEX_BASE_URL,
     CodexAuthError,
@@ -92,6 +101,7 @@ __all__ = [
     "build_provider",
     "check_extra_kwargs_values",
     "configured_openai_local_tokenizer",
+    "supports_tool_free_requests",
 ]
 
 logger = get_logger(__name__)
@@ -513,6 +523,7 @@ def _build_chat(route_key: str, model_config: ModelConfig, runtime: ProviderRunt
             route=route_key,
             system_role="developer" if identity.endpoint == OPENAI_BASE_URL_DEFAULT else "system",
             replay_reasoning_content=settings.replay_reasoning_content,
+            endpoint=identity.endpoint,
         ),
         settings=settings,
         clients=SDKClients(
@@ -796,6 +807,36 @@ def accepted_extra_kwargs(model_config: ModelConfig, runtime_paths: RuntimePaths
     if (responses_route := _responses_route(model_config, runtime_paths)) is not None:
         return settings_keys(ResponsesSettings, _RESPONSES_ACCEPTED[responses_route])
     return settings_keys(ChatSettings, _CHAT_ROUTES[provider_route(model_config.provider)].accepted)
+
+
+def supports_tool_free_requests(model_config: ModelConfig, paths: RuntimePaths) -> bool:
+    """Tell whether a configured OpenAI-family route can disable its hosted tools without dispatching a request."""
+    route = provider_route(model_config.provider)
+    extra_kwargs = model_config.extra_kwargs or {}
+    responses_route = _responses_route(model_config, paths)
+    if responses_route == "codex":
+        return True
+    endpoint = _route_base_url(route, extra_kwargs.get("client_params"), extra_kwargs.get("base_url"), paths)
+    openrouter = is_openrouter_endpoint(route, endpoint)
+    if responses_route is not None:
+        # Responses tool declarations have an explicit off switch; OpenRouter can also opt into implicit search.
+        if not openrouter:
+            return True
+        settings = settings_from_extra_kwargs(
+            ResponsesSettings,
+            extra_kwargs,
+            provider=model_config.provider,
+            accepted=_RESPONSES_ACCEPTED[responses_route],
+        )
+        params = {**settings.request_fields(), **(settings.request_params or {})}
+        return native_tool_kind(params, model_config.id, openrouter=True) is None
+    chat = settings_from_extra_kwargs(
+        ChatSettings,
+        extra_kwargs,
+        provider=model_config.provider,
+        accepted=_CHAT_ROUTES[route].accepted,
+    )
+    return configured_chat_native_tool_kind(model_config.id, chat, route=route, openrouter=openrouter) is None
 
 
 def build_provider(model_config: ModelConfig, runtime: ProviderRuntime) -> ChatAdapter | ResponsesAdapter:

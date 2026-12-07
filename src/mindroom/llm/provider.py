@@ -159,7 +159,8 @@ class RequestOverrides:
     for the request. ``prompt_cache_ttl`` overrides only automatic Claude cache markers; None inherits the route TTL.
     ``omit_thinking_setting`` sends a Claude request no thinking setting, neither the authored one nor
     the default ``drop_block`` binding, so a model that thinks by default, such as every Claude 5 model, still thinks;
-    every other route keeps its authored setting.
+    every other route keeps its authored setting. ``plain_text`` suppresses Gemini's automatic JSON mode on
+    requests that disable tool selection, and removes structured output settings for Ollama and OpenAI-family routes.
     """
 
     temperature: float | None = None
@@ -169,6 +170,7 @@ class RequestOverrides:
     omit_thinking_setting: bool = False
     wait_for_connectivity: bool = False
     warm_cache_only: bool = False
+    plain_text: bool = False
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

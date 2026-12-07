@@ -34,6 +34,7 @@ logger = get_logger(__name__)
 _MAX_BACKOFF_SECONDS = 3600.0
 _DEFERRED_RETRY_SECONDS = 30.0
 _UNAUTHORIZED_RECHECK_CAP_SECONDS = 300.0
+_FAILURE_NOTICE_THRESHOLD = 2
 
 
 @dataclass(frozen=True, slots=True)
@@ -397,6 +398,7 @@ class ScriptCheckPoller:
             error_message=sanitized,
             expected_rule_uid=rule.rule_uid,
             expected_revision=cp.revision,
+            open_streak=errors >= _FAILURE_NOTICE_THRESHOLD,
         )
         if queued and self._on_enqueued is not None:
             self._on_enqueued()

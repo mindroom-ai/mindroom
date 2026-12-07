@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gc
 import hashlib
 import json
 import socket
@@ -22,6 +23,7 @@ import httpx
 import nio
 import pytest
 from fastapi import FastAPI
+from structlog.testing import capture_logs
 
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.api.script_gateway import bind_script_tool_broker, serve_script_gateway_listener
@@ -547,6 +549,10 @@ async def test_watch_script_posts_sanitized_unexpected_keyword_failure(tmp_path:
     ) as h:
         _create_live_rule(h, trigger_id, source, runtime="monty")
         assert await h.service._poll_script_checks_once() == 0
+        assert h.trig_store.list_due_health_notices() == []
+        first = h.trig_store.get_script_check_checkpoint(trigger_id)
+        h.trig_store.upsert_script_check_checkpoint(trigger_id, first.model_copy(update={"next_poll_at": 0.0}))
+        assert await h.service._poll_script_checks_once() == 0
         (notice,) = h.trig_store.list_due_health_notices()
         assert (notice.trigger_id, notice.error_code) == (trigger_id, "script_error")
         detail = notice.error_message
@@ -1024,6 +1030,90 @@ async def test_slow_k8s_worker_retirement_preserves_clean_tick_result_and_state(
             release_retire.set()
             await h.service.stop_script_checks()
             assert outcome.run_id not in {r.run_id for r in h.script_store.list_runs(include_finished=True)}
+
+
+@pytest.mark.asyncio
+async def test_script_check_prepare_timeout_defers_poll(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A slow room-state read schedules a quiet retry, not a failed tick."""
+
+    async def stalled_room_state(_room_id: str) -> None:
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(sc_mod, "_PREPARE_TIMEOUT_SECONDS", 0.01)
+    async with _live_harness(tmp_path, tools=["triggers", "script"], runtime="monty") as h:
+        h.bot.client.room_get_state.side_effect = stalled_room_state
+        rule = _create_live_rule(h, "sc_slow_prepare", _SRC, runtime="monty")
+        cp = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
+        with capture_logs() as logs:
+            outcome = await h.runner(rule, cp, h.ctx.config, 1000.0)
+        assert (outcome.status, outcome.error_code) == ("deferred", "prepare_timeout")
+        assert outcome.error_message == "Script check preparation timed out."
+        assert outcome.run_id is not None
+        assert {
+            "event": "script_check preparation timed out",
+            "log_level": "warning",
+            "trigger_id": rule.trigger_id,
+            "run_id": outcome.run_id,
+            "timeout_seconds": 0.01,
+        } in logs
+
+        poller = ScriptCheckPoller(
+            store=h.trig_store,
+            config_provider=lambda: h.ctx.config,
+            runtime_paths=h.ctx.runtime_paths,
+            tick_runner=h.runner,
+        )
+        assert await poller.poll_due_once(now=1000.0) == 0
+        cp = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
+        assert (cp.consecutive_errors, cp.next_poll_at, cp.last_error_code) == (0, 1030.0, "prepare_timeout")
+        assert h.trig_store.list_due_health_notices() == []
+
+
+@pytest.mark.asyncio
+async def test_script_check_detached_launch_exception_is_retrieved(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A launch that raises after cleanup times out does not report an unhandled task exception."""
+    release, finished = asyncio.Event(), asyncio.Event()
+
+    async def stalled_launch(*_args: object, **_kwargs: object) -> ScriptRunRecord:
+        task = asyncio.current_task()
+        assert task is not None
+        task.add_done_callback(lambda _: finished.set())
+        while not release.is_set():
+            with contextlib.suppress(asyncio.CancelledError):
+                await release.wait()
+        msg = "Late worker launch failure"
+        raise ScriptRunManagerError(msg)
+
+    monkeypatch.setattr(sc_mod, "_LAUNCH_TIMEOUT_SECONDS", 0.01)
+    monkeypatch.setattr(sc_mod, "_CLEANUP_TASK_TIMEOUT_SECONDS", 0.01)
+    monkeypatch.setattr(ScriptRunManager, "run", stalled_launch)
+    async with _live_harness(tmp_path, tools=["triggers", "script"], runtime="monty") as h:
+        rule = _create_live_rule(h, "sc_detached_launch", _SRC)
+        run_id = f"script-{'1' * 32}"
+        loop = asyncio.get_running_loop()
+        previous_handler = loop.get_exception_handler()
+        reported: list[dict[str, Any]] = []
+        loop.set_exception_handler(lambda _loop, context: reported.append(context))
+        try:
+            try:
+                outcome = await h.runner._launch_tick(h.manager, h.ctx, rule, run_id, timeout_seconds=1)
+                assert (outcome.status, outcome.error_code) == ("error", "launch_timeout")
+                await h.runner.stop()
+                assert not finished.is_set()
+            finally:
+                with capture_logs() as logs:
+                    release.set()
+                    await asyncio.wait_for(finished.wait(), timeout=2.0)
+            gc.collect()
+            assert reported == []
+            assert any(
+                log["event"] == "script_check detached launch failed" and log["log_level"] == "warning" for log in logs
+            )
+        finally:
+            loop.set_exception_handler(previous_handler)
 
 
 @pytest.mark.asyncio

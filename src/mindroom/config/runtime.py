@@ -218,6 +218,8 @@ def _validate_model_references(config: Config) -> None:
     ]
     if config.defaults.thread_summary_model is not None:
         references.append(("defaults.thread_summary_model", config.defaults.thread_summary_model))
+    if config.defaults.composer_edit_model is not None:
+        references.append(("defaults.composer_edit_model", config.defaults.composer_edit_model))
     if config.voice.enabled:
         references.append(("voice.intelligence.model", config.voice.intelligence.model))
     for path, model in references:

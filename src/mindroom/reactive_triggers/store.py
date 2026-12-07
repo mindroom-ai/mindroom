@@ -919,6 +919,7 @@ class ReactiveTriggerStore:
         error_message: str | None,
         expected_rule_uid: str,
         expected_revision: int,
+        open_streak: bool = True,
     ) -> bool:
         """Save a script tick error and return whether it opened a new notice streak."""
         ts = checkpoint.updated_at
@@ -931,18 +932,13 @@ class ReactiveTriggerStore:
             ).fetchone()
             if live is None or int(live["revision"]) != expected_revision:
                 return False
-            live_streak_id = live["active_error_streak_id"]
-            streak_id = live_streak_id or _queue_health_notice(
-                conn,
-                trigger_id,
-                expected_rule_uid,
-                error_code,
-                error_message,
-                ts,
-            )
+            streak_id = live["active_error_streak_id"]
+            opened_streak = streak_id is None and open_streak
+            if opened_streak:
+                streak_id = _queue_health_notice(conn, trigger_id, expected_rule_uid, error_code, error_message, ts)
             cp = checkpoint.model_copy(update={"active_error_streak_id": streak_id})
             _upsert_script_check_checkpoint(conn, trigger_id, cp)
-            return live_streak_id is None
+            return opened_streak
 
     def update_script_check_checkpoint_and_enqueue(
         self,
@@ -1675,7 +1671,7 @@ class ReactiveTriggerStore:
             # LEGACY_COMPAT: v5 script check checkpoints have no notice streak ID column.
             # Legacy format: script_check_checkpoints without active_error_streak_id (detected by column name).
             # Last legacy release: v2026.12.83 as of this change; replaced by schema v6.
-            # Handling: add a nullable column; the next failed poll opens a streak if no ID is present.
+            # Handling: add a nullable column; a streak opens once the poller reaches its failure threshold.
             # Coverage: tests/test_script_check_store_and_poller.py::test_sqlite_migration_to_v6_preserves_existing_data
             if "active_error_streak_id" not in columns:
                 conn.execute("ALTER TABLE script_check_checkpoints ADD COLUMN active_error_streak_id TEXT")

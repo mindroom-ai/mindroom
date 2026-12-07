@@ -25,6 +25,7 @@ from mindroom.providers.extra_kwargs import sdk_request_body, settings_params
 from mindroom.providers.openai.adapter_common import (
     SDKClients,
     dynamic_routing_headers,
+    is_openrouter_endpoint,
     native_tool_kind,
     reject_native_tools,
     request_settings,
@@ -265,6 +266,7 @@ class ChatAdapter:
             wire=self.wire,
             provider=self.identity.provider,
             fallback_model=request.fallback_model,
+            plain_text=request.overrides.plain_text,
         )
 
     def _request_kwargs(self, request: ModelRequest, *, for_dispatch: bool = False) -> dict[str, Any]:
@@ -284,7 +286,12 @@ class ChatAdapter:
         kwargs, injected = apply_request_headers(
             await asyncio.to_thread(self._request_kwargs, request, for_dispatch=True),
         )
-        native = native_tool_kind(kwargs, self.identity.id, chat_completions=True)
+        native = native_tool_kind(
+            kwargs,
+            self.identity.id,
+            chat_completions=True,
+            openrouter=is_openrouter_endpoint(self.wire.route, self.wire.endpoint),
+        )
         reject_native_tools(request.tool_choice, native, provider=self.identity.provider)
         timer.decode_unreliable = native is not None
         dynamic = dynamic_routing_headers(kwargs, injected, tracked=self.settings.routing_headers()) if injected else {}

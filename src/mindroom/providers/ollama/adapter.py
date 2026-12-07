@@ -228,7 +228,9 @@ class OllamaProvider:
         if disables_tools(request.tool_choice):
             # Ollama has no tool_choice, so a request that allows no tool use carries no tools at all.
             kwargs.pop("tools", None)
-        if request.output_schema is not None and "format" not in kwargs:
+        if request.overrides.plain_text:
+            kwargs.pop("format", None)
+        elif request.output_schema is not None and "format" not in kwargs:
             kwargs["format"] = request.output_schema.model_json_schema()
         return kwargs
 

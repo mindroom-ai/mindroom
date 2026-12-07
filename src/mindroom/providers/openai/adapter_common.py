@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 from mindroom.llm.errors import ToolFreeRequestUnsupported
 from mindroom.model_defaults import OPENAI_BASE_URL_DEFAULT
@@ -23,6 +24,7 @@ if TYPE_CHECKING:
 __all__ = [
     "SDKClients",
     "dynamic_routing_headers",
+    "is_openrouter_endpoint",
     "native_tool_kind",
     "reject_native_tools",
     "request_settings",
@@ -35,7 +37,18 @@ __all__ = [
 _GROQ_COMPOUND_MODELS = frozenset({"groq/compound", "groq/compound-mini", "compound-beta", "compound-beta-mini"})
 
 
-def native_tool_kind(params: Mapping[str, Any], model_id: str, *, chat_completions: bool = False) -> str | None:
+def is_openrouter_endpoint(route: str, endpoint: str | None) -> bool:
+    """Recognize either the named route or an OpenRouter host behind an OpenAI-compatible route."""
+    return route == "openrouter" or (urlsplit(endpoint or "").hostname or "").rstrip(".") == "openrouter.ai"
+
+
+def native_tool_kind(
+    params: Mapping[str, Any],
+    model_id: str,
+    *,
+    chat_completions: bool = False,
+    openrouter: bool = False,
+) -> str | None:
     """Name hosted tools a Chat or OpenRouter Responses request can run regardless of ``tool_choice``."""
     extra_body = params.get("extra_body")
     sources = [params, extra_body] if isinstance(extra_body, Mapping) else [params]
@@ -53,6 +66,14 @@ def native_tool_kind(params: Mapping[str, Any], model_id: str, *, chat_completio
         )
     ):
         return "Chat Completions search" if chat_completions else "OpenRouter search"
+    if openrouter:
+        if any(source.get("preset") for source in sources) or any(
+            "@preset/" in model.casefold() for model in model_ids
+        ):
+            return "OpenRouter presets"
+        # Disabling the web plugin doesn't disable search performed by the Sonar model itself.
+        if any(model.casefold().startswith("perplexity/sonar") for model in model_ids):
+            return "OpenRouter Sonar search"
     plugins = (
         extra_body.get("plugins", params.get("plugins")) if isinstance(extra_body, Mapping) else params.get("plugins")
     )
