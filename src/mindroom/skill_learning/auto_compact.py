@@ -156,14 +156,20 @@ def _prepare_auto_compaction(
                 if compact.within_learner_caps(before, skill_fd, tree):
                     continue
                 try:
-                    opaque, opaque_bytes = compact.preflight_skill(skill_fd, tree)
+                    opaque, opaque_bytes, text_sizes = compact.preflight_skill(skill_fd, tree, before.markdown_chars)
                 except SkillEditError as exc:
                     logger.info("Skipping automatic skill compaction", directory=directory, error=str(exc))
                     continue
                 if standing is None:
                     standing = compact.standing_context(config, skills_root.parent, agent_name, budget)
                 available = budget - len(standing)
-                evidence, truncated = compact.prepare_skill_evidence(skill_fd, tree, opaque, opaque_bytes, available)
+                evidence, truncated = compact.prepare_skill_evidence(
+                    skill_fd,
+                    text_sizes,
+                    opaque,
+                    opaque_bytes,
+                    available,
+                )
                 if truncated:
                     logger.info(
                         "Automatic skill compaction evidence would be truncated",

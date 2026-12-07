@@ -150,7 +150,7 @@ class CompactionResult:
 
 def prepare_skill_evidence(
     skill_fd: int,
-    tree: SkillTree,
+    text_sizes: dict[str, int],
     opaque: frozenset[str],
     asset_bytes: int,
     budget: int,
@@ -167,18 +167,16 @@ def prepare_skill_evidence(
     omitted = "\n[Remaining skill files omitted: prompt budget exhausted.]"
     note = "\n[File truncated: evidence limit.]"
     budget -= len(omitted) + sum(map(len, sections))
-    paths = [SKILL_FILENAME, *sorted(tree.active_files.keys() - opaque - {SKILL_FILENAME})]
-    # Byte sizes are an upper bound on characters, so small files can yield their unused share without a second read.
-    sizes = [tree.active_files[path].st_size for path in paths]
-    remaining_sizes = sum(sizes)
+    paths = [SKILL_FILENAME, *sorted(text_sizes.keys() - {SKILL_FILENAME})]
+    remaining_sizes = sum(text_sizes.values())
     truncated = False
-    for index, (path, size) in enumerate(zip(paths, sizes, strict=True)):
+    for index, path in enumerate(paths):
         header = f"\n\nFile: {redact_sensitive_text(path, max_length=300)!r}\n"
         available = budget - len(header) - len(note)
         if available <= 0:
             sections.append(omitted)
             return "".join(sections), True
-        remaining_sizes -= size
+        remaining_sizes -= text_sizes[path]
         # Favor SKILL.md when space is tight, but give small files only as much as they need.
         count = len(paths) - index
         share = available // (2 if index == 0 and count > 1 else count)
@@ -205,6 +203,19 @@ def _file_excerpt(skill_fd: int, path: str, limit: int) -> tuple[str, bool]:
     return body[:limit], cut or incomplete or len(body) > limit
 
 
+def _normalized_support_path(path: str) -> str:
+    try:
+        normalized = normalize_skill_path(path)
+    except ValueError as exc:
+        msg = f"Invalid replacement support path: {exc}"
+        raise SkillEditError(msg) from exc
+    component_bytes = max(len(part.encode()) for part in normalized.split("/"))
+    if component_bytes > 255:
+        msg = f"A replacement path component is {component_bytes} UTF-8 bytes; the limit is 255 UTF-8 bytes: {normalized!r}."
+        raise SkillEditError(msg)
+    return normalized
+
+
 def _validated_files(plan: CompactedSkill, name: str, tree: SkillTree, opaque: frozenset[str]) -> dict[str, bytes]:
     _check_support_count(len(opaque) + len(plan.support_files))
     if len(plan.skill_md) > MAX_LEARNED_SKILL_MD_CHARS:
@@ -214,11 +225,7 @@ def _validated_files(plan: CompactedSkill, name: str, tree: SkillTree, opaque: f
     files = {SKILL_FILENAME: plan.skill_md.encode()}
     occupied = {SKILL_FILENAME.casefold()}
     for item in plan.support_files:
-        path = normalize_skill_path(item.path)
-        component_bytes = max(len(part.encode()) for part in path.split("/"))
-        if component_bytes > 255:
-            msg = f"A replacement path component is {component_bytes} UTF-8 bytes; the limit is 255 UTF-8 bytes: {path!r}."
-            raise SkillEditError(msg)
+        path = _normalized_support_path(item.path)
         if path.casefold() in occupied:
             msg = f"Duplicate or reserved support file path: {path!r}."
             raise SkillEditError(msg)
@@ -409,13 +416,14 @@ def _revision(tree: SkillTree) -> dict[str, tuple[int, ...]]:
     return {path: (s.st_dev, s.st_ino, s.st_ctime_ns, s.st_mtime_ns, s.st_size) for path, s in tree.entries.items()}
 
 
-def preflight_skill(skill_fd: int, tree: SkillTree) -> tuple[frozenset[str], int]:
-    """Classify opaque assets and refuse a replacement when those alone exceed the caps."""
-    opaque = tree.opaque_files(skill_fd)
+def preflight_skill(skill_fd: int, tree: SkillTree, markdown_chars: int) -> tuple[frozenset[str], int, dict[str, int]]:
+    """Size text for evidence allocation and refuse a replacement when opaque assets alone exceed the caps."""
+    text_sizes = {SKILL_FILENAME: markdown_chars, **tree.text_support_sizes(skill_fd)}
+    opaque = frozenset(tree.active_files.keys() - text_sizes.keys())
     _check_support_count(len(opaque))
     opaque_bytes = sum(tree.active_files[path].st_size for path in opaque)
     _check_total_bytes(opaque_bytes)
-    return opaque, opaque_bytes
+    return opaque, opaque_bytes, text_sizes
 
 
 def _check_support_count(support_files: int) -> None:
@@ -600,11 +608,11 @@ async def compact_skills(
         if not force and within_learner_caps(before, skill_fd, tree):
             result.summary = "Within learner caps (use --force to compact)."
             return
-        opaque, opaque_bytes = preflight_skill(skill_fd, tree)
+        opaque, opaque_bytes, text_sizes = preflight_skill(skill_fd, tree, before.markdown_chars)
         if standing is None:
             standing = standing_context(config, workspace, agent_name, budget)
         available = budget - len(standing)
-        evidence, result.truncated = prepare_skill_evidence(skill_fd, tree, opaque, opaque_bytes, available)
+        evidence, result.truncated = prepare_skill_evidence(skill_fd, text_sizes, opaque, opaque_bytes, available)
         if apply and result.truncated and not force:
             msg = (
                 "The skill exceeded the model's compaction evidence budget and was truncated. "

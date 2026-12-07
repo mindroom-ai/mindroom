@@ -225,6 +225,32 @@ async def test_large_context_reads_long_skill_and_support_files(
     assert (skill / "SKILL.md").read_text() == replacement.skill_md
 
 
+@pytest.mark.asyncio
+async def test_auto_compaction_fits_multilingual_evidence_by_character_count(
+    used_library: _Library,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Later multibyte references must not crowd out earlier files when all decoded text fits."""
+    used_library.config.models["default"].context_window = 72_500
+    markdown = _markdown(body="Legacy instructions.\n" * 1_800)
+    skill = _skill(used_library.root, markdown=markdown)
+    _use(used_library.root, **{"deploy-checks": 0})
+    first = "Supporting evidence.\n" * 2_850 + "Last rule in the first reference.\n"
+    second = "手順を確認する。\n" * 3_500
+    (skill / "first.md").write_text(first, encoding="utf-8")
+    (skill / "second.md").write_text(second, encoding="utf-8")
+    model = _install(monkeypatch)
+
+    result = await _auto(used_library)
+
+    assert result.status == "applied", result.error
+    [request] = model.requests
+    prompt = request.messages[-1].get_content_string()
+    assert markdown in prompt
+    assert first in prompt
+    assert second in prompt
+
+
 @pytest.mark.parametrize(
     ("window", "budget"),
     [(None, 64_000), (1_000, 8_000), (200_000, 400_000), (300_000, 600_000), (1_000_000, 800_000)],
@@ -759,7 +785,10 @@ async def _auto(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("first", ["stub", "overshoot", "credential", "unsafe-draft", "too-large-draft"])
+@pytest.mark.parametrize(
+    "first",
+    ["stub", "overshoot", "credential", "unsafe-draft", "too-large-draft", "invalid-path"],
+)
 async def test_cli_repairs_a_validation_refusal(
     library: _Library,
     monkeypatch: pytest.MonkeyPatch,
@@ -773,11 +802,13 @@ async def test_cli_repairs_a_validation_refusal(
         draft.skill_md = "# Deploy checks"
     elif first == "credential":
         draft.support_files = [CompactedSupportFile(path="details.txt", content=credential)]
+    elif first == "invalid-path":
+        draft.support_files = [CompactedSupportFile(path="/references/runbook.md", content="Keep this rule.")]
     else:
         draft.skill_md += "Instructions.\n" * (7_000 if first == "too-large-draft" else 1_000)
         if first == "unsafe-draft":  # The size error arrives before validation checks the summary or contents.
             draft.summary = credential
-    valid = _plan()
+    valid = _plan(support_files={"references/runbook.md": "Keep this rule."} if first == "invalid-path" else None)
     model = ScriptedModel([answer(plan.model_dump_json(), chunk=4096) for plan in (draft, valid)])
     install_model_providers(monkeypatch, {"default": model})
 
@@ -785,13 +816,19 @@ async def test_cli_repairs_a_validation_refusal(
 
     assert result.status == "applied", result.error
     assert (skill / "SKILL.md").read_text() == valid.skill_md
+    if first == "invalid-path":
+        assert (skill / "references/runbook.md").read_text() == "Keep this rule."
     initial, repair = [request.messages[-1].get_content_string() for request in model.requests]
     assert repair.startswith(initial + "\n\nRepair")
     feedback = repair[len(initial) :]
     assert f"{len(draft.skill_md)} SKILL.md characters" in feedback
-    assert (draft.model_dump_json() in feedback) is (first == "overshoot")
+    assert (draft.model_dump_json() in feedback) is (first in {"overshoot", "invalid-path"})
     assert credential not in feedback
-    expected = {"stub": "frontmatter", "credential": "literal credential"}.get(first, "character cap is 12000")
+    expected = {
+        "stub": "frontmatter",
+        "credential": "literal credential",
+        "invalid-path": "relative to the skill",
+    }.get(first, "character cap is 12000")
     assert expected in feedback
 
 

@@ -747,7 +747,9 @@ def test_chunked_redaction_preserves_bounded_documents_without_changing_the_sing
         ('mysql -p"first\n', 'synthetic-secret" app\n', False),
         ("curl -u admin:first\\\n", "synthetic-secret\n", False),
         ("password= \\\n", "synthetic-secret\n", False),
+        ("password=first\\\n", "synthetic-secret\n", False),
         ('password="first\\\n', 'synthetic-secret"\n', True),
+        ('password="first\n', 'synthetic-secret"\n', False),
         ("password:\n", "\n  synthetic-secret\n", False),
         ("Authorization: Bearer\n", "\nsynthetic-secret\n", True),
         ("invalid API key provided:\n", "synthetic-secret\n", True),
@@ -764,8 +766,43 @@ def test_chunked_redaction_keeps_boundary_secrets_out_of_evidence(trigger: str, 
     assert ("Last rule." in redacted) is after
     if after:
         assert not incomplete
-    if trigger.startswith("mysql") and not after:
+    if trigger.startswith(("mysql", "password=")) and not after:
         assert incomplete
+
+
+@pytest.mark.parametrize(
+    ("label", "phrase"),
+    [
+        ("Authorization", "Bearer "),
+        ("Authorization header", "Bearer token "),
+        ("Authorization\nheader:", "Bearer "),
+        ("invalid", "API key "),
+        ("incorrect", "API key "),
+    ],
+)
+def test_chunked_redaction_keeps_qualifiers_with_credential_phrases(label: str, phrase: str) -> None:
+    """A blank line must not turn a labeled credential into a bare phrase that looks like prose."""
+    tail = f"{label}\n\n{phrase}synthetic-secret\nLast rule.\n"
+    prefix = "Safe.\n".ljust(REDACTION_MAX_TEXT_INPUT_CHARS - len(label) - 3) + "\n"
+    expected = tail.replace("synthetic-secret", REDACTED)
+    assert redact_sensitive_text(tail) == expected
+    assert redact_sensitive_text_chunks(prefix + tail) == (prefix + expected, False)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "Don't use curl -u with local accounts.",
+        "Don't paste password=example, use a placeholder.",
+        "Use password=example, and don't paste it.",
+        "mysql -p'example\\' app # don't use in production",
+    ],
+)
+def test_chunked_redaction_keeps_prose_apostrophes_outside_credential_values(line: str) -> None:
+    """A contraction outside a credential value is not an unclosed quote."""
+    prefix = f"Safe.\n\n{line}\n\n"
+    tail = "Keep this local rule.\n" * 4_000
+    assert redact_sensitive_text_chunks(prefix + tail) == (redact_sensitive_text(prefix) + tail, False)
 
 
 def test_chunked_redaction_does_not_resume_after_a_mask_to_chunk_end() -> None:
