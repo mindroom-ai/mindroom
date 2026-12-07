@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -117,6 +118,7 @@ def test_connections_are_reused_per_thread_and_closed_by_the_store(open_store: O
             assert connection.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
             assert connection.execute("PRAGMA synchronous").fetchone()[0] == 2  # FULL
             assert connection.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+            assert connection.execute("PRAGMA cache_size").fetchone()[0] == -2_000  # SQLite default
             return connection
 
     main = take_connection()
@@ -130,6 +132,86 @@ def test_connections_are_reused_per_thread_and_closed_by_the_store(open_store: O
     for connection in (main, other):
         with pytest.raises(sqlite3.ProgrammingError, match="closed"):
             connection.execute("SELECT 1")
+
+
+def test_get_run_reuses_a_decoded_run_without_sharing_mutable_payloads(open_store: OpenStore, tmp_path: Path) -> None:
+    """An unchanged run is selected once, and its cached JSON cannot be mutated by readers."""
+    store = open_store(tmp_path / "w.sqlite3")
+    store.reserve_run(_run(args={"items": ["original"]}))
+    queries: list[str] = []
+    with store.read_connection() as connection:
+        connection.set_trace_callback(queries.append)
+        try:
+            args = store.get_run(_RUN_A).args
+            assert isinstance(args, dict)
+            args["items"].append("edited")
+            assert store.get_run(_RUN_A).args == {"items": ["original"]}
+        finally:
+            connection.set_trace_callback(None)
+    assert sum("SELECT * FROM workflow_runs" in query for query in queries) == 1
+
+
+def test_get_run_copies_deeply_nested_json(open_store: OpenStore, tmp_path: Path) -> None:
+    """A cacheable payload can nest more deeply than Python's recursion limit."""
+    store = open_store(tmp_path / "w.sqlite3")
+    store.reserve_run(_run())
+    depth = sys.getrecursionlimit() // 2 + 1
+    payload = '[{"child":' * depth + "1" + "}]" * depth
+    # Insert text directly to exercise the read path without the Python encoder's recursion limit.
+    with store.write_transaction() as connection:
+        connection.execute("UPDATE workflow_runs SET args_json = ? WHERE run_id = ?", (payload, _RUN_A))
+
+    first = store.get_run(_RUN_A).args
+    second = store.get_run(_RUN_A).args
+    for _ in range(depth):
+        assert isinstance(first, list)
+        assert isinstance(second, list)
+        assert first is not second
+        (first,), (second,) = first, second
+        assert isinstance(first, dict)
+        assert isinstance(second, dict)
+        assert first is not second
+        first, second = first["child"], second["child"]
+    assert first == second == 1
+
+
+def test_get_run_does_not_cache_large_reports(open_store: OpenStore, tmp_path: Path) -> None:
+    """Sequential reads of large saved reports do not accumulate decoded results in the cache."""
+    store = open_store(tmp_path / "w.sqlite3")
+    report = {"items": [{"count": 1}] * 16_384}
+    for run_id in (_RUN_A, _RUN_B):
+        run, _ = store.reserve_run(_run(run_id))
+        store.update_run(run_id, run.epoch, result=report, state=WorkflowRunState.COMPLETED)
+
+    queries: list[str] = []
+    with store.read_connection() as connection:
+        connection.set_trace_callback(queries.append)
+        try:
+            for run_id in (_RUN_A, _RUN_B, _RUN_A, _RUN_B):
+                assert store.get_run(run_id).result == report
+        finally:
+            connection.set_trace_callback(None)
+    assert sum("SELECT * FROM workflow_runs" in query for query in queries) == 4
+
+
+def test_get_run_observes_commits_and_respects_open_transactions(open_store: OpenStore, tmp_path: Path) -> None:
+    """A cached row never hides a write or leaks rolled-back state."""
+    store = open_store(tmp_path / "w.sqlite3")
+    other = open_store(store.database_path)
+    run, _ = store.reserve_run(_run())
+    assert store.get_run(_RUN_A) == run
+    committed = store.update_run(_RUN_A, run.epoch, title="local")
+    assert store.get_run(_RUN_A) == committed
+    committed = other.update_run(_RUN_A, committed.epoch, title="other connection")
+    assert store.get_run(_RUN_A) == committed
+    with store.write_transaction() as connection:
+        connection.execute("UPDATE workflow_runs SET title = 'uncommitted'")
+        assert store.get_run(_RUN_A).title == "uncommitted"
+        connection.rollback()
+    assert store.get_run(_RUN_A) == committed
+    store.close()
+    with pytest.raises(WorkflowRunStoreError, match="closed"):
+        store.get_run(_RUN_A)
 
 
 def test_workflow_hot_path_indexes_are_available(open_store: OpenStore, tmp_path: Path) -> None:
