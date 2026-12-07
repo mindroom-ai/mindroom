@@ -562,7 +562,7 @@ async def _put_thread_tag_state(
         return
 
     msg = f"{error_prefix} for {thread_root_id} tag {tag!r} in {room_id}: {response}"
-    if state_failure(response) is StateFailure.REFUSED:
+    if isinstance(response, nio.RoomPutStateError) and state_failure(response) is StateFailure.REFUSED:
         raise ThreadTagsPermissionError(msg)
     raise ThreadTagsError(msg)
 

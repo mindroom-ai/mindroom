@@ -29,7 +29,6 @@ from mindroom.dispatch_source import (
     source_kind_from_content,
 )
 from mindroom.entity_resolution import MissingManagedEntityAccountError, current_entity_id, entity_identity_registry
-from mindroom.external_triggers import executor as trigger_executor
 from mindroom.external_triggers.executor import (
     ExternalTriggerReopenPermissionError,
     _build_external_trigger_text,
@@ -43,7 +42,7 @@ from mindroom.matrix.identity import managed_account_key
 from mindroom.matrix.provenance import stamped
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.matrix.state import MatrixState
-from mindroom.thread_tags import ThreadTagsError, ThreadTagsPermissionError
+from mindroom.thread_tags import ThreadTagsError, ThreadTagsPermissionError, reopen_thread_if_resolved
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, turn_restrictions_from_trusted_content
 from tests.conftest import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 from tests.matrix_state_helpers import save_matrix_state
@@ -519,7 +518,6 @@ async def test_execute_external_trigger_reopen_on_fire_ordering_skips_and_resili
             continue_thread_event_id=continue_thread,
         )
 
-    real_reopen = trigger_executor.reopen_thread_if_resolved
     monkeypatch.setattr("mindroom.external_triggers.executor.reopen_thread_if_resolved", fake_reopen)
     monkeypatch.setattr("mindroom.external_triggers.executor.send_matrix_message", fake_send)
 
@@ -546,7 +544,7 @@ async def test_execute_external_trigger_reopen_on_fire_ordering_skips_and_resili
     assert events_order == ["send"]
     assert any(entry.get("log_level") == "warning" and entry.get("thread_id") == "$thread-root" for entry in logs)
 
-    monkeypatch.setattr("mindroom.external_triggers.executor.reopen_thread_if_resolved", real_reopen)
+    monkeypatch.setattr("mindroom.external_triggers.executor.reopen_thread_if_resolved", reopen_thread_if_resolved)
     client.user_id = "@mindroom_research:localhost"
     refuse_resolved_tag_write(client, "!fixed:localhost", "$thread-root", requester="@owner:localhost")
     with pytest.raises(ExternalTriggerReopenPermissionError, match="insufficient permissions") as raised:

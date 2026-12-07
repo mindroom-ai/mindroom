@@ -240,17 +240,7 @@ class GeminiProvider:
         # The client, which ``client_params`` can switch to Vertex AI, names the route; Vertex AI has no Files API.
         upload = None if client.vertexai else partial(uploaded_file_uri, client, provider=provider)
         try:
-            _, injected = apply_request_headers({})
-            routing = (
-                cache_route_stamp(
-                    self.cache_route_key,
-                    self._cache_route_key(injected),
-                    warm_only=request.overrides.warm_cache_only,
-                )
-                if injected
-                else None
-            )
-            config = self._request_config(request, system_text(request.messages) or None, injected)
+            config = self._request_config(request, system_text(request.messages) or None)
             contents = await format_contents(
                 request.messages,
                 MediaRoute(provider, upload),
@@ -258,6 +248,16 @@ class GeminiProvider:
                 server_tool_parts=self._sends_server_tool_parts(request),
                 fallback_model=request.fallback_model,
             )
+            # Dispatch hooks run only after the request's media is ready.
+            _, injected = apply_request_headers({})
+            routing = None
+            if injected:
+                _apply_generation_headers(config, injected)
+                routing = cache_route_stamp(
+                    self.cache_route_key,
+                    self._cache_route_key(injected),
+                    warm_only=request.overrides.warm_cache_only,
+                )
             # The request dicts use google-genai's field names; the SDK validates them into its types.
             call = {"model": self.identity.id, "contents": cast("Any", contents), "config": cast("Any", config or None)}
             await request.on_send(_sent_body(call))
@@ -302,10 +302,9 @@ class GeminiProvider:
         self,
         request: ModelRequest,
         system_instruction: str | list[Any] | None,
-        injected: Mapping[str, str] | None = None,
     ) -> dict[str, Any] | GenerateContentConfig:
         """Return the generation config, suppressing tools and rejecting opaque settings when tools are disabled."""
-        config = self._generation_config(request, system_instruction, injected)
+        config = self._generation_config(request, system_instruction)
         if disables_tools(request.tool_choice):
             if self.settings.effective_http_extra_body():
                 msg = "Cannot disable tools with Gemini body overrides. Configure a tool-free model or fallback."
@@ -322,7 +321,6 @@ class GeminiProvider:
         self,
         request: ModelRequest,
         system_instruction: str | list[Any] | None,
-        injected: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
         """Return the authored and generated generation config of one request, its tools as it sends them."""
         settings = self.settings
@@ -345,9 +343,6 @@ class GeminiProvider:
             **settings.resolved_generation_config(),
             **{key: value for key, value in dedicated.items() if value is not None},
         }
-        if injected:
-            http_options = config["http_options"]
-            http_options["headers"] = merge_gemini_headers(http_options.get("headers"), injected)
         if system_instruction is not None:
             config["system_instruction"] = system_instruction
         if request.output_schema is not None:
@@ -458,6 +453,15 @@ def _cache_body_overrides(extra_body: Mapping[str, Any]) -> dict[str, Any]:
         else:
             body.pop("generationConfig")
     return body
+
+
+def _apply_generation_headers(config: dict[str, Any] | GenerateContentConfig, injected: Mapping[str, str]) -> None:
+    """Overlay dispatch headers on the request-local HTTP options, typed for a tool-free request."""
+    if isinstance(config, dict):
+        options = config["http_options"]
+        options["headers"] = merge_gemini_headers(options.get("headers"), injected)
+    elif (http_options := config.http_options) is not None:
+        http_options.headers = merge_gemini_headers(http_options.headers, injected)
 
 
 def _sent_body(call: Mapping[str, Any]) -> dict[str, Any]:
