@@ -138,6 +138,7 @@ from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer,
 from tests.history_helpers import seed_pending_idle_compaction
 from tests.journal_membership_helpers import admit_room_membership
 from tests.judgment_helpers import install_judgment_post
+from tests.matrix_state_helpers import room_state_from_room
 from tests.response_attempt_helpers import install_direct_response_admission
 from tests.response_runner_helpers import (
     attempt_in_place,
@@ -578,13 +579,7 @@ class TestAgentBot(AgentBotTestBase):
         )
         bot.client.room_get_state = AsyncMock(
             side_effect=lambda room_id: (
-                nio.RoomGetStateResponse(
-                    room_id=room_id,
-                    events=[
-                        {"type": "m.room.member", "state_key": user_id, "content": {"membership": "join"}}
-                        for user_id in bot.client.rooms[room_id].users
-                    ],
-                )
+                room_state_from_room(bot.client.rooms[room_id])
                 if room_id in bot.client.rooms
                 else nio.RoomGetStateError("forbidden")
             ),

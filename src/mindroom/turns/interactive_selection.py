@@ -18,7 +18,6 @@ from mindroom.dispatch_handoff import PreparedIngress
 from mindroom.dispatch_source import INTERACTIVE_SELECTION_SOURCE_KIND, MESSAGE_SOURCE_KIND
 from mindroom.error_handling import log_reply_error
 from mindroom.hooks.context import MessageEnvelope
-from mindroom.inbound_turn_normalizer import DispatchPayloadWithAttachmentsRequest
 from mindroom.matrix.member_display_names import room_member_display_names
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.reply_presentation import PROGRESS_PLACEHOLDER
@@ -40,7 +39,6 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.conversation_resolver import ConversationResolver
     from mindroom.delivery_gateway import DeliveryGateway
-    from mindroom.inbound_turn_normalizer import InboundTurnNormalizer
     from mindroom.ingress_validation import IngressValidator
     from mindroom.interactive_models import InteractiveSelection
     from mindroom.message_target import MessageTarget
@@ -79,7 +77,6 @@ class InteractiveSelectionsDeps:
     runtime_paths: RuntimePaths
     agent_name: str
     resolver: ConversationResolver
-    normalizer: InboundTurnNormalizer
     ingress: IngressValidator
     response_runner: ResponseRunner
     delivery_gateway: DeliveryGateway
@@ -105,14 +102,13 @@ class InteractiveSelections:
         facts: IngressFacts,
         source_event_id: str,
         selected_value: str,
-        attachment_ids: tuple[str, ...] = (),
     ) -> MessageEnvelope:
         """Build the canonical response envelope for one interactive selection."""
         return MessageEnvelope(
             source_event_id=source_event_id,
             target=target,
             body=f"The user selected: {selected_value}",
-            attachment_ids=attachment_ids,
+            attachment_ids=(),
             mentioned_agents=(),
             agent_name=self.deps.agent_name,
             origin=replace(facts, source_kind=_SELECTION_RESPONSE_SOURCE_KIND).origin,
@@ -323,16 +319,6 @@ class InteractiveSelections:
         """Execute one authorized selection while replacement admission remains reserved."""
         if await self._interactive_selection_is_durably_terminal(room.room_id, source_event_id):
             return False
-        thread_history = (
-            await self.deps.resolver.fetch_thread_history(
-                room.room_id,
-                selection.thread_id,
-                requester_id=facts.run_requester_id,
-                target_room=room,
-            )
-            if selection.thread_id
-            else []
-        )
         selection_handled_turn = self._selection_turn_record(
             selection,
             facts=facts,
@@ -377,18 +363,35 @@ class InteractiveSelections:
                     source_event_id=source_event_id,
                 )
                 raise self._interactive_selection_retry_error(source_event_id)
-            # A reaction or numeric answer identifies the selection but does not
-            # carry the question's attachment context, so rebuild it from the
-            # conversation that asked the question.
+            pending_event_ids = tuple(dict.fromkeys((source_event_id, *selection_handled_turn.source_event_ids)))
             try:
-                selection_payload = await self.deps.normalizer.build_dispatch_payload_with_attachments(
-                    DispatchPayloadWithAttachmentsRequest(
-                        room_id=room.room_id,
-                        prompt=interactive.build_selection_prompt(selection),
-                        current_attachment_ids=[],
-                        thread_id=selection.thread_id,
-                        media_thread_id=response_target.resolved_thread_id,
-                        thread_history=thread_history,
+                # The selection has no inbound attachments. Its reply builds those from the final thread history.
+                request = ResponseRequest(
+                    prompt=interactive.build_selection_prompt(selection),
+                    thread_history=(),
+                    requires_model_history_refresh=response_target.resolved_thread_id is not None,
+                    prepare_selection_payload=True,
+                    sources=ResponseSources(
+                        pending_event_ids=pending_event_ids,
+                        logical_source_event_ids=selection_handled_turn.source_event_ids,
+                        discovery_event_ids=selection_handled_turn.discovery_event_ids,
+                    ),
+                    history_boundary_event_id=source_event_id,
+                    member_display_names=room_member_display_names(room),
+                    existing_event_id=ack_event_id,
+                    interactive_span_id=interactive_span_id,
+                    user_id=facts.run_requester_id,
+                    response_envelope=self._interactive_selection_response_envelope(
+                        target=response_target,
+                        facts=facts,
+                        source_event_id=source_event_id,
+                        selected_value=selection.selected_value,
+                    ),
+                    matrix_run_metadata=self.deps.turn_store.build_run_metadata(selection_handled_turn),
+                    prepare_source_turn=lambda history: self.deps.turn_store.prepare_pending_response_source(
+                        target=response_target,
+                        source_event_ids=selection_handled_turn.source_event_ids,
+                        thread_history=history,
                     ),
                 )
             except Exception as error:
@@ -402,42 +405,7 @@ class InteractiveSelections:
                     await self._require_durable_interactive_selection(room.room_id, source_event_id)
                     return False
                 raise self._interactive_selection_retry_error(source_event_id) from error
-            selection_attachment_ids = tuple(selection_payload.attachment_ids or ())
-            selection_matrix_run_metadata = self.deps.turn_store.build_run_metadata(selection_handled_turn)
-            response_envelope = self._interactive_selection_response_envelope(
-                target=response_target,
-                facts=facts,
-                source_event_id=source_event_id,
-                selected_value=selection.selected_value,
-                attachment_ids=selection_attachment_ids,
-            )
-
-            pending_event_ids = tuple(dict.fromkeys((source_event_id, *selection_handled_turn.source_event_ids)))
-            fate = await self.deps.response_runner.generate_response(
-                ResponseRequest(
-                    prompt=selection_payload.prompt,
-                    model_prompt=selection_payload.model_prompt,
-                    thread_history=thread_history,
-                    sources=ResponseSources(
-                        pending_event_ids=pending_event_ids,
-                        logical_source_event_ids=selection_handled_turn.source_event_ids,
-                        discovery_event_ids=selection_handled_turn.discovery_event_ids,
-                    ),
-                    history_boundary_event_id=source_event_id,
-                    member_display_names=room_member_display_names(room),
-                    existing_event_id=ack_event_id,
-                    interactive_span_id=interactive_span_id,
-                    user_id=facts.run_requester_id,
-                    attachment_ids=selection_attachment_ids or None,
-                    response_envelope=response_envelope,
-                    matrix_run_metadata=selection_matrix_run_metadata,
-                    prepare_source_turn=lambda history: self.deps.turn_store.prepare_pending_response_source(
-                        target=response_target,
-                        source_event_ids=selection_handled_turn.source_event_ids,
-                        thread_history=history,
-                    ),
-                ),
-            )
+            fate = await self.deps.response_runner.generate_response(request)
             # A reply's records, a refused claim, or an approval owns the selection; any other ending leaves it here.
             if isinstance(fate, Owned):
                 return True

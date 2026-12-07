@@ -8571,6 +8571,7 @@ async def test_direct_call_uses_joined_roster_instead_of_lazy_sliding_sync_membe
     entity_ids(manager._config, manager._runtime_paths)
     history = AsyncMock(return_value=ConversationPage(messages=(), refresh_pending=(), next_cursor=None))
     reader = SimpleNamespace(read_strict=history, latest_thread_event_id=AsyncMock(return_value=None))
+    matrix.room_get_state.return_value = _state_response({"type": "m.room.create", "state_key": "", "content": {}})
     context = SimpleNamespace(
         client=matrix,
         room_id=room.room_id,

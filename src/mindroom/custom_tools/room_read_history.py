@@ -123,6 +123,11 @@ class RoomReadHistoryWindow:
     _thread_allowed: dict[str, bool] = field(default_factory=dict)
 
     @property
+    def policy_loaded(self) -> bool:
+        """Whether the authoritative history policy could be read."""
+        return self._state is not None
+
+    @property
     def is_unrestricted(self) -> bool:
         """Whether lookups made solely to verify a target's timestamp can be skipped."""
         return (
@@ -139,8 +144,8 @@ class RoomReadHistoryWindow:
         if self._state is None or not is_valid_history_timestamp(timestamp):
             return False
         visibility = self._state.visibility
-        if self._visibility_ts is not None and timestamp < self._visibility_ts:
-            visibility = "joined"  # A later relaxation must not expose earlier history.
+        if self._visibility_ts is not None and timestamp <= self._visibility_ts:
+            visibility = "joined"  # A tie does not prove the event came after a relaxation.
         if visibility in _FULL_HISTORY:
             # This also preserves reads by owners who are only invited to their shared-history contact room.
             return True

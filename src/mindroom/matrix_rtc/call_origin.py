@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from mindroom.custom_tools.attachment_helpers import room_access_allowed
+from mindroom.custom_tools.room_read_history import read_room_history_window
 from mindroom.dispatch_source import hook_source_from_content
 from mindroom.entity_resolution import current_internal_sender_ids
 from mindroom.logging_config import get_logger
@@ -185,6 +186,10 @@ async def _snapshot_origin_context(origin: CallOrigin, context: ToolRuntimeConte
     if room is None:
         _reject(origin, "agent_not_in_origin")
         return None
+    window = await read_room_history_window(context, origin.room_id)
+    if not window.policy_loaded:
+        _reject(origin, "origin_history_policy_unavailable")
+        return None
     try:
         history = await _read_origin_history(origin, context)
     except Exception as error:
@@ -195,8 +200,9 @@ async def _snapshot_origin_context(origin: CallOrigin, context: ToolRuntimeConte
         return None
 
     trusted_sender_ids = current_internal_sender_ids(context.config, context.runtime_paths)
+    visible_history = [message for message in history if await window.allows_message(message, thread_history=history)]
     messages: list[_CallBriefMessage] = []
-    for message in history:
+    for message in visible_history:
         if trusted_summary_metadata(message, trusted_sender_ids=trusted_sender_ids) is not None:
             continue
         body = body_without_tool_markers(message.body, message.content).strip()
@@ -204,11 +210,19 @@ async def _snapshot_origin_context(origin: CallOrigin, context: ToolRuntimeConte
             continue
         label = _brief_label(message, room, own_user_id=context.client.user_id, trusted_sender_ids=trusted_sender_ids)
         messages.append(_CallBriefMessage(label=label, body=body))
+    title = None
+    if (
+        origin.thread_id is not None
+        and history.is_full_history
+        and any(message.event_id == origin.thread_id for message in visible_history)
+        and await window.allows_thread(origin.thread_id, history)
+    ):
+        title = _thread_title(origin, visible_history, context=context, trusted_sender_ids=trusted_sender_ids)
     return CallOriginContext(
         origin=origin,
         caller_id=context.requester_id,
         room_name=" ".join(room.display_name.split()),
-        thread_title=_thread_title(origin, history, context=context, trusted_sender_ids=trusted_sender_ids),
+        thread_title=title,
         messages=tuple(messages),
     )
 

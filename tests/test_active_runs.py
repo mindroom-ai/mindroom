@@ -1183,7 +1183,7 @@ async def test_interactive_selection_active_run_coverage_skip_and_bot_wiring(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """InteractiveSelections tracks ack + payload + nested response with one lease and matches bot wiring."""
+    """InteractiveSelections tracks ack and nested response with one lease and matches bot wiring."""
     client = _FakeClient()
     publisher = ActiveRunPublisher(get_client=lambda: client, user_id="@bot:localhost")
     room = nio.MatrixRoom("!room:localhost", "@bot:localhost")
@@ -1197,10 +1197,6 @@ async def test_interactive_selection_active_run_coverage_skip_and_bot_wiring(
         assert _threads_of(client.puts[-1]) == ["$root"]
         ack_lease.append(_CURRENT_LEASE.get())
         return "$ack-1", "span-1"
-
-    async def build_payload(_req: object) -> object:
-        assert _CURRENT_LEASE.get() is ack_lease[0]
-        return SimpleNamespace(prompt="selected a", model_prompt=None, attachment_ids=())
 
     async def generate_response(req: ResponseRequest) -> Owned:
         async with (
@@ -1221,12 +1217,6 @@ async def test_interactive_selection_active_run_coverage_skip_and_bot_wiring(
                 runtime_paths=test_runtime_paths(tmp_path),
                 agent_name="general",
                 resolver=cast("Any", SimpleNamespace(fetch_thread_history=AsyncMock(return_value=[]))),
-                normalizer=cast(
-                    "Any",
-                    SimpleNamespace(
-                        build_dispatch_payload_with_attachments=AsyncMock(side_effect=kw.get("payload", build_payload)),
-                    ),
-                ),
                 ingress=cast("Any", SimpleNamespace()),
                 response_runner=cast(
                     "Any",
@@ -1289,19 +1279,16 @@ async def test_interactive_selection_active_run_coverage_skip_and_bot_wiring(
     assert _threads_of(client.puts[-1]) == []
 
     before_skip = len(client.puts)
-    skip_payload = AsyncMock(return_value=SimpleNamespace(prompt="a", model_prompt=None, attachment_ids=()))
     skip_gen = AsyncMock(return_value=Owned())
     for sel in (
         build_selections(
             can_publish=lambda _r: False,
             ack=AsyncMock(return_value=("$ack", "sp")),
-            payload=skip_payload,
             generate=skip_gen,
         ),
         build_selections(
             active_runs=None,
             ack=AsyncMock(return_value=("$ack", "sp")),
-            payload=skip_payload,
             generate=skip_gen,
         ),
         build_selections(terminal=True),

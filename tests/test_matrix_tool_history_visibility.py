@@ -215,6 +215,24 @@ async def test_public_history_does_not_walk_members_until_a_pre_change_event(vis
             ctx.client.room_get_event.assert_awaited_once_with(ctx.room_id, "$join-30")
 
 
+@pytest.mark.parametrize("visibility", ["shared", "world_readable"])
+async def test_get_event_at_relaxation_timestamp_requires_joined_history(visibility: str) -> None:
+    """Equal timestamps cannot establish that a point read came after a policy change."""
+    ctx = _make_context()
+    ctx.client.room_get_state.return_value = nio.RoomGetStateResponse(
+        [_visibility(visibility, ts=20), _member(_USER, 30)],
+        ctx.room_id,
+    )
+    api = MatrixApiTools()
+    with tool_runtime_context(ctx):
+        for timestamp, expected in [(20, False), (21, True)]:
+            ctx.client.room_get_event.return_value = nio.RoomGetEventResponse.from_dict(
+                _raw_event(event_id=f"$at-{timestamp}", origin_server_ts=timestamp),
+            )
+            result = json.loads(await api.matrix_api_read("get_event", event_id=f"$at-{timestamp}"))
+            assert result["found"] is expected
+
+
 async def test_alias_and_unattended_tool_reads_use_different_audiences() -> None:
     """Aliases can prove access individually, while an automation reads only the audience intersection."""
     ctx = _make_context(aliases={_USER: [_BRIDGE]})

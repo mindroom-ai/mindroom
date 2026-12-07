@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import nio
 import pytest
 
+from mindroom.attachments.storage import register_local_attachment
 from mindroom.coalescing.batch import (
     CoalescingKey,
     PendingEvent,
@@ -23,6 +24,7 @@ from mindroom.config.agent import AgentConfig, AgentPrivateConfig, RoomConfig, T
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.constants import (
+    ATTACHMENT_IDS_KEY,
     FORK_CONTENT_KEY,
     ORIGINAL_SENDER_KEY,
     ROUTER_AGENT_NAME,
@@ -32,7 +34,7 @@ from mindroom.constants import (
     VOICE_PREFIX,
     RuntimePaths,
 )
-from mindroom.conversation_resolver import MessageContext
+from mindroom.conversation_resolver import ConversationResolver, MessageContext
 from mindroom.delivery_gateway import (
     SendTextRequest,
 )
@@ -47,7 +49,8 @@ from mindroom.dispatch_source import (
 from mindroom.event_journal.models import ConversationPage
 from mindroom.final_delivery import Completed, FinalDeliveryOutcome
 from mindroom.hooks.context import MessageEnvelope
-from mindroom.inbound_turn_normalizer import DispatchPayload, _VoiceNormalizationResult
+from mindroom.inbound_turn_normalizer import DispatchPayload, InboundTurnNormalizer, _VoiceNormalizationResult
+from mindroom.interactive_models import InteractiveSelection
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix.conversation_hydration import HYDRATED_PROMPT_WINDOW_MESSAGES
 from mindroom.matrix.conversation_reads import ConversationReader
@@ -2303,6 +2306,95 @@ class TestAgentBot(AgentBotTestBase):
         answered = await unwrap_extracted_collaborator(bot._turn_store).get_turn_record("$img_event_fail")
         assert answered is not None
         assert answered.completed
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("result", ["retained", "revoked", "preparation_failed"])
+    async def test_selection_builds_attachments_from_final_history(
+        self,
+        mock_agent_user: AgentMatrixUser,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        result: str,
+    ) -> None:
+        """A selection's model and tools see only the attachments from its final authorized history."""
+        config = self._config_for_storage(tmp_path)
+        bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths_for(config))
+        _wrap_extracted_collaborators(bot)
+        bot.client = _make_matrix_client_mock()
+        unique_room_send_responses(bot.client)
+        sender = "@user:localhost"
+        room = _matrix_room("!test:localhost", bot.matrix_id.full_id, user_ids=(sender, bot.matrix_id.full_id))
+        bot.client.rooms = {room.room_id: room}
+        source = "!source:localhost"
+        media = bot.storage_path / "report.pdf"
+        media.parent.mkdir(parents=True, exist_ok=True)
+        media.write_bytes(b"%PDF-1.4 test report")
+        attachment = register_local_attachment(
+            bot.storage_path,
+            media,
+            kind="file",
+            room_id=source,
+            thread_id="$parent",
+            sender=sender,
+        )
+        assert attachment is not None
+        parent = replace(
+            _visible_message(
+                sender=sender,
+                body="parent report",
+                event_id="$parent",
+                content={ATTACHMENT_IDS_KEY: [attachment.attachment_id]},
+            ),
+            room_id=source,
+        )
+        fork = _visible_message(
+            sender=sender,
+            body="local root",
+            event_id="$fork",
+            content={FORK_CONTENT_KEY: {"room_id": source, "thread_id": "$parent", "event_id": "$parent"}},
+        )
+
+        async def fetch_history(*_args: object, **_kwargs: object) -> ThreadHistoryResult:
+            # The homeserver no longer authorizes the parent by the time the reply adopts its acknowledgement.
+            revoked = result == "revoked" and bot.client.room_send.await_count > 0
+            return thread_history_result([fork] if revoked else [parent, fork], is_full_history=True)
+
+        monkeypatch.setattr(ConversationResolver, "fetch_thread_history", AsyncMock(side_effect=fetch_history))
+        generate = AsyncMock()
+        monkeypatch.setattr(ResponseRunner, "_generate_and_settle", generate)
+        if result == "preparation_failed":
+            monkeypatch.setattr(
+                InboundTurnNormalizer,
+                "build_dispatch_payload_with_attachments",
+                AsyncMock(side_effect=RuntimeError("attachment lookup failed")),
+            )
+        choices = unwrap_extracted_collaborator(bot._interactive_selections)
+        selection = InteractiveSelection("$question", "Use the report?", "1", "Yes", "Yes", "$fork")
+        await choices._handle_interactive_selection(
+            room,
+            selection=selection,
+            facts=make_ingress_facts(sender),
+            source_event_id="$selection",
+            response_target=choices._interactive_selection_target(room.room_id, selection),
+        )
+        if result == "preparation_failed":
+            generate.assert_not_awaited()
+            edits = [
+                call.kwargs["content"]
+                for call in bot.client.room_send.await_args_list
+                if "m.new_content" in call.kwargs["content"]
+            ]
+            assert len(edits) == 1
+            assert edits[0]["m.relates_to"]["event_id"] == "$sent1"
+            assert edits[0]["m.new_content"]["body"] == "⚠️ attachment lookup failed"
+            assert await bot._turn_store.is_handled(room.room_id, "$selection")
+        else:
+            generate.assert_awaited_once()
+            request = generate.await_args.args[0].request
+            assert (parent in request.thread_history) is (result == "retained")
+            expected_ids = (attachment.attachment_id,) if result == "retained" else ()
+            assert (request.attachment_ids or ()) == request.response_envelope.attachment_ids == expected_ids
+            assert attachment.attachment_id not in request.prompt + (request.model_prompt or "")
 
     @pytest.mark.asyncio
     async def test_finalize_dispatch_failure_sends_terminal_error_message(

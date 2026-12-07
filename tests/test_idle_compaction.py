@@ -1425,7 +1425,6 @@ async def test_interactive_selection_waiting_on_idle_compaction_publishes_workin
             runtime_paths=case.paths,
             agent_name="agent",
             resolver=cast("Any", Mock()),
-            normalizer=cast("Any", Mock()),
             ingress=cast("Any", Mock()),
             response_runner=runner,
             delivery_gateway=cast("Any", Mock()),

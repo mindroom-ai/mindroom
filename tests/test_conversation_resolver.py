@@ -50,6 +50,7 @@ from tests.conftest import (
     test_runtime_paths,
 )
 from tests.identity_helpers import persist_entity_accounts
+from tests.matrix_state_helpers import room_state_from_room
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
@@ -1247,13 +1248,7 @@ async def test_cross_room_fork_authorized_denied_and_deferred_to_strict(config: 
     )
     client.room_get_state = AsyncMock(
         side_effect=lambda room_id: (
-            nio.RoomGetStateResponse(
-                room_id=room_id,
-                events=[
-                    {"type": "m.room.member", "state_key": user_id, "content": {"membership": "join"}}
-                    for user_id in client.rooms[room_id].users
-                ],
-            )
+            room_state_from_room(client.rooms[room_id])
             if room_id in client.rooms
             else nio.RoomGetStateError("forbidden")
         ),
@@ -1305,15 +1300,8 @@ async def test_cross_room_fork_authorized_denied_and_deferred_to_strict(config: 
     reader.read_strict.reset_mock()  # type: ignore[attr-defined]
     source_unsynced = _cross_room_matrix_room(_SOURCE_ROOM_ID, joined=(_BOT_USER_ID,), members_synced=False)
     client.rooms = {_SOURCE_ROOM_ID: source_unsynced, _ROOM_ID: target_room}
-    client.room_get_state = AsyncMock(
-        return_value=nio.RoomGetStateResponse(
-            room_id=_SOURCE_ROOM_ID,
-            events=[
-                {"type": "m.room.member", "state_key": _BOT_USER_ID, "content": {"membership": "join"}},
-                {"type": "m.room.member", "state_key": _HUMAN_USER_ID, "content": {"membership": "join"}},
-            ],
-        ),
-    )
+    server_state = {_SOURCE_ROOM_ID: room_state_from_room(source_room), _ROOM_ID: room_state_from_room(target_room)}
+    client.room_get_state = AsyncMock(side_effect=server_state.__getitem__)
     upgraded_ctx = await resolver.extract_dispatch_context(
         target_room,
         event,

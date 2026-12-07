@@ -1251,6 +1251,8 @@ class ResponseRunner:
                     instructions,
                 )
             request = replace(request, system_enrichment_items=system_enrichment_items)
+            if request.prepare_selection_payload:
+                return await self.deps.request_preparer.prepare_selection(request)
             if request.payload_preparation is None:
                 return request
             return await self.deps.request_preparer.prepare(request)

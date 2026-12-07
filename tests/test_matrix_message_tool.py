@@ -83,7 +83,7 @@ from tests.conftest import (
     test_runtime_paths,
 )
 from tests.identity_helpers import entity_ids
-from tests.matrix_state_helpers import save_matrix_state
+from tests.matrix_state_helpers import room_state_from_room, save_matrix_state
 from tests.test_background_delegation import _prepared_child
 from tests.tool_position_helpers import _case, _sent, _wire
 
@@ -1630,18 +1630,7 @@ async def test_matrix_message_read_cross_room_fork_auth_room_id_and_edit_options
     )
     ctx.client.room_get_state = AsyncMock(
         side_effect=lambda room_id: (
-            nio.RoomGetStateResponse(
-                room_id=room_id,
-                events=[
-                    {
-                        "type": "m.room.member",
-                        "state_key": user_id,
-                        "origin_server_ts": 0,
-                        "content": {"membership": "join"},
-                    }
-                    for user_id in ctx.client.rooms[room_id].users
-                ],
-            )
+            room_state_from_room(ctx.client.rooms[room_id])
             if room_id in ctx.client.rooms
             else nio.RoomGetStateError("forbidden")
         ),
@@ -1741,18 +1730,7 @@ async def test_matrix_message_read_from_room_c_checks_output_room_encryption_and
     )
     ctx.client.room_get_state = AsyncMock(
         side_effect=lambda room_id: (
-            nio.RoomGetStateResponse(
-                room_id=room_id,
-                events=[
-                    {
-                        "type": "m.room.member",
-                        "state_key": user_id,
-                        "origin_server_ts": 0,
-                        "content": {"membership": "join"},
-                    }
-                    for user_id in ctx.client.rooms[room_id].users
-                ],
-            )
+            room_state_from_room(ctx.client.rooms[room_id])
             if room_id in ctx.client.rooms
             else nio.RoomGetStateError("forbidden")
         ),

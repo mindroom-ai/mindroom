@@ -372,7 +372,12 @@ class _RoomState:
         room = rooms.get(room_id)
         if room is not None:
             events.extend(
-                {"type": "m.room.member", "state_key": user_id, "content": {"membership": "join"}}
+                {
+                    "type": "m.room.member",
+                    "state_key": user_id,
+                    "origin_server_ts": 0,
+                    "content": {"membership": "join"},
+                }
                 for user_id in room.users
             )
         return nio.RoomGetStateResponse(events=events, room_id=room_id)
