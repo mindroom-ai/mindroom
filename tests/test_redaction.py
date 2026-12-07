@@ -764,6 +764,10 @@ def test_document_redaction_withholds_yaml_block_scalars_under_sensitive_keys(he
         pytest.param("&a !str\n  synthetic-value\nnext: ok", id="anchor-and-tag"),
         pytest.param("!str\n\n  synthetic-value\nnext: ok", id="tag-blank-line"),
         pytest.param("!str\n# comment\n  synthetic-value\nnext: ok", id="tag-comment-line"),
+        pytest.param("!str\n- secret\nnext: ok", id="tag-block-sequence"),
+        pytest.param("!str\n-\tsecret\nnext: ok", id="tag-tab-after-dash"),
+        pytest.param("!str\n-\nnext: ok", id="tag-empty-sequence-entry"),
+        pytest.param("!str\n-", id="tag-dash-at-eof"),
         pytest.param("&a first\n  second\nnext: ok", id="plain-continuation"),
         pytest.param("&a first\n \t\n  second\nnext: ok", id="plain-blank-line"),
     ],
@@ -774,12 +778,25 @@ def test_document_redaction_withholds_yaml_values_on_a_later_line(tail: str) -> 
 
 
 @pytest.mark.parametrize(
-    ("prefix", "value"),
-    [("password: ", "!mysecret"), ("password:", "#not-a-comment"), ("password= ", "# not YAML")],
+    ("prefix", "value", "line_break"),
+    [
+        ("password: ", "!mysecret", "\n"),
+        ("password: ", "!mysecret", "\r\n"),
+        ("  password: ", "!mysecret", "\n"),
+        ("password:", "#not-a-comment", "\n"),
+        ("password= ", "# not YAML", "\n"),
+    ],
 )
-def test_document_redaction_keeps_the_next_line_after_single_line_values(prefix: str, value: str) -> None:
+def test_document_redaction_keeps_the_next_line_after_single_line_values(
+    prefix: str,
+    value: str,
+    line_break: str,
+) -> None:
     """Ordinary one-line assignments must not trigger multiline withholding."""
-    assert redact_document_text(f"{prefix}{value}\nnext: ok") == (f"{prefix}{REDACTED}\nnext: ok", False)
+    assert redact_document_text(f"{prefix}{value}{line_break}next: ok") == (
+        f"{prefix}{REDACTED}{line_break}next: ok",
+        False,
+    )
 
 
 @pytest.mark.parametrize(
@@ -787,13 +804,9 @@ def test_document_redaction_keeps_the_next_line_after_single_line_values(prefix:
     [
         '&shared "example-value"',
         "&shared 'example-value'",
-        "&shared example-value",
-        "&shared it's a secret",
-        "&shared first,second]third}fourth",
         '!str "example-value"',
         '&shared !str "example-value"',
         '!str &shared "example-value"',
-        "!mysecret word",
     ],
 )
 def test_document_redaction_masks_inline_yaml_node_properties_and_their_scalar(scalar: str) -> None:
@@ -812,11 +825,55 @@ def test_document_redaction_withholds_an_empty_decorated_flow_value() -> None:
     assert redact_document_text("[{password: &a }, {next: ok}]") == (f"[{{password: {REDACTED}", True)
 
 
-def test_document_redaction_preserves_an_inline_comment_after_a_decorated_plain_scalar() -> None:
-    """A comment terminates a plain scalar without treating later indentation as a continuation."""
-    assert redact_document_text("root:\n  password: &a one # comment\n  next: ok") == (
-        f"root:\n  password: {REDACTED} # comment\n  next: ok",
+@pytest.mark.parametrize(
+    "tail",
+    [
+        "&shared example-value",
+        "&shared it's a secret",
+        "&shared first,second]third}fourth",
+        "!mysecret word",
+        "&a one # comment\n  next: ok",
+    ],
+)
+def test_document_redaction_withholds_decorated_plain_scalars(tail: str) -> None:
+    """Without parsing block vs. flow YAML, a plain scalar's end cannot be identified safely."""
+    assert redact_document_text(f"password: {tail}") == (f"password: {REDACTED}", True)
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        "&a first\nsecond, next: ok}",
+        '&a first, token: "before\nafter", next: ok}',
+        "!str\r\n# comment\r\nsecret}",
+    ],
+)
+def test_document_redaction_withholds_ambiguous_decorated_flow_values(tail: str) -> None:
+    """Do not leak an unindented continuation or skip later sensitive keys in a flow mapping."""
+    assert redact_document_text(f"{{password: {tail}") == (f"{{password: {REDACTED}", True)
+
+
+def test_document_redaction_treats_backslash_in_a_yaml_single_quoted_scalar_as_literal() -> None:
+    """The closing quote is not escaped, so the next sensitive key must still be scanned."""
+    assert redact_document_text("{password: &a 'foo\\', token: 'bar'}") == (
+        f"{{password: {REDACTED}, token: '{REDACTED}'}}",
         False,
+    )
+
+
+@pytest.mark.parametrize(
+    ("first_value", "second_value", "quote"),
+    [('&a "example-value"', '"before\nafter"', '"'), ("&a 'foo\\'", "'a\nb'", "'")],
+)
+def test_document_redaction_keeps_scanning_after_a_closed_decorated_quote(
+    first_value: str,
+    second_value: str,
+    quote: str,
+) -> None:
+    """A later ambiguous assignment still triggers its own EOF mask."""
+    assert redact_document_text(f"{{password: {first_value}, token: {second_value}}}") == (
+        f"{{password: {REDACTED}, token: {quote}{REDACTED}",
+        True,
     )
 
 
@@ -831,6 +888,8 @@ def test_document_redaction_preserves_safe_boundaries_after_quoted_yaml_scalars(
     "tail",
     [
         '&a "example-value\nnext: ok',
+        '&a "before' + "\\\n" + 'after"\nnext: ok',
+        "&a 'before\u2028after'\nnext: ok",
         "&a 'it''s secret'\nnext: ok",
         '&a "a" "b"\nnext: ok',
         '&a "example-value" trailing text\nnext: ok',
@@ -853,7 +912,7 @@ def test_document_redaction_withholds_ambiguous_inline_yaml_values(tail: str) ->
     ("unit", "masked_unit"),
     [
         pytest.param("password=&a&", "password=&a&", id="query"),
-        pytest.param("password: &a x\n\n", f"password: {REDACTED}\n\n", id="inline-yaml"),
+        pytest.param('password: &a "x"\n\n', f"password: {REDACTED}\n\n", id="inline-yaml"),
         pytest.param("password: !x\n# comment\n\n", f"password: {REDACTED}\n# comment\n\n", id="tag-like"),
     ],
 )
