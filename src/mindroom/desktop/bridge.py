@@ -1092,7 +1092,7 @@ class DesktopBridge:
         except DesktopProtocolError as exc:
             return self._error_response(command, str(exc))
         with self._interruption_boundary():
-            if self._in_flight.get((controller_key, command.request_id)) is not command:
+            if not self._accepting or self._in_flight.get((controller_key, command.request_id)) is not command:
                 return None
             self._journal.remember_started(command, command_fingerprint, controller_key)
         execution_command = replace(
@@ -1459,7 +1459,7 @@ class DesktopBridge:
                 command,
                 result={**execution.result, "warning": warning, "follow_up_state": "failed"},
             )
-        # Re-check live access and TTL after waiting so revoked/expired waits discard the fresh state.
+        # Re-check shutdown, live access and TTL after waiting before retaining fresh state.
         blocked = self._follow_up_guard(command, execution, app_id, controller_key, mode=mode)
         if blocked is not None:
             return blocked
@@ -1506,7 +1506,7 @@ class DesktopBridge:
                 deadline_monotonic=deadline_monotonic,
             )
         except AccessibilityError as exc:
-            if pinned_window_id is None or exc.refusal is not None:
+            if not self._accepting or pinned_window_id is None or exc.refusal is not None:
                 raise
             self._require_safe_observation(app_id)
             state = await asyncio.to_thread(
@@ -2554,6 +2554,8 @@ class DesktopBridge:
         command: DesktopCommand,
         controller_key: str,
     ) -> AppAccessRefusal | str | None:
+        if not self._accepting:
+            return "Desktop access stopped before a new observation could be taken."
         if refusal := self._app_access_refusal(app_id, controller_key):
             return refusal
         if round(self.clock() * 1000) >= command.expires_at_ms:
@@ -3037,8 +3039,8 @@ class DesktopBridge:
         app_id: str,
         controller_key: str,
     ) -> DesktopResponse | None:
-        """Return the receipt alone if the app is no longer in scope."""
-        if self._observation_allowed(app_id, controller_key):
+        """Return the receipt alone if shutdown or app scope bars fresh observation."""
+        if self._accepting and self._observation_allowed(app_id, controller_key):
             return None
         return success_response(command, result=_without_app_observation(result))
 
