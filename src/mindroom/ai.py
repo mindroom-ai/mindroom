@@ -1243,7 +1243,7 @@ async def _prepare_agent_run_context(
     continuation: TurnContinuationRunState,
     *,
     session_id: str,
-    continuation_count: int,
+    continuation_count: int = 0,
     runtime_paths: RuntimePaths,
     config: Config,
     scope_context: ScopeSessionContext | None,

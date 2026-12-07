@@ -21,6 +21,7 @@ import pytest
 from mindroom import ai
 from mindroom.agent_cli.protocol import ToolCallOperation
 from mindroom.agent_cli.session import RELOAD_STOPPED, TurnToolRegistry
+from mindroom.agent_modes import resolve_agent_mode, set_agent_mode
 from mindroom.approval import execution as approval_execution
 from mindroom.approval import manager as approval_manager
 from mindroom.approval.auto_approve_windows import end_auto_approve, start_auto_approve
@@ -56,6 +57,7 @@ from mindroom.response_turn import (
     ResponseTurnContext,
     TurnResume,
 )
+from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.turn_continuation import TURN_CONTINUATION_LIMIT
@@ -577,21 +579,41 @@ async def test_reloaded_minimal_native_resume_reports_why_it_stopped(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["standard", "minimal"])
 async def test_toolless_matrix_reply_offers_no_functions(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    mode: Literal["standard", "minimal"],
 ) -> None:
-    """No configured tools means no provider tool declarations in either wire mode."""
+    """A standard reply with no configured tools sends no tool declarations."""
     runtime = _helper_runtime(tmp_path, include_default_tools=False, tools=[])
     model = ScriptedModel([answer("Tool-free reply.")])
-    _bot, _request, ctx = _approval_reply(runtime, model, mode, monkeypatch)
+    _bot, _request, ctx = _approval_reply(runtime, model, "standard", monkeypatch)
     assert ctx.goal_start_invocation is not None
     with tool_runtime_context(runtime):
         await ai.ai_response(ctx, runtime.runtime_paths, runtime.config)
     [request] = model.requests
     assert not request.tools
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("agent_cli_api")
+async def test_minimal_reply_fails_before_request_when_shell_is_removed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A conversation's pinned minimal mode still applies after the agent loses shell access."""
+    runtime = _helper_runtime(tmp_path, cli_registry=TurnToolRegistry(), include_default_tools=False, tools=["shell"])
+    model = ScriptedModel([])
+    _bot, _request, ctx = _approval_reply(runtime, model, "standard", monkeypatch)
+    paths, config = runtime.runtime_paths, runtime.config
+    state_root = resolve_agent_storage("helper", config, paths, runtime.execution_identity).state_root
+    set_agent_mode(paths, state_root, "helper", ctx.session_id, "minimal")
+    runtime.config.agents["helper"].tools = []
+    ctx = replace(ctx, agent_mode=resolve_agent_mode(paths, state_root, "helper", ctx.session_id))
+    with tool_runtime_context(runtime):
+        result = await ai.ai_response(ctx, paths, config)
+    assert result.stop_reason == "error"
+    assert "requires the agent's `run_shell_command` shell permission" in result.text
+    assert not model.requests
 
 
 @pytest.mark.asyncio

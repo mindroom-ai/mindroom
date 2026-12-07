@@ -814,7 +814,6 @@ async def test_an_approval_resume_runs_system_enrich_for_the_run_it_resumes(
                 target=target,
                 tool_trace_collector=[],
                 progress=None,
-                cli_approval_handler=None,
             )
 
     [ctx] = seen

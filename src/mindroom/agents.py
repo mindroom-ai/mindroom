@@ -2662,9 +2662,6 @@ def create_agent(
         knowledge_block=None if enabled_knowledge is None else enabled_knowledge.prompt_block(),
     )
 
-    # With no tools there is no CLI to expose, even when the conversation prefers minimal mode.
-    if not tool_assembly.has_offered_tools:
-        agent_mode = "standard"
     surface = AgentSurface(
         mode=agent_mode,
         cli_shell=tool_assembly.cli_shell,
