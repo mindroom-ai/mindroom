@@ -219,8 +219,7 @@ class ChatAdapter:
         )
 
     def _parts(self, request: ModelRequest, start: int, parts: RequestParts) -> None:
-        # Each message renders alone, so the answer at ``start`` and what follows it render without the messages before
-        # them and count only themselves: the tools, authored ones included, went with the request before them too.
+        # A suffix starts at an assistant, so it renders in isolation. Count tool definitions only for the full request.
         rendered = replace(request, messages=request.messages[start:]) if start else request
         body = sdk_request_body(self._request_kwargs(rendered), SDK_OPTION_KEYS)
         chat_body_parts(body, rendered.messages, parts, static=not start)

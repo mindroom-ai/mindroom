@@ -18,7 +18,7 @@ from functools import cache
 from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.llm.errors import MALFORMED_TOOL_CALL, ProviderError, ProviderUnavailable
-from mindroom.llm.messages import tool_result_view, with_joined_system
+from mindroom.llm.messages import is_context_gauge_message, tool_result_view, with_joined_system
 from mindroom.llm.provider import (
     STRUCTURED_OUTPUT_TOOL,
     ReasoningDelta,
@@ -333,16 +333,33 @@ def _chat_messages(
 ) -> list[dict[str, Any]]:
     """Return the request's messages: the system prompt joined, in the wire's ``system_role``, and foreign ids fitted."""
     canonical = reformat_tool_call_ids(with_joined_system(messages), "chat")
-    return [
-        _chat_message(
-            message,
-            wire,
-            provider,
-            wrap_gemini_tool_results=wrap_gemini_tool_results,
-            fallback_model=fallback_model,
+    sent: list[dict[str, Any]] = []
+    for message in canonical:
+        if (
+            sent
+            and sent[-1]["role"] == "tool"
+            and not wrap_gemini_tool_results
+            and not (message.images or message.audio or message.videos or message.files)
+            and is_context_gauge_message(message)
+        ):
+            # A user boundary can make the chat template discard earlier assistant reasoning.
+            if meter_text := message.get_content_string():
+                content = sent[-1]["content"]
+                if isinstance(content, str):
+                    sent[-1]["content"] = f"{content}\n\n{meter_text}" if content else meter_text
+                elif isinstance(content, list):
+                    sent[-1]["content"] = [*content, {"type": "text", "text": meter_text}]
+            continue
+        sent.append(
+            _chat_message(
+                message,
+                wire,
+                provider,
+                wrap_gemini_tool_results=wrap_gemini_tool_results,
+                fallback_model=fallback_model,
+            ),
         )
-        for message in canonical
-    ]
+    return sent
 
 
 def function_definition(tool: ToolSpec) -> dict[str, Any]:
@@ -578,12 +595,13 @@ def chat_body_parts(body: Mapping[str, Any], messages: Sequence[Message], parts:
     """Add what a Chat request body gives its model to ``parts``.
 
     ``body`` is the body ``chat_request_kwargs`` built from ``messages`` with ``extra_body`` merged
-    (``sdk_request_body``), so its messages are ``with_joined_system(messages)`` one for one. Message text, reasoning
-    text, and tool-result text count as text, and tool calls and, with ``static``, tool definitions as JSON; encrypted
-    reasoning details count the reasoning tokens their answer reported.
+    (``sdk_request_body``). Message text, reasoning text, and tool-result text count as text, and tool calls and, with
+    ``static``, tool definitions as JSON; encrypted reasoning details count the reasoning tokens their answer reported.
     """
-    sent = body.get("messages") or []
-    for formatted, source in zip(sent, with_joined_system(messages), strict=True):
+    # Tool results absorb some notices, but the assistant messages still correspond one for one.
+    answers = (message for message in messages if message.role == "assistant" and not message.meta.prompt_update)
+    for formatted in body.get("messages") or ():
+        answer = next(answers) if formatted["role"] == "assistant" else None
         content = formatted.get("content")
         if isinstance(content, str):
             parts.text(content)
@@ -599,8 +617,8 @@ def chat_body_parts(body: Mapping[str, Any], messages: Sequence[Message], parts:
             for name in _REASONING_DETAIL_TEXT.values():
                 if isinstance(text := detail.get(name), str):
                     parts.text(text)
-        if any(detail.get("data") for detail in details):
-            parts.cost(source.metrics.tokens.reasoning_tokens)
+        if answer is not None and any(detail.get("data") for detail in details):
+            parts.cost(answer.metrics.tokens.reasoning_tokens)
         parts.value(formatted.get("tool_calls"))
     if static:
         parts.value(body.get("tools"))
