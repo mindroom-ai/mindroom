@@ -461,6 +461,7 @@ async def test_bridge_blocks_primary_screen_screenshot_and_input_when_protected_
 
 def test_provider_and_accessibility_block_primary_screen_capture_and_input(monkeypatch: pytest.MonkeyPatch) -> None:
     """Direct provider and accessibility primary-screen guards block capture, clicks, and mid-typing keyboard input."""
+    monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: False)
     visible_protected: str | None = None
     monkeypatch.setattr("mindroom.desktop.os_safety.find_visible_protected_security_app", lambda: visible_protected)
 
@@ -1504,6 +1505,61 @@ async def test_primary_screen_typing_after_lock_is_not_safe_to_retry(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("chunks_before_lock", [0, 1])
+async def test_named_app_typing_stops_at_screen_lock_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+    chunks_before_lock: int,
+) -> None:
+    """Lock during event construction, after bridge admission but before the next chunk posts."""
+    transport = _stub_bridge_transport(monkeypatch)
+    bridge, _ = _make_macos_chunked_input_bridge(monkeypatch)
+    posted: list[dict[str, object]] = []
+    locked = False
+
+    def create_key_event(_source: object, _code: int, down: bool) -> dict[str, object]:
+        nonlocal locked
+        locked = len(posted) >= 2 * chunks_before_lock
+        return {"down": down}
+
+    monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: locked)
+    monkeypatch.setitem(
+        sys.modules,
+        "Quartz",
+        SimpleNamespace(
+            CGEventCreateKeyboardEvent=create_key_event,
+            CGEventSetFlags=lambda *_args: None,
+            CGEventSetIntegerValueField=lambda *_args: None,
+            CGEventKeyboardSetUnicodeString=lambda event, _length, text: event.update(text=text),
+            CGEventPostToPid=lambda _pid, event: posted.append(event),
+        ),
+    )
+
+    try:
+        target: dict[str, object] = {"app": APP_ID, "observation": "tree"}
+        await _handle(bridge, _event(_command("get_app_state", request_id="app-read", sequence=1, parameters=target)))
+        prefix = "A" * 16
+        target.update(state_id=_response(transport).result["state"]["state_id"], text=prefix + "B" * 16)
+        await _handle(bridge, _event(_command("type_text", request_id="app-type", sequence=2, parameters=target)))
+
+        response = _response(transport)
+        assert [(event["down"], event["text"]) for event in posted] == [(True, prefix), (False, prefix)] * (
+            chunks_before_lock
+        )
+        if chunks_before_lock:
+            assert response.ok
+            assert response.result["action_outcome"] == "unknown"
+            warning = str(response.result["warning"])
+            assert SCREEN_LOCKED_ERROR in warning
+            assert "do not repeat" in warning
+        else:
+            assert not response.ok
+            assert response.error == SCREEN_LOCKED_ERROR
+            assert "action_outcome" not in response.result
+    finally:
+        bridge.close()
+
+
+@pytest.mark.asyncio
 async def test_bridge_escape_aborts_in_flight_multichunk_type_text_before_next_chunk(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2401,6 +2457,7 @@ def test_primary_screen_fast_capture_enforces_pre_and_post_protected_app_guards(
     """Primary-screen ImageIO fast-path screenshots fail closed if a protected security app is visible before or after."""
     from mindroom.desktop.provider import _capture_macos_primary_screen  # noqa: PLC0415
 
+    monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: False)
     fake_pyautogui = SimpleNamespace(
         FAILSAFE=True,
         PAUSE=0.0,

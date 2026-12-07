@@ -2087,6 +2087,7 @@ def test_blocking_sheet_refusal_tracks_keyboard_delivery(monkeypatch: pytest.Mon
         pytest.fail("A chunk would be sent to the blocking sheet")
 
     monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: False)
     monkeypatch.setitem(sys.modules, "pyautogui", SimpleNamespace())
     monkeypatch.setattr("mindroom.desktop.provider._macos_window_id", lambda *_args, **_kwargs: 7)
     monkeypatch.setattr(macos_input, "type_text_background", type_chunks)

@@ -47,8 +47,9 @@ if TYPE_CHECKING:
 
 @pytest.fixture(autouse=True)
 def _default_to_fake_pointer_backend(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep generic fake-PyAutoGUI tests off the host's real macOS input backend."""
+    """Default to a fake pointer backend and an unlocked session for simulated macOS tests."""
     monkeypatch.setattr("mindroom.desktop.provider.sys.platform", "linux")
+    monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: False)
 
 
 class FakeImage:

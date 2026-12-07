@@ -27,6 +27,7 @@ from mindroom.desktop.accessibility import (
     app_access_refusal,
     create_accessibility_backend,
     rect_inside,
+    require_safe_app_access,
 )
 from mindroom.desktop.displays import DisplayGeometry, DisplayMappingError, display_for_region, macos_displays
 from mindroom.desktop.input import (
@@ -1892,6 +1893,9 @@ def _interruptible_chunk_guard(
     def checked() -> None:
         if is_interrupted is not None and is_interrupted():
             raise UserInterruptedError(input_sent=target.input_started)
+        if target.process_id is not None:
+            # Primary Screen checks lock and protected-app visibility in its own target guard.
+            require_safe_app_access(input_posted=target.input_started)
         check()
         if is_interrupted is not None and is_interrupted():
             raise UserInterruptedError(input_sent=target.input_started)

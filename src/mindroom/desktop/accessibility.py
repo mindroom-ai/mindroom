@@ -1252,7 +1252,7 @@ class _MacAccessibilityBackend:
         revalidate = self._current_window_state if allow_window_fallback else self._fresh_state
         stored = revalidate(app_id, state_id)
         if stored.application is None:
-            _require_safe_primary_screen()
+            require_safe_app_access(PRIMARY_SCREEN_APP_ID)
         process_id = None if stored.application is None else int(stored.application.processIdentifier())
         return AccessibilityCapture(
             stored.public,
@@ -1275,7 +1275,7 @@ class _MacAccessibilityBackend:
         progress = _KeyboardInputProgress()
         application = stored.application
         if application is None:
-            _require_safe_primary_screen()
+            require_safe_app_access(PRIMARY_SCREEN_APP_ID)
             return KeyboardTarget(
                 lambda: self._primary_screen_keyboard_guard(input_posted=progress.started),
                 _progress=progress,
@@ -1353,7 +1353,7 @@ class _MacAccessibilityBackend:
         """Revalidate app identity and window geometry without raising the app."""
         current = self._current_capture_state(app_id, state_id)
         if current.application is None:
-            _require_safe_primary_screen()
+            require_safe_app_access(PRIMARY_SCREEN_APP_ID)
         process_id = None if current.application is None else int(current.application.processIdentifier())
         attached_sheets = (
             tuple(
@@ -3202,7 +3202,7 @@ class _MacAccessibilityBackend:
         return pid
 
     def _primary_screen_keyboard_guard(self, *, input_posted: bool) -> None:
-        _require_safe_primary_screen(input_posted=input_posted)
+        require_safe_app_access(PRIMARY_SCREEN_APP_ID, input_posted=input_posted)
         if callable(create_system_wide := getattr(self._services, "AXUIElementCreateSystemWide", None)):
             self._require_nonsecure_keyboard_focus(create_system_wide(), input_posted=input_posted)
 
@@ -3517,12 +3517,15 @@ class _ScreenshotOnlyAccessibilityBackend:
         """Validate that keyboard fallback still targets the latest screen geometry."""
         self.prepare_fallback(app_id, state_id, allow_window_fallback=allow_window_fallback)
         progress = _KeyboardInputProgress()
-        return KeyboardTarget(lambda: _require_safe_primary_screen(input_posted=progress.started), _progress=progress)
+        return KeyboardTarget(
+            lambda: require_safe_app_access(PRIMARY_SCREEN_APP_ID, input_posted=progress.started),
+            _progress=progress,
+        )
 
     def prepare_capture(self, app_id: str, state_id: str) -> AccessibilityCapture:
         """Validate that capture still targets the latest screen geometry."""
         self._require_primary(app_id)
-        _require_safe_primary_screen()
+        require_safe_app_access(PRIMARY_SCREEN_APP_ID)
         if self._state is None or self._state.state_id != state_id:
             msg = "Desktop state is stale; request get_app_state again before acting."
             raise AccessibilityError(msg)
@@ -3694,8 +3697,9 @@ def _require_allowed_app(app_id: str, allowed_app_ids: frozenset[str]) -> None:
         raise AccessibilityError(refusal)
 
 
-def _require_safe_primary_screen(*, input_posted: bool = False) -> None:
-    if refusal := app_access_refusal(PRIMARY_SCREEN_APP_ID):
+def require_safe_app_access(app_id: str | None = None, *, input_posted: bool = False) -> None:
+    """Enforce OS safety without treating input that may already have landed as unsent."""
+    if refusal := app_access_refusal(app_id):
         error_type = AccessibilityActionOutcomeUnknownError if input_posted else AccessibilityError
         raise error_type(refusal)
 
@@ -4225,5 +4229,6 @@ __all__ = [
     "desktop_app_scope",
     "matches_wait_condition",
     "rect_inside",
+    "require_safe_app_access",
     "state_fingerprint",
 ]
