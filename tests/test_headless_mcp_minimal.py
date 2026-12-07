@@ -54,6 +54,7 @@ from mindroom.tool_system.runtime_context import (
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, durable_conversation_scope
 from tests.conftest import install_model_providers
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
+from tests.listener_helpers import record_listener_sockets
 from tests.minimal_agent_fixtures import ScriptedProvider, offered_tools
 from tests.test_headless import _header_config, _model_server, _run_headers, _sent, _sent_run
 
@@ -600,6 +601,7 @@ async def test_minimal_bash_calls_file_and_mcp_tools(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Use only Bash on the model wire, with local file and MCP calls over the scoped CLI."""
+    created = record_listener_sockets(monkeypatch)
     monkeypatch.setattr(nio.AsyncClient, "__init__", _forbidden)
     workdir = tmp_path / "work"
     workdir.mkdir()
@@ -635,9 +637,10 @@ async def test_minimal_bash_calls_file_and_mcp_tools(
     assert b"stdio:hello" in last.content
     assert (workdir / "note.txt").read_text() == "written by CLI"
     _assert_process_gone(pidfile)
-    async with httpx.AsyncClient(trust_env=False, timeout=3) as client:
-        with pytest.raises(httpx.ConnectError):
-            await client.get((workdir / "listener.txt").read_text().strip())
+    [(sock, port)] = created
+    assert f"http://127.0.0.1:{port}" == (workdir / "listener.txt").read_text().strip()
+    assert sock.fileno() == -1
+    assert not any(task.get_name() == "headless_agent_cli" for task in asyncio.all_tasks())
 
 
 @pytest.mark.asyncio
@@ -809,6 +812,7 @@ async def test_concurrent_minimal_turns_share_storage_but_not_grants(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Concurrent Bash calls use isolated listeners, only live grants, and the same atomic launcher."""
+    created = record_listener_sockets(monkeypatch)
     ready = {name: asyncio.Event() for name in ("a", "b")}
     finish = asyncio.Event()
     registries: dict[str, TurnToolRegistry] = {}
@@ -858,6 +862,7 @@ async def test_concurrent_minimal_turns_share_storage_but_not_grants(
         url_a, token_a = (tmp_path / "a" / "grant.txt").read_text().splitlines()
         url_b, token_b = (tmp_path / "b" / "grant.txt").read_text().splitlines()
         assert url_a != url_b
+        sockets = {f"http://127.0.0.1:{port}": sock for sock, port in created}
         async with httpx.AsyncClient(trust_env=False, timeout=3) as client:
 
             async def status(url: str, token: str) -> int:
@@ -874,12 +879,14 @@ async def test_concurrent_minimal_turns_share_storage_but_not_grants(
             turns["a"].cancel()
             with pytest.raises(asyncio.CancelledError):
                 await turns["a"]
-            with pytest.raises(httpx.ConnectError):
-                await client.get(url_a)
+            assert sockets[url_a].fileno() == -1
+            assert sockets[url_b].fileno() != -1
             assert await status(url_b, token_b) == 409
             registries["b"].close()
             assert await status(url_b, token_b) == 401
         finish.set()
 
     assert turns["b"].result().completed
+    assert sockets[url_b].fileno() == -1
+    assert not any(task.get_name() == "headless_agent_cli" for task in asyncio.all_tasks())
     assert [(tmp_path / name / "result.txt").read_text() for name in ready] == ["ok", "ok"]

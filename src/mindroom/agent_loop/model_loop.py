@@ -43,6 +43,7 @@ from mindroom.llm.errors import (
     ModelOutputLimitError,
     ModelSafeguardRefusal,
     ProviderError,
+    RequiredInputUnavailableError,
     incomplete_stream_error,
     incomplete_turn_error,
 )
@@ -202,9 +203,10 @@ class PassText:
 
 @dataclass(frozen=True, slots=True)
 class ContinueText:
-    """Send another request, appending its optional notice only if the loop continues."""
+    """Request another answer, optionally appending a notice or requiring the optional-input hook to supply input."""
 
     notice: Message | None = None
+    requires_optional_input: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -215,6 +217,7 @@ class StopText:
 type TextContinuation = PassText | ContinueText | StopText
 type RequestDecision = SendRequest | EndRun
 type BeforeRequestHook = Callable[[LoopState], Awaitable[RequestDecision]]
+type OptionalInputHook = Callable[[LoopState], Awaitable[Message | None]]
 type AfterTurnHook = Callable[[LoopState, ModelRequest, Message], Awaitable[None]]
 type ContinueAfterTextHook = Callable[[LoopState, TurnCompleted], Awaitable[TextContinuation]]
 type RewriteToolCalls = Callable[[list[dict[str, Any]], Mapping[str, ToolFunction]], list[dict[str, Any]]]
@@ -267,10 +270,12 @@ class LoopHooks:
     - ``before_request``: awaited in order before every model request, after the request cap; a hook may rewrite
       ``state.messages`` in place (mid-turn compaction), append to them (the approval receipt), or end the loop
       (participation, the skill review's budget).
+    - ``optional_input``: after request preparation, load a message for this request only. It enters replay only
+      if the answering route included it and produced text or tool calls.
     - ``stream_steer``: resolves the active reply's hook per request; it may end the loop before the stream commits.
     - ``after_turn``: awaited in order with the loop state (whose messages end with the accepted assistant message),
-      the request that produced it, and that message, immediately after each completed model turn is accepted and
-      before tool calls or loop exit (native compaction observer hooks).
+      the request that produced it, and that message, before loop exit or after a tool batch is recorded but before
+      dispatch. A tool-only reply discarded on interruption is not accepted by this hook.
     - ``continue_after_text``: awaited after an accepted turn without tool calls. The first decision other than
       ``PassText`` wins; without ``ContinueText`` and room for another request the loop ends.
     - ``answer_tool_calls``: sees the live messages, which end with an assistant message that requests tools,
@@ -304,6 +309,7 @@ class LoopHooks:
     """
 
     before_request: tuple[BeforeRequestHook, ...] = ()
+    optional_input: OptionalInputHook | None = None
     stream_steer: Callable[[], StreamSteerHook | None] | None = None
     after_turn: tuple[AfterTurnHook, ...] = ()
     continue_after_text: tuple[ContinueAfterTextHook, ...] = ()
@@ -403,6 +409,7 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
     stop_reason: LoopStopReason | None = None
     earlier_prose = False
     retry_notice: Message | None = None
+    continuation: ContinueText | None = None
     if resumed is not None:
         async for event in _answer_resumed(resumed, state, progress, hooks, nested_host):
             yield event
@@ -413,41 +420,74 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
                 stop_reason = decision.reason
                 break
             request = state.request()
-            tracker = StreamTracker(identity)
-            turn: TurnCompleted | _SteeredBeforeOutput | _RetryEmptyOutput | None = None
+            requires_input = continuation is not None and continuation.requires_optional_input
+            if hooks.optional_input is not None and (extra := await hooks.optional_input(state)) is not None:
+                request = replace(
+                    request,
+                    messages=(*request.messages, extra),
+                    optional_tail_id=extra.id,
+                    requires_optional_tail=requires_input,
+                )
+            elif requires_input:
+                break
+            if _interrupted(hooks):
+                break
             started_prose = False
             steer = (
                 control.stream_steer() if control is not None else hooks.stream_steer() if hooks.stream_steer else None
             )
-            events = _stream_turn(model, request, state, tracker, hooks, steer=steer, retry_notice=retry_notice)
-            async with closing_async_stream(events):
-                async for streamed in events:
-                    # No await or break between taking the turn and asking for the next event: _stream_turn settles
-                    # the usage of a turn it still holds, and _accept_turn counts a handed-off one.
-                    if isinstance(streamed, TurnCompleted | _SteeredBeforeOutput | _RetryEmptyOutput):
-                        turn = streamed
-                    elif isinstance(streamed, TextDelta) and streamed.text and not started_prose:
-                        started_prose = True
-                        yield replace(streamed, separate=True) if earlier_prose else streamed
-                    else:
-                        yield streamed
-        if isinstance(turn, _SteeredBeforeOutput):
+            retrying_without_tail = False
+            while True:
+                tracker = StreamTracker(identity)
+                turn: _TurnResult | None = None
+                events = _stream_turn(
+                    model,
+                    request,
+                    state,
+                    tracker,
+                    hooks,
+                    steer=steer,
+                    retry_notice=retry_notice,
+                    retrying_without_tail=retrying_without_tail,
+                )
+                async with closing_async_stream(events):
+                    async for streamed in events:
+                        # _stream_turn settles usage until it hands off the turn, then _accept_turn counts it.
+                        if isinstance(streamed, TextDelta) and streamed.text and not started_prose:
+                            started_prose = True
+                            yield replace(streamed, separate=True) if earlier_prose else streamed
+                        elif isinstance(streamed, TextDelta | ReasoningDelta):
+                            yield streamed
+                        else:
+                            turn = streamed
+                if not isinstance(turn, _RetryWithoutOptionalInput):
+                    break
+                if _interrupted(hooks):
+                    turn = _StoppedBeforeOutput()
+                    break
+                # Retry the prepared request, not the model step that selected and sized the optional input.
+                request = request.without_optional_tail()
+                retrying_without_tail = True
+        if isinstance(turn, _StoppedBeforeOutput):
             break
         if isinstance(turn, _RetryEmptyOutput):
             retry_notice = turn.notice
             continue
         assert turn is not None
         retry_notice = None
+        continuation = None
         message = turn.message
         earlier_prose = earlier_prose or started_prose or bool(message.get_content_string().strip())
+        if turn.omitted_optional_tail:
+            request = request.without_optional_tail()
         if not await _accept_response(state, progress, tracker, hooks, request, message, steer):
             break
         if not message.tool_calls:
-            if not await _continue_after_text(hooks, state, turn):
+            if (continuation := await _continue_after_text(hooks, state, turn)) is None:
                 break
             continue
         # From here the batch is admitted and settles even if interrupted during its work.
-        batch_events = _run_tool_batch(turn, state, progress, hooks, max_tool_calls_per_turn, nested_host)
+        batch_events = _run_tool_batch(turn, state, progress, hooks, request, nested_host)
         # A batch yields while some of its calls still run, so a consumer that closes the run closes the batch too,
         # which stops those calls before the run stores its record.
         async with closing_async_stream(batch_events):
@@ -469,25 +509,27 @@ async def _accept_response(
     message: Message,
     steer: StreamSteerHook | None,
 ) -> bool:
-    """Accept a completed response; return whether the loop may proceed after its post-turn hooks."""
+    """Accept a completed response and check whether its tool calls may be admitted."""
     _accept_turn(message, state, progress, tracker)
     if hooks.on_login_fallback is not None and tracker.login_fallback is not None:
         hooks.on_login_fallback(tracker.login_fallback)
     _notify_usage_updated(hooks, state)
-    await _after_turn(hooks, state, request, message)
     if message.tool_calls and _interrupted(hooks):
-        _discard_unstarted_batch(state, message, steer)
+        if (prose := _discard_unstarted_batch(state, message, steer)) is not None:
+            await _after_turn(hooks, state, request, prose)
         return False
+    if not message.tool_calls:
+        await _after_turn(hooks, state, request, message)
     return True
 
 
-def _discard_unstarted_batch(state: LoopState, message: Message, steer: StreamSteerHook | None) -> None:
+def _discard_unstarted_batch(state: LoopState, message: Message, steer: StreamSteerHook | None) -> Message | None:
     """Keep the prose but never replay calls that did not get answers."""
     prose = message.get_content_string()
     # Native replay payloads may embed tool calls even when the normalized field is cleared.
     position = next(i for i in reversed(range(len(state.messages))) if state.messages[i] is message)
     if prose.strip():
-        state.messages[position] = Message(
+        kept = state.messages[position] = Message(
             role="assistant",
             content=prose,
             id=message.id,
@@ -498,10 +540,13 @@ def _discard_unstarted_batch(state: LoopState, message: Message, steer: StreamSt
                 portable_replay=True,
             ),
         )
+        return kept
+    state.messages.pop(position)
+    if steer is not None:
+        steer.record_aborted_usage(state.record, (message,))
     else:
-        state.messages.pop(position)
-        if steer is not None:
-            steer.record_aborted_usage(state.record, (message,))
+        carry_request_usage(state.record, (message,))
+    return None
 
 
 def _end_for_failing_tool(tool_name: str, state: LoopState, progress: _Progress) -> TextDelta:
@@ -563,9 +608,9 @@ async def _before_request(hooks: LoopHooks, state: LoopState) -> RequestDecision
     return SendRequest()
 
 
-async def _continue_after_text(hooks: LoopHooks, state: LoopState, turn: TurnCompleted) -> bool:
+async def _continue_after_text(hooks: LoopHooks, state: LoopState, turn: TurnCompleted) -> ContinueText | None:
     if _interrupted(hooks):
-        return False
+        return None
     for hook in hooks.continue_after_text:
         decision = await hook(state, turn)
         if isinstance(decision, PassText):
@@ -573,13 +618,13 @@ async def _continue_after_text(hooks: LoopHooks, state: LoopState, turn: TurnCom
         if isinstance(decision, ContinueText):
             limit = state._request_limit
             if limit == "max_tool_calls":
-                return False
+                return None
             # Let the request boundary report a model budget stop without appending an unsent notice.
             if decision.notice is not None and limit is None:
                 state.messages.append(decision.notice)
-            return True
+            return decision
         break
-    return False
+    return None
 
 
 def _notify_usage_updated(hooks: LoopHooks, state: LoopState) -> None:
@@ -638,6 +683,8 @@ def _in_flight_state(state: LoopState, tracker: StreamTracker, received: Message
 
 async def _after_turn(hooks: LoopHooks, state: LoopState, request: ModelRequest, message: Message) -> None:
     """Run the post-turn hooks in order after one completed model turn has been accepted."""
+    if request.optional_tail_id is not None and (message.tool_calls or message.get_content_string().strip()):
+        state.messages.insert(-1, request.messages[-1])
     for hook in hooks.after_turn:
         await hook(state, request, message)
 
@@ -667,7 +714,7 @@ async def _run_tool_batch(
     state: LoopState,
     progress: _Progress,
     hooks: LoopHooks,
-    max_tool_calls_per_turn: int | None,
+    request: ModelRequest,
     nested_host: NestedToolHost | None,
 ) -> AsyncIterator[ToolStarted | ToolProgress | ToolCompleted | TextDelta]:
     """Answer one assistant message's tool calls with what ``answer_tool_calls`` gives, else plan and run them.
@@ -689,13 +736,14 @@ async def _run_tool_batch(
             message.tool_calls,
             state.offered.functions,
             calls_so_far=record.counted_tool_calls,
-            max_tool_calls_per_turn=max_tool_calls_per_turn,
+            max_tool_calls_per_turn=state.max_tool_calls_per_turn,
             entity=_entity(record),
             failing_tools=record.failing_tools,
         )
         if hooks.plan_tool_batch is not None and batch.planned:
             batch = await _plan_with_hook(hooks.plan_tool_batch, state, batch)
     _record_batch(record, batch)
+    await _after_turn(hooks, state, request, message)
     _notify_usage_updated(hooks, state)
     planned = batch.planned
     if hooks.before_dispatch is not None:
@@ -987,18 +1035,23 @@ async def _stamp_request_identity(model: ModelProvider, request: ModelRequest, t
         turn.message.meta = replace(meta, request_identity=request_identity, cache_routing=cache_routing)
 
 
-class _SteeredBeforeOutput:
+class _StoppedBeforeOutput:
     """End the loop as completed without accepting an assistant message for this request."""
 
 
 @dataclass(frozen=True, slots=True)
 class _RetryEmptyOutput:
-    """Continue the loop with a corrective notice rather than accepting the assistant message."""
+    """Make another logical request with a corrective notice instead of accepting the assistant message."""
 
     notice: Message
 
 
-type _StreamItem = StreamEvent | _SteeredBeforeOutput | BaseException | None  # None is EOF.
+class _RetryWithoutOptionalInput:
+    """Resend this logical request without the optional tail that did not fit."""
+
+
+type _TurnResult = TurnCompleted | _StoppedBeforeOutput | _RetryEmptyOutput | _RetryWithoutOptionalInput
+type _StreamItem = StreamEvent | _StoppedBeforeOutput | BaseException | None  # None is EOF.
 
 
 async def _cancel_stream_tasks(*tasks: asyncio.Future[Any] | None) -> None:
@@ -1017,7 +1070,7 @@ async def _produce_request_events(
 ) -> None:
     """Keep the provider's scopes on this task across pulls and through stream closure."""
     if interrupted is not None and interrupted():
-        await items.put(_SteeredBeforeOutput())
+        await items.put(_StoppedBeforeOutput())
         return
     terminal: BaseException | None = None
     try:
@@ -1038,7 +1091,7 @@ async def _request_events(  # noqa: C901, PLR0912
     stream: Callable[[], AsyncIterator[StreamEvent]],
     steer: StreamSteerHook,
     interrupted: Callable[[], bool] | None,
-) -> AsyncIterator[StreamEvent | _SteeredBeforeOutput]:
+) -> AsyncIterator[StreamEvent | _StoppedBeforeOutput]:
     """Race raw events against Steer without moving a provider's stream between tasks."""
     items = asyncio.Queue[_StreamItem](maxsize=1)
     advance, stopping = asyncio.Event(), asyncio.Event()
@@ -1064,7 +1117,7 @@ async def _request_events(  # noqa: C901, PLR0912
                     return
                 if isinstance(item, BaseException):
                     raise item
-                if isinstance(item, _SteeredBeforeOutput):
+                if isinstance(item, _StoppedBeforeOutput):
                     break
                 if waiter is not None and (isinstance(item, TurnCompleted) or commits_attempt(item)):
                     await _cancel_stream_tasks(waiter)
@@ -1080,7 +1133,7 @@ async def _request_events(  # noqa: C901, PLR0912
         stopping.set()
         # Even on Stop, wait for the producer to unwind all provider scopes on its own task before we exit.
         await _cancel_stream_tasks(producer, waiter, pending)
-    yield _SteeredBeforeOutput()
+    yield _StoppedBeforeOutput()
 
 
 async def _stream_turn(  # noqa: C901, PLR0912, PLR0915
@@ -1092,7 +1145,8 @@ async def _stream_turn(  # noqa: C901, PLR0912, PLR0915
     *,
     steer: StreamSteerHook | None,
     retry_notice: Message | None,
-) -> AsyncIterator[TextDelta | ReasoningDelta | TurnCompleted | _SteeredBeforeOutput | _RetryEmptyOutput]:
+    retrying_without_tail: bool,
+) -> AsyncIterator[TextDelta | ReasoningDelta | _TurnResult]:
     """Stream one request, yielding its deltas and then its finished turn.
 
     The finished turn records the identity of ``request`` (``llm.request_identity``), unless a pipeline stage answered
@@ -1105,16 +1159,18 @@ async def _stream_turn(  # noqa: C901, PLR0912, PLR0915
     record, budget, control = state.record, state.model_call_budget, hooks.turn_control
 
     def start_stream() -> AsyncIterator[StreamEvent]:
-        record.model_calls = budget._start_request() if budget is not None else (record.model_calls or 0) + 1
-        if retry_notice is not None:
+        if not retrying_without_tail:
+            record.model_calls = budget._start_request() if budget is not None else (record.model_calls or 0) + 1
+        if retry_notice is not None and request.optional_tail_id is None:
             state.staged_message_ids.remove(retry_notice.id)
-        if control is not None:
+        if control is not None and not retrying_without_tail:
             control.request_started()
         return model.stream(request)
 
     turn: TurnCompleted | None = None
-    steered: _SteeredBeforeOutput | None = None
+    steered: _StoppedBeforeOutput | None = None
     handed_off = False
+    committed = False
     committed_hosted_work = False
     shown: list[str] = []
     try:
@@ -1122,9 +1178,11 @@ async def _stream_turn(  # noqa: C901, PLR0912, PLR0915
         events = start_stream() if steer is None else _request_events(start_stream, steer, interrupted)
         async with closing_async_stream(events):
             async for event in events:
-                if isinstance(event, _SteeredBeforeOutput):
+                if isinstance(event, _StoppedBeforeOutput):
                     steered = event
                     break
+                if request.optional_tail_id is not None:
+                    committed = committed or commits_attempt(event)
                 tracker.observe(event)
                 if isinstance(event, UsageReported):
                     if (received := tracker.reported.received) is not None and received.reported:
@@ -1171,9 +1229,22 @@ async def _stream_turn(  # noqa: C901, PLR0912, PLR0915
             yield _RetryEmptyOutput(notice)
             return
         await _stamp_request_identity(model, request, turn)
-        yield turn
+        if retry_notice is not None:
+            state.staged_message_ids.discard(retry_notice.id)
+        yield replace(turn, omitted_optional_tail=True) if retrying_without_tail else turn
         # The consumer asked for more, so it holds the turn and accepts it before its next suspension point.
         handed_off = True
+    except (ContextWindowExceeded, RequiredInputUnavailableError):
+        if request.optional_tail_id is None or committed or (turn is not None and turn.message.tool_calls):
+            raise
+        # Keep usage from declined routes without changing the answering model or replay history.
+        billing_messages = []
+        recorded_usage = _keep_unaccepted(billing_messages, record, turn, tracker, "", stamp_model=False)
+        handed_off = True
+        carry_request_usage(record, billing_messages)
+        if recorded_usage:
+            _notify_usage_updated(hooks, state)
+        yield _StoppedBeforeOutput() if request.requires_optional_tail else _RetryWithoutOptionalInput()
     finally:
         if not handed_off and _keep_unaccepted(state.messages, record, turn, tracker, "".join(shown)):
             _notify_usage_updated(hooks, state)
@@ -1185,6 +1256,8 @@ def _keep_unaccepted(
     turn: TurnCompleted | None,
     tracker: StreamTracker,
     shown: str,
+    *,
+    stamp_model: bool = True,
 ) -> bool:
     """Keep a cut-off request under its answering identity and return whether new usage or a turn was recorded."""
     metrics = record.metrics
@@ -1194,12 +1267,13 @@ def _keep_unaccepted(
     if turn is not None:
         sums_attempts = turn.message.meta.aggregate_usage
         answered = answering_identity(turn.message, tracker.identity)
-        _stamp_answering_model(record, answered, tracker.model_name)
+        if stamp_model:
+            _stamp_answering_model(record, answered, tracker.model_name)
         _keep_cut_off(messages, metrics, answered, turn.message.metrics, shown, sums_attempts=sums_attempts)
         return True
     active_billed = tracker.reported.received
     active_reported = active_billed is not None and active_billed.reported
-    if tracker.answered or active_reported:
+    if stamp_model and (tracker.answered or active_reported):
         _stamp_answering_model(record, tracker.identity, tracker.model_name)
     _keep_cut_off(
         messages,
@@ -1222,7 +1296,7 @@ def _validate_completed_turn(turn: TurnCompleted | None, *, provider: str) -> Tu
     has_calls = bool(msg.tool_calls)
     if not has_calls and has_text:
         return turn
-    if stop == "output_limit" and turn.raw_stop_reason == "model_context_window_exceeded":
+    if turn.context_window_exceeded:
         error_msg = "Model stopped with model_context_window_exceeded before completing the response"
         raise ContextWindowExceeded(error_msg, provider=provider, provider_code=turn.raw_stop_reason)
     detail = f" ({turn.raw_stop_reason})" if turn.raw_stop_reason else ""
@@ -1321,6 +1395,7 @@ __all__ = [
     "LoopState",
     "LoopStopReason",
     "ModelCallBudget",
+    "OptionalInputHook",
     "PassText",
     "PlanToolBatchHook",
     "RequestDecision",

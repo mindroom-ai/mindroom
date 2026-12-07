@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import replace
+from threading import Event
 from typing import TYPE_CHECKING
 
 import pytest
@@ -21,21 +22,23 @@ from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
 from mindroom.script_runs import manager as manager_module
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
 from mindroom.script_runs.models import ScriptRunState
-from mindroom.workflow_runs import agent_nodes
+from mindroom.workflow_runs import agent_nodes, peers
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs import nodes as nodes_module
 from mindroom.workflow_runs.models import WorkflowNodeState, WorkflowRunState
 from mindroom.workflow_runs.structured import schema_prompt
+from tests.conftest import SETTLE_TIMEOUT_SECONDS
 from tests.fakes.scripted_model import Await, answer, calls, tool_call, usage
 from tests.tool_job_helpers import JobApprovalCards, wait_for_status
 from tests.workflow_helpers import NodeFailed, WorkflowStack, tool_args, workflow_stack
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Sequence
     from pathlib import Path
 
-    from mindroom.tool_jobs.runtime import BackgroundJob
+    from mindroom.tool_jobs.runtime import BackgroundJob, BackgroundOutcome, _Entry
     from mindroom.workflow_runs.models import WorkflowNode
+    from mindroom.workflow_runs.store import WorkflowRunStore
 
 _PROMPT: dict[str, object] = {"prompt": "Do the long task"}
 _APPEND = tool_args("counter", "append", line="a")
@@ -153,6 +156,81 @@ async def test_restart_before_the_first_tool_call_continues_with_the_full_prompt
 
 
 @pytest.mark.asyncio
+async def test_restart_during_first_request_keeps_held_peer_mail(stack: WorkflowStack) -> None:
+    """An unanswered first request must not acknowledge mail the restarted child still needs."""
+    args, meta = {"prompt": "Review the draft", "name": "reviewer"}, {"name": "reviewer"}
+    mail = "Review the appendix first"
+    assert (await stack.result("@1", "send", {"to": "reviewer", "text": mail}))["held"]
+    model = stack.child_script([Await(asyncio.Event().wait), *answer("never")])
+    await stack.submit("@0", "agent", args, meta)
+    await stack.until(lambda: len(model.requests) == 1)
+    assert mail in _sent(stack)
+
+    await _restarted(stack, calls(tool_call("read_peer_messages", "inbox")), answer("done"))
+
+    assert await stack.result("@0", "agent", args, meta) == "done"
+    assert mail in _sent(stack, 0)
+    assert [
+        json.loads(str(message.content))
+        for message in stack.models["watcher"].requests[1].messages
+        if message.role == "tool"
+    ] == [{"messages": []}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cursor_committed", [False, True], ids=["before-cursor", "after-cursor"])
+async def test_crash_after_accepting_peer_mail_keeps_the_answer_and_acknowledges_once(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    cursor_committed: bool,
+) -> None:
+    """The exact same generation continues from its saved answer, with no duplicate automatic or explicit read."""
+    loop = asyncio.get_running_loop()
+    reached, release = asyncio.Event(), Event()
+    commit = peers.ack_unread
+
+    def stop_at_cursor(store: WorkflowRunStore, run_id: str, reader: peers.NodeRef, seqs: Sequence[int]) -> None:
+        if cursor_committed:
+            commit(store, run_id, reader, seqs)
+        loop.call_soon_threadsafe(reached.set)
+        assert release.wait(SETTLE_TIMEOUT_SECONDS)
+        if not cursor_committed:
+            commit(store, run_id, reader, seqs)
+
+    monkeypatch.setattr(peers, "ack_unread", stop_at_cursor)
+    args, meta = {"prompt": "Review the draft", "name": "reviewer"}, {"name": "reviewer"}
+    mail, draft = "Review the appendix first", "I found the appendix."
+    await stack.result("@1", "send", {"to": "reviewer", "text": mail})
+    stack.child_script(answer(draft))
+    await stack.submit("@0", "agent", args, meta)
+    await asyncio.wait_for(reached.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
+    before = _node(stack)
+
+    # kill() snapshots the databases before its first await, then lets the old tasks unwind.
+    loop.call_soon(release.set)
+    await stack.kill()
+    reader = peers.NodeRef(before.key, before.generation, "reviewer")
+    with peers.peek_unread(stack.store, stack.run_id, reader, ("reviewer", "*")) as unread:
+        assert [entry["text"] for _, entry in unread] == ([] if cursor_committed else [mail])
+
+    model = stack.child_script(calls(tool_call("read_peer_messages", "inbox")), answer("done"))
+    await stack.continue_agents()
+    assert await stack.recover() == [stack.run_id]
+    assert await stack.result("@0", "agent", args, meta) == "done"
+    assert _node(stack).generation == before.generation
+
+    first, second = model.requests
+    (received,) = [message for message in first.messages if message.meta.runtime_event == "workflow_peer"]
+    assert received.from_history
+    assert mail in received.get_content_string()
+    assert any(message.from_history and message.content == draft for message in first.messages)
+    assert [json.loads(str(message.content)) for message in second.messages if message.role == "tool"] == [
+        {"messages": []},
+    ]
+
+
+@pytest.mark.asyncio
 async def test_continuation_after_a_tool_call_is_sent_the_whole_prompt_however_long(stack: WorkflowStack) -> None:
     """What the call asks for may stand at the end of a long prompt: the continued agent is sent all of it."""
     prompt = "Append a line. " + "x" * 9_000 + " Then answer with the word tide."
@@ -204,6 +282,57 @@ async def test_agent_that_cannot_be_continued_after_a_tool_call_is_indeterminate
         await stack.result("@0", "agent", _PROMPT)
     assert (stopped.value.kind, _node(stack).state) == ("indeterminate", WorkflowNodeState.INDETERMINATE)
     assert (stack.node_job("@0").status, stack.counting_tool.lines, len(_node_jobs(stack))) == ("interrupted", ["a"], 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wrote", [False, True])
+async def test_recovery_settles_a_pending_timeout_cancellation(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    wrote: bool,
+) -> None:
+    """Recovery reads the cause from the durable cancellation, without the waiter that asked for it."""
+    await _working(stack, after_append=wrote)
+    before = stack.node_job("@0")
+    cleanup, release = stack.jobs._cleanup, asyncio.Event()
+
+    async def held_cleanup(entry: _Entry) -> BackgroundOutcome | None:
+        await release.wait()
+        return await cleanup(entry)
+
+    monkeypatch.setattr(stack.jobs, "_cleanup", held_cleanup)
+    try:
+        await stack.jobs.request_cancel(before.job_id, adapter_patch={agent_nodes._WORKFLOW_TIMED_OUT_KEY: True})
+        assert stack.node_job("@0").status == "cancel_requested"
+        # Snapshot the request before the old runtime can publish the terminal cancellation.
+        asyncio.get_running_loop().call_soon(release.set)
+        await stack.kill()
+    finally:
+        release.set()
+
+    job = stack.node_job("@0")
+    assert job.status == "cancelled"
+    assert job.adapter[agent_nodes._WORKFLOW_TIMED_OUT_KEY] is True
+    assert delegation_child(job).delegation_id == delegation_child(before).delegation_id
+    assert await stack.recover() == [stack.run_id]
+
+    # Read the saved outcome without submitting a call that might immediately retry a safe timeout.
+    run = stack.store.get_run(stack.run_id)
+    async with stack.engine.condition(run.run_id):
+        assert not await nodes_module.reconcile(stack.engine, run, _node(stack), run.epoch)
+
+    node = _node(stack)
+    assert node.error is not None
+    assert str(node.error["message"]).startswith(agent_nodes._TIMED_OUT)
+    if wrote:
+        assert (node.state, node.error["kind"], node.error["cause"]) == (
+            WorkflowNodeState.INDETERMINATE,
+            "indeterminate",
+            "timeout",
+        )
+    else:
+        assert node.state is WorkflowNodeState.FAILED
+        assert node.error == {"kind": "timeout", "message": agent_nodes._TIMED_OUT}
 
 
 @pytest.mark.asyncio

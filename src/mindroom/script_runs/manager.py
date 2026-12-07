@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 from weakref import WeakValueDictionary
 
+from mindroom.agent_cli_launchers import local_agent_cli_bin_dir
 from mindroom.ai_policy import agent_ai_policy_scope
 from mindroom.background_tasks import run_blocking_until_complete, run_coroutine_until_complete
 from mindroom.config.resolution import agent_policy
@@ -29,6 +30,7 @@ from mindroom.path_confinement import (
     resolve_path_within_root,
     write_file_within_root,
 )
+from mindroom.runtime_env_policy import scrub_active_service_venv_env
 from mindroom.script_runs import launch_contract
 from mindroom.script_runs.models import (
     TERMINAL_SCRIPT_RUN_STATES,
@@ -897,11 +899,12 @@ class ScriptRunManager:
         if ready.cancel_requested_at is not None:
             return await self._complete_cancel_before_spawn(ready)
         socket_path = await asyncio.to_thread(ensure_shell_supervisor)
-        environment = {**os.environ, **context.runtime_paths.process_env}
-        # The script runs on MindRoom's interpreter, so its `mindroom-agent` comes first on PATH.
+        inherited_env = {**os.environ, **context.runtime_paths.process_env}
+        environment = scrub_active_service_venv_env(inherited_env, process_env=inherited_env, cwd=workspace)
+        # Keep our CLI on PATH without also exposing the service interpreter or package installers.
+        launcher_bin = await asyncio.to_thread(local_agent_cli_bin_dir, context.runtime_paths.storage_root)
         environment["PATH"] = (
-            subprocess_path_with_prepends(environment.get("PATH"), prepend_entries=(str(Path(sys.executable).parent),))
-            or ""
+            subprocess_path_with_prepends(environment.get("PATH"), prepend_entries=(launcher_bin,)) or launcher_bin
         )
         try:
             refusal = await launch_supervised_script(

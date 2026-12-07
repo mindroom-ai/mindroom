@@ -146,6 +146,10 @@ class WarmCacheUnavailableError(RuntimeError):
     """A warm-cache-only request was not dispatched because its route or cache could not be guaranteed."""
 
 
+class RequiredInputUnavailableError(RuntimeError):
+    """An uncommitted continuation could not be served by any route with its required input."""
+
+
 class ModelOutputLimitError(RuntimeError):
     """A run stopped at the output limit before the model could return text or complete its tool calls."""
 
@@ -193,8 +197,10 @@ def is_transient_status(status: int | None) -> bool:
     return status in _TRANSIENT_CLIENT_STATUSES or status in _SERVER_ERROR_RANGE
 
 
-def fails_over(error: ProviderError) -> bool:
+def fails_over(error: ProviderError | RequiredInputUnavailableError) -> bool:
     """Return whether ``error`` means the provider cannot serve now, so another model may answer the request."""
+    if isinstance(error, RequiredInputUnavailableError):
+        return False
     if error.code in {QUOTA_EXHAUSTED, TOKENS_PER_MINUTE, TLS_CERTIFICATE_ERROR}:
         return True
     if isinstance(error, ContextWindowExceeded):
@@ -230,6 +236,7 @@ __all__ = [
     "ProviderError",
     "ProviderUnavailable",
     "RateLimited",
+    "RequiredInputUnavailableError",
     "ToolFreeRequestUnsupported",
     "WarmCacheUnavailableError",
     "fails_over",

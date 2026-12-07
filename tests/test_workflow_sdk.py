@@ -235,8 +235,34 @@ def test_failed_tool_raises_tool_error_with_kind(gateway: FakeWorkflowGateway, s
     with pytest.raises(sdk.ToolError, match=r"The call may have run\.") as raised:
         sdk.tool("files", "write", path="a.txt")
     assert raised.value.kind == "indeterminate"
+    assert raised.value.cause is None
     assert raised.value.call_id is raised.value.status is None
     assert isinstance(raised.value, sdk.WorkflowError)
+
+
+@pytest.mark.usefixtures("in_main")
+@pytest.mark.parametrize(
+    ("extra", "expected"),
+    [({}, None), ({"cause": ""}, None), ({"cause": False}, None), ({"cause": "timeout"}, "timeout")],
+)
+def test_indeterminate_agent_error_keeps_only_a_nonempty_string_cause(
+    gateway: FakeWorkflowGateway,
+    sdk: ModuleType,
+    extra: dict[str, object],
+    expected: str | None,
+) -> None:
+    """A diagnostic cause doesn't replace the kind a script must use for replay safety."""
+    error = {"kind": "indeterminate", "message": "The call may have run.", **extra}
+    gateway.respond = lambda _request: {"state": "failed", "error": error}
+    with pytest.raises(sdk.AgentError, match=r"The call may have run\.") as raised:
+        sdk.agent("Say hi")
+    assert (raised.value.kind, raised.value.cause) == ("indeterminate", expected)
+
+
+@pytest.mark.parametrize("error_type", [workflow_sdk.WorkflowError, workflow_sdk.AgentError, workflow_sdk.ToolError])
+def test_workflow_error_cause_is_optional(error_type: type[workflow_sdk.WorkflowError]) -> None:
+    """Every SDK call error can still be constructed without a diagnostic cause."""
+    assert error_type("The call failed.").cause is None
 
 
 @pytest.mark.usefixtures("in_main")

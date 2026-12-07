@@ -24,6 +24,7 @@ from mindroom.agent_loop.model_loop import (
     ModelCallBudget,
     SendRequest,
     StreamSteerHook,
+    TurnLoopControl,
 )
 from mindroom.agent_loop.output_limit import _CUT_OFF_TOOL_CALL_RESULT, OutputLimitPolicy
 from mindroom.agent_loop.run import drive_run, resume_agent, resumed_record, run_agent
@@ -1723,6 +1724,48 @@ async def test_cancellation_mid_stream_settles_the_received_usage_once() -> None
     assert record.metrics.details is not None
     assert len(record.metrics.details["model"]) == 1
     assert record.content is None
+
+
+@pytest.mark.parametrize("interrupted_reply", [None, "", "I found the note."], ids=["admitted", "tool-only", "prose"])
+async def test_optional_input_after_tool_response_is_checkpointable(interrupted_reply: str | None) -> None:
+    interrupted = False
+    control = Mock(spec=TurnLoopControl)
+    control.is_interrupted.side_effect = lambda: interrupted
+    control.stream_steer.return_value = None
+    mail = Message(role="user", content="A detail from a peer")
+    checkpoints: list[tuple[Message, list[str], list[Message]]] = []
+
+    async def reached_answer() -> None:
+        nonlocal interrupted
+        interrupted = interrupted_reply is not None
+
+    async def optional_input(state: LoopState) -> Message | None:
+        return mail if state.request_index == 0 else None
+
+    async def checkpoint(state: LoopState, request: ModelRequest, message: Message) -> None:
+        if request.optional_tail_id is not None:
+            call_ids = [tool.tool_call_id for tool in state.record.tools or []]
+            checkpoints.append((message, call_ids, list(state.messages)))
+
+    first = calls(tool_call("echo", "call-1", text="ok"), content=interrupted_reply or None)
+    model = ScriptedModel([[*first, Await(reached_answer)], answer("done")])
+    messages = _prompt()
+    await run_loop(
+        spec(model, toolkit(echo)),
+        messages,
+        hooks=LoopHooks(optional_input=optional_input, turn_control=control, after_turn=(checkpoint,)),
+    )
+
+    if interrupted_reply == "":
+        assert checkpoints == []
+        assert mail not in messages
+    else:
+        ((saved, calls_recorded, history),) = checkpoints
+        assert history[-2:] == [mail, saved]
+        assert calls_recorded == (["call-1"] if interrupted_reply is None else [])
+        if interrupted_reply is not None:
+            assert saved.content == interrupted_reply
+            assert not saved.tool_calls
 
 
 @pytest.mark.parametrize("retried", [False, True], ids=["one-attempt", "retried-sum"])

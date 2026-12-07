@@ -238,34 +238,36 @@ def _debate_scenario() -> _Scenario:
     return {"proposal": "Adopt SQLite"}, handle, check
 
 
-def _team_backend_turn(outs: list[dict[str, Any]]) -> list[ScriptStep]:
-    if len(outs) == 0:
+def _team_backend_turn(outs: list[dict[str, Any]], inbox: list[str]) -> list[ScriptStep]:
+    if not outs:
         return calls(tool_call("send_peer_message", "b1", to="frontend", text="v1: {id, name}"))
-    if len(outs) == 1:
-        return calls(tool_call("read_peer_messages", "b2", wait_seconds=600))
-    if len(outs) == 2:
-        assert any("avatar" in m["text"] for m in outs[1]["messages"])
-        return calls(tool_call("set_shared_state", "b3", key="contract", value={"fields": ["id", "name", "avatar"]}))
-    return answer("API built")
+    if outs[-1].get("saved"):
+        return answer("API built")
+    if not any("avatar" in text for text in inbox):
+        assert len(outs) == 1
+        return calls(tool_call("read_peer_messages", "b2", wait_seconds=20))
+    return calls(tool_call("set_shared_state", "b3", key="contract", value={"fields": ["id", "name", "avatar"]}))
 
 
-def _team_frontend_turn(outs: list[dict[str, Any]]) -> list[ScriptStep]:
-    if len(outs) == 0:
-        return calls(tool_call("read_peer_messages", "f1", wait_seconds=600))
-    if len(outs) == 1:
-        assert any("v1" in m["text"] for m in outs[0]["messages"])
-        return calls(tool_call("send_peer_message", "f2", to="backend", text="add avatar field"))
-    return answer("UI built")
+def _team_frontend_turn(outs: list[dict[str, Any]], inbox: list[str]) -> list[ScriptStep]:
+    if outs and "delivered" in outs[-1]:
+        return answer("UI built")
+    if not any("v1" in text for text in inbox):
+        assert not outs
+        return calls(tool_call("read_peer_messages", "f1", wait_seconds=20))
+    return calls(tool_call("send_peer_message", "f2", to="backend", text="add avatar field"))
 
 
 def _team_scenario() -> _Scenario:
     def handle(req: ModelRequest) -> list[ScriptStep]:
         prompt = _user_texts(req)[0]
         outs = _tool_outputs(req)
+        inbox = [m.get_content_string() for m in req.messages if m.meta.runtime_event == "workflow_peer"]
+        inbox.extend(mail["text"] for out in outs for mail in out.get("messages", []))
         if prompt.startswith("Build the API"):
-            return _team_backend_turn(outs)
+            return _team_backend_turn(outs, inbox)
         if prompt.startswith("Build the UI"):
-            return _team_frontend_turn(outs)
+            return _team_frontend_turn(outs, inbox)
         assert "avatar" in prompt
         assert "API built" in prompt
         assert "UI built" in prompt

@@ -115,11 +115,16 @@ _BAD_LIMIT = "max_concurrent must be a whole number of at least 1."
 
 
 class WorkflowError(RuntimeError):
-    """Base error; `kind` is a stable word and the message says what to do next."""
+    """Base error; `kind` governs replay safety and the message says what to do next.
 
-    def __init__(self, message: str, *, kind: str = "failed") -> None:
+    `cause` is optional diagnostic metadata: `"timeout"` on an indeterminate agent call explains why it stopped.
+    With `kind == "indeterminate"`, always check for side effects before retrying, regardless of `cause`.
+    """
+
+    def __init__(self, message: str, *, kind: str = "failed", cause: str | None = None) -> None:
         super().__init__(message)
         self.kind = kind
+        self.cause = cause
 
 
 class AgentError(WorkflowError):
@@ -138,10 +143,11 @@ class ToolError(WorkflowError):
         message: str,
         *,
         kind: str = "failed",
+        cause: str | None = None,
         call_id: str | None = None,
         status: str | None = None,
     ) -> None:
-        super().__init__(message, kind=kind)
+        super().__init__(message, kind=kind, cause=cause)
         self.call_id = call_id
         self.status = status
 
@@ -361,7 +367,12 @@ def _failure(receipt: dict[str, object], error_type: type[WorkflowError]) -> Wor
     """Return what a call whose node ended without a result raises: its message, and its kind to branch on."""
     details = cast("dict[str, object]", receipt.get("error") or {})
     message = str(details.get("message") or f"The call ended {receipt['state']}.")
-    return error_type(message, kind=str(details.get("kind") or receipt["state"]))
+    raw_cause = details.get("cause")
+    return error_type(
+        message,
+        kind=str(details.get("kind") or receipt["state"]),
+        cause=raw_cause if isinstance(raw_cause, str) and raw_cause else None,
+    )
 
 
 def _check_options(function: str, given: Iterable[str], allowed: frozenset[str]) -> None:

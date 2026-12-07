@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import TYPE_CHECKING, Literal, Never, cast
 
@@ -302,16 +302,26 @@ def _transient() -> ProviderUnavailable:
 
 
 @pytest.mark.asyncio
-async def test_an_exhausted_chain_surfaces_the_last_failure() -> None:
-    last = RateLimited("still limited", provider="Bedrock", status_code=429)
+@pytest.mark.parametrize("required_input", [False, True])
+async def test_an_exhausted_chain_surfaces_the_last_failure(*, required_input: bool) -> None:
+    last = _transient() if required_input else RateLimited("still limited", provider="Bedrock", status_code=429)
     provider = _with_fallbacks(
         _Model("primary", [[_quota()]]),
         _Model("codex", [[_transient()]]),
         _Model("b", [[last]]),
     )
 
-    with pytest.raises(RateLimited) as raised:
-        await drain(provider, _request())
+    request = _request()
+    if required_input:
+        mail = Message(role="user", content="Another detail")
+        request = replace(
+            request,
+            messages=(*request.messages, mail),
+            optional_tail_id=mail.id,
+            requires_optional_tail=True,
+        )
+    with pytest.raises(type(last)) as raised:
+        await drain(provider, request)
 
     assert raised.value is last
 
