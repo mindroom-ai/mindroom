@@ -36,10 +36,9 @@ from mindroom.tool_jobs.runtime import waited_for_approval, waited_for_user
 from mindroom.tool_system.events import format_tool_completed_event
 from mindroom.tool_system.runtime_context import live_plugins, require_tool_runtime_context
 from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT
-from mindroom.workflow_runs.peer_delivery import reconcile_peer_delivery
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Awaitable, Callable, Sequence
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -64,7 +63,12 @@ _RESTART_CONTINUATION_LIMIT = 2
 _MAX_TASK_CHARACTERS = 8_000
 
 
-async def continued_subagent_job(job: BackgroundJob, runtime: ToolJobRuntime) -> JobSpec | str:
+async def continued_subagent_job(
+    job: BackgroundJob,
+    runtime: ToolJobRuntime,
+    *,
+    reconcile_run: Callable[[DelegationChild, RunRecord], Awaitable[None]] | None = None,
+) -> JobSpec | str:
     """Return what subagent job ``job`` runs on as after a restart cut its child's turn short, or why it ends instead.
 
     Called in the tool context of the job's conversation, as a reply's ``continue_subagent`` call is. The child's
@@ -95,9 +99,9 @@ async def continued_subagent_job(job: BackgroundJob, runtime: ToolJobRuntime) ->
     if isinstance(sent, str):
         return sent
     prompt, paused, run = sent
-    # The stopped turn's transcript has been recovered, and this context owns its workflow store.
-    if run is not None:
-        await reconcile_peer_delivery(child, run)
+    # Settle effects of the already recovered turn before authorizing further work.
+    if run is not None and reconcile_run is not None:
+        await reconcile_run(child, run)
     authorized = _authorize_continuation(
         child,
         prompt,

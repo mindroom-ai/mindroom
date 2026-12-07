@@ -30,7 +30,7 @@ from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import current_execution_identity, live_runtime_config
 from mindroom.tool_system.tool_access import ToolKey
 from mindroom.tool_system.tool_hooks import given_secret_masker, implicit_tool_read_allowed
-from mindroom.workflow_runs.peers import MAX_PEER_BYTES, NodeRef, ack_unread, peek_unread
+from mindroom.workflow_runs import peers
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -70,7 +70,7 @@ _PEER_ENGINE: ContextVar[WorkflowEngine | None] = ContextVar("headless_workflow_
 _MAIL_HEADER = "Unread workflow peer messages:\n"
 _PEER_READER = ToolKey("workflow_peers", "read_peer_messages")
 
-type _Inbox = tuple[WorkflowRunStore, str, NodeRef, tuple[str, ...]]
+type _Inbox = tuple[WorkflowRunStore, str, peers.NodeRef, tuple[str, ...]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,7 +163,7 @@ async def _inbox(child: DelegationChild) -> _Inbox | None:
     node = await asyncio.to_thread(engine.store.get_node, run_id, key)
     if node is None or node.stale or child.workflow_generation not in (None, node.generation):
         return None
-    reader = NodeRef(key, node.generation, node.name or f"n{node.seq}", node.session_key)
+    reader = peers.NodeRef(key, node.generation, node.name or f"n{node.seq}", node.session_key)
     names = (node.name, "*") if node.name else ("*",)
     return engine.store, run_id, reader, names
 
@@ -171,7 +171,7 @@ async def _inbox(child: DelegationChild) -> _Inbox | None:
 def _fits(sizer: RequestSizer, request: ModelRequest, limit: int | None, message: Message) -> bool:
     if limit is None:
         # No known model window: keep one automatic batch within the mailbox's own payload bound.
-        return len(message.get_content_string().encode()) <= MAX_PEER_BYTES
+        return len(message.get_content_string().encode()) <= peers.MAX_PEER_BYTES
     return sizer.size(replace(request, messages=(*request.messages, message))).tokens <= limit
 
 
@@ -188,7 +188,7 @@ def _delivery(
     seqs: list[int] = []
     entries: list[str] = []
     fitted = None
-    with peek_unread(*inbox) as unread:
+    with peers.peek_unread(*inbox) as unread:
         for seq, payload in unread:
             masked = {key: mask(value) for key, value in payload.items()}
             entries.append(json.dumps(masked, ensure_ascii=False, separators=(",", ":")))
@@ -217,7 +217,7 @@ async def _commit_delivery(
     checkpoint = replace(state.record, messages=list(state.history_messages))
     if await save_run_checkpoint(transcript, session, checkpoint) == "written":
         store, run_id, reader, _names = delivery.inbox
-        await asyncio.to_thread(ack_unread, store, run_id, reader, delivery.seqs)
+        await asyncio.to_thread(peers.ack_unread, store, run_id, reader, delivery.seqs)
     metadata.pop(WORKFLOW_PEER_ACK_SEQS)
 
 
@@ -228,7 +228,7 @@ async def reconcile_peer_delivery(child: DelegationChild, record: RunRecord) -> 
     if not seqs or (inbox := await _inbox(child)) is None:
         return
     store, run_id, reader, _names = inbox
-    await asyncio.to_thread(ack_unread, store, run_id, reader, seqs)
+    await asyncio.to_thread(peers.ack_unread, store, run_id, reader, seqs)
     metadata.pop(WORKFLOW_PEER_ACK_SEQS)
 
 

@@ -708,7 +708,7 @@ async def test_a_stopped_subagent_job_continues_only_for_a_synced_bot_and_a_prov
     coordinator._publisher = AsyncMock()
     prepared: list[str] = []
 
-    async def decline(stopped: BackgroundJob, _runtime: object) -> str:
+    async def decline(stopped: BackgroundJob, _runtime: object, **_kwargs: object) -> str:
         prepared.append(stopped.job_id)
         return "declined by the test"
 

@@ -1380,6 +1380,7 @@ __all__ = [
     "LoopState",
     "LoopStopReason",
     "ModelCallBudget",
+    "OptionalInputHook",
     "PassText",
     "PlanToolBatchHook",
     "RequestDecision",

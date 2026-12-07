@@ -22,7 +22,7 @@ from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
 from mindroom.script_runs import manager as manager_module
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
 from mindroom.script_runs.models import ScriptRunState
-from mindroom.workflow_runs import agent_nodes, peer_delivery, peers
+from mindroom.workflow_runs import agent_nodes, peers
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs import nodes as nodes_module
 from mindroom.workflow_runs.models import WorkflowNodeState, WorkflowRunState
@@ -188,7 +188,7 @@ async def test_crash_after_accepting_peer_mail_keeps_the_answer_and_acknowledges
     """The exact same generation continues from its saved answer, with no duplicate automatic or explicit read."""
     loop = asyncio.get_running_loop()
     reached, release = asyncio.Event(), Event()
-    commit = peer_delivery.ack_unread
+    commit = peers.ack_unread
 
     def stop_at_cursor(store: WorkflowRunStore, run_id: str, reader: peers.NodeRef, seqs: Sequence[int]) -> None:
         if cursor_committed:
@@ -198,7 +198,7 @@ async def test_crash_after_accepting_peer_mail_keeps_the_answer_and_acknowledges
         if not cursor_committed:
             commit(store, run_id, reader, seqs)
 
-    monkeypatch.setattr(peer_delivery, "ack_unread", stop_at_cursor)
+    monkeypatch.setattr(peers, "ack_unread", stop_at_cursor)
     args, meta = {"prompt": "Review the draft", "name": "reviewer"}, {"name": "reviewer"}
     mail, draft = "Review the appendix first", "I found the appendix."
     await stack.result("@1", "send", {"to": "reviewer", "text": mail})

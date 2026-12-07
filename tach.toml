@@ -4115,8 +4115,8 @@ depends_on = [
 visibility = [
     "mindroom._headless_workflow",
     "mindroom.custom_tools.workflow_peers",
-    "mindroom.delegation.continuation",
     "mindroom.loop_hooks",
+    "mindroom.orchestration.tool_job_runtime",
     "mindroom.workflow_runs.agent_nodes",
 ]
 
@@ -14849,6 +14849,7 @@ depends_on = [
     "mindroom.requester_identity",
     "mindroom.tool_system.settings",
     "mindroom.tool_system.context_scope",
+    "mindroom.workflow_runs.peer_delivery",
 ]
 visibility = [
     "mindroom.orchestrator",
@@ -14876,7 +14877,6 @@ depends_on = [
     "mindroom.tool_system.events",
     "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.tool_function",
-    "mindroom.workflow_runs.peer_delivery",
 ]
 visibility = ["mindroom.orchestration.tool_job_runtime"]
 
