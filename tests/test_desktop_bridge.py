@@ -2332,6 +2332,47 @@ async def test_escape_recovers_stopped_local_cdp_by_observing_chrome(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("blocked", [False, True], ids=["allowed", "blocked"])
+async def test_esc_checks_committed_redirect_without_navigating_again(
+    transport: AsyncMock,
+    browser_bridge: partial[DesktopBridge],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    blocked: bool,
+) -> None:
+    """A committed blocked redirect cannot serve the snapshot that clears the Esc latch."""
+    page = _FakePage(url="https://example.org/user")
+    browser, _manager = _fake_playwright_browser(monkeypatch, tmp_path, page, mode="cdp")
+    bridge = browser_bridge(browser)
+    [entry] = (await browser.execute("start", {})).payload["tabs"]
+    target = entry["targetId"]
+    requested = "https://93.184.216.34/start"
+    committed = asyncio.Event()
+
+    async def commit_redirect(_url: str, **_kwargs: object) -> None:
+        page.url = "http://127.0.0.1/landing" if blocked else "https://93.184.216.34/landing"
+        committed.set()
+        await asyncio.Future()
+
+    goto = AsyncMock(side_effect=commit_redirect)
+    monkeypatch.setattr(page, "goto", goto)
+    async with asyncio.timeout(3), asyncio.TaskGroup() as group:
+        navigate = _browser_action("navigate", targetId=target, targetUrl=requested, settleMs=0)
+        group.create_task(_handle(bridge, _event(navigate)))
+        await committed.wait()
+        await asyncio.to_thread(bridge._on_physical_escape)
+    interrupted = _response(transport)
+    assert interrupted.result["interrupted_by_user"] is True
+    assert interrupted.result["action_outcome"] == "unknown"
+    await _handle(bridge, _event(_browser_command("snapshot", 2, target)))
+    assert _response(transport).ok is not blocked
+    assert bridge._user_interrupted is blocked
+    goto.assert_awaited_once_with(requested, wait_until="domcontentloaded", timeout=page_snapshot.DEFAULT_TIMEOUT_MS)
+    assert not page.is_closed()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("fence", ["stop", "escape", "regrant", "expired-command"])
 async def test_prearmed_browser_dialog_uses_live_control_at_dispatch(
     transport: AsyncMock,

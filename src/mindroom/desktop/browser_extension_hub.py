@@ -230,7 +230,7 @@ class BrowserExtensionHub:
         self._bound_socket_inode: tuple[int, int] | None = None
         self._server: asyncio.AbstractServer | None = None
         self._peers: dict[str, ExtensionPeer] = {}
-        self._relay_tabs: dict[str, dict[object, set[int]]] = {}
+        self._relay_tabs: dict[str, dict[object, tuple[set[int], Callable[[int], None] | None]]] = {}
         self._blocked_tabs: dict[str, dict[int, object | None]] = {}
         self._active_peer_id: str | None = None
         self._preferred_instance_id: str | None = None
@@ -281,19 +281,31 @@ class BrowserExtensionHub:
         """Register a callback invoked whenever ``active_peer`` switches or fails over."""
         return self._subscribe(self._active_peer_listeners, callback)
 
-    def register_relay(self, peer: ExtensionPeer, tab_ids: set[int]) -> Callable[[], tuple[set[int], ...]]:
+    def register_relay(
+        self,
+        peer: ExtensionPeer,
+        tab_ids: set[int],
+        *,
+        clear_console: Callable[[int], None] | None = None,
+    ) -> Callable[[], tuple[set[int], ...]]:
         """Track the relay's live attachments and return its retirement callback."""
         token = object()
         relays = self._relay_tabs.setdefault(peer.peer_id, {})
-        relays[token] = tab_ids
+        relays[token] = (tab_ids, clear_console)
 
         def retire() -> tuple[set[int], ...]:
             relays.pop(token, None)
             if not relays:
                 self._relay_tabs.pop(peer.peer_id, None)
-            return tuple(relays.values())
+            return tuple(ids for ids, _ in relays.values())
 
         return retire
+
+    def clear_tab_console(self, peer: ExtensionPeer, tab_id: int) -> None:
+        """Discard a refused tab's buffered output on every relay before releasing quarantine."""
+        for tab_ids, clear_console in self._relay_tabs.get(peer.peer_id, {}).values():
+            if tab_id in tab_ids and clear_console is not None:
+                clear_console(tab_id)
 
     def tab_quarantine(self, peer: ExtensionPeer) -> dict[int, object | None]:
         """Share refusals across account relays and transport reconnects for this browser instance."""

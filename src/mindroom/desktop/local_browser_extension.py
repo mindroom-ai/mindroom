@@ -120,6 +120,7 @@ class ExtensionBrowserController:
             known_tab_ids=self._known_tab_ids if self._scoped_cleanup else None,
             on_tab_detached=lambda tab, _: self._drop_tab(relay, tab, retire=False),
             on_tab_removed=lambda tab: self._drop_tab(relay, tab),
+            on_clear_console=lambda tab: self._clear_tab_console(relay, tab),
             blocked_tab_ids=self._blocked_tab_ids,
             on_bfcache_restore=lambda tab: self._refuse_rebound_restore(relay, tab),
             on_peer_disconnect=lambda: on_relay_invalidated(relay),
@@ -200,7 +201,7 @@ class ExtensionBrowserController:
     def bind_redirect_quarantine(self, target_id: str, page: Page) -> Callable[[], Callable[[], None] | None] | None:
         """Capture the exact Chrome tab before URL validation can race with a rebind."""
         relay = self.relay
-        if not self.is_bound(target_id, page):
+        if relay is None or not self.is_bound(target_id, page):
             return None
         tab_id = self._target_id_to_chrome_tab[target_id]
         blocked = self._blocked_tab_ids
@@ -215,11 +216,20 @@ class ExtensionBrowserController:
 
             def complete() -> None:
                 if blocked.get(tab_id) is token and current():
+                    self._hub.clear_tab_console(relay.peer, tab_id)
                     blocked.pop(tab_id)
 
             return complete if current() else None
 
         return quarantine
+
+    def _clear_tab_console(self, relay: ExtensionCDPRelay, tab_id: int) -> None:
+        if (
+            self.relay is relay
+            and (target_id := self._chrome_tab_to_target_id.get(tab_id)) is not None
+            and (tab := self._registry.tabs.get(target_id)) is not None
+        ):
+            tab.console.clear()
 
     async def refuse_popup(self, target_id: str, page: Page) -> None:
         """Quarantine a bound popup before asking Chrome to close it if still owned."""

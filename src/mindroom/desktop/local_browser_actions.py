@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import contextmanager, suppress
 from functools import partial
 from pathlib import Path
@@ -33,7 +34,6 @@ from mindroom.desktop.filesystem import DesktopFilesystem, DesktopFilesystemErro
 from mindroom.desktop.local_browser_runtime import bound_json_value, bound_list_entries, write_pdf_artifact
 
 if TYPE_CHECKING:
-    import asyncio
     from collections.abc import Awaitable, Callable, Iterator
 
     from playwright.async_api import Page
@@ -113,7 +113,13 @@ class LocalBrowserActionHost(Protocol):
         """Validate a target URL against policy."""
         ...
 
-    async def reject_redirected_url(self, tab: page_snapshot.BrowserTabState, requested_url: str | None = None) -> None:
+    async def reject_redirected_url(
+        self,
+        tab: page_snapshot.BrowserTabState,
+        requested_url: str | None = None,
+        *,
+        blank: bool = True,
+    ) -> None:
         """Quarantine a blocked redirect and raise a fixed error without document details."""
         ...
 
@@ -191,7 +197,27 @@ def _fit_snapshot_payload(
         payload["snapshotError"] = truncate_result_text(error, max_chars=max_chars)
 
 
-async def _run_navigation(  # noqa: C901 - keep dispatch, redirect recovery, and publication in one scope
+async def _reject_failed_navigation_redirect(
+    host: LocalBrowserActionHost,
+    tab: page_snapshot.BrowserTabState,
+    previous_url: str,
+    requested_url: str,
+    *,
+    action: str,
+    cancelled: bool,
+) -> None:
+    # A load wait can fail after Chrome commits a redirect. Leave an unchanged user document alone.
+    if tab.page.url == previous_url:
+        return
+    if cancelled:
+        # Esc must never send another navigation or lose the original interruption outcome.
+        with suppress(PlaywrightBrowserError):
+            await host.reject_redirected_url(tab, requested_url, blank=False)
+    else:
+        await host.run_dispatched(action, host.reject_redirected_url(tab, requested_url))
+
+
+async def _run_navigation(  # noqa: C901 - keep dispatch and publication in one scope
     host: LocalBrowserActionHost,
     parameters: dict[str, object],
     *,
@@ -242,13 +268,19 @@ async def _run_navigation(  # noqa: C901 - keep dispatch, redirect recovery, and
 
     try:
         result = await host.run_dispatched(action, do_navigation())
-    except Exception:
+    except (Exception, asyncio.CancelledError) as exc:
         if tab is None:
             raise
-        # A load wait can fail after Chrome commits a redirect. Leave an unchanged user document alone.
-        if pending_redirect_check is not None and tab.page.url != pending_redirect_check[0]:
-            await host.run_dispatched(action, host.reject_redirected_url(tab, pending_redirect_check[1]))
-        if (error := _publication_error(host, tab, may_mutate=True)) is not None:
+        cancelled = isinstance(exc, asyncio.CancelledError)
+        if pending_redirect_check is not None:
+            await _reject_failed_navigation_redirect(
+                host,
+                tab,
+                *pending_redirect_check,
+                action=action,
+                cancelled=cancelled,
+            )
+        if not cancelled and (error := _publication_error(host, tab, may_mutate=True)) is not None:
             raise error from None
         raise
     if isinstance(result, PlaywrightBrowserError):

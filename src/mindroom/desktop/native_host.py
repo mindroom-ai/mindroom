@@ -62,7 +62,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.desktop.bridge import DesktopBridge
     from mindroom.desktop.bridge_session import DesktopBridgeSession, DesktopBridgeSessionDeps
-    from mindroom.desktop.browser_contract import BrowserProvider
+    from mindroom.desktop.browser_contract import NativeBrowserProvider
     from mindroom.desktop.session import DesktopMatrixSession
     from mindroom.matrix.device_identity import PinnedMatrixDevice
 
@@ -1152,12 +1152,12 @@ class _NativeBridgeRuntime:
         }
 
     async def connect_browser(self) -> None:  # privata: ignore
-        """Connect the configured installed-profile extension."""
-        await self._required_browser().execute("start", {})
+        """Connect the configured local browser integration."""
+        await self._required_browser().connect_locally()
 
     async def disconnect_browser(self) -> None:  # privata: ignore
-        """Disconnect the installed-profile extension without stopping Matrix."""
-        await self._required_browser().execute("stop", {})
+        """Disconnect the configured local browser integration without stopping Matrix."""
+        await self._required_browser().disconnect_locally()
 
     def _live_session(self) -> DesktopBridgeSession | None:
         return self._session if self._session is not None and self._session.live else None
@@ -1171,7 +1171,7 @@ class _NativeBridgeRuntime:
     def _required_bridge(self) -> DesktopBridge:
         return self._required_session().bridge
 
-    def _required_browser(self) -> BrowserProvider:
+    def _required_browser(self) -> NativeBrowserProvider:
         session = self._live_session()
         if session is None or session.browser is None:
             raise ValueError("Browser integration is not configured.")

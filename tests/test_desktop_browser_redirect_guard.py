@@ -456,11 +456,14 @@ async def test_extension_owned_tab_blocks_redirect_hops_to_loopback_in_real_chro
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("blanking_succeeds", [False, True], ids=["blanking-fails", "blanking-succeeds"])
 async def test_extension_quarantines_committed_failed_navigation_across_accounts(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    *,
+    blanking_succeeds: bool,
 ) -> None:
-    """A sibling relay cannot observe a refused user tab even if it was already attached."""
+    """Sibling relays neither read a quarantined tab nor retain its logs after successful blanking."""
     server = await asyncio.start_server(_make_redirect_handler([]), "127.0.0.1", 0)
     public = f"http://{_PUBLIC_HOST}:{server.sockets[0].getsockname()[1]}"
     _patch_fake_dns(monkeypatch, {_PUBLIC_HOST: "93.184.216.34"})
@@ -487,19 +490,32 @@ async def test_extension_quarantines_committed_failed_navigation_across_accounts
         await provider.execute("snapshot", params)
         await sibling.execute("snapshot", params)
         page = provider.registry.tabs[entry["targetId"]].page
+        sibling_tab = sibling.registry.tabs[entry["targetId"]]
         goto = page.goto
 
         async def fail_after_commit(url: str, **_kwargs: object) -> None:
             if url == "about:blank":
+                if blanking_succeeds:
+                    await goto(url)
+                    return
                 msg = "Could not blank the page"
                 raise RuntimeError(msg)
             await goto(url, wait_until="commit")
+            if blanking_succeeds:
+                log = "blocked landing log"
+                await page.evaluate("text => console.log(text)", log)
+                await wait_for_condition(lambda: any(row["text"] == log for row in sibling_tab.console))
             msg = "Renderer did not finish loading"
             raise TimeoutError(msg)
 
         monkeypatch.setattr(page, "goto", fail_after_commit)
         with pytest.raises(PlaywrightBrowserError, match=r"^Navigation was redirected to a destination blocked"):
             await provider.execute("navigate", {**params, "targetUrl": f"{public}/r302", "settleMs": 0})
+        if blanking_succeeds:
+            assert page.url == "about:blank"
+            assert (await sibling.execute("console", params)).payload["entries"] == []
+            assert (await provider.execute("console", params)).payload["entries"] == []
+            return
         assert page.url.endswith("/secret")
         with pytest.raises(PlaywrightBrowserError, match="admission policy"):
             await sibling.execute("snapshot", params)

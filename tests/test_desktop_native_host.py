@@ -98,6 +98,7 @@ from tests.desktop_helpers import (
 from tests.desktop_helpers import empty_selected_root as empty_selected_root  # noqa: PLC0414
 from tests.desktop_helpers import login_environment as login_environment  # noqa: PLC0414
 from tests.test_desktop_bridge import _wait_until_gone
+from tests.test_desktop_local_browser import _FakeBrowser, _FakeContext, _FakePage, _FakePlaywrightManager
 
 if TYPE_CHECKING:
     from collections.abc import Buffer, Callable
@@ -1354,6 +1355,57 @@ async def test_runtime_starts_folder_and_shell_access_without_gui_provider(
     await runtime.stop()
     assert offline_runtime_session.owner.closes == 1
     assert runtime.status()["gui_mode"] == "stopped"
+
+
+@pytest.mark.asyncio
+async def test_local_cdp_disconnect_does_not_reconnect_for_remote_observation(
+    bridge_transport: AsyncMock,
+    offline_runtime_session: _OfflineMatrix,
+    tmp_path: Path,
+    empty_selected_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The native Disconnect is not an agent Stop; only native Connect lifts it."""
+    config = _folder_config(empty_selected_root).with_browser_config(
+        {"enabled": True, "mode": "cdp", "cdp_url": "ws://127.0.0.1:9222"},
+    )
+    page = _FakePage(url="https://example.org/user")
+    context = _FakeContext([page])
+    manager = _FakePlaywrightManager(cdp_browser=_FakeBrowser([context]))
+    monkeypatch.setattr("mindroom.desktop.local_browser._async_playwright", lambda: manager)
+    runtime = offline_runtime_session.runtime(runtime_paths(tmp_path), config)
+    await runtime.start()
+
+    async def observe(action: str, sequence: int, **params: object) -> DesktopResponse:
+        request_id = f"cdp-read-{sequence}"
+        await offline_runtime_session.bridge().on_to_device_event(
+            _bridge_event(
+                "browser_observe",
+                {"browser_action": action, "browser_parameters": params},
+                request_id=request_id,
+                sequence=sequence,
+            ),
+        )
+        return await _reply(bridge_transport, request_id)
+
+    try:
+        await runtime.connect_browser()
+        [tab] = (await observe("tabs", 1)).result["tabs"]
+        await runtime.disconnect_browser()
+        manager.cdp_browser = _FakeBrowser([context])
+        offline = await observe("tabs", 2)
+        assert offline.ok
+        assert offline.result["running"] is False
+        assert offline.result["tabs"] == []
+        assert not (await observe("snapshot", 3, targetId=tab["targetId"])).ok
+        assert len(manager.cdp_calls) == 1
+        assert not page.is_closed()
+        await runtime.connect_browser()
+        [tab] = (await observe("tabs", 4)).result["tabs"]
+        assert (await observe("snapshot", 5, targetId=tab["targetId"])).ok
+        assert len(manager.cdp_calls) == 2
+    finally:
+        await runtime.stop()
 
 
 @pytest.mark.asyncio

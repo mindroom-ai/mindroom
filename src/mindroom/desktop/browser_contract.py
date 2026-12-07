@@ -156,6 +156,18 @@ class BrowserProvider(Protocol):
         ...
 
 
+class NativeBrowserProvider(BrowserProvider, Protocol):
+    """Browser lifecycle controls reserved to the native helper."""
+
+    async def connect_locally(self) -> None:
+        """Connect at the local user's request."""
+        ...
+
+    async def disconnect_locally(self) -> None:
+        """Disconnect at the local user's request, not as an agent session stop."""
+        ...
+
+
 def browser_action_requires_control(action: str) -> bool:
     """Return whether a browser action requires a local control grant."""
     if action not in ALL_BROWSER_ACTIONS:
@@ -298,6 +310,7 @@ __all__ = [
     "BrowserImage",
     "BrowserProvider",
     "BrowserProviderResult",
+    "NativeBrowserProvider",
     "PlaywrightActionOutcomeUnknownError",
     "PlaywrightBrowserError",
     "browser_act_target",

@@ -88,6 +88,7 @@ class ExtensionCDPRelay:
         known_tab_ids: set[int] | None = None,
         on_tab_detached: Callable[[int, str], None] | None = None,
         on_tab_removed: Callable[[int], None] | None = None,
+        on_clear_console: Callable[[int], None] | None = None,
         blocked_tab_ids: dict[int, object | None] | None = None,
         on_bfcache_restore: Callable[[int], None] | None = None,
         on_peer_disconnect: Callable[[], None] | None = None,
@@ -99,6 +100,7 @@ class ExtensionCDPRelay:
         self._rpc_timeout_seconds = rpc_timeout_seconds
         self._scoped_cleanup = scoped_cleanup
         self._on_tab_detached, self._on_tab_removed = on_tab_detached, on_tab_removed
+        self._on_clear_console = on_clear_console
         self._on_peer_disconnect = on_peer_disconnect
         self._blocked_tab_ids = blocked_tab_ids if blocked_tab_ids is not None else {}
         self._refuse_owned_popups = blocked_tab_ids is not None
@@ -155,7 +157,11 @@ class ExtensionCDPRelay:
             async with self._peer.relay_retirement:
                 self._require_current()
                 self._port, self._runner = _bound_port(runner), runner
-                self._retire_registration = self._hub.register_relay(self._peer, self._attached_tab_ids)
+                self._retire_registration = self._hub.register_relay(
+                    self._peer,
+                    self._attached_tab_ids,
+                    clear_console=self._on_clear_console,
+                )
         except BaseException:
             await runner.cleanup()
             raise

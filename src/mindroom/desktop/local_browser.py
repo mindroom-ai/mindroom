@@ -31,8 +31,8 @@ from mindroom.desktop.browser_contract import (
     MAX_RESULT_CHARS,
     PARALLEL_EXPLICIT_TARGETS,
     STABLE_BROWSER_CONTROL_ACTIONS,
-    BrowserProvider,
     BrowserProviderResult,
+    NativeBrowserProvider,
     PlaywrightActionOutcomeUnknownError,
     PlaywrightBrowserError,
     browser_action_requires_control,
@@ -136,6 +136,7 @@ class _LocalPlaywrightDesktopBrowser:
         self._watched_context_ids: set[int] = set()
         self._admissions: WeakKeyDictionary[Page, asyncio.Task[_Admission]] = WeakKeyDictionary()
         self._cdp_targets = CDPTabProvenance()
+        self._cdp_reconnect: Literal["initial", "enabled", "disconnected"] = "initial"
         self._cdp_open_lock = asyncio.Lock()
         self._background_tasks: set[asyncio.Task[Any]] = set()
         self.registry = pc.BrowserTabRegistry(
@@ -176,7 +177,7 @@ class _LocalPlaywrightDesktopBrowser:
     @property
     def running(self) -> bool:
         """Return whether the local browser session is currently live."""
-        if self._closed or self._stopping:
+        if self.is_closing() or self._cdp_reconnect == "disconnected":
             return False
         if self._mode == "profile":
             if self._context is None:
@@ -256,6 +257,18 @@ class _LocalPlaywrightDesktopBrowser:
         check_browser_input()
         return await run_tab_state(self, "start", include_tab_count=True)
 
+    async def connect_locally(self) -> None:
+        """Start the browser, lifting any explicit local CDP disconnect."""
+        if self._cdp_reconnect == "disconnected":
+            self._cdp_reconnect = "initial"
+        await self.execute("start", {})
+
+    async def disconnect_locally(self) -> None:
+        """Stop the browser and keep Local CDP disconnected until the user reconnects."""
+        if self._mode == "cdp":
+            self._cdp_reconnect = "disconnected"
+        await self.execute("stop", {})
+
     async def close(self) -> None:
         """Permanently close the provider and release all owned resources."""
         await self._stop_session(permanent=True)
@@ -313,9 +326,12 @@ class _LocalPlaywrightDesktopBrowser:
         if self._closed:
             msg = "Playwright browser provider is closed."
             raise PlaywrightBrowserError(msg)
+        self._check_local_cdp_disconnect()
         if self.running:
             await self.sync_contexts()
             return
+        if self._mode == "cdp":
+            self._cdp_reconnect = "enabled"
         await self._teardown_handles()
         check_browser_input()
         await self._launch_or_connect_locked()
@@ -580,7 +596,11 @@ class _LocalPlaywrightDesktopBrowser:
     def tab_is_admitted(self, tab: page_snapshot.BrowserTabState) -> bool:
         """Check the exact live attachment and its completed admission without consulting the renderer."""
         page, extension = tab.page, self._extension
-        if self.registry.tabs.get(tab.target_id) is not tab or page.is_closed():
+        if (
+            self._cdp_reconnect == "disconnected"
+            or self.registry.tabs.get(tab.target_id) is not tab
+            or page.is_closed()
+        ):
             return False
         if self._mode == "profile":
             return True
@@ -907,12 +927,18 @@ class _LocalPlaywrightDesktopBrowser:
         raise PlaywrightBrowserError(msg)
 
     def _should_auto_connect(self, action: str) -> bool:
-        # These reads also let the bridge re-observe after Esc without granting fresh input.
-        return (self._mode == "cdp" and action in {"tabs", "snapshot"}) or (
+        # Re-observe after Esc or an agent stop, but do not start a never-connected or locally disconnected CDP session.
+        return (self._cdp_reconnect == "enabled" and action in {"tabs", "snapshot"}) or (
             self._extension is not None and self._extension.should_auto_connect()
         )
 
+    def _check_local_cdp_disconnect(self) -> None:
+        if self._cdp_reconnect == "disconnected":
+            msg = "Local CDP was disconnected in the desktop app. Reconnect it there to continue."
+            raise PlaywrightBrowserError(msg)
+
     async def _require_running(self, action: str) -> None:
+        self._check_local_cdp_disconnect()
         if not self.running and self._should_auto_connect(action):
             await self._ensure_started()
         if not self.running:
@@ -982,8 +1008,14 @@ class _LocalPlaywrightDesktopBrowser:
             allow_loopback=self._allow_loopback,
         )
 
-    async def reject_redirected_url(self, tab: page_snapshot.BrowserTabState, requested_url: str | None = None) -> None:
-        """Quarantine a blocked redirect before attempting to blank its exact attachment."""
+    async def reject_redirected_url(
+        self,
+        tab: page_snapshot.BrowserTabState,
+        requested_url: str | None = None,
+        *,
+        blank: bool = True,
+    ) -> None:
+        """Quarantine a blocked redirect, optionally blanking its exact attachment."""
         page, extension, browser = tab.page, self._extension, self._browser
         final_url = page.url
         if self._mode == "profile" or final_url == requested_url or urlsplit(final_url).scheme not in {"http", "https"}:
@@ -994,11 +1026,19 @@ class _LocalPlaywrightDesktopBrowser:
             else partial(self._quarantine_cdp_redirect, self._cdp_targets.target_for(page))
         )
         try:
-            await self.validate_url(final_url)
-        except PlaywrightBrowserError:
+            async with asyncio.timeout(_PAGE_ADMISSION_TIMEOUT_SECONDS):
+                await self.validate_url(final_url)
+        except (PlaywrightBrowserError, TimeoutError):
             complete = quarantine() if quarantine is not None else None
-            if complete is not None and browser is self._browser and self.registry.tabs.get(tab.target_id) is tab:
+            if (
+                blank
+                and complete is not None
+                and browser is self._browser
+                and self.registry.tabs.get(tab.target_id) is tab
+            ):
                 with suppress(Exception):
+                    self._check_local_cdp_disconnect()
+                    check_browser_input()
                     async with asyncio.timeout(_PAGE_ADMISSION_TIMEOUT_SECONDS):
                         await page.goto("about:blank")
                     if (
@@ -1007,7 +1047,8 @@ class _LocalPlaywrightDesktopBrowser:
                         and browser is self._browser
                         and self.registry.tabs.get(tab.target_id) is tab
                     ):
-                        tab.console.clear()
+                        if extension is None:
+                            tab.console.clear()
                         complete()
             msg = "Navigation was redirected to a destination blocked by the desktop browser policy."
             raise PlaywrightBrowserError(msg) from None
@@ -1032,7 +1073,7 @@ def build_desktop_browser_provider(
     extension_hub: BrowserExtensionHub | None = None,
     scoped_extension_cleanup: bool = False,
     filesystem: DesktopFilesystem | None = None,
-) -> BrowserProvider:
+) -> NativeBrowserProvider:
     """Build the configured stable-targeted desktop browser provider for extension, profile, or CDP mode."""
     return _LocalPlaywrightDesktopBrowser(
         mode=config.mode,

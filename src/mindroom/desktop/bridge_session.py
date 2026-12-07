@@ -28,7 +28,7 @@ if TYPE_CHECKING:
     import nio
 
     from mindroom.constants import RuntimePaths
-    from mindroom.desktop.browser_contract import BrowserProvider
+    from mindroom.desktop.browser_contract import NativeBrowserProvider
     from mindroom.desktop.browser_extension_hub import BrowserExtensionHub
     from mindroom.desktop.native_config import NativeDesktopConfig
     from mindroom.desktop.session import DesktopMatrixSession, DesktopOwnedSession
@@ -88,7 +88,7 @@ class DesktopBridgeSession:
     """One started Desktop run; its caller supervises `workers`, and `close` stops and releases the run."""
 
     bridge: DesktopBridge
-    browser: BrowserProvider | None
+    browser: NativeBrowserProvider | None
     workers: tuple[asyncio.Task[None], ...]
     _resources: AsyncExitStack = field(repr=False)
     _deps: DesktopBridgeSessionDeps = field(default_factory=DesktopBridgeSessionDeps, repr=False)
@@ -220,7 +220,7 @@ async def _build_bridge(
     control_lease_expires_at_ms: int | None,
     extension_hub: BrowserExtensionHub | None = None,
     approval_interlock: DesktopApprovalInterlock | None = None,
-) -> tuple[DesktopBridge, BrowserProvider | None]:
+) -> tuple[DesktopBridge, NativeBrowserProvider | None]:
     """Build the saved capabilities and their bridge, registering each provider's release on `resources`.
 
     Only selected apps construct the GUI provider, so folder and shell runs need no GUI runtime; browser control needs it.
@@ -232,7 +232,7 @@ async def _build_bridge(
     if config.files.roots:
         filesystem = DesktopFilesystem(config.files.roots)
         resources.callback(filesystem.close)
-    browser: BrowserProvider | None = None
+    browser: NativeBrowserProvider | None = None
     if config.browser.enabled:
         from mindroom.desktop.local_browser import build_desktop_browser_provider  # noqa: PLC0415
 
