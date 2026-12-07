@@ -160,6 +160,7 @@ if TYPE_CHECKING:
     from mindroom.reply_ai_run_progress import ReplyAiRunProgress
     from mindroom.response_turn import TurnRunState
     from mindroom.tool_system.events import ToolTraceEntry
+    from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 logger = get_logger(__name__)
@@ -1332,6 +1333,8 @@ async def run_delegated_child_response(
     prior_usage: Mapping[str, RunMetrics] | None = None,
     model_calls: int = 0,
     include_folded_tool_outputs: bool = True,
+    correlation_id: str | None = None,
+    tool_function_filter: Callable[[ToolFunction], bool] | None = None,
 ) -> str:
     """Execute the normal response envelope for a prepared child owned by either adapter.
 
@@ -1339,6 +1342,7 @@ async def run_delegated_child_response(
     passes ``supports_native_tool_approval=False``. A minimal child cannot pause for approval: approval-gated tools
     stay hidden from it, so no adapter ever has to resume it natively. ``prior_usage`` is the usage of the child's turn
     before this envelope, by run id: a resumed run a model switch continued, whose continuation this envelope runs.
+    A detached caller can supply ``correlation_id`` and ``tool_function_filter`` explicitly; neither grants authority.
     """
     identity = child_execution_identity(child)
     authorized_config = authorize_delegation(
@@ -1372,6 +1376,8 @@ async def run_delegated_child_response(
     # overlay: the overlay's base, or the live config it was authorized under, never the caller turn's older snapshot.
     built_from = config if approval_config is not None else authorized_config
     child_context = child_tool_runtime_context(context, child, config=built_from) if context is not None else None
+    if child_context is not None:
+        correlation_id, tool_function_filter = child_context.correlation_id, child_context.tool_function_filter
     observation = running_child_run()
     turn = ResponseTurnContext(
         agent_mode=child.agent_mode,
@@ -1380,7 +1386,7 @@ async def run_delegated_child_response(
         entity_label=child.child_agent_name,
         session_id=child.session_id,
         run_id=child.run_id,
-        correlation_id=(child_context.correlation_id if child_context is not None else None) or uuid4().hex,
+        correlation_id=correlation_id or uuid4().hex,
         reply_to_event_id=None,
         room_id=identity.room_id,
         thread_id=identity.resolved_thread_id,
@@ -1396,7 +1402,7 @@ async def run_delegated_child_response(
         refresh_scheduler=refresh_scheduler,
         knowledge=None if knowledge is None else knowledge.knowledge,
         include_interactive_questions=False,
-        tool_function_filter=context.tool_function_filter if context is not None else None,
+        tool_function_filter=tool_function_filter,
         delegation_depth=child.depth,
         workflow_run_id=child.workflow_run_id,
         # Workflow children can inherit a team grant, which does not authorize direct CLI calls.

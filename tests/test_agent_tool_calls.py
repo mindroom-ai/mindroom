@@ -17,6 +17,7 @@ import pytest
 
 from mindroom.agent_loop.spec import RunContext, UnstoredSession
 from mindroom.agent_loop.tools import offered_toolkits
+from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.approval import tool_owners as approval_tools
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig
@@ -38,11 +39,17 @@ from mindroom.tool_system.context_scope import current_call, current_tool_call, 
 from mindroom.tool_system.declarations import ApprovalAlias, ToolCategory, ToolFileAccess, ToolMetadata
 from mindroom.tool_system.progress import structured_tool_result
 from mindroom.tool_system.registry import ToolRegistry
-from mindroom.tool_system.runtime_context import call_progress_sink_scope, current_execution_identity
+from mindroom.tool_system.runtime_context import (
+    DetachedRequesterContext,
+    DetachedToolRuntime,
+    call_progress_sink_scope,
+    current_execution_identity,
+)
 from mindroom.tool_system.tool_access import ToolKey, UnknownToolError
 from mindroom.tool_system.tool_function import AdaptedToolkit, ToolFunction, ToolGate, ToolOutcome, ToolValue
 from mindroom.tool_system.tool_hooks import run_async_entrypoint_blocking_call
 from mindroom.tool_system.toolkits import adapt_callable, adapt_toolkit
+from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, TurnRestrictions, default_capability_denial_message
 from mindroom.workers.placements import DedicatedWorkerPlacement, dedicated_worker_placement
 from tests.authorization_helpers import make_test_tool_runtime_context
@@ -155,6 +162,37 @@ def test_a_catalog_cannot_be_built_for_a_run_without_a_session(tmp_path: Path) -
             middleware=(),
             max_tool_calls_per_turn=None,
         )
+
+
+def test_detached_catalog_keeps_its_session_placement(tmp_path: Path) -> None:
+    """The catalog resolves placement in the headless turn's session."""
+    config = Config(agents={"helper": AgentConfig(display_name="Helper")})
+    requester = "@alice:test"
+    session = ConversationSession(session_id="session", kind="agent", owner_id="helper")
+    identity = ToolExecutionIdentity("headless", "helper", requester, None, None, None, session.session_id)
+    paths = test_runtime_paths(tmp_path)
+    requester_context = DetachedRequesterContext(
+        requester,
+        config,
+        paths,
+        AgentReplyMembershipIndex(),
+        lambda: config,
+        None,
+    )
+    authority = DetachedToolRuntime(requester_context, identity)
+    catalog = agent_tool_calls.PreparedAgentToolCatalog(
+        run=RunContext(run_id="run", user_id=requester, session=session),
+        authority=authority,
+        store=None,
+        middleware=(),
+        max_tool_calls_per_turn=None,
+    )
+
+    placement = DedicatedWorkerPlacement("c" * 32)
+    assert catalog.worker_target().placement is None
+    with dedicated_worker_placement(session.session_id, placement):
+        assert catalog.worker_target().placement == placement
+    assert catalog.worker_target().placement is None
 
 
 @pytest.mark.asyncio
