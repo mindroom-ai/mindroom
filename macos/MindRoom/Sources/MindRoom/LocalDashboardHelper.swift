@@ -143,11 +143,14 @@ final class LocalDashboardHelper: @unchecked Sendable {
     private static func matchingResponse(_ line: Data, id: String) throws -> [String: Any]? {
         guard let message = try JSONSerialization.jsonObject(with: line) as? [String: Any],
               let version = message["v"] as? NSNumber, CFGetTypeID(version) != CFBooleanGetTypeID(),
-              version.intValue == protocolVersion, !["f", "d", "D"].contains(String(cString: version.objCType)),
+              !["f", "d", "D"].contains(String(cString: version.objCType)),
               let type = message["type"] as? String else { throw LocalDashboardError.connectionFailed }
-        // Neither the hello capabilities nor account/permission status are part of the dashboard contract.
-        if type == "hello" || type == "status" { return nil }
-        guard type == "response", let replyID = message["request_id"] as? String else {
+        // Startup frames advertise the helper's version, while replies echo the request's version.
+        if type == "hello" || type == "status" {
+            guard version.intValue == 1 || version.intValue == 2 else { throw LocalDashboardError.connectionFailed }
+            return nil
+        }
+        guard type == "response", version.intValue == protocolVersion, let replyID = message["request_id"] as? String else {
             throw LocalDashboardError.connectionFailed
         }
         return replyID == id ? message : nil

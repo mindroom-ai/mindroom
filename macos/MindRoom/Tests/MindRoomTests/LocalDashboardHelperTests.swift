@@ -18,6 +18,36 @@ final class LocalDashboardHelperTests: XCTestCase {
         }
     }
 
+    func testReadsVersionOneDashboardReplyAfterVersionTwoStartupFrames() async throws {
+        let configuration = try await request(#"""
+            printf '%s\n' '{"v":2,"type":"hello","protocol_version":2,"capabilities":["multi_account"]}'
+            printf '%s\n' '{"v":2,"type":"status","sequence":1,"status":{"device":{},"accounts":{}}}'
+            printf '{"v":1,"type":"response","request_id":"%s","ok":true,"result":{"url":"http://localhost:8877","api_key":"fixture-key"}}\n' "$id"
+            """#)
+        XCTAssertEqual(configuration.url.absoluteString, "http://127.0.0.1:8877")
+        XCTAssertEqual(configuration.apiKey, "fixture-key")
+    }
+
+    func testRejectsInvalidStartupVersionsAndVersionTwoDashboardReplies() async {
+        let validReply = #"""
+            printf '{"v":1,"type":"response","request_id":"%s","ok":true,"result":{"url":"http://localhost:8877"}}\n' "$id"
+            """#
+        let invalidFrames = [
+            #"printf '%s\n' '{"v":3,"type":"hello"}'"#,
+            #"printf '%s\n' '{"v":true,"type":"status"}'"#,
+            #"printf '%s\n' '{"v":2.0,"type":"status"}'"#,
+            validReply.replacingOccurrences(of: #""v":1"#, with: #""v":2"#),
+        ]
+        for frame in invalidFrames {
+            do {
+                _ = try await request(frame + "\n" + validReply)
+                XCTFail("An invalid protocol version must fail: \(frame)")
+            } catch {
+                XCTAssertEqual(error.localizedDescription, LocalDashboardError.connectionFailed.localizedDescription)
+            }
+        }
+    }
+
     func testMapsKnownHelperErrorWithoutExposingItsText() async {
         do {
             _ = try await request(#"""

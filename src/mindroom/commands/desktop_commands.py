@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import shlex
 import sqlite3
 from dataclasses import dataclass
@@ -31,6 +32,7 @@ from mindroom.desktop.pairing import (
     confirm_desktop_pairing,
     create_desktop_pairing,
 )
+from mindroom.desktop.protocol import DesktopSetupDescriptor
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.matrix.room_membership import (
     cached_joined_member_ids,
@@ -220,6 +222,21 @@ def _setup_response(scope: DesktopCommandScope, *, explicit_agent: bool = False)
     if cloudflare_access:
         setup_parts.append("--cloudflare-access")
     setup_command = " ".join(setup_parts)
+    # LEGACY_COMPAT: v1 JSON setup for the MindRoom.app menu-bar importer.
+    # Last legacy release: the replacement handoff is unreleased; v2026.12.132 and v2026.12.216 still have the importer.
+    # Handling: emit the same setup descriptor and pairing code after the current instructions.
+    # Coverage: tests/test_desktop_pairing.py::test_setup_command_uses_public_homeserver_and_access_flag.
+    descriptor = DesktopSetupDescriptor(
+        homeserver=homeserver,
+        user_id=scope.requester_id,
+        code=pairing.token,
+        controller_user_id=controller.user_id,
+        controller_device_id=controller.device_id,
+        controller_ed25519=controller.ed25519,
+        requester_id=scope.requester_id,
+        agent_name=scope.agent_name,
+        cloudflare_access=cloudflare_access,
+    )
     return (
         "🔐 **Desktop pairing started**\n\n"
         "To pair in MindRoom Chat for macOS, choose **Give Mac Access** in the agent's room "
@@ -233,7 +250,11 @@ def _setup_response(scope: DesktopCommandScope, *, explicit_agent: bool = False)
             if explicit_agent
             else "Then return here and run the exact `!desktop confirm ...` command it prints.\n\n"
         )
-        + "Current Desktop target remains unchanged until confirmation."
+        + "Current Desktop target remains unchanged until confirmation.\n\n"
+        "**Legacy setup for the MindRoom menu bar app**\n\n"
+        "If you still use the older MindRoom.app, paste this JSON into **Computer access > Connect** "
+        "and follow the app's prompts. MindRoom Chat does not need this JSON.\n\n"
+        f"```json\n{json.dumps(descriptor.to_content(), indent=2)}\n```"
     )
 
 
