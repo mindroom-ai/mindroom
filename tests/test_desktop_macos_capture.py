@@ -5,14 +5,27 @@ from __future__ import annotations
 import platform
 import sys
 from contextlib import nullcontext
+from functools import partial
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 from unittest.mock import Mock
 
 import pytest
 from PIL import Image
 
 from mindroom.desktop import macos_capture, macos_skylight
-from mindroom.desktop.accessibility import AttachedSheetCapture, DesktopRect
+from mindroom.desktop.accessibility import (
+    PRIMARY_SCREEN_APP_ID,
+    AccessibilityError,
+    AttachedSheetCapture,
+    DesktopRect,
+    desktop_app_scope,
+    require_app_observation_access,
+)
+from mindroom.desktop.provider import _capture_macos_primary_screen_cgimage, _capture_macos_window_cgimage
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 REGION = DesktopRect(-1800, 100, 800, 600)
 
@@ -97,6 +110,87 @@ def test_window_capture_uses_exact_content_and_retina_size(framework: SimpleName
     framework.config.setShowsCursor_.assert_called_once_with(False)
     framework.config.setIgnoreShadowsSingleWindow_.assert_called_once_with(True)
     framework.config.setIncludeChildWindows_.assert_called_once_with(False)
+
+
+@pytest.mark.parametrize("target", ["display", "window", "off-space-window"])
+def test_capture_stopped_during_shareable_content_discovery_never_acquires_pixels(
+    framework: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    target: str,
+) -> None:
+    """Use the provider's native path so the test also covers forwarding the live guard."""
+    quartz = sys.modules["Quartz"]
+    monkeypatch.setattr(quartz, "CGPreflightScreenCaptureAccess", lambda: True, raising=False)
+    monkeypatch.setattr(quartz, "CGMainDisplayID", lambda: 7, raising=False)
+    monkeypatch.setattr("mindroom.desktop.provider._macos_window_id", lambda *_args, **_kwargs: 3)
+    hw_capture = Mock(return_value="image")
+    monkeypatch.setattr(macos_skylight, "hw_capture_window", hw_capture)
+    framework.window.isOnScreen = lambda: target != "off-space-window"
+    app_id = PRIMARY_SCREEN_APP_ID if target == "display" else "com.example.Editor"
+    guard = partial(require_app_observation_access, app_id, frozenset({app_id}))
+    stopped = False
+
+    def stop_during_discovery(_exclude: bool, _on_screen: bool, complete: Callable[[object, None], None]) -> None:
+        nonlocal stopped
+        stopped = True
+        complete(framework.content, None)
+
+    framework.shared.side_effect = stop_during_discovery
+    capture = (
+        _capture_macos_primary_screen_cgimage
+        if target == "display"
+        else partial(_capture_macos_window_cgimage, 42, REGION, 3)
+    )
+    with (
+        desktop_app_scope(lambda: "stopped" if stopped else "saved_apps"),
+        pytest.raises(AccessibilityError, match="Desktop access stopped") as exc,
+    ):
+        capture(before_capture=guard)
+
+    assert exc.value.refusal is not None
+    assert exc.value.refusal.reason == "desktop_stopped"
+    framework.shared.assert_called_once()
+    framework.screenshot.assert_not_called()
+    hw_capture.assert_not_called()
+
+
+@pytest.mark.parametrize("on_screen", [True, False], ids=["on-screen-sheet", "off-space-sheet"])
+def test_scope_rechecked_before_each_attached_sheet_capture(
+    framework: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    on_screen: bool,
+) -> None:
+    """Completing the parent capture does not authorize another native request for a sheet."""
+    sheet_window = SimpleNamespace(**vars(framework.window))
+    sheet_window.windowID = lambda: 4
+    sheet_window.isOnScreen = lambda: on_screen
+    framework.content.windows = lambda: [framework.window, sheet_window]
+    hw_capture = Mock(return_value="image")
+    monkeypatch.setattr(macos_skylight, "hw_capture_window", hw_capture)
+    stopped = False
+
+    def stop_during_parent_capture(_filter: object, _config: object, complete: Callable[[object, None], None]) -> None:
+        nonlocal stopped
+        stopped = True
+        complete("image", None)
+
+    framework.screenshot.side_effect = stop_during_parent_capture
+    app_id = "com.example.Editor"
+    with (
+        desktop_app_scope(lambda: "stopped" if stopped else "saved_apps"),
+        pytest.raises(AccessibilityError, match="Desktop access stopped"),
+    ):
+        macos_capture.capture_window(
+            3,
+            42,
+            REGION,
+            attached_sheets=(AttachedSheetCapture(window_id=4, rect=REGION),),
+            before_capture=partial(require_app_observation_access, app_id, frozenset({app_id})),
+        )
+
+    framework.screenshot.assert_called_once()
+    hw_capture.assert_not_called()
 
 
 @pytest.mark.parametrize("change", ["pid", "id", "frame", "hidden", "duplicate"])

@@ -2016,7 +2016,6 @@ def test_provider_screenshot_uses_imageio_fast_path_and_falls_back_to_pillow(
     region = DesktopRect(100, 50, 800, 600)
     state = AccessibilityState("s1", APP_ID, "Editor", region, (), False)
     fake_ax = SimpleNamespace(
-        all_apps=False,
         prepare_capture=lambda _app, _sid: SimpleNamespace(
             state=state,
             process_id=42,
@@ -2077,7 +2076,15 @@ def test_blocking_sheet_refusal_tracks_keyboard_delivery(monkeypatch: pytest.Mon
     services.focused_element = "button"
     state = backend.get_app_state(APP_ID)
 
-    def type_chunks(_pid: int, _wid: int, _text: str, *, before_chunk: Callable[[], None]) -> None:
+    def type_chunks(
+        _pid: int,
+        _wid: int,
+        _text: str,
+        *,
+        before_chunk: Callable[[], None],
+        before_focus: Callable[[], None],
+    ) -> None:
+        before_focus()
         if sent_chunks:
             before_chunk()
             services.attributes["button"]["value"] = "first chunk"
@@ -2088,6 +2095,7 @@ def test_blocking_sheet_refusal_tracks_keyboard_delivery(monkeypatch: pytest.Mon
         pytest.fail("A chunk would be sent to the blocking sheet")
 
     monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: False)
     monkeypatch.setitem(sys.modules, "pyautogui", SimpleNamespace())
     monkeypatch.setattr("mindroom.desktop.provider._macos_window_id", lambda *_args, **_kwargs: 7)
     monkeypatch.setattr(macos_input, "type_text_background", type_chunks)

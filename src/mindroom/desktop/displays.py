@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
-from mindroom.desktop.accessibility import DesktopRect
+from mindroom.desktop.accessibility import DesktopRect, rect_inside
 
 
 class DisplayMappingError(RuntimeError):
@@ -47,23 +47,12 @@ class DisplayGeometry:
 
 def display_for_region(displays: tuple[DisplayGeometry, ...], region: DesktopRect) -> DisplayGeometry:
     """Require the whole target to lie on one unambiguous display."""
-    matches = [display for display in displays if _contains(display.bounds, region)]
+    matches = [display for display in displays if rect_inside(region, display.bounds)]
     intersecting = [display for display in displays if _intersects(display.bounds, region)]
     if len(matches) != 1 or len(intersecting) != 1:
         msg = "Place the full application window inside one display and request fresh app state."
         raise DisplayMappingError(msg)
     return matches[0]
-
-
-def _contains(outer: DesktopRect, inner: DesktopRect) -> bool:
-    return (
-        inner.width > 0
-        and inner.height > 0
-        and inner.x >= outer.x
-        and inner.y >= outer.y
-        and inner.x + inner.width <= outer.x + outer.width
-        and inner.y + inner.height <= outer.y + outer.height
-    )
 
 
 def _intersects(first: DesktopRect, second: DesktopRect) -> bool:

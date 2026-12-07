@@ -14,9 +14,11 @@ from nio import AuthenticatedToDeviceEvent
 
 from mindroom.desktop.browser_contract import PARALLEL_EXPLICIT_TARGETS, parallel_browser_target
 from mindroom.desktop.protocol import (
+    DESKTOP_APP_ACTIONS,
     DESKTOP_BROWSER_ACTIONS,
     DESKTOP_COMMAND_EVENT_TYPE,
     DESKTOP_CONTROL_ACTIONS,
+    DESKTOP_FILE_ACTIONS,
     DESKTOP_RESPONSE_EVENT_TYPE,
     DesktopCommand,
     DesktopProtocolError,
@@ -43,19 +45,10 @@ class DesktopRequestError(RuntimeError):
 
 _HANDLE_ACTIONS = frozenset({"check_shell", "kill_shell"})
 _SHELL_CONCURRENT_ACTIONS = frozenset({"status", "request_status", "check_shell", "kill_shell"})
-_READ_ONLY_ACTIONS = frozenset(
-    {
-        "status",
-        "request_status",
-        "list_apps",
-        "get_app_state",
-        "wait_for",
-        "screenshot",
-        "browser_observe",
-        "list_folders",
-        "list_directory",
-        "read_file",
-    },
+_READ_ONLY_ACTIONS = (
+    frozenset({"status", "request_status", "list_apps"})
+    | ((DESKTOP_APP_ACTIONS | DESKTOP_BROWSER_ACTIONS) - DESKTOP_CONTROL_ACTIONS)
+    | DESKTOP_FILE_ACTIONS
 )
 
 

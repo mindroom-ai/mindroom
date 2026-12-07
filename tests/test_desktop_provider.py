@@ -14,6 +14,7 @@ from PIL import Image
 
 from mindroom.desktop import macos_input
 from mindroom.desktop.accessibility import (
+    PRIMARY_SCREEN_APP_ID,
     AccessibilityActionOutcomeUnknownError,
     AccessibilityCapture,
     AccessibilityElement,
@@ -23,6 +24,7 @@ from mindroom.desktop.accessibility import (
     DesktopRect,
     ElementActionTarget,
     KeyboardTarget,
+    desktop_app_scope,
 )
 from mindroom.desktop.displays import DisplayGeometry, DisplayMappingError
 from mindroom.desktop.gui_actions import execute_batch_step, execute_fallback_control
@@ -47,8 +49,9 @@ if TYPE_CHECKING:
 
 @pytest.fixture(autouse=True)
 def _default_to_fake_pointer_backend(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep generic fake-PyAutoGUI tests off the host's real macOS input backend."""
+    """Default to a fake pointer backend and an unlocked session for simulated macOS tests."""
     monkeypatch.setattr("mindroom.desktop.provider.sys.platform", "linux")
+    monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: False)
 
 
 class FakeImage:
@@ -416,6 +419,7 @@ def _provider() -> tuple[PyAutoGuiDesktopProvider, FakePyAutoGui, FakeAccessibil
     pyautogui = FakePyAutoGui()
     accessibility = FakeAccessibilityBackend()
     provider = object.__new__(PyAutoGuiDesktopProvider)
+    provider._allowed_app_ids = frozenset({"com.example.Editor", PRIMARY_SCREEN_APP_ID})
     provider._pyautogui = pyautogui
     provider._capture_screen = pyautogui.screenshot
     provider._capture_app_window = lambda _pid, region, _wid=None, **_kw: FakeImage(
@@ -557,7 +561,15 @@ def test_macos_type_text_routes_apps_to_background_and_primary_screen_to_hid(
     bg_typed: list[tuple[int, int | None, str]] = []
     hid_typed: list[str] = []
 
-    def type_bg(pid: int, wid: int | None, text: str, *, before_chunk: Callable[[], None]) -> None:
+    def type_bg(
+        pid: int,
+        wid: int | None,
+        text: str,
+        *,
+        before_chunk: Callable[[], None],
+        before_focus: Callable[[], None],
+    ) -> None:
+        before_focus()
         before_chunk()
         bg_typed.append((pid, wid, text))
 
@@ -1214,6 +1226,32 @@ def test_keypress_is_not_sent_after_the_allowed_app_loses_keyboard_focus() -> No
     assert pyautogui.calls == []
 
 
+@pytest.mark.parametrize("app_id", ["com.example.Editor", PRIMARY_SCREEN_APP_ID])
+def test_capture_does_not_read_pixels_when_access_stops_during_display_lookup(app_id: str) -> None:
+    """A valid prepared capture cannot start after its display preflight ends desktop access."""
+    provider, _, backend = _provider()
+    if app_id == PRIMARY_SCREEN_APP_ID:
+        backend.process_id = None
+    stopped = False
+    display_geometry = provider._display_geometry
+
+    def stop_during_display_lookup() -> tuple[DisplayGeometry, ...]:
+        nonlocal stopped
+        stopped = True
+        return display_geometry()
+
+    provider._display_geometry = stop_during_display_lookup
+    provider._capture_screen = lambda: pytest.fail("Read screen pixels after Stop Access")
+    provider._capture_app_window = lambda *_args, **_kwargs: pytest.fail("Read window pixels after Stop Access")
+    with (
+        desktop_app_scope(lambda: "stopped" if stopped else "saved_apps"),
+        pytest.raises(AccessibilityError, match="Desktop access stopped") as exc,
+    ):
+        provider.screenshot(app_id=app_id, state_id="state-1")
+    assert exc.value.refusal is not None
+    assert exc.value.refusal.reason == "desktop_stopped"
+
+
 def test_capture_rejects_display_replacement_during_capture() -> None:
     """Metadata cannot bind pixels to an OS display that changed during capture."""
     provider, _, _ = _provider()
@@ -1237,7 +1275,7 @@ def test_primary_capture_uses_screencapturekit(monkeypatch: pytest.MonkeyPatch) 
     captured = []
     monkeypatch.setattr(
         "mindroom.desktop.provider.macos_capture.capture_display",
-        lambda display_id: captured.append(display_id) or "image",
+        lambda display_id, **_kwargs: captured.append(display_id) or "image",
     )
     expected = FakeImage((800, 600))
     monkeypatch.setattr("mindroom.desktop.provider._pillow_image_from_macos_capture", lambda _image: expected)
@@ -1530,7 +1568,7 @@ def test_macos_window_capture_handles_xpc_save_panel_safely(monkeypatch: pytest.
         is expected
     )
     assert captured_calls == [
-        ((78, 42, panel_rect), {"attached_sheets": (panel_sheet,), "allow_xpc_panel": True}),
+        ((78, 42, panel_rect), {"attached_sheets": (panel_sheet,), "allow_xpc_panel": True, "before_capture": None}),
     ]
 
     # Foreign PID with spoofed owner_name but non-XPC bundleIdentifier is rejected even with allow_xpc_panel=True.
@@ -1852,7 +1890,9 @@ def _install_recording_macos_background_inputs(
 
     monkeypatch.setattr(
         "mindroom.desktop.macos_input.type_text_background",
-        lambda pid, wid, _text, *, before_chunk: before_chunk() or events.append(("type", pid, wid)),
+        lambda pid, wid, _text, *, before_chunk, before_focus: (
+            before_focus() or before_chunk() or events.append(("type", pid, wid))
+        ),
     )
 
     def keypress(pid: int, wid: int, keys: tuple[str, ...], *, before_deliver: Callable[[], None]) -> None:
@@ -2195,7 +2235,15 @@ def test_macos_multichunk_xpc_type_text_guards_each_chunk(
     chunks_posted: list[tuple[int, int | None, str]] = []
     drop_on_chunk = [0]
 
-    def fake_type_bg(pid: int, wid: int | None, text: str, *, before_chunk: Callable[[], None]) -> None:
+    def fake_type_bg(
+        pid: int,
+        wid: int | None,
+        text: str,
+        *,
+        before_chunk: Callable[[], None],
+        before_focus: Callable[[], None],
+    ) -> None:
+        before_focus()
         for index, offset in enumerate(range(0, len(text), 16), start=1):
             if drop_on_chunk[0] == index and len(windows) > 1:
                 windows.pop()

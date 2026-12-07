@@ -518,7 +518,7 @@ def test_background_keyboard_checks_focus_after_activation_before_delivery(
 
     if action == "type_text":
         with pytest.raises(AccessibilityError, match="no keyboard input was sent"):
-            type_text_background(42, 99, "abc", before_chunk=require_nonsecure_focus)
+            type_text_background(42, 99, "abc", before_chunk=require_nonsecure_focus, before_focus=lambda: None)
     else:
         with pytest.raises(AccessibilityError, match="no keyboard input was sent"):
             keypress_background(42, 99, ("command", "a"), before_deliver=require_nonsecure_focus)
@@ -531,13 +531,21 @@ def test_type_text_background_chunks_utf16_as_unicode_only(skylight: SimpleNames
     # 15 ASCII chars + emoji (2 UTF-16 units) splits before the emoji; CR/LF/Tab stay Unicode (never Return/Tab).
     text = ("a" * 15) + "🙂\r\nx\ty" + ("b" * 12)
     checks = 0
+    focus_checks = 0
+
+    def before_focus() -> None:
+        nonlocal focus_checks
+        assert not skylight.activations
+        focus_checks += 1
 
     def before_chunk() -> None:
         nonlocal checks
+        assert skylight.activations == [(42, 99)]
         checks += 1
 
-    type_text_background(42, 99, text, before_chunk=before_chunk)
+    type_text_background(42, 99, text, before_chunk=before_chunk, before_focus=before_focus)
     assert skylight.activations == [(42, 99)]  # Activated once before first chunk.
+    assert focus_checks == 1
     assert checks == 3
     assert all(auth is True for _, _, auth in skylight.posts)
     downs = [ev for _, ev, _ in skylight.posts if ev["down"]]

@@ -11,6 +11,8 @@ import threading
 import time
 from collections import OrderedDict, deque
 from collections.abc import Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import partial
 from types import MappingProxyType
@@ -32,11 +34,11 @@ from mindroom.desktop.macos_ax_helpers import (
     rect_coords_from_ax_values,
     resolve_title_ui_element_text,
 )
-from mindroom.desktop.os_safety import is_protected_app, protected_security_app_error
+from mindroom.desktop.os_safety import AppAccessRefusal, DesktopGUIError
 from mindroom.desktop.state_diff import diff_result_fields
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
 
 
 class _RunningApplication(Protocol):
@@ -182,7 +184,7 @@ class _UnsetType:
 _UNSET = _UnsetType()
 
 
-class AccessibilityError(RuntimeError):
+class AccessibilityError(DesktopGUIError):
     """An accessibility observation or validation failed safely."""
 
 
@@ -537,16 +539,96 @@ class DesktopApp:
         return {"id": self.app_id, "name": self.name, "running": self.running}
 
 
+type DesktopAppScope = Literal["saved_apps", "computer", "computer_control_ended", "stopped"] | AppAccessRefusal
+
+
+@dataclass(frozen=True, slots=True)
+class _CommandAppScope:
+    query_scope: Callable[[], DesktopAppScope]
+    input_refusal: Callable[[str], AppAccessRefusal | str | None] | None
+
+
+_app_scope: ContextVar[_CommandAppScope | None] = ContextVar("desktop_app_scope", default=None)
+
+
+@contextmanager
+def desktop_app_scope(
+    query_scope: Callable[[], DesktopAppScope],
+    *,
+    input_refusal: Callable[[str], AppAccessRefusal | str | None] | None = None,
+) -> Iterator[None]:
+    """Bind live observation and input policy to this command and its asyncio.to_thread workers."""
+    token = _app_scope.set(_CommandAppScope(query_scope, input_refusal))
+    try:
+        yield
+    finally:
+        _app_scope.reset(token)
+
+
+def command_app_scope() -> DesktopAppScope | None:
+    """Read live scope for the current command, if one is bound."""
+    scope = _app_scope.get()
+    return scope.query_scope() if scope is not None else None
+
+
+def _require_observation_scope() -> DesktopAppScope:
+    scope = command_app_scope() or "saved_apps"
+    if refusal := app_access_refusal(scope=scope, check_screen=False):
+        raise AccessibilityError(refusal)
+    return scope
+
+
+def _computer_scope_active() -> bool:
+    return _require_observation_scope() == "computer"
+
+
+def app_access_refusal(
+    app_id: str | None = None,
+    *,
+    allowed_app_ids: frozenset[str] | None = None,
+    scope: DesktopAppScope = "saved_apps",
+    check_screen: bool = True,
+) -> AppAccessRefusal | None:
+    """Check live access without performing input or observing app content.
+
+    Admissions and app inventories only check the target and scope, not the live screen.
+    OS-only guards omit the allowlist; a target of None there checks just the lock state.
+    """
+    if scope == "stopped":
+        scope = AppAccessRefusal("desktop_stopped", os_safety.OBSERVATION_STOPPED_ERROR)
+    if isinstance(scope, AppAccessRefusal):
+        return scope
+    if check_screen and os_safety.is_macos_screen_locked():
+        return AppAccessRefusal("screen_locked", os_safety.SCREEN_LOCKED_ERROR)
+    if app_id is not None and os_safety.is_protected_app(app_id):
+        return AppAccessRefusal("protected_app", os_safety.protected_security_app_error(app_id))
+    if allowed_app_ids is not None:
+        valid_target = app_id is not None and not is_mindroom_app(app_id)
+        if not valid_target or (scope != "computer" and app_id not in allowed_app_ids):
+            if valid_target and scope == "computer_control_ended":
+                return AppAccessRefusal(
+                    "computer_control_ended",
+                    "Whole-computer control is no longer active. Ask the user to resume control.",
+                )
+            return AppAccessRefusal("allowlist", "Desktop command must target an application in the local allowlist.")
+    blocked = (
+        os_safety.find_visible_protected_security_app() if check_screen and app_id == PRIMARY_SCREEN_APP_ID else None
+    )
+    return (
+        AppAccessRefusal("protected_app", os_safety.protected_security_app_error(blocked, via_primary_screen=True))
+        if blocked is not None
+        else None
+    )
+
+
 def app_targetable(app_id: str, allowed_app_ids: frozenset[str], *, all_apps: bool) -> bool:
-    """Return whether an app may be targeted: saved or ``all_apps``, never MindRoom or protected apps."""
-    return not (is_mindroom_app(app_id) or is_protected_app(app_id)) and (all_apps or app_id in allowed_app_ids)
+    """Return whether an app is a valid target under the supplied scope, without probing the screen."""
+    scope: DesktopAppScope = "computer" if all_apps else "saved_apps"
+    return app_access_refusal(app_id, allowed_app_ids=allowed_app_ids, scope=scope, check_screen=False) is None
 
 
 class AccessibilityBackend(Protocol):
     """Platform accessibility operations used by the hybrid provider."""
-
-    # Set while a live computer-scope grant extends the saved apps to every app and the primary screen.
-    all_apps: bool
 
     def availability(self) -> dict[str, object]:
         """Describe the active semantic backend."""
@@ -779,10 +861,23 @@ class _StoredMacState:
     child_window_id: int | None | _UnsetType = _UNSET
 
 
+@dataclass(frozen=True, slots=True)
+class _GuardedAXEnablementServices:
+    """Guard enablement writes without replacing the shared AX services object."""
+
+    services: Any
+    before_write: Callable[[], None]
+
+    def __getattr__(self, name: str) -> Any:  # noqa: ANN401
+        return getattr(self.services, name)
+
+    def AXUIElementSetAttributeValue(self, reference: object, attribute: str, value: object) -> int:  # noqa: N802
+        self.before_write()
+        return int(self.services.AXUIElementSetAttributeValue(reference, attribute, value))
+
+
 class _MacAccessibilityBackend:
     """macOS AXUIElement backend with exact app allowlisting and stale-state checks."""
-
-    all_apps = False
 
     def __init__(self, allowed_app_ids: frozenset[str], screen_size: Callable[[], tuple[int, int]]) -> None:
         import AppKit  # noqa: PLC0415
@@ -820,18 +915,21 @@ class _MacAccessibilityBackend:
 
     def list_apps(self) -> list[DesktopApp]:
         """List configured bundle identifiers, revealing other running apps only with ``all_apps``."""
-        applications = [app for app in self._workspace.runningApplications() if app.bundleIdentifier() is not None]
+        _require_observation_scope()
+        running_apps = self._workspace.runningApplications()
+        all_apps = _computer_scope_active()
+        applications = [app for app in running_apps if app.bundleIdentifier() is not None]
         running = {
             str(app.bundleIdentifier()): str(app.localizedName() or app.bundleIdentifier()) for app in applications
         }
         apps: list[DesktopApp] = []
         listed = set(self._allowed_app_ids)
-        if self.all_apps:
+        if all_apps:
             # Only apps with a Dock presence; background agents and XPC services stay reachable by bundle id.
             listed.update(str(app.bundleIdentifier()) for app in applications if app.activationPolicy() == 0)
             listed.add(PRIMARY_SCREEN_APP_ID)
         for app_id in sorted(listed):
-            if not app_targetable(app_id, self._allowed_app_ids, all_apps=self.all_apps):
+            if not app_targetable(app_id, self._allowed_app_ids, all_apps=all_apps):
                 continue
             if app_id == PRIMARY_SCREEN_APP_ID:
                 apps.append(DesktopApp(app_id, "Primary Screen", True))
@@ -846,29 +944,35 @@ class _MacAccessibilityBackend:
             msg = "The primary-screen fallback cannot be launched as an application."
             raise AccessibilityError(msg)
         launched_or_unhidden = False
+        before_mutation = partial(self._require_launch_access, app_id)
         try:
-            application = self._running_application(app_id)
-        except AccessibilityError:
-            application_url = _resolve_application_url(self._workspace, app_id)
             try:
-                _open_application_url(self._workspace, application_url, activates=False)
+                application = self._running_application(app_id)
+            except AccessibilityError:
+                application_url = _resolve_application_url(self._workspace, app_id)
+                _open_application_url(self._workspace, application_url, before_open=before_mutation)
+                launched_or_unhidden = True
                 application = self._wait_for_running_application(app_id)
-            except AccessibilityActionOutcomeUnknownError:
+            is_hidden = getattr(application, "isHidden", None)
+            unhide = getattr(application, "unhide", None)
+            if callable(is_hidden) and callable(unhide) and bool(is_hidden()):
+                self._require_launch_access(app_id, input_posted=launched_or_unhidden)
+                unhide()
+                launched_or_unhidden = True
+            if launched_or_unhidden:
+                self._wait_for_accessible_window(app_id, application)
+        except AccessibilityError as exc:
+            # NSWorkspace already completed the launch (or the app was unhidden). Readiness is best effort.
+            if not launched_or_unhidden or exc.refusal is None:
                 raise
-            except AccessibilityError as exc:
-                msg = "Application launch was requested, but its outcome is unknown; request list_apps before retrying."
-                raise AccessibilityActionOutcomeUnknownError(msg) from exc
-            launched_or_unhidden = True
-        is_hidden = getattr(application, "isHidden", None)
-        unhide = getattr(application, "unhide", None)
-        if callable(is_hidden) and callable(unhide) and bool(is_hidden()):
-            unhide()
-            launched_or_unhidden = True
-        if launched_or_unhidden:
-            self._wait_for_accessible_window(application)
         for state_id, stored in list(self._states.items()):
             if stored.public.app_id == app_id:
                 del self._states[state_id]
+
+    def _require_launch_access(self, app_id: str, *, input_posted: bool = False) -> None:
+        self._require_allowed(app_id)
+        require_safe_app_access(app_id, input_posted=input_posted)
+        require_app_input_access(app_id, input_posted=input_posted)
 
     def _has_accessible_window(self, app_element: object) -> bool:
         try:
@@ -877,13 +981,19 @@ class _MacAccessibilityBackend:
             return False
         return self._element_rect(window_element) is not None
 
-    def _wait_for_accessible_window(self, application: _RunningApplication) -> None:
+    def _wait_for_accessible_window(self, app_id: str, application: _RunningApplication) -> None:
+        self._require_allowed(app_id)
         is_trusted = getattr(self._services, "AXIsProcessTrusted", None)
         if not callable(is_trusted) or not is_trusted():
             return
         app_element = self._services.AXUIElementCreateApplication(int(application.processIdentifier()))
+
+        def window_ready() -> bool:
+            self._require_allowed(app_id)
+            return self._has_accessible_window(app_element)
+
         _poll_until(
-            lambda: self._has_accessible_window(app_element),
+            window_ready,
             delays=_LAUNCH_WINDOW_BACKOFF_SECONDS,
             timeout_seconds=_LAUNCH_WINDOW_TIMEOUT_SECONDS,
         )
@@ -1166,6 +1276,7 @@ class _MacAccessibilityBackend:
         )
 
     def _remember_state(self, stored: _StoredMacState, *, replace_state_id: str | None = None) -> None:
+        self._require_allowed(stored.public.app_id)
         if replace_state_id is not None:
             self._states.pop(replace_state_id, None)
         self._prune_states()
@@ -1199,7 +1310,7 @@ class _MacAccessibilityBackend:
         revalidate = self._current_window_state if allow_window_fallback else self._fresh_state
         stored = revalidate(app_id, state_id)
         if stored.application is None:
-            _require_no_visible_protected_security_app()
+            require_safe_app_access(PRIMARY_SCREEN_APP_ID)
         process_id = None if stored.application is None else int(stored.application.processIdentifier())
         return AccessibilityCapture(
             stored.public,
@@ -1222,7 +1333,7 @@ class _MacAccessibilityBackend:
         progress = _KeyboardInputProgress()
         application = stored.application
         if application is None:
-            _require_no_visible_protected_security_app()
+            require_safe_app_access(PRIMARY_SCREEN_APP_ID)
             return KeyboardTarget(
                 lambda: self._primary_screen_keyboard_guard(input_posted=progress.started),
                 _progress=progress,
@@ -1300,7 +1411,7 @@ class _MacAccessibilityBackend:
         """Revalidate app identity and window geometry without raising the app."""
         current = self._current_capture_state(app_id, state_id)
         if current.application is None:
-            _require_no_visible_protected_security_app()
+            require_safe_app_access(PRIMARY_SCREEN_APP_ID)
         process_id = None if current.application is None else int(current.application.processIdentifier())
         attached_sheets = (
             tuple(
@@ -1743,6 +1854,10 @@ class _MacAccessibilityBackend:
             except AccessibilityBlockingSheetError:
                 raise
             except AccessibilityError as exc:
+                if exc.refusal is not None:
+                    if not progress.started:
+                        raise
+                    raise AccessibilityActionOutcomeUnknownError(exc.refusal) from exc
                 msg = (
                     "The exact text-field focus or target changed; typing stopped and its outcome may be partial."
                     if typing
@@ -2004,8 +2119,8 @@ class _MacAccessibilityBackend:
                     "ask the user to bring it to the front, then re-observe before retrying."
                 )
             raise AccessibilityMenuShortcutDisabledError(msg)
-        if os_safety.is_macos_screen_locked():
-            raise AccessibilityError(os_safety.SCREEN_LOCKED_ERROR)
+        if refusal := app_access_refusal():
+            raise AccessibilityError(refusal)
         error = self._services.AXUIElementPerformAction(item, self._services.kAXPressAction)
         if error == self._services.kAXErrorSuccess:
             return True
@@ -2531,8 +2646,9 @@ class _MacAccessibilityBackend:
         allow_unlisted_probe: bool = False,
     ) -> bool:
         """Enable AX for Chromium/Electron apps (and sparse unlisted apps), tracking flips for teardown."""
+        self._require_allowed(app_id)
         return self._get_ax_tracker().ensure_enabled(
-            self._services,
+            _GuardedAXEnablementServices(self._services, partial(self._require_allowed, app_id)),
             application,
             app_id,
             allow_unlisted_probe=allow_unlisted_probe,
@@ -2549,6 +2665,7 @@ class _MacAccessibilityBackend:
         window_id: int | None = None,
         include_windows: bool = False,
     ) -> _StoredMacState:
+        self._require_allowed(app_id)
         resolved = self._resolve_window(
             app_id,
             expected_pid=expected_pid,
@@ -2560,6 +2677,7 @@ class _MacAccessibilityBackend:
         )
         app_element = self._services.AXUIElementCreateApplication(int(resolved.application.processIdentifier()))
         self._ensure_app_ax_enabled(resolved.application, app_id, allow_unlisted_probe=False)
+        self._require_allowed(app_id)
         elements, references, identities, truncated, raw_window_title = self._flatten_tree(
             resolved.window_element,
             app_element=app_element,
@@ -2569,6 +2687,7 @@ class _MacAccessibilityBackend:
             and sum(1 for el in elements if _is_interactive_element(el)) <= SPARSE_TREE_INTERACTIVE_THRESHOLD
             and self._ensure_app_ax_enabled(resolved.application, app_id, allow_unlisted_probe=True)
         ):
+            self._require_allowed(app_id)
             elements, references, identities, truncated, raw_window_title = self._flatten_tree(
                 resolved.window_element,
                 app_element=app_element,
@@ -3011,6 +3130,7 @@ class _MacAccessibilityBackend:
 
     def _wait_for_running_application(self, app_id: str) -> _RunningApplication:
         for _ in range(_LAUNCH_ATTEMPTS):
+            self._require_allowed(app_id)
             try:
                 return self._running_application(app_id)
             except AccessibilityError:
@@ -3149,7 +3269,7 @@ class _MacAccessibilityBackend:
         return pid
 
     def _primary_screen_keyboard_guard(self, *, input_posted: bool) -> None:
-        _require_no_visible_protected_security_app()
+        require_safe_app_access(PRIMARY_SCREEN_APP_ID, input_posted=input_posted)
         if callable(create_system_wide := getattr(self._services, "AXUIElementCreateSystemWide", None)):
             self._require_nonsecure_keyboard_focus(create_system_wide(), input_posted=input_posted)
 
@@ -3381,15 +3501,11 @@ class _MacAccessibilityBackend:
         raise AccessibilityActionOutcomeUnknownError(msg)
 
     def _require_allowed(self, app_id: str) -> None:
-        if not app_targetable(app_id, self._allowed_app_ids, all_apps=self.all_apps):
-            msg = f"Application {app_id!r} is not in the local desktop allowlist."
-            raise AccessibilityError(msg)
+        require_app_observation_access(app_id, self._allowed_app_ids)
 
 
 class _ScreenshotOnlyAccessibilityBackend:
     """Portable state binding for explicit primary-screen coordinate fallback."""
-
-    all_apps = False
 
     def __init__(self, allowed_app_ids: frozenset[str], screen_size: Callable[[], tuple[int, int]]) -> None:
         self._allowed_app_ids = allowed_app_ids
@@ -3402,14 +3518,15 @@ class _ScreenshotOnlyAccessibilityBackend:
 
     def list_apps(self) -> list[DesktopApp]:
         """Expose only the explicit primary-screen fallback target."""
+        all_apps = _computer_scope_active()
         return [
             DesktopApp(
                 app_id,
                 "Primary Screen" if app_id == PRIMARY_SCREEN_APP_ID else app_id,
                 app_id == PRIMARY_SCREEN_APP_ID,
             )
-            for app_id in sorted(self._allowed_app_ids | ({PRIMARY_SCREEN_APP_ID} if self.all_apps else frozenset()))
-            if app_targetable(app_id, self._allowed_app_ids, all_apps=self.all_apps)
+            for app_id in sorted(self._allowed_app_ids | ({PRIMARY_SCREEN_APP_ID} if all_apps else frozenset()))
+            if app_targetable(app_id, self._allowed_app_ids, all_apps=all_apps)
         ]
 
     def launch_app(self, app_id: str) -> None:
@@ -3466,12 +3583,16 @@ class _ScreenshotOnlyAccessibilityBackend:
     ) -> KeyboardTarget:
         """Validate that keyboard fallback still targets the latest screen geometry."""
         self.prepare_fallback(app_id, state_id, allow_window_fallback=allow_window_fallback)
-        return KeyboardTarget(_primary_screen_keyboard_guard)
+        progress = _KeyboardInputProgress()
+        return KeyboardTarget(
+            lambda: require_safe_app_access(PRIMARY_SCREEN_APP_ID, input_posted=progress.started),
+            _progress=progress,
+        )
 
     def prepare_capture(self, app_id: str, state_id: str) -> AccessibilityCapture:
         """Validate that capture still targets the latest screen geometry."""
         self._require_primary(app_id)
-        _require_no_visible_protected_security_app()
+        require_safe_app_access(PRIMARY_SCREEN_APP_ID)
         if self._state is None or self._state.state_id != state_id:
             msg = "Desktop state is stale; request get_app_state again before acting."
             raise AccessibilityError(msg)
@@ -3627,22 +3748,36 @@ class _ScreenshotOnlyAccessibilityBackend:
         self.element_for_action(app_id, state_id, element_index)
 
     def _require_primary(self, app_id: str) -> None:
-        if not app_targetable(app_id, self._allowed_app_ids, all_apps=self.all_apps):
-            msg = f"Application {app_id!r} is not in the local desktop allowlist."
-            raise AccessibilityError(msg)
+        require_app_observation_access(app_id, self._allowed_app_ids)
         if app_id != PRIMARY_SCREEN_APP_ID:
             msg = "Semantic application accessibility is currently available only on macOS."
             raise AccessibilityError(msg)
 
 
-def _require_no_visible_protected_security_app() -> None:
-    if (blocked := os_safety.find_visible_protected_security_app()) is not None:
-        raise AccessibilityError(protected_security_app_error(blocked, via_primary_screen=True))
+def require_app_observation_access(app_id: str, allowed_app_ids: frozenset[str]) -> None:
+    """Require live app scope at an observation boundary without repeating OS probes."""
+    if refusal := app_access_refusal(
+        app_id,
+        allowed_app_ids=allowed_app_ids,
+        scope=command_app_scope() or "saved_apps",
+        check_screen=False,
+    ):
+        raise AccessibilityError(refusal)
 
 
-def _primary_screen_keyboard_guard() -> None:
-    """Fail closed before any primary-screen keyboard input if a protected security app is visible."""
-    _require_no_visible_protected_security_app()
+def require_safe_app_access(app_id: str | None = None, *, input_posted: bool = False) -> None:
+    """Enforce OS safety without treating input that may already have landed as unsent."""
+    if refusal := app_access_refusal(app_id):
+        error_type = AccessibilityActionOutcomeUnknownError if input_posted else AccessibilityError
+        raise error_type(refusal)
+
+
+def require_app_input_access(app_id: str, *, input_posted: bool) -> None:
+    """Require the command's live grant and target scope, independently of observation permission."""
+    scope = _app_scope.get()
+    if scope is not None and scope.input_refusal is not None and (refusal := scope.input_refusal(app_id)):
+        error_type = AccessibilityActionOutcomeUnknownError if input_posted else AccessibilityError
+        raise error_type(refusal)
 
 
 def _application_name(application: _RunningApplication, app_id: str) -> str:
@@ -3668,12 +3803,12 @@ def _resolve_application_url(workspace: _Workspace, app_id: str) -> object:
     return url
 
 
-def _open_application_url(workspace: _Workspace, url: object, *, activates: bool = False) -> None:
+def _open_application_url(workspace: _Workspace, url: object, *, before_open: Callable[[], None]) -> None:
     """Launch one resolved app bundle URL through NSWorkspace without AppleEvents."""
     import AppKit  # noqa: PLC0415
 
     config = AppKit.NSWorkspaceOpenConfiguration.configuration()  # ty: ignore[missing-attribute]
-    config.setActivates_(activates)
+    config.setActivates_(False)
     config.setHides_(False)
     config.setCreatesNewApplicationInstance_(False)
     done = threading.Event()
@@ -3684,13 +3819,11 @@ def _open_application_url(workspace: _Workspace, url: object, *, activates: bool
             open_error.append(error)
         done.set()
 
+    before_open()
     workspace.openApplicationAtURL_configuration_completionHandler_(url, config, completion_handler)
-    if not done.wait(timeout=_OPEN_APPLICATION_TIMEOUT_SECONDS):
-        msg = "Allowed application activation request timed out."
-        raise AccessibilityError(msg)
-    if open_error:
-        msg = "Allowed application activation request failed before input."
-        raise AccessibilityError(msg)
+    if not done.wait(timeout=_OPEN_APPLICATION_TIMEOUT_SECONDS) or open_error:
+        msg = "Application launch was requested, but its outcome is unknown; request list_apps before retrying."
+        raise AccessibilityActionOutcomeUnknownError(msg)
 
 
 def create_accessibility_backend(
@@ -4160,13 +4293,20 @@ __all__ = [
     "AttachedSheetCapture",
     "BoundedBackoff",
     "DesktopApp",
+    "DesktopAppScope",
     "DesktopRect",
     "DesktopWindowInfo",
     "ElementActionTarget",
     "KeyboardTarget",
+    "app_access_refusal",
     "app_targetable",
+    "command_app_scope",
     "create_accessibility_backend",
+    "desktop_app_scope",
     "matches_wait_condition",
     "rect_inside",
+    "require_app_input_access",
+    "require_app_observation_access",
+    "require_safe_app_access",
     "state_fingerprint",
 ]
