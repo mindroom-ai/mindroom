@@ -9,6 +9,7 @@ from functools import partial
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from socket import SHUT_RDWR
+from socketserver import TCPServer
 from threading import Event, Lock, Thread
 from typing import TYPE_CHECKING, cast
 from urllib.parse import parse_qs, quote, urlencode, urlsplit
@@ -54,6 +55,11 @@ class SsoCallbackReceiver(HTTPServer):
         self.callback_error = None
         super().__init__(("127.0.0.1", 0), _SsoCallbackHandler)
 
+    def server_bind(self) -> None:
+        """Bind numeric loopback without HTTPServer's reverse lookup on the helper event loop."""
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = cast("tuple[str, int]", self.server_address)
+
     def cancel(self) -> None:
         """Wake the listener and interrupt any in-progress HTTP read or write."""
         self._cancelled.set()
@@ -93,8 +99,7 @@ class SsoCallbackReceiver(HTTPServer):
         background_browser: bool = False,
     ) -> str:
         """Serve one loopback callback and return the short-lived Matrix login token."""
-        host, port = cast("tuple[str, int]", self.server_address)
-        redirect_url = f"http://{host}:{port}{self.callback_path}"
+        redirect_url = f"http://{self.server_name}:{self.server_port}{self.callback_path}"
         login_url = _matrix_sso_login_url(homeserver, redirect_url=redirect_url, idp_id=idp_id)
 
         opener = (browser_opener or webbrowser.open) if open_browser else None

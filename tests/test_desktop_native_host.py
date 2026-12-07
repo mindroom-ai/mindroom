@@ -24,7 +24,7 @@ from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from urllib.parse import parse_qs, urlsplit
 from uuid import UUID, uuid4
 
@@ -2459,6 +2459,42 @@ async def test_dashboard_owner_lookup_does_not_block_stop_admission(
         release.set()
         eof.set()
         await serving
+
+
+@pytest.mark.asyncio
+async def test_stop_during_sso_with_reverse_dns_unavailable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    loop = asyncio.get_running_loop()
+    browser_started: asyncio.Future[None] = loop.create_future()
+
+    def open_browser(_url: str) -> bool:
+        loop.call_soon_threadsafe(browser_started.set_result, None)
+        return True
+
+    # Reject any reverse lookup instead of risking a blocked event loop in the test itself.
+    resolver = Mock(side_effect=OSError("Reverse DNS unavailable"))
+    monkeypatch.setattr(socket, "getfqdn", resolver)
+    monkeypatch.setattr("mindroom.desktop.sso.webbrowser.open", open_browser)
+    monkeypatch.setattr(
+        "mindroom.desktop.session.resolve_desktop_login_method",
+        AsyncMock(return_value=DesktopLoginMethod.SSO),
+    )
+    runtime = FakeRuntime()
+    host = _host(tmp_path, runtime)
+    _seed_config(tmp_path)
+    await host.handle(_request("start"))
+    login = asyncio.create_task(host.handle(_request("login", homeserver="https://example.org", method="sso")))
+    try:
+        async with asyncio.timeout(3):
+            await asyncio.wait((browser_started, login), return_when=asyncio.FIRST_COMPLETED)
+            resolver.assert_not_called()
+            assert browser_started.done()
+            assert not login.done()
+            await host.handle(_request("stop"))
+            assert runtime.stopped == 1
+            assert not login.done()
+    finally:
+        await host.shutdown()
+        await asyncio.gather(login, return_exceptions=True)
 
 
 @pytest.mark.asyncio
