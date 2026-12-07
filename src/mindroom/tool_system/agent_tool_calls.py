@@ -27,9 +27,9 @@ from mindroom.tool_system.dedicated_threads import JOB_CALL_EXECUTOR
 from mindroom.tool_system.invocation import CallResult, model_tool_outcome, run_tool_call
 from mindroom.tool_system.progress import structured_result_requested
 from mindroom.tool_system.runtime_context import (
-    detached_authority_scope,
+    DetachedToolRuntime,
     note_call_refusal,
-    tool_runtime_context,
+    tool_execution_scope,
 )
 from mindroom.tool_system.tool_access import (
     InvalidToolArgumentsError,
@@ -62,7 +62,7 @@ if TYPE_CHECKING:
     from mindroom.session_storage.store import ConversationStore
     from mindroom.session_storage.types import ConversationSession
     from mindroom.tool_system.invocation import ToolMiddleware
-    from mindroom.tool_system.runtime_context import DetachedRequesterContext, ToolRuntimeContext
+    from mindroom.tool_system.runtime_context import ToolExecutionContext, ToolRuntimeContext
     from mindroom.tool_system.tool_function import AdaptedToolkit, ToolFunction, ToolkitClose, ToolValue
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity
 
@@ -147,14 +147,6 @@ class AgentToolCallMedia:
 type AgentToolCallEvent = AgentToolCallStep | AgentToolCallWaiting | AgentToolCallMedia
 
 
-@dataclass(frozen=True, slots=True)
-class HeadlessToolAuthority:
-    """The authenticated requester and roomless execution identity of a headless tool catalog."""
-
-    context: DetachedRequesterContext
-    execution_identity: ToolExecutionIdentity
-
-
 class UnknownToolkitError(UnknownToolError):
     """A toolkit is absent; only an authorizing caller may supply a suggestion."""
 
@@ -189,7 +181,7 @@ class PreparedAgentToolCatalog:
     """
 
     run: RunContext
-    authority: ToolRuntimeContext | HeadlessToolAuthority
+    authority: ToolExecutionContext
     store: ConversationStore | None
     middleware: Sequence[ToolMiddleware]
     max_tool_calls_per_turn: int | None
@@ -211,8 +203,8 @@ class PreparedAgentToolCatalog:
         if isinstance(self.run.session, UnstoredSession):
             msg = "A tool catalog needs a run that belongs to a session"
             raise TypeError(msg)
-        if (detached := self.detached_authority) is not None:
-            context, identity = detached.context, detached.execution_identity
+        if isinstance(context := self.authority, DetachedToolRuntime):
+            identity = context.execution_identity
             if (
                 identity.channel != "headless"
                 or identity.room_id is not None
@@ -229,12 +221,7 @@ class PreparedAgentToolCatalog:
     @property
     def runtime_context(self) -> ToolRuntimeContext | None:
         """Return the catalog's Matrix context, if any."""
-        return None if isinstance(self.authority, HeadlessToolAuthority) else self.authority
-
-    @property
-    def detached_authority(self) -> HeadlessToolAuthority | None:
-        """Return the catalog's headless authority, if any."""
-        return self.authority if isinstance(self.authority, HeadlessToolAuthority) else None
+        return None if isinstance(self.authority, DetachedToolRuntime) else self.authority
 
     @property
     def agent_name(self) -> str:
@@ -244,14 +231,12 @@ class PreparedAgentToolCatalog:
     @property
     def config(self) -> Config:
         """Return the config snapshot under which the tools were prepared."""
-        authority = self.authority
-        return (authority.context if isinstance(authority, HeadlessToolAuthority) else authority).config
+        return self.authority.config
 
     @property
     def runtime_paths(self) -> RuntimePaths:
         """Return the paths of the runtime this catalog belongs to."""
-        authority = self.authority
-        return (authority.context if isinstance(authority, HeadlessToolAuthority) else authority).runtime_paths
+        return self.authority.runtime_paths
 
     @property
     def effective_execution_identity(self) -> ToolExecutionIdentity:
@@ -272,12 +257,7 @@ class PreparedAgentToolCatalog:
     @contextmanager
     def tool_scope(self) -> Iterator[None]:
         """Rebind this catalog's authority without manufacturing a Matrix conversation."""
-        authority = (
-            detached_authority_scope(detached.context, detached.execution_identity)
-            if (detached := self.detached_authority) is not None
-            else tool_runtime_context(self.runtime_context)
-        )
-        with authority, rebind_ai_policy_scope(self._ai_policy_scope):
+        with tool_execution_scope(self.authority), rebind_ai_policy_scope(self._ai_policy_scope):
             yield
 
     @property
@@ -642,14 +622,8 @@ def _admit_call(
     limit = catalog.max_tool_calls_per_turn
     if limit is not None and catalog._call_count >= limit:
         return _failure(binding, call_id, arguments, "Tool call limit reached")
-    authority = catalog.authority
-    restrictions = (
-        authority.context.turn_restrictions
-        if isinstance(authority, HeadlessToolAuthority)
-        else authority.turn_restrictions
-    )
     denial = check_turn_restrictions(
-        restrictions,
+        catalog.authority.turn_restrictions,
         function=binding.function,
         arguments=arguments,
         runtime_context=catalog.runtime_context,
@@ -750,7 +724,6 @@ __all__ = [
     "AgentToolCallWaiting",
     "AmbiguousToolkitError",
     "DeferredAgentToolkit",
-    "HeadlessToolAuthority",
     "PreparedAgentToolBinding",
     "PreparedAgentToolCatalog",
     "UnknownToolkitError",

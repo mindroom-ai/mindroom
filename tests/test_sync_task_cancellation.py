@@ -2533,6 +2533,7 @@ async def test_start_runtime_waits_for_shutdown_after_initial_sync_generation_ex
         ),
         patch.object(orchestrator._rooms, "setup", new=AsyncMock()),
         patch.object(orchestrator, "_sync_runtime_support_services", new=AsyncMock()),
+        patch.object(orchestrator._knowledge_source_watcher, "schedule_chroma_migrations", new=AsyncMock()),
         patch.object(entity_fleet, "sync_forever_with_restart", new=completed_sync_supervisor),
     ):
         runtime_task = asyncio.create_task(orchestrator._start_runtime())
@@ -2627,6 +2628,7 @@ async def test_start_runtime_publishes_after_every_first_sync_without_waiting_fo
         ),
         patch.object(orchestrator._rooms, "setup", side_effect=blocked_setup),
         patch.object(orchestrator, "_sync_runtime_support_services", new=AsyncMock()),
+        patch.object(orchestrator._knowledge_source_watcher, "schedule_chroma_migrations", new=AsyncMock()),
         patch.object(orchestrator.fleet, "start_sync", side_effect=start_sync),
         patch("mindroom.orchestrator.set_runtime_ready", side_effect=runtime_ready.set),
     ):
@@ -2744,6 +2746,7 @@ async def test_a_reload_during_startups_first_sync_wait_applies_without_reopenin
         ),
         patch.object(orchestrator._rooms, "setup", side_effect=blocked_setup),
         patch.object(orchestrator, "_sync_runtime_support_services", new=AsyncMock()),
+        patch.object(orchestrator._knowledge_source_watcher, "schedule_chroma_migrations", new=AsyncMock()),
         patch.object(orchestrator.fleet, "start_sync", side_effect=start_sync),
         patch("mindroom.orchestration.config_lifecycle.asyncio.to_thread", side_effect=blocked_config_load),
         patch("mindroom.orchestrator.set_runtime_ready", side_effect=runtime_ready.set),

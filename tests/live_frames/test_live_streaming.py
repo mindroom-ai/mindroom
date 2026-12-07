@@ -43,12 +43,16 @@ from mindroom.reply_presentation import PROGRESS_PLACEHOLDER, Presentation, Segm
 from mindroom.reply_scope import current_span
 from mindroom.streaming import (
     StreamCompletion,
-    StreamingLifecycleSuspensionError,
     _StreamingResponse,
     send_streaming_response,
     stream_progress_edits,
 )
-from mindroom.tool_system.events import StructuredStreamChunk, ToolTraceEntry, serialize_tool_trace_entry
+from mindroom.tool_system.events import (
+    StreamingLifecycleSuspensionError,
+    StructuredStreamChunk,
+    ToolTraceEntry,
+    serialize_tool_trace_entry,
+)
 from mindroom.tool_system.runtime_context import WorkerProgressEvent, get_worker_progress_pump
 from mindroom.workers.models import WorkerReadyProgress
 from tests.conftest import bind_runtime_paths, make_matrix_client_mock, runtime_paths_for, test_runtime_paths

@@ -12,11 +12,7 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Final, Literal
 
-from mindroom.model_defaults import (
-    ANTHROPIC_BASE_URL_DEFAULT,
-    ANTHROPIC_OPENROUTER_BASE_URL,
-    CLAUDE_NATIVE_COMPACTION_MODEL_PREFIXES,
-)
+from mindroom.model_defaults import ANTHROPIC_BASE_URL_DEFAULT, ANTHROPIC_OPENROUTER_BASE_URL
 from mindroom.native_compaction import (
     checkpoint_items,
     native_checkpoint_state,
@@ -25,6 +21,7 @@ from mindroom.native_compaction import (
 )
 from mindroom.providers.anthropic.legacy_stored_turns import current_claude_turn
 from mindroom.providers.claude_wire_blocks import CLAUDE_BLOCKS_KEY
+from mindroom.providers.model_families import parse_claude_model
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -56,6 +53,12 @@ def authored_native_compaction_supported(*, route: ClaudeRouteKind, settings: Cl
     return route in _NATIVE_COMPACTION_ROUTES and bool(_compact_edits(settings.effective_context_management()))
 
 
+def _supports_native_compaction(model_id: str) -> bool:
+    if (model := parse_claude_model(model_id)) is None:
+        return False
+    return model.is_mythos_preview or model.released_since((5, 0), opus=(4, 6), sonnet=(4, 6), haiku=(5, 5))
+
+
 def managed_native_compaction_protocol(
     *,
     route: ClaudeRouteKind,
@@ -66,7 +69,7 @@ def managed_native_compaction_protocol(
     """Select the managed compaction beta, or leave the provider's request policy alone."""
     if (
         route not in _NATIVE_COMPACTION_ROUTES
-        or not model_id.startswith(CLAUDE_NATIVE_COMPACTION_MODEL_PREFIXES)
+        or not _supports_native_compaction(model_id)
         or settings.context_management is not None
         or settings.has_body_overrides(("context_management",))
         # OpenRouter can switch to another model without notice.

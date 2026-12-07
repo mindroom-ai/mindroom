@@ -17,10 +17,7 @@ from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from mindroom.agent_loop.model_loop import ModelCallBudget
-from mindroom.agent_run_context import (
-    append_knowledge_availability_enrichment,
-    prepend_knowledge_availability_notice,
-)
+from mindroom.agent_run_context import append_knowledge_availability_enrichment
 from mindroom.ai_policy import team_ai_policy_scope, with_ai_policy_scope
 from mindroom.ai_run_metadata import build_prepared_history_metadata_content, model_payload, with_prior_usage
 from mindroom.ai_runtime import reply_ended_for_follow_up
@@ -104,6 +101,7 @@ from mindroom.tool_jobs.settings import background_tool_jobs_enabled
 from mindroom.tool_system.context_bound_streams import closing_async_stream, context_bound_async_stream
 from mindroom.tool_system.events import FailedReply, StructuredStreamChunk
 from mindroom.tool_system.runtime_context import detached_tool_scope
+from mindroom.tool_system.worker_routing import execution_channel
 from mindroom.turn_model import ModelScope, TurnModel, resolve_team_turn_models, resolve_turn_model
 
 if TYPE_CHECKING:
@@ -274,7 +272,7 @@ def _leader_run(
     storage: RunStorage,
     compaction_lifecycle: CompactionLifecycle | None,
     turn_recorder: TurnRecorder | None,
-    wait_for_connectivity: bool = False,
+    wait_for_connectivity: bool,
     on_usage_updated: TeamUsageHook | None = None,
     on_login_fallback: Callable[[ModelSelected], None] | None = None,
     continue_after_text: tuple[ContinueAfterTextHook, ...] = (),
@@ -342,7 +340,6 @@ def _build_detached_team(
         config=config,
         runtime_paths=runtime_paths,
         execution_identity=execution_identity,
-        outside_matrix=True,
         unavailable_bases=unavailable_bases,
         refresh_scheduler=refresh_scheduler,
         active_model_names=models.member_model_names,
@@ -357,7 +354,6 @@ def _build_detached_team(
         model_name=models.team_model_name,
         configured_team_name=team_name,
         timezone=entity_timezone(config, team_name),
-        outside_matrix=True,
     )
 
 
@@ -415,13 +411,20 @@ async def detached_team_events(
             members=len(built.spec.members),
             session_id=session_id,
         )
-        ctx = detached_turn_context(team_name, session_id=None, execution_identity=execution_identity)
+        ctx = detached_turn_context(
+            team_name,
+            session_id=None,
+            execution_identity=execution_identity,
+            prompt=prompt,
+            thread_history=thread_history,
+        )
+        ctx = replace(ctx, transient_enrichment_items=append_knowledge_availability_enrichment((), unavailable_bases))
         prepared = await prepare_materialized_team_execution(
             ctx,
             scope_context=scope_context,
             built=built,
-            message=prepend_knowledge_availability_notice(prompt, unavailable_bases),
-            thread_history=thread_history,
+            message=ctx.prompt,
+            thread_history=ctx.thread_history,
             config=config,
             runtime_paths=runtime_paths,
             runtime_model=resolve_turn_model(
@@ -471,6 +474,7 @@ async def detached_team_events(
             storage=scope_run_storage(scope_context),
             compaction_lifecycle=None,
             turn_recorder=None,
+            wait_for_connectivity=execution_channel(execution_identity) == "matrix",
         )
         return leader.start(
             prepared.run_input(),
@@ -634,6 +638,7 @@ class _TeamTurn:
         """Build the attempt's team and prepared input, and return its state with the run's event stream."""
         members = self.members_for_attempt(continuation_state)
         config = self.config
+        execution_identity = self.execution_identity
         # Resolve the runtime model once here and hand it down so the team spec and the run metadata cannot disagree.
         runtime_model = resolve_turn_model(
             config,
@@ -657,7 +662,7 @@ class _TeamTurn:
             config=config,
             runtime_paths=self.runtime_paths,
             scope_context=run.scope,
-            execution_identity=self.execution_identity,
+            execution_identity=execution_identity,
             model_name=runtime_model.model_name,
             configured_team_name=self.configured_team_name,
             timezone=self.timezone,
@@ -746,8 +751,7 @@ class _TeamTurn:
             storage=storage,
             compaction_lifecycle=self.ctx.compaction_lifecycle,
             turn_recorder=run.record,
-            wait_for_connectivity=not self.ctx.outside_matrix
-            and (self.ctx.execution_identity is None or self.ctx.execution_identity.channel == "matrix"),
+            wait_for_connectivity=execution_channel(execution_identity) == "matrix",
             on_usage_updated=on_usage_updated,
             continue_after_text=owner_effects.continue_after_text,
             on_login_fallback=attempt.login_fallback.note,
@@ -780,7 +784,7 @@ class _TeamTurn:
             team_name=self.entity_name,
             config=config,
             runtime_paths=self.runtime_paths,
-            execution_identity=self.execution_identity,
+            execution_identity=execution_identity,
             refresh_scheduler=self.spec.orchestrator.knowledge_refresh_scheduler,
         )
         return attempt, stream_with_llm_request_log_context(events, request_context=request_context)

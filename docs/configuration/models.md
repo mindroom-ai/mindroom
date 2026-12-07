@@ -587,7 +587,7 @@ Changing `seed` changes the response length, split point, and tool-call choice, 
 ## Claude Through OpenRouter
 
 Use `provider: anthropic` with OpenRouter's Messages endpoint and set `context_window` to enable planning for Claude [native compaction](history.md#native-compaction).
-Use Anthropic's ID (`claude-opus-5-5`), not OpenRouter's slug (`anthropic/claude-opus-5.5`), so MindRoom selects the correct Claude capabilities.
+MindRoom detects the same Claude capabilities from Anthropic's ID (`claude-opus-5-5`) and OpenRouter's slug (`anthropic/claude-opus-5.5`).
 Set `base_url` to `https://openrouter.ai/api` without `/v1` because the Anthropic SDK appends it.
 Always set a model-specific OpenRouter `api_key`; without it, MindRoom can send your shared Anthropic key to OpenRouter.
 Any `ANTHROPIC_CUSTOM_HEADERS` are also sent to OpenRouter, even with a model-specific key.
@@ -611,7 +611,7 @@ models:
 
 Use `provider: openrouter` with `api: responses` to send requests to OpenRouter's Responses endpoint (`https://openrouter.ai/api/v1`).
 MindRoom uses the shared OpenRouter credential, including `OPENROUTER_API_KEY` or `OPENROUTER_API_KEY_FILE`, unless you set a model-specific `api_key`.
-Use an `openai/` GPT model ID (GPT-5.3 Codex, GPT-5.4, or GPT-6) and set `context_window` to enable planning for [native compaction](history.md#native-compaction).
+Use an `openai/` GPT model ID (GPT-5.3 Codex, GPT-5.4, or GPT-6 and later) and set `context_window` to enable planning for [native compaction](history.md#native-compaction).
 Omit `api` or set `api: chat_completions` to keep using Chat Completions and text compaction.
 
 Existing configs with `provider: openai`, `api: responses`, and `extra_kwargs.base_url: https://openrouter.ai/api/v1` still work.
@@ -694,7 +694,7 @@ Some models reject sampling controls:
 
 - Claude API version `2026-10-21`, which MindRoom sends on Anthropic, Bedrock, and Vertex requests, rejects `temperature`, `top_p`, and `top_k` on every model, so MindRoom omits them there, from `request_params` too, and logs a warning once per model that sets them; a Claude model's `extra_kwargs` still accepts them, and they have no effect.
   Bedrock serves `2026-10-21` only for Claude 4.7 and later, so a `bedrock_claude` model older than 4.7, such as `anthropic.claude-haiku-4-5`, keeps API version `2023-06-01` and its sampling controls.
-- MindRoom also omits those controls for direct Gemini 4 Neon, Carbon, Argon, and Hydrogen, Gemini 3.8 Flash, Gemini 3.6 Flash, and Gemini 3.5 Flash-Lite requests.
+- MindRoom also omits those controls for direct Gemini 3.6 and later, plus Gemini 3.5 Flash-Lite.
 - [GPT-6.2 Astra and GPT-6.2 Sol do not support `temperature`, `top_p`, or `top_logprobs`](https://developers.openai.com/api/docs/guides/latest-model#update-api-and-model-parameters), and GPT-6.1 Terra and GPT-6 Luna reject them unless reasoning effort is `none`; leave them out of these models' `extra_kwargs`.
 
 ## Prompt Caching

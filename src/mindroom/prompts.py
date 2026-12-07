@@ -124,7 +124,7 @@ Model: {model_provider} (`{model_id}`).
 {openai_compat_history_guidance}Follow your assigned role and any leader-assigned subtasks.
 """
 
-# The agent's identity in a headless run, which answers one prompt from another program, with no conversation history.
+# Headless may resume a saved session; its identity has no Matrix or /v1 fallback-history guidance.
 HEADLESS_AGENT_IDENTITY_CONTEXT_TEMPLATE = """## Your Identity
 You are {display_name}, the MindRoom agent `{agent_name}`, answering a prompt from another program.
 Model: {model_provider} (`{model_id}`).

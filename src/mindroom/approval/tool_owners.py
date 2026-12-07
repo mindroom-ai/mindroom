@@ -18,6 +18,7 @@ from mindroom.mcp.toolkit import require_mcp_server_manager
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.tool_system.agent_tools import resolve_agent_tools, turn_keeps_room_tools
 from mindroom.tool_system.plugins import config_plugins
+from mindroom.tool_system.runtime_context import DetachedToolRuntime
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Mapping, Sequence
@@ -373,14 +374,12 @@ def _call_approval_authority(
 
 def check_prepared_catalog_authority(catalog: PreparedAgentToolCatalog, *, key: ToolKey | str) -> Config:
     """Return the current config if it still permits the prepared catalog and key."""
-    context = catalog.runtime_context
-    if context is None:
-        detached = catalog.detached_authority
-        assert detached is not None
-        if detached.context.config_provider() is not detached.context.config:
+    context = catalog.authority
+    if isinstance(context, DetachedToolRuntime):
+        if context.authority.config_provider() is not context.config:
             msg = "Current configuration no longer permits this prepared CLI call"
             raise PermissionError(msg)
-        return detached.context.config
+        return context.config
     current = context.current_config
     if current is context.config:
         return current
@@ -400,8 +399,8 @@ def check_prepared_catalog_authority(catalog: PreparedAgentToolCatalog, *, key: 
 
 
 def _prepared_requester_allowed(catalog: PreparedAgentToolCatalog, config: Config) -> bool:
-    context = catalog.runtime_context
-    if context is not None:
+    context = catalog.authority
+    if not isinstance(context, DetachedToolRuntime):
         actor = context.agent_name
         responders = {actor}
         if catalog.allow_team_member and not context.is_delegated_child:
@@ -429,15 +428,13 @@ def _prepared_requester_allowed(catalog: PreparedAgentToolCatalog, config: Confi
             context.require_agent_reply_memberships(),
             require_resolved_membership=True,
         )
-    detached = catalog.detached_authority
-    assert detached is not None
     return is_sender_allowed_for_responder(
-        detached.context.requester_id,
+        context.requester_id,
         catalog.agent_name,
         None,
         config,
-        detached.context.runtime_paths,
-        detached.context.agent_reply_memberships,
+        context.runtime_paths,
+        context.authority.agent_reply_memberships,
     )
 
 

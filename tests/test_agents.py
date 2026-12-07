@@ -306,7 +306,7 @@ def test_agent_identity_prompt_can_be_overridden_from_config() -> None:
     openai_compat_agent = _create_agent_for_test(
         "general",
         config,
-        outside_matrix=True,
+        execution_identity=ToolExecutionIdentity("openai_compat", "general", None, None, None, None, None),
     )
 
     assert "## Custom Identity" in _role(agent)
@@ -371,15 +371,15 @@ def test_agent_identity_prompt_uses_persisted_current_matrix_id(tmp_path: Path) 
     assert "@mindroom_general:localhost" not in _role(agent)
 
 
-def test_create_agent_includes_openai_compat_guidance_only_when_requested() -> None:
-    """OpenAI-compatible prompt guidance should be opt-in at agent construction time."""
+def test_create_agent_includes_openai_compat_guidance_only_in_that_channel() -> None:
+    """Only the OpenAI-compatible channel adds its fallback-history prompt guidance."""
     config = _test_config()
 
     matrix_agent = _create_agent_for_test("general", config)
     openai_compat_agent = _create_agent_for_test(
         "general",
         config,
-        outside_matrix=True,
+        execution_identity=ToolExecutionIdentity("openai_compat", "general", None, None, None, None, None),
     )
 
     assert OPENAI_COMPAT_HISTORY_GUIDANCE not in _role(matrix_agent)

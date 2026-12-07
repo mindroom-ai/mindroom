@@ -25,6 +25,7 @@ __all__ = [
     "SHARED_DIRECTORIES_DIRNAME",
     "WORKER_CREDENTIALS_DIRNAME",
     "WORKER_SHARED_CREDENTIALS_DIRNAME",
+    "ExecutionChannel",
     "ResolvedWorkerKeyScope",
     "ResolvedWorkerTarget",
     "SerializedToolExecutionIdentity",
@@ -41,6 +42,7 @@ __all__ = [
     "detached_execution_identity",
     "dump_worker_target",
     "durable_conversation_scope",
+    "execution_channel",
     "is_headless_session_id",
     "load_worker_target",
     "named_worker_key",
@@ -77,7 +79,7 @@ __all__ = [
 
 WorkerScope = Literal["shared", "user", "user_agent"]
 ResolvedWorkerKeyScope = Literal["shared", "user", "user_agent", "unscoped"]
-_ExecutionChannel = Literal["matrix", "openai_compat", "headless", "mcp"]
+ExecutionChannel = Literal["matrix", "openai_compat", "headless", "mcp"]
 
 _WORKER_DIRNAME_MAX_PREFIX_LENGTH = 80
 _DEFAULT_WORKER_NAME_PREFIX = "mindroom-worker"
@@ -102,7 +104,7 @@ _PIN_PATTERN = re.compile(rf"(?P<kind>{'|'.join(get_args(_PinnedWorkerKind))})=[
 class ToolExecutionIdentity:
     """Serializable execution identity used for worker resolution."""
 
-    channel: _ExecutionChannel
+    channel: ExecutionChannel
     agent_name: str
     requester_id: str | None
     room_id: str | None
@@ -117,6 +119,11 @@ class ToolExecutionIdentity:
     def recipient(self) -> str:
         """The entity whose Matrix account answers this caller: its team transport, or the agent itself."""
         return self.transport_agent_name or self.agent_name
+
+
+def execution_channel(identity: ToolExecutionIdentity | None) -> ExecutionChannel:
+    """Return the channel, using the Matrix defaults for a build without an identity."""
+    return identity.channel if identity is not None else "matrix"
 
 
 def is_headless_session_id(value: object) -> bool:
@@ -180,7 +187,7 @@ def parse_tool_execution_identity_payload(
 
     raw_payload = cast("dict[str, object]", payload)
     channel = raw_payload.get("channel")
-    if channel not in get_args(_ExecutionChannel):
+    if channel not in get_args(ExecutionChannel):
         msg = f"{error_prefix}.channel must be matrix, openai_compat, headless, or mcp"
         raise TypeError(msg)
 
@@ -197,7 +204,7 @@ def parse_tool_execution_identity_payload(
             raise TypeError(msg)
         optional_values[field_name] = value
 
-    return ToolExecutionIdentity(channel=cast("_ExecutionChannel", channel), agent_name=agent_name, **optional_values)
+    return ToolExecutionIdentity(channel=cast("ExecutionChannel", channel), agent_name=agent_name, **optional_values)
 
 
 @dataclass(frozen=True)
@@ -429,7 +436,7 @@ def _encode_worker_requester_part(value: str) -> str:
 
 def build_tool_execution_identity(
     *,
-    channel: _ExecutionChannel,
+    channel: ExecutionChannel,
     agent_name: str,
     transport_agent_name: str | None = None,
     runtime_paths: RuntimePaths,

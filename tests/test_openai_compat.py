@@ -80,6 +80,7 @@ from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import RuntimePaths, resolve_runtime_paths
 from mindroom.execution_preparation import _PreparedExecutionContext
 from mindroom.helper_usage import HelperUsageOwner, get_helper_usage_owner
+from mindroom.history.conversation_text import utterances
 from mindroom.history.request_messages import TurnMessages
 from mindroom.history.session_context import (
     create_scope_session_storage,
@@ -130,6 +131,8 @@ from tests.scripted_agent_helpers import PROBE_TOOL, registered_probe_tools
 from tests.teams.squad import built_team, resolved_members, team_spec
 from tests.teams.squad import member as team_member
 from tests.turn_model_helpers import turn_model
+
+_INITIALIZING_KB_NOTICE = "Knowledge base `docs` is initializing and unavailable for semantic search this turn."
 
 
 @contextmanager
@@ -439,7 +442,6 @@ def test_openai_compatible_agent_hides_approval_gated_tools(
         config=config,
         runtime_paths=runtime_paths,
         execution_identity=execution_identity,
-        outside_matrix=True,
         knowledge=None,
         model=turn_model(config, runtime_paths, "code"),
         plugins=config_plugins(config, runtime_paths),
@@ -483,7 +485,6 @@ def test_openai_compatible_agent_hides_context_bound_todo_tool(tmp_path: Path, m
         config=config,
         runtime_paths=runtime_paths,
         execution_identity=execution_identity,
-        outside_matrix=True,
         knowledge=None,
         model=turn_model(config, runtime_paths, "code"),
         plugins=config_plugins(config, runtime_paths),
@@ -533,7 +534,6 @@ def test_openai_compatible_dynamic_tools_hide_deferred_context_bound_todo(
         config=config,
         runtime_paths=runtime_paths,
         execution_identity=execution_identity,
-        outside_matrix=True,
         knowledge=None,
         model=turn_model(config, runtime_paths, "code"),
         plugins=config_plugins(config, runtime_paths),
@@ -588,7 +588,6 @@ def test_openai_compatible_agent_hides_script_gated_tools(
         config=config,
         runtime_paths=runtime_paths,
         execution_identity=execution_identity,
-        outside_matrix=True,
         knowledge=None,
         model=turn_model(config, runtime_paths, "code"),
         plugins=config_plugins(config, runtime_paths),
@@ -2043,11 +2042,15 @@ class TestStreamingCompletion:
         await asyncio.create_task(body_iterator.aclose(), context=Context())
         assert observed_final_identities == [execution_identity]
 
-    def test_streaming_first_event_failure_returns_500(self, app_client: TestClient) -> None:
-        """A stream that starts with a failed turn's reply is HTTP 500 instead of SSE, whatever the reply's wording."""
+    @pytest.mark.parametrize("raises", [False, True], ids=["failed-reply", "exception"])
+    def test_streaming_first_event_failure_returns_500(self, app_client: TestClient, raises: bool) -> None:
+        """Both a failed first event and an exception on the first pull return HTTP 500 JSON instead of SSE."""
 
         async def mock_stream(*_args: object, **_kw: object) -> AsyncIterator[FailedReply]:
-            yield FailedReply("The run could not finish.", RuntimeError("boom"))
+            error = RuntimeError("boom")
+            if raises:
+                raise error
+            yield FailedReply("The run could not finish.", error)
 
         with (
             patch("mindroom.api.openai_compat.stream_agent_response", side_effect=mock_stream),
@@ -2067,8 +2070,9 @@ class TestStreamingCompletion:
         assert error["type"] == "server_error"
         assert error["message"] == "Agent execution failed"
         # The warning names why the turn failed, as a blocking completion's does.
-        [warning] = [log for log in logs if log["event"] == "Stream returned error"]
-        assert warning["error"] == "boom"
+        if not raises:
+            [warning] = [log for log in logs if log["event"] == "Stream returned error"]
+            assert warning["error"] == "boom"
 
     def test_a_streamed_answer_that_starts_like_an_error_is_the_answer(self, app_client: TestClient) -> None:
         """An answer's wording never makes it a failure: only a failed turn's reply is one."""
@@ -2144,42 +2148,50 @@ class TestStreamingCompletion:
         [warning] = [log for log in logs if log["event"] == "Stream emitted terminal failure"]
         assert warning["error"] == "provider connection lost"
 
-    def test_streaming_tool_events(self, app_client: TestClient) -> None:
-        """Streaming emits start/done tool blocks with a stable per-stream tool id."""
-        tool_started = ToolExecution(
-            tool_name="search",
-            tool_args={"query": "X"},
-            tool_call_id="tc-stream-1",
-        )
-        tool_completed = ToolExecution(
-            tool_name="search",
-            tool_args={"query": "X"},
-            tool_call_id="tc-stream-1",
-            result="3 results",
-        )
+    @pytest.mark.parametrize(
+        ("ending", "failure"),
+        [("failed-reply", "Connection lost."), ("exception", "Agent execution failed."), ("eof", None)],
+    )
+    def test_agent_stream_closes_only_pending_tools_on_interruption(
+        self,
+        app_client: TestClient,
+        ending: str,
+        failure: str | None,
+    ) -> None:
+        """After SSE starts, unfinished tools close once before failure text or the terminator."""
+        completed = ToolExecution(tool_name="search", tool_args={"query": "X"}, tool_call_id="call_1", result="ok").call
+        pending = ToolExecution(tool_name="fetch", tool_args={}, tool_call_id="call_2").call
 
-        async def mock_stream(*_args: object, **_kw: object) -> AsyncIterator[object]:
+        async def run(
+            *_args: object,
+            **_kwargs: object,
+        ) -> AsyncIterator[TextDelta | ToolStarted | ToolCompleted | FailedReply]:
             yield TextDelta("Let me search. ")
-            yield ToolStarted(tool_started.call)
-            yield ToolCompleted(tool_completed.call)
-            yield TextDelta("Found it!")
+            yield ToolStarted(completed)
+            yield ToolCompleted(completed)
+            yield ToolStarted(pending)
+            if ending == "failed-reply":
+                yield FailedReply("Connection lost.", RuntimeError("boom"))
+            elif ending == "exception":
+                msg = "boom"
+                raise RuntimeError(msg)
 
-        with patch("mindroom.api.openai_compat.stream_agent_response", side_effect=mock_stream):
+        with patch("mindroom.api.openai_compat.stream_agent_response", new=run):
             response = app_client.post(
                 "/v1/chat/completions",
-                json={
-                    "model": "general",
-                    "messages": [{"role": "user", "content": "Search for X"}],
-                    "stream": True,
-                },
+                json={"model": "general", "messages": [{"role": "user", "content": "Search"}], "stream": True},
             )
 
         assert response.status_code == 200
-        full_content = "".join(_sse_contents(response.text))
-        assert "Let me search. " in full_content
-        assert '<tool id="1" state="start">search(query=X)</tool>' in full_content
-        assert '<tool id="1" state="done">search(query=X)\n3 results</tool>' in full_content
-        assert "Result:" not in full_content
+        assert _sse_contents(response.text) == [
+            "Let me search. ",
+            '<tool id="1" state="start">search(query=X)</tool>',
+            '<tool id="1" state="done">search(query=X)\nok</tool>',
+            '<tool id="2" state="start">fetch()</tool>',
+            '<tool id="2" state="done">(interrupted)</tool>',
+            *([failure] if failure is not None else []),
+        ]
+        assert response.text.endswith("data: [DONE]\n\n")
 
     def test_streaming_tool_events_escape_payload_and_truncate_result(
         self,
@@ -4018,7 +4030,7 @@ class TestTeamCompletion:
             (
                 KnowledgeAvailability.INITIALIZING,
                 False,
-                "Knowledge base `docs` is initializing and unavailable for semantic search this turn.",
+                _INITIALIZING_KB_NOTICE,
             ),
             (
                 KnowledgeAvailability.CONFIG_MISMATCH,
@@ -4036,7 +4048,7 @@ class TestTeamCompletion:
         notice: str,
         stream: bool,
     ) -> None:
-        """Team completions should prepend the degraded knowledge notice to the prompt."""
+        """Team completions should pass the degraded knowledge notice separately from the prompt."""
         app_refresh_scheduler = RecordingRefreshScheduler()
         member_models = [("general", "GeneralAgent", ScriptedModel([])), ("code", "CodeAgent", ScriptedModel([]))]
         members = _resolved_members(member_models)
@@ -4079,7 +4091,10 @@ class TestTeamCompletion:
             )
 
         assert response.status_code == 200
-        assert notice in mock_prepare.await_args.kwargs["message"]
+        assert mock_prepare.await_args.kwargs["message"] == "Build a feature"
+        [item] = mock_prepare.await_args.args[0].transient_enrichment_items
+        assert item.key == "knowledge_availability"
+        assert notice in item.text
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("stream", [False, True])
@@ -4846,44 +4861,36 @@ class TestTeamCompletion:
         assert member.requests == []
         assert leader.requests[1].messages[-1].content == _CUT_OFF_TOOL_CALL_RESULT
 
-    def test_team_streaming_shows_the_tool_calls_of_the_leader_and_its_members_but_only_the_leader_s_text(
+    def test_team_streaming_scopes_tool_calls_by_run_and_omits_member_text(
         self,
         team_app_client: TestClient,
     ) -> None:
-        """Every tool call streams as a block with an id its start and completion share; member text stays out."""
-
-        def delegation(result: str | None = None) -> ToolExecution:
-            return ToolExecution(
-                tool_name="delegate_task_to_member",
-                tool_args={"member_id": "general"},
-                tool_call_id="call-team",
-                result=result,
-            )
-
-        def search(result: str | None = None) -> ToolExecution:
-            return ToolExecution(
-                tool_name="search",
-                tool_args={"query": "X"},
-                tool_call_id="call-member",
-                result=result,
-            )
-
-        def member(event: TextDelta | ToolStarted | ToolCompleted) -> MemberEvent:
-            return MemberEvent("general", "GeneralAgent", "member-run", event)
+        """The leader and two parallel members can use the same call ID without sharing wire IDs."""
+        delegation = ToolExecution(
+            tool_name="delegate_task_to_members",
+            tool_args={},
+            tool_call_id="call_1",
+            result="Found 3",
+        ).call
+        search = ToolExecution(tool_name="search", tool_args={}, tool_call_id="call_1", result="3 results").call
+        fetch = ToolExecution(tool_name="fetch", tool_args={}, tool_call_id="call_1", result="ok").call
+        team = _scripted_team(
+            members=[("a", "AgentA", ScriptedModel([])), ("b", "AgentB", ScriptedModel([]))],
+            mode=TeamMode.COLLABORATE,
+        )
 
         with (
-            patch(
-                "mindroom.teams.envelope._build_detached_team",
-                return_value=_scripted_team(members=[("general", "GeneralAgent", ScriptedModel([]))]),
-            ),
+            patch("mindroom.teams.envelope._build_detached_team", return_value=team),
             patch(
                 "mindroom.teams.leader.run_team",
                 new=_team_events(
-                    ToolStarted(delegation().call),
-                    member(TextDelta("member noise")),
-                    member(ToolStarted(search().call)),
-                    member(ToolCompleted(search("3 results").call)),
-                    ToolCompleted(delegation("Found 3").call),
+                    ToolStarted(delegation),
+                    MemberEvent("a", "AgentA", "run-a", ToolStarted(search)),
+                    MemberEvent("b", "AgentB", "run-b", ToolStarted(fetch)),
+                    MemberEvent("a", "AgentA", "run-a", TextDelta("member noise")),
+                    MemberEvent("b", "AgentB", "run-b", ToolCompleted(fetch)),
+                    MemberEvent("a", "AgentA", "run-a", ToolCompleted(search)),
+                    ToolCompleted(delegation),
                     TextDelta("Final answer"),
                     _finished("Final answer"),
                 ),
@@ -4896,10 +4903,12 @@ class TestTeamCompletion:
 
         assert response.status_code == 200
         assert _sse_contents(response.text) == [
-            '<tool id="1" state="start">delegate_task_to_member(member_id=general)</tool>',
-            '<tool id="2" state="start">search(query=X)</tool>',
-            '<tool id="2" state="done">search(query=X)\n3 results</tool>',
-            '<tool id="1" state="done">delegate_task_to_member(member_id=general)\nFound 3</tool>',
+            '<tool id="1" state="start">delegate_task_to_members()</tool>',
+            '<tool id="2" state="start">search()</tool>',
+            '<tool id="3" state="start">fetch()</tool>',
+            '<tool id="3" state="done">fetch()\nok</tool>',
+            '<tool id="2" state="done">search()\n3 results</tool>',
+            '<tool id="1" state="done">delegate_task_to_members()\nFound 3</tool>',
             "Final answer",
         ]
 
@@ -5197,6 +5206,76 @@ def knowledge_app_client(knowledge_config: Config) -> Iterator[TestClient]:
         yield client
 
 
+@pytest.mark.parametrize(
+    "scope",
+    [HistoryScope(kind="agent", scope_id="research"), HistoryScope(kind="team", scope_id="research_team")],
+    ids=["agent", "team"],
+)
+@pytest.mark.parametrize("stream", [False, True])
+def test_knowledge_notice_is_not_replayed_as_user_prose(
+    knowledge_config: Config,
+    monkeypatch: pytest.MonkeyPatch,
+    scope: HistoryScope,
+    stream: bool,
+) -> None:
+    """The model sees the runtime's notice on the degraded turn, but the saved conversation quotes only the user."""
+    knowledge_config.teams["research_team"] = TeamConfig(
+        display_name="Research Team",
+        role="Research",
+        agents=["research", "general"],
+    )
+    knowledge_config.memory.backend = "none"
+    model_id = f"team/{scope.scope_id}" if scope.kind == "team" else scope.scope_id
+    runtime_paths = _runtime_paths_for_config(knowledge_config, {"OPENAI_COMPAT_ALLOW_UNAUTHENTICATED": "true"})
+    model = ScriptedModel([answer("First answer", chunk=99), answer("Second answer", chunk=99)])
+    install_model_providers(monkeypatch, {"default": model})
+    with (
+        patch(
+            "mindroom.knowledge.utils._lookup_knowledge_for_base",
+            side_effect=[published_index_lookup("docs", None), published_index_lookup("docs", MagicMock())],
+        ),
+        _openai_client(knowledge_config, runtime_paths) as client,
+    ):
+        bind_test_embedded_runtime(client.app, knowledge_refresh_scheduler=RecordingRefreshScheduler())
+        for prompt in ("Start", "Follow-up"):
+            response = client.post(
+                "/v1/chat/completions",
+                headers={"X-Session-Id": "knowledge-session"},
+                json={"model": model_id, "messages": [{"role": "user", "content": prompt}], "stream": stream},
+            )
+            assert response.status_code == 200, response.text
+
+    first, second = model.requests
+    [notice] = [message for message in first.messages if _INITIALIZING_KB_NOTICE in message.get_content_string()]
+    assert notice.is_turn_context
+    assert not notice.from_history
+    assert '<item key="knowledge_availability" cache_policy="volatile">' in notice.get_content_string()
+    # Full-history replay may carry the marked context for cache continuity, but not as user prose or new context.
+    assert all(
+        message.is_turn_context and message.from_history
+        for message in second.messages
+        if _INITIALIZING_KB_NOTICE in message.get_content_string()
+    )
+    assert [
+        (message.from_history, message.content)
+        for message in second.messages
+        if message.role == "user" and not message.is_turn_context
+    ] == [(True, "Start"), (False, "Follow-up")]
+
+    storage = create_scope_session_storage(
+        scope=scope,
+        config=knowledge_config,
+        runtime_paths=runtime_paths,
+        execution_identity=None,
+    )
+    session = storage.load_session("noauth:knowledge-session")
+    assert session is not None
+    assert [line.unredacted for run in session.runs for line in utterances(run) if line.kind == "said"] == [
+        "Start",
+        "Follow-up",
+    ]
+
+
 class TestKnowledgeIntegration:
     """Tests for knowledge base integration (Phase 4)."""
 
@@ -5320,11 +5399,12 @@ class TestKnowledgeIntegration:
             )
 
         assert response.status_code == 200
-        assert mock_ai.call_args.args[0].knowledge is None
-        assert (
-            "Knowledge base `docs` is initializing and unavailable for semantic search this turn."
-            in mock_ai.call_args.args[0].prompt
-        )
+        ctx = mock_ai.call_args.args[0]
+        assert ctx.knowledge is None
+        assert ctx.prompt == "Hello"
+        [item] = ctx.transient_enrichment_items
+        assert item.key == "knowledge_availability"
+        assert _INITIALIZING_KB_NOTICE in item.text
         assert refresh_scheduler.scheduled_base_ids == ["docs"]
 
     def test_streaming_with_knowledge(self, knowledge_app_client: TestClient) -> None:

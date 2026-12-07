@@ -530,9 +530,7 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
             request_template=with_native_history(
                 ModelRequest(
                     messages=(),
-                    overrides=RequestOverrides(
-                        wait_for_connectivity=execution_identity.channel == "matrix",
-                    ),
+                    overrides=RequestOverrides(wait_for_connectivity=execution_identity.channel == "matrix"),
                 ),
                 native,
             ),

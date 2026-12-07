@@ -25,7 +25,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, StrictStr, TypeAdapter
 from starlette.background import BackgroundTask
 
-from mindroom.agent_run_context import prepend_knowledge_availability_notice
+from mindroom.agent_run_context import append_knowledge_availability_enrichment
 from mindroom.ai import AIStreamChunk, ai_response, stream_agent_response
 from mindroom.ai_run_metadata import reply_cost_usd
 from mindroom.api import config_lifecycle
@@ -61,7 +61,7 @@ from mindroom.config.access import validate_concrete_matrix_user_ids
 from mindroom.constants import AI_RUN_METADATA_KEY, RuntimePaths
 from mindroom.error_handling import needs_provider_key
 from mindroom.failure_text import failure_text
-from mindroom.knowledge.utils import KnowledgeAvailabilityDetail, resolve_agent_knowledge_access_async
+from mindroom.knowledge.utils import resolve_agent_knowledge_access_async
 from mindroom.llm.events import RunFinished, ToolCompleted, ToolStarted
 from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunStatus, TeamRunRecord
@@ -671,11 +671,10 @@ async def _chat_completions(
             except Exception:
                 logger.warning("Knowledge resolution failed, proceeding without knowledge", exc_info=True)
                 knowledge = None
-                unavailable_bases: dict[str, KnowledgeAvailabilityDetail] = {}
+                enrichment = ()
             else:
                 knowledge = knowledge_resolution.knowledge
-                unavailable_bases = dict(knowledge_resolution.unavailable)
-            prompt = prepend_knowledge_availability_notice(prompt, unavailable_bases)
+                enrichment = append_knowledge_availability_enrichment((), knowledge_resolution.unavailable)
             turn = detached_turn_context(
                 agent_name,
                 session_id=session_id,
@@ -686,6 +685,7 @@ async def _chat_completions(
                 knowledge=knowledge,
                 refresh_scheduler=knowledge_refresh_scheduler,
             )
+            turn = replace(turn, transient_enrichment_items=enrichment)
             if req.stream:
                 response = await _stream_completion(turn, config, runtime_paths, cost)
             else:
@@ -763,7 +763,7 @@ def _stream_failure(event: AIStreamChunk) -> FailedReply | None:
     return None
 
 
-async def _stream_completion(
+async def _stream_completion(  # noqa: C901, PLR0915
     turn: ResponseTurnContext,
     config: Config,
     runtime_paths: RuntimePaths,
@@ -786,7 +786,12 @@ async def _stream_completion(
     )
 
     # Peek at first event to detect errors before committing to SSE
-    first_event = await anext(aiter(stream), None)
+    try:
+        first_event = await anext(stream, None)
+    except Exception:
+        logger.exception("Agent stream failed before the first event", model=agent_name, session_id=session_id)
+        await stream.aclose()
+        return error_response(500, "Agent execution failed", error_type="server_error")
     if first_event is None:
         await stream.aclose()
         return error_response(500, "Agent returned empty response", error_type="server_error")
@@ -806,8 +811,9 @@ async def _stream_completion(
 
     async def event_generator() -> AsyncIterator[str]:
         nonlocal stream_completed
-        saw_text_delta = stream_failed = False
+        saw_text_delta = False
         completed_body: str | None = None
+        failure_body: str | None = None
         try:
             yield sse_chunk(state, {"role": "assistant"})
             # The peeked first event, then the rest. A failure after the first event is sent as a content chunk,
@@ -818,27 +824,35 @@ async def _stream_completion(
                     content = event.record.content
                     completed_body = content if content is not None else completed_body
                 elif (failure := _stream_failure(event)) is not None:
-                    stream_failed = True
                     logger.warning(
                         "Stream emitted terminal failure",
                         model=agent_name,
                         session_id=session_id,
                         error=redact_sensitive_text(failure_text(failure.error)),
                     )
-                    yield sse_chunk(state, {"content": failure.text})
+                    failure_body = failure.text
                     break
                 elif text := extract_stream_text(event, state.tool_state):
                     if isinstance(event, TextDelta | FailedReply):
                         saw_text_delta = True
                     yield sse_chunk(state, {"content": text})
-                event = await anext(stream, None)
+                try:
+                    event = await anext(stream, None)
+                except Exception:
+                    logger.exception("Agent stream failed during iteration", model=agent_name, session_id=session_id)
+                    failure_body = "Agent execution failed."
+                    break
 
-            if completed_body and not saw_text_delta and not stream_failed:
+            if pending := finalize_pending_tools(state.tool_state):
+                yield sse_chunk(state, {"content": pending})
+            if failure_body is not None:
+                yield sse_chunk(state, {"content": failure_body})
+            elif completed_body and not saw_text_delta:
                 yield sse_chunk(state, {"content": completed_body})
             logger.info("Chat completion sent", model=agent_name, stream=True)
             yield sse_chunk(state, {}, finish_reason="stop")
             yield SSE_DONE
-            stream_completed = not stream_failed
+            stream_completed = failure_body is None
         finally:
             await stream.aclose()
             cost.usd = reply_cost_usd(run_metadata, completed=stream_completed)
@@ -975,7 +989,10 @@ def _team_stream_text(event: TeamRunEvent, tool_state: ToolStreamState) -> str |
 
     Member text is left out: parallel members would interleave, and the leader's answer carries their results.
     """
-    inner = event.event if isinstance(event, MemberEvent) else event
+    inner = event
+    run_scope = None
+    if isinstance(event, MemberEvent):
+        run_scope, inner = event.run_id, event.event
     if isinstance(inner, ToolStarted | ToolCompleted):
-        return format_stream_tool_event(inner, tool_state)
+        return format_stream_tool_event(inner, tool_state, run_scope=run_scope)
     return event.text if isinstance(event, TextDelta) else None

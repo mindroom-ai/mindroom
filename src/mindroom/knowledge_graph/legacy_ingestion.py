@@ -50,11 +50,16 @@ def migrate_ingestion_progress(
             logger.debug("Knowledge graph migration skipped an orphaned graph", graph=path.stem)
             continue
         scope = scopes[path.stem]
-        storage = (
-            _migration_storage(scope, config, runtime_paths)
-            if scope is not None and any(entry.old_marker for entry in legacy.values())
-            else None
-        )
+        storage = None
+        if history_count := sum(entry.old_marker for entry in legacy.values()):
+            if scope is None:
+                logger.warning(
+                    "Knowledge graph legacy cursors unresolved in a shared workspace",
+                    graph=path.stem,
+                    unresolved_count=history_count,
+                )
+            else:
+                storage = _migration_storage(scope, config, runtime_paths)
         changed = _convert_graph_progress(path, legacy, storage, new_session_state, translate_markers)
         if changed:
             state["sessions"].update(changed)
@@ -124,7 +129,6 @@ def _migration_scopes(config: Config, runtime_paths: RuntimePaths) -> dict[str, 
             if graph not in scopes:
                 scopes[graph] = scope
             elif (previous := scopes[graph]) is not None and previous != scope:
-                logger.warning("Knowledge graph migration found an ambiguous scope", graph=graph)
                 scopes[graph] = None
     return scopes
 

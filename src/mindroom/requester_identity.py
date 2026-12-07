@@ -16,17 +16,20 @@ from mindroom.matrix.identity import (
 from mindroom.matrix.state import matrix_state_for_runtime
 from mindroom.matrix_identifiers import agent_username_localpart, extract_server_name_from_homeserver
 from mindroom.private_storage.private_instance_identity_store import private_instances_for_agent
+from mindroom.tool_system.worker_routing import build_requester_execution_identity
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import Callable, Iterable, Iterator
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.matrix.state import MatrixState
+    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 __all__ = [
     "INTERNAL_USER_ENTITY_NAME",
     "IdentityMemo",
+    "agent_execution_instances",
     "agent_instances",
     "canonical_human_requester_id",
     "equivalent_requester_ids",
@@ -305,3 +308,28 @@ def agent_instances(
         }
         instances.extend((agent_name, requester_id) for requester_id in sorted(requesters))
     return instances
+
+
+def agent_execution_instances(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    agent_names: Iterable[str],
+) -> Iterator[tuple[str, ToolExecutionIdentity | None]]:
+    """Resolve verified instances for background work, isolating discovery errors to one agent."""
+    for agent_name in agent_names:
+        try:
+            for agent, requester in agent_instances(config, runtime_paths, (agent_name,)):
+                yield (
+                    agent,
+                    (
+                        None
+                        if requester is None
+                        else build_requester_execution_identity(
+                            agent_name=agent,
+                            runtime_paths=runtime_paths,
+                            requester_id=requester,
+                        )
+                    ),
+                )
+        except Exception as exc:
+            logger.warning("Could not resolve agent instances for background work", agent=agent_name, error=str(exc))
