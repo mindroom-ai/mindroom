@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import shutil
 import sqlite3
 from contextlib import contextmanager, suppress
@@ -93,11 +94,12 @@ type UsageTotals = dict[str, float | bool]
 
 @dataclass(frozen=True, slots=True)
 class UsageSummary:
-    """One read of a run's usage ledger: run totals, one attempt's cost, per-node sums, and priced own-turn costs."""
+    """One read of a run's usage ledger, including sums by node and generation."""
 
     totals: UsageTotals
     attempt_cost_usd: float
     by_node: dict[str, UsageTotals]
+    by_generation: dict[tuple[str, int], UsageTotals]
     turn_costs: list[float]
 
 
@@ -538,7 +540,7 @@ class WorkflowRunStore:
         attempt: int | None = None,
         current_generations: Mapping[str, int] | None = None,
     ) -> UsageSummary:
-        """Read *run_id*'s usage ledger once: totals, optional *attempt* cost, per-node sums, and priced own turns."""
+        """Read *run_id*'s ledger once; *current_generations* scopes only the per-node sums."""
         with self.read_connection() as connection:
             rows = connection.execute(
                 "SELECT key, generation, turn, attempt, usage_json FROM workflow_usage WHERE run_id = ?",
@@ -547,6 +549,7 @@ class WorkflowRunStore:
         all_entries: list[dict[str, Any]] = []
         attempt_entries: list[dict[str, Any]] = []
         by_key: dict[str, list[dict[str, Any]]] = {}
+        by_generation: dict[tuple[str, int], list[dict[str, Any]]] = {}
         turn_costs: list[float] = []
         for row in rows:
             used = json.loads(row["usage_json"])
@@ -555,6 +558,7 @@ class WorkflowRunStore:
                 attempt_entries.append(used)
             if current_generations is None or current_generations.get(row["key"]) == row["generation"]:
                 by_key.setdefault(row["key"], []).append(used)
+            by_generation.setdefault((row["key"], row["generation"]), []).append(used)
             if "sub:" not in str(row["turn"]) and (cost := used.get("cost_usd")) is not None:
                 turn_costs.append(cost)
         totals = sum_usage(all_entries)
@@ -563,6 +567,7 @@ class WorkflowRunStore:
             totals=totals,
             attempt_cost_usd=attempt_cost,
             by_node={key: sum_usage(entries) for key, entries in by_key.items()},
+            by_generation={key: sum_usage(entries) for key, entries in by_generation.items()},
             turn_costs=turn_costs,
         )
 
@@ -994,16 +999,17 @@ def sum_usage(entries: Iterable[dict[str, Any]]) -> UsageTotals:
         "input_tokens": 0,
         "output_tokens": 0,
         "tool_calls": 0,
-        "cost_usd": 0.0,
     }
+    costs: list[float] = []
     cost_unknown = False
     for entry in entries:
         for name in ("input_tokens", "output_tokens", "tool_calls"):
             totals[name] += entry.get(name) or 0
         if (cost := entry.get("cost_usd")) is not None:
-            totals["cost_usd"] += cost
+            costs.append(cost)
         cost_unknown |= cost is None or entry.get("cost_unknown") is True
     totals["cost_unknown"] = cost_unknown
+    totals["cost_usd"] = math.fsum(costs)
     return totals
 
 

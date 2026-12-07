@@ -4,15 +4,15 @@ from __future__ import annotations
 
 import math
 from collections import Counter, defaultdict
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
-from itertools import chain
 from operator import itemgetter
 from sys import float_info
 from typing import TYPE_CHECKING, Any
 
 from mindroom.delegation.state import SubagentPersona
-from mindroom.workflow_runs.models import LIVE_NODE_STATES, NAME_CHARS, WorkflowRunState
+from mindroom.workflow_runs.graph import redacted_title
+from mindroom.workflow_runs.models import LIVE_NODE_STATES, WorkflowRunState
 from mindroom.workflow_runs.store import WorkflowRunStoreError, sum_usage
 
 if TYPE_CHECKING:
@@ -37,7 +37,7 @@ __all__ = [
 
 _OVER_BUDGET = "Stopped at the cost limit (${spent} of ${limit})."
 _FILTERED_TURN = "A turn that is limited to some of its agent's tools cannot start or resume a workflow."
-_USAGE_FIELDS = ("input_tokens", "output_tokens", "tool_calls", "cost_usd")
+_USAGE_COUNTS = ("input_tokens", "output_tokens", "tool_calls")
 _EARLIER = "earlier attempts"
 _BUCKET_LIMIT = 20
 type _UsageRow = dict[str, Any]
@@ -138,18 +138,17 @@ def _run_usage(
     summary: UsageSummary,
     children: Iterable[_ChildUsage],
 ) -> _UsageRow:
-    used: _UsageRow = {**summary.totals, "attempt_cost_usd": summary.attempt_cost_usd}
+    entries = [summary.totals]
+    attempt_costs = [summary.attempt_cost_usd]
     for child, inner in children:
-        for name in _USAGE_FIELDS:
-            used[name] += inner[name]
-        used["cost_unknown"] = used["cost_unknown"] or inner["cost_unknown"]
+        entries.append(inner)
         group = store.get_node(run.run_id, f"{child.parent_node_key}/{child.run_id}")
         if group is not None and group.attempt == run.attempt:
             if group.generation == 1:
-                used["attempt_cost_usd"] += inner["cost_usd"]
+                attempt_costs.append(inner["cost_usd"])
             elif child.state is not WorkflowRunState.STARTING:
-                used["attempt_cost_usd"] += inner["attempt_cost_usd"]
-    return used
+                attempt_costs.append(inner["attempt_cost_usd"])
+    return {**sum_usage(entries), "attempt_cost_usd": math.fsum(attempt_costs)}
 
 
 def run_usage_with_breakdown(
@@ -161,46 +160,73 @@ def run_usage_with_breakdown(
     """Read nested usage once for the totals and the breakdown of non-stale calls and past spend."""
     run = store.get_run(run_id)
     children = list(_child_usage(store, run_id))
-    return _run_usage(store, run, summary, children), _breakdown(summary.by_node, listed, children)
+    return _run_usage(store, run, summary, children), _breakdown(summary.by_generation, listed, children)
+
+
+@dataclass(slots=True)
+class _PhaseBucket:
+    nodes: list[WorkflowNode] = field(default_factory=list)
+    usage: list[UsageTotals] = field(default_factory=list)
+
+    def row(self, phase: str | None) -> _UsageRow:
+        states = Counter(node.state.value for node in self.nodes if node.kind != "group")
+        start = _phase_time(node.started_at for node in self.nodes)
+        live = any(node.state in LIVE_NODE_STATES for node in self.nodes)
+        end = None if live else _phase_time((node.ended_at for node in self.nodes), latest=True)
+        return {
+            "phase": phase,
+            "calls": states.total(),
+            "states": states,
+            **sum_usage(self.usage),
+            "started_at": start,
+            "ended_at": end,
+            "duration_seconds": duration_seconds(start, end),
+        }
 
 
 def _breakdown(
-    by_node: Mapping[str, UsageTotals],
+    by_generation: Mapping[tuple[str, int], UsageTotals],
     listed: Sequence[WorkflowNode],
     children: Sequence[_ChildUsage],
 ) -> dict[str, list[_UsageRow]]:
-    phase_calls: defaultdict[str | None, list[WorkflowNode]] = defaultdict(list)
-    phase_usage: defaultdict[str | None, list[UsageTotals]] = defaultdict(list)
+    phase_buckets: defaultdict[str | None, _PhaseBucket] = defaultdict(_PhaseBucket)
     model_usage: defaultdict[str | None, list[UsageTotals | None]] = defaultdict(list)
     top: list[tuple[WorkflowNode, UsageTotals]] = []
-    residual = dict(by_node)
-    children_by_group = {f"{child.parent_node_key}/{child.run_id}": used for child, used in children}
+    residual = dict(by_generation)
+    calls_by_key = {node.key: node for node in listed if node.kind != "group"}
+    children_by_group = {
+        f"{child.parent_node_key}/{child.run_id}": (child.parent_node_key, used) for child, used in children
+    }
     for node in listed:
-        phase = _short_name(node.phase)
         if node.kind == "group":
-            if (inner := children_by_group.pop(node.key, None)) is not None:
-                phase_calls.setdefault(phase, [])
-                phase_usage[phase].append(inner)
+            if (child_usage := children_by_group.pop(node.key, None)) is not None:
+                key, inner = child_usage
+                parent = calls_by_key.get(key) if key is not None else None
+                phase = parent.phase if node.phase is None and parent is not None else node.phase
+                bucket = phase_buckets[phase]
+                bucket.nodes.append(node)
+                bucket.usage.append(inner)
             continue
-        phase_calls[phase].append(node)
-        used = residual.pop(node.key, None)
+        bucket = phase_buckets[node.phase]
+        bucket.nodes.append(node)
+        used = residual.pop((node.key, node.generation), None)
         model = node.links.get("model")
         if model is not None or used is not None:
-            model_usage[_short_name(model)].append(used)
+            model_usage[model].append(used)
         if used is not None:
-            phase_usage[phase].append(used)
+            bucket.usage.append(used)
             if _has_usage(used):
                 top.append((node, used))
 
-    phases = [_phase_row(phase, nodes, phase_usage[phase]) for phase, nodes in phase_calls.items()]
+    phases = [bucket.row(phase) for phase, bucket in phase_buckets.items()]
     models: list[_UsageRow] = [
         {"model": model, "calls": len(entries), **sum_usage(entry for entry in entries if entry is not None)}
         for model, entries in model_usage.items()
     ]
     # Synthetic rows live outside the real-name maps, even when their displayed names match.
-    stale_children = [used for used in children_by_group.values() if _has_usage(used)]
+    stale_children = [used for _, used in children_by_group.values() if _has_usage(used)]
     if residual or stale_children:
-        phases.append(_phase_row(_EARLIER, (), chain(residual.values(), stale_children)))
+        phases.append(_PhaseBucket(usage=[*residual.values(), *stale_children]).row(_EARLIER))
     if residual:
         models.append({"model": _EARLIER, "calls": 0, **sum_usage(residual.values())})
     if nested := [used for _, used in children if _has_usage(used)]:
@@ -216,9 +242,9 @@ def _breakdown(
         "top_nodes": [
             {
                 "id": f"n{node.seq}",
-                "label": node.label[:NAME_CHARS],
-                "phase": _short_name(node.phase),
-                "model": node.links.get("model"),
+                "label": _display_name(node.label),
+                "phase": _display_name(node.phase),
+                "model": _display_name(node.links.get("model")),
                 "status": node.state.value,
                 **used,
                 "duration_seconds": duration_seconds(node.started_at, node.ended_at),
@@ -229,38 +255,26 @@ def _breakdown(
 
 
 def _has_usage(used: UsageTotals) -> bool:
-    return any(used[name] > 0 for name in _USAGE_FIELDS) or bool(used["cost_unknown"])
+    return used["cost_usd"] > 0 or bool(used["cost_unknown"]) or any(used[name] > 0 for name in _USAGE_COUNTS)
 
 
-def _short_name(name: str | None) -> str | None:
-    return name[:NAME_CHARS] if name is not None else None
+def _display_name(name: str | None) -> str | None:
+    # Unlike a card title, these fields distinguish an explicitly empty string from an absent name.
+    return redacted_title(name) if name else name
 
 
 def _bounded_rows(rows: list[_UsageRow], name: str) -> list[_UsageRow]:
+    visible = [row | {name: _display_name(row[name])} for row in rows[:_BUCKET_LIMIT]]
     if len(rows) <= _BUCKET_LIMIT:
-        return rows
+        return visible
     rest = rows[_BUCKET_LIMIT:]
-    other: _UsageRow = _phase_row("other", (), rest) if name == "phase" else {"model": "other", **sum_usage(rest)}
-    other["calls"] = sum(row["calls"] for row in rest)
+    other: _UsageRow = {name: "other", "calls": sum(row["calls"] for row in rest), **sum_usage(rest)}
     if name == "phase":
+        states: Counter[str] = Counter()
         for row in rest:
-            other["states"].update(row["states"])
-    return [*rows[:_BUCKET_LIMIT], other]
-
-
-def _phase_row(phase: str | None, calls: Sequence[WorkflowNode], entries: Iterable[UsageTotals]) -> _UsageRow:
-    states = Counter(node.state.value for node in calls)
-    start = _phase_time(node.started_at for node in calls)
-    end = None if LIVE_NODE_STATES.intersection(states) else _phase_time((node.ended_at for node in calls), latest=True)
-    return {
-        "phase": phase,
-        "calls": len(calls),
-        "states": states,
-        **sum_usage(entries),
-        "started_at": start,
-        "ended_at": end,
-        "duration_seconds": duration_seconds(start, end),
-    }
+            states.update(row["states"])
+        other |= {"states": states, "started_at": None, "ended_at": None, "duration_seconds": None}
+    return [*visible, other]
 
 
 def _phase_time(stamps: Iterable[str | None], *, latest: bool = False) -> str | None:

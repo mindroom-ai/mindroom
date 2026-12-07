@@ -11244,11 +11244,11 @@ A script can start agents and runs through `tool()` as well.
 
 `breakdown` covers the whole run, regardless of the `nodes` filter.
 
-- `by_phase` shows usage, call counts by state, and the wall-clock span from the first call's start to the last call's end; the end and duration stay `null` while any call in the phase is active.
+- `by_phase` shows usage, call counts by state, and wall-clock timing; the end and duration stay `null` while any call or child run in the phase is active.
 - `by_model` groups usage by configured model name, including any `@effort` suffix; `null` means the model was not recorded.
   `nested` rolls up child runs' usage, and its `calls` counts child runs with usage rather than their individual calls.
-- `earlier attempts` holds usage from calls no longer in the current run view; in `by_phase`, it also includes child runs no longer shown.
-  Other child runs contribute to the phase of their group without adding to its call count.
+- `earlier attempts` holds usage from previous generations of rerun calls and from calls no longer shown; in `by_phase`, it also includes child runs no longer shown.
+  Visible child runs contribute usage and timing to their phase without adding to its call count.
 - Each grouping shows up to 20 buckets by cost and folds the rest into `other`, preserving the run-wide usage totals.
   `top_nodes` shows up to five current calls with usage, highest cost first.
 

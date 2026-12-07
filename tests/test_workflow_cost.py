@@ -368,6 +368,40 @@ async def test_breakdown_phase_stays_open_while_active(stack: WorkflowStack, act
 
 
 @pytest.mark.asyncio
+async def test_breakdown_phase_includes_nested_usage_and_timing(stack: WorkflowStack) -> None:
+    """A current child inherits its parent's phase and keeps it open without counting as a call."""
+    start, end = "2000-01-01T00:00:00Z", "2000-01-01T00:00:01Z"
+    _record_used_call(stack, 1, phase="Research", started_at=start, ended_at=end)
+    parent = stack.run_id
+    child = stack.reserve(parent_run_id=parent, parent_node_key="@1")
+    await stack.engine.nest(child)
+    await stack.engine.launch(child.run_id, stack.context)
+    stack.child_script(answer("inside", _usd(0.30)))
+    assert await stack.result("@0", "agent", _PROMPT) == "inside"
+    stack.run_id = parent
+
+    status = await _read(stack)
+    _assert_breakdown_sums(status)
+    [phase] = status["breakdown"]["by_phase"]
+    assert (phase["phase"], phase["calls"], phase["states"], phase["cost_usd"]) == (
+        "Research",
+        1,
+        {"completed": 1},
+        0.4,
+    )
+    assert (phase["started_at"], phase["ended_at"], phase["duration_seconds"]) == (start, None, None)
+
+    stack.run_id = child.run_id
+    await stack.finish_attempt("nested report")
+    stack.run_id = parent
+    group = stack.store.get_node(parent, f"@1/{child.run_id}")
+    assert group is not None
+    [phase] = (await _read(stack))["breakdown"]["by_phase"]
+    assert phase["ended_at"] == group.ended_at
+    assert phase["duration_seconds"] > 1
+
+
+@pytest.mark.asyncio
 async def test_breakdown_keeps_nested_and_stale_usage_after_edited_resume(stack: WorkflowStack) -> None:
     """Nested spend moves to earlier attempts when its group disappears, without merging with a real phase of that name."""
     parent = stack.run_id
@@ -388,9 +422,8 @@ async def test_breakdown_keeps_nested_and_stale_usage_after_edited_resume(stack:
     assert (await stack.settled(receipt)).result == "outside"
     before = await _read(stack)
     _assert_breakdown_sums(before)
-    [nested, original] = before["breakdown"]["by_phase"]
-    assert (nested["phase"], nested["calls"], nested["cost_usd"]) == (None, 0, pytest.approx(0.300014))
-    assert (original["phase"], original["calls"]) == ("Original", 1)
+    [original] = before["breakdown"]["by_phase"]
+    assert (original["phase"], original["calls"], original["cost_usd"]) == ("Original", 1, pytest.approx(0.500020))
 
     await stack.end_attempt(ScriptRunState.FAILED)
     await stack.resume(parent, source="def main(args): return 'edited'")
@@ -416,6 +449,93 @@ async def test_breakdown_keeps_nested_and_stale_usage_after_edited_resume(stack:
 
 
 @pytest.mark.asyncio
+async def test_breakdown_keeps_old_generation_spend_out_of_replacement_model(stack: WorkflowStack) -> None:
+    """Rerunning on a new model does not charge it for the previous model or inherit its unknown cost."""
+    second = ModelConfig(provider="openai", id="replacement", pricing=_PRICE)
+    stack.context.config.models["second"] = second
+    delegated = tool_call("run_subagent", "c1", task="Help.", agent_name="helper")
+    stack.child_script(calls(delegated, metrics=_usd(0.30)), answer("first", _usd(0.10)))
+    stack.models["helper"] = ScriptedModel([answer("helped", usage(1_000, 0))])
+    assert await stack.result("@0", "agent", _PROMPT, {"phase": "Review"}) == "first"
+    await stack.end_attempt(ScriptRunState.FAILED)
+    await stack.resume(stack.run_id, rerun=["n1"])
+    stack.models["watcher"] = ScriptedModel([answer("second", _usd(0.10))], identity=model_identity(second))
+    assert await stack.result("@0", "agent", _PROMPT | {"model": "second"}, {"phase": "Review"}) == "second"
+
+    status = await _read(stack, "all")
+    _assert_breakdown_sums(status)
+    breakdown = status["breakdown"]
+    for dimension, name in (("phase", "Review"), ("model", "second")):
+        past, current = breakdown[f"by_{dimension}"]
+        assert (past[dimension], past["calls"], past["cost_usd"], past["cost_unknown"]) == (
+            "earlier attempts",
+            0,
+            0.4,
+            True,
+        )
+        assert (current[dimension], current["calls"], current["cost_usd"], current["cost_unknown"]) == (
+            name,
+            1,
+            0.1,
+            False,
+        )
+    [top] = breakdown["top_nodes"]
+    assert (top["model"], top["cost_usd"], top["cost_unknown"]) == ("second", 0.1, False)
+    [node] = status["nodes"]
+    assert (node["usage"]["cost_usd"], node["usage"]["cost_unknown"]) == (0.5, True)
+
+
+@pytest.mark.asyncio
+async def test_breakdown_redacts_names_without_merging_shared_prefixes(stack: WorkflowStack) -> None:
+    """Displayed names are safe and bounded, but only identical full names share a bucket."""
+    names = [f"https://user:sample-{field}-secret@example.test/{field}" for field in ("phase", "model", "label")]
+    phase, model, label = names
+    _record_used_call(stack, 3, phase=phase, links={"model": model}, label=label)
+    prefix = "x" * 80
+    for i in (1, 2):
+        name = f"{prefix}{i}"
+        _record_used_call(stack, i, phase=name, links={"model": name})
+
+    status = await _read(stack)
+    _assert_breakdown_sums(status)
+    breakdown = status["breakdown"]
+    for dimension in ("phase", "model"):
+        masked, first, second = breakdown[f"by_{dimension}"]
+        assert masked[dimension] == f"https://***@example.test/{dimension}"
+        assert first[dimension] == second[dimension]
+        assert len(first[dimension]) == 80
+        assert (first["calls"], second["calls"], first["cost_usd"], second["cost_usd"]) == (1, 1, 0.2, 0.1)
+    top = breakdown["top_nodes"][0]
+    assert [top[field] for field in ("phase", "model", "label")] == [
+        f"https://***@example.test/{field}" for field in ("phase", "model", "label")
+    ]
+    assert "-secret" not in json.dumps(breakdown)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tail", [(1, 2), (2, 1)])
+@pytest.mark.parametrize("nested", [False, True])
+async def test_breakdown_cost_sum_is_order_independent(
+    stack: WorkflowStack,
+    tail: tuple[int, int],
+    nested: bool,
+) -> None:
+    """Both the ledger and the parent roll-up may see costs in an order that ordinary addition rounds upward."""
+    parent = stack.run_id
+    _record_used_call(stack, 3, phase="Review", links={"model": "default"})
+    for i in tail:
+        if nested:
+            child = stack.reserve(parent_run_id=parent, parent_node_key="@3")
+            await stack.engine.nest(child)
+        _record_used_call(stack, i, phase="Review", links={"model": "default"})
+        stack.run_id = parent
+    status = await _read(stack)
+    _assert_breakdown_sums(status)
+    [phase] = status["breakdown"]["by_phase"]
+    assert status["usage"]["cost_usd"] == status["usage"]["attempt_cost_usd"] == phase["cost_usd"] == 0.6
+
+
+@pytest.mark.asyncio
 async def test_breakdown_folds_overflow_and_clips_names(stack: WorkflowStack) -> None:
     """The 21st and later buckets become `other`, separate from any real name of that spelling."""
     for i in range(1, 23):
@@ -426,14 +546,15 @@ async def test_breakdown_folds_overflow_and_clips_names(stack: WorkflowStack) ->
     for dimension in ("phase", "model"):
         first, second, *middle, other = status["breakdown"][f"by_{dimension}"]
         assert len(middle) == 18
-        assert (first[dimension], second[dimension], other[dimension]) == ("other", "21" + "x" * 78, "other")
+        assert first[dimension] == other[dimension] == "other"
+        assert second[dimension].startswith("21x")
+        assert len(second[dimension]) == 80
         assert (other["calls"], other["cost_usd"]) == (2, pytest.approx(0.3))
         assert other["cost_unknown"] is True
     phase_other = status["breakdown"]["by_phase"][-1]
     assert (phase_other["states"], phase_other["duration_seconds"]) == ({"completed": 2}, None)
     _, second_node, *_ = status["breakdown"]["top_nodes"]
-    assert len(second_node["label"]) == len(second_node["phase"]) == 80
-    assert second_node["model"] == "21" + "x" * 100
+    assert len(second_node["label"]) == len(second_node["phase"]) == len(second_node["model"]) == 80
 
 
 @pytest.mark.asyncio

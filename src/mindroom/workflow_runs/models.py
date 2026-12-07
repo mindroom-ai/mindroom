@@ -19,7 +19,6 @@ __all__ = [
     "ATTEMPT_DURABLE_WAITS",
     "LIVE_NODE_STATES",
     "LIVE_RUN_STATES",
-    "NAME_CHARS",
     "RECHECK_SECONDS",
     "SERVED_RUN_STATES",
     "TERMINAL_RUN_STATES",
@@ -54,7 +53,6 @@ TERMINAL_RUN_STATES = frozenset(WorkflowRunState) - LIVE_RUN_STATES
 # The states one attempt moves between, in which it may submit calls: every other change begins or ends an attempt.
 SERVED_RUN_STATES = frozenset({WorkflowRunState.RUNNING, WorkflowRunState.WAITING})
 _INDENTED_REPORT_BYTES = 64 * 1024
-NAME_CHARS = 80
 # How long a waiter sleeps before it reads the store or a job again, with or without a wake.
 RECHECK_SECONDS = 1.0
 

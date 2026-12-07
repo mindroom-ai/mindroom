@@ -15,7 +15,7 @@ from os.path import commonprefix
 from typing import TYPE_CHECKING, Any
 
 from mindroom.redaction import MAX_CANONICAL_JSON_INTEGER, REDACTION_FAILED, redact_sensitive_text
-from mindroom.workflow_runs.models import NAME_CHARS, TERMINAL_RUN_STATES, WorkflowNodeState, display_run_status
+from mindroom.workflow_runs.models import TERMINAL_RUN_STATES, WorkflowNodeState, display_run_status
 from mindroom.workflow_runs.replay import parent_group
 
 if TYPE_CHECKING:
@@ -42,6 +42,7 @@ __all__ = [
 
 # What `graph_delta` answers when the frame after a snapshot cannot be a delta.
 REPLACE = "replace"
+_NAME_CHARS = 80
 _MATRIX_INTEGER_DIGITS = len(str(MAX_CANONICAL_JSON_INTEGER))
 _TEXT_CHARS = 200
 _DESCRIPTION_CHARS = 300
@@ -166,12 +167,12 @@ def node_label(kind: str, args: Mapping[str, object], name: object = None) -> st
             text = f"state.{args.get('op')}({args.get('key')})" if args.get("key") else f"state.{args.get('op')}"
         else:
             text = args.get("op") or args.get("type") or kind
-    return redact_sensitive_text(str(text).strip().partition("\n")[0], max_length=NAME_CHARS)
+    return redact_sensitive_text(str(text).strip().partition("\n")[0], max_length=_NAME_CHARS)
 
 
 def redacted_title(title: str | None) -> str | None:
     """Return a room-safe workflow title or node name, redacted and capped at 80 characters."""
-    return redact_sensitive_text(title, max_length=NAME_CHARS) if title else None
+    return redact_sensitive_text(title, max_length=_NAME_CHARS) if title else None
 
 
 def _redacted_text(value: str | None, *, max_length: int) -> str | None:
@@ -415,7 +416,7 @@ def graph_rows(
             row["preview"] = redact_sensitive_text(trimmed, max_length=_TEXT_CHARS)
         rows.append(_compact(row))
     return Graph(
-        phases=[phase[:NAME_CHARS] for phase in phases],
+        phases=[phase[:_NAME_CHARS] for phase in phases],
         groups=list(groups.values()),
         nodes=rows,
         edges=[
