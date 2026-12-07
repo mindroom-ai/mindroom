@@ -2270,9 +2270,8 @@ def _create_sandbox_agent(
         if background_tool_jobs_enabled(config, runtime_paths)
         else None
     )
-    middleware = tool_assembly.tool_middleware
-    if tool_jobs is None:
-        middleware = (bind_inline_call_authority(tools), *middleware)
+    # Detached calls never enter job admission, even on an instance with jobs enabled.
+    middleware = (bind_inline_call_authority(tools), *tool_assembly.tool_middleware)
     return AgentBuild(
         model_name=model.model_name,
         spec=spec,

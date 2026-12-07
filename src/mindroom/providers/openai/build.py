@@ -40,7 +40,7 @@ from mindroom.providers.errors import CliLoginError, missing_api_key_error, prov
 from mindroom.providers.extra_kwargs import settings_from_extra_kwargs, settings_keys
 from mindroom.providers.identity import model_identity
 from mindroom.providers.model_families import parse_openai_gpt_version
-from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
+from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT, guard_model_http_client
 from mindroom.providers.names import provider_route
 from mindroom.providers.openai.adapter_common import (
     SDKClients,
@@ -258,7 +258,7 @@ def _sdk_client_kwargs(
     """
     authored = {key: value for key, value in (settings.client_params or {}).items() if key != "base_url"}
     configured_values = {key: value for key, value in configured.items() if value is not None}
-    options = configured_values | authored | {"http_client": http_client, "max_retries": 0}
+    options = configured_values | authored | {"http_client": guard_model_http_client(http_client), "max_retries": 0}
     if isinstance(headers := options.get("default_headers"), Mapping):
         # The SDK overlays these defaults by exact key on its organization and project headers (which can be Omit).
         options["default_headers"] = merge_headers(headers)

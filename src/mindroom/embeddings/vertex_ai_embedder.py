@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -18,7 +19,9 @@ from google.genai.errors import APIError
 
 from mindroom.ai_policy import AIPolicyError
 from mindroom.embeddings.errors import EMBEDDER_EMPTY_VECTOR_DETAIL, EmbedderRequestError, embedder_request_error
+from mindroom.llm.request_context import bind_model_dispatch_check
 from mindroom.providers.errors import classify_provider_error, provider_failure, retry_after_seconds
+from mindroom.providers.google_dispatch import guard_httpx_dispatch, with_aiohttp_dispatch_check
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -100,7 +103,7 @@ class VertexAIEmbedder:
             }
             if self.credentials is not None:
                 params["credentials"] = self.credentials
-            self.client = client = genai.Client(**params)
+            self.client = client = genai.Client(**with_aiohttp_dispatch_check(params))
             return client
 
     def _request(self, text: str, purpose: EmbeddingPurpose) -> dict[str, Any]:
@@ -144,7 +147,10 @@ class VertexAIEmbedder:
                 client = self.client if self.client is not None else await asyncio.to_thread(self._sdk_client)
                 if before_dispatch is not None:
                     before_dispatch()
-                response = await client.aio.models.embed_content(**self._request(text, purpose))
+                    if isinstance(client, genai.Client):
+                        guard_httpx_dispatch(client)
+                with bind_model_dispatch_check(before_dispatch) if before_dispatch is not None else nullcontext():
+                    response = await client.aio.models.embed_content(**self._request(text, purpose))
             except AIPolicyError:
                 raise
             except Exception as exc:

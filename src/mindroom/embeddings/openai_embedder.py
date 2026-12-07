@@ -15,14 +15,18 @@ request succeeds again.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from openai import AsyncOpenAI, OpenAI
+from openai import OpenAI
 
+from mindroom.ai_policy import AIPolicyError
 from mindroom.embeddings.errors import EMBEDDER_EMPTY_VECTOR_DETAIL, EmbedderRequestError, openai_embedder_error
+from mindroom.llm.request_context import bind_model_dispatch_check
 from mindroom.model_defaults import OPENAI_EMBEDDING_DIMENSIONS
 from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
+from mindroom.providers.openai.sdk_client import AsyncOpenAI
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
@@ -165,17 +169,19 @@ class OpenAIEmbedder:
         A failing batch fails the whole call instead of retrying per item:
         after a batch-wide auth failure every retry repeats the same rejected
         credential and obscures the root cause.
-        The SDK must not retry under a live dispatch check it cannot call again.
+        Keep the SDK's transient retries and recheck policy at each attempt.
         """
         vectors: list[list[float]] = []
         for batch in self._batches(texts):
             if before_dispatch is not None:
                 before_dispatch()
             try:
-                client = self._async_sdk_client()
-                if before_dispatch is not None and client.max_retries:
-                    client = client.with_options(max_retries=0)
-                response = await client.embeddings.create(**self._request_parameters(batch, purpose=purpose))
+                with bind_model_dispatch_check(before_dispatch) if before_dispatch is not None else nullcontext():
+                    response = await self._async_sdk_client().embeddings.create(
+                        **self._request_parameters(batch, purpose=purpose),
+                    )
+            except AIPolicyError:
+                raise
             except Exception as exc:
                 raise _classified_request_error(exc, self.health_recorder) from None
             vectors.extend(_validated_embeddings(response, len(batch), self.health_recorder))

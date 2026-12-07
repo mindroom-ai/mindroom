@@ -5,13 +5,20 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
+from contextlib import AsyncExitStack
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import httpx2
 import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer
+from google import genai
 from google.genai.errors import APIError
+from google.genai.types import HttpOptions
+from google.oauth2.credentials import Credentials
 from graphiti_core.prompts.models import Message as GraphitiMessage
 from openai import AsyncOpenAI
 from pydantic import BaseModel
@@ -31,6 +38,7 @@ from mindroom.knowledge_graph.async_support import UnusableExtractionError
 from mindroom.knowledge_graph.clients import MindRoomEmbedder, MindRoomLLMClient, UnusedCrossEncoder
 from mindroom.knowledge_graph.usage import UsageTarget, usage_target
 from mindroom.llm.errors import ProviderError
+from mindroom.providers import model_http_client
 from mindroom.providers import registry as provider_registry
 from tests.conftest import install_model_providers
 from tests.fakes.scripted_model import Await, ScriptedModel, answer
@@ -239,15 +247,17 @@ async def test_embedder_sends_an_openai_batch_as_batch_requests() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("guarded", [True, False], ids=["live-policy", "sdk-default"])
-async def test_openai_graph_embedding_does_not_retry_below_policy_check(
+@pytest.mark.usefixtures("real_embedder_clients")
+@pytest.mark.parametrize("revoke", [False, True], ids=["allowed-retry", "revoked-during-backoff"])
+async def test_openai_graph_embedding_rechecks_policy_before_sdk_retry(
     monkeypatch: pytest.MonkeyPatch,
     *,
-    guarded: bool,
+    revoke: bool,
 ) -> None:
-    """The SDK must not resend a guarded episode after a 429; unguarded callers keep SDK retries."""
+    """A transient 429 still retries, but not if the embedding grant was revoked during backoff."""
     sent: list[httpx2.Request] = []
     revoked = False
+    backoffs = 0
 
     def respond(request: httpx2.Request) -> httpx2.Response:
         sent.append(request)
@@ -256,9 +266,10 @@ async def test_openai_graph_embedding_does_not_retry_below_policy_check(
         return httpx2.Response(200, json={"data": [{"embedding": [1.0]}]})
 
     async def backoff(_self: AsyncOpenAI, **_kwargs: object) -> None:
-        nonlocal revoked
+        nonlocal revoked, backoffs
         await asyncio.sleep(0)
-        revoked = True
+        revoked = revoke
+        backoffs += 1
 
     def check_policy() -> None:
         if revoked:
@@ -267,22 +278,21 @@ async def test_openai_graph_embedding_does_not_retry_below_policy_check(
 
     monkeypatch.setattr(AsyncOpenAI, "_sleep_for_retry", backoff)
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(respond)) as http_client:
-        sdk = AsyncOpenAI(api_key="test-key", http_client=http_client)
+        monkeypatch.setattr(model_http_client, "_loop_client", lambda: http_client)
         embedder = OpenAIEmbedder(
             model="text-embedding-3-small",
-            async_client=sdk,
+            api_key="test-key",
             health_recorder=capture_embedder_health_recorder(),
         )
-        graph = MindRoomEmbedder(embedder, check_policy=check_policy if guarded else None)
-        if guarded:
-            with pytest.raises(EmbedderRequestError) as limited:
+        graph = MindRoomEmbedder(embedder, check_policy=check_policy)
+        if revoke:
+            with pytest.raises(AIPolicyError, match=r"memory\.embedder"):
                 await graph.create(["Episode text"])
-            assert limited.value.retryable
         else:
             assert await graph.create(["Episode text"]) == [1.0]
 
-    assert revoked is not guarded
-    assert len(sent) == (1 if guarded else 2)
+    assert backoffs == 1
+    assert len(sent) == (1 if revoke else 2)
 
 
 @pytest.mark.asyncio
@@ -378,10 +388,13 @@ async def test_queued_embeddings_recheck_policy_before_sending(sends_batches: bo
     capacity = clients._EMBED_CONCURRENCY
     full = asyncio.Event()
     release = asyncio.Event()
+    entered: list[str] = []
     sent: list[str] = []
 
     async def embed(texts: list[str], *, purpose: str, before_dispatch: Callable[[], None]) -> list[list[float]]:
         assert purpose == "query"
+        if len(texts) == 1:
+            entered.extend(texts)
         before_dispatch()
         if len(texts) > 1:
             msg = "Wrong number of vectors"
@@ -404,7 +417,7 @@ async def test_queued_embeddings_recheck_policy_before_sending(sends_batches: bo
     release.set()
     with pytest.raises(PermissionError, match="grant revoked"):
         await asyncio.wait_for(batch, timeout=5)
-    assert sent == texts[:capacity]
+    assert entered == sent == texts[:capacity]
 
 
 @pytest.mark.asyncio
@@ -438,6 +451,70 @@ async def test_vertex_graph_embedding_rechecks_policy_after_client_initializatio
     with pytest.raises(AIPolicyError, match=r"memory\.embedder"):
         await asyncio.wait_for(task, timeout=5)
     send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["aiohttp", "httpx"])
+async def test_vertex_graph_embedding_rechecks_policy_after_adc_refresh(
+    monkeypatch: pytest.MonkeyPatch,
+    transport: str,
+) -> None:
+    """The Google SDK may mint a token after entering embed_content; no text is sent if policy changes then."""
+    revoked = False
+    sent: list[bytes] = []
+
+    class RefreshingCredentials(Credentials):
+        def refresh(self, request: object) -> None:
+            nonlocal revoked
+            del request
+            revoked = True
+            self.token = "refreshed-test-token"  # noqa: S105 - synthetic SDK credential
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(request.content)
+        return httpx.Response(200, json={"embedding": {"values": [1.0]}})
+
+    async def receive(request: web.Request) -> web.Response:
+        sent.append(await request.read())
+        return web.json_response({"embedding": {"values": [1.0]}})
+
+    def check_policy() -> None:
+        if revoked:
+            denial = AIPolicyError("embedding", "memory.embedder", ["local"], frozenset(), None)
+            raise denial
+
+    async with AsyncExitStack() as stack:
+        credentials = RefreshingCredentials(token=None)
+        vertex = VertexAIEmbedder(
+            model="gemini-embedding-2",
+            health_recorder=capture_embedder_health_recorder(),
+            project="test-project",
+            location="us-central1",
+            credentials=credentials,
+        )
+        if transport == "aiohttp":
+            app = web.Application()
+            app.router.add_post("/{path:.*}", receive)
+            server = await stack.enter_async_context(TestServer(app))
+            monkeypatch.setenv("GOOGLE_VERTEX_BASE_URL", str(server.make_url("/")))
+            sdk = vertex._sdk_client()
+        else:
+            http_client = await stack.enter_async_context(httpx.AsyncClient(transport=httpx.MockTransport(respond)))
+            vertex.client = sdk = genai.Client(
+                vertexai=True,
+                project=vertex.project,
+                location=vertex.location,
+                credentials=credentials,
+                http_options=HttpOptions(httpx_async_client=http_client),
+            )
+        assert sdk._api_client._use_aiohttp() == (transport == "aiohttp")
+        graph = MindRoomEmbedder(vertex, check_policy=check_policy)
+        async with sdk.aio:
+            with pytest.raises(AIPolicyError, match=r"memory\.embedder"):
+                await graph.create(["Episode text"])
+
+    assert revoked
+    assert sent == []
 
 
 @pytest.mark.asyncio

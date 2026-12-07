@@ -33,7 +33,12 @@ from mindroom.tool_system import plugins as plugins_module
 from mindroom.tool_system.invocation import ToolCallContext, run_tool_call
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.plugins import ConfigPlugins, config_plugins, prepare_plugins, publish_plugins
-from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
+from mindroom.tool_system.runtime_context import (
+    DetachedRequesterContext,
+    ToolRuntimeContext,
+    detached_authority_scope,
+    tool_runtime_context,
+)
 from mindroom.turn_model import TurnModel
 from mindroom.workers.models import WorkerSandboxConfig
 from tests.conftest import publish_test_plugins, test_runtime_paths
@@ -212,10 +217,12 @@ async def test_execution_authorizers_are_scoped_to_runtime(tmp_path: Path) -> No
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("revoke_placement_only", [False, True], ids=["tool-grant", "worker-placement"])
+@pytest.mark.parametrize("detached", [False, True], ids=["matrix", "openai-compat"])
 async def test_sandbox_child_rechecks_shell_grant_after_hooks_with_jobs_disabled(
     tmp_path: Path,
     *,
     revoke_placement_only: bool,
+    detached: bool,
 ) -> None:
     """Revoking a retained worker proxy's grant during its before-call hook blocks entry into its body."""
     config = managed_team_config(tmp_path)
@@ -254,6 +261,23 @@ async def test_sandbox_child_rechecks_shell_grant_after_hooks_with_jobs_disabled
         agent_name="worker",
         hook_registry=registry,
     )
+    if detached:
+        owner = replace(owner, channel="openai_compat", room_id=None, thread_id=None, resolved_thread_id=None)
+        assert owner.requester_id is not None
+        scope = detached_authority_scope(
+            DetachedRequesterContext(
+                requester_id=owner.requester_id,
+                runtime_paths=paths,
+                config=config,
+                config_provider=lambda: live,
+                agent_reply_memberships=coordinator.agent_reply_memberships,
+                budget_monitor=None,
+                hooks=context.hooks,
+            ),
+            owner,
+        )
+    else:
+        scope = tool_runtime_context(replace(context, config_provider=lambda: live))
     await coordinator.initialize()
     try:
         build = create_agent(
@@ -277,7 +301,7 @@ async def test_sandbox_child_rechecks_shell_grant_after_hooks_with_jobs_disabled
         shell = replace(shell, entrypoint=body)
         call = ToolCallContext(run_id="run", session_id=owner.session_id, user_id=owner.requester_id)
         middleware = agent_tool_middleware(build)
-        with tool_runtime_context(replace(context, config_provider=lambda: live)):
+        with scope:
             allowed = await run_tool_call(shell, {"args": "echo ok"}, call, middleware=middleware)
             result = await run_tool_call(shell, {"args": "echo revoke"}, call, middleware=middleware)
         assert allowed.succeeded, allowed.error

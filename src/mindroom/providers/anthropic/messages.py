@@ -121,7 +121,7 @@ from mindroom.providers.extra_kwargs import sdk_request_body, settings_params
 from mindroom.providers.google_adc import load_ambient_google_credentials, with_runtime_application_credentials
 from mindroom.providers.identity import model_identity
 from mindroom.providers.model_families import has_claude_model_marker, parse_claude_model
-from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
+from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT, guard_model_http_client
 from mindroom.providers.names import provider_route
 from mindroom.providers.prompt_cache_policy import configured_prompt_cache_policy
 from mindroom.runtime_env_policy import AWS_ENV_BY_KEY, VERTEXAI_CLAUDE_ENV_BY_KEY
@@ -353,8 +353,8 @@ class ClaudeProvider:
         timer = TurnTimer()
         client, body = await asyncio.to_thread(self._prepare, request)
         kwargs, routing = self._dispatch_kwargs(body.kwargs, warm_cache_only=request.overrides.warm_cache_only)
-        await request.on_send(sdk_request_body(kwargs, _SDK_OPTION_KEYS))
         try:
+            await request.on_send(sdk_request_body(kwargs, _SDK_OPTION_KEYS))
             if request.compact_on_demand:
                 # The SDK's streamed accumulator drops signature_delta on compaction blocks. An explicit
                 # timeout also bypasses the SDK's high-max_tokens check for non-streaming requests.
@@ -728,7 +728,7 @@ class ClaudeProvider:
         kwargs.update(
             settings.client_params or {},
             default_headers=settings.authored_default_headers(self.route, legacy_version=self.keeps_legacy_api_version),
-            http_client=self.http_client,
+            http_client=guard_model_http_client(self.http_client),
             max_retries=0,
         )
         if self.route == "anthropic":

@@ -16,7 +16,7 @@ from google.genai.types import FileState
 
 from mindroom.llm.errors import InvalidRequest
 from mindroom.llm.request_context import check_model_dispatch
-from mindroom.providers.gemini.dispatch import guard_upload_requests
+from mindroom.providers.google_dispatch import guard_upload_requests
 
 if TYPE_CHECKING:
     from pathlib import Path

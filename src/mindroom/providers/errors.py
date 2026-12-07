@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import httpx
 
+from mindroom.ai_policy import AIPolicyError
 from mindroom.failure_text import failure_text
 from mindroom.llm.errors import (
     CONNECTION_ERROR,
@@ -352,9 +353,13 @@ def provider_failure(error: BaseException, *, provider: str) -> ProviderError | 
     import httpx2  # noqa: PLC0415 - the OpenAI and Claude SDKs' transport, loaded only once a request fails
     from google.auth import exceptions as google_auth  # noqa: PLC0415 - loaded only once a request fails
 
+    chain = list(_visible_chain(error))
+    # HTTP SDKs can wrap an application refusal from a request hook in a connection error.
+    for cause in chain:
+        if isinstance(cause, AIPolicyError):
+            raise cause from None
     if _has_ssl_cert_verification_error(error, aiohttp.ClientConnectorCertificateError):
         return ProviderError(failure_text(error), provider=provider, code=TLS_CERTIFICATE_ERROR)
-    chain = list(_visible_chain(error))
     transport = (
         httpx.TransportError,
         httpx2.TransportError,

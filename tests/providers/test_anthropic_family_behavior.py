@@ -18,6 +18,7 @@ import httpx
 import httpx2
 import pytest
 from anthropic.lib.bedrock import _mantle
+from anthropic.lib.credentials._auth import TokenCache
 from google.oauth2.credentials import Credentials
 from pydantic import BaseModel
 from structlog.testing import capture_logs
@@ -1490,6 +1491,48 @@ async def test_claude_workspace_id_overrides_client_headers_for_cache_routing(
         assert wire.requests[-1].headers.get_list("anthropic-workspace-id") == ["ws-A"]
         base = route_provider("anthropic", tmp_path, wire)
         assert changed.message.meta.cache_routing == base.cache_route_key != provider.cache_route_key
+
+
+@pytest.mark.asyncio
+async def test_claude_oauth_rechecks_policy_after_token_acquisition(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A policy denial after OAuth is not a transport outage and does not send the prompt."""
+    revoked = False
+
+    async def token(_cache: TokenCache) -> str:
+        nonlocal revoked
+        revoked = True
+        return "test-token"
+
+    def check() -> None:
+        if revoked:
+            denial = AIPolicyError("chat", "models.claude", ["local"], frozenset(), None)
+            raise denial
+
+    monkeypatch.setattr(TokenCache, "async_get_token", token)
+    wire = Wire(sse_reply([{"type": "text", "text": "Hi."}]))
+    credentials = tmp_path / "credentials.json"
+    credentials.write_text("{}", encoding="utf-8")
+    credentials.chmod(0o600)
+    with isolated_provider_environment():
+        provider = route_provider(
+            "anthropic",
+            tmp_path,
+            wire,
+            api_key=None,
+            extra_kwargs={
+                "client_params": {
+                    "config": {"authentication": {"type": "user_oauth", "credentials_path": str(credentials)}},
+                },
+            },
+        )
+        with bind_model_dispatch_check(check), pytest.raises(AIPolicyError, match=r"models\.claude"):
+            await claude_turn(provider, ModelRequest(messages=_user()))
+
+    assert revoked
+    assert wire.requests == []
 
 
 @pytest.mark.asyncio

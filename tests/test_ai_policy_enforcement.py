@@ -307,6 +307,53 @@ async def test_coordinator_openai_dispatch_rechecks_policy_after_adapter_prepara
 
 
 @pytest.mark.asyncio
+async def test_coordinator_azure_dispatch_rechecks_policy_after_token_provider(
+    runtime_paths: RuntimePaths,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Azure's SDK awaits a token provider after the adapter's on-send check."""
+    revoked = False
+
+    async def token() -> str:
+        nonlocal revoked
+        await asyncio.sleep(0)
+        revoked = True
+        return "test-token"
+
+    config = Config.model_validate(
+        {
+            "models": {
+                "default": {
+                    "provider": "azure",
+                    "id": "coordinator",
+                    "tags": ["local"],
+                    "extra_kwargs": {"azure_ad_token_provider": token, "azure_endpoint": "https://r.openai.azure.com"},
+                },
+            },
+            "agents": {name: {"display_name": name, "allow_ai_tags": ["local"]} for name in ("writer", "checker")},
+        },
+    )
+    denied = config.model_copy(deep=True)
+    denied.agents["checker"].allow_ai_tags = []
+    wire = Mock(return_value=httpx2.Response(400))
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(wire)) as pool:
+        monkeypatch.setattr(model_http_client, "_loop_client", lambda: pool)
+        with team_ai_policy_scope(config, ("writer", "checker")):
+            provider = registry.build_model_provider(config, runtime_paths)
+        with (
+            live_config_context(lambda: denied if revoked else config),
+            pytest.raises(
+                AIPolicyError,
+                match=r"models\.default",
+            ),
+        ):
+            await drain(provider, ModelRequest(messages=(Message(role="user", content="Only if allowed"),)))
+
+    assert revoked
+    wire.assert_not_called()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("after_selection", [False, True], ids=["primary-outage", "selected-fallback"])
 async def test_outage_skips_fallback_revoked_during_request(
     runtime_paths: RuntimePaths,

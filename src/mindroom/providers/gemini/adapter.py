@@ -33,7 +33,6 @@ from mindroom.providers.assistant_turn import ABNORMAL_STOP_REASONS, TurnTimer, 
 from mindroom.providers.credentials import gemini_uses_vertexai, model_api_key
 from mindroom.providers.errors import classify_provider_error, missing_api_key_error, provider_failure
 from mindroom.providers.extra_kwargs import settings_from_extra_kwargs, settings_params
-from mindroom.providers.gemini.dispatch import guard_httpx_dispatch, with_aiohttp_dispatch_check
 from mindroom.providers.gemini.files import uploaded_file_uri
 from mindroom.providers.gemini.settings import GeminiSettings, merge_gemini_headers
 from mindroom.providers.gemini.wire import (
@@ -50,6 +49,7 @@ from mindroom.providers.gemini.wire import (
     without_tool_selection,
 )
 from mindroom.providers.google_adc import with_runtime_application_credentials
+from mindroom.providers.google_dispatch import guard_httpx_dispatch, with_aiohttp_dispatch_check
 from mindroom.providers.identity import model_identity
 from mindroom.providers.model_families import parse_gemini_version
 from mindroom.providers.prompt_cache_policy import configured_prompt_cache_policy

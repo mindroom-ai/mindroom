@@ -1,4 +1,4 @@
-"""Policy checks on Gemini model and upload requests after the SDK's async preparation."""
+"""Policy checks on Google GenAI requests after the SDK's async preparation."""
 
 from __future__ import annotations
 
@@ -17,14 +17,14 @@ if TYPE_CHECKING:
     from google.genai import Client
 
 _UPLOAD_COMMAND = "x-goog-upload-command"
-_GENERATE_PATH = ":streamGenerateContent"
+_MODEL_PATHS = (":streamGenerateContent", ":embedContent", ":predict")
 
 
 async def _check_aiohttp_model(
     request: ClientRequest,
     send: Callable[[ClientRequest], Awaitable[ClientResponse]],
 ) -> ClientResponse:
-    if request.url.path.endswith(_GENERATE_PATH):
+    if request.url.path.endswith(_MODEL_PATHS):
         check_model_dispatch()
     return await send(request)
 
@@ -52,7 +52,7 @@ async def _check_aiohttp_upload(
 
 
 async def _check_httpx_dispatch(request: httpx.Request | httpx2.Request) -> None:
-    if request.url.path.endswith(_GENERATE_PATH) or request.headers.get(_UPLOAD_COMMAND, "").startswith("upload"):
+    if request.url.path.endswith(_MODEL_PATHS) or request.headers.get(_UPLOAD_COMMAND, "").startswith("upload"):
         check_model_dispatch()
 
 
