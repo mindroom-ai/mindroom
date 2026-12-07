@@ -339,7 +339,7 @@ def peer_mail_hooks(  # noqa: C901 - Counts branches across the independent hook
             return PassText()
         # Also retained on a pause, so resuming the same run does not restore its allowance.
         state.record.metadata = {**metadata, _PEER_CONTINUED: True, _PEER_CONTINUED_ANSWER: text}
-        return ContinueText()
+        return ContinueText(requires_optional_input=True)
 
     return stage, acknowledge, continue_for_mail
 

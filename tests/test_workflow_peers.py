@@ -285,6 +285,32 @@ async def test_peer_delivery_defers_to_the_matrix_tool_read_hook(stack: Workflow
     assert _unread_texts(stack, "@1", "reviewer") == ["Review the appendix", "Check the references"]
 
 
+def _script_peer_fallback(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    fallback: ScriptedModel,
+    window: int,
+) -> None:
+    key = f"workflow-peer-fallback-{stack.run_id}"
+    stack.script_agents(
+        monkeypatch,
+        provider=lambda model: WrappedProvider(
+            model,
+            partial(
+                fallback_stream,
+                model_name="default",
+                chain=(ChainModel("backup", window, lambda: fallback, f"{key}-backup"),),
+                cooldown_key=key,
+            ),
+        ),
+    )
+
+
+async def _primary_unavailable() -> None:
+    msg = "Primary unavailable"
+    raise ProviderUnavailable(msg, provider="primary")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fits_fallback", [False, True])
 async def test_failover_acknowledges_peer_mail_only_if_it_fits_the_answering_route(
@@ -299,26 +325,10 @@ async def test_failover_acknowledges_peer_mail_only_if_it_fits_the_answering_rou
     note = "Supporting detail. " * 2_000
     await stack.result("@0", "send", {"to": "reviewer", "text": note})
 
-    async def unavailable() -> None:
-        msg = "Primary unavailable"
-        raise ProviderUnavailable(msg, provider="primary")
-
-    primary = stack.child_script([Await(unavailable)])
+    primary = stack.child_script([Await(_primary_unavailable)])
     fallback = ScriptedModel([answer("done")])
     window = 20_000 if fits_fallback else 4_000
-    key = f"workflow-peer-fallback-{stack.run_id}"
-    stack.script_agents(
-        monkeypatch,
-        provider=lambda model: WrappedProvider(
-            model,
-            partial(
-                fallback_stream,
-                model_name="default",
-                chain=(ChainModel("backup", window, lambda: fallback, f"{key}-backup"),),
-                cooldown_key=key,
-            ),
-        ),
-    )
+    _script_peer_fallback(stack, monkeypatch, fallback, window)
     args = {"prompt": "Review the draft", "name": "reviewer"}
     assert await stack.result("@1", "agent", args, {"name": "reviewer"}) == "done"
 
@@ -334,6 +344,46 @@ async def test_failover_acknowledges_peer_mail_only_if_it_fits_the_answering_rou
     assert record is not None
     assert _delivered_mail(record) == delivered
     assert _unread_texts(stack, "@1", "reviewer") == ([] if fits_fallback else [note])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fits_fallback", [False, True])
+async def test_mail_only_continuation_keeps_fallback_answer_if_mail_does_not_fit(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    fits_fallback: bool,
+) -> None:
+    """A fallback must not replace a valid structured answer without seeing the mail it would revise it for."""
+    stack.context.config.models["default"] = ModelConfig(provider="openai", id="child-model", context_window=24_000)
+    stack.context.config.defaults.compaction = CompactionConfig(reserve_tokens=0)
+    note = "Use green. " + "Supporting detail. " * 2_000
+
+    async def send_mail() -> None:
+        await stack.result("@1", "send", {"to": "designer", "text": note})
+
+    primary = stack.child_script([Await(_primary_unavailable)], [Await(_primary_unavailable)])
+    first, *rest = answer('{"color": "blue"}')
+    fallback = ScriptedModel([[first, Await(send_mail), *rest], answer('{"color": "green"}')])
+    window = 20_000 if fits_fallback else 4_000
+    _script_peer_fallback(stack, monkeypatch, fallback, window)
+    args = {"prompt": "Pick a color", "name": "designer", "schema": {"type": "object", "required": ["color"]}}
+
+    assert await stack.result("@0", "agent", args, {"name": "designer"}) == {
+        "color": "green" if fits_fallback else "blue",
+    }
+
+    assert not _delivered_mail(fallback.requests[0])
+    if fits_fallback:
+        _, revision = fallback.requests
+        assert _delivered_mail(revision) == [note]
+    else:
+        assert len(fallback.requests) == 1
+        _, attempted = primary.requests
+        assert _delivered_mail(attempted) == [note]
+        assert fallback.request_tokens(attempted.without_optional_tail()) <= window
+        assert fallback.request_tokens(attempted) > window
+    assert _unread_texts(stack, "@0", "designer") == ([] if fits_fallback else [note])
 
 
 @pytest.mark.asyncio

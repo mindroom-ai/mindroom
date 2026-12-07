@@ -19,6 +19,7 @@ from mindroom.llm.errors import (
     AuthenticationFailed,
     ProviderError,
     ProviderUnavailable,
+    RequiredInputUnavailableError,
     fails_over,
 )
 from mindroom.llm.messages import Message
@@ -185,7 +186,7 @@ async def _sendable(
             to_mode=provider.capabilities.structured_output,
         )
         fits = await asyncio.to_thread(_fits, provider, sent, member.context_window)
-        if not fits and sent.optional_tail_id is not None:
+        if not fits and sent.optional_tail_id is not None and not sent.requires_optional_tail:
             sent = sent.without_optional_tail()
             fits = await asyncio.to_thread(_fits, provider, sent, member.context_window)
     except Exception as error:
@@ -268,16 +269,15 @@ async def fallback_stream(  # noqa: C901 - one linear loop over attempts and the
                 async for event in events:
                     usage.observe(event)
                     committed = committed or commits_attempt(event)
-                    if is_fallback and isinstance(event, TurnCompleted):
-                        event.message.meta = replace(
-                            event.message.meta,
-                            attempt_rewritten=True,
-                            fallback_model=member.name,
-                        )
-                    if omitted_optional_tail and isinstance(event, TurnCompleted):
-                        yield replace(event, omitted_optional_tail=True)
-                    else:
+                    if not is_fallback or not isinstance(event, TurnCompleted):
                         yield event
+                        continue
+                    event.message.meta = replace(
+                        event.message.meta,
+                        attempt_rewritten=True,
+                        fallback_model=member.name,
+                    )
+                    yield replace(event, omitted_optional_tail=True) if omitted_optional_tail else event
         except ProviderError as error:
             defer_transient = request.overrides.transient_retries == "caller" and error.retryable
             can_fail_over = not pinned and fails_over(error) and not defer_transient
@@ -295,4 +295,7 @@ async def fallback_stream(  # noqa: C901 - one linear loop over attempts and the
             yield report
     # The request's own model is never skipped, so a failure ends the chain.
     assert failure is not None
+    if request.requires_optional_tail:
+        msg = "No model route could serve the continuation with its required input."
+        raise RequiredInputUnavailableError(msg) from failure[1]
     raise failure[1]
