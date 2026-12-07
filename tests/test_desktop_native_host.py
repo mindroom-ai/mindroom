@@ -230,6 +230,9 @@ class FakeRuntime:
     async def verify_controller(self, entry: object) -> None:
         _ = entry
 
+    def require_controller_upsert_allowed(self) -> None:
+        pass
+
     def retire_controller(self, _controller_key: str) -> None:
         pass
 
@@ -3063,6 +3066,33 @@ async def test_upsert_and_remove_controller_actions(
         final["shell"]["ready"],
     ) == ([], None, False, None, "stopped", False)
     await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_fenced_upsert_does_not_save_pin_or_retire_residual_work(
+    tmp_path: Path,
+    empty_selected_root: Path,
+    offline_runtime_session: _OfflineMatrix,
+) -> None:
+    """Fencing during verification must reject the upsert without durable side effects."""
+    _seed_config(tmp_path, _folder_config(empty_selected_root).to_payload())
+    host = _offline_host(tmp_path, offline_runtime_session)
+    path = native_config_path(_account_root(tmp_path))
+    before = path.read_bytes()
+    pin = PinnedMatrixDevice("@other:example.org", "OTHER", "key")
+    key = controller_journal_key(pin)
+    verify = AsyncMock(side_effect=lambda *_: offline_runtime_session.bridge().fence())
+    offline_runtime_session.deps = replace(offline_runtime_session.deps, verify_controller=verify)
+    try:
+        await host.handle(_request("start"))
+        journal = offline_runtime_session.bridge()._journal
+        response = DesktopResponse("old", "session", True)
+        journal.queue_response(response, key)
+        with pytest.raises(NativeProtocolError, match="stopping"):
+            await host.handle(_upsert_request(load_native_config(path).revision, pin))
+        assert (path.read_bytes(), [reply for _, reply in journal._pending_responses(key)]) == (before, [response])
+    finally:
+        await host.shutdown()
 
 
 @pytest.mark.asyncio

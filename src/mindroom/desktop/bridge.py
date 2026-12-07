@@ -460,7 +460,7 @@ class DesktopBridge:
         self._journal = DesktopCommandJournal.load(
             self.journal_path,
             controller_key=self._primary_controller_key(),
-            legacy_path=self.legacy_journal_path,
+            legacy_path=None if self.preserved_controller_keys else self.legacy_journal_path,
         )
         if self.policy.control_lease_expires_at_ms is not None:
             remaining_seconds = max(0.0, self.policy.control_lease_expires_at_ms / 1000 - self.clock())
@@ -1055,14 +1055,17 @@ class DesktopBridge:
     def _pairing_changed(source: DesktopControllerPolicy | None, target: DesktopControllerPolicy | None) -> bool:
         return source is None or target is None or source.pairing_id != target.pairing_id
 
+    def require_controller_upsert_allowed(self) -> None:
+        """Reject adding or replacing a pairing after admission has been fenced."""
+        if not self._accepting:
+            msg = "The desktop bridge is stopping."
+            raise ValueError(msg)
+
     def update_controllers(self, controllers: tuple[DesktopControllerPolicy, ...]) -> dict[str, object]:
         """Replace live pairings, including clearing them all before unpaired shutdown."""
         new_map = {controller_journal_key(entry.controller): entry for entry in controllers}
-        if not self._accepting and any(
-            self._pairing_changed(self._controllers.get(key), entry) for key, entry in new_map.items()
-        ):
-            msg = "The desktop bridge is stopping."
-            raise ValueError(msg)
+        if any(self._pairing_changed(self._controllers.get(key), entry) for key, entry in new_map.items()):
+            self.require_controller_upsert_allowed()
         # The policy requires a primary controller; an empty live map is used only before unpaired shutdown.
         next_policy = self.policy
         if controllers:

@@ -511,6 +511,7 @@ class _NativeDesktopHost:
                         recovery="Check that the controller device exists and matches the pinned key, then retry.",
                         retryable=True,
                     ) from exc
+                runtime.require_controller_upsert_allowed()
             key = controller_journal_key(entry.controller)
             if _find_controller(current, key) is None:
                 if slot.runtime is None:
@@ -1138,6 +1139,11 @@ class _NativeBridgeRuntime:
         """Verify one pinned controller device if a Matrix client is still running."""
         if (session := self._live_session()) is not None:
             await session.verify_controller(entry.controller)
+
+    def require_controller_upsert_allowed(self) -> None:
+        """Check the bridge fence after verification, before changing saved state."""
+        if (session := self._live_session()) is not None:
+            session.bridge.require_controller_upsert_allowed()
 
     def retire_controller(self, controller_key: str) -> None:
         """Retire residual work before publishing a new pairing of this pin."""
