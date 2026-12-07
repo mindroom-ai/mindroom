@@ -20068,6 +20068,7 @@ depends_on = [
     "mindroom.constants",
     "mindroom.logging_config",
     "mindroom.matrix.state",
+    "mindroom.runtime_env_policy",
     "mindroom.tool_system.agent_tools",
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.placement",

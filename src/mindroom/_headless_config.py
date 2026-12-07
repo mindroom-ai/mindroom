@@ -21,6 +21,7 @@ from mindroom.constants import resolve_runtime_paths
 from mindroom.hooks.decorators import get_hook_metadata
 from mindroom.logging_config import use_library_logging
 from mindroom.matrix.state import matrix_state_for_runtime
+from mindroom.runtime_env_policy import SESSION_STORAGE_PATH_ENV
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.placement import tool_placement
@@ -75,10 +76,12 @@ def build_ad_hoc_agent_config(
     provider: str,
     instructions: str | Sequence[str],
     tools: Sequence[str],
+    *,
+    requester_id: str | None,
 ) -> dict[str, Any]:
     """Build the ordinary, roomless config for a standalone SDK agent."""
     return {
-        "administrators": ["@local:headless"],
+        "administrators": ["@local:headless" if requester_id is None else requester_id],
         "models": {"default": {"provider": provider, "id": model} if isinstance(model, str) else dict(model)},
         "memory": {"backend": "none"},
         "agents": {
@@ -338,6 +341,7 @@ def validated_config(
     workflow: bool = False,
     session_id: str | None = None,
     team: bool = False,
+    temporary_storage: bool = False,
 ) -> ValidatedConfig:
     """Return the validated config, paths, and turn identity, or raise ``HeadlessConfigError``.
 
@@ -353,6 +357,12 @@ def validated_config(
         config_dir=config_dir,
         storage_path=storage,
     )
+    if temporary_storage:
+        # Ambient session storage must not outlive the invocation-owned root.
+        runtime_paths = replace(
+            runtime_paths,
+            process_env={**runtime_paths.process_env, SESSION_STORAGE_PATH_ENV: str(storage)},
+        )
     flat_team_grants = team and bool(toolkits) and not isinstance(toolkits, Mapping)
     local = _local_extensions(agent, toolkits, hooks)
 
@@ -424,4 +434,5 @@ def validate_config(
             requester_id=requester_id,
             minimal=minimal,
             workflow=workflow,
+            temporary_storage=storage is None,
         )[0]

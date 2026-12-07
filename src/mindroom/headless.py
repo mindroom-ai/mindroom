@@ -642,7 +642,7 @@ async def _open_session(
 ) -> _OpenSession:
     async with AsyncExitStack() as stack:
         root = Path(stack.enter_context(headless_storage(storage)))
-        config, paths, workdir, identity, local = validate(storage=root)
+        config, paths, workdir, identity, local = validate(storage=root, temporary_storage=storage is None)
         database = scope_session_database_path(
             scope=HistoryScope(kind="team" if team else "agent", scope_id=identity.agent_name),
             config=config,
@@ -792,7 +792,7 @@ class HeadlessSession:
         self._max_model_calls = max_model_calls
         self._loop: asyncio.AbstractEventLoop | None = None
         self._open: _OpenSession | None = None
-        self._closing = False
+        self._close_task: asyncio.Task[None] | None = None
         self._active: _TurnControl | None = None
 
     @classmethod
@@ -818,7 +818,7 @@ class HeadlessSession:
     ) -> Self:
         """Create a single-agent session without authoring config; model IDs are passed through verbatim."""
         return cls(
-            build_ad_hoc_agent_config(model, provider, instructions, tools),
+            build_ad_hoc_agent_config(model, provider, instructions, tools, requester_id=requester_id),
             agent="agent",
             toolkits=toolkits,
             storage=storage,
@@ -871,17 +871,21 @@ class HeadlessSession:
         if self._active is not None and any(active is self._active for active in _ACTIVE_SENDS.get()):
             msg = "HeadlessSession cannot be closed from its active send"
             raise RuntimeError(msg)
-        self._closing = True
-        opened, self._open = self._open, None
-        if opened is None:
-            return
+        if (opened := self._open) is not None:
+            self._open = None
+            self._close_task = asyncio.create_task(self._teardown(opened))
+        if self._close_task is not None:
+            await wait_for_future_until_complete(self._close_task)
+
+    async def _teardown(self, opened: _OpenSession) -> None:
         try:
-            if (active := self._active) is not None and active.task is not asyncio.current_task():
+            if (active := self._active) is not None:
                 active.settle()
                 active.task.cancel()
-                await wait_for_future_until_complete(active.send_finished)
+                # The send task may join this teardown in __aexit__; wait for the send, not the task.
+                await active.send_finished
         finally:
-            await run_coroutine_until_complete(opened.stack.aclose())
+            await opened.stack.aclose()
 
     def _check_loop(self) -> None:
         if asyncio.get_running_loop() is not self._loop:
@@ -889,7 +893,7 @@ class HeadlessSession:
             raise RuntimeError(msg)
 
     def _require_open(self) -> _OpenSession:
-        if self._closing or self._open is None:
+        if self._open is None:
             msg = "HeadlessSession is not open"
             raise RuntimeError(msg)
         self._check_loop()
@@ -1064,7 +1068,7 @@ class HeadlessSession:
 
     def interrupt(self) -> bool:
         """Signal the active send to stop at a safe boundary; return false when idle or closed."""
-        if self._closing or (control := self._active) is None or control.steering.closed:
+        if self._open is None or (control := self._active) is None or control.steering.closed:
             return False
         self._check_loop()
         control.interrupted.set()

@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
-from contextlib import aclosing
+from contextlib import aclosing, asynccontextmanager
 from dataclasses import replace
 from functools import partial
 from tempfile import TemporaryDirectory
@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 import pytest
 from pydantic import BaseModel
 
-from mindroom import _headless_config, agents, logging_config
+from mindroom import _headless_config, agents, headless, logging_config
 from mindroom.headless import (
     HeadlessApprovalDecision,
     HeadlessApprovalRequest,
@@ -37,6 +37,7 @@ from mindroom.llm.errors import ProviderError
 from mindroom.llm.provider import ModelIdentity, ReasoningDelta, TextDelta, UsageReported
 from mindroom.llm.request_context import apply_request_headers
 from mindroom.providers import registry
+from mindroom.runtime_env_policy import SESSION_STORAGE_PATH_ENV
 from mindroom.teams import members
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.context_scope import current_tool_call
@@ -200,6 +201,46 @@ async def test_observer_stops_the_producer_before_storage_is_deleted(
     assert not list(temp_roots.iterdir())
 
 
+async def test_context_exit_joins_close_while_teardown_is_in_progress(
+    temp_roots: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The cancelled send must let teardown start, but its owning context cannot exit until teardown ends."""
+    sending, teardown_started, release = (asyncio.Event() for _ in range(3))
+
+    async def wait_in_model() -> None:
+        sending.set()
+        await asyncio.Future()
+
+    @asynccontextmanager
+    async def mcp_scope(*_args: object) -> AsyncIterator[None]:
+        yield None
+        teardown_started.set()
+        await release.wait()
+
+    install_model_providers(monkeypatch, {"default": ScriptedModel([[Await(wait_in_model)]])})
+    monkeypatch.setattr(headless, "_headless_mcp_scope", mcp_scope)
+    session = HeadlessSession.from_agent(model="test")
+
+    async def use_session() -> None:
+        async with session:
+            await session.send("Go")
+
+    owner = asyncio.create_task(use_session())
+    await sending.wait()
+    closer = asyncio.create_task(session.close())
+    try:
+        await teardown_started.wait()
+        assert list(temp_roots.iterdir())
+        assert not owner.done()
+    finally:
+        release.set()
+        await closer
+        with pytest.raises(asyncio.CancelledError):
+            await owner
+    assert not list(temp_roots.iterdir())
+
+
 class _Answer(BaseModel):
     count: int
 
@@ -331,6 +372,33 @@ def _approval_toolkit(effects: list[tuple[str, bool]]) -> Toolkit:
         return await write(value)
 
     return _ConfirmToolkit(name="journal", tools=[write, confirm])
+
+
+async def test_standalone_requester_is_validated_and_used_for_approval(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A standalone agent uses the supplied identity for authority and rejects invalid Matrix IDs."""
+    model = ScriptedModel([calls(tool_call("confirm", "confirm", value={"name": "note"})), answer("Saved")])
+    install_model_providers(monkeypatch, {"default": model})
+    observed: list[str] = []
+    effects: list[tuple[str, bool]] = []
+    requester = "@sdk-user:example.org"
+
+    def approve(request: HeadlessApprovalRequest) -> bool:
+        observed.append(request.requester)
+        return True
+
+    result = await run_agent(
+        "Go",
+        model="test",
+        requester_id=requester,
+        toolkits=[_approval_toolkit(effects)],
+        on_approval=approve,
+    )
+    assert result.text == "Saved"
+    assert observed == [requester]
+    assert effects == [("note", True)]
+
+    with pytest.raises(ValueError, match="concrete Matrix user IDs"):
+        await run_agent("Go", model="test", requester_id="")
 
 
 async def test_mixed_approvals_apply_only_to_the_dispatch_and_after_plugins(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -756,6 +824,40 @@ async def test_team_reserves_canonical_database_and_replays_only_its_own_convers
     assert "Original" in _sent(model.requests[-1], "user")
     assert "Concurrent" not in _sent(model.requests[-1], "user")
     assert "JSON Schema" not in _sent(model.requests[-1], "user")
+
+
+@pytest.mark.parametrize("target", ["agent", "team"])
+@pytest.mark.parametrize("explicit_storage", [False, True])
+@pytest.mark.parametrize("override_source", ["process", "file"])
+async def test_session_storage_override_applies_only_to_explicit_storage(
+    temp_roots: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    target: str,
+    explicit_storage: bool,
+    override_source: str,
+) -> None:
+    """Ambient session storage must neither retain nor replay invocation-owned history."""
+    override = tmp_path / "shared-history"
+    if override_source == "process":
+        monkeypatch.setenv(SESSION_STORAGE_PATH_ENV, str(override))
+    else:
+        monkeypatch.delenv(SESSION_STORAGE_PATH_ENV, raising=False)
+        (tmp_path / ".env").write_text(f"{SESSION_STORAGE_PATH_ENV}={override}\n")
+    model = ScriptedModel([answer("First answer"), answer("Second answer")])
+    install_model_providers(monkeypatch, {"default": model})
+    run = partial(run_team, _team_config(), team="squad") if target == "team" else partial(run_agent, model="test")
+    storage = tmp_path / "provided" if explicit_storage else None
+    session_id = "headless:" + "a" * 32
+
+    for prompt, text in [("Original prompt", "First answer"), ("Next prompt", "Second answer")]:
+        result = await run(prompt=prompt, storage=storage, config_dir=tmp_path, session_id=session_id)
+        assert result.text == text
+        assert not list(temp_roots.iterdir())
+
+    assert ("Original prompt" in _sent(model.requests[-1], "user")) == explicit_storage
+    assert ("First answer" in _sent(model.requests[-1], "assistant")) == explicit_storage
+    assert bool(list(override.rglob("*.db"))) == explicit_storage
 
 
 async def test_team_preflight_checks_all_members_and_their_delegatees(temp_roots: Path) -> None:
