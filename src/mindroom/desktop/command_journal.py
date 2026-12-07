@@ -366,8 +366,10 @@ class DesktopCommandJournal:
         command_fingerprint: str,
         response: DesktopResponse,
         controller_key: str | None = None,
+        *,
+        delivered: bool = False,
     ) -> None:
-        """Commit the immutable outcome and pending response together."""
+        """Commit the immutable outcome and its pending or retired receipt together."""
         if response.request_id != command.request_id or response.session_id != command.session_id:
             msg = "Desktop response does not identify its command."
             raise DesktopCommandJournalError(msg)
@@ -386,19 +388,19 @@ class DesktopCommandJournal:
             ):
                 msg = "Desktop command already has a different outcome."
                 raise DesktopCommandJournalError(msg)
-            delivery_id = self._queue_response(response, key)
+            delivery_id = self._queue_response(response, key, delivered=delivered)
             self._database.execute(
                 "UPDATE commands SET state='completed',delivery_id=? WHERE controller_key=? AND request_id=?",
                 (delivery_id, key, command.request_id),
             )
 
-    def _queue_response(self, response: DesktopResponse, controller_key: str) -> str:
+    def _queue_response(self, response: DesktopResponse, controller_key: str, *, delivered: bool = False) -> str:
         encoded = _encode(response.to_content())
         delivery_id = _delivery_id(controller_key, encoded)
         self._database.execute(
-            "INSERT INTO responses(delivery_id,controller_key,response) VALUES(?,?,?) "
-            "ON CONFLICT(delivery_id) DO UPDATE SET delivered=0",
-            (delivery_id, controller_key, encoded),
+            "INSERT INTO responses(delivery_id,controller_key,response,delivered) VALUES(?,?,?,?) "
+            "ON CONFLICT(delivery_id) DO UPDATE SET delivered=excluded.delivered",
+            (delivery_id, controller_key, encoded, delivered),
         )
         return delivery_id
 
@@ -436,10 +438,31 @@ class DesktopCommandJournal:
         return [(row[0], row[1], DesktopResponse.from_content(json.loads(row[2]))) for row in rows]
 
     def mark_delivered(self, delivery_id: str) -> None:
-        """Record successful transport while retaining the action receipt."""
+        """Finish delivery or retire the outbox row while retaining the action receipt."""
         with self._database:
             self._database.execute("UPDATE responses SET delivered=1 WHERE delivery_id=?", (delivery_id,))
             self._prune_delivered_responses()
+
+    def response_is_pending(self, delivery_id: str) -> bool:
+        """Check that a response in a delivery snapshot has not been retired."""
+        return (
+            self._database.execute(
+                "SELECT 1 FROM responses WHERE delivery_id=? AND delivered=0",
+                (delivery_id,),
+            ).fetchone()
+            is not None
+        )
+
+    def retire_controller_responses(self, controller_key: str) -> bool:
+        """Release outbox capacity for a removed controller without erasing replay receipts."""
+        with self._database:
+            retired = self._database.execute(
+                "UPDATE responses SET delivered=1 WHERE controller_key=? AND delivered=0",
+                (controller_key,),
+            ).rowcount
+            if retired:
+                self._prune_delivered_responses()
+        return bool(retired)
 
     def _prune_delivered_responses(self) -> None:
         self._database.execute(
@@ -504,9 +527,7 @@ class DesktopCommandJournal:
                         msg = "Desktop legacy receipt has a different command identity."
                         raise DesktopCommandJournalError(msg)
                     continue
-                delivery_id = self._queue_response(response, key) if response is not None else None
-                if delivery_id is not None:
-                    self._database.execute("UPDATE responses SET delivered=1 WHERE delivery_id=?", (delivery_id,))
+                delivery_id = self._queue_response(response, key, delivered=True) if response is not None else None
                 self._database.execute(
                     "INSERT INTO commands(controller_key,request_id,fingerprint,state,delivery_id) VALUES(?,?,?,?,?)",
                     (key, request_id, fingerprint, "completed" if response is not None else "started", delivery_id),

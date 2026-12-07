@@ -7515,6 +7515,7 @@ visibility = [
     "mindroom.desktop.session",
     "mindroom.matrix.appservice",
     "mindroom.matrix._owned_session",
+    "mindroom.matrix.olm_to_device",
     "mindroom.matrix.provisioning",
     "mindroom.matrix.provisioning_env",
     "mindroom.matrix.typing",
@@ -7547,8 +7548,7 @@ visibility = [
 
 [[modules]]
 path = "mindroom.matrix.olm_to_device"
-depends_on = [
-]
+depends_on = ["mindroom.matrix.client_session"]
 
 [[modules]]
 path = "mindroom.matrix.device_identity"
@@ -11818,6 +11818,7 @@ visibility = [
     "mindroom.matrix._owned_session",
     "mindroom.matrix.typing",
     "mindroom.desktop.session",
+    "mindroom.matrix.olm_to_device",
     "mindroom.orchestration.runtime",
     "mindroom.matrix.user_masquerade",
 ]
@@ -11826,6 +11827,11 @@ visibility = [
 expose = ["single_attempt_transport"]
 from = ["mindroom.matrix.client_session"]
 visibility = ["mindroom.matrix.large_messages"]
+
+[[interfaces]]
+expose = ["MatrixToDeviceSendAbortedError"]
+from = ["mindroom.matrix.client_session"]
+visibility = ["mindroom.matrix.olm_to_device"]
 
 [[interfaces]]
 expose = ["OutboundProvenance", "PROVENANCE_CONTENT_KEYS", "TurnOutput", "UNRESTRICTED_OUTPUT", "stamped"]

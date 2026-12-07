@@ -10,17 +10,20 @@ from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, Mock, call
+from uuid import uuid4
 
 import nio
 import pytest
 from aiohttp import web
 from nio.crypto import OlmDevice
+from nio.durable import DurableSyncConfig, open_durable_sync
 from nio.store import SqliteMemoryStore
 
 from mindroom.matrix.client_session import MindRoomAsyncClient
 from mindroom.matrix.device_identity import PinnedMatrixDevice
 from mindroom.matrix.olm_to_device import (
     OlmToDeviceError,
+    OlmToDeviceSendAbortedError,
     ToDeviceAdmission,
     ToDeviceDroppedError,
     authenticated_sender_matches,
@@ -29,7 +32,8 @@ from mindroom.matrix.olm_to_device import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Callable
+    from pathlib import Path
 
 SENDER = "@cloud:example.org"
 RECIPIENT = "@desktop:example.org"
@@ -113,6 +117,8 @@ async def olm_transport(
     *,
     sender: str = SENDER,
     recipient: str = RECIPIENT,
+    durable_path: Path | None = None,
+    on_request: Callable[[str], web.Response | None] | None = None,
 ) -> AsyncIterator[tuple[MindRoomAsyncClient, nio.AsyncClient, list[dict], dict]]:
     """Exercise public nio calls against actual signed keys and local HTTP."""
     requests: list[dict] = []
@@ -122,17 +128,20 @@ async def olm_transport(
     peer.restore_login(recipient, "DESKTOP", "test-token")
     assert peer.olm is not None
     peer_keys = peer.olm.share_keys()
+    one_time_keys = iter(peer_keys["one_time_keys"].items())
 
     async def handle(request: web.Request) -> web.Response:
         body = await request.json()
         requests.append({"path": request.path, "body": body})
+        if on_request is not None and (response := on_request(request.path)) is not None:
+            return response
         if request.path.endswith("/keys/query"):
             return web.json_response(
                 query_override or {"device_keys": {recipient: {"DESKTOP": peer_keys["device_keys"]}}},
             )
         if request.path.endswith("/keys/claim"):
-            first = next(iter(peer_keys["one_time_keys"].items()))
-            return web.json_response({"one_time_keys": {recipient: {"DESKTOP": dict([first])}}})
+            key = dict([next(one_time_keys)])
+            return web.json_response({"one_time_keys": {recipient: {"DESKTOP": key}}})
         assert "/sendToDevice/m.room.encrypted/" in request.path
         return web.json_response({})
 
@@ -144,15 +153,31 @@ async def olm_transport(
     await site.start()
     assert site._server is not None
     port = site._server.sockets[0].getsockname()[1]
-    client = MindRoomAsyncClient(f"http://127.0.0.1:{port}", sender, "CLOUD", config=config)
-    client.restore_login(sender, "CLOUD", "test-token")
+    homeserver = f"http://127.0.0.1:{port}"
+    source = None
+    if durable_path is None:
+        client = MindRoomAsyncClient(homeserver, sender, "CLOUD", config=config)
+        client.restore_login(sender, "CLOUD", "test-token")
+    else:
+        client = MindRoomAsyncClient(homeserver, sender, "CLOUD")
+        client.user_id, client.access_token = sender, "test-token"
+        source = open_durable_sync(
+            client,
+            consumer_id=uuid4(),
+            store_path=durable_path,
+            config=DurableSyncConfig(to_device_only=True),
+        )
     try:
         yield client, peer, requests, query_override
     finally:
-        for current in (client, peer):
-            await current.close()
-            assert current.store is not None
-            current.store.database.close()
+        if source is not None:
+            await source.close()
+        elif client.store is not None:
+            client.store.database.close()
+        await client.close()
+        await peer.close()
+        assert peer.store is not None
+        peer.store.database.close()
         await runner.cleanup()
 
 
@@ -196,6 +221,42 @@ async def test_public_transport_pin_mismatch_has_application_error() -> None:
             )
         assert len(requests) == 1
         assert requests[0]["path"].endswith("/keys/query")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("durable", [False, True], ids=["ordinary", "durable"])
+async def test_previous_http_attempt_does_not_authorize_replay(tmp_path: Path, durable: bool) -> None:
+    """A failed handoff may have sent ciphertext once, but cannot replay it after revocation."""
+    allowed = True
+
+    def reject_first_put(path: str) -> web.Response | None:
+        nonlocal allowed
+        if "/sendToDevice/" in path and allowed:
+            allowed = False
+            return web.json_response({"errcode": "M_UNKNOWN", "error": "test refusal"}, status=400)
+        return None
+
+    async with olm_transport(durable_path=tmp_path / "crypto" if durable else None, on_request=reject_first_put) as (
+        client,
+        peer,
+        requests,
+        _,
+    ):
+        assert peer.olm is not None
+        target = PinnedMatrixDevice(RECIPIENT, "DESKTOP", peer.olm.account.identity_keys["ed25519"])
+        send = partial(send_encrypted_to_device, client, target, event_type="io.mindroom.test")
+        with pytest.raises(OlmToDeviceError, match="delivery failed"):
+            await send(content={"first": True}, authorize=lambda: allowed)
+        retained = client._pending_encrypted_to_device
+        with pytest.raises(OlmToDeviceSendAbortedError):
+            await send(content={}, authorize=lambda: True)
+        assert sum("/sendToDevice/" in request["path"] for request in requests) == 1
+        if durable:
+            await send(content={}, authorize=lambda: True)
+            assert sum("/sendToDevice/" in request["path"] for request in requests) == 2
+        else:
+            assert retained is not None
+            assert client._pending_encrypted_to_device is retained
 
 
 @pytest.mark.asyncio

@@ -108,6 +108,33 @@ def test_pending_work_applies_backpressure_instead_of_eviction(tmp_path: Path) -
     journal.close()
 
 
+def test_retired_responses_release_outbox_and_session_capacity(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Retiring responses prunes orphans but leaves replay state until normal capacity eviction."""
+    monkeypatch.setattr("mindroom.desktop.command_journal._MAX_SESSIONS", 1)
+    journal = DesktopCommandJournal.load(tmp_path / "commands.sqlite3", max_entries=2)
+    orphan = replace(RESPONSE, request_id="orphan")
+    second = replace(COMMAND, request_id="next", session_id="new-session")
+    try:
+        journal.admit(COMMAND, FINGERPRINT, "removed")
+        journal.remember_response(COMMAND, FINGERPRINT, RESPONSE, "removed")
+        journal.queue_response(orphan, "removed")
+        with pytest.raises(DesktopCommandJournalError, match="session journal reached capacity"):
+            journal.admit(second, FINGERPRINT, "active")
+        assert journal.retire_controller_responses("removed")
+        assert not journal.retire_controller_responses("removed")
+        assert journal.pending_responses_with_controller() == []
+        assert journal._database.execute("SELECT COUNT(*) FROM responses").fetchone()[0] == 1
+        assert journal.get(COMMAND.request_id, "removed").response == RESPONSE
+        assert journal.sequence_error(COMMAND, "removed") is not None
+        journal.admit(second, FINGERPRINT, "active")
+        assert journal.sequence_error(COMMAND, "removed") is None
+    finally:
+        journal.close()
+
+
 def test_legacy_receipts_import_without_repeating_started_control(tmp_path: Path) -> None:
     """Upgrading must preserve unknown outcomes and sequence high-watermarks."""
     legacy = tmp_path / "command_journal.json"
