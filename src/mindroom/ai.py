@@ -1258,7 +1258,14 @@ async def _prepare_agent_run_context(
     owner = continuation.owner_run if ctx.delegation_depth == 0 else None
     owner_effects = resolve_owner_run(owner)
     reusable = ctx.reusable_build
-    proposal = ctx.goal_start_invocation if owner is None and continuation_count < TURN_CONTINUATION_LIMIT else None
+    can_continue = model_call_budget is None or (
+        model_call_budget.limit is None or model_call_budget.started + 1 < model_call_budget.limit
+    )
+    proposal = (
+        ctx.goal_start_invocation
+        if owner is None and continuation_count < TURN_CONTINUATION_LIMIT and can_continue
+        else None
+    )
     if reusable is not None and (proposal is not None) != is_goal_start(
         reusable.spec.model_functions.get("start_goal"),
     ):

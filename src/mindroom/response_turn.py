@@ -1246,7 +1246,11 @@ def completed_attempt_followup(
         goal_started=goal_started,
     )
     if decision.continuation is not None and budget is not None and budget.stop_if_exhausted(entity=ctx.entity_label):
-        return _CompletedAttemptFollowup()
+        return _CompletedAttemptFollowup(
+            limit_message="Goal mode was approved, but this turn reached its model-call limit."
+            if goal_started
+            else None,
+        )
     return _CompletedAttemptFollowup(continuation=decision.continuation, limit_message=decision.limit_message)
 
 
@@ -1276,7 +1280,7 @@ def _settle_completed_attempt(
         control_calls=resolution.control_calls,
         goal_started=resolution.goal_started,
     )
-    if run.model_call_budget is not None and run.model_call_budget.stops_response:
+    if run.model_call_budget is not None and run.model_call_budget.stops_response and followup.limit_message is None:
         return settled
     if resolution.is_empty:
         if followup.quiet_empty:

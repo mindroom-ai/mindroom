@@ -221,6 +221,7 @@ async def _publish_goal_proposal(
     card_publication: Callable[[AgentBot], asyncio.Queue[tuple[int, dict[str, object]]]],
     *,
     approved: bool = True,
+    before_decision: Callable[[], None] | None = None,
 ) -> tuple[AgentBot, ApprovalContinuation, ResponseTurnContext, asyncio.Queue[tuple[int, dict[str, object]]]]:
     bot, request, ctx = _approval_reply(runtime, model, mode, monkeypatch)
     target = runtime.target
@@ -246,6 +247,8 @@ async def _publish_goal_proposal(
     waiting = await bot.journal_principal().approvals.approval_continuation_for_source("$goal-source")
     assert waiting is not None
     assert waiting.generation == generation
+    if before_decision is not None:
+        before_decision()
     return bot, await _accept_published_call(bot, waiting, approved=approved), ctx, published
 
 
@@ -614,6 +617,52 @@ async def test_minimal_reply_fails_before_request_when_shell_is_removed(
     assert result.stop_reason == "error"
     assert "requires the agent's `run_shell_command` shell permission" in result.text
     assert not model.requests
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("limit", "offered"), [(1, False), (2, True)])
+async def test_goal_proposal_requires_budget_for_a_followup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    limit: int,
+    *,
+    offered: bool,
+) -> None:
+    """One model call must remain after the request that proposes a goal."""
+    runtime = _helper_runtime(tmp_path, tools=["calculator"], max_model_calls_per_turn=limit)
+    model = ScriptedModel([answer("Done.")])
+    _bot, _request, ctx = _approval_reply(runtime, model, "standard", monkeypatch)
+    with tool_runtime_context(runtime):
+        await ai.ai_response(ctx, runtime.runtime_paths, runtime.config)
+    [request] = model.requests
+    assert "calculate" in offered_tools(request)
+    assert ("start_goal" in offered_tools(request)) is offered
+
+
+@pytest.mark.asyncio
+async def test_goal_approval_reports_model_budget_lowered_while_waiting(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    card_publication: Callable[[AgentBot], asyncio.Queue[tuple[int, dict[str, object]]]],
+) -> None:
+    """A pending proposal can be accepted after a reload, even if no follow-up request is now allowed."""
+    runtime = _helper_runtime(tmp_path, tools=["calculator"], max_model_calls_per_turn=2)
+    model = ScriptedModel([calls(tool_call("start_goal", "goal", goal="Check the totals."))])
+
+    def lower_budget() -> None:
+        runtime.config.agents["helper"].max_model_calls_per_turn = 1
+
+    bot, ready, _ctx, _cards = await _publish_goal_proposal(
+        runtime,
+        model,
+        "standard",
+        monkeypatch,
+        card_publication,
+        before_decision=lower_budget,
+    )
+    result = await _resume_claimed(bot, ready, runtime)
+    assert result.final_visible_body == "Goal mode was approved, but this turn reached its model-call limit."
+    assert len(model.requests) == 1
 
 
 @pytest.mark.asyncio
