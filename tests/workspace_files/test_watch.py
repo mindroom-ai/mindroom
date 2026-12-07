@@ -284,9 +284,13 @@ async def test_a_file_rewritten_in_place_with_the_same_size_is_reported(tmp_path
     """An edit that keeps the file, its inode and its size still shows."""
     root = tmp_path / "workspace"
     root.mkdir()
-    (root / "notes.md").write_text("draft-1")
+    notes = root / "notes.md"
+    notes.write_text("draft-1")
+    # The initial write and rewrite can share a filesystem timestamp tick.
+    before_mtime = notes.stat().st_mtime_ns - 1_000_000_000
+    os.utime(notes, ns=(before_mtime, before_mtime))
     async with workspace_changes(root) as next_changes:
-        with (root / "notes.md").open("r+") as file:
+        with notes.open("r+") as file:
             file.write("draft-2")
 
         assert "notes.md" in await _until(next_changes, "notes.md")

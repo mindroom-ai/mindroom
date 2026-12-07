@@ -107,34 +107,42 @@ def test_self_hosted_runner_routing_checks_the_pull_request_repository(workflow_
     )
     guards = rf"{repo_guard} && {pr_guard}"
     hosted_runner = r"(?:ubuntu|macos|windows)-(?:latest|\d+(?:\.\d+)?(?:-arm)?)"
+    blacksmith_runner = r"blacksmith-[\w-]+"
     matrix_gate = r"(?:matrix\.[\w-]+ == '[\w.-]+' && )?"
     label_array = r"""fromJSON\('\[[\w.", -]+\]'\)"""
     labels = rf"(?:'[\w.-]+'|{label_array})"
 
     for job_name, job in _load_workflow(workflow_path.name)["jobs"].items():
+        if "uses" in job and "runs-on" not in job:
+            # Reusable workflow calls delegate runner selection to the called workflow.
+            continue
         runs_on = job.get("runs-on")
         job_key = (workflow_path.name, job_name)
         if job_key == ("pytest.yml", "test"):
-            pools = rf"\(matrix\.python-version == '3\.13' && {label_array} \|\| {label_array}\)"
+            pools = rf"\(matrix\.python-version == '3\.13' && '{blacksmith_runner}' \|\| '{blacksmith_runner}'\)"
             route = rf"{guards} && {pools} \|\| 'ubuntu-latest'"
         elif job_key == ("build-mindroom.yml", "build"):
-            route = rf"matrix\.platform_suffix == 'amd64' && {guards} && {label_array} \|\| matrix\.runner"
-            # Literal include entries must be the only source of matrix.runner.
+            route = rf"{guards} && matrix\.blacksmith_runner \|\| matrix\.runner"
+            # Literal include entries must be the only source of either runner value.
             matrix = job["strategy"]["matrix"]
             assert isinstance(matrix, dict), (job_name, matrix)
-            assert all(key == "include" or key.casefold() not in {"include", "runner"} for key in matrix), matrix
+            runner_patterns = {"runner": hosted_runner, "blacksmith_runner": blacksmith_runner}
+            reserved_keys = {"include", *runner_patterns}
+            assert all(key == "include" or key.casefold() not in reserved_keys for key in matrix), matrix
             include = matrix.get("include")
             assert isinstance(include, list), (job_name, matrix)
             assert include, (job_name, matrix)
             for entry in include:
-                assert [key for key in entry if key.casefold() == "runner"] == ["runner"], (job_name, entry)
-                runner = entry["runner"]
-                assert isinstance(runner, str), (job_name, entry)
-                assert re.fullmatch(hosted_runner, runner), (job_name, entry)
-        elif "self-hosted" in str(runs_on).lower():
-            route = rf"{matrix_gate}{guards} && {labels} \|\| '{hosted_runner}'"
-        else:
+                assert isinstance(entry, dict), (job_name, entry)
+                for field, pattern in runner_patterns.items():
+                    assert [key for key in entry if key.casefold() == field] == [field], (job_name, entry)
+                    runner = entry[field]
+                    assert isinstance(runner, str), (job_name, entry)
+                    assert re.fullmatch(pattern, runner), (job_name, entry)
+        elif isinstance(runs_on, str) and re.fullmatch(hosted_runner, runs_on):
             continue
+        else:
+            route = rf"{matrix_gate}{guards} && {labels} \|\| '{hosted_runner}'"
         assert isinstance(runs_on, str), (job_name, runs_on)
         assert re.fullmatch(rf"\$\{{\{{ {route} \}}\}}", " ".join(runs_on.split())), (job_name, runs_on)
 

@@ -56,21 +56,20 @@ jobs:
           - linux/amd64
           - linux/arm64
         include:
-          # GitHub-hosted fallback for AMD64 builds
           - platform: linux/amd64
             platform_suffix: amd64
             runner: ubuntu-latest
-          # ARM64 builds on native ARM runners (free for public repos)
+            blacksmith_runner: blacksmith-8vcpu-ubuntu-2404
           - platform: linux/arm64
             platform_suffix: arm64
             runner: ubuntu-24.04-arm
+            blacksmith_runner: blacksmith-8vcpu-ubuntu-2404-arm
 
     runs-on: >-
       ${{
-        matrix.platform_suffix == 'amd64'
-        && github.repository == 'mindroom-ai/mindroom'
+        github.repository == 'mindroom-ai/mindroom'
         && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-        && fromJSON('["self-hosted", "linux", "x64", "aws-8vcpu"]')
+        && matrix.blacksmith_runner
         || matrix.runner
       }}
 
@@ -84,7 +83,15 @@ jobs:
     - name: Pull Git LFS objects
       run: git lfs pull
 
+    - name: Set up Blacksmith Docker builder
+      if: runner.environment == 'self-hosted'
+      uses: useblacksmith/setup-docker-builder@9657a6e02ca6445e6d6ce5ffaf370f4828dea50d # v2.4.0
+      with:
+        cache-key: ${{ matrix.target.dockerfile }}-${{ matrix.platform_suffix }}
+        platforms: ${{ matrix.platform }}
+
     - name: Set up Docker Buildx
+      if: runner.environment != 'self-hosted'
       uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
       with:
         buildkitd-flags: --debug
@@ -123,7 +130,7 @@ jobs:
         echo "version=$version" >> $GITHUB_OUTPUT
 
     - name: Build and push image
-      uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5.4.0
+      uses: useblacksmith/build-push-action@9b0579bbec7a6cad2f171596c57e7ac1e7658850 # v2.3.0
       with:
         context: .
         file: ${{ matrix.target.dockerfile }}
@@ -135,9 +142,21 @@ jobs:
           ${{ env.REGISTRY }}/${{ env.OWNER }}/${{ matrix.target.image_name }}:${{ steps.vars.outputs.timestamp }}-${{ matrix.platform_suffix }}
         build-args: |
           VERSION=${{ steps.vars.outputs.version }}
-        cache-from: type=registry,ref=${{ env.REGISTRY }}/${{ env.OWNER }}/${{ matrix.target.image_name }}:buildcache-${{ matrix.platform_suffix }}
+        # Blacksmith persists the builder cache without registry transfers.
+        cache-from: >-
+          ${{
+            runner.environment != 'self-hosted'
+            && format('type=registry,ref={0}/{1}/{2}:buildcache-{3}', env.REGISTRY, env.OWNER, matrix.target.image_name, matrix.platform_suffix)
+            || ''
+          }}
         # Fork PRs get a read-only GITHUB_TOKEN and cannot write the ghcr build cache.
-        cache-to: ${{ (github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork) && format('type=registry,ref={0}/{1}/{2}:buildcache-{3},mode=max', env.REGISTRY, env.OWNER, matrix.target.image_name, matrix.platform_suffix) || '' }}
+        cache-to: >-
+          ${{
+            runner.environment != 'self-hosted'
+            && (github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork)
+            && format('type=registry,ref={0}/{1}/{2}:buildcache-{3},mode=max', env.REGISTRY, env.OWNER, matrix.target.image_name, matrix.platform_suffix)
+            || ''
+          }}
         provenance: false
         sbom: false
 
