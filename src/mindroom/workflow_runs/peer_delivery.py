@@ -67,7 +67,7 @@ type _Inbox = tuple[WorkflowRunStore, str, NodeRef, tuple[str, ...]]
 class _Delivery:
     inbox: _Inbox
     message: Message
-    entries: tuple[tuple[int, str], ...]  # Sequence IDs and their encoded payloads.
+    seqs: tuple[int, ...]
 
 
 @contextmanager
@@ -114,24 +114,8 @@ def _minimal_peer_read_allowed(state: LoopState, live: Config) -> bool:
         return False
 
 
-def _live_peer_read_allowed(
-    state: LoopState,
-    live: Config,
-    *,
-    build: AgentBuild,
-    config: Config,
-    runtime_paths: RuntimePaths,
-) -> bool:
-    agent_name = build.spec.id
-    if not agent_rooms_preserved(config, live, agent_name):
-        return False
-    key = _PEER_READER
-    alias = toolkit_approval_alias(live, config_plugins(live, runtime_paths).tools, key.toolkit, key.function)
-    if tool_may_require_approval(live, key.function, alias, agent_name=agent_name):
-        return False
-    if build.surface.mode == "minimal" and not _minimal_peer_read_allowed(state, live):
-        return False
-    # The runtime-attached peer tool uses the managed caller's authority, not config tool availability.
+def _managed_peer_read_allowed(build: AgentBuild, runtime_paths: RuntimePaths) -> bool:
+    """Recheck requester access even when the running turn's configuration has not changed."""
     context = get_tool_runtime_context()
     if context is not None and build.tool_jobs is not None:
         tool = build.tool_jobs.tools.get(_PEER_READER.function)
@@ -141,6 +125,29 @@ def _live_peer_read_allowed(
             except JobAccessError:
                 return False
     return True
+
+
+def _peer_read_allowed(
+    state: LoopState,
+    live: Config | None,
+    *,
+    build: AgentBuild,
+    config: Config,
+    runtime_paths: RuntimePaths,
+) -> bool:
+    # The runtime-attached peer tool uses the managed caller's authority, not config tool availability.
+    if not _managed_peer_read_allowed(build, runtime_paths):
+        return False
+    if live is None or live is config:
+        return True
+    agent_name = build.spec.id
+    if not agent_rooms_preserved(config, live, agent_name):
+        return False
+    key = _PEER_READER
+    alias = toolkit_approval_alias(live, config_plugins(live, runtime_paths).tools, key.toolkit, key.function)
+    if tool_may_require_approval(live, key.function, alias, agent_name=agent_name):
+        return False
+    return build.surface.mode != "minimal" or _minimal_peer_read_allowed(state, live)
 
 
 async def _inbox(state: LoopState) -> _Inbox | None:
@@ -171,30 +178,27 @@ def _delivery(
     request: ModelRequest,
     limit: int | None,
     *,
-    staged: _Delivery | None = None,
     first_only: bool = False,
 ) -> _Delivery | None:
-    """Find the fitting prefix of the inbox without fetching or acknowledging the rest."""
-    # A retry reuses the prefix, unless the new request's envelope needs more room.
-    if staged is not None and not _fits(sizer, request, limit, staged.message):
-        staged = None
-    entries = list(staged.entries) if staged is not None else []
+    """Find the fitting prefix of the current inbox without fetching or acknowledging the rest."""
+    seqs: list[int] = []
+    entries: list[str] = []
     fitted = None
-    with peek_unread(*inbox, after_seq=entries[-1][0] if entries else 0) as unread:
+    with peek_unread(*inbox) as unread:
         for seq, payload in unread:
-            entries.append((seq, json.dumps(payload, ensure_ascii=False, separators=(",", ":"))))
+            entries.append(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
             message = Message(
                 role="user",
-                content=f"{_MAIL_HEADER}[{','.join(part for _, part in entries)}]",
+                content=f"{_MAIL_HEADER}[{','.join(entries)}]",
                 meta=MessageMeta(runtime_event="workflow_peer"),
             )
             if not _fits(sizer, request, limit, message):
-                entries.pop()
                 break
+            seqs.append(seq)
             fitted = message
             if first_only:
                 break
-    return _Delivery(inbox, fitted, tuple(entries)) if fitted is not None else staged
+    return _Delivery(inbox, fitted, tuple(seqs)) if fitted is not None else None
 
 
 async def _load_delivery(
@@ -203,26 +207,24 @@ async def _load_delivery(
     sizer: RequestSizer,
     config: Config,
     initial_limit: int | None,
-    may_read: Callable[[LoopState, Config], bool],
+    may_read: Callable[[LoopState, Config | None], bool],
     live_input_limit: Callable[[Config], int | None],
-    staged: _Delivery | None = None,
     first_only: bool = False,
 ) -> _Delivery | None:
     inbox = await _inbox(state)
     if inbox is None:
         return None
-    limit = initial_limit
-    if (live := live_runtime_config()) is not None and live is not config:
-        if not may_read(state, live):
-            return None
-        limit = live_input_limit(live)
+    live = live_runtime_config()
+    if not may_read(state, live):
+        return None
+    limit = initial_limit if live is None or live is config else live_input_limit(live)
     request = state.request()
-    return await asyncio.to_thread(_delivery, inbox, sizer, request, limit, staged=staged, first_only=first_only)
+    return await asyncio.to_thread(_delivery, inbox, sizer, request, limit, first_only=first_only)
 
 
 async def _acknowledge(state: LoopState, delivery: _Delivery) -> None:
     store, run_id, reader, _names = delivery.inbox
-    await asyncio.to_thread(ack_unread, store, run_id, reader, [seq for seq, _ in delivery.entries])
+    await asyncio.to_thread(ack_unread, store, run_id, reader, delivery.seqs)
     state.staged_message_ids.discard(delivery.message.id)
 
 
@@ -273,7 +275,7 @@ def peer_mail_hooks(
         sizer=request_sizer(build.spec.model, config, model_name),
         config=config,
         initial_limit=_input_limit(initial_inputs),
-        may_read=partial(_live_peer_read_allowed, build=build, config=config, runtime_paths=runtime_paths),
+        may_read=partial(_peer_read_allowed, build=build, config=config, runtime_paths=runtime_paths),
         live_input_limit=partial(
             _live_input_limit,
             agent_name=build.spec.id,
@@ -289,7 +291,8 @@ def peer_mail_hooks(
             message_id = staged.message.id
             state.messages[:] = [m for m in state.messages if m.id != message_id]
             state.staged_message_ids.discard(message_id)
-        staged = await load_delivery(state, staged=staged)
+        # An unacknowledged batch is still in the inbox unless it was withdrawn in the meantime.
+        staged = await load_delivery(state)
         if staged is not None:
             state.messages.append(staged.message)
             state.staged_message_ids.add(staged.message.id)
@@ -319,6 +322,12 @@ def peer_mail_hooks(
 def peer_continuation_answer(record: RunRecord, *, structured: bool) -> str:
     """Hand over only the final answer for a schema, not a draft and its revision concatenated."""
     if structured and (record.metadata or {}).get(_PEER_CONTINUED):
-        final = next((m for m in reversed(record.messages) if is_own_model_message(m)), None)
-        return final.get_content_string() if final is not None and not final.tool_calls else ""
+        return next(
+            (
+                text
+                for message in reversed(record.messages)
+                if is_own_model_message(message) and (text := message.get_content_string()).strip()
+            ),
+            "",
+        )
     return record.handover_content or ""

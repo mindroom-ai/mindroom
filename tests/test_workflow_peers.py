@@ -46,7 +46,7 @@ from mindroom.tool_jobs.execution import wait_mode
 from mindroom.tool_jobs.runtime import JobAccessError
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import tool_runtime_context
-from mindroom.tool_system.tool_function import ToolGate
+from mindroom.tool_system.tool_function import ToolGate, ToolOutcome
 from mindroom.turn_model import ModelScope, resolve_turn_model
 from mindroom.workflow_runs import agent_nodes, peers
 from mindroom.workflow_runs import engine as engine_module
@@ -80,6 +80,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.llm.provider import ModelRequest, StreamEvent
+    from mindroom.tool_jobs.runtime import JobGrant
 
 
 @pytest_asyncio.fixture
@@ -243,6 +244,38 @@ async def test_peer_delivery_rechecks_approval_after_reload(stack: WorkflowStack
     assert "read_peer_messages" in {tool.name for tool in model.requests[0].tools}
     assert len(model.requests) == (2 if first_stop == "tool" else 1)
     assert not _delivered_mail(model.requests[-1])
+    with peers.peek_unread(stack.store, stack.run_id, _ref(stack, "@0"), ("reviewer", "*")) as unread:
+        assert [mail["text"] for _, mail in unread] == [note]
+
+
+@pytest.mark.asyncio
+async def test_peer_delivery_rechecks_requester_access_without_reload(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The managed tool's live requester denial blocks delivery without a new config snapshot."""
+    coordinator = stack.coordinator
+    assert coordinator is not None
+    stack.jobs.authorize_execution = coordinator._authorize_execution
+    access: JobGrant = "allowed"
+
+    def requester_access(*_args: object) -> JobGrant:
+        return access
+
+    monkeypatch.setattr(coordinator, "_requester_access", requester_access)
+    note = "Review the appendix"
+
+    async def revoke_and_send() -> None:
+        nonlocal access
+        access = "denied"
+        await stack.result("@1", "send", {"to": "reviewer", "text": note})
+
+    model = stack.child_script([Await(revoke_and_send), *answer("")], answer("done"))
+    args = {"prompt": "Review the draft", "name": "reviewer"}
+    assert await stack.result("@0", "agent", args, {"name": "reviewer"}) == "done"
+    _, retry = model.requests
+    assert "read_peer_messages" in {tool.name for tool in retry.tools}
+    assert not _delivered_mail(retry)
     with peers.peek_unread(stack.store, stack.run_id, _ref(stack, "@0"), ("reviewer", "*")) as unread:
         assert [mail["text"] for _, mail in unread] == [note]
 
@@ -426,6 +459,36 @@ async def test_mail_during_final_text_continues_once_with_the_latest_structured_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("continued_text", [None, '{"color": "green"}'])
+async def test_mail_continuation_keeps_latest_text_when_a_tool_stops_the_structured_run(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    continued_text: str | None,
+) -> None:
+    """A terminal tool cannot erase JSON from this request or the preceding reply."""
+
+    async def get_shared_state(_self: WorkflowPeerTools) -> ToolOutcome:
+        return ToolOutcome(content="Stopped", stop_after_call=True)
+
+    monkeypatch.setattr(WorkflowPeerTools, "get_shared_state", get_shared_state)
+
+    async def send_mail() -> None:
+        await stack.result("@1", "send", {"to": "designer", "text": "Use green"})
+
+    model = stack.child_script(
+        [Await(send_mail), *answer('{"color": "blue"}')],
+        calls(tool_call("get_shared_state", "stop"), content=continued_text),
+        answer('{"color": "red"}'),  # An erroneous schema retry would replace valid JSON with this.
+    )
+    args = {"prompt": "Pick a color", "name": "designer", "schema": {"type": "object", "required": ["color"]}}
+    assert await stack.result("@0", "agent", args, {"name": "designer"}) == {
+        "color": "green" if continued_text else "blue",
+    }
+    _, continuation = model.requests
+    assert _delivered_mail(continuation) == ["Use green"]
+
+
+@pytest.mark.asyncio
 async def test_empty_provider_reply_retries_with_delivered_mail_and_persists_its_provenance(
     stack: WorkflowStack,
 ) -> None:
@@ -454,6 +517,36 @@ async def test_empty_provider_reply_retries_with_delivered_mail_and_persists_its
     assert [(u.kind, u.unredacted) for u in utterances(record) if "Use green" in u.unredacted] == []
     (mail,) = [u for u in utterances(record, agent_work=True) if "Use green" in u.unredacted]
     assert (mail.kind, mail.message.id) == ("runtime", deliveries[1][0].id)
+
+
+@pytest.mark.asyncio
+async def test_empty_provider_retry_does_not_resend_or_acknowledge_withdrawn_mail(stack: WorkflowStack) -> None:
+    """A sender rerun withdraws its unread mail before the receiver's empty-response retry."""
+    await stack.result("@0", "send", {"to": "designer", "text": "Use green"})
+    sender = _ref(stack, "@0")
+
+    async def rerun_sender() -> None:
+        # Replay just this node while the receiving child is still running.
+        epoch = stack.store.get_run(stack.run_id).epoch
+        assert stack.store.update_node(stack.run_id, sender.key, sender.generation, epoch, stale=True)
+        await stack.result("@0", "send", {"to": "designer", "text": "Use blue"})
+        assert _ref(stack, "@0").generation == sender.generation + 1
+
+    model = stack.child_script(
+        [Await(rerun_sender), TurnCompleted(message=Message(role="assistant"), stop_reason="output_limit")],
+        answer("Blue it is"),
+    )
+    args = {"prompt": "Pick a color", "name": "designer"}
+    assert await stack.result("@1", "agent", args, {"name": "designer"}) == "Blue it is"
+    first, retry = model.requests
+    assert _delivered_mail(first) == ["Use green"]
+    assert _delivered_mail(retry) == ["Use blue"]
+    with stack.store.read_connection() as conn:
+        rows = conn.execute(
+            "SELECT text, withdrawn, was_read FROM workflow_messages WHERE run_id = ? ORDER BY seq",
+            (stack.run_id,),
+        ).fetchall()
+    assert [tuple(row) for row in rows] == [("Use green", 1, 0), ("Use blue", 0, 1)]
 
 
 @pytest.mark.asyncio

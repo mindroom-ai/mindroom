@@ -119,14 +119,12 @@ def _unread_query(
     run_id: str,
     reader: NodeRef,
     names: Collection[str],
-    *,
-    after_seq: int = 0,
 ) -> sqlite3.Cursor:
     q = (
         "SELECT seq, sender_name, text, created_at FROM workflow_messages "
-        "WHERE run_id = ? AND withdrawn = 0 AND seq > MAX(?, COALESCE(("
+        "WHERE run_id = ? AND withdrawn = 0 AND seq > COALESCE(("
         "  SELECT seq FROM workflow_cursors WHERE run_id = ? AND reader_key = ? AND reader_generation = ?"
-        "), 0)) AND recipient_name IN (SELECT value FROM json_each(?)) "
+        "), 0) AND recipient_name IN (SELECT value FROM json_each(?)) "
         "AND sender_key NOT IN (SELECT value FROM json_each(?)) "
         "AND (recipient_name != '*' OR recipient_keys_json IS NULL "
         "  OR ? IN (SELECT value FROM json_each(recipient_keys_json))) "
@@ -136,7 +134,6 @@ def _unread_query(
         q,
         (
             run_id,
-            after_seq,
             run_id,
             reader.key,
             reader.generation,
@@ -153,13 +150,11 @@ def peek_unread(
     run_id: str,
     reader: NodeRef,
     names: Collection[str],
-    *,
-    after_seq: int = 0,
 ) -> Iterator[Iterator[tuple[int, dict[str, str]]]]:
     """Stream the inbox in sequence order without moving its cursor, stopping when the caller has enough."""
     with (
         store.read_connection() as conn,
-        closing(_unread_query(conn, run_id, reader, names, after_seq=after_seq)) as rows,
+        closing(_unread_query(conn, run_id, reader, names)) as rows,
     ):
         yield ((int(row["seq"]), _message_payload(row)) for row in rows)
 
