@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
-from contextlib import aclosing, asynccontextmanager
+from contextlib import aclosing, asynccontextmanager, contextmanager
 from dataclasses import replace
 from datetime import date
 from functools import partial
@@ -16,6 +16,7 @@ import pytest
 from pydantic import BaseModel, ConfigDict
 
 from mindroom import _headless_config, agents, headless, logging_config
+from mindroom.file_locks import advisory_file_lock
 from mindroom.headless import (
     HeadlessApprovalDecision,
     HeadlessApprovalRequest,
@@ -35,12 +36,15 @@ from mindroom.headless import (
 )
 from mindroom.hooks.decorators import hook
 from mindroom.llm.errors import ProviderError
-from mindroom.llm.provider import ModelIdentity, ReasoningDelta, TextDelta, UsageReported
+from mindroom.llm.provider import Capabilities, ModelIdentity, ReasoningDelta, TextDelta, UsageReported
 from mindroom.llm.request_context import apply_request_headers
 from mindroom.memory import file_backend
 from mindroom.memory import functions as memory_functions
 from mindroom.memory.entrypoint_snapshots import stable_entrypoint_preamble
 from mindroom.providers import registry
+from mindroom.providers.pipeline import prompt_hold
+from mindroom.providers.pipeline.prompt_hold import held_request, prompt_hold_stream
+from mindroom.providers.pipeline.wrapped import RequestProjection, WrappedProvider
 from mindroom.runtime_env_policy import SESSION_STORAGE_PATH_ENV
 from mindroom.teams import members
 from mindroom.tool_system.authoring import Toolkit
@@ -53,7 +57,7 @@ from tests.test_headless import _config, _sent
 from tests.test_tool_approval_aliases import _PLUGIN_TOOLS
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable
+    from collections.abc import AsyncIterator, Callable, Iterator
     from pathlib import Path
     from typing import Any
 
@@ -261,6 +265,57 @@ async def test_cancellation_drains_file_memory_write(
             await task
         if started.is_set():
             await asyncio.wait_for(finished.wait(), timeout=5)
+    assert not list(temp_roots.iterdir())
+
+
+@pytest.mark.parametrize("blocked_lock", [1, 2], ids=["commit", "refresh"])
+async def test_cancellation_drains_prompt_hold_write(
+    temp_roots: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    blocked_lock: int,
+) -> None:
+    """Both prompt-hold writes must finish before headless teardown removes their parent directory."""
+    loop = asyncio.get_running_loop()
+    started, finished = asyncio.Event(), asyncio.Event()
+    release = threading.Event()
+    lock_calls = 0
+
+    @contextmanager
+    def held_lock(path: Path) -> Iterator[None]:
+        nonlocal lock_calls
+        lock_calls += 1
+        block = lock_calls == blocked_lock
+        try:
+            if block:
+                loop.call_soon_threadsafe(started.set)
+                assert release.wait(5)
+            with advisory_file_lock(path):
+                yield
+        finally:
+            if block:
+                loop.call_soon_threadsafe(finished.set)
+
+    monkeypatch.setattr(prompt_hold, "advisory_file_lock", held_lock)
+    model = ScriptedModel([answer("Done")], capabilities=Capabilities(system_updates=lambda _: True))
+    provider = WrappedProvider(model, prompt_hold_stream, RequestProjection(held_request))
+    install_model_providers(monkeypatch, {"default": provider})
+
+    task = asyncio.create_task(run_agent("Go", model="test", instructions="Help the user."))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        (root,) = temp_roots.iterdir()
+        task.cancel()
+        done, _ = await asyncio.wait({task}, timeout=0.2)
+        assert not done
+        assert root.is_dir()
+    finally:
+        release.set()
+        if not started.is_set():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        if started.is_set():
+            await asyncio.wait_for(finished.wait(), timeout=5)
+    assert task.cancelled()
     assert not list(temp_roots.iterdir())
 
 
