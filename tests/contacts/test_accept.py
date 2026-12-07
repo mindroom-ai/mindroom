@@ -839,7 +839,7 @@ async def test_a_contact_room_is_never_kept_as_an_invited_room(
     await lifecycle.join_configured_rooms()
 
     assert lifecycle.invited_room_ids() == {ADHOC_ROOM}
-    lifecycle.deps.change_membership.assert_awaited_once_with(ADHOC_ROOM, "join", on_http_error=ANY)
+    lifecycle.deps.change_membership.assert_awaited_once_with(ADHOC_ROOM, "join", on_http_error=ANY, is_authorized=None)
 
 
 @pytest.mark.asyncio

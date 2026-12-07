@@ -1050,6 +1050,7 @@ async def test_startup_joins_configured_and_retained_before_invited_only_rooms(t
         target_membership: str,
         *,
         on_http_error: Callable[[HttpError], None] | None = None,
+        **_kwargs: object,
     ) -> bool:
         assert target_membership == "join"
         if room_id == restricted and prerequisite not in joined_rooms:
@@ -1101,6 +1102,7 @@ async def test_startup_keeps_denied_invited_rooms_when_other_memberships_are_uns
         target_membership: str,
         *,
         on_http_error: Callable[[HttpError], None] | None = None,
+        **_kwargs: object,
     ) -> bool:
         assert target_membership == "join"
         if room_id == other and prune_blocker == "invited-room-joined":
@@ -1157,6 +1159,7 @@ async def test_startup_continues_when_forgetting_an_unreachable_invited_room_fai
         target_membership: str,
         *,
         on_http_error: Callable[[HttpError], None] | None = None,
+        **_kwargs: object,
     ) -> bool:
         assert target_membership == "join"
         assert on_http_error is not None

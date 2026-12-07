@@ -29,7 +29,7 @@ from tests.conftest import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Callable, Iterable
     from pathlib import Path
 
 PARENT = "!parent:localhost"
@@ -238,6 +238,44 @@ async def test_a_bot_that_accepts_no_invitations_follows_nothing(tmp_path: Path)
 
     assert bot.memberships == []
     bot.client.room_get_state.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("join_issued", [False, True], ids=["before-handoff", "in-flight"])
+async def test_a_listed_room_join_does_not_survive_disabling_invites(tmp_path: Path, *, join_issued: bool) -> None:
+    """A queued join is refused; an already-issued join is undone without saving the room."""
+    bot = _Bot(tmp_path, {PARENT: [_create(), _child(ROOM)], ROOM: [_create(), _parent(PARENT)]})
+    config = bot.runtime.config
+    disabled = config.model_copy(deep=True)
+    disabled.agents["helper"].accept_invites = False
+
+    async def change_membership(
+        room_id: str,
+        target: str,
+        *,
+        is_authorized: Callable[[], bool] | None = None,
+        **_kwargs: object,
+    ) -> bool:
+        if target == "join":
+            assert bot.lifecycle.decrypt_notice_is_fenced(room_id)
+            if not join_issued:
+                bot.runtime.config = disabled
+            if is_authorized is not None and not is_authorized():
+                return False
+        result = await bot._change_membership(room_id, target)
+        bot.runtime.config = disabled
+        return result
+
+    bot.lifecycle.deps = replace(bot.lifecycle.deps, change_membership=change_membership)
+    await bot.on_space_child(ROOM)
+
+    assert bot.memberships == ([(ROOM, "join"), (ROOM, "leave")] if join_issued else [])
+    assert ROOM not in bot.client.rooms
+    bot.on_room_joined.assert_not_awaited()
+    if not join_issued:
+        assert not bot.lifecycle.decrypt_notice_is_fenced(ROOM)
+    bot.runtime.config = config  # Re-enable invites so that a stale record would be visible again.
+    assert not bot.lifecycle.invited_room_ids()
 
 
 @pytest.mark.asyncio

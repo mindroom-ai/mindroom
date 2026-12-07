@@ -1295,6 +1295,51 @@ async def test_prepared_team_call_room_reload(
             await authorize
 
 
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize("recipient", ["helper", "crew"], ids=["agent", "team"])
+@pytest.mark.parametrize(
+    ("was_enabled", "configured", "permitted"),
+    [(True, False, False), (True, True, True), (False, False, True)],
+    ids=["disable-invite-only", "disable-configured", "enable-invite-only"],
+)
+async def test_prepared_call_invite_policy_reload(
+    tmp_path: Path,
+    *,
+    recipient: str,
+    was_enabled: bool,
+    configured: bool,
+    permitted: bool,
+) -> None:
+    """Disabling invites ends prepared authority only in a room the turn's entity does not configure."""
+
+    def action() -> str:
+        return "executed"
+
+    catalog = await _catalog(tmp_path, [_function(action)])
+    runtime = catalog.runtime_context
+    assert runtime is not None
+    config = Config(
+        agents={"helper": AgentConfig(display_name="Helper")},
+        teams={"crew": TeamConfig(display_name="Crew", role="Help", agents=["helper"])},
+    )
+    owner = config.teams[recipient] if recipient == "crew" else config.agents[recipient]
+    owner.accept_invites = was_enabled
+    owner.rooms = [runtime.room_id] if configured else []
+    current = with_responder_access(config, recipient, users=[runtime.requester_id])
+    catalog.authority = replace(runtime, config=config, config_provider=lambda: current, transport_agent_name=recipient)
+    catalog.allow_team_member = recipient == "crew"
+    binding = await catalog.bind(ToolKey("actions", "action"))
+    target = catalog.worker_target()
+    await approval_tools.authorize_prepared_tool_call(binding, expected_worker_target=target)
+
+    current = config.model_copy(deep=True)
+    owner = current.teams[recipient] if recipient == "crew" else current.agents[recipient]
+    owner.accept_invites = not was_enabled
+    with nullcontext() if permitted else pytest.raises(PermissionError, match="no longer permits"):
+        await approval_tools.authorize_prepared_tool_call(binding, expected_worker_target=target)
+
+
 def _remove_helper(config: Config) -> None:
     del config.agents["helper"]
 

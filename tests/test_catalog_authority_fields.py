@@ -314,6 +314,7 @@ def test_non_catalog_field_exclusions_match_model_schemas_and_fail_closed() -> N
 @pytest.mark.parametrize("edit_name", _NON_CATALOG_EDITS)
 def test_non_catalog_config_edits_preserve_catalog_authority(tmp_path: Path, edit_name: str) -> None:
     runtime = _runtime_context(test_runtime_paths(tmp_path))
+    runtime.config.agents["helper"].rooms = [runtime.room_id]  # Disabling invites preserves configured turns only.
     current = runtime.config.model_copy(deep=True)
     _NON_CATALOG_EDITS[edit_name](current)
     assert current.model_dump() != runtime.config.model_dump()
