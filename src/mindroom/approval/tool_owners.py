@@ -405,6 +405,17 @@ def check_prepared_catalog_authority(catalog: PreparedAgentToolCatalog, *, key: 
         current = context.current_config
     if current is context.config:
         return current
+    if isinstance(context, DetachedToolRuntime):
+        pinned = context.authority.plugins
+        old_tools = (pinned or config_plugins(context.config, context.runtime_paths)).tools
+        current_tools = (
+            pinned.for_config(current, context.runtime_paths)
+            if pinned is not None
+            else config_plugins(current, context.runtime_paths)
+        ).tools
+    else:
+        old_tools = context.plugins.tools
+        current_tools = config_plugins(current, context.runtime_paths).tools
     old_agent, current_agent = context.config.agents.get(actor), current.agents.get(actor)
     if (
         old_agent is None
@@ -413,8 +424,8 @@ def check_prepared_catalog_authority(catalog: PreparedAgentToolCatalog, *, key: 
             not isinstance(context, DetachedToolRuntime)
             and not _active_room_not_removed(old_agent.rooms, current_agent.rooms, context)
         )
-        or _call_approval_authority(current, config_plugins(current, context.runtime_paths).tools, key, catalog)
-        != _call_approval_authority(context.config, context.plugins.tools, key, catalog)
+        or _call_approval_authority(current, current_tools, key, catalog)
+        != _call_approval_authority(context.config, old_tools, key, catalog)
         or _catalog_authority(current, actor) != _catalog_authority(context.config, actor)
     ):
         raise PermissionError(msg)

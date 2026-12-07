@@ -201,7 +201,8 @@ def test_detached_catalog_keeps_its_session_placement(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
-async def test_detached_authorizer_rechecks_prepared_catalog_on_reload(tmp_path: Path) -> None:
+@pytest.mark.parametrize("pin_plugins", [False, True], ids=["unpinned-plugins", "pinned-plugins"])
+async def test_detached_authorizer_rechecks_prepared_catalog_on_reload(tmp_path: Path, *, pin_plugins: bool) -> None:
     """Roomless calls survive unrelated edits, but not changes to their tool or requester authority."""
     requester = "@alice:test"
     config = with_responder_access(
@@ -220,7 +221,7 @@ async def test_detached_authorizer_rechecks_prepared_catalog_on_reload(tmp_path:
         AgentReplyMembershipIndex(),
         lambda: current,
         None,
-        plugins=config_plugins(config, paths),
+        plugins=config_plugins(config, paths) if pin_plugins else None,
     )
     catalog = agent_tool_calls.PreparedAgentToolCatalog(
         run=RunContext(run_id="run", user_id=requester, session=session),
