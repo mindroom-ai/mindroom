@@ -1,7 +1,7 @@
 """Test configuration and fixtures for MindRoom tests.
 
-Keep runtime imports out of this module's initialization. Autouse fixtures inspect already loaded modules (or
-known lazy callers), and teardown checks again for state owners that the test first loaded after setup.
+Keep runtime imports out of this module's initialization. Preventative defaults follow imports during the test;
+state-reset fixtures check again at teardown for owners that were first loaded after setup.
 """
 
 import asyncio
@@ -27,10 +27,11 @@ from collections.abc import (
 )
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, NoReturn
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import httpcore
 import httpcore2
@@ -43,12 +44,17 @@ from structlog.testing import ReturnLoggerFactory
 from structlog.typing import BindableLogger, Context, Processor, WrappedLogger
 
 if TYPE_CHECKING:
+    from importlib.abc import Loader
+    from importlib.machinery import ModuleSpec
+    from types import ModuleType
+
     from _pytest.capture import CaptureResult
     from aioresponses import aioresponses
     from openai import AsyncOpenAI, OpenAI
     from rich.console import Console
     from xdist.workermanage import WorkerController
 
+    from mindroom.authorization import _ReplyAuthorizationDecision
     from mindroom.embeddings.openai_embedder import OpenAIEmbedder
     from mindroom.event_journal.store import EventJournalStore
     from mindroom.session_storage.store import ConversationStore
@@ -89,7 +95,77 @@ def _configure_uncached_structlog(
     )
 
 
-_configure_quiet_structlog()
+class _PostExecLoader:
+    def __init__(self, spec: "ModuleSpec", loader: "Loader") -> None:
+        self._spec = spec
+        self._loader = loader
+        self.callbacks: list[Callable[[ModuleType], None]] = []
+
+    def create_module(self, spec: "ModuleSpec") -> "ModuleType | None":
+        return self._loader.create_module(spec)
+
+    def exec_module(self, module: "ModuleType") -> None:
+        try:
+            self._loader.exec_module(module)
+        finally:
+            self._spec.loader = module.__loader__ = self._loader
+        for callback in self.callbacks:
+            callback(module)
+
+
+class _ImportWatch:
+    """Run exact-name callbacks after the original finder and loader finish a load or reload."""
+
+    def __init__(self) -> None:
+        self._callbacks: dict[str, list[Callable[[ModuleType], None]]] = {}
+        self._local = threading.local()
+
+    def when_loaded(self, subscriptions: ExitStack, fullname: str, callback: Callable[["ModuleType"], None]) -> None:
+        callbacks = self._callbacks.setdefault(fullname, [])
+        callbacks.append(callback)
+
+        @subscriptions.callback
+        def unsubscribe() -> None:
+            callbacks.remove(callback)
+            if not callbacks:
+                del self._callbacks[fullname]
+
+        if (module := sys.modules.get(fullname)) is not None:
+            callback(module)
+
+    def _notify(self, fullname: str, module: "ModuleType") -> None:
+        for callback in tuple(self._callbacks.get(fullname, ())):
+            callback(module)
+
+    def _in_progress_for_thread(self) -> set[str]:
+        if not hasattr(self._local, "names"):
+            self._local.names = set()
+        return self._local.names
+
+    def find_spec(
+        self,
+        fullname: str,
+        path: Iterable[str] | None = None,
+        target: "ModuleType | None" = None,
+    ) -> "ModuleSpec | None":
+        if fullname not in self._callbacks or fullname in (in_progress := self._in_progress_for_thread()):
+            return None
+        in_progress.add(fullname)
+        try:
+            for finder in list(sys.meta_path):
+                if finder is not self and (spec := finder.find_spec(fullname, path, target)) is not None:
+                    if (loader := spec.loader) is not None and hasattr(loader, "exec_module"):
+                        # Nested sessions share one wrapper, so the real loader is restored once before callbacks.
+                        if not isinstance(loader, _PostExecLoader):
+                            spec.loader = loader = _PostExecLoader(spec, loader)
+                        loader.callbacks.append(partial(self._notify, fullname))
+                    return spec
+        finally:
+            in_progress.remove(fullname)
+        return None
+
+
+_IMPORT_WATCH = pytest.StashKey[_ImportWatch]()
 
 
 @pytest.hookimpl(optionalhook=True)
@@ -462,53 +538,6 @@ def _pin_matrix_homeserver(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("MINDROOM_STORAGE_PATH", raising=False)
 
 
-@pytest.fixture(autouse=True)
-def _homeserver_without_live_frames(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
-    """Keep streams and sub-agent frames from asking a homeserver whether it relays live frames.
-
-    A test that needs frames opts in.
-    """
-
-    async def no_live_frames(_homeserver_url: str) -> bool:
-        return False
-
-    for name in ("mindroom.streaming", "mindroom.live_frames.subagents"):
-        if (module := sys.modules.get(name)) is not None:
-            monkeypatch.setattr(module, "homeserver_relays_live_frames", no_live_frames)
-    # The refused check above turns sub-agent frames off for a minute; each test starts with them on.
-    if (subagents := sys.modules.get("mindroom.live_frames.subagents")) is not None:
-        subagents._RELAY_OFF_UNTIL.clear()
-    yield
-    if (subagents := sys.modules.get("mindroom.live_frames.subagents")) is not None:
-        subagents._RELAY_OFF_UNTIL.clear()
-
-
-@pytest.fixture(autouse=True)
-def _shell_runs_without_worker(request: pytest.FixtureRequest) -> Generator[None]:
-    """Let shells in the test process run commands, and minimal mode use them, as `allow_shell_without_worker` does.
-
-    A test of the refusal requests `real_shell_refusal`.
-    """
-    shell = sys.modules.get("mindroom.tools.shell")
-    if shell is None or "real_shell_refusal" in request.fixturenames:
-        yield
-        return
-
-    def allow_shell(*_args: object, **_kwargs: object) -> bool:
-        return False
-
-    with pytest.MonkeyPatch.context() as patcher:
-        patcher.setattr(shell, "shell_refuses_commands", allow_shell)
-        if (shell_access := sys.modules.get("mindroom.agent_cli.shell_access")) is not None:
-            patcher.setattr(shell_access, "shell_refuses_commands", allow_shell)
-        yield
-    # shell_access can bind the fake with a `from ... import` while the patch is active.
-    if (
-        shell_access := sys.modules.get("mindroom.agent_cli.shell_access")
-    ) is not None and shell_access.shell_refuses_commands is allow_shell:
-        shell_access.shell_refuses_commands = shell.shell_refuses_commands
-
-
 @pytest.fixture
 def real_shell_refusal() -> None:
     """Keep the real shell refusal check, including for modules first imported during the test."""
@@ -535,37 +564,6 @@ def _reset_livekit_service_discovery(monkeypatch: pytest.MonkeyPatch) -> Generat
     """Keep a LiveKit service URL one test discovered from answering a later test's discovery."""
     with _isolate_loaded_module_state(monkeypatch, "mindroom.matrix_rtc.focus", "_discovered_service_urls", dict):
         yield
-
-
-_WORKER_PORTS_ISOLATED = False
-
-
-@pytest.fixture(autouse=True)
-def _isolate_worker_service_ports() -> None:
-    """Give xdist workers disjoint service ports in their shared network namespace."""
-    global _WORKER_PORTS_ISOLATED
-    if _WORKER_PORTS_ISOLATED or (module := sys.modules.get("mindroom.api.worker_services")) is None:
-        return
-    worker = re.fullmatch(r"gw(\d+)", os.environ.get("PYTEST_XDIST_WORKER", ""))
-    worker_count = os.environ.get("PYTEST_XDIST_WORKER_COUNT")
-    if worker is not None and worker_count is not None:
-        full = module._SERVICE_PORTS
-        # Stride so each worker also gets ports below 13000 for the narrowed-range test.
-        # Tests that monkeypatch this range restore the worker's stride, not the full range.
-        module._SERVICE_PORTS = range(full.start + int(worker[1]), full.stop, int(worker_count))
-    _WORKER_PORTS_ISOLATED = True
-
-
-_O200K_LOADED = False
-
-
-@pytest.fixture(autouse=True)
-def _loaded_o200k() -> None:
-    """Load the token encoder once, so no test's estimates depend on how far its background load has come."""
-    global _O200K_LOADED
-    if not _O200K_LOADED and (module := sys.modules.get("mindroom.token_counting.families")) is not None:
-        module.load_o200k()
-        _O200K_LOADED = True
 
 
 @pytest.fixture(autouse=True)
@@ -671,19 +669,8 @@ def _refuse_model_connection(request: httpx2.Request) -> NoReturn:
     raise httpx2.ConnectError(message, request=request)
 
 
-@pytest.fixture(autouse=True)
-def _never_download_stock_avatars(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep bot startup and room creation from fetching stock avatars over the network.
-
-    Tests behave like an offline machine, which leaves entities without a stock avatar.
-    `tests/test_managed_avatars.py` installs its own downloader to cover the real behavior.
-    """
-
-    async def offline(url: str) -> bytes:
-        _refuse_connection(httpx.Request("GET", url))
-
-    if (avatars := sys.modules.get("mindroom.managed_avatars")) is not None:
-        monkeypatch.setattr(avatars, "_download_stock_avatar", offline)
+async def _offline_stock_avatar(url: str) -> bytes:
+    _refuse_connection(httpx.Request("GET", url))
 
 
 @pytest.fixture
@@ -733,37 +720,15 @@ def real_embedder_clients() -> None:
     """Keep the OpenAI embedder SDK clients on their real transport, for tests that serve embeddings locally."""
 
 
-@pytest.fixture(autouse=True)
-def _offline_openai_embedders(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep OpenAI-compatible embedders from sending real embedding requests.
-
-    The default config pairs mem0 memory with the OpenAI embedder, so any test that searches memory
-    or probes embedder health builds one. Its requests would go to `OPENAI_BASE_URL` or
-    api.openai.com with the keyless placeholder key. Here an embedder without an injected SDK client
-    builds its clients the production way, then moves them onto a transport that fails every request
-    the way an unreachable endpoint does. Those failures never reach httpcore, so the network guard
-    does not report them: a test that uses such an embedder sees a down endpoint, as it would in
-    production. Tests that need vectors inject a client or their own embedder.
-    """
-    if "real_embedder_clients" in request.fixturenames:
-        return
-    if not any(
-        name in sys.modules
-        for name in (
-            "mindroom.embeddings.openai_embedder",
-            "mindroom.embeddings.factory",
-            "mindroom.embeddings.embedder_health",
-        )
-    ):
-        return
-    from mindroom.embeddings.openai_embedder import OpenAIEmbedder  # noqa: PLC0415
-
+def _patch_offline_openai_embedders(module: "ModuleType", monkeypatch: pytest.MonkeyPatch) -> None:
+    """Build the real SDK clients on a transport that refuses requests without making a dial."""
+    embedder_class = module.OpenAIEmbedder
     global _PRODUCTION_EMBEDDER_CLIENT, _PRODUCTION_EMBEDDER_ACLIENT
     if _PRODUCTION_EMBEDDER_CLIENT is None:
-        _PRODUCTION_EMBEDDER_CLIENT = OpenAIEmbedder._sdk_client
-        _PRODUCTION_EMBEDDER_ACLIENT = OpenAIEmbedder._async_sdk_client
-    monkeypatch.setattr(OpenAIEmbedder, "_sdk_client", _offline_sync_client)
-    monkeypatch.setattr(OpenAIEmbedder, "_async_sdk_client", _offline_async_client)
+        _PRODUCTION_EMBEDDER_CLIENT = embedder_class._sdk_client
+        _PRODUCTION_EMBEDDER_ACLIENT = embedder_class._async_sdk_client
+    monkeypatch.setattr(embedder_class, "_sdk_client", _offline_sync_client)
+    monkeypatch.setattr(embedder_class, "_async_sdk_client", _offline_async_client)
 
 
 _OLLAMA_DEFAULT_PORT = 11434  # Kept in sync with OLLAMA_HOST_DEFAULT by test_conftest_imports.py.
@@ -937,8 +902,60 @@ def pytest_ignore_collect(collection_path: Path, config: pytest.Config) -> bool 
     return True if ci_shard_of_test_file(relative_path, shard[1]) != shard[0] else None
 
 
+def _configure_import_watch(config: pytest.Config) -> None:
+    watch = _ImportWatch()
+    config.stash[_IMPORT_WATCH] = watch
+    sys.meta_path.insert(0, watch)
+    patcher = pytest.MonkeyPatch()
+    subscriptions = ExitStack()
+    when_loaded = partial(watch.when_loaded, subscriptions)
+    link_root: Path | None = None
+
+    def cleanup() -> None:
+        sys.meta_path.remove(watch)
+        del config.stash[_IMPORT_WATCH]
+        subscriptions.close()
+        patcher.undo()
+        if link_root is not None:
+            shutil.rmtree(link_root, ignore_errors=True)
+
+    def isolate_links(module: "ModuleType") -> None:
+        nonlocal link_root
+        if link_root is None:
+            link_root = Path(tempfile.mkdtemp(prefix="mr-links-", dir="/tmp"))
+        patcher.setattr(module, "_TMPDIR_LINK_ROOT", link_root)
+
+    config.add_cleanup(cleanup)
+    worker = re.fullmatch(r"gw(\d+)", os.environ.get("PYTEST_XDIST_WORKER", ""))
+    worker_count = os.environ.get("PYTEST_XDIST_WORKER_COUNT")
+    if worker is not None and worker_count is not None:
+        when_loaded("mindroom.api.worker_services", _stride_worker_ports(patcher, int(worker[1]), int(worker_count)))
+    when_loaded("mindroom.api.sandbox_exec", isolate_links)
+    # Idempotent once loaded; reload resets the module's encoder cache.
+    when_loaded("mindroom.token_counting.families", lambda module: module.load_o200k())
+
+
+def _stride_worker_ports(
+    patcher: pytest.MonkeyPatch,
+    offset: int,
+    stride: int,
+) -> Callable[["ModuleType"], None]:
+    full: range | None = None
+
+    def isolate(module: "ModuleType") -> None:
+        nonlocal full
+        if full is None:
+            full = module._SERVICE_PORTS
+        # An outer session may already have isolated these ports. Otherwise stride rather than partitioning
+        # into blocks, so every worker gets ports below 13000 for the narrowed-range test.
+        if full.step == 1:
+            patcher.setattr(module, "_SERVICE_PORTS", range(full.start + offset, full.stop, stride))
+
+    return isolate
+
+
 def pytest_configure(config: pytest.Config) -> None:
-    """Keep Google client libraries and Git from acting as the developer.
+    """Set session defaults before collection imports application code.
 
     With no credentials named, google-auth reads gcloud's application default credentials file and asks the GCE
     metadata server, and it refreshes tokens through ``requests``, which the network guard does not cover. An
@@ -956,6 +973,109 @@ def pytest_configure(config: pytest.Config) -> None:
     hide_developer_google_credentials(os.environ, gcloud_config)
     os.environ["GIT_CONFIG_GLOBAL"] = os.devnull
     os.environ["GIT_CONFIG_NOSYSTEM"] = "1"
+    log_config = structlog.get_config()
+    config.add_cleanup(
+        partial(_STRUCTLOG_CONFIGURE, **log_config) if structlog.is_configured() else structlog.reset_defaults,
+    )
+    _configure_quiet_structlog()
+    _configure_import_watch(config)
+
+
+@pytest.hookimpl(tryfirst=True, hookwrapper=True)
+def pytest_runtest_protocol(item: pytest.Item) -> Iterator[None]:
+    """Apply preventative defaults before fixture setup and undo them after the test's own patches."""
+    watch = item.config.stash[_IMPORT_WATCH]
+    fixturenames = set(getattr(item, "fixturenames", ()))
+    parent_name = item.parent.name if item.parent is not None else ""
+    with pytest.MonkeyPatch.context() as patcher:
+        try:
+            with ExitStack() as subscriptions:
+                _watch_test_defaults(watch, subscriptions, patcher, fixturenames, parent_name)
+                yield
+        finally:
+            if (subagents := sys.modules.get("mindroom.live_frames.subagents")) is not None:
+                subagents._RELAY_OFF_UNTIL.clear()
+            if (connectivity := sys.modules.get("mindroom.providers.pipeline.connectivity")) is not None:
+                connectivity._homeserver_probes.clear()
+
+
+def _watch_test_defaults(
+    watch: _ImportWatch,
+    subscriptions: ExitStack,
+    patcher: pytest.MonkeyPatch,
+    fixturenames: set[str],
+    parent_name: str,
+) -> None:
+    patch_when_loaded = partial(watch.when_loaded, subscriptions)
+
+    async def no_live_frames(_homeserver_url: str) -> bool:
+        return False
+
+    def patch_subagent_frames(module: "ModuleType") -> None:
+        module._RELAY_OFF_UNTIL.clear()
+        patcher.setattr(module, "homeserver_relays_live_frames", no_live_frames)
+
+    def allow_shell(*_args: object, **_kwargs: object) -> bool:
+        return False
+
+    async def always_online(_url: str, _verify: object, _timeout_seconds: float) -> bool:
+        return True
+
+    def patch_connectivity(module: "ModuleType") -> None:
+        module._homeserver_probes.clear()
+        if "real_connectivity_probe" not in fixturenames:
+            patcher.setattr(module, "_http_probe_homeserver", always_online)
+
+    patch_when_loaded(
+        "mindroom.streaming",
+        lambda module: patcher.setattr(module, "homeserver_relays_live_frames", no_live_frames),
+    )
+    patch_when_loaded("mindroom.live_frames.subagents", patch_subagent_frames)
+    patch_when_loaded(
+        "mindroom.managed_avatars",
+        lambda module: patcher.setattr(module, "_download_stock_avatar", _offline_stock_avatar),
+    )
+    patch_when_loaded("mindroom.providers.pipeline.connectivity", patch_connectivity)
+    if "real_shell_refusal" not in fixturenames:
+        patch_when_loaded(
+            "mindroom.tools.shell",
+            lambda module: patcher.setattr(module, "shell_refuses_commands", allow_shell),
+        )
+    if "real_embedder_clients" not in fixturenames:
+        patch_when_loaded(
+            "mindroom.embeddings.openai_embedder",
+            partial(_patch_offline_openai_embedders, monkeypatch=patcher),
+        )
+    if "test_authorization" not in parent_name and "enforce_turn_authorization" not in fixturenames:
+        _watch_authorization_defaults(patch_when_loaded, patcher)
+
+
+def _watch_authorization_defaults(
+    patch_when_loaded: Callable[[str, Callable[["ModuleType"], None]], None],
+    patcher: pytest.MonkeyPatch,
+) -> None:
+    def patch_reply_authorization(module: "ModuleType") -> None:
+        def allow_reply(*_args: object, **_kwargs: object) -> "_ReplyAuthorizationDecision":
+            return module._ReplyAuthorizationDecision.ALLOWED
+
+        # Patch the decision, not the public check that other modules may bind on import.
+        patcher.setattr(module, "_responder_reply_authorization", allow_reply)
+
+    def allow_sender(*_args: object, **_kwargs: object) -> bool:
+        return True
+
+    async def allow_target_room(*_args: object, **_kwargs: object) -> bool:
+        return True
+
+    patch_when_loaded("mindroom.authorization", patch_reply_authorization)
+    patch_when_loaded(
+        "mindroom.turn_policy",
+        lambda module: patcher.setattr(module.TurnPolicy, "can_reply_to_sender_in_room", allow_sender),
+    )
+    patch_when_loaded(
+        "mindroom.custom_tools.attachment_helpers",
+        lambda module: patcher.setattr(module, "_requester_joined_status", allow_target_room),
+    )
 
 
 def hide_developer_google_credentials(environ: MutableMapping[str, str], gcloud_config: str) -> None:
@@ -990,21 +1110,6 @@ def _never_freeze_the_test_heap(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(gc, "freeze", lambda: None)
 
 
-@pytest.fixture(scope="session")
-def _worker_tmpdir_link_root() -> Generator[Path]:
-    """Hold this session's worker TMPDIR links in one short directory removed at the end."""
-    path = Path(tempfile.mkdtemp(prefix="mr-links-", dir="/tmp"))
-    yield path
-    shutil.rmtree(path, ignore_errors=True)
-
-
-@pytest.fixture(autouse=True)
-def _isolate_worker_tmpdir_links(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
-    """Keep the worker TMPDIR links that tool subprocess envs create out of the machine's shared /tmp."""
-    if (sandbox_exec := sys.modules.get("mindroom.api.sandbox_exec")) is not None:
-        monkeypatch.setattr(sandbox_exec, "_TMPDIR_LINK_ROOT", request.getfixturevalue("_worker_tmpdir_link_root"))
-
-
 @pytest.fixture(autouse=True)
 def _reset_runtime_paths() -> Generator[None]:
     """Restore process env and bound test runtime mappings after each test."""
@@ -1029,25 +1134,6 @@ def _isolate_tool_job_registrations(monkeypatch: pytest.MonkeyPatch) -> Generato
 @pytest.fixture
 def real_connectivity_probe() -> None:
     """Keep provider connectivity probes on their real httpx client for tests that stub httpx directly."""
-
-
-@pytest.fixture(autouse=True)
-def _isolate_connectivity_probes(
-    request: pytest.FixtureRequest,
-    monkeypatch: pytest.MonkeyPatch,
-) -> Generator[None]:
-    """Keep provider connectivity probes online and isolated per test unless a test opts into the real probe."""
-
-    async def _always_online(_url: str, _verify: object, _timeout_seconds: float) -> bool:
-        return True
-
-    if (connectivity := sys.modules.get("mindroom.providers.pipeline.connectivity")) is not None:
-        connectivity._homeserver_probes.clear()
-        if "real_connectivity_probe" not in request.fixturenames:
-            monkeypatch.setattr(connectivity, "_http_probe_homeserver", _always_online)
-    yield
-    if (connectivity := sys.modules.get("mindroom.providers.pipeline.connectivity")) is not None:
-        connectivity._homeserver_probes.clear()
 
 
 @pytest.fixture(autouse=True)
@@ -1108,81 +1194,6 @@ def _reset_voice_transcript_locks() -> Generator[None]:
     yield
     if (module := sys.modules.get("mindroom.voice.visible_voice_echo")) is not None:
         module._posting.clear()
-
-
-def _load_authorization_for_lazy_callers() -> None:
-    """Load the targets of already-loaded callers before any of them can bind a patched check."""
-    if "mindroom.tool_system.runtime_context" in sys.modules:
-        import mindroom.authorization  # noqa: PLC0415
-    if "mindroom.approval.plugin_decisions" in sys.modules:
-        import mindroom.approval.inbound  # noqa: PLC0415
-    if "mindroom.tool_system.plugin_room_access" in sys.modules:
-        import mindroom.custom_tools.attachment_helpers  # noqa: PLC0415
-    if "mindroom.tools.todo" in sys.modules:
-        import mindroom.custom_tools.todo  # noqa: F401, PLC0415
-
-
-@pytest.fixture(autouse=True)
-def bypass_authorization(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
-    """Let ordinary tests use arbitrary requesters; tests of authorization opt into the real checks."""
-    if "test_authorization" in request.node.parent.name or "enforce_turn_authorization" in request.fixturenames:
-        yield
-        return
-
-    _load_authorization_for_lazy_callers()
-    authorization = sys.modules.get("mindroom.authorization")
-    if authorization is None:
-        yield
-        return
-
-    from mindroom.authorization import _ReplyAuthorizationDecision  # noqa: PLC0415
-
-    original_sender = authorization.is_sender_allowed_for_responder
-
-    def allow_reply(*_args: object, **_kwargs: object) -> _ReplyAuthorizationDecision:
-        return _ReplyAuthorizationDecision.ALLOWED
-
-    def allow_sender(*_args: object, **_kwargs: object) -> bool:
-        return True
-
-    async def allow_target_room(*_args: object, **_kwargs: object) -> bool:
-        return True
-
-    imported = set(sys.modules)
-    # Track the reply patch via pytest so tests can override it with the same monkeypatch fixture without
-    # undoing their override to the stub after this fixture ends.
-    monkeypatch.setattr(authorization, "_responder_reply_authorization", allow_reply)
-    with ExitStack() as stack:
-        stack.enter_context(patch.object(authorization, "is_sender_allowed_for_responder", allow_sender))
-        if (policy := sys.modules.get("mindroom.turn_policy")) is not None:
-            stack.enter_context(patch.object(policy.TurnPolicy, "can_reply_to_sender_in_room", allow_sender))
-        if (attachments := sys.modules.get("mindroom.custom_tools.attachment_helpers")) is not None:
-            stack.enter_context(patch.object(attachments, "_requester_joined_status", allow_target_room))
-        for name in (
-            "mindroom.approval.inbound",
-            "mindroom.custom_tools.attachment_helpers",
-            "mindroom.delegation.lifecycle",
-            "mindroom.custom_tools.todo",
-        ):
-            if (consumer := sys.modules.get(name)) is not None:
-                stack.enter_context(patch.object(consumer, "is_sender_allowed_for_responder", allow_sender))
-        yield
-    _restore_late_sender_bindings(imported, allow_sender, original_sender)
-
-
-def _restore_late_sender_bindings(
-    imported: set[str],
-    fake: Callable[..., bool],
-    original: Callable[..., bool],
-) -> None:
-    """Repair direct imports of the stub, including in consumers the bypass does not otherwise patch."""
-    for name in set(sys.modules) - imported:
-        if (
-            name.startswith("mindroom.")
-            and (consumer := sys.modules.get(name)) is not None
-            and vars(consumer).get("is_sender_allowed_for_responder") is fake
-        ):
-            consumer.is_sender_allowed_for_responder = original
 
 
 @pytest.fixture
