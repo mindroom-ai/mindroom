@@ -1040,9 +1040,6 @@ Applications stay observe-only unless `--allow-control` grants a short lease, an
 │ --browser-executable             PATH                       Optional Chrome-family           │
 │                                                             executable path (primarily for   │
 │                                                             profile mode).                   │
-│ --browser-user-data-dir          PATH                       Existing browser user-data root  │
-│                                                             containing the profile where the │
-│                                                             extension is installed.          │
 │ --browser-timeout-seconds        INTEGER RANGE [1<=x<=120]  Local desktop browser call       │
 │                                                             timeout.                         │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────╯

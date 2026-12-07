@@ -14323,7 +14323,6 @@ depends_on = [
     "mindroom.desktop.native_messaging_framing",
     "mindroom.desktop.native_protocol",
     "mindroom.desktop.pairing_client",
-    "mindroom.desktop.protocol",
     "mindroom.desktop.session",
     "mindroom.desktop.shell",
     "mindroom.desktop.sso",
