@@ -7,12 +7,13 @@ import json
 import threading
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import replace
+from datetime import date
 from functools import partial
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
 
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from mindroom import _headless_config, agents, headless, logging_config
 from mindroom.headless import (
@@ -36,6 +37,8 @@ from mindroom.hooks.decorators import hook
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.provider import ModelIdentity, ReasoningDelta, TextDelta, UsageReported
 from mindroom.llm.request_context import apply_request_headers
+from mindroom.memory import functions as memory_functions
+from mindroom.memory.entrypoint_snapshots import stable_entrypoint_preamble
 from mindroom.providers import registry
 from mindroom.runtime_env_policy import SESSION_STORAGE_PATH_ENV
 from mindroom.teams import members
@@ -201,6 +204,52 @@ async def test_observer_stops_the_producer_before_storage_is_deleted(
     assert not list(temp_roots.iterdir())
 
 
+async def test_cancellation_drains_file_memory_snapshot(
+    temp_roots: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An accepted snapshot write cannot recreate an invocation's storage after it is removed."""
+    loop = asyncio.get_running_loop()
+    started, finished = asyncio.Event(), asyncio.Event()
+    release = threading.Event()
+
+    def held_snapshot(*args: Any, **kwargs: Any) -> str:  # noqa: ANN401 - forward the real writer's arguments
+        loop.call_soon_threadsafe(started.set)
+        try:
+            assert release.wait(5)
+            return stable_entrypoint_preamble(*args, **kwargs)
+        finally:
+            loop.call_soon_threadsafe(finished.set)
+
+    monkeypatch.setattr(memory_functions, "stable_entrypoint_preamble", held_snapshot)
+    config = _config(tools=[], memory_backend="file")
+    config.pop("memory")
+
+    async def turn() -> None:
+        async with HeadlessSession(config, agent="coder") as session:
+            (root,) = temp_roots.iterdir()
+            memory = root / "agents" / "coder" / "workspace" / "MEMORY.md"
+            memory.parent.mkdir(parents=True, exist_ok=True)
+            memory.write_text("The user likes pineapple.\n")
+            await session.send("Go")
+
+    task = asyncio.create_task(turn())
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        task.cancel()
+        done, _ = await asyncio.wait({task}, timeout=0.2)
+        assert not done
+    finally:
+        release.set()
+        if not started.is_set():
+            task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        if started.is_set():
+            await asyncio.wait_for(finished.wait(), timeout=5)
+    assert not list(temp_roots.iterdir())
+
+
 @pytest.mark.parametrize("cancel_startup", [False, True])
 async def test_close_rejects_pending_session_startup(
     temp_roots: Path,
@@ -284,6 +333,22 @@ async def test_context_exit_joins_close_while_teardown_is_in_progress(
 
 class _Answer(BaseModel):
     count: int
+
+
+async def test_structured_model_uses_json_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Strict models accept the JSON representation of values such as dates."""
+
+    class Deadline(BaseModel):
+        model_config = ConfigDict(strict=True)
+
+        due: date
+
+    text = '```json\n{"due":"2027-01-30"}\n```'
+    install_model_providers(monkeypatch, {"default": ScriptedModel([answer(text)])})
+    result = await run_agent("Give a deadline", model="test", schema=Deadline)
+    assert result.completed
+    assert result.text == text
+    assert result.parsed == Deadline(due=date(2027, 1, 30))
 
 
 async def test_structured_answers_use_a_snapshot_and_preserve_the_raw_stream(
@@ -708,6 +773,45 @@ async def test_team_uses_leader_text_member_identity_and_aggregate_usage(
         assert result.completed
         assert result.stop_reason == "completed"
         assert result.parsed == _Answer(count=2)
+
+
+async def test_team_reports_child_cost_separately_from_roster_cost(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A configured member's child contributes its own cost, not usage attributed to the team roster."""
+    config = _team_config()
+    config["models"]["default"]["context_window"] = 32768
+    config["agents"]["coder"]["delegate_to"] = ["helper"]
+    config["agents"]["helper"] = {"display_name": "Helper", "model": "child", "include_default_tools": False}
+    config["models"]["child"] = {
+        "provider": "openai",
+        "id": "child-scripted",
+        "pricing": {"input": 3, "output": 9},
+    }
+    leader = ScriptedModel(
+        [_delegate("coder"), answer("Leader answer", usage(1000, 10))],
+        identity=ModelIdentity(id="lead-scripted", provider="OpenAI"),
+    )
+    worker = ScriptedModel(
+        [
+            calls(tool_call("run_subagent", "child", agent_name="helper", task="Check"), metrics=usage(1000, 100)),
+            answer("Member answer", usage(1000, 100)),
+        ],
+        identity=ModelIdentity(id="worker-scripted", provider="Anthropic"),
+    )
+    child = ScriptedModel(
+        [answer("Delegated answer", usage(500, 100))],
+        identity=ModelIdentity(id="child-scripted", provider="OpenAI"),
+    )
+    install_model_providers(monkeypatch, {"default": leader, "worker": worker, "child": child})
+
+    result = await run_team(config, team="squad", prompt="Go")
+    assert result.text == "Leader answer"
+    assert "Delegated answer" in _sent(worker.requests[-1], "tool")
+    metadata = result.run_metadata["io.mindroom.ai_run"]
+    assert metadata["usage"]["input_tokens"] == 4000
+    assert float(metadata["cost"]["usd"]) == pytest.approx(0.01916)
+    assert float(metadata["cost"]["subagents_usd"]) == pytest.approx(0.0024)
+    assert metadata["prepared_context"]["tokens"] > 0
+    assert "decision" in metadata["compaction"]
 
 
 async def test_cancel_team_drains_lazy_build_before_releasing_temp_storage(

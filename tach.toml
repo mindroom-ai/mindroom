@@ -6756,6 +6756,7 @@ visibility = ["mindroom.memory.functions", "mindroom.ai", "mindroom.loop_hooks"]
 path = "mindroom.memory.functions"
 depends_on = [
     "mindroom.ai_policy",
+    "mindroom.background_tasks",
     "mindroom.preload_cap",
     "mindroom.memory._backend",
     "mindroom.memory.entrypoint_snapshots",
@@ -13727,7 +13728,7 @@ visibility = ["mindroom.providers.github_copilot.adapter"]
 [[modules]]
 path = "mindroom.providers.live_sessions"
 depends_on = ["mindroom.background_tasks", "mindroom.llm", "mindroom.runtime_shutdown"]
-visibility = ["mindroom.providers.claude_code", "mindroom.providers.github_copilot.session"]
+visibility = ["mindroom.headless", "mindroom.providers.claude_code", "mindroom.providers.github_copilot.session"]
 
 [[modules]]
 path = "mindroom.providers.session_prompt"
@@ -20014,6 +20015,7 @@ depends_on = [
     "mindroom.mcp.errors",
     "mindroom.mcp.manager",
     "mindroom.mcp.toolkit",
+    "mindroom.providers.live_sessions",
     "mindroom.providers.model_http_client",
     "mindroom.response_turn",
     "mindroom.script_runs.manager",
@@ -20047,6 +20049,9 @@ visibility = ["mindroom.headless"]
 path = "mindroom._headless_team"
 depends_on = [
     "mindroom.agent_loop",
+    "mindroom.ai_run_metadata",
+    "mindroom.constants",
+    "mindroom.delegation.cost",
     "mindroom.error_handling",
     "mindroom.llm",
     "mindroom.run_storage",

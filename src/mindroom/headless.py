@@ -65,6 +65,7 @@ from mindroom.llm.provider import ReasoningDelta, TextDelta
 from mindroom.llm.request_context import bind_request_headers
 from mindroom.mcp.errors import MCPConnectionError, MCPError
 from mindroom.mcp.toolkit import mcp_server_manager_scope
+from mindroom.providers.live_sessions import temporary_storage_live_sessions
 from mindroom.providers.model_http_client import aclose_model_http_client
 from mindroom.redaction import redact_sensitive_text
 from mindroom.response_turn import TurnSinks, detached_turn_context
@@ -362,7 +363,9 @@ class _StructuredOutput:
             value = extract_json(result.text)
             problem = validation_error(value, self.schema)
             if problem is None:
-                return replace(result, parsed=self.model.model_validate(value) if self.model is not None else value)
+                if self.model is not None:
+                    value = self.model.model_validate_json(json.dumps(value, allow_nan=False))
+                return replace(result, parsed=value)
         except (SchemaError, ValidationError) as exc:
             problem = str(exc)
         return replace(
@@ -657,6 +660,8 @@ async def _open_session(
         tools = plugins.tools
         mcp = await stack.enter_async_context(_headless_mcp_scope(config, paths, reachable, tools))
         await stack.enter_async_context(_headless_model_connections())
+        if storage is None:
+            await stack.enter_async_context(temporary_storage_live_sessions(paths.storage_root))
         return _OpenSession(stack.pop_all(), authority, identity, workdir, tools, mcp, reachable)
 
 

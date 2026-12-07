@@ -6,6 +6,9 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from mindroom.agent_loop.model_loop import ModelCallBudget
+from mindroom.ai_run_metadata import ai_run_extra_content_from_metadata
+from mindroom.constants import AI_RUN_METADATA_KEY
+from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.error_handling import describe_reply_error
 from mindroom.llm.runs import RunStatus, TeamRunRecord
 from mindroom.run_storage import TerminalRecord
@@ -90,36 +93,39 @@ async def run_detached_team(
     budget = ModelCallBudget(
         config.resolve_scope(team).max_model_calls_per_turn if max_model_calls is None else max_model_calls,
     )
-    record, failure = await _collect(
-        detached_team_events(
-            team,
-            prompt,
-            session_id,
-            config,
-            paths,
-            execution_identity=identity,
-            budget=turn_budget,
-            model_call_budget=budget,
-            model_prompt=model_prompt,
-            inline_tool_approval=inline_tool_approval,
-        ),
-        observe,
-    )
-    if failure is None and (record is None or record.status not in (RunStatus.completed, RunStatus.cancelled)):
-        failure = RuntimeError("The team did not complete.")
-    error = None if failure is None else describe_reply_error(failure, model_label=model.model_name)
-    metadata = (
-        team_run_metadata_content(
-            config,
-            record,
-            model_name=model.model_name,
-            session_id=session_id,
-            status=record.status,
-            error_info=None if error is None else error.to_wire(),
+    with receiving_subagent_cost(SubagentCost()):
+        record, failure = await _collect(
+            detached_team_events(
+                team,
+                prompt,
+                session_id,
+                config,
+                paths,
+                execution_identity=identity,
+                budget=turn_budget,
+                model_call_budget=budget,
+                model_prompt=model_prompt,
+                inline_tool_approval=inline_tool_approval,
+            ),
+            observe,
         )
-        if record is not None
-        else {}
-    )
+        if failure is None and (record is None or record.status not in (RunStatus.completed, RunStatus.cancelled)):
+            failure = RuntimeError("The team did not complete.")
+        error = None if failure is None else describe_reply_error(failure, model_label=model.model_name)
+        metadata = {}
+        if record is not None:
+            metadata = team_run_metadata_content(
+                config,
+                record,
+                model_name=model.model_name,
+                session_id=session_id,
+                status=record.status,
+                error_info=None if error is None else error.to_wire(),
+            )
+            stored = (ai_run_extra_content_from_metadata(record.metadata) or {}).get(AI_RUN_METADATA_KEY, {})
+            metadata[AI_RUN_METADATA_KEY].update(
+                {key: stored[key] for key in ("prepared_context", "compaction") if key in stored},
+            )
     stop = "interrupted" if record is not None and record.status is RunStatus.cancelled else "completed"
     return _TeamOutcome(
         text=(record.handover_content if record is not None else None) or "",

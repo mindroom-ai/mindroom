@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 import time
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING
 
 from mindroom.ai_policy import entity_ai_policy_scope, with_agent_ai_policy_scope, with_ai_policy_scope
+from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.logging_config import get_logger
 from mindroom.preload_cap import cap_preload_text
 from mindroom.prompt_templates import render_prompt_template
@@ -246,21 +248,26 @@ async def _entrypoint_preamble(
         preamble += "\n" + render_prompt_template(marker_template, path=entrypoint.source_path, max_chars=max_chars)
     if conversation is None or entrypoint.source_path is None:
         return preamble
-    return await asyncio.to_thread(
-        stable_entrypoint_preamble,
-        conversation,
-        entrypoint.source_path,
-        body,
-        preamble,
-        # The marker follows the body, so its template, the limit, and whether it is shown frame the copy too.
-        frame=[
-            *(config.get_prompt(f"FILE_MEMORY_ENTRYPOINT_{key}") for key in ("HEADER_TEMPLATE", "KEPT_COPY_NOTICE")),
-            marker_template,
-            str(max_chars),
-            str(cut),
-        ],
-        lines=None if cut else tuple(entrypoint.text.split("\n")),
-        now=time.time(),
+    return await run_blocking_until_complete(
+        partial(
+            stable_entrypoint_preamble,
+            conversation,
+            entrypoint.source_path,
+            body,
+            preamble,
+            # The marker follows the body, so its template, the limit, and whether it is shown frame the copy too.
+            frame=[
+                *(
+                    config.get_prompt(f"FILE_MEMORY_ENTRYPOINT_{key}")
+                    for key in ("HEADER_TEMPLATE", "KEPT_COPY_NOTICE")
+                ),
+                marker_template,
+                str(max_chars),
+                str(cut),
+            ],
+            lines=None if cut else tuple(entrypoint.text.split("\n")),
+            now=time.time(),
+        ),
     )
 
 
