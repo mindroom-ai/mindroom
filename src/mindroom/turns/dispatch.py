@@ -524,7 +524,11 @@ class TurnDispatcher:
         """Start a new thread's title once selected to respond, before execution can block."""
         turn = prepared.turn
         thread_id = prepared.dispatch.target.resolved_thread_id
-        if thread_id is None or not first_reply_reaches_first_threshold(self.deps.runtime.config):
+        if (
+            thread_id is None
+            or prepared.dispatch.envelope.origin.restrictions.no_tools
+            or not first_reply_reaches_first_threshold(self.deps.runtime.config)
+        ):
             return
         prompt: str | None
         prompt_event_ids = turn.handled_turn.source_event_ids
@@ -583,6 +587,7 @@ class TurnDispatcher:
         policy = self.deps.turn_policy
         if (
             not config.defaults.thread_summary_passive
+            or dispatch.envelope.origin.restrictions.no_tools
             or not policy.is_room_steward(room_id)
             or turn.command is not None
             or (

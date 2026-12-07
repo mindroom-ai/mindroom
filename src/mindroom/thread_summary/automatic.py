@@ -15,6 +15,7 @@ from mindroom.ai_policy import (
     entity_ai_policy_scope,
     with_ai_policy_scope,
 )
+from mindroom.contacts.turns import is_active_remote_agent_in_room
 from mindroom.entity_resolution import current_internal_sender_ids
 from mindroom.logging_config import get_logger
 from mindroom.matrix.conversation_reads import refetched_thread_history, with_delivered_response
@@ -28,7 +29,7 @@ from mindroom.matrix.thread_forks import (
     fork_root_message,
     thread_fork_reference,
 )
-from mindroom.requester_identity import is_managed_entity_id
+from mindroom.requester_identity import is_historical_managed_entity_id, is_managed_entity_id
 from mindroom.thread_summary import schedule
 from mindroom.thread_summary.generation import (
     GeneratedSummary,
@@ -63,10 +64,10 @@ from mindroom.thread_tags import (
     parse_thread_tag_record,
     set_thread_tags_if_empty,
 )
-from mindroom.turn_restrictions import DENY_ALL, TurnRestrictions
+from mindroom.turn_restrictions import DENY_ALL, TurnRestrictions, extract_derived_turn_restrictions
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Collection, Sequence
+    from collections.abc import Awaitable, Callable, Collection, Iterable, Sequence
     from contextlib import AbstractContextManager
 
     import nio
@@ -544,7 +545,12 @@ async def _untitled_prompt(
         if message.event_id in prompt_event_ids or not is_managed_entity_id(message.sender, config, runtime_paths)
     ]
     prompt_message = next((message for message in ordinary if message.event_id in prompt_event_ids), None)
-    if prompt_message is None:
+    if prompt_message is None or _has_no_tools_input(
+        (message for message in ordinary if message.event_id in prompt_event_ids),
+        config,
+        runtime_paths,
+        room_id,
+    ):
         return None
     # An edit keeps a message's event ID but changes its text, so the prompt
     # this title would be made from is no longer what the thread shows.
@@ -557,6 +563,23 @@ async def _untitled_prompt(
     if await _thread_is_resolved(client, room_id, thread_id):
         return None
     return prompt_message
+
+
+def _has_no_tools_input(
+    messages: Iterable[ResolvedVisibleMessage],
+    config: Config,
+    runtime_paths: RuntimePaths,
+    room_id: str,
+) -> bool:
+    """Do not generate titles or enrichment from an authenticated draft-only input."""
+    return any(
+        extract_derived_turn_restrictions(message.content).no_tools
+        and (
+            is_historical_managed_entity_id(message.sender, config, runtime_paths)
+            or is_active_remote_agent_in_room(config, runtime_paths, room_id, message.sender)
+        )
+        for message in messages
+    )
 
 
 def _summary_ai_policy_scope(
@@ -767,9 +790,10 @@ async def maybe_generate_thread_summary(  # noqa: C901, PLR0911
             trusted_sender_ids=trusted_sender_ids,
             authorize_human=authorize_human,
         )
-        if state is None:
+        if state is None or _has_no_tools_input(state.ordinary_messages, config, runtime_paths, room_id):
             # Unknown authority defers without advancing the baseline, so a
-            # pin is never overwritten before membership recovers.
+            # pin is never overwritten before membership recovers. A draft-only
+            # input also rules out both the title model and its observable outputs.
             return
         baselines.record(room_id, thread_id, state.last_summary_count)
         message_count = state.message_count

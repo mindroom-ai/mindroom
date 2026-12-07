@@ -5327,6 +5327,7 @@ depends_on = [
     "mindroom.providers.anthropic.stored_turns",
     "mindroom.providers.cache_ladder",
     "mindroom.providers.claude_wire_blocks",
+    "mindroom.providers.tool_policy",
     "mindroom.model_defaults",
 ]
 visibility = ["mindroom.providers.anthropic.messages"]
@@ -8160,6 +8161,7 @@ visibility = ["mindroom.orchestrator"]
 [[modules]]
 path = "mindroom.thread_tags"
 depends_on = [
+    "mindroom.constants",
     "mindroom.matrix.history_visibility",
     "mindroom.matrix.joined_members",
     "mindroom.matrix.room_power",
@@ -10353,6 +10355,7 @@ visibility = ["mindroom.thread_summary.automatic"]
 path = "mindroom.thread_summary.automatic"
 depends_on = [
     "mindroom.ai_policy",
+    "mindroom.contacts.turns",
     "mindroom.entity_resolution",
     "mindroom.matrix.conversation_reads",
     "mindroom.matrix.provenance",
@@ -13497,7 +13500,7 @@ visibility = [
 [[modules]]
 path = "mindroom.providers.tool_policy"
 depends_on = []
-visibility = ["mindroom.providers.claude_code", "mindroom.providers.gemini", "mindroom.providers.github_copilot.adapter", "mindroom.providers.ollama.adapter", "mindroom.providers.openai"]
+visibility = ["mindroom.providers.anthropic.prompt_cache", "mindroom.providers.claude_code", "mindroom.providers.gemini", "mindroom.providers.github_copilot.adapter", "mindroom.providers.ollama.adapter", "mindroom.providers.openai"]
 
 # Owned provider adapters (stream-only, over mindroom.llm); the provider registry wires them in.
 [[modules]]
@@ -15052,6 +15055,7 @@ path = "mindroom.agent_cli.cli_approval_recovery"
 depends_on = [
     "mindroom.owner_run_options",
     "mindroom.turn_origin",
+    "mindroom.turn_restrictions",
     "mindroom.agent_cli.session",
     "mindroom.agent_cli.delegation",
     "mindroom.agent_cli.events",

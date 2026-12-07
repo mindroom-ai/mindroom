@@ -45,6 +45,7 @@ class ResponseOutcome:
     response_target: MessageTarget | None = None
     thread_summary_message_count_hint: int | None = None
     thread_summary_entity_name: str | None = None
+    turn_disallows_tools: bool = False
 
     @property
     def session_id(self) -> str | None:
@@ -323,7 +324,8 @@ async def apply_post_response_effects(
             )
 
     if (
-        delivered_thread is not None
+        not outcome.turn_disallows_tools
+        and delivered_thread is not None
         and response_event_id is not None
         and (
             deps.should_queue_thread_summary is None

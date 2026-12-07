@@ -93,6 +93,7 @@ from mindroom.tool_system.tool_access import ToolKey
 from mindroom.tool_system.tool_function import AdaptedToolkit, ToolGate, ToolOutcome, ToolValue
 from mindroom.tool_system.toolkits import adapt_callable, adapt_toolkit
 from mindroom.turn_origin import TurnIntent
+from mindroom.turn_restrictions import NO_TOOLS_DENIAL_MESSAGE, TurnRestrictions
 from tests.access_schema_support import with_responder_access
 from tests.approval_continuation_helpers import (
     RECEIPT_CALLS,
@@ -592,7 +593,15 @@ DENIED_WITHOUT_A_REASON = (False, None, "Not approved by requester")
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("approved", "reason", "denial"), [APPROVED, DENIED, DENIED_WITHOUT_A_REASON])
+@pytest.mark.parametrize(
+    ("approved", "reason", "denial", "no_tools"),
+    [
+        (*APPROVED, False),
+        (*DENIED, False),
+        (*DENIED_WITHOUT_A_REASON, False),
+        pytest.param(True, None, NO_TOOLS_DENIAL_MESSAGE, True, id="approved-but-no-tools"),
+    ],
+)
 @pytest.mark.parametrize("control", [None, "after-toolcall", "next-turn", "invalid"])
 async def test_restart_resolves_hidden_call_and_never_replays_parent(
     tmp_path: Path,
@@ -601,6 +610,8 @@ async def test_restart_resolves_hidden_call_and_never_replays_parent(
     reason: str | None,
     denial: str | None,
     control: str | None,
+    *,
+    no_tools: bool,
 ) -> None:
     """Real prepared execution keeps arguments, while normal response gets an honest notice."""
     effects = []
@@ -623,6 +634,10 @@ async def test_restart_resolves_hidden_call_and_never_replays_parent(
 
     name = "thread_model" if control else "action"
     runtime = _helper_runtime(tmp_path, tools=["shell"])
+    catalog = AsyncMock(side_effect=AssertionError("Must not prepare CLI tools during a no-tools recovery"))
+    if no_tools:
+        runtime = replace(runtime, turn_restrictions=TurnRestrictions(no_tools=True))
+        monkeypatch.setattr(cli_approval_recovery, "prepare_minimal_catalog", catalog)
     persist_entity_accounts(runtime.config, runtime.runtime_paths)
     build = _with_toolkit(
         _minimal_build(runtime),
@@ -731,7 +746,10 @@ async def test_restart_resolves_hidden_call_and_never_replays_parent(
     assert follow_up.ctx.prompt_meta.runtime_event is None
     # The turn after the recovered call answers the event its tools answer, which a routed turn's source is not.
     assert follow_up.ctx.reply_to_event_id == runtime.reply_to_event_id != continuation.source_event_ids[0]
-    if control == "after-toolcall" and approved:
+    executed = approved and not no_tools
+    if no_tools:
+        catalog.assert_not_called()
+    if control == "after-toolcall" and executed:
         assert follow_up.ctx.reusable_build is None
         assert follow_up.ctx.active_model_name == "new-model"
         assert "SYSTEM NOTICE" in follow_up.ctx.prompt
@@ -755,15 +773,15 @@ async def test_restart_resolves_hidden_call_and_never_replays_parent(
         "actions",
     )
     assert "⏳" not in follow_up.presentation.final_text()
-    if not approved:
+    if not executed:
         assert trace[0].result_preview == denial
     else:
         # The hidden call's own start and completion reach the continued reply live.
         assert published[-1].tool_trace[0].type == "tool_call_completed"
-    assert effects == (["exact\nargument"] if approved else [])
+    assert effects == (["exact\nargument"] if executed else [])
     notice = follow_up.ctx.transient_enrichment_items[0].text
     assert "interrupted" in notice
-    assert ((control_result if control else "action result") if approved else denial) in notice
+    assert ((control_result if control else "action result") if executed else denial) in notice
     saved = store.get_run("run")
     assert saved is not None
     assert saved.metadata["mindroom_replay_state"] == "interrupted"
@@ -773,8 +791,8 @@ async def test_restart_resolves_hidden_call_and_never_replays_parent(
     replayed = saved.messages[-1].get_content_string()
     assert "turn stopped before completion" in replayed
     # Later turns see the recovered call whole, as the tool got and returned it.
-    outcome, result_kind = ("finished", "output") if approved else ("failed", "error")
-    recovered = (control_result if control else "action result: " + "x" * 600) if approved else denial
+    outcome, result_kind = ("finished", "output") if executed else ("failed", "error")
+    recovered = (control_result if control else "action result: " + "x" * 600) if executed else denial
     arguments = json.dumps({"value": "exact\nargument"})
     assert (
         f"- The `{name}` tool {outcome} with input {arguments} and {result_kind} {json.dumps(recovered)}." in replayed

@@ -15,6 +15,7 @@ from weakref import WeakValueDictionary
 import nio
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
+from mindroom.constants import TURN_RESTRICTIONS_KEY
 from mindroom.logging_config import get_logger
 from mindroom.matrix.history_visibility import filter_event_ids
 from mindroom.matrix.joined_members import read_joined_members
@@ -23,7 +24,7 @@ from mindroom.matrix.room_reconciliation import read_room_creators
 from mindroom.matrix.room_thread_pages import room_thread_mode_from_state_events
 from mindroom.matrix.room_thread_reads import enumerate_room_thread_root_ids
 from mindroom.matrix.state_failures import StateFailure, state_failure
-from mindroom.turn_restrictions import TurnRestrictions, restamp_derived_turn_restrictions
+from mindroom.turn_restrictions import TurnRestrictions
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable
@@ -59,6 +60,7 @@ __all__ = [
     "coerce_tag_name",
     "get_thread_tag_content",
     "get_thread_tags",
+    "is_thread_tag_tombstone",
     "list_tagged_threads",
     "normalize_tag_name",
     "parse_thread_tag_record",
@@ -471,6 +473,18 @@ def parse_thread_tag_state_key(state_key: object) -> tuple[str, str] | None:
     return thread_root_id, tag
 
 
+def _draft_reopen_tombstone() -> dict[str, object]:
+    return {TURN_RESTRICTIONS_KEY: TurnRestrictions(no_tools=True).to_dict()}
+
+
+def is_thread_tag_tombstone(content: Mapping[str, object]) -> bool:
+    """Recognize an empty removal or the provenance-only removal emitted by a draft reopen."""
+    if not content:
+        return True
+    policy = content.get(TURN_RESTRICTIONS_KEY)
+    return isinstance(policy, Mapping) and policy.get("no_tools") is True and content == _draft_reopen_tombstone()
+
+
 def _thread_tag_record_content(record: ThreadTagRecord) -> dict[str, object]:
     """Build one canonical serialized tag payload for equality checks."""
     return cast("dict[str, object]", record.model_dump(mode="json", exclude_none=True))
@@ -544,10 +558,11 @@ async def _put_thread_tag_state(
     no_tools: bool = False,
 ) -> None:
     """Write one tag state event and fail on Matrix errors."""
-    content = _thread_tag_record_content(record) if record is not None else {}
-    if no_tools:
-        # Observers can follow a tag removal even if the wake never posts or the process restarts.
-        restamp_derived_turn_restrictions(content, TurnRestrictions(no_tools=True))
+    if record is not None:
+        content = _thread_tag_record_content(record)
+    else:
+        # Observers can follow a removal even if the wake never posts or the process restarts.
+        content = _draft_reopen_tombstone() if no_tools else {}
     response = await client.room_put_state(
         room_id=room_id,
         event_type=THREAD_TAGS_EVENT_TYPE,
@@ -691,7 +706,7 @@ def _parse_room_thread_tags(room_id: str, state_events: Sequence[Mapping[str, An
 
         thread_root_id, tag = parsed_state_key
         observed_thread_root_ids.update(_observed_root_ids(thread_root_id, tag))
-        if not content:
+        if is_thread_tag_tombstone(content):
             per_tag_tombstones_by_thread.setdefault(thread_root_id, set()).add(tag)
             continue
 
@@ -799,7 +814,7 @@ async def get_thread_tag_content(
         msg = f"{failure}: {response}"
         raise ThreadTagsError(msg)
     content = response.content
-    if not isinstance(content, dict) or not content:
+    if not isinstance(content, dict) or is_thread_tag_tombstone(content):
         return None
     return cast("dict[str, Any]", content)
 

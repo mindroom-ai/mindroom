@@ -129,7 +129,7 @@ from mindroom.tool_jobs.notices import turn_start_job_context_messages
 from mindroom.tool_jobs.settings import background_tool_jobs_enabled
 from mindroom.tool_system.agent_tool_calls import cli_dispatch_scope
 from mindroom.tool_system.context_bound_streams import closing_async_stream, context_bound_async_stream
-from mindroom.tool_system.context_scope import get_tool_runtime_context
+from mindroom.tool_system.context_scope import get_tool_runtime_context, turn_disallows_tools
 from mindroom.tool_system.events import (
     CollectedStreamPresentation,
     FailedReply,
@@ -724,7 +724,8 @@ async def _start_agent_run(
         on_usage_updated=on_usage_updated,
         on_login_fallback=on_login_fallback,
     )
-    if build.surface.mode == "minimal":
+    cli_enabled = not turn_disallows_tools()
+    if cli_enabled and build.surface.mode == "minimal":
         spec, hooks = await minimal_attempt(
             build,
             spec,
@@ -737,7 +738,7 @@ async def _start_agent_run(
             delegation_depth=run_context.turn.delegation_depth,
             refresh_scheduler=run_context.turn.refresh_scheduler,
         )
-    elif build.surface.cli_shell:
+    elif cli_enabled and build.surface.cli_shell:
         await bind_standard_cli(
             build,
             run=run,
@@ -775,7 +776,7 @@ async def _start_agent_run(
         delegation_depth=run_context.turn.delegation_depth,
         refresh_scheduler=run_context.turn.refresh_scheduler,
     )
-    if build.surface.mode == "minimal" or build.surface.cli_shell:
+    if cli_enabled and (build.surface.mode == "minimal" or build.surface.cli_shell):
         driven = stream_cli_events(driven)
     async with closing_async_stream(driven):
         async for event in driven:

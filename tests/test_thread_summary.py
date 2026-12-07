@@ -7,7 +7,7 @@ import contextlib
 import importlib.util
 import json
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -1549,6 +1549,33 @@ class TestMaybeGenerateThreadSummary:
             wire = call.kwargs["content"]
             if THREAD_SUMMARY_CONTENT_KEY in wire:
                 assert wire[TURN_RESTRICTIONS_KEY] == {"denied": ["*"]}
+        assert not self.room_state.tags(_THREAD)
+
+    @pytest.mark.parametrize("phase", ["provisional", "after-reply", "passive"])
+    @pytest.mark.parametrize("trusted", [True, False], ids=["managed-wake", "forged-human-metadata"])
+    async def test_draft_only_inputs_produce_no_automatic_title(self, phase: str, *, trusted: bool) -> None:
+        """No hosted title model runs and no title notice can wake an include_bots room watch."""
+        config = _mock_config(first_threshold=2)
+        persist_entity_accounts(config, self.rp)
+        model = self._summarizer(_title("Trip answer"))
+        messages = _make_thread_history(1 if phase == "provisional" else 2)
+        root = messages[0]
+        messages[0] = replace(
+            root,
+            sender=entity_identity_registry(config, self.rp).current_id("router").full_id if trusted else root.sender,
+            content={**root.content, TURN_RESTRICTIONS_KEY: {"denied": [], "no_tools": True}},
+        )
+        self._history(messages)
+
+        if phase == "provisional":
+            await self._provisional(config=config)
+        elif phase == "after-reply":
+            await self._maybe_generate(config)
+        else:
+            await self._maybe_generate(config, delivered_response=None)
+
+        assert len(model.requests) == (0 if trusted else 1)
+        assert len(_sent_summaries(self.client)) == (0 if trusted else 1)
         assert not self.room_state.tags(_THREAD)
 
     async def test_room_title_rules_reach_every_automatic_pass(self) -> None:

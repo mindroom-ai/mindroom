@@ -3921,6 +3921,23 @@ async def test_decisions_disable_tool_selection_after_authored_overrides(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("route", sorted(_DECISION_ROUTES))
+@pytest.mark.parametrize("nested", [False, True], ids=["request-params", "extra-body"])
+async def test_tool_free_reply_discards_authored_choice(tmp_path: Path, route: str, *, nested: bool) -> None:
+    model_config = deepcopy(_DECISION_ROUTES[route][0])
+    params = {"tool_choice": "required"}
+    model_config["extra_kwargs"] = {"request_params": {"extra_body": params} if nested else params}
+    kind = "responses" if model_config.get("api") == "responses" else "text"
+    built = _Built(tmp_path, model_config, _decision_reply(kind))
+
+    await _turn(built, ModelRequest(messages=[_user()], tools=[_DECISION_TOOL]).without_tools())
+
+    assert not built.body().get("tools")
+    assert "tool_choice" not in built.body()
+    assert params == {"tool_choice": "required"}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("tool_type", ["web_search", "code_interpreter", "mcp", "file_search"])
 async def test_responses_decisions_disable_authored_hosted_tools(tmp_path: Path, tool_type: str) -> None:
     """Authored hosted tools stay in the request but cannot run, because the decision selects no tool."""

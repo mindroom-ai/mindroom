@@ -2373,6 +2373,7 @@ class ResponseRunner:
                 response_target=turn.runtime.tool_context.target,
                 thread_summary_message_count_hint=self.locked.thread_summary_message_count_hint(request),
                 thread_summary_entity_name=self.deps.agent_name,
+                turn_disallows_tools=turn.runtime.tool_context.turn_restrictions.no_tools,
             )
 
         async with self._turn_dispatch_scope(turn, progress=progress) as dispatched:

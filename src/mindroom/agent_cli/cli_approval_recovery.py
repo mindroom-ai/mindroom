@@ -46,6 +46,7 @@ from mindroom.tool_system.events import CollectedStreamPresentation
 from mindroom.tool_system.tool_access import ToolKey
 from mindroom.turn_continuation import continuation_decision_from_tools
 from mindroom.turn_origin import TurnIntent
+from mindroom.turn_restrictions import NO_TOOLS_DENIAL_MESSAGE
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -212,7 +213,12 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
     controls: list[ReportedCall] = []
     await presentation.publish(progress)
     try:
-        if external is not None:
+        if runtime_context.turn_restrictions.no_tools:
+            result = NO_TOOLS_DENIAL_MESSAGE
+            if requirement is not None:
+                denied = replace(requirement.tool_execution.call, result=result, is_error=True)
+                presentation.complete_tool(denied, origin=call_origin())
+        elif external is not None:
             if run_child is None:
                 msg = "CLI delegation recovery requires a child response runner"
                 raise RuntimeError(msg)
