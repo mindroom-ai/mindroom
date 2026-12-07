@@ -983,7 +983,6 @@ def test_send_email_reply_requires_both_target_ids(
     )
     gmail_tools._authenticate()
     service = MagicMock()
-    service.users.return_value.messages.return_value.send.return_value.execute.return_value = {"id": "sent-1"}
     gmail_tools.service = service
     target_ids = {"thread_id": "thread-1", "message_id": "<msg-1@example.com>", field: invalid_target}
     with patch.object(gmail_tools, "_load_attachments", return_value=[]) as load_attachments:

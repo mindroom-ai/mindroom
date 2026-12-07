@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from threading import Lock
 from typing import TYPE_CHECKING, Any, LiteralString
 
@@ -137,13 +137,14 @@ class _PostgresTools(SqlCursorToolkit):
                 with connection.transaction(force_rollback=True), connection.cursor() as cursor:
                     yield cursor
             finally:
-                connection.read_only = read_only
+                with suppress(Exception):
+                    connection.read_only = read_only
 
     def _should_rollback(self, exc: Exception) -> bool:  # noqa: ARG002
         # The transaction context rolls back on both success and failure, while holding the operation lock.
         return False
 
-    def _execute_query(self, cursor: Any, query: str, params: tuple[object, ...] | None, /) -> None:  # noqa: ANN401
+    def _execute_sql(self, cursor: Any, query: str, params: tuple[object, ...] | None, /) -> None:  # noqa: ANN401
         if params is not None:
             cursor.execute(query, params)
         else:

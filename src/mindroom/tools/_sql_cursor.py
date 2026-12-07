@@ -87,7 +87,7 @@ class SqlCursorToolkit(Toolkit):
     def _operation_cursor(self, connection: Any, /) -> AbstractContextManager[Any]:  # noqa: ANN401 - DB-API connection
         return connection.cursor()
 
-    def _execute_query(self, cursor: Any, query: str, params: tuple[object, ...] | None, /) -> None:  # noqa: ANN401
+    def _execute_sql(self, cursor: Any, query: str, params: tuple[object, ...] | None, /) -> None:  # noqa: ANN401
         cursor.execute(query, params)
 
     def connect(self) -> None:
@@ -109,7 +109,7 @@ class SqlCursorToolkit(Toolkit):
         try:
             connection = self._ensure_connection()
             with self._operation_cursor(connection) as cursor:
-                self._execute_query(cursor, query, params)
+                self._execute_sql(cursor, query, params)
                 if cursor.description is None:
                     return self._empty_result_message(cursor)
                 columns = [desc[0] for desc in cursor.description]
