@@ -7,6 +7,7 @@ import threading
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
+from functools import partial
 from typing import TYPE_CHECKING, Any, TypeVar
 from uuid import uuid4
 
@@ -82,8 +83,8 @@ __all__ = [
     "call_progress_sink_scope",
     "current_execution_identity",
     "current_plugins",
+    "custom_event_scope",
     "detached_authority_scope",
-    "detached_custom_event_scope",
     "detached_judgment_observation",
     "detached_tool_scope",
     "emit_custom_event",
@@ -122,6 +123,7 @@ class HeadlessWorkflowHost:
     """The lead and call-owned workflow executor bound to a single headless send."""
 
     lead: ToolExecutionIdentity
+    correlation_id: str
     execute: Callable[[DetachedToolRuntime, Mapping[str, Any], WorkflowLimits, WorkflowResume | None], Awaitable[str]]
     recover: Callable[[DetachedToolRuntime, WorkflowRunStore, Sequence[WorkflowRun]], Awaitable[list[WorkflowRun]]]
 
@@ -967,32 +969,52 @@ def get_tool_runtime_media_attachment(
 
 
 @dataclass(slots=True)
-class _DetachedCustomEventScope:
+class _CustomEventScope:
     call: ToolCall | None  # An external hook phase may have no invocation frame.
+    context: ToolRuntimeContext | None
     hooks: HookBindings
     fields: Callable[[str], dict[str, Any]]
     active: bool = True
 
 
-_DETACHED_CUSTOM_EVENT_SCOPE: ContextVar[_DetachedCustomEventScope | None] = ContextVar(
-    "detached_custom_event_scope",
-    default=None,
-)
+_CUSTOM_EVENT_SCOPE: ContextVar[_CustomEventScope | None] = ContextVar("custom_event_scope", default=None)
+
+
+def _matrix_custom_event_fields(context: ToolRuntimeContext, event_name: str) -> dict[str, Any]:
+    return {
+        **context.hooks.context_kwargs(
+            event_name,
+            config=context.config,
+            runtime_paths=context.runtime_paths,
+            correlation_id=context.correlation_id or f"{event_name}:{uuid4().hex}",
+        ),
+        "turn_id": context.turn_id,
+        "parent_turn_id": context.parent_turn_id,
+        "room_id": context.room_id,
+        "thread_id": context.resolved_thread_id,
+        "sender_id": context.requester_id,
+        "message_received_depth": context.message_received_depth,
+    }
 
 
 @contextmanager
-def detached_custom_event_scope(hooks: HookBindings, fields: Callable[[str], dict[str, Any]]) -> Iterator[None]:
-    """Bind a detached call or external hook phase's custom-event fields, without granting requester authority."""
-    scope = None
-    if get_tool_runtime_context() is None:
-        scope = _DetachedCustomEventScope(current_tool_call(), hooks, fields)
-    token = _DETACHED_CUSTOM_EVENT_SCOPE.set(scope)
+def custom_event_scope(
+    hooks: HookBindings | None = None,
+    fields: Callable[[str], dict[str, Any]] | None = None,
+) -> Iterator[None]:
+    """Permit emission during this call or external hook phase; detached callers supply their hook bindings and fields."""
+    context = get_tool_runtime_context()
+    if context is not None:
+        hooks, fields = context.hooks, partial(_matrix_custom_event_fields, context)
+    assert hooks is not None
+    assert fields is not None
+    scope = _CustomEventScope(current_tool_call(), context, hooks, fields)
+    token = _CUSTOM_EVENT_SCOPE.set(scope)
     try:
         yield
     finally:
-        if scope is not None:
-            scope.active = False  # Tasks that copied the context still share the scope object.
-        _DETACHED_CUSTOM_EVENT_SCOPE.reset(token)
+        scope.active = False  # Tasks that copied the context still share the scope object.
+        _CUSTOM_EVENT_SCOPE.reset(token)
 
 
 async def emit_custom_event(
@@ -1002,36 +1024,18 @@ async def emit_custom_event(
 ) -> None:
     """Emit a namespaced custom hook event from tool code on the primary process."""
     event_name = validate_event_name(event_name, allow_builtin=False)
-    context = get_tool_runtime_context()
-    if context is None:
-        scope = _DETACHED_CUSTOM_EVENT_SCOPE.get()
-        if scope is None or not scope.active or scope.call is not current_tool_call():
-            msg = "emit_custom_event() requires an active tool runtime context"
-            raise RuntimeError(msg)
-        if scope.hooks.registry.has_hooks(event_name):
-            hook_context = CustomEventContext(**scope.fields(event_name), payload=payload, source_plugin=plugin_name)
-            await emit(scope.hooks.registry, event_name, hook_context)
-        return
-    if not context.hooks.registry.has_hooks(event_name):
-        return
-
-    hook_context = CustomEventContext(
-        **context.hooks.context_kwargs(
-            event_name,
-            config=context.config,
-            runtime_paths=context.runtime_paths,
-            correlation_id=context.correlation_id or f"{event_name}:{uuid4().hex}",
-        ),
-        turn_id=context.turn_id,
-        parent_turn_id=context.parent_turn_id,
-        payload=payload,
-        source_plugin=plugin_name,
-        room_id=context.room_id,
-        thread_id=context.resolved_thread_id,
-        sender_id=context.requester_id,
-        message_received_depth=context.message_received_depth,
-    )
-    await emit(context.hooks.registry, event_name, hook_context)
+    scope = _CUSTOM_EVENT_SCOPE.get()
+    if (
+        scope is None
+        or not scope.active
+        or scope.call is not current_tool_call()
+        or scope.context is not get_tool_runtime_context()
+    ):
+        msg = "emit_custom_event() requires an active tool call or external tool-hook phase"
+        raise RuntimeError(msg)
+    if scope.hooks.registry.has_hooks(event_name):
+        hook_context = CustomEventContext(**scope.fields(event_name), payload=payload, source_plugin=plugin_name)
+        await emit(scope.hooks.registry, event_name, hook_context)
 
 
 def detached_judgment_observation(config: Config, runtime_paths: RuntimePaths) -> AbstractContextManager[None]:
@@ -1055,14 +1059,14 @@ def tool_runtime_context(context: ToolRuntimeContext | None) -> Iterator[None]:
 
 @contextmanager
 def detached_tool_scope(identity: ToolExecutionIdentity | None) -> Iterator[None]:
-    """Run as ``identity`` without inheriting a Matrix context or a detached custom-event scope."""
+    """Run as ``identity`` without inheriting a Matrix context or a custom-event emission scope."""
     with tool_runtime_context(None), bind_detached_execution_identity(identity):
         # Batch hooks can run here before a new tool call replaces the enclosing call frame.
-        token = _DETACHED_CUSTOM_EVENT_SCOPE.set(None)
+        token = _CUSTOM_EVENT_SCOPE.set(None)
         try:
             yield
         finally:
-            _DETACHED_CUSTOM_EVENT_SCOPE.reset(token)
+            _CUSTOM_EVENT_SCOPE.reset(token)
 
 
 @contextmanager

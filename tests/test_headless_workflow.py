@@ -286,6 +286,31 @@ async def test_detached_workflow_agent_inherits_owner_correlation_and_tool_filte
 
 
 @pytest.mark.asyncio
+async def test_headless_workflow_tool_receives_the_active_send_correlation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Workflow execution gets the current send's correlation through its detached owner context."""
+    correlations: list[tuple[str | None, object]] = []
+
+    async def execute(context: DetachedToolRuntime, *_args: object, **_kwargs: object) -> str:
+        correlations.append((context.correlation_id, current_llm_request_log_context().get("correlation_id")))
+        return "Workflow started"
+
+    monkeypatch.setattr(headless, "execute_tool_workflow", execute)
+    scripted = ScriptedModel(
+        [calls(tool_call("workflow_write", "start", action="start", source="pass")), answer("Done")],
+    )
+    install_model_providers(monkeypatch, {"default": scripted})
+    result = await run_turn(_config("workflow"), agent="coder", storage=tmp_path, prompt="Start a workflow")
+
+    assert result.completed
+    [(owner_id, turn_id)] = correlations
+    assert owner_id
+    assert owner_id == turn_id
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("saved", [False, True], ids=["inline", "saved"])
 async def test_workflow_calls_and_session_peers(
     tmp_path: Path,

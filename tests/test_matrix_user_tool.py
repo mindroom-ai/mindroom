@@ -855,7 +855,7 @@ async def test_a_team_runs_its_members_toolkit_as_that_member(
     The team's turn answers through another account; without the member's own name the call would be refused.
     """
     with owner_turn(config, paths, agent_name="team"), homeserver.serving_the_toolkit():
-        members = resolve_exact_team_members(
+        members = await resolve_exact_team_members(
             [AGENT],
             config=config,
             runtime_paths=paths,

@@ -64,7 +64,7 @@ from mindroom.tool_system.progress import tool_progress_through
 from mindroom.tool_system.runtime_context import (
     current_execution_identity,
     current_plugins,
-    detached_custom_event_scope,
+    custom_event_scope,
     live_runtime_config,
 )
 from mindroom.tool_system.tool_calls import ToolCallTiming, record_tool_failure, record_tool_success
@@ -1165,7 +1165,7 @@ async def dispatch_external_tool_hooks(
         origin=None,
     )
     hook_registry = resolved.hooks.registry
-    with detached_custom_event_scope(resolved.hooks, resolved.custom_event_context_kwargs):
+    with custom_event_scope(resolved.hooks, resolved.custom_event_context_kwargs):
         if before:
             declined = None
             if hook_registry.has_hooks(EVENT_TOOL_BEFORE_CALL):
@@ -1232,7 +1232,7 @@ def build_tool_hook_middleware(
                 runtime_paths=runtime_paths,
                 origin=origin,
             )
-            with detached_custom_event_scope(resolved.hooks, resolved.custom_event_context_kwargs):
+            with custom_event_scope(resolved.hooks, resolved.custom_event_context_kwargs):
                 return await _execute_bridge(function, run, args, resolved, config, approval_gate, timing)
 
     return middleware

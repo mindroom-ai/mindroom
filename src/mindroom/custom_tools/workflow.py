@@ -896,7 +896,12 @@ def _headless_context() -> DetachedToolRuntime | None:
     ):
         msg = "Workflow call does not belong to this headless turn."
         raise WorkflowRunStoreError(msg)
-    return DetachedToolRuntime(authority, identity, persona=None if child is None else child.persona)
+    return DetachedToolRuntime(
+        authority,
+        identity,
+        correlation_id=host.correlation_id,
+        persona=None if child is None else child.persona,
+    )
 
 
 def _detached_store(context: DetachedToolRuntime) -> closing[WorkflowRunStore]:

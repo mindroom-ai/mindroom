@@ -29,7 +29,7 @@ from tests.conftest import (
 from tests.judgment_helpers import install_judgment_post
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Iterator, Sequence
+    from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator, Sequence
 
     from httpx import Response
 
@@ -40,6 +40,7 @@ if TYPE_CHECKING:
     from mindroom.knowledge.registry import PublishedIndexResolution
     from mindroom.response_turn import ResponseTurnContext
     from mindroom.teams.members import BuiltTeam, ResolvedExactTeamMembers
+    from mindroom.teams.runtime import TeamRunEvent
     from mindroom.tool_system.tool_function import AdaptedToolkit
 
 import pytest
@@ -3520,6 +3521,48 @@ def _finished(content: str) -> RunFinished:
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("leader_delta", "failed", "answer_text"),
+    [("", False, "Final answer"), ("Streamed answer", False, "Streamed answer"), ("", True, "Team execution failed.")],
+)
+async def test_team_sse_only_falls_back_to_terminal_text_without_leader_text_or_failure(
+    team_config: Config,
+    leader_delta: str,
+    answer_text: str,
+    *,
+    failed: bool,
+) -> None:
+    """Member text and pending tool chunks do not count as the leader's streamed answer."""
+
+    async def events() -> AsyncGenerator[TeamRunEvent]:
+        yield MemberEvent("general", "General", "member-run", TextDelta("Member answer"))
+        yield ToolStarted(ToolExecution(tool_name="lookup", tool_args={}, tool_call_id="lookup-1").call)
+        yield TextDelta(leader_delta)
+        if failed:
+            yield RunFinished(TeamRunRecord(run_id="run", team_id="team", status=RunStatus.error, error="Final answer"))
+            msg = "Interrupted stream"
+            raise RuntimeError(msg)
+        yield _finished("Final answer")
+
+    response = await openai_compat._stream_team_completion(
+        "super_team",
+        "team/super_team",
+        events(),
+        team_config,
+        openai_compat._CompletionCost(),
+    )
+    assert isinstance(response, StreamingResponse)
+    body = "".join(
+        [chunk if isinstance(chunk, str) else bytes(chunk).decode() async for chunk in response.body_iterator],
+    )
+    started = '<tool id="1" state="start">lookup()</tool>'
+    interrupted = '<tool id="1" state="done">(interrupted)</tool>'
+    expected = [started, answer_text, interrupted] if leader_delta else [started, interrupted, answer_text]
+    assert _sse_contents(body) == expected
+    assert body.endswith("data: [DONE]\n\n")
+
+
 def _team_events(*events: object) -> Callable[..., AsyncIterator[object]]:
     """Return a ``run_team`` stand-in that yields ``events`` for whatever team it is asked to run."""
 
@@ -3750,7 +3793,8 @@ class TestTeamCompletion:
         ],
         ids=["default", "custom_matrix_identity", "custom_matrix_identity_without_a_trailing_newline"],
     )
-    def test_an_api_team_leader_is_told_it_answers_through_the_api_as_its_members_are(
+    @pytest.mark.asyncio
+    async def test_an_api_team_leader_is_told_it_answers_through_the_api_as_its_members_are(
         self,
         team_config: Config,
         prompts: dict[str, str],
@@ -3773,7 +3817,7 @@ class TestTeamCompletion:
             team_name="super_team",
         )
 
-        built = team_envelope._build_detached_team(
+        built = await team_envelope._build_detached_team(
             "super_team",
             config,
             runtime_paths,
@@ -4483,7 +4527,7 @@ class TestTeamCompletion:
         install_model_providers(monkeypatch, {"default": leader})
         with (
             patch(
-                "mindroom.teams.members.resolve_agent_knowledge_access",
+                "mindroom.teams.members.resolve_agent_knowledge_access_async",
                 return_value=_KnowledgeResolution(knowledge=None),
             ),
             patch("mindroom.teams.members.create_agent", side_effect=RuntimeError("boom")),
@@ -4962,7 +5006,8 @@ class TestTeamCompletion:
         ("mode", "expected"),
         [("collaborate", TeamMode.COLLABORATE), ("coordinate", TeamMode.COORDINATE)],
     )
-    def test_build_team_takes_the_configured_mode_and_id(
+    @pytest.mark.asyncio
+    async def test_build_team_takes_the_configured_mode_and_id(
         self,
         mode: str,
         expected: TeamMode,
@@ -4992,7 +5037,7 @@ class TestTeamCompletion:
             team_name="coord_team",
         )
         install_model_providers(monkeypatch, {"default": ScriptedModel([])})
-        built = team_envelope._build_detached_team(
+        built = await team_envelope._build_detached_team(
             "coord_team",
             config,
             runtime_paths,
@@ -5006,7 +5051,8 @@ class TestTeamCompletion:
         assert (built.spec.leader.id, built.spec.mode) == ("coord_team", expected)
         assert [member.id for member in built.spec.members] == ["general"]
 
-    def test_build_team_openai_compat_does_not_require_persisted_matrix_accounts(
+    @pytest.mark.asyncio
+    async def test_build_team_openai_compat_does_not_require_persisted_matrix_accounts(
         self,
         team_config: Config,
         tmp_path: Path,
@@ -5037,7 +5083,7 @@ class TestTeamCompletion:
             team_name="super_team",
         )
         install_model_providers(monkeypatch, {"default": ScriptedModel([])})
-        built = team_envelope._build_detached_team(
+        built = await team_envelope._build_detached_team(
             "super_team",
             team_config,
             runtime_paths,
@@ -5052,7 +5098,8 @@ class TestTeamCompletion:
         assert [member.id for member in built.spec.members] == ["general", "code"]
         assert not constants.matrix_state_file(runtime_paths=runtime_paths).exists()
 
-    def test_build_team_propagates_team_build_failures(self) -> None:
+    @pytest.mark.asyncio
+    async def test_build_team_propagates_team_build_failures(self) -> None:
         """A team that cannot be built after its members fails the build loudly."""
         config = Config(
             agents={"general": AgentConfig(display_name="GeneralAgent", role="General", rooms=[])},
@@ -5083,7 +5130,7 @@ class TestTeamCompletion:
             patch("mindroom.teams.envelope.build_team_spec", side_effect=RuntimeError("team build failed")),
             pytest.raises(RuntimeError, match="team build failed"),
         ):
-            team_envelope._build_detached_team(
+            await team_envelope._build_detached_team(
                 "coord_team",
                 config,
                 runtime_paths,
@@ -5094,7 +5141,8 @@ class TestTeamCompletion:
                 refresh_scheduler=None,
             )
 
-    def test_build_team_passes_knowledge_to_member_agents(self) -> None:
+    @pytest.mark.asyncio
+    async def test_build_team_passes_knowledge_to_member_agents(self) -> None:
         """Team member creation resolves and passes configured knowledge."""
         from mindroom.config.knowledge import KnowledgeBaseConfig  # noqa: PLC0415
 
@@ -5130,7 +5178,7 @@ class TestTeamCompletion:
         with (
             patch("mindroom.teams.members.create_agent") as mock_create,
             patch(
-                "mindroom.teams.members.resolve_agent_knowledge_access",
+                "mindroom.teams.members.resolve_agent_knowledge_access_async",
                 return_value=_KnowledgeResolution(knowledge=mock_knowledge),
             ),
             patch("mindroom.teams.envelope.build_team_spec", side_effect=build_team_spec),
@@ -5146,7 +5194,7 @@ class TestTeamCompletion:
                 execution_identity=_team_identity("team_with_kb", runtime_paths),
                 team_name="team_with_kb",
             )
-            team_envelope._build_detached_team(
+            await team_envelope._build_detached_team(
                 "team_with_kb",
                 config,
                 runtime_paths,

@@ -5549,11 +5549,12 @@ def test_config_rejects_git_backed_private_knowledge_overlapping_template_conten
         )
 
 
-def test_a_team_member_build_opens_no_conversation_database(tmp_path: Path) -> None:
+@pytest.mark.asyncio
+async def test_a_team_member_build_opens_no_conversation_database(tmp_path: Path) -> None:
     """A member saves through its team's store, so building it leaves its own sessions directory untouched."""
     runtime_paths = _runtime_paths(tmp_path)
     config = _bind_runtime_paths(_test_config(), runtime_paths)
-    members = resolve_exact_team_members(
+    members = await resolve_exact_team_members(
         ["calculator"],
         config=config,
         runtime_paths=runtime_paths,
@@ -5567,7 +5568,8 @@ def test_a_team_member_build_opens_no_conversation_database(tmp_path: Path) -> N
     assert not (agent_state_root_path(tmp_path, "calculator") / "sessions").exists()
 
 
-def test_team_member_matches_solo_agent_construction() -> None:
+@pytest.mark.asyncio
+async def test_team_member_matches_solo_agent_construction() -> None:
     """A team-materialized member must equal the same agent built solo, modulo explicit deltas."""
     config = _test_config()
     runtime_paths = runtime_paths_for(config)
@@ -5581,7 +5583,7 @@ def test_team_member_matches_solo_agent_construction() -> None:
         model=turn_model(config, runtime_paths, "calculator"),
         plugins=config_plugins(config, runtime_paths),
     )
-    members = resolve_exact_team_members(
+    members = await resolve_exact_team_members(
         ["calculator"],
         config=config,
         runtime_paths=runtime_paths,

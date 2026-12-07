@@ -18,9 +18,10 @@ from mindroom.agent_loop.tools import offered_toolkits, toolkit_instructions
 from mindroom.agents import create_agent, team_background_jobs
 from mindroom.ai import run_delegated_child_response
 from mindroom.ai_policy import team_ai_policy_scope, with_ai_policy_scope
+from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.delegation.execution import delegation_call_job
 from mindroom.delegation.state import DelegationExecutor
-from mindroom.knowledge.utils import resolve_agent_knowledge_access
+from mindroom.knowledge.utils import resolve_agent_knowledge_access_async
 from mindroom.loop_hooks import HookTurn, agent_loop_hooks
 from mindroom.prompt_templates import openai_compat_identity, render_prompt_template
 from mindroom.providers import registry as provider_registry
@@ -84,7 +85,7 @@ class ResolvedExactTeamMembers:
         team_name=configured_team_name,
     ),
 )
-def resolve_exact_team_members(
+async def resolve_exact_team_members(
     requested_agent_names: list[str],
     *,
     config: Config,
@@ -96,15 +97,17 @@ def resolve_exact_team_members(
     supports_native_tool_approval: bool = False,
     required_tool_names: Mapping[str, tuple[str, ...]] | None = None,
     configured_team_name: str | None = None,
+    correlation_id: str | None = None,
 ) -> ResolvedExactTeamMembers:
     """Resolve the exact team-member set: each member's model and knowledge, and its build.
 
     Each member's knowledge resolves now, so ``unavailable_bases`` collects what the leader's turn is told is
-    unavailable; the members themselves build on their first delegation.
+    unavailable. Index lookups run off the loop, but refresh scheduling stays on it. The members themselves build on
+    their first delegation.
     """
     knowledge: dict[str, AgentKnowledge | None] = {}
     for agent_name in requested_agent_names:
-        knowledge_resolution = resolve_agent_knowledge_access(
+        knowledge_resolution = await resolve_agent_knowledge_access_async(
             agent_name,
             config,
             runtime_paths,
@@ -115,7 +118,14 @@ def resolve_exact_team_members(
             unavailable_bases.update(knowledge_resolution.unavailable)
         knowledge[agent_name] = knowledge_resolution.knowledge
     model_names = {agent_name: active_model_names[agent_name] for agent_name in requested_agent_names}
-    plugins = current_plugins(config, runtime_paths)
+
+    def load_roster() -> tuple[list[str], ConfigPlugins]:
+        return (
+            [config.get_agent(agent_name).display_name for agent_name in requested_agent_names],
+            current_plugins(config, runtime_paths),
+        )
+
+    display_names, plugins = await run_blocking_until_complete(load_roster)
 
     @with_ai_policy_scope(
         lambda **_: team_ai_policy_scope(config, requested_agent_names, team_name=configured_team_name),
@@ -140,21 +150,21 @@ def resolve_exact_team_members(
             required_tool_names=(required_tool_names or {}).get(agent_name, ()),
             delegation_executor=DelegationExecutor(
                 run_child=run_delegated_child_response,
-                run_direct_child=run_delegated_child_response,
+                run_direct_child=partial(run_delegated_child_response, correlation_id=correlation_id),
                 build_job=delegation_call_job,
             ),
         )
 
     return ResolvedExactTeamMembers(
         requested_agent_names=requested_agent_names,
-        display_names=[config.get_agent(agent_name).display_name for agent_name in requested_agent_names],
+        display_names=display_names,
         model_names=model_names,
         plugins=plugins,
         build=build,
     )
 
 
-def resolve_team_members(
+async def resolve_team_members(
     agent_names: Sequence[str],
     orchestrator: OrchestratorRuntime,
     execution_identity: ToolExecutionIdentity | None,
@@ -183,7 +193,7 @@ def resolve_team_members(
         missing_agent_names = [name for name in requested_agent_names if name not in materializable_agent_names]
         if missing_agent_names:
             raise ValueError(not_materializable_team_agents_message(missing_agent_names, prefix=reason_prefix))
-    return resolve_exact_team_members(
+    return await resolve_exact_team_members(
         requested_agent_names,
         config=config,
         runtime_paths=orchestrator.runtime_paths,

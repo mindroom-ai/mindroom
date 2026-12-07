@@ -9,7 +9,6 @@ leader hooks and storage, yielding raw events rather than a reply document.
 
 from __future__ import annotations
 
-import asyncio
 from contextlib import aclosing, contextmanager
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -317,7 +316,7 @@ def _leader_run(
 # ---------------------------------------------------------------------------
 
 
-def _build_detached_team(
+async def _build_detached_team(
     team_name: str,
     config: Config,
     runtime_paths: RuntimePaths,
@@ -327,6 +326,7 @@ def _build_detached_team(
     refresh_scheduler: KnowledgeRefreshScheduler | None,
     *,
     models: TeamTurnModelSelection,
+    correlation_id: str | None = None,
 ) -> BuiltTeam:
     """Build one configured team, whose members build on their first delegation.
 
@@ -335,7 +335,7 @@ def _build_detached_team(
     team_config = config.teams[team_name]
     config.assert_team_agents_supported(team_config.agents, team_name=team_name)
 
-    team_members = resolve_exact_team_members(
+    team_members = await resolve_exact_team_members(
         team_config.agents,
         config=config,
         runtime_paths=runtime_paths,
@@ -343,17 +343,21 @@ def _build_detached_team(
         unavailable_bases=unavailable_bases,
         refresh_scheduler=refresh_scheduler,
         active_model_names=models.member_model_names,
+        correlation_id=correlation_id,
     )
-    return build_team_spec(
-        members=team_members,
-        mode=TeamMode(team_config.mode),
-        config=config,
-        runtime_paths=runtime_paths,
-        scope_context=scope_context,
-        execution_identity=execution_identity,
-        model_name=models.team_model_name,
-        configured_team_name=team_name,
-        timezone=entity_timezone(config, team_name),
+    return await run_blocking_until_complete(
+        partial(
+            build_team_spec,
+            members=team_members,
+            mode=TeamMode(team_config.mode),
+            config=config,
+            runtime_paths=runtime_paths,
+            scope_context=scope_context,
+            execution_identity=execution_identity,
+            model_name=models.team_model_name,
+            configured_team_name=team_name,
+            timezone=entity_timezone(config, team_name),
+        ),
     )
 
 
@@ -391,9 +395,16 @@ async def detached_team_events(
                 team_name=team_name,
             ),
         )
-        built = await run_blocking_until_complete(
-            partial(
-                _build_detached_team,
+        ctx = detached_turn_context(
+            team_name,
+            session_id=None,
+            execution_identity=execution_identity,
+            prompt=prompt,
+            thread_history=thread_history,
+        )
+        # Drain member knowledge and spec preparation before releasing the detached session on cancellation.
+        built = await run_coroutine_until_complete(
+            _build_detached_team(
                 team_name,
                 config,
                 runtime_paths,
@@ -402,6 +413,7 @@ async def detached_team_events(
                 unavailable_bases,
                 refresh_scheduler,
                 models=team_models,
+                correlation_id=ctx.correlation_id,
             ),
         )
         logger.info(
@@ -410,13 +422,6 @@ async def detached_team_events(
             mode=built.spec.mode.value,
             members=len(built.spec.members),
             session_id=session_id,
-        )
-        ctx = detached_turn_context(
-            team_name,
-            session_id=None,
-            execution_identity=execution_identity,
-            prompt=prompt,
-            thread_history=thread_history,
         )
         ctx = replace(ctx, transient_enrichment_items=append_knowledge_availability_enrichment((), unavailable_bases))
         prepared = await prepare_materialized_team_execution(
@@ -1044,19 +1049,15 @@ class _TeamTurn:
         )
 
 
-def _team_turn(spec: TeamTurnSpec, ctx: ResponseTurnContext, config: Config) -> _TeamTurn | FailedReply:
-    """Resolve the team's members and return the turn's constants, or the reply that explains why it cannot run.
-
-    Resolving the members' knowledge reads the filesystem, so the caller runs this off the event loop
-    (#1260); the members themselves build on their first delegation.
-    """
+async def _team_turn(spec: TeamTurnSpec, ctx: ResponseTurnContext, config: Config) -> _TeamTurn | FailedReply:
+    """Resolve the team's members and return the turn's constants, or the reply that explains why it cannot run."""
     orchestrator = spec.orchestrator
     if not ctx.session_id:
         msg = "team response turns require ResponseTurnContext.session_id"
         raise ValueError(msg)
     unavailable_bases: dict[str, KnowledgeAvailabilityDetail] = {}
     try:
-        team_members = resolve_team_members(
+        team_members = await resolve_team_members(
             spec.agent_names,
             orchestrator,
             ctx.execution_identity,
@@ -1117,7 +1118,7 @@ async def _team_response_stream(
     config: Config,
     sinks: TurnSinks,
 ) -> AsyncIterator[TeamStreamChunk]:
-    turn = await asyncio.to_thread(_team_turn, spec, ctx, config)
+    turn = await _team_turn(spec, ctx, config)
     if isinstance(turn, FailedReply):
         # A turn whose members cannot run ran nothing to record; its message and this reply stay in the thread.
         model_label, provider = model_error_labels(sinks.active_model() if sinks.active_model is not None else None)
