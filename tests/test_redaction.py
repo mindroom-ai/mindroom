@@ -751,6 +751,31 @@ def test_document_redaction_withholds_yaml_block_scalars_under_sensitive_keys(he
     assert redact_sensitive_text(text) == redact_config_text(text) == legacy
 
 
+@pytest.mark.parametrize("tail", ["# comment\n  |-\n  secret", "&a # comment\n  secret"])
+def test_document_redaction_withholds_yaml_values_after_comments(tail: str) -> None:
+    """A YAML comment can precede the sensitive value on a later line."""
+    assert redact_document_text(f"password: {tail}\nnext: ok") == (f"password: {REDACTED}", True)
+
+
+@pytest.mark.parametrize(
+    ("prefix", "value"),
+    [("password: ", "!mysecret"), ("password:", "#not-a-comment"), ("password= ", "# not YAML")],
+)
+def test_document_redaction_keeps_the_next_line_after_single_line_values(prefix: str, value: str) -> None:
+    """Ordinary one-line assignments must not trigger multiline withholding."""
+    assert redact_document_text(f"{prefix}{value}\nnext: ok") == (f"{prefix}{REDACTED}\nnext: ok", False)
+
+
+@pytest.mark.parametrize("unit", ["password=&a&", "password: &a:"], ids=["query", "colon"])
+def test_document_redaction_stays_linear_over_many_anchor_like_values(unit: str) -> None:
+    """YAML lookahead must not rescan the same long non-whitespace suffix per assignment."""
+    line = unit * (256_000 // len(unit))
+    with cpu_budget(0.5):
+        redacted = redact_document_text(f"{line}\npassword=example")
+
+    assert redacted == (f"{line}\npassword={REDACTED}", False)
+
+
 @pytest.mark.parametrize(
     ("before_boundary", "after_boundary", "expected", "incomplete"),
     [

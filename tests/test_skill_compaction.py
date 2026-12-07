@@ -282,6 +282,24 @@ async def test_long_evidence_that_cannot_be_safely_redacted_is_not_applied(
     assert _snapshot(used_library.root) == before
 
 
+@pytest.mark.parametrize("tail", ["# comment\n  |-\n  synthetic-value", "&a # comment\n  synthetic-value"])
+def test_commented_yaml_credentials_leave_skill_evidence_incomplete(library: _Library, tail: str) -> None:
+    """A later-line credential is withheld and marks the evidence as truncated even with room in the budget."""
+    markdown = _markdown(body=f"password: {tail}\nLast rule.")
+    skill = _skill(library.root, markdown=markdown)
+    text_sizes = {"SKILL.md": len(markdown.encode())}
+    skill_fd = os.open(skill, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        evidence, truncated = compaction.prepare_skill_evidence(skill_fd, text_sizes, frozenset(), 0, 4_000)
+    finally:
+        os.close(skill_fd)
+
+    assert truncated
+    assert f"password: {REDACTED}\n[File truncated: evidence limit or redaction.]" in evidence
+    assert "synthetic-value" not in evidence
+    assert "Last rule." not in evidence
+
+
 @pytest.mark.asyncio
 async def test_auto_compaction_fits_multilingual_evidence_by_character_count(
     used_library: _Library,

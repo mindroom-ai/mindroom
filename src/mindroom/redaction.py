@@ -69,7 +69,7 @@ _API_KEY_MESSAGE_PATTERN = re.compile(
 )
 _ASSIGNMENT_PREFIX_PATTERN = re.compile(
     r"(?<![A-Za-z0-9_.-])"
-    r"(?P<open>[\"']?)(?P<key>[A-Za-z0-9_.-]++)(?P<close>[\"']?)[^\S\r\n]*+(?::|=(?!=))[^\S\r\n]*+",
+    r"(?P<open>[\"']?)(?P<key>[A-Za-z0-9_.-]++)(?P<close>[\"']?)[^\S\r\n]*+(?P<sep>:|=(?!=))[^\S\r\n]*+",
     re.IGNORECASE,
 )
 _NEXT_ASSIGNMENT_PATTERN = re.compile(
@@ -78,9 +78,9 @@ _NEXT_ASSIGNMENT_PATTERN = re.compile(
     re.IGNORECASE,
 )
 _ASSIGNMENT_VALUE_TERMINATOR_PATTERN = re.compile(r"[\r\n,&)\]}\"']")
-# YAML's literal/folded headers can include a tag or anchor, indentation, chomping, and a comment.
-_YAML_BLOCK_SCALAR_HEADER = re.compile(
-    r"(?:[&!]\S*+[ \t]++){0,2}[|>](?:[1-9][+-]?|[+-][1-9]?)?[ \t]*+(?:#[^\r\n]*)?(?=[\r\n\x85\u2028\u2029]|\Z)",
+# YAML's literal/folded indicators can include indentation, chomping, and a trailing comment.
+_YAML_BLOCK_SCALAR_INDICATOR = re.compile(
+    r"[|>](?:[1-9][+-]?|[+-][1-9]?)?[ \t]*+(?=#|[\r\n\x85\u2028\u2029]|\Z)",
 )
 # A quoted value runs to its closing quote on its line; a backslash escapes the next character, a line break included.
 _QUOTED_VALUE_PATTERNS = {
@@ -441,6 +441,21 @@ def _forward_match_start(pattern: re.Pattern[str], value: str) -> Callable[[int]
     return lookup
 
 
+def _starts_yaml_multiline_secret(value: str, start: int, *, next_ws: Callable[[int], int]) -> bool:
+    """Recognize a block indicator or a comment that leaves the value on a later line."""
+    pos = start
+    for _ in range(2):  # YAML permits one anchor and one tag.
+        if pos >= len(value) or value[pos] not in "&!":
+            break
+        end = next_ws(pos)
+        if end >= len(value) or value[end] not in " \t":
+            break
+        pos = end + 1
+        while pos < len(value) and value[pos] in " \t":
+            pos += 1
+    return pos < len(value) and (value[pos] == "#" or _YAML_BLOCK_SCALAR_INDICATOR.match(value, pos) is not None)
+
+
 def _rest_of_text_span(value: str, start: int) -> tuple[int, None, int] | None:
     """Return the text from ``start`` on, without its leading whitespace, as a value whose end cannot be known."""
     start = cast("re.Match[str]", _LEADING_WHITESPACE_PATTERN.match(value, start)).end()
@@ -509,6 +524,7 @@ def _redact_secret_assignments(value: str, *, document: bool) -> tuple[str, bool
     incomplete = False
     literal_terminator = _forward_match_start(_ASSIGNMENT_VALUE_TERMINATOR_PATTERN, value)
     next_assignment = _forward_match_start(_NEXT_ASSIGNMENT_PATTERN, value)
+    next_ws = _forward_match_start(_WHITESPACE_PATTERN, value)
 
     def unquoted_value_end(value_start: int) -> int:
         return min(literal_terminator(value_start), next_assignment(value_start))
@@ -519,8 +535,14 @@ def _redact_secret_assignments(value: str, *, document: bool) -> tuple[str, bool
         classification = _classify_key(prefix_match.group("key"))
         if not classification.is_secret:
             continue
-        if document and _YAML_BLOCK_SCALAR_HEADER.match(value, search_start):
-            # The scalar may sit in a YAML fragment or a code fence; don't guess where its body ends.
+        if (
+            document
+            and prefix_match.group("sep") == ":"
+            and 0 < search_start < len(value)
+            and value[search_start - 1] in " \t"
+            and _starts_yaml_multiline_secret(value, search_start, next_ws=next_ws)
+        ):
+            # The value may sit in a YAML fragment or a code fence; don't guess where its body ends.
             spans.append((search_start, len(value)))
             incomplete = True
             break
