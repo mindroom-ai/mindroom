@@ -19,6 +19,7 @@ from mindroom.logging_config import get_logger
 from mindroom.message_target import MessageTarget
 from mindroom.tool_system.context_bound_streams import context_bound_async_stream
 from mindroom.tool_system.context_scope import (
+    current_tool_call,
     detached_requester_context,
     get_detached_requester_context,
     get_tool_runtime_context,
@@ -56,6 +57,7 @@ if TYPE_CHECKING:
     from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
     from mindroom.response_turn import PausedAttempt
     from mindroom.runtime_protocols import OrchestratorRuntime
+    from mindroom.tool_system.invocation import ToolCall
     from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity
     from mindroom.workers.models import WorkerReadyProgress
@@ -81,6 +83,7 @@ __all__ = [
     "current_execution_identity",
     "current_plugins",
     "detached_authority_scope",
+    "detached_custom_event_scope",
     "detached_judgment_observation",
     "detached_tool_scope",
     "emit_custom_event",
@@ -963,17 +966,52 @@ def get_tool_runtime_media_attachment(
     return context.runtime_media_attachments.get(attachment_id.strip())
 
 
+@dataclass(slots=True)
+class _DetachedCustomEventScope:
+    call: ToolCall | None  # An external hook phase may have no invocation frame.
+    hooks: HookBindings
+    fields: Callable[[str], dict[str, Any]]
+    active: bool = True
+
+
+_DETACHED_CUSTOM_EVENT_SCOPE: ContextVar[_DetachedCustomEventScope | None] = ContextVar(
+    "detached_custom_event_scope",
+    default=None,
+)
+
+
+@contextmanager
+def detached_custom_event_scope(hooks: HookBindings, fields: Callable[[str], dict[str, Any]]) -> Iterator[None]:
+    """Bind a detached call or external hook phase's custom-event fields, without granting requester authority."""
+    scope = None
+    if get_tool_runtime_context() is None:
+        scope = _DetachedCustomEventScope(current_tool_call(), hooks, fields)
+    token = _DETACHED_CUSTOM_EVENT_SCOPE.set(scope)
+    try:
+        yield
+    finally:
+        if scope is not None:
+            scope.active = False  # Tasks that copied the context still share the scope object.
+        _DETACHED_CUSTOM_EVENT_SCOPE.reset(token)
+
+
 async def emit_custom_event(
     plugin_name: str,
     event_name: str,
     payload: dict[str, object],
 ) -> None:
     """Emit a namespaced custom hook event from tool code on the primary process."""
-    validate_event_name(event_name)
+    event_name = validate_event_name(event_name, allow_builtin=False)
     context = get_tool_runtime_context()
     if context is None:
-        msg = "emit_custom_event() requires an active tool runtime context"
-        raise RuntimeError(msg)
+        scope = _DETACHED_CUSTOM_EVENT_SCOPE.get()
+        if scope is None or not scope.active or scope.call is not current_tool_call():
+            msg = "emit_custom_event() requires an active tool runtime context"
+            raise RuntimeError(msg)
+        if scope.hooks.registry.has_hooks(event_name):
+            hook_context = CustomEventContext(**scope.fields(event_name), payload=payload, source_plugin=plugin_name)
+            await emit(scope.hooks.registry, event_name, hook_context)
+        return
     if not context.hooks.registry.has_hooks(event_name):
         return
 
@@ -1017,9 +1055,14 @@ def tool_runtime_context(context: ToolRuntimeContext | None) -> Iterator[None]:
 
 @contextmanager
 def detached_tool_scope(identity: ToolExecutionIdentity | None) -> Iterator[None]:
-    """Run as ``identity`` outside any Matrix conversation, clearing the context of one that encloses this scope."""
+    """Run as ``identity`` without inheriting a Matrix context or a detached custom-event scope."""
     with tool_runtime_context(None), bind_detached_execution_identity(identity):
-        yield
+        # Batch hooks can run here before a new tool call replaces the enclosing call frame.
+        token = _DETACHED_CUSTOM_EVENT_SCOPE.set(None)
+        try:
+            yield
+        finally:
+            _DETACHED_CUSTOM_EVENT_SCOPE.reset(token)
 
 
 @contextmanager
