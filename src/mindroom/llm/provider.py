@@ -360,6 +360,11 @@ class TurnCompleted:
     raw_stop_reason: str | None = None
     omitted_optional_tail: bool = False
 
+    @property
+    def context_window_exceeded(self) -> bool:
+        """Whether the provider signaled context exhaustion as a terminal event."""
+        return self.stop_reason == "output_limit" and self.raw_stop_reason == "model_context_window_exceeded"
+
 
 type StreamEvent = (
     TextDelta | ReasoningDelta | ToolCallReady | UsageReported | StreamProgress | ModelSelected | TurnCompleted

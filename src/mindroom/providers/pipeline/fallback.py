@@ -12,7 +12,7 @@ from __future__ import annotations
 import asyncio
 import time
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from mindroom.llm.errors import (
     PROVIDER_LOGIN_REQUIRED,
@@ -30,6 +30,7 @@ from mindroom.llm.provider import (
     ReportedUsage,
     StructuredOutput,
     TurnCompleted,
+    UsageReported,
     commits_attempt,
     json_output_prompt,
 )
@@ -166,7 +167,7 @@ async def _sendable(
     request: ModelRequest,
     *,
     primary_structured_output: StructuredOutput,
-) -> tuple[ModelProvider, ModelRequest] | None:
+) -> tuple[ModelProvider, ModelRequest] | Literal["context_window"] | None:
     """Return a fallback's provider and compatible request, or None when it cannot take the request.
 
     A fallback that cannot be built or sized, such as one whose SDK is missing, is skipped like one the request does
@@ -201,8 +202,24 @@ async def _sendable(
         return None
     if not fits:
         logger.warning("model_fallback_skipped", model=member.name, reason="context_window")
-        return None
+        return "context_window"
     return provider, sent
+
+
+def _check_terminal_context_rejection(event: TurnCompleted, provider: ModelProvider, usage: ReportedUsage) -> None:
+    """Handle an empty provider context stop like a raised context error, retaining the attempt's usage."""
+    message = event.message
+    if not event.context_window_exceeded or message.get_content_string().strip() or message.tool_calls:
+        return
+    if message.metrics.reported and (usage.pending is not None or usage.settled is None):
+        usage.observe(UsageReported(message.metrics, final=False))
+    msg = "Model stopped with model_context_window_exceeded before completing the response"
+    raise ContextWindowExceeded(msg, provider=provider.identity.provider, provider_code=event.raw_stop_reason)
+
+
+def _fallback_turn(event: TurnCompleted, model_name: str, *, omitted_optional_tail: bool) -> TurnCompleted:
+    event.message.meta = replace(event.message.meta, attempt_rewritten=True, fallback_model=model_name)
+    return replace(event, omitted_optional_tail=True) if omitted_optional_tail else event
 
 
 def _in_turn(
@@ -245,6 +262,7 @@ async def fallback_stream(  # noqa: C901 - one linear loop over attempts and the
     seen = {member.cooldown_key: _COOLDOWN_UNTIL.get(member.cooldown_key) for member in members}
     failure: tuple[str, ProviderError] | None = None
     login_required_provider = None
+    excluded_by_size = False
     for member in members:
         is_fallback = member is not primary
         target = (
@@ -252,10 +270,10 @@ async def fallback_stream(  # noqa: C901 - one linear loop over attempts and the
             if is_fallback
             else (inner, _primary_request(request))
         )
-        if target is None:
+        if target is None or target == "context_window":
+            excluded_by_size |= target == "context_window"
             continue
         provider, sent = target
-        omitted_optional_tail = request.optional_tail_id is not None and sent.optional_tail_id is None
         _log_fallback(failure, to_model=member.name)
         committed = False
         usage = ReportedUsage()
@@ -271,15 +289,21 @@ async def fallback_stream(  # noqa: C901 - one linear loop over attempts and the
                 async for event in events:
                     usage.observe(event)
                     committed = committed or commits_attempt(event)
+                    if (
+                        not pinned
+                        and sent.requires_optional_tail
+                        and not committed
+                        and isinstance(event, TurnCompleted)
+                    ):
+                        _check_terminal_context_rejection(event, provider, usage)
                     if not is_fallback or not isinstance(event, TurnCompleted):
                         yield event
                         continue
-                    event.message.meta = replace(
-                        event.message.meta,
-                        attempt_rewritten=True,
-                        fallback_model=member.name,
+                    yield _fallback_turn(
+                        event,
+                        member.name,
+                        omitted_optional_tail=request.optional_tail_id is not None and sent.optional_tail_id is None,
                     )
-                    yield replace(event, omitted_optional_tail=True) if omitted_optional_tail else event
         except ProviderError as error:
             defer_transient = request.overrides.transient_retries == "caller" and error.retryable
             rejects_required_input = request.requires_optional_tail and isinstance(error, ContextWindowExceeded)
@@ -288,6 +312,7 @@ async def fallback_stream(  # noqa: C901 - one linear loop over attempts and the
                 _remember_reset(member.cooldown_key, error, committed=committed)
             if committed or not can_fail_over:
                 raise
+            excluded_by_size |= rejects_required_input
             failure = (member.name, error)
             if isinstance(error, AuthenticationFailed) and error.code == PROVIDER_LOGIN_REQUIRED:
                 login_required_provider = login_required_provider or error.provider
@@ -298,7 +323,7 @@ async def fallback_stream(  # noqa: C901 - one linear loop over attempts and the
             yield report
     # The request's own model is never skipped, so a failure ends the chain.
     assert failure is not None
-    if request.requires_optional_tail:
+    if request.requires_optional_tail and excluded_by_size:
         msg = "No model route could serve the continuation with its required input."
         raise RequiredInputUnavailableError(msg) from failure[1]
     raise failure[1]

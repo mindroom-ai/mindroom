@@ -13,7 +13,9 @@ from mindroom.agent_cli.lifetime import current_cli_lifetime
 from mindroom.agent_loop.model_loop import ContinueText, PassText
 from mindroom.approval.tool_approval import tool_may_require_approval, toolkit_approval_alias
 from mindroom.approval.tool_owners import agent_rooms_preserved, check_prepared_catalog_authority
+from mindroom.authorization import ReplyMembershipPendingError
 from mindroom.background_tasks import run_coroutine_until_complete
+from mindroom.constants import WORKFLOW_PEER_ACK_SEQS, WORKFLOW_PEER_CONTINUED, WORKFLOW_PEER_CONTINUED_ANSWER
 from mindroom.delegation.lifecycle import running_child_run
 from mindroom.delegation.state import child_execution_identity
 from mindroom.history.policy import resolve_history_preparation_inputs
@@ -65,9 +67,6 @@ __all__ = [
 ]
 
 _PEER_ENGINE: ContextVar[WorkflowEngine | None] = ContextVar("headless_workflow_peer_engine", default=None)
-_PEER_CONTINUED = "workflow_peer_continued"
-_PEER_CONTINUED_ANSWER = "workflow_peer_continued_answer"
-_PEER_RECEIPT = "workflow_peer_ack_seqs"
 _MAIL_HEADER = "Unread workflow peer messages:\n"
 _PEER_READER = ToolKey("workflow_peers", "read_peer_messages")
 
@@ -116,15 +115,18 @@ def _offered_peer_reader(build: AgentBuild) -> ToolFunction | None:
     return None
 
 
-def _minimal_peer_read_allowed(state: LoopState, live: Config) -> bool:
+async def _minimal_peer_read_allowed(state: LoopState) -> bool:
     lifetime = current_cli_lifetime()
     owner = lifetime.owner if lifetime is not None else None
     if owner is None or owner.catalog.run.run_id != state.record.run_id:
         return False
     try:
-        return check_prepared_catalog_authority(owner.catalog, key=_PEER_READER) is live
-    except PermissionError:
+        # Do not trigger the CLI's reload-stop behavior for a tool the model did not call.
+        check_prepared_catalog_authority(owner.catalog, key=_PEER_READER)
+        await owner.authorize_prepared_read(_PEER_READER)
+    except (PermissionError, ReplyMembershipPendingError):
         return False
+    return True
 
 
 def _managed_peer_read_allowed(build: AgentBuild, runtime_paths: RuntimePaths) -> bool:
@@ -142,7 +144,6 @@ def _managed_peer_read_allowed(build: AgentBuild, runtime_paths: RuntimePaths) -
 
 def _reloaded_peer_read_allowed(
     build: AgentBuild,
-    state: LoopState,
     config: Config,
     live: Config,
     runtime_paths: RuntimePaths,
@@ -152,9 +153,7 @@ def _reloaded_peer_read_allowed(
         return False
     key = _PEER_READER
     alias = toolkit_approval_alias(live, config_plugins(live, runtime_paths).tools, key.toolkit, key.function)
-    if tool_may_require_approval(live, key.function, alias, agent_name=agent_name):
-        return False
-    return build.surface.mode != "minimal" or _minimal_peer_read_allowed(state, live)
+    return not tool_may_require_approval(live, key.function, alias, agent_name=agent_name)
 
 
 async def _inbox(child: DelegationChild) -> _Inbox | None:
@@ -214,21 +213,23 @@ async def _commit_delivery(
     session: ConversationSession,
 ) -> None:
     """Save the accepted turn and its receipt before committing the cursor in the separate workflow store."""
-    metadata = state.record.metadata = {**(state.record.metadata or {}), _PEER_RECEIPT: list(delivery.seqs)}
+    metadata = state.record.metadata = {**(state.record.metadata or {}), WORKFLOW_PEER_ACK_SEQS: list(delivery.seqs)}
     checkpoint = replace(state.record, messages=list(state.history_messages))
     if await save_run_checkpoint(transcript, session, checkpoint) == "written":
         store, run_id, reader, _names = delivery.inbox
         await asyncio.to_thread(ack_unread, store, run_id, reader, delivery.seqs)
-    metadata.pop(_PEER_RECEIPT)
+    metadata.pop(WORKFLOW_PEER_ACK_SEQS)
 
 
 async def reconcile_peer_delivery(child: DelegationChild, record: RunRecord) -> None:
     """Finish a saved acknowledgement if the primary died before committing the workflow cursor."""
-    seqs = (record.metadata or {}).get(_PEER_RECEIPT)
+    metadata = record.metadata or {}
+    seqs = metadata.get(WORKFLOW_PEER_ACK_SEQS)
     if not seqs or (inbox := await _inbox(child)) is None:
         return
     store, run_id, reader, _names = inbox
     await asyncio.to_thread(ack_unread, store, run_id, reader, seqs)
+    metadata.pop(WORKFLOW_PEER_ACK_SEQS)
 
 
 def _live_input_limit(
@@ -295,10 +296,12 @@ def peer_mail_hooks(  # noqa: C901 - Counts branches across the independent hook
             or not _managed_peer_read_allowed(build, runtime_paths)
         ):
             return None
+        if build.surface.mode == "minimal" and not await _minimal_peer_read_allowed(state):
+            return None
         if live is None or live is config:
             limit = initial_limit
         else:
-            if not _reloaded_peer_read_allowed(build, state, config, live, runtime_paths):
+            if not _reloaded_peer_read_allowed(build, config, live, runtime_paths):
                 return None
             limit = _live_input_limit(
                 live,
@@ -321,8 +324,8 @@ def peer_mail_hooks(  # noqa: C901 - Counts branches across the independent hook
         metadata = state.record.metadata
         text = answer.get_content_string()
         has_text = bool(text.strip())
-        if metadata is not None and metadata.get(_PEER_CONTINUED) and has_text:
-            metadata[_PEER_CONTINUED_ANSWER] = text
+        if metadata is not None and metadata.get(WORKFLOW_PEER_CONTINUED) and has_text:
+            metadata[WORKFLOW_PEER_CONTINUED_ANSWER] = text
         if staged is not None and request.optional_tail_id == staged.message.id and (answer.tool_calls or has_text):
             await run_coroutine_until_complete(_commit_delivery(state, staged, transcript, session))
 
@@ -330,7 +333,7 @@ def peer_mail_hooks(  # noqa: C901 - Counts branches across the independent hook
         metadata = state.record.metadata or {}
         if (
             not state.can_request
-            or metadata.get(_PEER_CONTINUED)
+            or metadata.get(WORKFLOW_PEER_CONTINUED)
             or turn.omitted_optional_tail
             or not (text := turn.message.get_content_string()).strip()
         ):
@@ -338,7 +341,7 @@ def peer_mail_hooks(  # noqa: C901 - Counts branches across the independent hook
         if await load_delivery(state, first_only=True) is None:
             return PassText()
         # Also retained on a pause, so resuming the same run does not restore its allowance.
-        state.record.metadata = {**metadata, _PEER_CONTINUED: True, _PEER_CONTINUED_ANSWER: text}
+        state.record.metadata = {**metadata, WORKFLOW_PEER_CONTINUED: True, WORKFLOW_PEER_CONTINUED_ANSWER: text}
         return ContinueText(requires_optional_input=True)
 
     return stage, acknowledge, continue_for_mail
@@ -347,9 +350,9 @@ def peer_mail_hooks(  # noqa: C901 - Counts branches across the independent hook
 def peer_continuation_answer(record: RunRecord, *, structured: bool) -> str:
     """Hand over only the final answer for a schema, not a draft and its revision concatenated."""
     metadata = record.metadata or {}
-    if structured and metadata.get(_PEER_CONTINUED):
+    if structured and metadata.get(WORKFLOW_PEER_CONTINUED):
         # A mid-turn fold may have replaced the last accepted answer with a summary.
-        fallback = metadata.get(_PEER_CONTINUED_ANSWER)
+        fallback = metadata.get(WORKFLOW_PEER_CONTINUED_ANSWER)
         return next(
             (
                 text

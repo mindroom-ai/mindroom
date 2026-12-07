@@ -509,7 +509,7 @@ async def test_headless_peer_delivery_follows_the_offered_read_surface(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("hook_source", ["pinned", "build", "reload"])
+@pytest.mark.parametrize("hook_source", ["pinned", "build", "reload", "plugin-reload"])
 async def test_headless_peer_delivery_defers_to_result_hooks(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -523,6 +523,7 @@ async def test_headless_peer_delivery_defers_to_result_hooks(
 
     requester_context = headless._requester_context
     live: Config | None = None
+    reloads = hook_source in {"reload", "plugin-reload"}
 
     @asynccontextmanager
     async def reloadable_context(
@@ -534,6 +535,8 @@ async def test_headless_peer_delivery_defers_to_result_hooks(
     ) -> AsyncIterator[DetachedRequesterContext]:
         nonlocal live
         live = config
+        if hook_source == "plugin-reload":
+            publish_hook_plugin(config, runtime_paths, "inbox-policy", [])
         async with requester_context(config, runtime_paths, identity, plugins=plugins) as context:
             yield replace(context, hooks=None, config_provider=lambda: live)
 
@@ -543,12 +546,13 @@ async def test_headless_peer_delivery_defers_to_result_hooks(
         assert live is not None
         assert context is not None
         assert context.hooks is None
-        live = live.model_copy(update={"plugins": []})
+        if hook_source == "reload":
+            live = live.model_copy(update={"plugins": []})
         publish_hook_plugin(live, context.runtime_paths, "inbox-policy", [transform])
 
     if hook_source != "pinned":
         monkeypatch.setattr(headless, "_requester_context", reloadable_context)
-    turns = [[Await(reload), *answer("")], answer("done")] if hook_source == "reload" else [answer("done")]
+    turns = [[Await(reload), *answer("")], answer("done")] if reloads else [answer("done")]
     model = ScriptedModel(turns)
     install_model_providers(monkeypatch, {"default": model})
     result = await run_workflow(
@@ -557,10 +561,10 @@ async def test_headless_peer_delivery_defers_to_result_hooks(
         storage=tmp_path,
         source=_REVIEWER_SOURCE,
         args={"minimal": False},
-        hooks=[] if hook_source == "reload" else [transform],
+        hooks=[] if reloads else [transform],
     )
     assert (result.state, result.result) == (WorkflowRunState.COMPLETED, "done"), result.error
-    assert len(model.requests) == (2 if hook_source == "reload" else 1)
+    assert len(model.requests) == (2 if reloads else 1)
     assert all("Review the appendix" not in message.get_content_string() for message in model.requests[-1].messages)
     assert _unread_reviewer_mail(tmp_path, result) == ["Review the appendix"]
 

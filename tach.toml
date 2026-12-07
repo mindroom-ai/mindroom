@@ -4093,6 +4093,8 @@ depends_on = [
     "mindroom.agent_cli.lifetime",
     "mindroom.approval.tool_approval",
     "mindroom.approval.tool_owners",
+    "mindroom.authorization",
+    "mindroom.constants",
     "mindroom.history.policy",
     "mindroom.history.request_size",
     "mindroom.history.run_checkpoint",

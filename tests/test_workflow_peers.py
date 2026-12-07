@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 import pytest_asyncio
 
-from mindroom import secret_requests
+from mindroom import authorization, secret_requests
 from mindroom import workflow as workflow_sdk
 from mindroom.agents import create_agent
 from mindroom.api.listener import serve_listener
@@ -46,7 +46,7 @@ from mindroom.hooks.decorators import hook
 from mindroom.hooks.types import EVENT_TOOL_BEFORE_BATCH, EVENT_TOOL_BEFORE_CALL
 from mindroom.llm.errors import ContextWindowExceeded, ProviderUnavailable
 from mindroom.llm.messages import Message
-from mindroom.llm.provider import TurnCompleted
+from mindroom.llm.provider import TurnCompleted, UsageReported
 from mindroom.orchestration import tool_job_runtime as coordinator_module
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.wrapped import WrappedProvider
@@ -83,6 +83,7 @@ from tests.conftest import (
 )
 from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call, usage
 from tests.fakes.summary_model import summary_model
+from tests.minimal_agent_fixtures import agent_cli_api  # noqa: F401 - pytest fixture
 from tests.test_workflow_local_integration import LocalWorkflowStack
 from tests.tool_job_helpers import JobApprovalCards, toolkit_job_tools
 from tests.workflow_helpers import NodeFailed, WorkflowStack, set_run, workflow_stack
@@ -391,10 +392,13 @@ async def test_mail_only_continuation_keeps_fallback_answer_if_mail_does_not_fit
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fallback_count", [0, 1, 2], ids=["single-route", "exhausted", "another-route"])
+@pytest.mark.parametrize("terminal_stop", [False, True], ids=["exception", "terminal-stop"])
 async def test_mail_only_continuation_handles_provider_context_rejection(
     stack: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
     fallback_count: int,
+    *,
+    terminal_stop: bool,
 ) -> None:
     """A route that rejects the mail does not invalidate the draft or prevent another route from seeing the update."""
     note = "Use green. " + "Supporting detail. " * 2_000
@@ -407,7 +411,21 @@ async def test_mail_only_continuation_handles_provider_context_rejection(
         raise ContextWindowExceeded(msg, provider="scripted", status_code=400)
 
     first, *rest = answer('{"color": "blue"}')
-    turns = [[first, Await(send_mail), *rest], [Await(reject_mail)]]
+    billed = usage(90, 2)
+    rejected: list[ScriptStep] = [Await(reject_mail)]
+    if terminal_stop:
+        rejected = [UsageReported(usage(90, 0), final=False)]
+        # Match the adapter's final report in one case, and test a turn that alone carries final usage in the others.
+        if fallback_count == 2:
+            rejected.append(UsageReported(billed))
+        rejected.append(
+            TurnCompleted(
+                message=Message(role="assistant", metrics=billed),
+                stop_reason="output_limit",
+                raw_stop_reason="model_context_window_exceeded",
+            ),
+        )
+    turns = [[first, Await(send_mail), *rest], rejected]
     final_route = ScriptedModel([answer('{"color": "green"}')])
     if fallback_count:
         stack.child_script([Await(_primary_unavailable)], [Await(_primary_unavailable)])
@@ -428,6 +446,64 @@ async def test_mail_only_continuation_handles_provider_context_rejection(
         (accepted_request,) = final_route.requests
         assert _delivered_mail(accepted_request) == [note]
     assert _unread_texts(stack, "@0", "designer") == ([] if revised else [note])
+    if terminal_stop:
+        child = delegation_child(stack.node_job("@0"))
+        record = await read_child_run(child, stack.context.config, stack.context.runtime_paths)
+        assert record is not None
+        assert record.metrics is not None
+        assert record.metrics.tokens.input_tokens == billed.tokens.input_tokens
+        assert record.metrics.tokens.output_tokens == billed.tokens.output_tokens
+        assert all(message.role != "assistant" or message.content for message in record.messages)
+
+
+@pytest.mark.asyncio
+async def test_ordinary_peer_delivery_retries_without_mail_on_context_rejection(stack: WorkflowStack) -> None:
+    """Size estimates cannot make an ordinary workflow step fail or acknowledge rejected mail."""
+    note = "Supporting detail"
+    await stack.result("@0", "send", {"to": "reviewer", "text": note})
+
+    async def reject_mail() -> None:
+        msg = "Request too large"
+        raise ContextWindowExceeded(msg, provider="scripted")
+
+    model = stack.child_script([Await(reject_mail)], answer("done"))
+    args = {"prompt": "Review the draft", "name": "reviewer"}
+    assert await stack.result("@1", "agent", args, {"name": "reviewer"}) == "done"
+    attempted, answered = model.requests
+    assert _delivered_mail(attempted) == [note]
+    assert not _delivered_mail(answered)
+    assert _unread_texts(stack, "@1", "reviewer") == [note]
+    child = delegation_child(stack.node_job("@1"))
+    record = await read_child_run(child, stack.context.config, stack.context.runtime_paths)
+    assert record is not None
+    assert not _delivered_mail(record)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("agent_cli_api")
+async def test_minimal_peer_delivery_requires_resolved_requester_membership(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pending room membership defers a minimal read even if the managed job itself may proceed."""
+    decisions = authorization._ReplyAuthorizationDecision
+    decision = decisions.ALLOWED
+
+    async def membership_refresh() -> None:
+        nonlocal decision
+        decision = decisions.PENDING
+
+    monkeypatch.setattr(authorization, "_responder_reply_authorization", lambda *_args, **_kwargs: decision)
+    note = "Review the appendix"
+    await stack.result("@0", "send", {"to": "reviewer", "text": note})
+    model = stack.child_script([Await(membership_refresh), *answer("")], answer("done"))
+    args = {"prompt": "Review the draft", "name": "reviewer", "minimal": True}
+    assert await stack.result("@1", "agent", args, {"name": "reviewer"}) == "done"
+
+    first, retry = model.requests
+    assert _delivered_mail(first) == [note]
+    assert not _delivered_mail(retry)
+    assert _unread_texts(stack, "@1", "reviewer") == [note]
 
 
 @pytest.mark.asyncio
