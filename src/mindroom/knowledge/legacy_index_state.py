@@ -21,6 +21,7 @@ from mindroom.knowledge.index_metadata import (
     RefreshStatus,
     is_count,
     load_json_object,
+    load_publication,
     optional_str,
     publication_path,
     save_publication,
@@ -66,10 +67,9 @@ _LEGACY_SCHEMA_VERSION = 1
 # seal's collection as the kept one; the refresh job's reason, error, failure streak, and time become
 # `refresh_status.json`, and a running or pending job is dropped, since no refresh survives a restart. A record that
 # does not parse is kept, wrapped so it stays unreadable, so the next refresh still deletes and resumes nothing until
-# a replacement publishes. The legacy file is deleted last, so a conversion a crash stopped reruns whole at the next
-# start. Collections are upgraded before the publication is written, so a failed upgrade leaves the base unpublished
-# and its first access refreshes it from what did convert. A conversion that fails is not retried: its legacy files
-# are deleted too, so no later start can restore the legacy publication over one a refresh made since.
+# a replacement publishes. Collections and refresh status are upgraded before publication; a valid publication
+# commits the conversion, so a restart only retries cleanup. A failed conversion leaves the base unpublished and
+# still attempts cleanup so the first refresh can replace it without later migration replaying the old publication.
 # Coverage: tests/test_knowledge_legacy_index_state.py::test_a_published_base_with_its_retired_collection_converts_and_refreshes_without_embedding,
 # tests/test_knowledge_legacy_index_state.py::test_a_failed_first_build_keeps_its_error_and_resumes_its_candidate,
 # tests/test_knowledge_legacy_index_state.py::test_a_stale_mark_survives_the_conversion,
@@ -233,12 +233,19 @@ def _migrate_knowledge_index_state(runtime_paths: RuntimePaths, *, blockers: lis
         if not stat.S_ISREG(_mode(storage / _LEGACY_STATE_FILE, pending)):
             continue
         try:
-            _migrate_base(storage)
-        except (OSError, sqlite3.Error, ValueError) as error:
-            # Startup goes on, and the base keeps what converted: unpublished when a collection did not, so its first
-            # access refreshes it from what did. The legacy state goes too, because that refresh publishes over it and
-            # a rerun would restore the older publication.
-            logger.warning("knowledge_index_state_conversion_failed", storage=str(storage), error=str(error))
+            publication = load_publication(storage, strict_io=True)
+        except OSError as error:
+            pending.append(f"knowledge_index_state: cannot read publication in {storage}")
+            logger.warning("knowledge_index_state_publication_unreadable", storage=str(storage), error=str(error))
+            continue
+        # A prior conversion or a runtime refresh already published. Retry only cleanup, never the old publication.
+        if publication is None:
+            try:
+                _migrate_base(storage)
+            except (OSError, sqlite3.Error, ValueError) as error:
+                # The first refresh can rebuild an unpublished base from what did convert. Try to drop the old state
+                # so a later startup only sees the new publication.
+                logger.warning("knowledge_index_state_conversion_failed", storage=str(storage), error=str(error))
         try:
             _delete_legacy_state(storage)
         except OSError as error:
@@ -258,18 +265,18 @@ def _migrate_base(storage: Path) -> None:
         published_seal = _legacy_snapshot(storage / _LEGACY_PUBLISHED_SEAL_FILE)
         retired_seal = _legacy_snapshot(storage / _LEGACY_RETIRED_SEAL_FILE)
         publication = _legacy_publication(payload, None if retired_seal is None else retired_seal.collection)
-        # Collections first, so a publication is written only once the collection it names can be read.
+        # Publish last: a valid publication is the commit point after collections and refresh status.
         seals = [seal for seal in (published_seal, retired_seal) if seal is not None]
         _upgrade_named_collections(storage, payload, publication, seals)
-        if publication is not None:
-            save_publication(storage, publication)
         status = _legacy_refresh_status(payload)
         if status != RefreshStatus():
             update_refresh_status(storage, lambda _current: status)
+        if publication is not None:
+            save_publication(storage, publication)
 
 
 def _delete_legacy_state(storage: Path) -> None:
-    """Delete the base's legacy state files, the state file last, so a conversion a crash stopped reruns whole.
+    """Delete the base's legacy state files, the state file last, so a restart can finish cleanup.
 
     The checkpoint goes before its journal: a rerun that read a checkpoint without its journal would take the
     candidate for an interrupted copy and delete it.

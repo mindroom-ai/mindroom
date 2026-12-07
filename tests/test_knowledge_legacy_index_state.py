@@ -315,6 +315,72 @@ async def test_a_second_start_changes_nothing_and_an_interrupted_conversion_fini
     assert {path.name: path.read_bytes() for path in storage.iterdir() if path.suffix == ".json"} == converted
 
 
+@pytest.mark.asyncio
+async def test_cleanup_retry_preserves_a_publication_written_by_refresh(
+    tmp_path: Path,
+    embedder: _RecordingEmbedder,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A legacy cleanup failure cannot replay an older publication over a subsequent refresh."""
+    del embedder
+    config, runtime_paths, storage = _install("two_publications", tmp_path)
+    state_file = storage / "indexing_settings.json"
+    unlink = Path.unlink
+
+    def deny_state_unlink(path: Path, *, missing_ok: bool = False) -> None:
+        if path == state_file:
+            msg = "cannot unlink legacy state"
+            raise PermissionError(msg)
+        unlink(path, missing_ok=missing_ok)
+
+    blockers: list[str] = []
+    with monkeypatch.context() as failure:
+        failure.setattr(Path, "unlink", deny_state_unlink)
+        await migrate_knowledge_index_state(runtime_paths, blockers=blockers)
+    assert blockers == [f"knowledge_index_state: cannot remove legacy state in {storage}"]
+    assert state_file.is_file()
+    converted = load_publication(storage)
+    assert converted is not None
+
+    (tmp_path / "docs" / "a.md").write_text("new publication after cleanup failed", encoding="utf-8")
+    assert (await refresh_knowledge_binding("docs", config=config, runtime_paths=runtime_paths)).published
+    refreshed = load_publication(storage)
+    assert refreshed is not None
+    assert refreshed.source_signature != converted.source_signature
+
+    retry_blockers: list[str] = []
+    await migrate_knowledge_index_state(runtime_paths, blockers=retry_blockers)
+    assert retry_blockers == []
+    assert not any((storage / name).exists() for name in _LEGACY_FILES)
+    assert load_publication(storage) == refreshed
+
+
+@pytest.mark.asyncio
+async def test_unreadable_publication_blocks_conversion_and_cleanup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An I/O error must not be interpreted as a missing or malformed publication."""
+    _config, runtime_paths, storage = _install("two_publications", tmp_path)
+    publication_file = publication_path(storage)
+    publication_file.write_text("{}", encoding="utf-8")
+    read_text = Path.read_text
+
+    def deny_publication_read(path: Path, *, encoding: str | None = None) -> str:
+        if path == publication_file:
+            msg = "cannot read publication"
+            raise PermissionError(msg)
+        return read_text(path, encoding=encoding)
+
+    blockers: list[str] = []
+    with monkeypatch.context() as failure:
+        failure.setattr(Path, "read_text", deny_publication_read)
+        await migrate_knowledge_index_state(runtime_paths, blockers=blockers)
+    assert blockers == [f"knowledge_index_state: cannot read publication in {storage}"]
+    assert publication_file.read_text(encoding="utf-8") == "{}"
+    assert (storage / "indexing_settings.json").is_file()
+
+
 async def _convert_failing_every_collection_upgrade(
     runtime_paths: RuntimePaths,
     monkeypatch: pytest.MonkeyPatch,
