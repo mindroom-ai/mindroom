@@ -40,7 +40,7 @@ from mindroom.desktop.browser_contract import (
 )
 from mindroom.desktop.local_browser_actions import ACTION_HANDLERS, run_tab_state
 from mindroom.desktop.local_browser_extension import ExtensionBrowserController
-from mindroom.desktop.local_browser_page_guard import install_browser_page_guards
+from mindroom.desktop.local_browser_page_guard import BrowserDocumentGuard, install_browser_page_guards
 from mindroom.desktop.local_browser_runtime import (
     CDPTabProvenance,
     LocalBrowserMode,
@@ -69,7 +69,7 @@ _async_playwright: Callable[[], Any] | None = None
 
 _PAGE_ADMISSION_TIMEOUT_SECONDS = 5.0
 _LOCAL_BROWSER_MODES = frozenset({"extension", "profile", "cdp"})
-type _Admission = Literal["user", "guarded"] | None
+type _Admission = Literal["user"] | BrowserDocumentGuard | None
 logger = get_logger(__name__)
 
 
@@ -586,18 +586,37 @@ class _LocalPlaywrightDesktopBrowser:
             return False
         if self._mode == "profile":
             return True
-        task = self._admissions.get(page)
-        if task is None or not task.done() or task.cancelled():
-            return False
-        admission = task.result()
         if extension is not None and not extension.is_bound(tab.target_id, page):
             return False
-        return admission == "guarded" or (admission == "user" and not tab.owns_tab)
+        admission = self._page_admission(page)
+        return (
+            admission.verified
+            if isinstance(admission, BrowserDocumentGuard)
+            else admission == "user" and not tab.owns_tab
+        )
 
-    async def _await_admission(self, tab: page_snapshot.BrowserTabState) -> None:
+    def _page_admission(self, page: Page) -> _Admission:
+        task = self._admissions.get(page)
+        return task.result() if task is not None and task.done() and not task.cancelled() else None
+
+    async def refresh_tab_documents(self) -> None:
+        """Refresh proofs on attached tabs without opening or attaching any more tabs."""
+        checks = [
+            proof.refresh(tab.page)
+            for tab in self.registry.tabs.values()
+            if isinstance(proof := self._page_admission(tab.page), BrowserDocumentGuard)
+            and not proof.verified
+            and not self._is_quarantined(tab)
+        ]
+        await asyncio.gather(*checks)
+
+    async def ensure_tab_admitted(self, tab: page_snapshot.BrowserTabState) -> None:
+        """Require admission for the current documents on this exact Page."""
         if self._mode != "profile" and not self._is_quarantined(tab):
             try:
-                await asyncio.shield(self._admission_task(tab))
+                admission = await asyncio.shield(self._admission_task(tab))
+                if isinstance(admission, BrowserDocumentGuard):
+                    await admission.refresh(tab.page)
             except asyncio.CancelledError:
                 if (waiter := asyncio.current_task()) is None or waiter.cancelling():
                     raise
@@ -652,15 +671,15 @@ class _LocalPlaywrightDesktopBrowser:
                     return None
                 if owned:
                     tab.owns_tab = True
-                    await install_browser_page_guards(
+                    return await install_browser_page_guards(
                         page,
                         allow_private_networks=self._allow_private_networks,
                         allow_loopback=self._allow_loopback,
                         resolve_hostnames=True,
                         intercept_redirects=self._mode == "cdp",
                         fresh=fresh,
+                        discard_console=tab.console.clear,
                     )
-                    return "guarded"
         except Exception as exc:
             logger.debug("desktop_browser_admission_failed", error_type=type(exc).__name__)
             return None
@@ -732,6 +751,7 @@ class _LocalPlaywrightDesktopBrowser:
 
     async def list_tabs(self) -> tuple[list[dict[str, Any]], bool]:
         """List admitted tabs and report whether the underlying inventory is known to be empty."""
+        await self.refresh_tab_documents()
         tabs, empty = (
             await self._extension.list_tabs()
             if self._extension is not None
@@ -868,7 +888,7 @@ class _LocalPlaywrightDesktopBrowser:
                 # No await between checking ownership and capturing the handles in _discard_session.
                 await self._discard_session()
             raise
-        await self._await_admission(tab)
+        await self.ensure_tab_admitted(tab)
         check_session()
         self.registry.active_target_id = target_id
         if guard is not None:
@@ -944,7 +964,7 @@ class _LocalPlaywrightDesktopBrowser:
         except ValueError:
             tab = None
         if tab is not None and (self._extension is None or self._extension.is_bound(tab.target_id, tab.page)):
-            await self._await_admission(tab)
+            await self.ensure_tab_admitted(tab)
             if (guard := BROWSER_INPUT_GUARD.get()) is not None:
                 guard.target_is_current = lambda: self.tab_is_admitted(tab)
             return tab.target_id, tab

@@ -563,11 +563,11 @@ async def test_page_guard_callers_share_inflight_installation(tmp_path: Path) ->
 
     async def join_installation() -> None:
         waiting.set()
-        await provider._await_admission(tab)
+        await provider.ensure_tab_admitted(tab)
 
     try:
         async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
-            first = tasks.create_task(provider._await_admission(tab))
+            first = tasks.create_task(provider.ensure_tab_admitted(tab))
             await installing.wait()
             second = tasks.create_task(join_installation())
             await waiting.wait()
@@ -885,6 +885,18 @@ async def test_extension_controller_wraps_hub_start_error(tmp_path: Path) -> Non
     controller = ExtensionBrowserController(BrowserTabRegistry(), extension_hub=hub)
     with pytest.raises(PlaywrightBrowserError, match="Failed to start browser extension relay hub"):
         await controller.start_relay(on_relay_invalidated=lambda _relay: None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", ["", "1.3.0"])
+async def test_extension_controller_requires_owned_popup_close_support(version: str) -> None:
+    """Do not start browser control when Chrome would silently ignore closeAgentTab."""
+    peer = ExtensionPeer("legacy", Mock(is_closing=lambda: False), extension_version=version)
+    hub = Mock(running=True, active_peer=peer)
+    controller = ExtensionBrowserController(Mock(), extension_hub=hub)
+    with pytest.raises(PlaywrightBrowserError, match=r"Update to 1\.3\.1.*install-browser-extension.*reload"):
+        await controller.start_relay(on_relay_invalidated=lambda _relay: None)
+    assert controller.relay is None
 
 
 def _make_fake_relay_with_announced_tab() -> tuple[Any, Any, Any, list[tuple[str, dict[str, Any]]]]:

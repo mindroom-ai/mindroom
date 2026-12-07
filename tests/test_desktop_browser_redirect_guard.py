@@ -105,10 +105,11 @@ def _make_redirect_handler(
             requested.set()
             await respond.wait()
         payload = body.encode()
+        cache = "max-age=120" if route in {"/guarded", "/unguarded"} else "no-store"
         writer.write(
             (
                 f"HTTP/1.1 {status}\r\n{extra}"
-                "Access-Control-Allow-Origin: *\r\nCache-Control: no-store\r\n"
+                f"Access-Control-Allow-Origin: *\r\nCache-Control: {cache}\r\n"
                 f"Content-Type: {content_type}\r\nContent-Length: {len(payload)}\r\nConnection: close\r\n\r\n"
             ).encode()
             + payload,
@@ -498,6 +499,64 @@ async def test_extension_readmits_sandboxed_post_result_without_navigating(
             "targetId"
         ] == opened.target_id
         assert hits.count(path) == 1
+
+
+@pytest.mark.asyncio
+async def test_extension_rechecks_documents_restored_from_bfcache(tmp_path: Path) -> None:
+    """Reattaching on a guarded history entry must not authorize other cached documents."""
+    hits: list[str] = []
+    server = await asyncio.start_server(_make_redirect_handler(hits), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+    guarded, unguarded = (f"{base}/{path}" for path in ("guarded", "unguarded"))
+    async with (
+        server,
+        extension_e2e_harness(
+            tmp_path,
+            extra_chromium_args=("--enable-features=BackForwardCache",),
+        ) as (_hub, sim, provider),
+    ):
+        opened = await provider.open_tab(focus=True)
+        [tab_id] = sim.attached_tab_ids
+        await opened.page.goto(guarded)
+        assert provider._playwright is not None
+        await provider._playwright.stop()
+        await wait_for_condition(lambda: not provider.running)
+        await sim.navigate_as_user(tab_id, unguarded)
+        session_id = sim._tab_to_cdp_sid[tab_id]
+        await sim._cdp_send(
+            "Runtime.evaluate",
+            {
+                "expression": "addEventListener('pageshow', event => { window.restoredFromCache = event.persisted; })",
+            },
+            session_id=session_id,
+        )
+        history = await sim._cdp_send("Page.getNavigationHistory", {}, session_id=session_id)
+        [guarded_entry] = [entry for entry in history["entries"] if entry["url"] == guarded]
+        await sim._cdp_send("Page.navigateToHistoryEntry", {"entryId": guarded_entry["id"]}, session_id=session_id)
+        await wait_for_condition(lambda: sim._target_infos[sim._tab_to_target[tab_id]]["url"] == guarded)
+
+        params = {"targetId": opened.target_id}
+        assert (await provider.execute("snapshot", params)).payload["targetId"] == opened.target_id
+        tab = provider.registry.tabs[opened.target_id]
+        await tab.page.go_forward(wait_until="commit")
+        await tab.page.wait_for_function("window.restoredFromCache === true")
+        assert tab.page.url == unguarded
+        assert not provider.tab_is_admitted(tab)
+        await tab.page.evaluate("console.log('unverified history entry')")
+        with pytest.raises(PlaywrightBrowserError, match="admission policy"):
+            await provider.execute("snapshot", params)
+        tabs = (await provider.execute("tabs", {})).payload["tabs"]
+        assert isinstance(tabs, list)
+        assert all(entry["targetId"] != opened.target_id for entry in tabs)
+        assert (await provider.execute("console", {})).payload["entries"] == []
+        with pytest.raises(PlaywrightBrowserError, match="admission policy"):
+            await provider.execute("focus", params)
+
+        await tab.page.go_back(wait_until="commit")
+        assert (await provider.execute("snapshot", params)).payload["targetId"] == opened.target_id
+        assert "unverified history entry" not in str((await provider.execute("console", params)).payload["entries"])
+        assert await tab.page.evaluate("history.length") == len(history["entries"])
+        assert hits.count("/unguarded") == 1
 
 
 @pytest.mark.asyncio

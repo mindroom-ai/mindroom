@@ -330,6 +330,7 @@ That includes HTTP redirect hops, except hops inside cross-site iframes in **Loc
 If `open` or `navigate` still ends on a blocked destination, MindRoom returns an error instead of its title or content. It attempts to blank the tab and hides it from later reads if that fails.
 A popup's first load, including every redirect it follows, can run before the popup's request checks are active in either mode, and opening it with `noopener` does not change that.
 MindRoom refuses and attempts to close newly observed agent-owned popups, even on allowed destinations. Their initial requests may already have been sent, but MindRoom never exposes their documents or reopens their URLs. Use `open` for a fresh guarded tab.
+Extension browser control requires MindRoom Browser Control **1.3.1 or later** so popup cleanup respects **Keep**. Update through the Chrome Web Store, or rerun `mindroom desktop install-browser-extension` and reload your unpacked extension.
 Existing user tabs do not get those request guards and keep the profile's normal network access.
 These checks do not cover all browser traffic and are not a network sandbox.
 

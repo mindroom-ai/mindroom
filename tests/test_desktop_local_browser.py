@@ -3241,7 +3241,9 @@ async def test_extension_replacement_waits_only_for_same_peer_detach(
     same_peer: bool,
 ) -> None:
     """A disconnected Playwright's peer-wide cleanup must not tear down its replacement."""
-    original, replacement = (ExtensionPeer(name, Mock(is_closing=lambda: False)) for name in ("old", "new"))
+    original, replacement = (
+        ExtensionPeer(name, Mock(is_closing=lambda: False), extension_version="1.3.1") for name in ("old", "new")
+    )
     peer = original
     hub = BrowserExtensionHub()
     monkeypatch.setattr(BrowserExtensionHub, "running", property(lambda _: True))

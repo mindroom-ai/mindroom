@@ -89,6 +89,14 @@ class LocalBrowserActionHost(Protocol):
         """Check whether document observations may be returned for a specific Page."""
         ...
 
+    async def ensure_tab_admitted(self, tab: page_snapshot.BrowserTabState) -> None:
+        """Require current document proof for a bound Page."""
+        ...
+
+    async def refresh_tab_documents(self) -> None:
+        """Refresh proofs of existing admitted Pages without attaching new tabs."""
+        ...
+
     async def list_tabs(self) -> tuple[list[dict[str, Any]], bool]:
         """List admitted tabs and report whether the underlying inventory is known to be empty."""
         ...
@@ -178,11 +186,7 @@ async def _run_open(host: LocalBrowserActionHost, parameters: dict[str, object])
             settle_ms=resolved_settle,
         )
         await host.reject_redirected_url(tab.page, validated_url)
-        obs = await page_act_schema.capture_post_action_observation(
-            tab,
-            observation=observation,
-            max_chars=MAX_RESULT_CHARS,
-        )
+        obs = await _observe_after_navigation(host, tab, observation=observation)
         return tab, title, url, obs
 
     tab, title, url, obs = await host.run_dispatched("open", do_open())
@@ -209,9 +213,10 @@ async def _run_focus(host: LocalBrowserActionHost, parameters: dict[str, object]
     async def do_focus() -> tuple[str, str]:
         await host.activate_tab(resolved_id, tab.page)
         host.registry.active_target_id = resolved_id
-        return (
-            page_snapshot.cached_tab_title(tab) if tab.active_dialog is not None else await tab.page.title()
-        ), tab.page.url
+        await _require_post_action_document(host, tab)
+        title = page_snapshot.cached_tab_title(tab) if tab.active_dialog is not None else await tab.page.title()
+        _check_observed_document(host, tab, after_input=True)
+        return title, tab.page.url
 
     title, url = await host.run_dispatched("focus", do_focus())
     return BrowserProviderResult(
@@ -288,11 +293,7 @@ async def _run_navigate(host: LocalBrowserActionHost, parameters: dict[str, obje
             settle_ms=resolved_settle,
         )
         await host.reject_redirected_url(tab.page, validated_url)
-        obs = await page_act_schema.capture_post_action_observation(
-            tab,
-            observation=observation,
-            max_chars=MAX_RESULT_CHARS,
-        )
+        obs = await _observe_after_navigation(host, tab, observation=observation)
         return title, url, obs
 
     title, url, obs = await host.run_dispatched("navigate", do_navigate())
@@ -307,6 +308,43 @@ async def _run_navigate(host: LocalBrowserActionHost, parameters: dict[str, obje
     }
     _fit_snapshot_payload(tab, payload)
     return BrowserProviderResult(payload)
+
+
+async def _require_post_action_document(host: LocalBrowserActionHost, tab: page_snapshot.BrowserTabState) -> None:
+    if tab.page.is_closed():  # A successful action or batch can close its own tab.
+        return
+    try:
+        await host.ensure_tab_admitted(tab)
+    except PlaywrightBrowserError as exc:
+        raise PlaywrightActionOutcomeUnknownError(str(exc)) from exc
+
+
+async def _observe_after_navigation(
+    host: LocalBrowserActionHost,
+    tab: page_snapshot.BrowserTabState,
+    *,
+    observation: str | None = "snapshot",
+) -> dict[str, Any]:
+    await _require_post_action_document(host, tab)
+    result = await page_act_schema.capture_post_action_observation(
+        tab,
+        observation=observation,
+        max_chars=MAX_RESULT_CHARS,
+    )
+    _check_observed_document(host, tab, after_input=True)
+    return result
+
+
+def _check_observed_document(
+    host: LocalBrowserActionHost,
+    tab: page_snapshot.BrowserTabState,
+    *,
+    after_input: bool = False,
+) -> None:
+    if not host.tab_is_admitted(tab):
+        msg = "Browser document changed during the action. Refresh the tab list before continuing."
+        error = PlaywrightActionOutcomeUnknownError if after_input else PlaywrightBrowserError
+        raise error(msg)
 
 
 async def _run_snapshot(host: LocalBrowserActionHost, parameters: dict[str, object]) -> BrowserProviderResult:
@@ -344,6 +382,7 @@ async def _run_snapshot(host: LocalBrowserActionHost, parameters: dict[str, obje
         # A stale debugger handle is not a closed tab. Rebind exactly this ID once, never the active tab.
         _, tab = await host.require_bound_tab(target_id, action="snapshot")
         snapshot_payload = await capture(tab)
+    _check_observed_document(host, tab)
     payload: dict[str, object] = {**snapshot_payload, **host.base_payload("snapshot", running=True)}
     if snapshot_mode is not None:
         payload["snapshotMode"] = snapshot_mode
@@ -375,6 +414,7 @@ async def _run_screenshot(host: LocalBrowserActionHost, parameters: dict[str, ob
             max_width=resolved_max_width,
         ),
     )
+    _check_observed_document(host, tab)
     return BrowserProviderResult(
         payload={
             **host.base_payload("screenshot", running=True),
@@ -404,6 +444,7 @@ async def _run_console(host: LocalBrowserActionHost, parameters: dict[str, objec
         _, selected_tab = await host.require_bound_tab(requested_target_id, action="console")
     else:
         await host.sync_contexts()
+        await host.refresh_tab_documents()
     entries = page_snapshot.collect_console(
         {target_id: tab for target_id, tab in host.registry.tabs.items() if host.tab_is_admitted(tab)},
         target_id=requested_target_id,
@@ -441,7 +482,7 @@ async def _run_dialog(host: LocalBrowserActionHost, parameters: dict[str, object
 
         async def do_resolve() -> tuple[page_snapshot.ActiveDialog, dict[str, Any]]:
             resolved = await pc.resolve_dialog_and_settle(tab, accept=accept, prompt_text=prompt_text)
-            return resolved, await page_act_schema.capture_post_action_observation(tab, max_chars=MAX_RESULT_CHARS)
+            return resolved, await _observe_after_navigation(host, tab)
 
         resolved, obs = await host.run_dispatched("dialog", do_resolve())
         payload.update(armed=False, dialogType=resolved.dialog_type, resolved=True)
@@ -465,6 +506,7 @@ async def _run_pdf(host: LocalBrowserActionHost, parameters: dict[str, object]) 
     reject_unexpected_browser_params(parameters, frozenset({"targetId"}))
     resolved_id, tab = await host.require_bound_tab(optional_browser_str(parameters, "targetId"), action="pdf")
     pdf_bytes = await host.run_dispatched("pdf", page_snapshot.capture_pdf(tab))
+    _check_observed_document(host, tab)
     try:
         output_path = await run_blocking_or_compensate(
             partial(write_pdf_artifact, host.output_dir, pdf_bytes),
@@ -611,13 +653,15 @@ async def _run_act(host: LocalBrowserActionHost, parameters: dict[str, object]) 
         raise PlaywrightBrowserError(str(exc)) from exc
 
     async def do_act() -> tuple[str, dict[str, Any]]:
-        return await page_act.execute_act(
+        result = await page_act.execute_act(
             tab,
             request,
             observation=observation,
             settle_ms=settle_ms,
             snapshot_max_chars=MAX_RESULT_CHARS,
         )
+        await _require_post_action_document(host, tab)
+        return result
 
     try:
         kind, extra = await host.run_dispatched("act", do_act())

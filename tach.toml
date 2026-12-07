@@ -7841,6 +7841,7 @@ depends_on = [
     "mindroom.browser.cdp_session",
     "mindroom.desktop.browser_contract",
     "mindroom.desktop.browser_extension_hub",
+    "mindroom.desktop.browser_extension_install",
     "mindroom.desktop.extension_cdp_relay",
     "mindroom.desktop.native_messaging_framing",
 ]

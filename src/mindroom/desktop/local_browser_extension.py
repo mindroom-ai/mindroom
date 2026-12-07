@@ -12,6 +12,7 @@ from mindroom.browser.cdp_session import detach_cdp_session
 from mindroom.browser.input_authority import check_browser_input, mark_browser_dispatch
 from mindroom.desktop.browser_contract import PlaywrightBrowserError
 from mindroom.desktop.browser_extension_hub import ExtensionRPCError
+from mindroom.desktop.browser_extension_install import is_extension_version_outdated
 from mindroom.desktop.extension_cdp_relay import ExtensionCDPRelay
 from mindroom.desktop.native_messaging_framing import MINDROOM_CHROME_WEB_STORE_URL
 
@@ -25,6 +26,7 @@ if TYPE_CHECKING:
     from mindroom.desktop.browser_extension_hub import BrowserExtensionHub
 
 _EXTENSION_ATTACH_PAGE_TIMEOUT_SECONDS = 15.0
+_MIN_OWNED_POPUP_CLOSE_VERSION = "1.3.1"
 
 
 class ExtensionBrowserController:
@@ -89,6 +91,13 @@ class ExtensionBrowserController:
                 "Run `mindroom desktop install-browser-extension` to register the local host. "
                 f"Install MindRoom Browser Control from the Chrome Web Store ({MINDROOM_CHROME_WEB_STORE_URL}) "
                 "or load the unpacked extension, then verify it shows Connected in the toolbar popup."
+            )
+            raise PlaywrightBrowserError(msg)
+        if is_extension_version_outdated(peer.extension_version, _MIN_OWNED_POPUP_CLOSE_VERSION):
+            msg = (
+                f"MindRoom Browser Control {peer.extension_version or '(unknown version)'} cannot safely close agent popups. "
+                f"Update to {_MIN_OWNED_POPUP_CLOSE_VERSION} or later in the Chrome Web Store, or run "
+                "`mindroom desktop install-browser-extension` and reload the unpacked extension in chrome://extensions."
             )
             raise PlaywrightBrowserError(msg)
         if peer.paused:
@@ -159,7 +168,7 @@ class ExtensionBrowserController:
     async def resolve_ownership(self, target_id: str, page: Page) -> bool:
         """Verify ownership of the exact bound Page before using it for admission."""
         if target_id not in self._target_ownership and (relay := self.relay) is not None:
-            # LEGACY_COMPAT: extension v1.1.0 attach omits agentCreated; recover it from tabs.list.
+            # An attach event need not include ownership; use the Chrome inventory as a fallback.
             tab_id = self._target_id_to_chrome_tab.get(target_id)
             for raw in await relay.list_tabs():
                 if raw.get("tabId") == tab_id and isinstance(owned := raw.get("agentCreated"), bool):

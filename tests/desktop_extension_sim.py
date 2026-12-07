@@ -234,7 +234,7 @@ class SimulatedChromeExtension:
                 "t": "hello",
                 "browserName": self._browser_name,
                 "userAgent": self._user_agent,
-                "extensionVersion": "1.2.1",
+                "extensionVersion": "1.3.1",
                 "instanceId": self._instance_id,
                 "paused": False,
             },
