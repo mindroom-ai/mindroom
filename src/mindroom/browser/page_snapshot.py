@@ -26,7 +26,12 @@ from mindroom.browser.browser_snapshot_models import (
 from mindroom.browser.browser_state_diff import SnapshotBaseline, compute_snapshot_diff
 from mindroom.browser.cdp_session import WarmCDPSession
 from mindroom.browser.cdp_targeting import ResolvedRef, cdp_screenshot, cdp_set_input_files
-from mindroom.browser.input_authority import BROWSER_INPUT_GUARD, check_browser_input, dispatch_browser_input
+from mindroom.browser.input_authority import (
+    BROWSER_INPUT_GUARD,
+    check_browser_input,
+    dispatch_browser_input,
+    mark_browser_dispatch,
+)
 
 if TYPE_CHECKING:
     import weakref
@@ -262,14 +267,15 @@ async def resolve_active_dialog(
     if active is None:
         msg = "No active JavaScript dialog on this tab."
         raise ValueError(msg)
-    check_browser_input()
+    # The exact tab and lease still have to be current, but a modal can block CDP document proof.
+    mark_browser_dispatch(dialog_only=True)
     interrupted_task = _detach_active_dialog(tab, active)
     try:
         if accept:
             resolved_prompt = prompt_text if prompt_text is not None else active.staged_prompt_text
-            await dispatch_browser_input(active.dialog.accept, *(() if resolved_prompt is None else (resolved_prompt,)))
+            await active.dialog.accept(*(() if resolved_prompt is None else (resolved_prompt,)))
         else:
-            await dispatch_browser_input(active.dialog.dismiss)
+            await active.dialog.dismiss()
     finally:
         await _drain_interrupted_task(interrupted_task, tab=tab)
     return active

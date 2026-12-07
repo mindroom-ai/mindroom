@@ -172,7 +172,7 @@ async def _run_open(host: LocalBrowserActionHost, parameters: dict[str, object])
     resolved_settle = browser_settle.DEFAULT_SETTLE_MAX_WAIT_MS if settle_ms is None else settle_ms
     target_url = required_browser_str(parameters, "targetUrl")
 
-    async def do_open() -> tuple[page_snapshot.BrowserTabState, str, str, dict[str, Any]]:
+    async def do_open() -> tuple[page_snapshot.BrowserTabState, dict[str, Any]]:
         validated_url = await host.validate_url(target_url)
         tab = await host.open_tab(focus=focus)
         if focus:
@@ -186,15 +186,12 @@ async def _run_open(host: LocalBrowserActionHost, parameters: dict[str, object])
             settle_ms=resolved_settle,
         )
         await host.reject_redirected_url(tab.page, validated_url)
-        obs = await _observe_after_navigation(host, tab, observation=observation)
-        return tab, title, url, obs
+        return tab, await _observe_after_navigation(host, tab, observation=observation, location=(title, url))
 
-    tab, title, url, obs = await host.run_dispatched("open", do_open())
+    tab, obs = await host.run_dispatched("open", do_open())
     payload: dict[str, object] = {
         **host.base_payload("open", running=True),
         "targetId": tab.target_id,
-        "title": title,
-        "url": url,
         **obs,
     }
     _fit_snapshot_payload(tab, payload)
@@ -285,7 +282,7 @@ async def _run_navigate(host: LocalBrowserActionHost, parameters: dict[str, obje
     validated_url = await host.validate_url(required_browser_str(parameters, "targetUrl"))
     resolved_id, tab = await host.require_bound_tab(optional_browser_str(parameters, "targetId"), action="navigate")
 
-    async def do_navigate() -> tuple[str, str, dict[str, Any]]:
+    async def do_navigate() -> dict[str, Any]:
         title, url = await pc.navigate_tab(
             tab,
             validated_url,
@@ -293,17 +290,14 @@ async def _run_navigate(host: LocalBrowserActionHost, parameters: dict[str, obje
             settle_ms=resolved_settle,
         )
         await host.reject_redirected_url(tab.page, validated_url)
-        obs = await _observe_after_navigation(host, tab, observation=observation)
-        return title, url, obs
+        return await _observe_after_navigation(host, tab, observation=observation, location=(title, url))
 
-    title, url, obs = await host.run_dispatched("navigate", do_navigate())
+    obs = await host.run_dispatched("navigate", do_navigate())
     if not tab.page.is_closed():
         host.registry.active_target_id = resolved_id
     payload: dict[str, object] = {
         **host.base_payload("navigate", running=True),
         "targetId": resolved_id,
-        "title": title,
-        "url": url,
         **obs,
     }
     _fit_snapshot_payload(tab, payload)
@@ -324,7 +318,11 @@ async def _observe_after_navigation(
     tab: page_snapshot.BrowserTabState,
     *,
     observation: str | None = "snapshot",
+    location: tuple[str, str] | None = None,
 ) -> dict[str, Any]:
+    if tab.active_dialog is not None and not host.tab_is_admitted(tab):
+        # Provide a way to address the modal, but expose no URL, title, dialog text, or snapshot.
+        return {"interruptedByDialog": True}
     await _require_post_action_document(host, tab)
     result = await page_act_schema.capture_post_action_observation(
         tab,
@@ -332,7 +330,7 @@ async def _observe_after_navigation(
         max_chars=MAX_RESULT_CHARS,
     )
     _check_observed_document(host, tab, after_input=True)
-    return result
+    return result if location is None else {"title": location[0], "url": location[1], **result}
 
 
 def _check_observed_document(
@@ -489,6 +487,7 @@ async def _run_dialog(host: LocalBrowserActionHost, parameters: dict[str, object
         payload.update(obs)
         _fit_snapshot_payload(tab, payload)
         return BrowserProviderResult(payload)
+    await host.ensure_tab_admitted(tab)
     check_browser_input()
     guard = BROWSER_INPUT_GUARD.get()
     pc.arm_dialog(
@@ -619,6 +618,33 @@ def _parse_act_parameters(
     )
 
 
+async def _dispatch_act(
+    host: LocalBrowserActionHost,
+    tab: page_snapshot.BrowserTabState,
+    request: dict[str, Any],
+    *,
+    observation: str | None,
+    settle_ms: int | None,
+) -> tuple[str, dict[str, Any]]:
+    async def verify_document() -> None:
+        try:
+            await host.ensure_tab_admitted(tab)
+        except PlaywrightBrowserError as exc:
+            raise page_forms.BrowserActionNotSentError(str(exc)) from exc
+
+    kind, extra = await page_act.execute_act(
+        tab,
+        request,
+        observation=observation,
+        settle_ms=settle_ms,
+        snapshot_max_chars=MAX_RESULT_CHARS,
+        verify_document=verify_document,
+    )
+    if extra.get("status") != "error":
+        await _require_post_action_document(host, tab)
+    return kind, extra
+
+
 def _build_act_payload(
     host: LocalBrowserActionHost,
     *,
@@ -652,19 +678,11 @@ async def _run_act(host: LocalBrowserActionHost, parameters: dict[str, object]) 
     except ValueError as exc:
         raise PlaywrightBrowserError(str(exc)) from exc
 
-    async def do_act() -> tuple[str, dict[str, Any]]:
-        result = await page_act.execute_act(
-            tab,
-            request,
-            observation=observation,
-            settle_ms=settle_ms,
-            snapshot_max_chars=MAX_RESULT_CHARS,
-        )
-        await _require_post_action_document(host, tab)
-        return result
-
     try:
-        kind, extra = await host.run_dispatched("act", do_act())
+        kind, extra = await host.run_dispatched(
+            "act",
+            _dispatch_act(host, tab, request, observation=observation, settle_ms=settle_ms),
+        )
     except PlaywrightBrowserError as exc:
         cause = exc.__cause__
         # Ref recovery after dispatch chains the original failure; a snapshot alone does not prove no input ran.

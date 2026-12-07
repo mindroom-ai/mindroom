@@ -55,6 +55,8 @@ class BrowserDocumentGuard:
 
     def invalidate(self, _frame: Frame) -> None:
         """Drop proof on frame changes, including back/forward cache restores."""
+        # Playwright reports both a fragment change and a new document as framenavigated.
+        # Refresh confirms the existing native stamp for same-document changes without reinstalling it.
         if not self.verified:
             # Do not expose buffered logs from an unverified document after leaving it.
             self._discard_console()

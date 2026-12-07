@@ -579,8 +579,8 @@ class _LocalPlaywrightDesktopBrowser:
                 BROWSER_INPUT_GUARD.reset(token)
         return task
 
-    def tab_is_admitted(self, tab: page_snapshot.BrowserTabState) -> bool:
-        """Check admission for the exact Page, without waiting or observing its document."""
+    def _has_admitted_attachment(self, tab: page_snapshot.BrowserTabState) -> bool:
+        """Check binding and initial admission independently of the current document."""
         page, extension = tab.page, self._extension
         if self.registry.tabs.get(tab.target_id) is not tab or page.is_closed() or self._is_quarantined(tab):
             return False
@@ -589,11 +589,15 @@ class _LocalPlaywrightDesktopBrowser:
         if extension is not None and not extension.is_bound(tab.target_id, page):
             return False
         admission = self._page_admission(page)
-        return (
-            admission.verified
-            if isinstance(admission, BrowserDocumentGuard)
-            else admission == "user" and not tab.owns_tab
-        )
+        return isinstance(admission, BrowserDocumentGuard) or (admission == "user" and not tab.owns_tab)
+
+    def _has_current_document(self, tab: page_snapshot.BrowserTabState) -> bool:
+        admission = self._page_admission(tab.page)
+        return not isinstance(admission, BrowserDocumentGuard) or admission.verified
+
+    def tab_is_admitted(self, tab: page_snapshot.BrowserTabState) -> bool:
+        """Check admission for the exact Page and current document without observing either."""
+        return self._has_admitted_attachment(tab) and self._has_current_document(tab)
 
     def _page_admission(self, page: Page) -> _Admission:
         task = self._admissions.get(page)
@@ -892,7 +896,8 @@ class _LocalPlaywrightDesktopBrowser:
         check_session()
         self.registry.active_target_id = target_id
         if guard is not None:
-            guard.target_is_current = lambda: current() and self.tab_is_admitted(tab)
+            guard.target_is_current = lambda: current() and self._has_admitted_attachment(tab)
+            guard.document_is_current = lambda: self._has_current_document(tab)
         return tab
 
     async def _primary_context(self) -> BrowserContext:
@@ -964,9 +969,12 @@ class _LocalPlaywrightDesktopBrowser:
         except ValueError:
             tab = None
         if tab is not None and (self._extension is None or self._extension.is_bound(tab.target_id, tab.page)):
-            await self.ensure_tab_admitted(tab)
+            # Only resolving an already-open modal can bypass proof; no other command can use the tab.
+            if not (action == "dialog" and tab.active_dialog is not None and self._has_admitted_attachment(tab)):
+                await self.ensure_tab_admitted(tab)
             if (guard := BROWSER_INPUT_GUARD.get()) is not None:
-                guard.target_is_current = lambda: self.tab_is_admitted(tab)
+                guard.target_is_current = lambda: self._has_admitted_attachment(tab)
+                guard.document_is_current = lambda: self._has_current_document(tab)
             return tab.target_id, tab
         resolved_id = target_id or self.registry.active_target_id
         raise self._tab_not_found_error(resolved_id) if resolved_id is not None else self._no_active_tab_error()

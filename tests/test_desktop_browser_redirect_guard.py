@@ -11,6 +11,7 @@ import pytest
 
 from mindroom.browser import fetch_guard
 from mindroom.browser.fetch_guard import BROWSER_WORKER_BLOCK_SCRIPT, browser_paused_request_blocked
+from mindroom.browser.input_authority import BROWSER_INPUT_GUARD, BrowserInputDeniedError, BrowserInputGuard
 from mindroom.desktop import local_browser_page_guard
 from mindroom.desktop.browser_contract import PlaywrightBrowserError
 from mindroom.desktop.local_browser import _LocalPlaywrightDesktopBrowser
@@ -30,11 +31,20 @@ if TYPE_CHECKING:
 
     from playwright.async_api import Page
 
+    from mindroom.desktop.browser_contract import BrowserProviderResult
+
 
 _PUBLIC_HOST = "public-redirect.example.test"
 _CHILD_HOST = "isolated-child.other.test"
 _REDIRECT_CODES = (301, 302, 307, 308)
 _PRIVATE_TITLE = "Private page"
+_BATCH_INPUT = '<label>Next view <input id="next"></label>'
+_INTERACTION_PAGES = {
+    "/confirm": "<title>Confirmation page</title><script>window.confirmed = confirm('Confirmation text');</script>",
+    "/batch": '<a id="advance" href="/batch-next">Advance</a>',
+    "/batch?fragment": '<a id="advance" href="#next">Advance</a>' + _BATCH_INPUT,
+    "/batch-next": _BATCH_INPUT,
+}
 _SERVICE_WORKER_JS = """
 self.addEventListener("install", (event) => {
   event.waitUntil(fetch("http://127.0.0.1:PORT/secret?from-sw", {mode: "no-cors"}).catch(() => null));
@@ -87,7 +97,8 @@ def _make_redirect_handler(
         port = host.rsplit(":", 1)[-1]
         hits.append(path)
         route = path.split("?", 1)[0]
-        status, extra, content_type, body = "200 OK", "", "text/html", f"<title>Public page</title>{route}"
+        status, extra, content_type = "200 OK", "", "text/html"
+        body = _INTERACTION_PAGES.get(path, f"<title>Public page</title>{route}")
         if (code := route.removeprefix("/r")).isdigit():
             status, extra, body = f"{code} Redirect", f"Location: http://127.0.0.1:{port}/secret\r\n", ""
         elif route == "/secret":
@@ -499,6 +510,102 @@ async def test_extension_readmits_sandboxed_post_result_without_navigating(
             "targetId"
         ] == opened.target_id
         assert hits.count(path) == 1
+
+
+async def _with_browser_grant(
+    provider: _LocalPlaywrightDesktopBrowser,
+    action: str,
+    parameters: dict[str, object],
+    *,
+    check: Callable[[], None] = lambda: None,
+) -> BrowserProviderResult:
+    token = BROWSER_INPUT_GUARD.set(BrowserInputGuard(check, lambda: False, lambda _: None))
+    try:
+        return await provider.execute(action, parameters)
+    finally:
+        BROWSER_INPUT_GUARD.reset(token)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("armed", [True, False])
+async def test_extension_can_answer_navigation_confirmation(tmp_path: Path, *, armed: bool) -> None:
+    """A navigation modal cannot prevent an authorized answer or expose an unverified document."""
+    server = await asyncio.start_server(_make_redirect_handler([]), "127.0.0.1", 0)
+    url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/confirm"
+    async with server, extension_e2e_harness(tmp_path) as (_hub, _sim, provider):
+        tab = await provider.open_tab(focus=True)
+        target = {"targetId": tab.target_id}
+        answer = {**target, "accept": True}
+        if armed:
+            assert (await _with_browser_grant(provider, "dialog", answer)).payload["armed"] is True
+
+        result = await _with_browser_grant(provider, "navigate", {**target, "targetUrl": url})
+        if armed:
+            assert result.payload["url"] == url
+        else:
+            assert result.payload["interruptedByDialog"] is True
+            assert not {"url", "title", "dialog", "snapshot"} & result.payload.keys()
+            with pytest.raises(PlaywrightBrowserError, match="admission policy"):
+                await provider.execute("snapshot", target)
+
+            def deny() -> None:
+                msg = "Control grant revoked"
+                raise BrowserInputDeniedError(msg)
+
+            with pytest.raises(BrowserInputDeniedError, match="Control grant revoked"):
+                await _with_browser_grant(provider, "dialog", answer, check=deny)
+            assert tab.active_dialog is not None
+            assert (await _with_browser_grant(provider, "dialog", answer)).payload["resolved"] is True
+
+        assert tab.active_dialog is None
+        assert await tab.page.evaluate("window.confirmed") is True
+        assert (await provider.execute("snapshot", target)).payload["targetId"] == tab.target_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transition", ["fragment", "document", "unverified-document"])
+async def test_extension_batch_rechecks_document_before_next_step(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    transition: str,
+) -> None:
+    """Continue a batch on a proven document and report only completed steps if proof fails."""
+    server = await asyncio.start_server(_make_redirect_handler([]), "127.0.0.1", 0)
+    query = "?fragment" if transition == "fragment" else ""
+    url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/batch{query}"
+    async with server, extension_e2e_harness(tmp_path) as (_hub, _sim, provider):
+        tab = await provider.open_tab(focus=True)
+        target = {"targetId": tab.target_id}
+        await _with_browser_grant(provider, "navigate", {**target, "targetUrl": url})
+        if transition == "unverified-document":
+            proof = provider._page_admission(tab.page)
+            assert isinstance(proof, local_browser_page_guard.BrowserDocumentGuard)
+            monkeypatch.setattr(proof, "refresh", AsyncMock())  # Simulate an unavailable native proof.
+        result = await _with_browser_grant(
+            provider,
+            "act",
+            {
+                **target,
+                "request": {
+                    "kind": "batch",
+                    "steps": [
+                        {"kind": "click", "ref": "#advance"},
+                        {"kind": "wait", "text": "Next view"},
+                        {"kind": "fill", "fields": [{"ref": "#next", "value": "filled"}]},
+                    ],
+                },
+            },
+        )
+        if transition == "unverified-document":
+            assert result.payload["status"] == "error"
+            assert result.payload["action_outcome"] == "partial"
+            assert result.payload["completedSteps"] in {1, 2}
+            assert "snapshot" not in result.payload
+            assert await tab.page.locator("#next").input_value() == ""
+        else:
+            assert result.payload["status"] == "ok"
+            assert result.payload["completedSteps"] == 3
+            assert await tab.page.locator("#next").input_value() == "filled"
 
 
 @pytest.mark.asyncio
