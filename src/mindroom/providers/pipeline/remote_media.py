@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
 
 import httpx2
 
@@ -106,6 +107,9 @@ async def _download(url: str, kind: MediaKind, provider: str, media_id: str) -> 
 def _log_unavailable(url: str, kind: MediaKind, error: PublicFetchError) -> None:
     """Log a failed download without repeating URL credentials, query, or fragment."""
     logged_url = redact_url_credentials(url)
+    parsed = urlsplit(logged_url)
+    if not parsed.scheme or not parsed.netloc:
+        logged_url = None  # Relative URLs are not redacted by redact_url_credentials.
     if error.status_code is not None:
         logger.warning("remote_media_unavailable", kind=kind, url=logged_url, status_code=error.status_code)
     else:

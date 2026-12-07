@@ -18,9 +18,9 @@ import httpx
 import pytest
 from cryptography.hazmat.primitives.serialization import Encoding
 from httpcore2 import _ssl as model_tls
+from httpx2 import _utils as model_proxy
 from structlog.testing import capture_logs
 
-from mindroom import public_fetch
 from mindroom.llm.media import Audio, File, Image, Video
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, ToolSpec, complete
@@ -65,7 +65,7 @@ def _isolated(monkeypatch: pytest.MonkeyPatch) -> None:
 def _media_server(monkeypatch: pytest.MonkeyPatch, responses: dict[str, httpx.Response]) -> list[httpx.Request]:
     """Answer downloads after the guarded transport has checked each URL."""
     public_dns(monkeypatch)
-    monkeypatch.setattr(public_fetch, "get_environment_proxies", dict)
+    monkeypatch.setattr(model_proxy, "get_environment_proxies", dict)
     return serve_routes(monkeypatch, responses)
 
 
@@ -197,7 +197,7 @@ async def test_remote_media_trusts_a_system_ca_not_in_certifi(
 
     public_dns(monkeypatch)
     proxies = {"https://": f"{proxy_scheme}://proxy.test:8443"} if proxy_scheme else {}
-    monkeypatch.setattr(public_fetch, "get_environment_proxies", lambda: proxies)
+    monkeypatch.setattr(model_proxy, "get_environment_proxies", lambda: proxies)
     tls_hosts: list[str | None] = []
 
     class CACheckingStream(httpcore.AsyncMockStream):
@@ -424,9 +424,10 @@ async def test_a_url_that_cannot_be_downloaded_leaves_the_rest_of_the_media_in_t
         ("http://169.254.1.2/view", False),
         ("http://169.254.169.254/view", False),
         ("https://reader:fixture-pass@media.test/view", False),
+        ("//media.test/view", False),
         ("http://127.0.0.1:8188/view", True),
     ],
-    ids=["loopback", "ipv6", "private", "link-local", "metadata", "userinfo", "redirect"],
+    ids=["loopback", "ipv6", "private", "link-local", "metadata", "userinfo", "scheme-relative", "redirect"],
 )
 async def test_refused_media_destinations_fall_back_without_sending_to_the_target(
     url: str,
@@ -440,7 +441,7 @@ async def test_refused_media_destinations_fall_back_without_sending_to_the_targe
     routes = {start: httpx.Response(302, headers={"Location": signed_url})} if redirect else {}
     downloaded = _media_server(monkeypatch, routes)
     if redirect:
-        monkeypatch.setattr(public_fetch, "get_environment_proxies", lambda: {"all://": "http://proxy.test:8080"})
+        monkeypatch.setattr(model_proxy, "get_environment_proxies", lambda: {"all://": "http://proxy.test:8080"})
     wire = Wire(FAMILIES["ollama"].reply())
     kept, _ = _KEPT_BESIDE["image"]
     image = Image(id="att_gone", url=start if redirect else signed_url)
@@ -456,6 +457,8 @@ async def test_refused_media_destinations_fall_back_without_sending_to_the_targe
     [unavailable] = [log for log in logs if log["event"] == "remote_media_unavailable"]
     assert "not allowed for a public fetch" in unavailable["error"]
     logged_url = start.partition("?")[0] if redirect else url.replace("reader:fixture-pass", "***")
+    if url.startswith("//"):
+        logged_url = None
     assert unavailable["url"] == logged_url
     assert not any(
         secret in json.dumps(logs, default=str) for secret in ("fixture-pass", "fixture-sig", "fixture-fragment")

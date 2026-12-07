@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, Literal
 
 import httpx
 import idna
-from httpx._utils import get_environment_proxies
 
 from mindroom.bounded_bytes import ByteLimitExceededError, collect_bounded_bytes
 from mindroom.server_fetch_url import ServerFetchAsyncHTTPTransport, ServerFetchUrlError, validate_server_fetch_url
@@ -65,27 +64,47 @@ class PublicFetchError(ValueError):
 class _ProxyTransport(httpx.AsyncHTTPTransport):
     """Refuse each destination before the proxy, which resolves the hostname itself, receives it."""
 
+    def __init__(self, proxy: str, ssl_context: ssl.SSLContext | None) -> None:
+        proxy_url = httpx.URL(proxy)
+        proxy_context = ssl_context if proxy_url.scheme == "https" else None
+        super().__init__(proxy=httpx.Proxy(proxy_url, ssl_context=proxy_context), verify=ssl_context or True)
+
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         """Check every hop, redirects included, against the resolved addresses."""
         await asyncio.to_thread(validate_server_fetch_url, str(request.url))
         return await super().handle_async_request(request)
 
 
-def _proxy_mounts(ssl_context: ssl.SSLContext | None) -> dict[str, httpx.AsyncBaseTransport | None]:
-    # HTTPX ignores the proxy environment once a transport is given, so its own routing map is reused here:
-    # scheme selection and NO_PROXY keep their meaning, and a bypassed host keeps the guarded direct dial.
-    mounts: dict[str, httpx.AsyncBaseTransport | None] = {}
-    for pattern, proxy in get_environment_proxies().items():
-        if proxy is None:
-            mounts[pattern] = None
-            continue
-        proxy_url = httpx.URL(proxy)
-        proxy_context = ssl_context if proxy_url.scheme == "https" else None
-        mounts[pattern] = _ProxyTransport(
-            proxy=httpx.Proxy(proxy_url, ssl_context=proxy_context),
-            verify=ssl_context or True,
-        )
-    return mounts
+class _ProxyRoutingTransport(httpx.AsyncBaseTransport):
+    """Use the model clients' httpx2 proxy matcher, while keeping both routes guarded."""
+
+    def __init__(self, direct: httpx.AsyncBaseTransport, ssl_context: ssl.SSLContext | None) -> None:
+        from httpx2._utils import URLPattern, get_environment_proxies  # noqa: PLC0415 - Proxy routing is opt-in.
+
+        self._direct = direct
+        mounts = {
+            URLPattern(pattern): None if proxy is None else _ProxyTransport(proxy, ssl_context)
+            for pattern, proxy in get_environment_proxies().items()
+        }
+        self._mounts = dict(sorted(mounts.items()))
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        """Select the most specific route for this hop, including any NO_PROXY bypass."""
+        import httpx2  # noqa: PLC0415 - Proxy routing is opt-in.
+
+        try:
+            url = httpx2.URL(str(request.url))
+        except httpx2.InvalidURL:
+            raise ServerFetchUrlError(reason="invalid_url") from None
+        proxy = next((proxy for pattern, proxy in self._mounts.items() if pattern.matches(url)), None)
+        return await (proxy or self._direct).handle_async_request(request)
+
+    async def aclose(self) -> None:
+        """Close the direct and proxy connection pools."""
+        await self._direct.aclose()
+        for proxy in self._mounts.values():
+            if proxy is not None:
+                await proxy.aclose()
 
 
 async def _read_final_response(response: httpx.Response, max_bytes: int) -> PublicFetchResult:
@@ -114,10 +133,10 @@ async def _fetch(
     headers = {"Accept-Encoding": "identity"}
     if user_agent is not None:
         headers["User-Agent"] = user_agent
+    direct = ServerFetchAsyncHTTPTransport(verify=ssl_context or True)
     async with (
         httpx.AsyncClient(
-            transport=ServerFetchAsyncHTTPTransport(verify=ssl_context or True),
-            mounts=_proxy_mounts(ssl_context) if use_env_proxy else None,
+            transport=_ProxyRoutingTransport(direct, ssl_context) if use_env_proxy else direct,
             headers=headers,
             timeout=httpx.Timeout(None, connect=CONNECT_TIMEOUT_SECONDS),
         ) as client,
