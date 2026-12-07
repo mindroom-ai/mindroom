@@ -745,7 +745,9 @@ Import `RoomStateEvent` from `mindroom.plugin_api`; its `sender` is the Matrix s
 **`await ctx.put_room_state(room_id, event_type, state_key, content)`** writes one room state event and returns `True` on success or `False` on a Matrix error.
 
 Reads return `None` and writes return `False` when no Matrix client is available.
-When the current bot gets a Matrix error, MindRoom retries the call as the MindRoom account with the highest power level in the room.
+Bot and service contexts can use the room steward, the MindRoom account with the highest power level in the room.
+If a bot's own client gets a Matrix error, MindRoom retries through the steward, except that a keyed `query_room_state` returns `None` on `M_NOT_FOUND` in a room the bot has joined.
+`schedule:fired` uses only its bound Matrix client and does not retry through the steward.
 Network errors raise in the hook.
 
 **`await ctx.get_latest_agent_message_snapshot(room_id, sender, *, thread_id=None)`** returns the latest visible message from `sender` in the given thread, with `content` and `origin_server_ts`.

@@ -23,7 +23,7 @@ __all__ = [
 
 
 async def _fetch_room_state(client: nio.AsyncClient, room_id: str) -> list[dict[str, Any]] | None:
-    """Keep the raw state available for both views, with None distinguishing Matrix errors from empty state."""
+    """Return the room's raw state events, or None on a Matrix error response."""
     import nio  # noqa: PLC0415 - keep nio out of the plugin API import chain
 
     resp = await client.room_get_state(room_id)
@@ -159,11 +159,10 @@ def chain_hook_room_state_queriers(
                 return resp.content
             if resp.status_code == "M_NOT_FOUND" and room_id in client.rooms:
                 return None
-            return await fallback(room_id, event_type, state_key)
-
-        result = await _query_hook_room_state(client, room_id, event_type, None)
-        if result is not None:
-            return result
+        else:
+            result = await _query_hook_room_state(client, room_id, event_type, None)
+            if result is not None:
+                return result
         return await fallback(room_id, event_type, state_key)
 
     return _query

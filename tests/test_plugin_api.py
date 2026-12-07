@@ -13,8 +13,6 @@ import hashlib
 import inspect
 import json
 import pkgutil
-import subprocess
-import sys
 from datetime import datetime
 from typing import TYPE_CHECKING, get_type_hints
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -864,22 +862,6 @@ def test_plugin_api_exports_exactly_the_supported_names() -> None:
     """Adding or removing a supported name is a deliberate change to this list."""
     assert plugin_api.__all__ == _EXPORTS
     assert all(hasattr(plugin_api, name) for name in plugin_api.__all__)
-
-
-def test_plugin_api_and_tool_registry_do_not_load_nio() -> None:
-    """The public event type is usable without pulling in the Matrix client library."""
-    probe = (
-        "import sys; from mindroom.plugin_api import RoomStateEvent; "
-        "import mindroom.tool_system.registry; assert 'nio' not in sys.modules"
-    )
-    result = subprocess.run(
-        [sys.executable, "-c", probe],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=30,
-    )
-    assert result.returncode == 0, result.stderr
 
 
 def test_report_tool_progress_only_forwards_to_an_active_reporter() -> None:

@@ -1304,15 +1304,10 @@ class _MultiAgentOrchestrator:
             log_startup_phase_finished("start_matrix_sync_loops", phase_started)
             first_sync_deadline = self._first_sync_deadline()
 
-            # Publish semantic callbacks once every started bot's first own sync
-            # settled, or its deadline passed, and this gate has waited up to 10 s for room-backed
-            # reply grants to be rebuilt from Matrix; sources that need a grant
-            # not yet rebuilt stay pending and replay once the refresh publishes. Room setup
-            # keeps running in the background: a grant room it has not joined
-            # or created yet stays pending, and its sources replay after setup
-            # refreshes the grants.
             # Scheduled before the wait, which a reload may run in: replacing a bot ends its retry.
             self.fleet.schedule_retries(start_results.retryable_entities)
+            # Only room-backed reply grants gate global publication on first sync and a bounded refresh.
+            # Room setup stays detached; sources that still need a grant replay when that grant is published.
             if self.agent_reply_memberships.needs_refresh(config):
                 set_runtime_starting("Waiting for the first Matrix sync")
                 if not await self._wait_for_first_syncs(
@@ -1384,8 +1379,10 @@ class _MultiAgentOrchestrator:
                             for bot in self._running_bots_for_entities(self.agent_bots)
                             if not bot.first_sync_complete
                         ]
-                        if not unsynced or time.monotonic() >= deadline:
-                            if unsynced:
+                        # Match the poller's predicate so a NaN deadline ends both waits.
+                        timed_out = bool(unsynced) and not (time.monotonic() < deadline)
+                        if not unsynced or timed_out:
+                            if timed_out:
                                 logger.warning(
                                     "service_bot_ready_first_sync_timeout",
                                     unsynced_count=len(unsynced),
@@ -1422,10 +1419,10 @@ class _MultiAgentOrchestrator:
         *,
         deadline: float | None = None,
     ) -> bool:
-        """Keep semantic dispatch parked until every started bot synced once or stopped; False when shutdown wins.
+        """Wait for first sync and a bounded room-backed grant refresh; return False if shutdown interrupts either.
 
-        A bot still unsynced at the first-sync deadline, however often its receive loop restarted, is left behind,
-        not observing: its rooms' grants stay closed until its own loop syncs.
+        First-sync waiting ends when bots have synced, stopped, or reached the deadline. Grants that still need
+        an unsynced bot stay closed until it syncs and a later refresh publishes them.
         """
         if not await self._wait_for_startup_step(
             runtime_shutdown_event,

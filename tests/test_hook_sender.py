@@ -2207,8 +2207,8 @@ async def test_precheck_authorizes_hook_dispatch_against_explicit_requester(tmp_
     )
     validator = bot._ingress_validator
     send = AsyncMock(side_effect=[delivered_matrix_event("$allowed"), delivered_matrix_event("$denied")])
-    for requester in (allowed, denied):
-        with patch("mindroom.hooks.sender.send_matrix_message", send):
+    with patch("mindroom.hooks.sender.send_matrix_message", send):
+        for requester in (allowed, denied):
             event_id = await ctx.send_message(
                 room.room_id,
                 "restart notification",
@@ -2216,16 +2216,16 @@ async def test_precheck_authorizes_hook_dispatch_against_explicit_requester(tmp_
                 requester_id=requester,
                 extra_content={ORIGINAL_SENDER_KEY: allowed},
             )
-        event = nio.RoomMessageText.from_dict(
-            {
-                "event_id": event_id,
-                "sender": ctx.matrix_user_id,
-                "origin_server_ts": 1234567890,
-                "content": stamped(send.await_args.args[2], send.await_args.kwargs["provenance"]),
-            },
-        )
-        facts = validator.classify(event, room_id=room.room_id)
-        assert facts.run_requester_id == requester
-        assert await validator.precheck_event(room, event, facts) is (requester == allowed)
+            event = nio.RoomMessageText.from_dict(
+                {
+                    "event_id": event_id,
+                    "sender": ctx.matrix_user_id,
+                    "origin_server_ts": 1234567890,
+                    "content": stamped(send.await_args.args[2], send.await_args.kwargs["provenance"]),
+                },
+            )
+            facts = validator.classify(event, room_id=room.room_id)
+            assert facts.run_requester_id == requester
+            assert await validator.precheck_event(room, event, facts) is (requester == allowed)
 
     turn_store.record_turn.assert_awaited_once_with(TurnRecord.create(["$denied"]), room_id=room.room_id)

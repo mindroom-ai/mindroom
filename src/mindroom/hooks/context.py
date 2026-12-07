@@ -1264,21 +1264,21 @@ def _requester_id_for_hook_send(context: HookContext, requester_id: str | None) 
             msg = "Cannot override hook context requester_id"
             raise ValueError(msg)
         return context_requester
-    if requester_id is not None:
-        parsed = try_parse_historical_matrix_user_id(requester_id) if isinstance(requester_id, str) else None
-        if parsed is None or parsed.startswith("@:"):
-            msg = "Hook requester_id must be a valid Matrix user ID with a nonempty localpart"
-            raise ValueError(msg)
-        if (
-            not is_access_checked_requester_id(parsed, context.config, context.runtime_paths)
-            or is_managed_entity_id(parsed, context.config, context.runtime_paths)
-            or is_historical_managed_entity_id(parsed, context.config, context.runtime_paths)
-            or parsed == mindroom_user_id(context.config, context.runtime_paths)
-        ):
-            msg = "Hook requester_id must identify a human or configured bot account, not a managed MindRoom account"
-            raise ValueError(msg)
-        return parsed
-    return None
+    if requester_id is None:
+        return None
+    parsed = try_parse_historical_matrix_user_id(requester_id) if isinstance(requester_id, str) else None
+    if parsed is None or parsed.startswith("@:"):
+        msg = "Hook requester_id must be a valid Matrix user ID with a nonempty localpart"
+        raise ValueError(msg)
+    if (
+        not is_access_checked_requester_id(parsed, context.config, context.runtime_paths)
+        or is_managed_entity_id(parsed, context.config, context.runtime_paths)
+        or is_historical_managed_entity_id(parsed, context.config, context.runtime_paths)
+        or parsed == mindroom_user_id(context.config, context.runtime_paths)
+    ):
+        msg = "Hook requester_id must identify a human or configured bot account, not a managed MindRoom account"
+        raise ValueError(msg)
+    return parsed
 
 
 def _message_received_depth_for_hook_send(context: HookContext) -> int:
