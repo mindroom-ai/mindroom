@@ -1523,11 +1523,12 @@ def test_shared_state_only_one_concurrent_writer_wins(
     }
 
 
-def test_script_state_receipts_distinguish_edited_requests(open_store: OpenStore, tmp_path: Path) -> None:
+@pytest.mark.parametrize("op", ["set", "set_versioned"])
+def test_script_state_receipts_distinguish_edited_requests(open_store: OpenStore, tmp_path: Path, op: str) -> None:
     """Without a saved node, the same request retries once, but edited arguments get a distinct receipt."""
     store = open_store(tmp_path / "workflow.sqlite3")
     store.reserve_run(_run())
-    call: dict[str, object] = {"op": "set", "key": "phase", "value": "draft", "expected_version": 0}
+    call: dict[str, object] = {"op": op, "key": "phase", "value": "draft", "expected_version": 0}
     edited = call | {"value": "ready", "expected_version": 1}
     first = True, {"key": "phase", "saved": True, "version": 1}
     second = True, {"key": "phase", "saved": True, "version": 2}
@@ -1535,6 +1536,17 @@ def test_script_state_receipts_distinguish_edited_requests(open_store: OpenStore
         node = _node(kind="state", request=args, digest=node_digest("state", args))
         assert peers.script_op(store, node) == expected
     assert peers.all_state(store, _RUN_A) == {"phase": "ready"}
+
+
+def test_script_set_versioned_requires_expected_version(open_store: OpenStore, tmp_path: Path) -> None:
+    """A versioned write without a precondition must not turn into an unconditional write."""
+    store = open_store(tmp_path / "workflow.sqlite3")
+    store.reserve_run(_run())
+    args: dict[str, object] = {"op": "set_versioned", "key": "phase", "value": "draft"}
+    node = _node(kind="state", request=args, digest=node_digest("state", args))
+    with pytest.raises(WorkflowRunStoreError, match=r"expected_version is required for set_versioned\."):
+        peers.script_op(store, node)
+    assert peers.all_state(store, _RUN_A) == {}
 
 
 @pytest.mark.parametrize("expected_version", [True, False, -1, 1.0, "1"])

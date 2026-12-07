@@ -296,11 +296,14 @@ def script_op(store: WorkflowRunStore, node: WorkflowNode) -> tuple[bool, object
         return (True, got) if got is not None else (False, wait)
     op, state_key = args.get("op"), str(args.get("key") or "")
     expected_version = cast("int | None", args.get("expected_version"))
-    if op == "get_versioned" or (op == "set" and expected_version is not None):
+    if op in ("get_versioned", "set_versioned") or (op == "set" and expected_version is not None):
         op_id = f"{op_id}:{node.digest}"
     if op in ("get", "get_versioned"):
         return True, get_state(store, run_id, op_id=op_id, key=state_key)
-    if op == "set":
+    if op in ("set", "set_versioned"):
+        if op == "set_versioned" and expected_version is None:
+            msg = "expected_version is required for set_versioned."
+            raise WorkflowRunStoreError(msg)
         return True, set_state(
             store,
             run_id,

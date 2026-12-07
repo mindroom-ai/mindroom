@@ -183,10 +183,11 @@ def main(args):
 @pytest.mark.asyncio
 async def test_workflow_sdk_shared_state_versions(tmp_path: Path) -> None:
     """The real script gateway supports CAS while plain SDK reads and writes keep their return values."""
+    storage = tmp_path / "storage"
     run = await run_workflow(
         _config("workflow"),
         agent="coder",
-        storage=tmp_path / "storage",
+        storage=storage,
         workdir=tmp_path,
         source="""
 from mindroom.workflow import WorkflowError, state
@@ -217,6 +218,14 @@ def main(args):
         {"found": True, "value": 7, "version": 2},
         None,
     )
+    with closing(WorkflowRunStore(storage / "control_state" / "workflow_runs" / "workflow_runs.sqlite3")) as store:
+        nodes = store.nodes(run.run_id)
+    assert [node.request for node in nodes if node.kind == "state" and "value" in node.request] == [
+        {"op": "set_versioned", "key": "count", "value": 7, "expected_version": 3},
+        {"op": "set_versioned", "key": "count", "value": 7, "expected_version": True},
+        {"op": "set", "key": "count", "value": None},
+        {"op": "set_versioned", "key": "count", "value": 7, "expected_version": 1},
+    ]
 
 
 def _lineage(run: HeadlessRun) -> dict[str, str]:

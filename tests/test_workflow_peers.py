@@ -263,7 +263,7 @@ async def test_script_send_is_not_repeated_on_resume_and_inbox_replays(stack: Wo
 async def test_state_write_is_not_reapplied_on_resume_over_a_newer_value(stack: WorkflowStack) -> None:
     """Replayed state reads, writes, and conflicts return the original results on resume."""
     key = "phase"
-    write = {"op": "set", "key": key, "value": "initial", "expected_version": 0}
+    write = {"op": "set_versioned", "key": key, "value": "initial", "expected_version": 0}
     steps = (
         ({"op": "get_versioned", "key": key}, {"found": False, "value": None, "version": 0}),
         (write, {"key": key, "saved": True, "version": 1}),
@@ -318,7 +318,8 @@ async def test_resume_after_migration_separates_versioned_calls_from_orphaned_re
         "value": "latest",
         "version": 1,
     }
-    assert await stack.result("@3", "state", {"op": "set", "key": key, "value": "earlier", "expected_version": 0}) == {
+    write = {"op": "set_versioned", "key": key, "value": "earlier", "expected_version": 0}
+    assert await stack.result("@3", "state", write) == {
         "key": key,
         "saved": False,
         "conflict": True,

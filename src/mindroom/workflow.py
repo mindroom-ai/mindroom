@@ -1087,7 +1087,8 @@ class state:  # noqa: N801 - public SDK namespace.
         """
         _current_lane("state")
         json.dumps(value, allow_nan=False)
-        args = {"op": "set", "key": str(key), "value": value}
+        # A distinct operation makes older gateways reject CAS instead of writing unconditionally.
+        args = {"op": "set" if expected_version is None else "set_versioned", "key": str(key), "value": value}
         if expected_version is not None:
             args["expected_version"] = expected_version
         result = _call("state", args)
