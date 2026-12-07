@@ -14,10 +14,11 @@ import subprocess
 import sys
 import tempfile
 import threading
-from contextlib import suppress
+from contextlib import AsyncExitStack, suppress
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 from zipfile import ZipFile
 
 import pytest
@@ -26,6 +27,7 @@ from typer.testing import CliRunner
 
 from mindroom.cli.desktop import desktop_app
 from mindroom.desktop import browser_extension_install, native_entry, native_messaging_framing, native_messaging_shim
+from mindroom.desktop.bridge_session import start_desktop_bridge_session
 from mindroom.desktop.browser_extension_hub import (
     BrowserExtensionHub,
     ExtensionRPCError,
@@ -41,6 +43,7 @@ from mindroom.desktop.browser_extension_install import (
     install_browser_extension,
     is_extension_version_outdated,
 )
+from mindroom.desktop.native_config import NativeBrowserConfig, NativeCaptureConfig, NativeDesktopConfig
 from mindroom.desktop.native_host import _NativeDesktopHost, _NativeHostDependencies, _serve_native_stream
 from mindroom.desktop.native_messaging_framing import (
     _CHUNK_THRESHOLD_BYTES,
@@ -59,7 +62,8 @@ from mindroom.desktop.native_messaging_framing import (
     verify_peer_uid,
     write_frame,
 )
-from tests.desktop_helpers import runtime_paths
+from mindroom.matrix.device_identity import PinnedMatrixDevice
+from tests.desktop_helpers import SAVED_SESSION, FakeMatrixOwner, offline_session_deps, runtime_paths
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -839,10 +843,65 @@ def test_extension_sync_discards_backup_when_target_reappears(tmp_path: Path, mo
 
 
 @pytest.mark.asyncio
+async def test_cold_native_stdio_inspection_does_not_refresh_extension(
+    tmp_path: Path,
+    short_sock_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Inspecting an unpacked extension through a new helper must not replace its files."""
+    dest = _default_user_extension_dir()
+    assert dest.is_relative_to(tmp_path)
+    dest.mkdir(parents=True)
+    manifest = json.loads((_bundled_browser_extension_dir() / "manifest.json").read_text(encoding="utf-8"))
+    installed = {"manifest.json": json.dumps({**manifest, "version": "0.0.1"}).encode(), "local.js": b"original"}
+    for name, content in installed.items():
+        (dest / name).write_bytes(content)
+    monkeypatch.setenv("MINDROOM_BROWSER_RELAY_SOCKET", str(short_sock_dir / "host" / "relay.sock"))
+    helper = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-m",
+        "mindroom.desktop.native_entry",
+        "--config",
+        str(tmp_path / "config.yaml"),
+        "--storage-path",
+        str(tmp_path / "storage"),
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    assert helper.stdin is not None
+    assert helper.stdout is not None
+    try:
+        async with asyncio.timeout(15):
+            # Keep stdin open: normal EOF can cancel a request in the regular lane.
+            request = {"v": 2, "request_id": str(uuid4()), "action": "inspect_browser_extension", "parameters": {}}
+            helper.stdin.write(json.dumps(request).encode() + b"\n")
+            await helper.stdin.drain()
+            while line := await helper.stdout.readline():
+                response = json.loads(line)
+                if response["type"] == "response":
+                    break
+            else:
+                pytest.fail("Native helper exited without replying to inspection")
+            helper.stdin.close()
+            _, stderr = await helper.communicate()
+        assert helper.returncode == 0, stderr
+        assert response["request_id"] == request["request_id"]
+        assert response["ok"], response
+        assert response["result"]["installation"]["installed_version"] == "0.0.1"
+        assert {path.name: path.read_bytes() for path in dest.iterdir()} == installed
+    finally:
+        if helper.returncode is None:
+            helper.kill()
+            await helper.communicate()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("version", "layout", "updated"),
     [
         ("1.3.0", "copy", True),
+        ("1.3.0", "disabled", False),
         (None, "absent", False),
         ("1.3.1.0", "copy", False),
         ("1.4.0", "copy", False),
@@ -852,7 +911,7 @@ def test_extension_sync_discards_backup_when_target_reappears(tmp_path: Path, mo
         ("1.3.0", "copy-failure", False),
     ],
 )
-async def test_hub_start_autosyncs_only_outdated_installed_extension(
+async def test_browser_session_start_autosyncs_only_outdated_installed_extension(
     tmp_path: Path,
     short_sock_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -862,7 +921,7 @@ async def test_hub_start_autosyncs_only_outdated_installed_extension(
     *,
     updated: bool,
 ) -> None:
-    """Publish fresh unpacked files at startup without changing other installs or failing to start."""
+    """Refresh unpacked files only when extension integration starts, even if the relay is already bound."""
     source = shutil.copytree(_bundled_browser_extension_dir(), tmp_path / "bundle")
     manifest_file = source / "manifest.json"
     manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
@@ -887,9 +946,28 @@ async def test_hub_start_autosyncs_only_outdated_installed_extension(
         (source / "broken.js").symlink_to("missing.js")
 
     hub = BrowserExtensionHub(socket_path=short_sock_dir / "run" / "relay.sock")
-    await hub.start()
-    try:
-        assert hub.running
+    config = NativeDesktopConfig(
+        revision=0,
+        enabled=True,
+        allowed_app_ids=(),
+        capture=NativeCaptureConfig(),
+        browser=NativeBrowserConfig(enabled=layout != "disabled"),
+        controller=PinnedMatrixDevice("@controller:example.org", "DEVICE", "key"),
+        allowed_requester_ids=("@requester:example.org",),
+        allowed_agent_names=("assistant",),
+    )
+    async with AsyncExitStack() as resources:
+        await hub.start()
+        resources.push_async_callback(hub.stop)
+        session = await start_desktop_bridge_session(
+            config,
+            SAVED_SESSION,
+            runtime_paths=runtime_paths(tmp_path),
+            http_headers=None,
+            extension_hub=hub,
+            deps=offline_session_deps(FakeMatrixOwner()),
+        )
+        resources.push_async_callback(session.close)
         if version is None:
             assert not dest.parent.exists()
         else:
@@ -900,8 +978,6 @@ async def test_hub_start_autosyncs_only_outdated_installed_extension(
         if layout == "copy-failure":
             assert "Failed to sync installed browser extension" in caplog.text
             assert not list(dest.parent.glob(f".{dest.name}.staging-*"))
-    finally:
-        await hub.stop()
 
 
 def test_installer_atomic_sync_manifests_and_cli_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

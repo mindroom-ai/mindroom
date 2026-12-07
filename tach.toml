@@ -7460,6 +7460,7 @@ path = "mindroom.desktop.bridge_session"
 depends_on = [
     "mindroom.desktop.bridge",
     "mindroom.desktop.browser_extension_hub",
+    "mindroom.desktop.browser_extension_install",
     "mindroom.desktop.command_journal",
     "mindroom.desktop.filesystem",
     "mindroom.desktop.login_environment",

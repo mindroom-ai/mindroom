@@ -221,8 +221,15 @@ async def _build_bridge(
     if config.browser.enabled:
         from mindroom.desktop.local_browser import build_desktop_browser_provider  # noqa: PLC0415
 
+        extension_mode = config.browser.mode == "extension"
+        if extension_mode:
+            from mindroom.desktop.browser_extension_install import sync_installed_browser_extension  # noqa: PLC0415
+
+            # Starting the relay for status or inspection must not modify the unpacked extension.
+            await asyncio.to_thread(sync_installed_browser_extension)
+
         resolved_hub = extension_hub
-        if config.browser.mode == "extension" and resolved_hub is None:
+        if extension_mode and resolved_hub is None:
             from pathlib import Path  # noqa: PLC0415
 
             from mindroom.desktop.browser_extension_hub import BrowserExtensionHub  # noqa: PLC0415
