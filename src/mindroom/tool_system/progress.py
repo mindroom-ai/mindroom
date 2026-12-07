@@ -178,6 +178,7 @@ async def display_progress(
     changed = slot.changed
     assert changed is not None
     closed = False
+    aborted = False
 
     async def read() -> None:
         due = loop.time()
@@ -193,7 +194,8 @@ async def display_progress(
             text = slot.take()
             if text is not None:
                 shown = await asyncio.to_thread(shown_progress, text, limit=limit)
-                deliver(shown)
+                if not aborted:
+                    deliver(shown)
                 due = loop.time() + interval
             elif closed:
                 return
@@ -201,19 +203,18 @@ async def display_progress(
     reader = asyncio.create_task(read(), name="tool-progress-display")
     try:
         yield slot.report
-    except BaseException:
+        closed = True
         slot.seal()
-        slot.take()
+        # Route cancellation through the same cleanup even while draining, before cancelling the reader.
+        await asyncio.shield(reader)
+    except BaseException:
+        aborted = True
+        slot.seal()
         reader.cancel()
         await asyncio.gather(reader, return_exceptions=True)
         raise
-    else:
-        closed = True
-        slot.seal()
-        try:
-            await reader
-        finally:
-            slot.take()
+    finally:
+        slot.take()
 
 
 def report_tool_progress(text: str) -> None:

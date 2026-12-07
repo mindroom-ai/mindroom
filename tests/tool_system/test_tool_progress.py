@@ -12,10 +12,12 @@ from mindroom.redaction import REDACTED, REDACTION_FAILED
 from mindroom.tool_system.progress import (
     LatestProgress,
     append_bounded_text,
+    display_progress,
     report_tool_progress,
     shown_progress,
     tool_progress_reporter,
 )
+from tests.agent_tool_helpers import pause_final_progress
 
 
 def test_a_nested_progress_reporter_keeps_its_reports_from_the_one_it_shadows() -> None:
@@ -123,3 +125,29 @@ def test_latest_slot_drops_pending_and_ignores_reports_after_loop_close() -> Non
     assert slot.read() is None
     assert slot.changed is not None
     assert not slot.changed.is_set()
+
+
+@pytest.mark.asyncio
+async def test_cancelling_final_drain_joins_reader_without_delivering(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The reader is gone when its cancelled owner exits, even while the scanner's thread is still blocked."""
+    delivered: list[str] = []
+
+    async def run() -> None:
+        async with display_progress(delivered.append) as report:
+            report("last update")
+
+    with pause_final_progress(monkeypatch) as wait_for_drain:
+        owner = asyncio.create_task(run())
+        try:
+            await wait_for_drain()
+            reader = next(task for task in asyncio.all_tasks() if task.get_name() == "tool-progress-display")
+            owner.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await owner
+            assert reader.done()
+        finally:
+            if not owner.done():
+                owner.cancel()
+                await asyncio.gather(owner, return_exceptions=True)
+
+    assert delivered == []

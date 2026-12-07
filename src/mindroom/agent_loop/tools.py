@@ -486,16 +486,17 @@ async def _run_call(
     ) as report:
         with tool_progress_reporter(report), track_tool_output_writes(enabled=read_only) as output_writes:
             outcome = await execute_tool_call(call.function, execution.tool_args, context, middleware=middleware)
-    execution.read_only = read_only and not (
-        outcome.is_error or output_writes.started or outcome.saved_output is not None
-    )
-    execution.result = outcome.content
-    execution.is_error = outcome.is_error
-    if call.function.direct_only and not outcome.is_error:
-        execution.owner_run_option = call.function.owner_run_option
-    execution.counts_as_tool_failure = outcome.counts_as_tool_failure
-    execution.stop_after_call = outcome.stop_after_call
-    call.answer = tool_result_message(execution, media=outcome)
+        # Once execution returns, cancellation of the final display scan must not erase its outcome.
+        execution.read_only = read_only and not (
+            outcome.is_error or output_writes.started or outcome.saved_output is not None
+        )
+        execution.result = outcome.content
+        execution.is_error = outcome.is_error
+        if call.function.direct_only and not outcome.is_error:
+            execution.owner_run_option = call.function.owner_run_option
+        execution.counts_as_tool_failure = outcome.counts_as_tool_failure
+        execution.stop_after_call = outcome.stop_after_call
+        call.answer = tool_result_message(execution, media=outcome)
     emit((call, call.answer))
 
 

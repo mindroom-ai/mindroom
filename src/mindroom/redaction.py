@@ -104,7 +104,7 @@ _YAML_BLOCK_BOUNDARY = re.compile(
 )
 # Only track enough preceding context to reject a presumed block boundary inside a flow collection.
 _YAML_CONTEXT_TOKEN = re.compile(
-    rf"(?:\A|(?<=[{_YAML_LINE_BREAKS}]))[ ]{{0,3}}(?P<fence>{_FENCE})"
+    rf"(?:\A|(?<=[{_YAML_LINE_BREAKS}]))(?P<fence>{_FENCE})"
     rf"|(?<![^ \t{_YAML_LINE_BREAKS}])#|\\[\\\"]|''|[\[\]{{}}'\"]",
 )
 _YAML_LINE_TAIL = re.compile(rf"[^{_YAML_LINE_BREAKS}]*+")
@@ -538,10 +538,15 @@ class _YamlTagContext:
         if match["marker"]:
             return indent == 0
         self._advance(key_start)
-        if (marks := match["fence"]) and self.fence:
-            return indent <= 3 and match["indent"] == " " * indent and marks.startswith(self.fence)
         key_indent = _block_key_indent(self.value, key_start)
-        return not self.flow and not self.quote and key_indent is not None and indent <= key_indent
+        # A fence-looking line cannot end a YAML continuation, even inside a tracked Markdown fence.
+        if self.flow or self.quote or key_indent is None or indent > key_indent:
+            return False
+        return (
+            not (marks := match["fence"])
+            or not self.fence
+            or (indent <= 3 and match["indent"] == " " * indent and marks.startswith(self.fence))
+        )
 
 
 def _yaml_decorated_span(

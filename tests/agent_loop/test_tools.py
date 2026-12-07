@@ -40,6 +40,7 @@ from mindroom.tool_system.invocation import MISSING_TOOL_ERROR_TEXT, ToolCall, T
 from mindroom.tool_system.progress import report_tool_progress, tool_progress_reporter
 from mindroom.tool_system.tool_function import ToolValue
 from tests.agent_loop.helpers import add, boom, context, echo, external, gated, spec, toolkit
+from tests.agent_tool_helpers import pause_final_progress
 from tests.fakes.scripted_model import ScriptedModel, raw_tool_call, tool_call
 
 if TYPE_CHECKING:
@@ -805,6 +806,43 @@ async def test_a_cancelled_dispatch_waits_for_every_call_to_unwind() -> None:
     with pytest.raises(asyncio.CancelledError):
         await dispatch
     assert finished == ["linger"]
+
+
+@pytest.mark.asyncio
+async def test_cancelling_dispatch_during_final_progress_keeps_the_finished_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stop can interrupt display without undoing the tool's already completed outcome."""
+
+    async def finish() -> str:
+        """Report immediately before returning the result."""
+        report_tool_progress("last update")
+        return "finished"
+
+    planned = _planned(spec(ScriptedModel([]), toolkit(finish)).functions, tool_call("finish", "c1"))
+    delivered: list[object] = []
+
+    async def collect() -> None:
+        async for event in dispatch_tool_calls(planned, run=context(), middleware=()):
+            delivered.append(event)  # noqa: PERF401 - Record each delivery before cancellation.
+
+    with pause_final_progress(monkeypatch) as wait_for_drain:
+        dispatch = asyncio.create_task(collect())
+        try:
+            await wait_for_drain()
+            dispatch.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await dispatch
+        finally:
+            if not dispatch.done():
+                dispatch.cancel()
+                await asyncio.gather(dispatch, return_exceptions=True)
+
+    [call] = planned
+    assert (call.execution.result, call.execution.is_error) == ("finished", False)
+    assert call.answer is not None
+    assert call.answer.content == "finished"
+    assert delivered == []
 
 
 @pytest.mark.asyncio

@@ -1165,6 +1165,7 @@ class LiveTurnTools(TurnToolBridge):
         allow_output_files = True
         refused = False
         cancelled_never_ran = False
+        observed_terminal = False
         status = "failed"
         result: object = "Tool did not return a terminal execution"
         media_results: list[ToolValue] = []
@@ -1224,6 +1225,7 @@ class LiveTurnTools(TurnToolBridge):
                                 started = True
                                 call.receipt = call.receipt.model_copy(update={"status": "running"})
                             else:
+                                observed_terminal = True
                                 status = "failed" if event.call.is_error else "completed"
                                 result = event.saved_output if event.saved_output is not None else event.call.result
                                 if metadata is not None and event.structured is not None:
@@ -1236,8 +1238,9 @@ class LiveTurnTools(TurnToolBridge):
         except (ValueError, PermissionError):
             result = "Tool is unavailable or arguments are invalid"
         except asyncio.CancelledError:
-            status = "cancelled"
-            result = "Call interrupted after dispatch; effects may have occurred"
+            if not observed_terminal:
+                status = "cancelled"
+                result = "Call interrupted after dispatch; effects may have occurred"
             raise
         except Exception:
             result = "Internal CLI operation failed"
