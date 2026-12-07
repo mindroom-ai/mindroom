@@ -19,6 +19,7 @@ from mindroom.config.main import Config
 from mindroom.constants import (
     HOOK_SOURCE_RUN_METADATA_KEY,
     MATRIX_EVENT_ID_METADATA_KEY,
+    TURN_RESTRICTIONS_KEY,
     resolve_runtime_paths,
 )
 from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide, update_contacts
@@ -56,10 +57,14 @@ from tests.conftest import (
 from tests.fakes.knowledge import install_recording_refresh_scheduler
 from tests.fakes.scripted_model import Await, ScriptedModel, answer
 from tests.history_helpers import unreadable_conversations
+from tests.providers.gemini_ollama_support import build_adapter as build_gemini_adapter
+from tests.providers.gemini_ollama_support import gemini_sse
 from tests.test_generated_agents import CO_OWNER, OWNER, _load, _personal, _with_template
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    import httpx
 
     from mindroom.contacts.store import ContactStatus
     from mindroom.history.session_runs import DueConversation, RedactedEventIds
@@ -1372,6 +1377,56 @@ async def test_existing_memories_reach_the_extractor(tmp_path: Path, extractor: 
     context = cast("str", call["existing_context"])
     assert "Alice-authored shared memory" in context
     assert "Shared daily memory" in context
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hook_source", [None, "github_pr:watch"], ids=["direct-trigger", "polled-pr"])
+async def test_draft_runs_never_reach_a_search_enabled_memory_extractor(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    hook_source: str | None,
+) -> None:
+    """A discarded draft still advances the flush cursor; ordinary turns still reach the configured extractor."""
+    config = _config(tmp_path)
+    model = {
+        "provider": "google",
+        "id": "gemini-3.1-pro-preview",
+        "api_key": "test-key",
+        "extra_kwargs": {"search": True},
+    }
+    requests = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(json.loads(request.content))
+        return gemini_sse(
+            {
+                "candidates": [
+                    {
+                        "index": 0,
+                        "content": {"role": "model", "parts": [{"text": "NO_REPLY"}]},
+                        "finishReason": "STOP",
+                    },
+                ],
+            },
+        )
+
+    install_model_providers(monkeypatch, {"default": build_gemini_adapter(model, tmp_path, respond)})
+    worker = await _started(config)
+    session = _thread("t1")
+    draft = _run("draft", session, T0 + 10, hook_source=hook_source)
+    draft.metadata = {**(draft.metadata or {}), TURN_RESTRICTIONS_KEY: {"denied": [], "no_tools": True}}
+    _seed(config, session, [draft])
+    await worker._run_cycle(config)
+    assert not requests
+
+    _seed(config, session, [draft, _run("human", session, T0 + 20)])
+    await worker._run_cycle(config)
+    [request] = requests
+    assert "googleSearch" in json.dumps(request["tools"])
+    prompt = json.dumps(request["contents"])
+    assert "question human" in prompt
+    assert "question draft" not in prompt
+    assert "answer draft" not in prompt
 
 
 @pytest.mark.asyncio

@@ -71,6 +71,8 @@ def remember_fork_frame(
 
     When ``system_messages`` is omitted, extracts leading ``role == "system"`` messages from ``request.messages``.
     """
+    if request.tool_choice is not None:
+        return  # A tool-disabled frame cannot be forked and must not replace an eligible frame.
     if system_messages is None:
         leading = next((i for i, msg in enumerate(request.messages) if msg.role != "system"), len(request.messages))
         system = tuple(request.messages[:leading])

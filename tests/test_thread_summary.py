@@ -1578,6 +1578,32 @@ class TestMaybeGenerateThreadSummary:
         assert len(_sent_summaries(self.client)) == (0 if trusted else 1)
         assert not self.room_state.tags(_THREAD)
 
+    @pytest.mark.parametrize("retitle", [False, True], ids=["later-human-turn", "explicit-retitle"])
+    async def test_later_title_pass_omits_draft_only_messages(self, *, retitle: bool) -> None:
+        """A human turn can get a title without giving the title model earlier drafts."""
+        config = _mock_config(first_threshold=2)
+        persist_entity_accounts(config, self.rp)
+        bot = entity_identity_registry(config, self.rp).current_id("router").full_id
+        model = self._summarizer(_title("Trip answer"))
+        history = _make_thread_history(4)
+        for index in (0, 1):
+            message = history[index]
+            text = f"Restricted draft text {index}"
+            history[index] = replace(
+                message,
+                sender=bot,
+                body=text,
+                content={**message.content, "body": text, TURN_RESTRICTIONS_KEY: {"denied": [], "no_tools": True}},
+            )
+        self._history(history)
+
+        await self._maybe_generate(config, retitle=retitle)
+
+        [request] = model.requests
+        assert "Restricted draft text" not in _prompt(request)
+        assert "Message 2" in _prompt(request)
+        assert [notice["summary"] for notice in _sent_summaries(self.client)] == ["Trip answer"]
+
     async def test_room_title_rules_reach_every_automatic_pass(self) -> None:
         """The provisional, after-reply, and forced passes all append the room's rules to the normal instructions."""
         self.room_state.title_rules = {"value": "  Use at most 4 words  "}

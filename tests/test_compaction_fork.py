@@ -692,6 +692,7 @@ def test_fork_frame_lru_isolation_sanitization_and_eviction(tmp_path: Path) -> N
     )
     key_a = (tmp_path / "a.db", "agent:code", "sess-1")
     remember_fork_frame(key_a, tpl, _SYS)
+    remember_fork_frame(key_a, tpl.without_tools())
     found = lookup_fork_frame(key_a)
     assert found is not None
     stored_tpl, stored_sys = found

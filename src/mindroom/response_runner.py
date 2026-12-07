@@ -42,6 +42,7 @@ from mindroom.constants import (
     STREAM_STATUS_KEY,
     STREAM_STATUS_PENDING,
     TURN_INTENT_RUN_METADATA_KEY,
+    TURN_RESTRICTIONS_KEY,
 )
 from mindroom.contacts.turns import contact_kickoff_item, contact_room, contact_turn_instructions, contact_turn_tools
 from mindroom.conversation_resolver import DegradedThreadHistoryError, read_fresh_thread_history
@@ -266,6 +267,8 @@ def _turn_run_metadata(request: ResponseRequest) -> dict[str, Any]:
         recorded[HOOK_SOURCE_RUN_METADATA_KEY] = envelope.hook_source
     if (automation_origin := envelope.origin.effective_automation_origin) is not None:
         recorded[AUTOMATION_ORIGIN_RUN_METADATA_KEY] = automation_origin
+    if envelope.origin.restrictions.no_tools:
+        recorded[TURN_RESTRICTIONS_KEY] = envelope.origin.restrictions.derived().to_dict()
     return recorded
 
 

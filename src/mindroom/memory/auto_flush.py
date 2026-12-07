@@ -52,6 +52,7 @@ from mindroom.requester_identity import agent_instances
 from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
+from mindroom.turn_restrictions import extract_derived_turn_restrictions
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -175,6 +176,8 @@ def _progress(
 
 def _run_lines(run: AnyRunRecord) -> list[str]:
     """Return what was said in one turn as the ``speaker: text`` lines auto-flush extracts memories from."""
+    if extract_derived_turn_restrictions(run.metadata or {}).no_tools:
+        return []  # Do not send draft input or output to a background model with its own tool policy.
     lines: list[str] = []
     for said in utterances(run):
         cleaned = one_line(redact_memory_text(said.unredacted))

@@ -179,8 +179,8 @@ class ResponseRequest:
 
     @property
     def requires_model_loop(self) -> bool:
-        """A saved workflow cannot answer this reply, even after its obligation is fulfilled."""
-        return self.owner_run is not None
+        """Whether this reply must use the model loop rather than a saved workflow."""
+        return self.owner_run is not None or self.response_envelope.origin.restrictions.no_tools
 
     @property
     def can_refresh_route(self) -> bool:

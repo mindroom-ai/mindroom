@@ -57,7 +57,11 @@ def _context(
         last_touched_at=now - idle if idle is not None else None,
         now=now,
     )
-    tools = resolve_agent_tools(config, agent, config_plugins(config, paths).tools).tool_names
+    tools = (
+        ()
+        if request.response_envelope.origin.restrictions.no_tools
+        else resolve_agent_tools(config, agent, config_plugins(config, paths).tools).tool_names
+    )
     rerun = request.rerun_of_event_id is not None
     pinned = model.overridden or mode is not None
     ordinary = not (request.edit_regeneration or request.has_media or rerun or request.quiet)
