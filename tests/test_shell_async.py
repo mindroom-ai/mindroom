@@ -1892,16 +1892,26 @@ def test_output_buffer_matches_naive_reference_trimming(
     assert buf.lines() == expected_lines
 
 
-def test_display_redraws_only_after_masking_multiline_credentials() -> None:
-    """Replacing a carriage-return line too early would discard the opener but leave its credential body."""
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        pytest.param("API key: \rAPI_KEY: example-only-value", REDACTED, id="redrawn-api-key-label"),
+        pytest.param(
+            "fetching\n-----BEGIN PRIVATE KEY-----\rredrawn\nsecret body\n-----END PRIVATE KEY-----\nready",
+            f"fetching\n{REDACTED}\nready",
+            id="pem-opener-before-redraw",
+        ),
+    ],
+)
+def test_display_masks_credentials_across_shell_redraws(raw: str, expected: str) -> None:
+    """The shell passes the original frames to the display redactor so it can mask both kinds of redraw."""
     stdout, stderr = ShellOutputBuffer(), ShellOutputBuffer()
-    raw = "fetching\n-----BEGIN PRIVATE KEY-----\rredrawn\nsecret body\n-----END PRIVATE KEY-----\nready"
     stdout.append(raw)
     reports: list[str] = []
     with patch("mindroom.shell.output._PROGRESS_INTERVAL_SECONDS", 0):
         ShellOutputProgress(reports.append, stdout, stderr).poll()
     assert reports == [raw]
-    assert shown_progress(reports[0]) == f"fetching\n{REDACTED}\nready"
+    assert shown_progress(reports[0]) == expected
 
 
 @pytest.mark.parametrize("rotate_by", ["bytes", "lines"])

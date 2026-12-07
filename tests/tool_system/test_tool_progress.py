@@ -50,6 +50,29 @@ def test_shown_output_is_what_a_live_reply_shows() -> None:
     assert shown_progress("w" * 3000 + "x" * 1000) == "x" * 1000
 
 
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        pytest.param("API key: \rAPI_KEY: example-only-value", REDACTED, id="redrawn-api-key-label"),
+        pytest.param("Bearer \rBearer example-only-value", REDACTED, id="redrawn-bare-bearer-label"),
+        pytest.param("Bearer \rBearer AbCdEfGhIjKlMnOp", REDACTED, id="redrawn-bearer-token"),
+        pytest.param("Password: \rexample-only-value", REDACTED, id="password-after-redraw"),
+        pytest.param("Password: \rexample-only-value\r\n", REDACTED, id="password-with-crlf"),
+        pytest.param("-----BEGIN PRIVATE KEY-----\rMIIEexample", REDACTED, id="pem-opener-before-redraw"),
+        pytest.param("fetching\n10%\r50%\r100%", "fetching\n100%", id="meter"),
+        pytest.param("ok\r\n", "ok\n", id="crlf"),
+        pytest.param(
+            "-----BEGIN PRIVATE KEY-----\r\nMIIEexample\r\n-----END PRIVATE KEY-----\r\nfetching\n10%\r50%\r100%",
+            f"{REDACTED}\nfetching\n100%",
+            id="multiline-pem-and-meter",
+        ),
+    ],
+)
+def test_shown_progress_masks_credentials_across_redraws(raw: str, expected: str) -> None:
+    """Neither rendering a redraw nor keeping its original context can expose a credential."""
+    assert shown_progress(raw) == expected
+
+
 def test_job_progress_masks_a_long_private_key_before_capping() -> None:
     """A PEM key that crosses the job's 2,000-character cut fits inside the report and is masked."""
     key = "-----BEGIN PRIVATE KEY-----\n" + ("A" * 64 + "\n") * 50 + "-----END PRIVATE KEY-----"
