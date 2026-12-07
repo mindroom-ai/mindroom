@@ -472,6 +472,8 @@ class _NativeDesktopHost:
             {"expected_revision", "controller", "allowed_requester_ids", "allowed_agent_names"},
         )
         with self._host_lock_guard():
+            if slot.stop_task is not None:
+                raise NativeProtocolError("invalid_request", "The desktop bridge is stopping.")
             slot.refresh_config()
             expected_revision = _required_int(parameters, "expected_revision", minimum=0)
             entry = NativeControllerEntry.from_payload(
@@ -511,15 +513,19 @@ class _NativeDesktopHost:
                         recovery="Check that the controller device exists and matches the pinned key, then retry.",
                         retryable=True,
                     ) from exc
+            # Stop may have finished while verification was awaiting the old runtime.
+            if slot.stop_task is not None or slot.runtime is not runtime:
+                raise NativeProtocolError("invalid_request", "The desktop bridge is stopping.")
+            if runtime is not None:
                 runtime.require_controller_upsert_allowed()
             key = controller_journal_key(entry.controller)
             if _find_controller(current, key) is None:
-                if slot.runtime is None:
+                if runtime is None:
                     retire_offline_controller(slot.runtime_paths.storage_root, key)
                 else:
-                    slot.runtime.retire_controller(key)
+                    runtime.retire_controller(key)
             saved = _save_slot_config(slot, updated, expected_revision)
-            if runtime is not None and slot.runtime is runtime:
+            if runtime is not None:
                 runtime.update_controllers(saved)
         slot.last_error = None
         self._slots.accounts[slot.account_key] = slot

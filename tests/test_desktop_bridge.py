@@ -2675,7 +2675,8 @@ async def test_escape_while_parked_finishes_atomic_release_but_denies_fresh_inpu
         await dispatch_browser_input(fresh)
 
     class Browser(FakeBrowserProvider):
-        async def execute(self, _action: str, _parameters: dict[str, object]) -> BrowserProviderResult:
+        async def execute(self, action: str, parameters: dict[str, object]) -> BrowserProviderResult:
+            del action, parameters
             _, dialog = await run_interruptible_by_dialog(tab, input_action())
             return BrowserProviderResult({"status": "ok", "interruptedByDialog": dialog is not None})
 
@@ -4134,6 +4135,21 @@ def _two_controller_bridge(
         journal_path=journal_path,
     )
     return bridge, ctrl_a, ctrl_b, policy_a, policy_b
+
+
+def test_controller_removal_revokes_shell_even_if_journal_retirement_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failed journal write must not leave a removed controller with local shell authority."""
+    shell = Mock(spec=DesktopShell)
+    bridge, removed, _, _, remaining = _two_controller_bridge(provider=FakeProvider(), shell=shell)
+    retire = Mock(side_effect=DesktopCommandJournalError("Journal write failed."))
+    monkeypatch.setattr(bridge._journal, "retire_controller", retire)
+    try:
+        with pytest.raises(DesktopCommandJournalError, match="Journal write failed"):
+            bridge.update_controllers((remaining,))
+        shell.cancel_disallowed_pending.assert_called_once()
+        shell.revoke.assert_called_once_with(controller_key=controller_journal_key(removed))
+    finally:
+        bridge.close()
 
 
 @pytest.mark.asyncio

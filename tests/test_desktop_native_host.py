@@ -3096,6 +3096,67 @@ async def test_fenced_upsert_does_not_save_pin_or_retire_residual_work(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("when", ["already-stopping", "stops-during-verify", "stopped-during-verify"])
+async def test_upsert_does_not_cross_native_stop_tail(
+    tmp_path: Path,
+    empty_selected_root: Path,
+    offline_runtime_session: _OfflineMatrix,
+    when: str,
+) -> None:
+    """A Stop overtaking an upsert cannot let it write after the bridge relinquishes the journal."""
+    _seed_config(tmp_path, _folder_config(empty_selected_root).to_payload())
+    host = _offline_host(tmp_path, offline_runtime_session)
+    path = native_config_path(_account_root(tmp_path))
+    pin = PinnedMatrixDevice("@other:example.org", "OTHER", "key")
+    key = controller_journal_key(pin)
+    request = _upsert_request(load_native_config(path).revision, pin)
+    before = path.read_bytes()
+    verifying, verified = asyncio.Event(), asyncio.Event()
+    releasing, released = asyncio.Event(), asyncio.Event()
+
+    async def hold_verification(*_args: object) -> None:
+        verifying.set()
+        await verified.wait()
+
+    async def hold_resource_release() -> None:
+        releasing.set()
+        await released.wait()
+
+    async def reject_upsert() -> None:
+        with pytest.raises(NativeProtocolError, match="stopping"):
+            await host.handle(request)
+
+    offline_runtime_session.deps = replace(offline_runtime_session.deps, verify_controller=hold_verification)
+    try:
+        await host.handle(_request("start"))
+        session = host._slots.accounts[_ACCOUNT_KEY].runtime._required_session()
+        session._resources.push_async_callback(hold_resource_release)
+        reply = DesktopResponse("old", "session", True)
+        async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+            try:
+                upsert = group.create_task(reject_upsert()) if when != "already-stopping" else None
+                if upsert is not None:
+                    await verifying.wait()
+                stop = group.create_task(host.handle(_request("stop")))
+                await releasing.wait()
+                assert not session.live
+                session.bridge._journal.queue_response(reply, key)
+                if when == "stopped-during-verify":
+                    released.set()
+                    await stop
+                verified.set()
+                await (reject_upsert() if upsert is None else upsert)
+            finally:
+                verified.set()
+                released.set()
+        assert path.read_bytes() == before
+        with closing(DesktopCommandJournal.load(session.bridge.journal_path)) as journal:
+            assert [response for _, response in journal._pending_responses(key)] == [reply]
+    finally:
+        await host.shutdown()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["stop", "last-live", "stopped", "drained-runtime"])
 async def test_native_stop_and_unpair_settle_outbox_at_its_owner(  # noqa: PLR0915
     bridge_transport: AsyncMock,

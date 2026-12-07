@@ -1091,9 +1091,6 @@ class DesktopBridge:
                 if self._clear_interruption(key):
                     self._retired_interruptions.remove(key)
             self._stop_idle_escape_monitor()
-        for key in invalidated_keys:
-            if key not in new_map:
-                self.retire_controller(key)
 
         def caller_allowed(request: DesktopShellRequest) -> bool:
             entry = new_map.get(request.controller_key)
@@ -1103,6 +1100,10 @@ class DesktopBridge:
             self.shell.cancel_disallowed_pending(caller_allowed)
             for key in invalidated_keys:
                 self.shell.revoke(controller_key=key)
+        # A journal write failure must not prevent revoking live shell authority.
+        for key in invalidated_keys:
+            if key not in new_map:
+                self.retire_controller(key)
         return self.local_status()
 
     def retire_controller(self, controller_key: str) -> None:

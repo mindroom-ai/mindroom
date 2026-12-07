@@ -7,6 +7,7 @@ import os
 import sqlite3
 from contextlib import closing
 from dataclasses import replace
+from functools import partial
 from typing import TYPE_CHECKING
 
 import pytest
@@ -134,6 +135,19 @@ def test_retired_responses_release_outbox_and_session_capacity(
         assert journal.sequence_error(queued, "removed") is not None
         journal.admit(second, FINGERPRINT, "active")
         assert journal.get(COMMAND.request_id, "removed") is None
+
+
+def test_offline_retirement_wraps_a_locked_journal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A contended SQLite write is reported as a desktop journal failure, not a raw database error."""
+    path = desktop_journal_path(tmp_path)
+    DesktopCommandJournal.load(path).close()
+    with closing(sqlite3.connect(path)) as lock:
+        lock.execute("BEGIN IMMEDIATE")
+        monkeypatch.setattr(sqlite3, "connect", partial(sqlite3.connect, timeout=0))
+        with pytest.raises(DesktopCommandJournalError, match="could not retire") as caught:
+            retire_offline_controller(tmp_path, "removed")
+        assert isinstance(caught.value.__cause__, sqlite3.OperationalError)
+    retire_offline_controller(tmp_path, "removed")
 
 
 @pytest.mark.parametrize("existing_sqlite", [False, True])

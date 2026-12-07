@@ -47,12 +47,17 @@ def controller_journal_key(controller: PinnedMatrixDevice) -> str:
 def retire_offline_controller(storage_root: Path, controller_key: str) -> None:
     """Retire a removed controller's work when no bridge owns the journal."""
     path = desktop_journal_path(storage_root)
-    if _existing_private_journal(path):
-        # Do not create a journal or import unbound legacy receipts under the removed pin.
-        database = sqlite3.connect(f"{path.resolve().as_uri()}?mode=rw", uri=True)
-        with closing(DesktopCommandJournal(database)) as journal:
+    if not _existing_private_journal(path):
+        return
+    # Do not create a journal or import unbound legacy receipts under the removed pin.
+    try:
+        with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=rw", uri=True)) as database:
+            journal = DesktopCommandJournal(database)
             journal._initialize()
             journal.retire_controller(controller_key, settle_started=True)
+    except sqlite3.DatabaseError as exc:
+        msg = "Desktop journal could not retire the controller's work."
+        raise DesktopCommandJournalError(msg) from exc
 
 
 def check_controller_binding(storage_root: Path) -> None:
