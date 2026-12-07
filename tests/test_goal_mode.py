@@ -59,7 +59,7 @@ async def test_proposal_requires_valid_arguments_and_an_exclusive_batch(argument
     [function] = proposal.functions
     assert function.definition().parameters == {
         "type": "object",
-        "properties": {"goal": {"type": "string", "minLength": 1, "pattern": r"\S"}},
+        "properties": {"goal": {"type": "string", "minLength": 1}},
         "required": ["goal"],
         "additionalProperties": False,
     }

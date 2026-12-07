@@ -345,15 +345,9 @@ def plan_tool_batch(
             outcome = turn_restrictions_refusal(function, denial)
             calls.append(_refused(call_id, function.name, outcome.content, arguments, counts=True))
             continue
-        if is_goal_start(function):
-            try:
-                validate_tool_arguments(function, arguments or {})
-            except InvalidToolArgumentsError as exc:
-                calls.append(_refused(call_id, function.name, str(exc), arguments, counts=True))
-                continue
-            if len(tool_calls) != 1:
-                calls.append(_refused(call_id, function.name, "Call start_goal alone.", arguments, counts=True))
-                continue
+        if is_goal_start(function) and (refusal := _goal_start_refusal(function, arguments or {}, len(tool_calls))):
+            calls.append(_refused(call_id, function.name, refusal, arguments, counts=True))
+            continue
         calls.append(
             PlannedCall(function=function, execution=function.planned_execution(call_id, arguments), index=index),
         )
@@ -381,6 +375,16 @@ def answered_tool_batch(answers: Sequence[Message]) -> ToolBatch:
             for answer in answers
         ),
     )
+
+
+def _goal_start_refusal(function: ToolFunction, arguments: dict[str, Any], batch_size: int) -> str | None:
+    try:
+        validate_tool_arguments(function, arguments)
+    except InvalidToolArgumentsError as exc:
+        return str(exc)
+    if not arguments["goal"].strip():
+        return "Invalid tool arguments: Provide a non-blank goal."
+    return "Call start_goal alone." if batch_size != 1 else None
 
 
 def _refused(call_id: str, name: str, text: str, arguments: dict[str, Any] | None, *, counts: bool) -> RefusedCall:

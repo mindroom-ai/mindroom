@@ -36,6 +36,8 @@ GOAL_TOOL_OFFER = OwnerToolOffer(
                 description=_complete_goal.__doc__,
                 parameters=closed_parameters(_complete_goal, {"type": "object", "properties": {}}),
                 entrypoint=_complete_goal,
+                direct_only=True,
+                owner_run_option="goal",
                 offer_background_after=False,
                 offer_output_path=False,
                 allow_output_files=False,
@@ -67,7 +69,7 @@ START_GOAL_TOOL_OFFER = OwnerToolOffer(
                 description=_start_goal.__doc__,
                 parameters=closed_parameters(
                     _start_goal,
-                    {"type": "object", "properties": {"goal": {"type": "string", "minLength": 1, "pattern": r"\S"}}},
+                    {"type": "object", "properties": {"goal": {"type": "string", "minLength": 1}}},
                 ),
                 entrypoint=_start_goal,
                 toolkit="goal",

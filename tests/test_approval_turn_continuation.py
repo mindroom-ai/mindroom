@@ -738,19 +738,17 @@ async def test_approval_settlement_preserves_tool_boundary(
     collected = await _collect_agent_continuation(_events(*events), presentation, run_id="run", progress=None)
     trace: list[ToolTraceEntry] = []
     result = await _stream_continuation_turn(
-        _continuation_turn_context(continuation, model_name="default", metadata=None),
+        replace(
+            _continuation_turn_context(continuation, model_name="default", metadata=None),
+            prompt=continuation.request_body,
+            show_tool_calls=presentation.show_tool_calls,
+        ),
         presentation,
-        prompt=continuation.request_body,
         resume=TurnResume(CompletedAttempt(response_text=collected.terminal_content)),
         config=config,
         runtime_paths=paths,
-        knowledge=None,
-        refresh_scheduler=None,
         tool_trace_collector=trace,
-        tool_context=turn_tool_context(config, paths, identity),
         progress=None,
-        system_enrichment_items=(),
-        quiet=False,
         subagent_cost=SubagentCost(),
     )
     assert isinstance(result, CompletedApprovalRun)
@@ -787,19 +785,18 @@ async def _settle_scripted(
     )
     monkeypatch.setattr("mindroom.approval.execution.stream_agent_response", stream)
     return await _stream_continuation_turn(
-        _continuation_turn_context(continuation, model_name="default", metadata=None),
+        replace(
+            _continuation_turn_context(continuation, model_name="default", metadata=None),
+            prompt=continuation.request_body,
+            show_tool_calls=False,
+            allow_no_report_response=quiet,
+        ),
         CollectedStreamPresentation(show_tool_calls=False),
-        prompt=continuation.request_body,
         resume=TurnResume(CompletedAttempt()),
         config=config,
         runtime_paths=paths,
-        knowledge=None,
-        refresh_scheduler=None,
         tool_trace_collector=[],
-        tool_context=turn_tool_context(config, paths, _identity("session")),
         progress=None,
-        system_enrichment_items=(),
-        quiet=quiet,
         subagent_cost=SubagentCost(),
     )
 
@@ -2142,7 +2139,6 @@ async def test_fresh_attempt_pause_publishes_its_progress_before_returning_the_p
     """A fresh model attempt after approval streams its text, then hands its pause back with that presentation."""
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "storage")
     config = Config.model_validate({"agents": {"general": {"display_name": "General", "tools": []}}})
-    identity = _identity("session")
     continuation = approval_continuation(
         approval_id="approval-fresh-pause",
         run_id="run-saved",
@@ -2173,19 +2169,17 @@ async def test_fresh_attempt_pause_publishes_its_progress_before_returning_the_p
         published.append(chunk.content)
 
     result = await _stream_continuation_turn(
-        _continuation_turn_context(continuation, model_name="default", metadata=None),
+        replace(
+            _continuation_turn_context(continuation, model_name="default", metadata=None),
+            prompt=continuation.request_body,
+            show_tool_calls=True,
+        ),
         CollectedStreamPresentation(show_tool_calls=True, response_text="Checked."),
-        prompt=continuation.request_body,
         resume=TurnResume(CompletedAttempt()),
         config=config,
         runtime_paths=paths,
-        knowledge=None,
-        refresh_scheduler=None,
         tool_trace_collector=[],
-        tool_context=turn_tool_context(config, paths, identity),
         progress=progress,
-        system_enrichment_items=(),
-        quiet=False,
         subagent_cost=SubagentCost(),
     )
 

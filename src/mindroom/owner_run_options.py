@@ -165,17 +165,6 @@ def resolve_owner_run(owner: OwnerRun | None = None, *, record: AnyRunRecord | N
             return PassText()
         return ContinueText(continuation_notice_message(GOAL_CONTINUATION_NOTICE_TEXT))
 
-    toolkit = GOAL_TOOL_OFFER.toolkit
-    offer = replace(
-        GOAL_TOOL_OFFER,
-        toolkit=replace(
-            toolkit,
-            functions=tuple(
-                replace(function, direct_only=True, owner_run_option=owner.option.value)
-                for function in toolkit.functions
-            ),
-        ),
-    )
     enrichment = (EnrichmentItem(key=owner.option.value, text=GOAL_INSTRUCTIONS, persist=False, minimal_required=True),)
     if owner.objective is not None:
         enrichment += (
@@ -186,4 +175,4 @@ def resolve_owner_run(owner: OwnerRun | None = None, *, record: AnyRunRecord | N
                 minimal_required=True,
             ),
         )
-    return OwnerRunEffects((offer,), enrichment, (continue_after_text,))
+    return OwnerRunEffects((GOAL_TOOL_OFFER,), enrichment, (continue_after_text,))

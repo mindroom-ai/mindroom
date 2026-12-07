@@ -30,6 +30,7 @@ from uuid import uuid4
 
 from mindroom import ai_runtime
 from mindroom.agent_cli.lifetime import CliTurnLifetime
+from mindroom.agent_cli.session import reload_stop_text
 from mindroom.ai_run_metadata import (
     build_terminal_note_ai_run_metadata_content,
     merge_usage,
@@ -1228,7 +1229,7 @@ def completed_attempt_followup(
 ) -> _CompletedAttemptFollowup:
     """Use the same follow-up rules before persisting an attempt and when settling it."""
     budget = run.model_call_budget
-    if budget is not None and budget.stops_response:
+    if reload_stop_text(control_calls) or (budget is not None and budget.stops_response):
         return _CompletedAttemptFollowup()
     if is_empty:
         quiet = ctx.allow_no_report_response or ai_runtime.reply_ended_for_follow_up()
