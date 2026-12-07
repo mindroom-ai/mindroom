@@ -5,11 +5,14 @@ from __future__ import annotations
 import csv
 from contextlib import suppress
 from pathlib import Path
-from typing import Any, Literal, LiteralString
+from typing import TYPE_CHECKING, Any, Literal, LiteralString
 
 from mindroom.logging_config import get_logger
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tools.native_helpers import format_tabular_rows, require_non_empty
+
+if TYPE_CHECKING:
+    from contextlib import AbstractContextManager
 
 __all__ = ["SqlCursorToolkit", "SqlInspectAction"]
 
@@ -81,6 +84,12 @@ class SqlCursorToolkit(Toolkit):
             self._owns_connection = True
         return self._connection
 
+    def _operation_cursor(self, connection: Any, /) -> AbstractContextManager[Any]:  # noqa: ANN401 - DB-API connection
+        return connection.cursor()
+
+    def _execute_query(self, cursor: Any, query: str, params: tuple[object, ...] | None, /) -> None:  # noqa: ANN401
+        cursor.execute(query, params)
+
     def connect(self) -> None:
         """Open the database connection for the run."""
         self._ensure_connection()
@@ -99,8 +108,8 @@ class SqlCursorToolkit(Toolkit):
         connection: Any | None = None
         try:
             connection = self._ensure_connection()
-            with connection.cursor() as cursor:
-                cursor.execute(query, params)
+            with self._operation_cursor(connection) as cursor:
+                self._execute_query(cursor, query, params)
                 if cursor.description is None:
                     return self._empty_result_message(cursor)
                 columns = [desc[0] for desc in cursor.description]
@@ -118,7 +127,7 @@ class SqlCursorToolkit(Toolkit):
         connection: Any | None = None
         try:
             connection = self._ensure_connection()
-            with connection.cursor() as cursor:
+            with self._operation_cursor(connection) as cursor:
                 cursor.execute(
                     "SELECT column_name, data_type FROM information_schema.columns "
                     "WHERE table_schema = %s AND table_name = %s;",
@@ -199,7 +208,7 @@ class SqlCursorToolkit(Toolkit):
             target_path = Path(require_non_empty(path, "path"))
             stmt = self._format_sql_query("SELECT * FROM {tbl};", table=table_name)
             connection = self._ensure_connection()
-            with connection.cursor() as cursor:
+            with self._operation_cursor(connection) as cursor:
                 cursor.execute(stmt)
                 if cursor.description is None:
                     return f"Error: Query returned no description for table '{table_name}'."

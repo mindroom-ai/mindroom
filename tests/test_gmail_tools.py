@@ -966,6 +966,41 @@ def test_send_email_reply_rejects_empty_subject_without_calling_send(
     service.users.return_value.messages.return_value.send.assert_not_called()
 
 
+@pytest.mark.parametrize("field", ["thread_id", "message_id"])
+@pytest.mark.parametrize("invalid_target", [None, "", " \t\n", 123])
+def test_send_email_reply_requires_both_target_ids(
+    field: str,
+    invalid_target: object,
+    mock_credentials_manager: CredentialsManager,
+    runtime_paths: RuntimePaths,
+) -> None:
+    """A reply-only tool cannot send without both IDs or load attachments for an invalid reply."""
+    gmail_tools = GmailTools(
+        runtime_paths=runtime_paths,
+        credentials_manager=mock_credentials_manager,
+        send_email=False,
+        send_email_reply=True,
+    )
+    gmail_tools._authenticate()
+    service = MagicMock()
+    service.users.return_value.messages.return_value.send.return_value.execute.return_value = {"id": "sent-1"}
+    gmail_tools.service = service
+    target_ids = {"thread_id": "thread-1", "message_id": "<msg-1@example.com>", field: invalid_target}
+    with patch.object(gmail_tools, "_load_attachments", return_value=[]) as load_attachments:
+        result = gmail_tools.gmail_send(
+            action="reply",
+            to="alice@example.com",
+            subject="Quarterly review",
+            body="Following up.",
+            attachments="report.txt",
+            **target_ids,
+        )
+
+    service.users.assert_not_called()
+    load_attachments.assert_not_called()
+    assert field in json.loads(result)["error"]
+
+
 @pytest.mark.parametrize(
     ("subject", "expected_subject"),
     [
@@ -989,8 +1024,8 @@ def test_send_email_reply_prefixes_valid_subject_once(
     result = json.loads(
         gmail_tools.gmail_send(
             action="reply",
-            thread_id="thread-1",
-            message_id="msg-1",
+            thread_id=" thread-1 ",
+            message_id=" <msg-1@example.com> ",
             to="alice@example.com",
             subject=subject,
             body="Following up.",
@@ -1001,6 +1036,7 @@ def test_send_email_reply_prefixes_valid_subject_once(
     sent_body = service.users.return_value.messages.return_value.send.call_args.kwargs["body"]
     parsed = BytesParser(policy=policy.default).parsebytes(base64.urlsafe_b64decode(sent_body["raw"]))
     assert parsed["subject"] == expected_subject
+    assert parsed["In-Reply-To"] == parsed["References"] == "<msg-1@example.com>"
     assert sent_body["threadId"] == "thread-1"
 
 

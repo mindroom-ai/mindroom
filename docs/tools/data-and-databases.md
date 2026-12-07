@@ -60,7 +60,8 @@ PostgreSQL URLs require an explicit host (including Unix-socket `?host=...`), us
 ## [`postgres`]
 
 `postgres` provides `postgres_inspect(action, table=None, query=None)` (actions `show_tables`, `describe_table`, `summarize_table`, `inspect_query`), `postgres_run_query()`, and `postgres_export_table_to_path()`.
-The connection is read-only, so queries cannot modify the database.
+`postgres` runs each query as a single statement inside a read-only transaction that it rolls back, blocking multi-statement batches and transaction or session control statements.
+Use a database-enforced read-only PostgreSQL role for privilege isolation; the toolkit's read-only transaction is not a substitute for database permissions.
 `postgres_inspect(action="inspect_query", ...)` runs `EXPLAIN`, which is a cheap check before a large `postgres_run_query()`.
 `postgres_export_table_to_path()` writes a table as CSV to a path on the machine running MindRoom.
 

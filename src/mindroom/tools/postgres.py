@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import re
+from contextlib import contextmanager
+from threading import Lock
 from typing import TYPE_CHECKING, Any, LiteralString
 
 from mindroom.tool_system.declarations import ConfigField, SetupType, ToolCategory, ToolFileAccess, ToolStatus
@@ -11,9 +14,34 @@ from mindroom.tools._sql_cursor import SqlCursorToolkit, SqlInspectAction
 from mindroom.tools.native_helpers import require_non_empty
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from mindroom.tool_system.authoring import Toolkit
 
 __all__ = ["postgres_tools"]
+
+_QUERY_KEYWORDS = {"SELECT", "WITH", "TABLE", "VALUES"}
+_SQL_PREFIX = re.compile(r"(?:[ \t\n\r\f\v]+|--[^\r\n]*)*+(/\*|[a-zA-Z_][a-zA-Z_0-9$]*)")
+_BLOCK_COMMENT_MARKER = re.compile(r"/\*|\*/")
+
+
+def _first_sql_keyword(query: str | None) -> str:
+    if not isinstance(query, str):
+        return ""
+    position = 0
+    while match := _SQL_PREFIX.match(query, position):
+        keyword = match[1]
+        if keyword != "/*":
+            return keyword.upper()
+        depth = 1
+        for marker in _BLOCK_COMMENT_MARKER.finditer(query, match.end()):
+            depth += 1 if marker[0] == "/*" else -1
+            if depth == 0:
+                position = marker.end()
+                break
+        else:
+            break  # Unterminated block comment.
+    return ""
 
 
 class _PostgresTools(SqlCursorToolkit):
@@ -43,6 +71,7 @@ class _PostgresTools(SqlCursorToolkit):
         self.password = password
         self.host = host
         self.port = port
+        self._operation_lock = Lock()
         super().__init__(
             name="postgres_tools",
             tools=[self.postgres_inspect, self.postgres_run_query, self.postgres_export_table_to_path],
@@ -88,8 +117,33 @@ class _PostgresTools(SqlCursorToolkit):
         connection.read_only = True
         with connection.cursor() as cursor:
             cursor.execute(sql.SQL("SET search_path TO {}").format(sql.Identifier(schema)))
+            cursor.execute("SET default_transaction_read_only = on")
         connection.commit()
         return connection
+
+    @contextmanager
+    def _operation_cursor(self, connection: Any, /) -> Iterator[Any]:  # noqa: ANN401 - psycopg connection
+        with self._operation_lock:
+            connection.rollback()  # A supplied connection may already be in a read-write transaction.
+            read_only = connection.read_only
+            connection.read_only = True
+            try:
+                with connection.transaction(force_rollback=True), connection.cursor() as cursor:
+                    yield cursor
+            finally:
+                connection.read_only = read_only
+
+    def _should_rollback(self, exc: Exception) -> bool:  # noqa: ARG002
+        # The transaction context rolls back on both success and failure, while holding the operation lock.
+        return False
+
+    def _execute_query(self, cursor: Any, query: str, params: tuple[object, ...] | None, /) -> None:  # noqa: ANN401
+        if params is not None:
+            cursor.execute(query, params)
+        else:
+            # Pipeline mode always uses the extended protocol, even when prepared statements are disabled.
+            with cursor.connection.pipeline():
+                cursor.execute(query, prepare=False)
 
     def _empty_result_message(self, cursor: Any, /) -> str:  # noqa: ANN401 - psycopg cursor
         return cursor.statusmessage or "Query executed successfully with no output."
@@ -116,10 +170,14 @@ class _PostgresTools(SqlCursorToolkit):
         - `summarize_table`: compute per-column statistics for `table`.
         - `inspect_query`: return `EXPLAIN` execution plan for `query`.
         """
+        if action == "inspect_query" and _first_sql_keyword(query) not in _QUERY_KEYWORDS:
+            return "Error in postgres_inspect (inspect_query): Expected SELECT, WITH, TABLE, or VALUES."
         return self._inspect_db(action, table=table, query=query)
 
     def postgres_run_query(self, query: str) -> str:
         """Run a read-only SQL query against PostgreSQL and return CSV-formatted rows."""
+        if _first_sql_keyword(query) not in _QUERY_KEYWORDS | {"SHOW", "EXPLAIN"}:
+            return "Error executing query: Expected SELECT, WITH, TABLE, VALUES, SHOW, or EXPLAIN."
         return self._run_db_query(query)
 
     def postgres_export_table_to_path(self, table: str, path: str) -> str:

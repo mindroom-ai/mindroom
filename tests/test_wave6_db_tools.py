@@ -6,7 +6,7 @@ import json
 import socket
 import sqlite3
 import sys
-from contextlib import closing
+from contextlib import closing, contextmanager
 from typing import TYPE_CHECKING, Any, cast
 
 import neo4j
@@ -26,15 +26,17 @@ from mindroom.tool_system.toolkit_connections import run_connection
 from mindroom.tool_system.toolkits import adapt_toolkit
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from pathlib import Path
 
 _DUMMY_SECRET = "test-cred-value"  # noqa: S105 - synthetic test fixture
 
 
 class _FakeCursor:
-    def __init__(self, responses: list[tuple[list[tuple[str]] | None, list[Any]]]) -> None:
+    def __init__(self, connection: _FakeConnection, responses: list[tuple[list[tuple[str]] | None, list[Any]]]) -> None:
+        self.connection = connection
         self._responses = list(responses)
-        self.executed: list[tuple[object, object]] = []
+        self.executed: list[tuple[object, object, bool]] = []
         self.description: list[tuple[str]] | None = None
         self.statusmessage = "OK"
         self._rows: list[Any] = []
@@ -45,8 +47,10 @@ class _FakeCursor:
     def __exit__(self, *_args: object) -> None:
         return None
 
-    def execute(self, query: object, params: object = None) -> None:
-        self.executed.append((query, params))
+    def execute(self, query: object, params: object = None, *, prepare: bool | None = None) -> None:
+        if prepare is False:
+            assert self.connection.in_pipeline
+        self.executed.append((query, params, self.connection.in_pipeline))
         if self._responses:
             self.description, self._rows = self._responses.pop(0)
         else:
@@ -64,7 +68,8 @@ class _FakeCursor:
 
 class _FakeConnection:
     def __init__(self, responses: list[tuple[list[tuple[str]] | None, list[Any]]]) -> None:
-        self.cursor_obj = _FakeCursor(responses)
+        self.cursor_obj = _FakeCursor(self, responses)
+        self.in_pipeline = False
         self.closed = False
         self.read_only = False
         self.committed = False
@@ -72,6 +77,23 @@ class _FakeConnection:
 
     def cursor(self) -> _FakeCursor:
         return self.cursor_obj
+
+    @contextmanager
+    def pipeline(self) -> Iterator[None]:
+        self.in_pipeline = True
+        try:
+            yield
+        finally:
+            self.in_pipeline = False
+
+    @contextmanager
+    def transaction(self, *, force_rollback: bool) -> Iterator[None]:
+        assert force_rollback
+        assert self.read_only
+        try:
+            yield
+        finally:
+            self.rollback()
 
     def commit(self) -> None:
         self.committed = True
@@ -178,6 +200,7 @@ def test_postgres_scoped_credentials_read_only_and_export(
     fake_conn = _FakeConnection(
         [
             (None, []),  # SET search_path
+            (None, []),  # SET default_transaction_read_only
             ([("table_name",)], [{"table_name": "events"}]),
         ],
     )
@@ -225,12 +248,6 @@ def test_postgres_scoped_credentials_read_only_and_export(
     assert connect_calls == []
     monkeypatch.delenv("PGHOSTADDR")
 
-    # inspect_query preserves semicolons inside SQL string literals.
-    explain_conn = _FakeConnection([([("QUERY PLAN",)], [{"QUERY PLAN": "Result"}])])
-    explain_tool = pg_cls(connection=explain_conn, table_schema="public")
-    assert explain_tool.postgres_inspect("inspect_query", query="SELECT ';' AS separator;") == "QUERY PLAN\nResult"
-    assert explain_conn.cursor_obj.executed[0][0] == "EXPLAIN SELECT ';' AS separator"
-
     export_conn = _FakeConnection(
         [
             ([("id",), ("name",)], [{"id": 1, "name": "alice"}]),
@@ -241,7 +258,8 @@ def test_postgres_scoped_credentials_read_only_and_export(
     out_csv = tmp_path / "users.csv"
     assert "Successfully exported" in export_tool.postgres_export_table_to_path("users", str(out_csv))
     assert out_csv.read_text(encoding="utf-8").splitlines() == ["id,name", "1,alice"]
-    assert export_conn.rolled_back is False
+    assert export_conn.rolled_back is True
+    export_conn.rolled_back = False
     assert "Error exporting table:" in export_tool.postgres_export_table_to_path(
         "users",
         str(tmp_path / "missing_dir" / "users.csv"),
@@ -249,6 +267,46 @@ def test_postgres_scoped_credentials_read_only_and_export(
     assert export_conn.rolled_back is True
     export_tool.close()
     assert export_conn.closed is False
+
+
+def test_postgres_caller_queries_use_the_extended_protocol() -> None:
+    """Both caller-SQL paths preserve SQL literals and request the extended protocol."""
+    pg_cls = cast("Any", builtin_tool_registry().factory("postgres")())
+    conn = _FakeConnection([([("separator",)], [(";",)]), ([("QUERY PLAN",)], [("Result",)])])
+    tool = pg_cls(connection=conn)
+    query = "/* outer /* nested */ comment */ SELECT ';' AS separator;"
+
+    assert tool.postgres_run_query(query) == "separator\n;"
+    assert tool.postgres_inspect("inspect_query", query=query) == "QUERY PLAN\nResult"
+    assert conn.cursor_obj.executed == [(query, None, True), (f"EXPLAIN {query.rstrip(';')}", None, True)]
+    assert not conn.read_only  # The supplied connection's original setting is restored.
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "BEGIN",
+        "-- comment\r\n/* outer /* nested */ comment */ cOmMiT",
+        "-- comment\rSeT search_path TO public",
+        "RESET ALL",
+    ],
+)
+def test_postgres_rejects_control_statements_before_the_cursor(query: str) -> None:
+    """Leading whitespace and comments do not let a control statement reach the driver."""
+    pg_cls = cast("Any", builtin_tool_registry().factory("postgres")())
+    conn = _FakeConnection([])
+    tool = pg_cls(connection=conn)
+    assert "Expected SELECT" in tool.postgres_run_query(query)
+    assert "Expected SELECT" in tool.postgres_inspect("inspect_query", query=query)
+    assert conn.cursor_obj.executed == []
+
+
+def test_postgres_inspect_query_rejects_nested_explain() -> None:
+    """inspect_query takes the statement to explain, not another EXPLAIN."""
+    pg_cls = cast("Any", builtin_tool_registry().factory("postgres")())
+    conn = _FakeConnection([])
+    assert "Expected SELECT" in pg_cls(connection=conn).postgres_inspect("inspect_query", query="EXPLAIN SELECT 1")
+    assert conn.cursor_obj.executed == []
 
 
 def test_redshift_scoped_credentials_ssl_default_and_operations(
@@ -617,7 +675,7 @@ def test_redshift_reuses_connection_without_autocommit_and_preserves_explain_sem
 
 class _StatefulPostgresCursor:
     def __init__(self, conn: _StatefulPostgresConnection) -> None:
-        self._conn = conn
+        self.connection = conn
         self.description: list[tuple[str]] | None = None
         self.statusmessage = "OK"
         self._rows: list[dict[str, object]] = []
@@ -628,11 +686,13 @@ class _StatefulPostgresCursor:
     def __exit__(self, *_args: object) -> None:
         return None
 
-    def execute(self, query: object, _params: object = None) -> None:
+    def execute(self, query: object, _params: object = None, *, prepare: bool | None = None) -> None:
         rendered = query.as_string(None) if isinstance(query, psycopg.sql.Composable) else str(query)
-        self._conn.events.append(f"execute:{rendered}")
+        if rendered in {"SELECT broken", "SHOW search_path"}:
+            assert prepare is False
+        self.connection.events.append(f"execute:{rendered}")
         if rendered.startswith("SET search_path TO "):
-            self._conn.pending_search_path = rendered.removeprefix("SET search_path TO ").strip('"')
+            self.connection.pending_search_path = rendered.removeprefix("SET search_path TO ").strip('"')
             self.description = None
             self._rows = []
         elif rendered == "SELECT broken":
@@ -640,7 +700,7 @@ class _StatefulPostgresCursor:
             raise RuntimeError(msg)
         elif rendered == "SHOW search_path":
             self.description = [("search_path",)]
-            self._rows = [{"search_path": self._conn.current_search_path}]
+            self._rows = [{"search_path": self.connection.current_search_path}]
         else:
             self.description = None
             self._rows = []
@@ -663,6 +723,20 @@ class _StatefulPostgresConnection:
 
     def cursor(self) -> _StatefulPostgresCursor:
         return _StatefulPostgresCursor(self)
+
+    @contextmanager
+    def pipeline(self) -> Iterator[None]:
+        yield
+
+    @contextmanager
+    def transaction(self, *, force_rollback: bool) -> Iterator[None]:
+        assert force_rollback
+        assert self.read_only
+        self.events.append("begin read only")
+        try:
+            yield
+        finally:
+            self.rollback()
 
     def commit(self) -> None:
         if self.pending_search_path is not None:
@@ -704,7 +778,10 @@ def test_postgres_commits_search_path_before_failed_query_rollback(
     conn = connections[0]
     assert conn.events == [
         'execute:SET search_path TO "analytics"',
+        "execute:SET default_transaction_read_only = on",
         "commit",
+        "rollback",
+        "begin read only",
         "execute:SELECT broken",
         "rollback",
     ]
@@ -713,6 +790,7 @@ def test_postgres_commits_search_path_before_failed_query_rollback(
 
     # Reused connection still has the committed search_path after the rollback.
     assert tool.postgres_run_query("SHOW search_path") == "search_path\nanalytics"
+    assert conn.events[-3:] == ["begin read only", "execute:SHOW search_path", "rollback"]
     assert len(connections) == 1
 
     tool.close()
@@ -765,7 +843,7 @@ def test_postgres_summarize_table_skips_interval_and_point_columns() -> None:
 
     rendered_queries = [
         query.as_string(None) if isinstance(query, psycopg.sql.Composable) else str(query)
-        for query, _params in conn.cursor_obj.executed
+        for query, _params, _in_pipeline in conn.cursor_obj.executed
     ]
     assert len(rendered_queries) == 3
     assert 'STDDEV("id")' in rendered_queries[1]
@@ -782,7 +860,7 @@ def test_postgres_summarize_table_skips_interval_and_point_columns() -> None:
     assert "interval" not in summary
     assert "coords" not in summary
     assert "point" not in summary
-    assert conn.rolled_back is False
+    assert conn.rolled_back is True
 
 
 def test_redshift_local_csv_export_failure_does_not_rollback_connection(
