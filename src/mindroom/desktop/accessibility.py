@@ -1796,6 +1796,10 @@ class _MacAccessibilityBackend:
             except AccessibilityBlockingSheetError:
                 raise
             except AccessibilityError as exc:
+                if exc.refusal is not None:
+                    if not progress.started:
+                        raise
+                    raise AccessibilityActionOutcomeUnknownError(exc.refusal) from exc
                 msg = (
                     "The exact text-field focus or target changed; typing stopped and its outcome may be partial."
                     if typing

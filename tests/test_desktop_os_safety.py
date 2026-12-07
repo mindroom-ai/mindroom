@@ -20,6 +20,7 @@ from PIL import Image
 from mindroom.desktop import macos_imageio
 from mindroom.desktop.accessibility import (
     PRIMARY_SCREEN_APP_ID,
+    AccessibilityActionOutcomeUnknownError,
     AccessibilityCapture,
     AccessibilityElement,
     AccessibilityError,
@@ -1506,21 +1507,36 @@ async def test_primary_screen_typing_after_lock_is_not_safe_to_retry(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("chunks_before_lock", [0, 1])
+@pytest.mark.parametrize("lock_during_guard", [False, True], ids=["before-guard", "during-guard"])
 async def test_named_app_typing_stops_at_screen_lock_boundary(
     monkeypatch: pytest.MonkeyPatch,
     chunks_before_lock: int,
+    lock_during_guard: bool,
 ) -> None:
-    """Lock during event construction, after bridge admission but before the next chunk posts."""
+    """Stop at the delivery boundary even if the screen locks during AX revalidation."""
     transport = _stub_bridge_transport(monkeypatch)
     bridge, _ = _make_macos_chunked_input_bridge(monkeypatch)
+    assert isinstance(bridge.provider, PyAutoGuiDesktopProvider)
+    backend, services, _ = _fake_mac_backend()
+    bridge.provider._accessibility = backend
     posted: list[dict[str, object]] = []
+    events_created = 0
     locked = False
 
     def create_key_event(_source: object, _code: int, down: bool) -> dict[str, object]:
-        nonlocal locked
-        locked = len(posted) >= 2 * chunks_before_lock
+        nonlocal events_created, locked
+        events_created += 1
+        if not lock_during_guard and events_created > 2 * chunks_before_lock:
+            locked = True
         return {"down": down}
 
+    def lock_on_ax_query(_count: int) -> None:
+        nonlocal locked
+        if events_created > 2 * chunks_before_lock:
+            locked = True
+
+    if lock_during_guard:
+        services.collection_hook = lock_on_ax_query
     monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: locked)
     monkeypatch.setitem(
         sys.modules,
@@ -1554,6 +1570,66 @@ async def test_named_app_typing_stops_at_screen_lock_boundary(
         else:
             assert not response.ok
             assert response.error == SCREEN_LOCKED_ERROR
+            assert "action_outcome" not in response.result
+    finally:
+        bridge.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("chunks_before_revoke", [0, 1])
+async def test_element_typing_preserves_policy_refusal_when_live_grant_ends(
+    monkeypatch: pytest.MonkeyPatch,
+    chunks_before_revoke: int,
+) -> None:
+    """Revoking access to an unsaved app denies the next chunk, even if focus did not change."""
+    transport = _stub_bridge_transport(monkeypatch)
+    bridge, _ = _make_macos_chunked_input_bridge(monkeypatch)
+    assert isinstance(bridge.provider, PyAutoGuiDesktopProvider)
+    backend, services, workspace = _fake_mac_backend()
+    bridge.provider._accessibility = backend
+    app_id = workspace.applications[0].bundle_id = "com.example.UnsavedEditor"
+    services.attributes["button"].update(role="AXTextField", settable=True)
+    chunks = ["A" * 16, "B" * 16]
+    posted: list[str] = []
+    delivery_errors: list[AccessibilityError] = []
+
+    def type_chunks(_pid: int, _window_id: int | None, text: str, *, before_chunk: Callable[[], None]) -> None:
+        assert text == "".join(chunks)
+        for chunk in chunks:
+            if len(posted) == chunks_before_revoke:
+                bridge.revoke_local_control()
+            try:
+                before_chunk()
+            except AccessibilityError as exc:
+                delivery_errors.append(exc)
+                raise
+            posted.append(chunk)
+
+    monkeypatch.setattr("mindroom.desktop.macos_input.type_text_background", type_chunks)
+    try:
+        target: dict[str, object] = {"app": app_id, "observation": "tree"}
+        await _handle(bridge, _event(_command("get_app_state", request_id="app-read", sequence=1, parameters=target)))
+        state = _response(transport).result["state"]
+        field_ref = next(el["ref"] for el in state["elements"] if el["name"] == "Save")
+        target.update(state_id=state["state_id"], element_ref=field_ref, text="".join(chunks))
+        await _handle(bridge, _event(_command("type_text", request_id="app-type", sequence=2, parameters=target)))
+
+        assert posted == chunks[:chunks_before_revoke]
+        assert services.focused_element == "button"
+        (error,) = delivery_errors
+        assert error.refusal is not None
+        assert error.refusal.reason == "allowlist"
+        response = _response(transport)
+        assert "state" not in response.result
+        if chunks_before_revoke:
+            assert isinstance(error, AccessibilityActionOutcomeUnknownError)
+            assert response.ok
+            assert response.result["action_outcome"] == "unknown"
+            assert str(response.result["warning"]).startswith(error.refusal.message)
+        else:
+            assert type(error) is AccessibilityError
+            assert not response.ok
+            assert response.error == error.refusal.message
             assert "action_outcome" not in response.result
     finally:
         bridge.close()

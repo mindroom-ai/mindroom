@@ -1893,10 +1893,10 @@ def _interruptible_chunk_guard(
     def checked() -> None:
         if is_interrupted is not None and is_interrupted():
             raise UserInterruptedError(input_sent=target.input_started)
-        if target.process_id is not None:
-            # Primary Screen checks lock and protected-app visibility in its own target guard.
-            require_safe_app_access(input_posted=target.input_started)
         check()
+        if target.process_id is not None:
+            # Check after AX revalidation; Primary Screen handles policy in its own guard.
+            require_safe_app_access(input_posted=target.input_started)
         if is_interrupted is not None and is_interrupted():
             raise UserInterruptedError(input_sent=target.input_started)
         target.mark_input_started()
