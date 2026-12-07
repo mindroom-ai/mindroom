@@ -141,8 +141,8 @@ class ResponseRequest:
     scheduled_model: str | None = None
     silent_schedule: dict[str, str] | None = None
     payload_preparation: ResponsePayloadPreparation | None = None
-    # Selections have no inbound media; assemble their attachments from the locked thread history alone.
-    prepare_selection_payload: bool = False
+    # A threaded question supplies history even if the selection's reply is delivered at room level.
+    selection_thread_id: str | None = None
     current_timestamp_ms: float | None = None
     current_prompt_is_structured: bool = False
     mid_turn_mode: MidTurnMode = MidTurnMode.AUTO

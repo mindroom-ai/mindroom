@@ -128,16 +128,7 @@ async def _allow_parent_segment_for_audience(
     if not segment:
         return CrossRoomForkDecision.ALLOWED
     earliest_timestamp = min(message.timestamp for message in segment)
-    # A policy timestamp cannot prove DAG order. In particular, an explicit shared or world-readable policy
-    # may have relaxed history after these messages. Require join history rather than granting full history.
-    visibility_event = parent_state.visibility_event
-    effective_visibility = (
-        "invited"
-        if parent_state.visibility == "invited"
-        and visibility_event is not None
-        and visibility_event["origin_server_ts"] < earliest_timestamp
-        else "joined"
-    )
+    # An explicit policy may have relaxed visibility after these messages. Its timestamp cannot prove DAG order.
     member_access: dict[str, bool] = {}
     for parent_ids in audience_parent_id_groups:
         for member_id in sorted(parent_ids):
@@ -146,7 +137,7 @@ async def _allow_parent_segment_for_audience(
                     room_history = await parent_state.history_for(client, parent_room_id, member_id)
                 except Exception:
                     return CrossRoomForkDecision.DENIED
-                since = room_history.since(effective_visibility) if room_history is not None else None
+                since = room_history.since("joined") if room_history is not None else None
                 member_access[member_id] = since is not None and since <= earliest_timestamp
             if member_access[member_id]:
                 break

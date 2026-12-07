@@ -103,6 +103,7 @@ from tests.conftest import (
     wrap_extracted_collaborators,
 )
 from tests.identity_helpers import entity_ids
+from tests.room_settings_helpers import set_room_thread_mode_override
 from tests.threading_helpers import seed_hydrated_conversation, seed_thread_history
 from tests.turn_dispatch_helpers import dispatch_test_turn, nothing_else_queued
 
@@ -2308,7 +2309,7 @@ class TestAgentBot(AgentBotTestBase):
         assert answered.completed
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("result", ["retained", "revoked", "preparation_failed"])
+    @pytest.mark.parametrize("result", ["retained", "revoked", "preparation_failed", "room_mode"])
     async def test_selection_builds_attachments_from_final_history(
         self,
         mock_agent_user: AgentMatrixUser,
@@ -2359,7 +2360,8 @@ class TestAgentBot(AgentBotTestBase):
             revoked = result == "revoked" and bot.client.room_send.await_count > 0
             return thread_history_result([fork] if revoked else [parent, fork], is_full_history=True)
 
-        monkeypatch.setattr(ConversationResolver, "fetch_thread_history", AsyncMock(side_effect=fetch_history))
+        fetch = AsyncMock(side_effect=fetch_history)
+        monkeypatch.setattr(ConversationResolver, "fetch_thread_history", fetch)
         generate = AsyncMock()
         monkeypatch.setattr(ResponseRunner, "_generate_and_settle", generate)
         if result == "preparation_failed":
@@ -2370,6 +2372,8 @@ class TestAgentBot(AgentBotTestBase):
             )
         choices = unwrap_extracted_collaborator(bot._interactive_selections)
         selection = InteractiveSelection("$question", "Use the report?", "1", "Yes", "Yes", "$fork")
+        if result == "room_mode":
+            set_room_thread_mode_override(runtime_paths_for(config), room_id=room.room_id, mode="room")
         await choices._handle_interactive_selection(
             room,
             selection=selection,
@@ -2377,6 +2381,7 @@ class TestAgentBot(AgentBotTestBase):
             source_event_id="$selection",
             response_target=choices._interactive_selection_target(room.room_id, selection),
         )
+        fetch.assert_awaited_once_with(room.room_id, "$fork", requester_id=sender)
         if result == "preparation_failed":
             generate.assert_not_awaited()
             edits = [
@@ -2391,7 +2396,9 @@ class TestAgentBot(AgentBotTestBase):
         else:
             generate.assert_awaited_once()
             request = generate.await_args.args[0].request
-            assert (parent in request.thread_history) is (result == "retained")
+            assert request.thread_id == (None if result == "room_mode" else "$fork")
+            assert fork in request.thread_history
+            assert (parent in request.thread_history) is (result != "revoked")
             expected_ids = (attachment.attachment_id,) if result == "retained" else ()
             assert (request.attachment_ids or ()) == request.response_envelope.attachment_ids == expected_ids
             assert attachment.attachment_id not in request.prompt + (request.model_prompt or "")

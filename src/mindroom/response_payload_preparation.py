@@ -291,7 +291,7 @@ class ResponsePayloadPreparer:
                 room_id=target.room_id,
                 prompt=request.prompt,
                 current_attachment_ids=[],
-                thread_id=target.source_thread_id,
+                thread_id=request.selection_thread_id,
                 media_thread_id=target.resolved_thread_id,
                 thread_history=request.thread_history,
             ),
@@ -303,7 +303,6 @@ class ResponsePayloadPreparer:
             model_prompt=payload.model_prompt,
             attachment_ids=attachment_ids or None,
             response_envelope=replace(request.response_envelope, attachment_ids=attachment_ids),
-            prepare_selection_payload=False,
         )
 
     async def with_system_enrichment(

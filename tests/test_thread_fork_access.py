@@ -961,14 +961,15 @@ async def test_parent_visibility_relaxed_from_joined_to_shared_denies_late_joine
 
 
 @pytest.mark.asyncio
-async def test_parent_invited_visibility_allows_member_invited_before_thread_start(tmp_path: Path) -> None:
-    """An 'invited' personal parent room passes when the member was invited before the thread started."""
+async def test_parent_visibility_relaxed_from_joined_to_invited_denies_late_joiner(tmp_path: Path) -> None:
+    """A skewed 'invited' policy timestamp cannot grant access to a message sent while 'joined' applied."""
     config, paths = _setup(tmp_path)
     source = _room(_SOURCE, joined=(_AGENT, _ALICE), history_visibility="invited")
     target = _room(_TARGET, joined=(_AGENT, _ALICE), history_visibility="shared")
     client = _client({_SOURCE: source, _TARGET: target})
 
-    # Alice was invited at ts=1000, joined at ts=2000; parent thread starts at ts=1500.
+    # Alice was invited at ts=1000 and joined at ts=2000. The room switched to 'invited' after $p1,
+    # but the policy event's homeserver clock made that event appear older than even Alice's invite.
     _serve_room_state(
         client,
         _SOURCE,
@@ -1024,7 +1025,7 @@ async def test_parent_invited_visibility_allows_member_invited_before_thread_sta
         ),
         logger=MagicMock(),
     )
-    assert [m.event_id for m in result] == ["$p1", "$p2", "$fork"]
+    assert [m.event_id for m in result] == ["$fork"]
     assert result.is_full_history is True
     assert not is_thread_history_degraded(result)
 

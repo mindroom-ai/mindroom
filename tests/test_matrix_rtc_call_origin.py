@@ -760,9 +760,10 @@ async def test_call_origin_history_window_hides_older_messages_and_derived_title
     assert [message.body for message in resolved.messages] == ["New message"]
 
     read.reset_mock()
-    context.client.room_get_state.return_value = nio.RoomGetStateError("forbidden")
-    assert await resolve(origin, context=context) is None
-    read.assert_not_awaited()
+    for unavailable in (nio.RoomGetStateError("forbidden"), nio.RoomGetStateResponse([], room_id)):
+        context.client.room_get_state.return_value = unavailable
+        assert await resolve(origin, context=context) is None
+        read.assert_not_awaited()
 
 
 @pytest.mark.parametrize(

@@ -369,8 +369,8 @@ class InteractiveSelections:
                 request = ResponseRequest(
                     prompt=interactive.build_selection_prompt(selection),
                     thread_history=(),
-                    requires_model_history_refresh=response_target.resolved_thread_id is not None,
-                    prepare_selection_payload=True,
+                    requires_model_history_refresh=selection.thread_id is not None,
+                    selection_thread_id=selection.thread_id,
                     sources=ResponseSources(
                         pending_event_ids=pending_event_ids,
                         logical_source_event_ids=selection_handled_turn.source_event_ids,

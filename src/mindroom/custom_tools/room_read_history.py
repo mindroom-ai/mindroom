@@ -124,8 +124,9 @@ class RoomReadHistoryWindow:
 
     @property
     def policy_loaded(self) -> bool:
-        """Whether the authoritative history policy could be read."""
-        return self._state is not None
+        """Whether room state establishes an explicit policy or the default shared policy."""
+        state = self._state
+        return state is not None and (state.visibility_event is not None or state.has_initial_visibility)
 
     @property
     def is_unrestricted(self) -> bool:
