@@ -830,12 +830,13 @@ def candidate_tool_registry(
         # These caches assume symlinks are not retargeted during candidate validation.
         resolved_files: dict[str, str] = {}
         dir_cache: dict[str, str] = {}
-        for plugin_base, plugin_entry in plugin_bases:
-            loaded = _PUBLISHED.plugins.get(plugin_base.root)
-            if loaded is not None and _loaded_from_current_source(loaded, plugin_base):
+        for collected, plugin_entry in plugin_bases:
+            loaded = _PUBLISHED.plugins.get(collected.root)
+            if loaded is not None and _loaded_from_current_source(loaded, collected):
                 tools: Mapping[str, ToolMetadata] = loaded.tools
                 commands = loaded.discovered_commands
             else:
+                plugin_base = plugin_imports.outside_other_plugins(collected)
                 registrations: dict[str, ToolMetadata] = {}
                 completed: list[str] = []
                 try:
@@ -854,7 +855,7 @@ def candidate_tool_registry(
                     unavailable.update(registrations)
                     continue
                 tools = registrations
-            _add_plugin_tools(plugin_tools, plugin_base.name, tools)
+            _add_plugin_tools(plugin_tools, collected.name, tools)
             plugin_commands.extend(commands)
         CommandRegistry(plugin_commands)
         registry = compose_tool_registry(

@@ -21,13 +21,17 @@ from mindroom.config.plugin import PluginEntryConfig
 from mindroom.dispatch_recovery_context import turn_dispatch_recovery_scope
 from mindroom.event_journal.models import EventClass, EventKind
 from mindroom.matrix.journal_ingress import _inbound_event
+from mindroom.matrix.users import AgentMatrixUser
 from mindroom.plugin_api import CommandContext, command
+from mindroom.reply_lifecycle import WriteStage
 from mindroom.routing_judgment import ResponderSelection
 from mindroom.tool_system.plugin_imports import PluginValidationError
 from mindroom.tool_system.plugins import config_plugins, prepare_plugins, publish_plugins
 from mindroom.turn_record import TurnRecord
 from mindroom.turn_restrictions import SLACK_WRITE_CAPABILITY
-from tests.conftest import make_visible_message, runtime_paths_for
+from tests.bot_helpers import make_test_agent_bot
+from tests.conftest import drain_coalescing, make_matrix_client_mock, make_visible_message, runtime_paths_for
+from tests.journal_helpers import admit_dispatch_event
 from tests.test_turns_focused import (
     _SENDER,
     _THREAD_ROOT,
@@ -265,13 +269,17 @@ def test_config_save_refuses_invalid_plugin_commands(
         build_commit()
 
 
+@pytest.mark.parametrize("nested", [False, True], ids=["standalone", "inside-another-plugin"])
 def test_packaged_plugin_validates_and_loads_one_imported_command(
     config: Config,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    nested: bool,
 ) -> None:
     """A decorator imported from the package's hooks is the same declaration in both entry modules."""
-    package = tmp_path / "command_bundle" / "demo_commands"
+    bundle_name = "nested_command_bundle" if nested else "command_bundle"
+    package_name = f"{bundle_name}.demo_commands"
+    package = tmp_path / bundle_name / "demo_commands"
     _write_command_plugin(
         package,
         "demo",
@@ -279,16 +287,21 @@ def test_packaged_plugin_validates_and_loads_one_imported_command(
         hooks=True,
     )
     (package / "__init__.py").touch()
-    (package.parent / "__init__.py").touch()
-    (package / "tools.py").write_text("from command_bundle.demo_commands.hooks import ping\n")
+    if nested:
+        _write_command_plugin(package.parent, "bundle", "")
+        (package.parent / "__init__.py").write_text("raise RuntimeError('Do not import the containing plugin')\n")
+    else:
+        (package.parent / "__init__.py").touch()
+    hooks_module = ".hooks" if nested else f"{package_name}.hooks"
+    (package / "tools.py").write_text(f"from {hooks_module} import ping\n")
     manifest = package / "mindroom.plugin.json"
     manifest.write_text(json.dumps({**json.loads(manifest.read_text()), "tools_module": "tools.py"}))
     monkeypatch.syspath_prepend(str(tmp_path))
     paths = runtime_paths_for(config)
-    payload = {"plugins": ["python:command_bundle.demo_commands"]}
+    payload = {"plugins": [f"python:{package_name}"]}
 
     commit = ConfigCommit.from_payload(payload, paths)
-    assert "command_bundle" not in sys.modules
+    assert bundle_name not in sys.modules
     generation = prepare_plugins(commit.config, paths)
     assert generation.skipped == ()
     assert generation.command_registry.match_plugin_command("ping") is not None
@@ -517,17 +530,34 @@ async def test_contact_cannot_run_a_plugin_command_as_the_admin_owner(
     config, room, contact_message = contact_voice
     owner = "@owner:localhost"
     called = _install_privileged_command(config, tmp_path / "privileged", owner)
-    harness = _build_harness(config, tmp_path, agent_name="mind_owner")
+    user_id = _entity_user_id(config, "mind_owner")
+    agent = AgentMatrixUser(agent_name="mind_owner", user_id=user_id, display_name="Mind", password=None)
+    bot = make_test_agent_bot(agent, config, rooms=[room.room_id])
+    room.own_user_id = user_id
     room.add_member(owner, None, None)
+    client = make_matrix_client_mock(user_id=user_id)
+    client.rooms = {room.room_id: room}
+    bot.client = client
     event = _text_event("/admin-act", sender=contact_message.sender)
-    event.source["content"]["m.mentions"] = {"user_ids": [_entity_user_id(config, "mind_owner")]}
+    event.source["room_id"] = room.room_id
+    event.source["content"]["m.mentions"] = {"user_ids": [user_id]}
 
-    await harness.deliver(room, event)
+    gateway_type = type(bot._delivery_gateway)
+    with patch.object(gateway_type, "send_text", autospec=True, side_effect=gateway_type.send_text) as send_text:
+        await admit_dispatch_event(bot._journal_dispatcher, room, event, EventKind.MESSAGE, EventClass.ACTIONABLE)
+        await bot._journal_dispatcher.drain_once()
+        await drain_coalescing(bot)
 
     assert not called.exists()
-    assert [response.response_text for response in harness.gateway.sent] == [
-        "❌ Contact counterparties cannot run plugin commands for the owner.",
-    ]
+    send_text.assert_not_called()
+    client.room_send.assert_not_awaited()
+    principal = bot.journal_principal()
+    assert await principal.load_matrix_delivery(delivery_id=event.event_id, stage=WriteStage.FINAL) is None
+    assert not await principal.is_pending(event.event_id)
+    record = await bot._turn_store.get_turn_record(event.event_id)
+    assert record is not None
+    assert record.completed
+    assert record.response_event_id is None
 
 
 @pytest.mark.asyncio

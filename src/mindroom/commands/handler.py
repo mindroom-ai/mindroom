@@ -506,8 +506,10 @@ async def handle_command(  # noqa: C901, PLR0912, PLR0915
 
     if command.type is CommandType.PLUGIN:
         if contact_owner_substituted:
-            response_text = "❌ Contact counterparties cannot run plugin commands for the owner."
-        elif has_turn_restrictions:
+            # A visible refusal would itself be blocked by the contact-room send guard.
+            context.logger.info("plugin_command_refused_for_contact", room_id=room.room_id, event_id=event.event_id)
+            return False
+        if has_turn_restrictions:
             # Plugin handlers run outside the capability checks of the tool path.
             response_text = "❌ Plugin commands are not available on restricted turns."
         else:

@@ -486,6 +486,7 @@ class AgentBot:
                 matrix_id=runtime_matrix_id,
                 conversation_reader=self._conversation_reader,
                 relations=self._relations,
+                claimed_command_events=self._journal_store.command_events_among,
             ),
         )
         self._inbound_turn_normalizer = InboundTurnNormalizer(

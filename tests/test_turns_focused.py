@@ -713,6 +713,9 @@ def _build_harness(
             matrix_id=matrix_id,
             relations=make_relation_lookup(),
             conversation_reader=conversation_reader,
+            claimed_command_events=lambda room_id, event_ids: (
+                runtime.orchestrator.event_journal_store().command_events_among(room_id, event_ids)
+            ),
         ),
     )
     normalizer = InboundTurnNormalizer(

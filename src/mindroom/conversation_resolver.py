@@ -41,11 +41,11 @@ from mindroom.matrix.thread_membership import (
     thread_messages_thread_membership_access,
 )
 from mindroom.message_target import MessageTarget
-from mindroom.runtime_protocols import SupportsClientConfigOrchestrator  # noqa: TC001
+from mindroom.runtime_protocols import SupportsClientConfig  # noqa: TC001
 from mindroom.thread_utils import analyze_message_mentions, merge_mention_analyses
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Sequence
+    from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 
     import nio
     import structlog
@@ -127,13 +127,14 @@ class MessageContext:
 class ConversationResolverDeps:
     """Explicit collaborators for conversation resolution."""
 
-    runtime: SupportsClientConfigOrchestrator
+    runtime: SupportsClientConfig
     logger: structlog.stdlib.BoundLogger
     runtime_paths: RuntimePaths
     agent_name: str
     matrix_id: MatrixID
     conversation_reader: ConversationReader
     relations: RelationLookup
+    claimed_command_events: Callable[[str, tuple[str, ...]], Awaitable[frozenset[str]]]
 
 
 @dataclass
@@ -518,8 +519,7 @@ class ConversationResolver:
         command_event_ids: frozenset[str] = frozenset()
         if thread_history and thread_history.is_full_history and not is_thread_history_degraded(thread_history):
             # Command claims are room-wide in the journal, unlike per-bot turn records. This also covers silent replies.
-            journal = self.deps.runtime.orchestrator.event_journal_store()
-            command_event_ids = await journal.command_events_among(
+            command_event_ids = await self.deps.claimed_command_events(
                 room.room_id,
                 tuple(msg.event_id for msg in thread_history if msg.room_id in (None, room.room_id)),
             )
