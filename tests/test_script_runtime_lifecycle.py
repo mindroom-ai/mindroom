@@ -89,6 +89,7 @@ from mindroom.turn_restrictions import (
     TurnRestrictions,
 )
 from mindroom.workers.backend import WorkerBackendError
+from mindroom.workers.backends._lifecycle import WorkerLocks
 from mindroom.workers.models import ConfiguredWorkerBackend, WorkerHandle, WorkerSpec
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.conftest import (
@@ -271,6 +272,38 @@ class _Backend:
     def retire_worker(self, worker_key: str) -> None:
         self.actions.append(f"retire:{worker_key}")
         self.handles = [handle for handle in self.handles if handle.worker_key != worker_key]
+
+
+class _ColdStartBackend(_Backend):
+    """Hold the starting check's worker lock while fleet operations and touches try to acquire it."""
+
+    def __init__(self, running: WorkerHandle, starting_key: str) -> None:
+        super().__init__([running])
+        self.starting_key = starting_key
+        self.locks = WorkerLocks()
+        self.event_loop_thread = threading.get_ident()
+        self.in_cold_start = threading.Event()
+        self.release_start = threading.Event()
+
+    def ensure_worker(self, spec: WorkerSpec) -> None:
+        with self.locks.for_key(spec.worker_key):
+            self.in_cold_start.set()
+            assert self.release_start.wait(timeout=SETTLE_TIMEOUT_SECONDS)
+
+    def get_worker(self, worker_key: str, *, now: float | None = None) -> WorkerHandle | None:
+        del now
+        assert threading.get_ident() != self.event_loop_thread
+        with self.locks.for_key(worker_key):
+            return next((handle for handle in self.handles if handle.worker_key == worker_key), None)
+
+    def list_workers(self, *, include_idle: bool = True, now: float | None = None) -> list[WorkerHandle]:
+        self.actions.append("list_workers")
+        with self.locks.for_key(self.starting_key):
+            return super().list_workers(include_idle=include_idle, now=now)
+
+    def touch_worker(self, worker_key: str, *, now: float | None = None) -> WorkerHandle | None:
+        self.actions.append(f"touch:{worker_key}")
+        return self.get_worker(worker_key, now=now)
 
 
 @dataclass
@@ -555,6 +588,100 @@ def _stored_run_pinned_to_worker(
         state=state,
         worker_id="worker-1",
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["workflow-tool", "observe", "reconcile", "maintenance-pass"])
+async def test_active_script_operations_dont_wait_for_an_unrelated_cold_start(tmp_path: Path, operation: str) -> None:
+    """A script check still allocating a worker cannot block an active workflow's tools or exit observation."""
+    paths = _runtime_paths(tmp_path)
+    config = Config(
+        agents={"watcher": {"display_name": "Watcher", "tools": ["workflow", "calculator"], "worker_tools": []}},
+        defaults={"tools": []},
+        tool_approval={"rules": [{"match": "calculate", "action": "auto_approve"}]},
+    )
+    store = ScriptRunStore(paths)
+    run = _run(paths, run_id=f"script-{'a' * 32}", state=ScriptRunState.STARTING)
+    starting = _run(paths, run_id=f"script-{'b' * 32}", state=ScriptRunState.STARTING)
+    assert run.worker_key is not None
+    assert starting.worker_key is not None
+    store.create_run(
+        replace(run, worker_key=script_worker_key_for_run(run.worker_key, run.run_id), workflow_run_id="workflow-1"),
+    )
+    run = store.transition_run(run.run_id, state=ScriptRunState.RUNNING, worker_id=run.worker_id)
+    starting_key = script_worker_key_for_run(starting.worker_key, starting.run_id)
+    store.create_run(replace(starting, worker_key=starting_key, worker_id=None, script_check_rule_uid="check-1"))
+
+    context = make_test_tool_runtime_context(
+        agent_name=run.agent_name,
+        requester_id=run.owner_user_id,
+        target=MessageTarget.resolve(run.room_id, run.thread_root_event_id, None),
+        config=config,
+        runtime_paths=paths,
+        client=MagicMock(),
+        relations=make_relation_lookup(),
+        conversation_reader=make_conversation_reader_mock(),
+    )
+    bot = SimpleNamespace(
+        running=True,
+        config=config,
+        first_sync_complete=True,
+        client=SimpleNamespace(rooms={run.room_id: object()}),
+        orchestrator=SimpleNamespace(agent_reply_memberships=context.agent_reply_memberships),
+        tool_runtime_support=SimpleNamespace(context_for_identity=MagicMock(return_value=context)),
+    )
+    backend = _ColdStartBackend(_worker(run), starting_key)
+    resolver = _LiveScriptRuntimeResolver(paths, lambda _name: bot, lambda record: manager.worker_backend_for(record))
+    broker = ScriptToolBroker(store=store, runtime_resolver=resolver)
+    broker.open_call_admission()
+    status = AsyncMock(return_value=WorkerScriptStatus(state="running"))
+    manager = ScriptRunManager(
+        store=store,
+        broker=broker,
+        worker_backend=backend,
+        worker_client=SimpleNamespace(status=status),
+        gateway_url="http://primary.test/api/script-gateway",
+    )
+    runtime = _lifecycle(
+        paths,
+        manager=manager,
+        resolver=resolver,
+        config_provider=lambda: config,
+        pass_timeout_seconds=_LOADED_HOST_PASS_TIMEOUT_SECONDS,
+    )
+    runtime._publish_worker_lease(_Lease(backend))
+
+    cold_start = asyncio.create_task(asyncio.to_thread(backend.ensure_worker, WorkerSpec(starting_key)))
+    try:
+        assert await asyncio.to_thread(backend.in_cold_start.wait, SETTLE_TIMEOUT_SECONDS)
+        async with asyncio.timeout(2 * runtime.pass_timeout_seconds):
+            if operation == "workflow-tool":
+                receipt = await broker.execute_for_workflow(
+                    run,
+                    call_id="call-1",
+                    grant=ScriptToolGrant("calculator", "calculate"),
+                    arguments={"action": "add", "a": 1, "b": 2},
+                )
+                assert receipt.state is ScriptCallState.COMPLETED, receipt.error
+            else:
+                if operation == "observe":
+                    assert await manager.observe_process_exit(run.run_id) is None
+                elif operation == "reconcile":
+                    assert await manager.reconcile_durable(run_id=run.run_id) == run
+                else:
+                    with (
+                        broker.check_tick(starting.run_id, source="", source_digest="digest", initial_state={}),
+                        capture_logs() as logs,
+                    ):
+                        await runtime._run_complete_pass()
+                    assert "script_maintenance_pass_timeout" not in {entry["event"] for entry in logs}, backend.actions
+                status.assert_awaited_once_with(_worker(run), run_id=run.run_id)
+        assert "list_workers" not in backend.actions
+        assert f"touch:{starting_key}" not in backend.actions
+    finally:
+        backend.release_start.set()
+        await cold_start
+        await runtime._release_current_worker_lease()
 
 
 def _process_authority_change_scenario(
@@ -2530,6 +2657,34 @@ async def test_reconciliation_touches_live_worker_before_status_check(tmp_path: 
     await _reconcile_once(runtime)
 
     assert backend.actions == [f"touch:{run.worker_key}", "reconcile:run-1"]
+
+
+@pytest.mark.asyncio
+async def test_reconciliation_limits_concurrent_worker_touches(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The keepalive phase obeys the pass budget before handing work to the executor."""
+    paths = _runtime_paths(tmp_path)
+    store = ScriptRunStore(paths)
+    runs = [_stored_run_pinned_to_worker(store, paths, run_id=f"script-{digit * 32}") for digit in "ab"]
+    backend = _Backend([_worker(run) for run in runs])
+    runtime = _lifecycle(paths, store=store, manager=_manager_stub(reconcile_durable=AsyncMock()), pass_concurrency=1)
+    runtime._publish_worker_lease(_Lease(backend))
+    in_flight = peak = 0
+    touched: set[str] = set()
+
+    async def touch_worker(_runtime: ScriptRuntimeLifecycle, _backend: WorkerBackend, worker_key: str) -> None:
+        nonlocal in_flight, peak
+        in_flight += 1
+        peak = max(peak, in_flight)
+        await asyncio.sleep(0)  # Yield while this touch is in flight so any unbounded sibling can also enter.
+        touched.add(worker_key)
+        in_flight -= 1
+
+    monkeypatch.setattr(ScriptRuntimeLifecycle, "_touch_worker", touch_worker)
+
+    await runtime._reconcile_pass()
+
+    assert touched == {run.worker_key for run in runs}
+    assert peak == 1
 
 
 @pytest.mark.asyncio

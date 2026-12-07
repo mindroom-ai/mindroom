@@ -579,6 +579,17 @@ class _KubernetesWorkerBackend:
                 annotations_override=annotations,
             )
 
+    def get_worker(self, worker_key: str, *, now: float | None = None) -> WorkerHandle | None:
+        """Read one deployment and verify it belongs to the requested worker key."""
+        timestamp = time.time() if now is None else now
+        deployment = self._resources.read_deployment(self._worker_id(worker_key))
+        if (
+            deployment is None
+            or (deployment.metadata.annotations or {}).get(resources.ANNOTATION_WORKER_KEY) != worker_key
+        ):
+            return None
+        return self._handle_from_deployment(deployment, now=timestamp)
+
     def list_workers(self, *, include_idle: bool = True, now: float | None = None) -> list[WorkerHandle]:
         """List workers known to this backend."""
         timestamp = time.time() if now is None else now

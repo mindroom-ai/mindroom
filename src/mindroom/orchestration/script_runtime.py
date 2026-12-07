@@ -60,7 +60,7 @@ from mindroom.tool_system.worker_routing import (
     parse_tool_execution_identity_payload,
     worker_log_id,
 )
-from mindroom.workers.backend import WorkerBackendError
+from mindroom.workers.backend import WorkerBackendError, get_worker
 from mindroom.workers.backend_kinds import worker_backend_kind
 
 from .runtime import cancel_task, create_logged_task
@@ -291,10 +291,7 @@ class _LiveScriptRuntimeResolver:
         if not run.local_unsafe:
             backend = self.worker_backend_provider(run)
             if backend is not None and run.worker_key is not None:
-                worker = next(
-                    (candidate for candidate in backend.list_workers() if candidate.worker_key == run.worker_key),
-                    None,
-                )
+                worker = get_worker(backend, run.worker_key)
                 worker_id = None if worker is None else worker.worker_id
         worker_target = resolve_agent_execution(
             context.agent_name,
@@ -905,15 +902,23 @@ class ScriptRuntimeLifecycle:
             )
             unauthorized_ids = {run.run_id for run in unauthorized}
             runs = [run for run in runs if run.run_id not in unauthorized_ids]
+        semaphore = asyncio.Semaphore(self.pass_concurrency)
+
+        async def touch_worker(backend: WorkerBackend, worker_key: str) -> None:
+            async with semaphore:
+                await self._touch_worker(backend, worker_key)
+
         backend = self.manager.worker_backend
         if backend is not None:
+            # Before assignment, ensure_worker owns the worker lock and refreshes its lifecycle itself.
             worker_keys = dict.fromkeys(
                 run.worker_key
                 for run in runs
-                if run.worker_key is not None and self.manager.worker_backend_for(run) is backend
+                if run.worker_key is not None
+                and run.worker_id is not None
+                and self.manager.worker_backend_for(run) is backend
             )
-            await asyncio.gather(*(self._touch_worker(backend, worker_key) for worker_key in worker_keys))
-        semaphore = asyncio.Semaphore(self.pass_concurrency)
+            await asyncio.gather(*(touch_worker(backend, worker_key) for worker_key in worker_keys))
 
         async def reconcile_run(run: ScriptRunRecord) -> None:
             async with semaphore:

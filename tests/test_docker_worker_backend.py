@@ -4349,6 +4349,35 @@ def test_docker_worker_concurrent_tag_update_converges_each_ensure_on_the_pulled
     assert len(fake_client.containers.created_containers) == created_count
 
 
+def test_docker_worker_lookup_does_not_wait_for_another_cold_start(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A lookup of a ready worker must not inspect a worker still waiting for readiness."""
+    backend, fake_client, _sync_calls = _backend(monkeypatch, tmp_path)
+    running = backend.ensure_worker(_spec(backend, _TEST_UNSCOPED_WORKER_KEY), now=0.0)
+    starting_spec = _spec(backend, "v1:default:unscoped:research")
+    waiting_for_ready = threading.Event()
+    release_start = threading.Event()
+
+    def wait_for_ready(_container: _FakeContainer, **_kwargs: object) -> None:
+        waiting_for_ready.set()
+        assert release_start.wait(timeout=5.0)
+
+    monkeypatch.setattr(backend, "_wait_for_ready", wait_for_ready)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        start = executor.submit(backend.ensure_worker, starting_spec, now=1.0)
+        try:
+            assert waiting_for_ready.wait(timeout=5.0)
+            fake_client.containers.get_calls.clear()
+            query = executor.submit(backend.get_worker, running.worker_key, now=1.0)
+            assert query.result(timeout=1.0) == running
+            assert fake_client.containers.get_calls == [backend._container_name_for_worker(running.worker_key)]
+        finally:
+            release_start.set()
+        assert start.result(timeout=5.0).status == "ready"
+
+
 def test_docker_backend_cleanup_reaps_abandoned_failed_container(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

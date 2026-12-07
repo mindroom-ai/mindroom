@@ -326,6 +326,16 @@ class _LocalWorkerBackend(WorkerBackendDefaults):
             self._save_metadata(paths, metadata)
             return self._to_handle(metadata, paths, now=timestamp)
 
+    def get_worker(self, worker_key: str, *, now: float | None = None) -> WorkerHandle | None:
+        """Read just the requested local worker's metadata."""
+        timestamp = time.time() if now is None else now
+        paths = _local_worker_state_paths(worker_key, worker_root=self.worker_root)
+        with self._lock:
+            metadata = self._load_metadata(paths)
+            if metadata is None or metadata.worker_key != worker_key:
+                return None
+            return self._to_handle(metadata, paths, now=timestamp)
+
     def list_workers(self, *, include_idle: bool = True, now: float | None = None) -> list[WorkerHandle]:
         """List known local workers."""
         timestamp = time.time() if now is None else now

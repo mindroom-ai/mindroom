@@ -77,7 +77,7 @@ from mindroom.tool_system.worker_routing import (
     durable_conversation_scope,
     serialize_tool_execution_identity,
 )
-from mindroom.workers.backend import RetiringWorkerBackend, WorkerBackendError
+from mindroom.workers.backend import RetiringWorkerBackend, WorkerBackendError, get_worker
 from mindroom.workers.backend_kinds import WorkerBackendKind, worker_backend_kind
 from mindroom.workers.backends.static_runner import StaticSandboxRunnerBackend
 from mindroom.workers.models import ScriptResourceProfileName, ScriptResourceProfiles, WorkerHandle, WorkerSpec
@@ -1176,11 +1176,8 @@ class ScriptRunManager:
             raise ScriptRunManagerError(msg)
         if backend is None or run.worker_id is None or run.worker_key is None:
             return None
-        workers = await asyncio.to_thread(backend.list_workers, include_idle=True)
-        return next(
-            (worker for worker in workers if worker.worker_id == run.worker_id and worker.worker_key == run.worker_key),
-            None,
-        )
+        worker = await asyncio.to_thread(get_worker, backend, run.worker_key)
+        return worker if worker is not None and worker.worker_id == run.worker_id else None
 
     def worker_backend_for(self, run: ScriptRunRecord) -> WorkerBackend | None:
         """Return the published backend only when it is the run's exact owning cleanup backend."""

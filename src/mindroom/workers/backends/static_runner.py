@@ -152,6 +152,15 @@ class StaticSandboxRunnerBackend(WorkerBackendDefaults):
             self._workers[worker_key] = lifecycle
             return self._to_handle(worker_key, lifecycle, now=timestamp)
 
+    def get_worker(self, worker_key: str, *, now: float | None = None) -> WorkerHandle | None:
+        """Read just the requested shared-runner worker's lifecycle."""
+        timestamp = time.time() if now is None else now
+        with self._lock:
+            lifecycle = self._workers.get(worker_key)
+            if lifecycle is None:
+                return None
+            return self._to_handle(worker_key, lifecycle, now=timestamp)
+
     def list_workers(self, *, include_idle: bool = True, now: float | None = None) -> list[WorkerHandle]:
         """List workers seen through the shared-runner provider."""
         timestamp = time.time() if now is None else now
