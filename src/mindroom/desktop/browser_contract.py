@@ -252,15 +252,20 @@ def optional_browser_bool(parameters: Mapping[str, object], key: str) -> bool | 
 
 def truncate_result_text(text: str, *, max_chars: int) -> str:
     """Bound model-visible text by characters and its eventual nio JSON encoding."""
+    return fit_result_text(text, max_chars=max_chars)[0]
+
+
+def fit_result_text(text: str, *, max_chars: int) -> tuple[str, bool]:
+    """Bound model-visible text and report whether it was clipped."""
     if max_chars <= 0:
-        return ""
+        return "", bool(text)
     if len(text) <= max_chars and _json_string_size(rendered := text.rstrip()) <= MAX_RESULT_JSON_BYTES:
-        return rendered
+        return rendered, False
     suffix = _TRUNCATION_SUFFIX[-max_chars:]
     candidate = text[: max_chars - len(suffix)]
     rendered = candidate.rstrip() + suffix
     if _json_string_size(rendered) <= MAX_RESULT_JSON_BYTES:
-        return rendered
+        return rendered, True
 
     low = 0
     high = len(candidate)
@@ -271,7 +276,7 @@ def truncate_result_text(text: str, *, max_chars: int) -> str:
             low = midpoint
         else:
             high = midpoint - 1
-    return candidate[:low].rstrip() + suffix
+    return candidate[:low].rstrip() + suffix, True
 
 
 def _json_string_size(value: str) -> int:
@@ -297,6 +302,7 @@ __all__ = [
     "browser_action_requires_control",
     "browser_command_parameters",
     "browser_provider_capabilities",
+    "fit_result_text",
     "optional_browser_bool",
     "optional_browser_nonnegative_int",
     "optional_browser_positive_int",

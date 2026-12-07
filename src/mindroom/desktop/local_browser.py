@@ -140,8 +140,12 @@ class _LocalPlaywrightDesktopBrowser:
             fallback_to_any_tab=False,
             retire_on_page_close=mode != "extension",
         )
-        self._extension = (
-            ExtensionBrowserController(
+        self._extension: ExtensionBrowserController | None = None
+        if mode == "extension":
+            if extension_hub is None:
+                msg = "Local desktop browser mode 'extension' requires extension_hub."
+                raise ValueError(msg)
+            self._extension = ExtensionBrowserController(
                 self.registry,
                 extension_hub=extension_hub,
                 scoped_cleanup=scoped_extension_cleanup,
@@ -150,9 +154,6 @@ class _LocalPlaywrightDesktopBrowser:
                 allow_private_networks=allow_private_networks,
                 allow_loopback=allow_loopback,
             )
-            if mode == "extension"
-            else None
-        )
         self._lifecycle_lock = asyncio.Lock()
         self.upload_lock = asyncio.Lock()
         self._closed = False
@@ -527,8 +528,6 @@ class _LocalPlaywrightDesktopBrowser:
                 self._closed = True
             try:
                 await self._teardown_handles(close_agent_tabs=True)
-                if permanent and self._extension is not None:
-                    await self._extension.stop_owned_hub()
             finally:
                 self._stopping = False
 
