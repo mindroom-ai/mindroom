@@ -14,7 +14,6 @@ from typing import TYPE_CHECKING, Any
 from mindroom.delegation.state import SubagentPersona
 from mindroom.workflow_runs.graph import AGENT_KINDS, redacted_title
 from mindroom.workflow_runs.models import LIVE_NODE_STATES, TERMINAL_RUN_STATES, WorkflowRunState
-from mindroom.workflow_runs.replay import nested_key
 from mindroom.workflow_runs.store import WorkflowRunStoreError, sum_usage
 
 if TYPE_CHECKING:
@@ -199,14 +198,14 @@ class _PhaseBucket:
         }
 
 
-def _owns_child_group(parent: WorkflowNode, group: WorkflowNode, child: WorkflowRun) -> bool:
+def _owns_child_group(parent: WorkflowNode, group: WorkflowNode) -> bool:
     if (parent_gen := group.links.get("parent_generation")) is not None:
         return parent_gen == str(parent.generation)
-    # Older groups have no stamp, but the original nested identity included the caller's generation.
-    if child.origin_job_id is not None and child.origin_job_id.startswith("nested:"):
-        expected = nested_key((parent.run_id, parent.key, parent.generation), child.source.encode(), child.args)
-        return expected in (child.owner, child.origin_job_id)
-    return True
+    if parent.generation == 1:
+        return True
+    # An unstamped group that predates the current call belongs to an earlier generation.
+    group_start, parent_start = _utc_timestamp(group.started_at), _utc_timestamp(parent.started_at)
+    return group_start is None or parent_start is None or group_start >= parent_start
 
 
 def _add_child_to_phase(
@@ -218,7 +217,7 @@ def _add_child_to_phase(
     child, inner = child_usage
     key = child.parent_node_key
     parent = calls_by_key.get(key) if key is not None else None
-    if parent is not None and not _owns_child_group(parent, group, child):
+    if parent is not None and not _owns_child_group(parent, group):
         # Its group can still be visible after a failed edit; leave its usage for earlier attempts.
         return False
     phase = parent.phase if group.phase is None and parent is not None else group.phase
@@ -316,9 +315,15 @@ def _bounded_rows(rows: list[_UsageRow], name: str) -> list[_UsageRow]:
 
 
 def _phase_time(stamps: Iterable[str | None], *, latest: bool = False) -> str | None:
-    # Treat offset-free timestamps as UTC for ordering, but keep the original text on the wire.
-    dates = ((date if date.tzinfo else date.replace(tzinfo=UTC), text) for text in stamps if (date := _timestamp(text)))
+    # Keep the original timestamp text on the wire.
+    dates = ((date, text) for text in stamps if (date := _utc_timestamp(text)) is not None)
     return (max if latest else min)(dates, key=itemgetter(0), default=(None, None))[1]
+
+
+def _utc_timestamp(text: str | None) -> datetime | None:
+    """Treat offset-free timestamps as UTC when ordering events."""
+    date = _timestamp(text)
+    return date.replace(tzinfo=UTC) if date is not None and date.tzinfo is None else date
 
 
 def _timestamp(text: str | None) -> datetime | None:

@@ -4103,7 +4103,6 @@ depends_on = [
     "mindroom.delegation.state",
     "mindroom.workflow_runs.graph",
     "mindroom.workflow_runs.models",
-    "mindroom.workflow_runs.replay",
     "mindroom.workflow_runs.store",
 ]
 

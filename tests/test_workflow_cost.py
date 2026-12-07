@@ -403,29 +403,48 @@ async def test_breakdown_phase_includes_nested_usage_and_timing(stack: WorkflowS
 
 
 @pytest.mark.asyncio
-async def test_breakdown_phase_tracks_an_independent_nested_resume(stack: WorkflowStack) -> None:
-    """A child resumed as its own job updates phase timing even when its old group stays completed."""
-    start = "2000-01-01T00:00:00Z"
-    _record_used_call(stack, 1, phase="Research", started_at=start, ended_at=start)
+@pytest.mark.parametrize("legacy", [False, True], ids=["parent-generation-link", "legacy-group"])
+async def test_breakdown_phase_tracks_an_independent_nested_resume(stack: WorkflowStack, legacy: bool) -> None:
+    """A child resumed with edited source still belongs to its original caller's phase, even without a generation stamp."""
     parent = stack.run_id
-    child = stack.reserve("def main(args): return 'nested'", parent_run_id=parent, parent_node_key="@1")
-    await stack.engine.nest(child)
-    await stack.engine.launch(child.run_id, stack.context)
+    start_child = tool_call("workflow_write", "c1", action="start", source="def main(args): return 'nested'")
+    stack.child_script(calls(start_child, metrics=_usd(0)), answer("inside", _usd(0.30)), answer("outside", _usd(0)))
+    receipt = await stack.submit("@0", "agent", _PROMPT, {"phase": "Research"})
+    await stack.until(lambda: [run.state for run in stack.store.child_runs(parent)] == [WorkflowRunState.RUNNING])
+    [child] = stack.store.child_runs(parent)
+    stack.run_id = child.run_id
+    assert await stack.result("@0", "agent", _PROMPT) == "inside"
     await stack.finish_attempt("First child report")
     stack.run_id = parent
+    assert (await stack.settled(receipt)).result == "outside"
+    group_key = f"@0/{child.run_id}"
+    if legacy:
+        epoch = stack.store.get_run(parent).epoch
+        assert stack.store.update_node(parent, group_key, 1, epoch, links={"child_run_id": child.run_id})
     await stack.finish_attempt("Parent report")
-    group_key = f"@1/{child.run_id}"
+
+    caller = stack.store.get_node(parent, "@0")
+    assert caller is not None
+    assert caller.generation == 1
+    start = caller.started_at
+    assert start is not None
     group = stack.store.get_node(parent, group_key)
     assert group is not None
     assert group.state is WorkflowNodeState.COMPLETED
     assert group.ended_at is not None
 
-    await stack.call("workflow_write", action="resume", run_id=child.run_id)
+    edited = "def main(args): return 'edited nested'"
+    await stack.call("workflow_write", action="resume", run_id=child.run_id, source=edited)
     await stack.until(lambda: stack.store.get_run(child.run_id).state is WorkflowRunState.RUNNING)
+    assert stack.store.get_run(child.run_id).source == edited
     assert stack.store.get_node(parent, group_key) == group
-    [phase] = (await _read(stack))["breakdown"]["by_phase"]
-    assert (phase["phase"], phase["started_at"], phase["ended_at"], phase["duration_seconds"]) == (
+    assert stack.store.get_node(parent, "@0") == caller
+    active = await _read(stack)
+    _assert_breakdown_sums(active)
+    [phase] = active["breakdown"]["by_phase"]
+    assert (phase["phase"], phase["cost_usd"], phase["started_at"], phase["ended_at"], phase["duration_seconds"]) == (
         "Research",
+        0.30,
         start,
         None,
         None,
@@ -439,7 +458,7 @@ async def test_breakdown_phase_tracks_an_independent_nested_resume(stack: Workfl
     assert finished is not None
     assert datetime.fromisoformat(finished) > datetime.fromisoformat(group.ended_at)
     [phase] = (await _read(stack))["breakdown"]["by_phase"]
-    assert phase["ended_at"] == finished
+    assert (phase["phase"], phase["cost_usd"], phase["ended_at"]) == ("Research", 0.30, finished)
     assert phase["duration_seconds"] == round(
         (datetime.fromisoformat(finished) - datetime.fromisoformat(start)).total_seconds(),
         3,
@@ -533,6 +552,7 @@ async def test_breakdown_keeps_visible_child_out_of_replacement_phase(stack: Wor
     assert group.started_at is not None
     assert replacement.started_at is not None
     assert replacement.ended_at is not None
+    # The old unstamped group predates the replacement, as it would after a real edited resume.
     assert datetime.fromisoformat(group.started_at) < datetime.fromisoformat(replacement.started_at)
     status = await _read(stack, "all")
     assert any(node["kind"] == "group" and node["links"]["child_run_id"] == child.run_id for node in status["nodes"])
