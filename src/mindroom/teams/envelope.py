@@ -408,6 +408,13 @@ async def detached_team_events(
                 models=team_models,
             ),
         )
+        logger.info(
+            "Detached team turn",
+            team=team_name,
+            mode=built.spec.mode.value,
+            members=len(built.spec.members),
+            session_id=session_id,
+        )
         ctx = detached_turn_context(team_name, session_id=None, execution_identity=execution_identity)
         prepared = await prepare_materialized_team_execution(
             ctx,
