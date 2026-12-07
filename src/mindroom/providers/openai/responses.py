@@ -37,7 +37,7 @@ from mindroom.providers.openai.codex_auth import (
 from mindroom.providers.openai.errors import provider_error, rejected_media, sdk_failures
 from mindroom.providers.openai.replay_estimate import (
     responses_body_parts,
-    responses_replay_uses_visual_tokens,
+    responses_visual_patch_version,
 )
 from mindroom.providers.openai.responses_wire import (
     ResponsesStream,
@@ -273,6 +273,11 @@ class ResponsesAdapter:
         )
         return NativeCompactionReplay(route=route, threshold=threshold)
 
+    def _effective_model_id(self) -> str | None:
+        """Return the model sent to Responses when the body does not let OpenRouter choose another."""
+        # OpenRouter shares the "openai" wire kind and is the only route with a replay reset scope.
+        return self.settings.sent_model_id(self.identity.id, openrouter=self.wire.reset_scope is not None)
+
     def request_tokens(self, request: ModelRequest, *, start: int = 0) -> int:
         """Estimate the model context ``request`` gives the model, from the body ``stream`` would send to replay it whole.
 
@@ -282,6 +287,7 @@ class ResponsesAdapter:
         """
         counter, scope = self.token_counter, self.wire.reset_scope
         encrypted_owner = self._planned_encrypted_owner()
+        patch_version = responses_visual_patch_version(self._effective_model_id() or "")
         media_messages = None
         if self.wire.route == "codex" and request.native_compaction is not None:
             suffix = replace(request, messages=request.messages[start:]) if start else request
@@ -291,11 +297,11 @@ class ResponsesAdapter:
             counter,
             request,
             start,
-            partial(self._parts, encrypted_owner=encrypted_owner),
+            partial(self._parts, encrypted_owner=encrypted_owner, patch_version=patch_version),
             reset_scope=scope,
             media_messages=media_messages,
         )
-        if not responses_replay_uses_visual_tokens(self.identity.id):
+        if patch_version is None:
             return size()
         try:
             return size(keep_images=True)
@@ -341,7 +347,15 @@ class ResponsesAdapter:
             flags=flags if encrypted_owner is None else (*flags, encrypted_owner),
         )
 
-    def _parts(self, request: ModelRequest, start: int, parts: RequestParts, *, encrypted_owner: str | None) -> None:
+    def _parts(
+        self,
+        request: ModelRequest,
+        start: int,
+        parts: RequestParts,
+        *,
+        encrypted_owner: str | None,
+        patch_version: tuple[int, int] | None,
+    ) -> None:
         # Each message replays as its own items, so the answer at ``start`` and what follows it render alone, and only
         # a whole request counts the instructions, tools, and settings (``static``).
         original = self._possible_replay(request, encrypted_owner=encrypted_owner)
@@ -353,7 +367,7 @@ class ResponsesAdapter:
             sdk_request_body(kwargs, SDK_OPTION_KEYS),
             replay.history,
             parts,
-            model_id=self.identity.id,
+            patch_version=patch_version,
             chained=original.previous_response_id is not None,
             static=not start,
         )

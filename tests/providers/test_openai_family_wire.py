@@ -100,7 +100,6 @@ from mindroom.providers.prompt_cache_policy import configured_prompt_cache_polic
 from mindroom.providers.registry import check_extra_kwargs, configured_model
 from mindroom.redaction import redact_sensitive_data
 from mindroom.token_counting.counts import count
-from mindroom.token_counting.requests import MEDIA_ALLOWANCE_TOKENS
 from tests.agent_loop.helpers import run_loop, spec
 from tests.history_helpers import stamp_request_identity
 from tests.providers.bare_adapter import patch_turn_clock
@@ -2758,6 +2757,12 @@ async def test_openrouter_provider_responses_sends_low_effort(
             {"request_params": {"extra_body": {"model": "anthropic/claude-opus-5.5"}}},
             False,
         ),
+        (
+            "openai/gpt-6.2-sol",
+            "https://openrouter.ai/api/v1",
+            {"extra_body": {"model": "openai/gpt-6.2-sol"}},
+            False,
+        ),
         ("openai/gpt-6.2-sol", "https://openrouter.ai/api/v1", {"extra_body": {"preset": "@preset/fast"}}, False),
         ("openai/gpt-6.2-sol", "https://openrouter.ai/api/v1", {"request_params": {"preset": "@preset/fast"}}, False),
         (
@@ -2771,6 +2776,9 @@ async def test_openrouter_provider_responses_sends_low_effort(
         ("openai/gpt-6.2-sol", "https://openrouter.ai/api/v1", {"store": True}, False),
         ("openai/gpt-6.2-sol", "https://api.openai.com/v1", {}, False),
         ("gpt-6.2-sol", "https://api.openai.com/v1", {}, True),
+        ("gpt-5.5", "https://api.openai.com/v1", {}, False),
+        ("gpt-5.6", "https://api.openai.com/v1", {}, False),
+        ("openai/gpt-7", "https://openrouter.ai/api/v1", {}, True),
         # ``request_params.extra_body`` replaces ``extra_body``, so its ``models`` is never sent and cannot reroute.
         (
             "openai/gpt-6.2-sol",
@@ -3423,7 +3431,10 @@ async def test_openrouter_responses_request_after_recovery_is_sized_as_the_wire_
     assert early_text in json.dumps(third_input)
     assert any(part.get("type") == "input_image" for part in third_input[0]["content"])
     assert not size.reported
-    assert size.tokens >= count(adapter.token_counter, early_text) + MEDIA_ALLOWANCE_TOKENS
+    assert size.tokens >= count(adapter.token_counter, early_text)
+    without_image = replace(follow_up, messages=[replace(history[0], images=[]), *follow_up.messages[1:]])
+    # The recovered request prices the 1x1 PNG by its visual patch and small wire descriptor, not a flat allowance.
+    assert 2 <= size.tokens - sizer.size(without_image).tokens < 100
     assert size.tokens == provider.request_tokens(follow_up)
 
 
@@ -3800,8 +3811,39 @@ async def test_a_temperature_override_is_sent_as_the_models_temperature(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "model_config",
-    [_OPENAI_CHAT, {"provider": "openrouter", "id": "anthropic/claude-sonnet-5.5", "api_key": "test-key"}],
-    ids=["gpt-6", "claude-5.5-through-openrouter"],
+    [
+        pytest.param(_OPENAI_CHAT, id="gpt-6"),
+        pytest.param(
+            {**_OPENAI_CHAT, "id": "gpt-4o", "extra_kwargs": {"extra_body": {"model": "gpt-6.2-sol"}}},
+            id="fixed-model-override",
+        ),
+        pytest.param(
+            {"provider": "openrouter", "id": "anthropic/claude-sonnet-5.5", "api_key": "test-key"},
+            id="claude-5.5-through-openrouter",
+        ),
+        pytest.param(
+            {"provider": "openrouter", "id": "anthropic/claude-fable-5.2@preset/review", "api_key": "test-key"},
+            id="claude-fable-through-openrouter-preset",
+        ),
+        pytest.param(
+            {
+                "provider": "openrouter",
+                "id": "openai/gpt-6.2-sol",
+                "api_key": "test-key",
+                "extra_kwargs": {"extra_body": {"model": "openai/gpt-4o@PRESET/review"}},
+            },
+            id="openrouter-uppercase-preset-falls-back-to-configured-sampling",
+        ),
+        pytest.param(
+            {
+                "provider": "openrouter",
+                "id": "openai/gpt-6.2-sol",
+                "api_key": "test-key",
+                "extra_kwargs": {"models": ["openai/gpt-6.2-sol"], "extra_body": {"model": "openai/gpt-4o"}},
+            },
+            id="openrouter-models-fall-back-to-configured-sampling",
+        ),
+    ],
 )
 async def test_temperature_override_is_left_to_default_sampling_models(
     tmp_path: Path,
@@ -3811,6 +3853,7 @@ async def test_temperature_override_is_left_to_default_sampling_models(
 
     await _turn(built, ModelRequest(messages=[_user()], overrides=RequestOverrides(temperature=0.2)))
 
+    assert built.adapter.capabilities.provider_default_sampling
     assert "temperature" not in built.body()
 
 
@@ -5192,6 +5235,24 @@ def test_openai_routes_pick_responses_only_where_it_is_selected_or_searchable(tm
     )
 
 
+@pytest.mark.asyncio
+async def test_implicit_openai_chat_route_ignores_model_override(tmp_path: Path) -> None:
+    config = {
+        **_OPENAI_CHAT,
+        "id": "gpt-4.1",
+        "api": None,
+        "extra_kwargs": {"max_completion_tokens": 2048, "request_params": {"model": "gpt-5.4"}},
+    }
+    check_extra_kwargs(ModelConfig(**config), _runtime(tmp_path).runtime_paths)
+    built = _Built(tmp_path, config, _chat_reply(_chunk({"content": "ok"}, finish_reason="stop")))
+    assert isinstance(built.adapter, ChatAdapter)
+    assert built.adapter.capabilities.provider_default_sampling is True
+
+    await _adapter_turn(built, ModelRequest(messages=[_user()]))
+    assert built.body()["model"] == "gpt-5.4"
+    assert built.body()["max_completion_tokens"] == 2048
+
+
 @pytest.mark.parametrize("api", [None, "chat_completions"])
 def test_openrouter_stays_on_chat_completions_without_responses_opt_in(tmp_path: Path, api: str | None) -> None:
     runtime = _runtime(tmp_path)
@@ -5227,29 +5288,76 @@ def test_openrouter_responses_custom_proxy_keeps_generic_responses_capabilities(
     assert adapter.capabilities.replay_reset_scope is None
 
 
-def test_responses_capabilities_follow_model_and_endpoint(tmp_path: Path) -> None:
+@pytest.mark.parametrize("model_id", ["gpt-6-astra", "gpt-7"])
+def test_responses_capabilities_follow_model_and_endpoint(tmp_path: Path, model_id: str) -> None:
     runtime = _runtime(tmp_path)
-    gpt6 = build_provider(ModelConfig(provider="openai", id="gpt-6-astra"), runtime).capabilities
+    recent = build_provider(ModelConfig(provider="openai", id=model_id), runtime)
     gpt5 = build_provider(ModelConfig(provider="openai", id="gpt-5", api="responses"), runtime).capabilities
     stored = build_provider(
-        ModelConfig(provider="openai", id="gpt-6-astra", extra_kwargs={"store": True}),
+        ModelConfig(provider="openai", id=model_id, extra_kwargs={"store": True}),
         runtime,
     ).capabilities
     proxied = build_provider(
         ModelConfig(
             provider="openai",
-            id="gpt-6-astra",
+            id=model_id,
             api="responses",
             extra_kwargs={"client_params": {"base_url": "http://localhost:4000/v1"}},
         ),
         runtime,
-    ).capabilities
+    )
 
-    assert (gpt6.native_tool_search, gpt6.native_compaction) == (True, True)
+    assert isinstance(recent, ResponsesAdapter)
+    assert isinstance(proxied, ResponsesAdapter)
+    assert recent.capabilities.native_tool_search
+    assert recent.capabilities.native_compaction
+    assert recent.wire.explicit_breakpoint
+    assert not proxied.wire.explicit_breakpoint
+    assert recent.capabilities.provider_default_sampling
+    assert proxied.capabilities.provider_default_sampling
     assert (gpt5.native_tool_search, gpt5.native_compaction) == (False, False)
     assert stored.native_compaction is False
-    assert (proxied.native_tool_search, proxied.native_compaction) == (False, False)
-    assert gpt6.omitted_media == frozenset({"audio", "video"})
+    assert (proxied.capabilities.native_tool_search, proxied.capabilities.native_compaction) == (False, False)
+    assert recent.capabilities.omitted_media == frozenset({"audio", "video"})
+
+
+@pytest.mark.asyncio
+async def test_implicit_openai_responses_route_ignores_model_override(tmp_path: Path) -> None:
+    config = {
+        **_OPENAI_RESPONSES,
+        "id": "gpt-6.2-sol",
+        "api": None,
+        "extra_kwargs": {"max_output_tokens": 2048, "request_params": {"model": "gpt-4.1"}},
+    }
+    check_extra_kwargs(ModelConfig(**config), _runtime(tmp_path).runtime_paths)
+    built = _Built(tmp_path, config, _responses_reply(*_text_events("ok"), _completed()))
+    adapter = built.adapter
+    assert isinstance(adapter, ResponsesAdapter)
+    native = adapter.native_compaction_settings(threshold=60_000, history_generation="gen1", allow_authored=False)
+    await _adapter_turn(
+        built,
+        ModelRequest(messages=[Message(role="system", content="Be brief."), _user()], native_compaction=native),
+    )
+
+    body = built.body()
+    assert body["model"] == "gpt-4.1"
+    assert body["max_output_tokens"] == 2048
+    assert body["input"][0]["content"] == "Be brief."
+    assert "context_management" not in body
+    assert native is None
+    assert not adapter.wire.explicit_breakpoint
+    assert not adapter.capabilities.native_tool_search
+    assert not adapter.capabilities.native_compaction
+    assert not adapter.capabilities.native_compaction_on_demand
+
+
+def test_responses_fine_tune_supports_tool_search_but_not_native_compaction(tmp_path: Path) -> None:
+    model = ModelConfig(provider="openai", id="ft:gpt-5.4-2026-01-01:org::abc")
+    adapter = build_provider(model, _runtime(tmp_path))
+
+    assert isinstance(adapter, ResponsesAdapter)
+    assert adapter.capabilities.native_tool_search
+    assert not adapter.capabilities.native_compaction
 
 
 def test_non_openai_family_provider_is_rejected(tmp_path: Path) -> None:

@@ -21,15 +21,11 @@ from mindroom.llm.media import canonical_mime_type, file_text, image_format, is_
 from mindroom.llm.messages import Message, ToolResultView, stored_tool_call, system_texts, tool_result_view
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.logging_config import get_logger
-from mindroom.model_defaults import (
-    CLAUDE_BEDROCK_UNCHECKED_THINKING_MODELS,
-    CLAUDE_NO_FORCED_TOOL_MODEL_PREFIXES,
-    CLAUDE_PREFIX_CHECKED_THINKING_MODELS,
-)
 from mindroom.providers.anthropic.repairs import replay_safe_blocks
 from mindroom.providers.anthropic.stored_turns import replayed_blocks
 from mindroom.providers.claude_wire_blocks import CLAUDE_BLOCKS_KEY, as_dict
 from mindroom.providers.media_files import read_media_bytes
+from mindroom.providers.model_families import has_claude_model_marker, is_bedrock_arn, parse_claude_model
 from mindroom.token_counting.counts import count, opaque_tokens
 from mindroom.token_counting.requests import MEDIA_ALLOWANCE_TOKENS, RequestParts
 
@@ -43,42 +39,15 @@ if TYPE_CHECKING:
     from mindroom.llm.media import File, Image
     from mindroom.llm.provider import StopReason, ToolSpec
     from mindroom.providers.anthropic.settings import ClaudeRouteKind
+    from mindroom.providers.model_families import ClaudeModel
 
 logger = get_logger(__name__)
 
 # Adapted from Agno (https://github.com/agno-agi/agno), Copyright 2025-2026 Agno Inc., Apache License 2.0; modified by MindRoom.
-# Models that support assistant message prefill. This is a closed set: prefill was deprecated starting with
-# Claude 4.6 and every later model rejects it, so a request to those models must end with a user turn.
-_PREFILL_SUPPORTED_PREFIXES = (
-    "claude-3-",
-    "claude-sonnet-4-0",
-    "claude-sonnet-4-1",
-    "claude-sonnet-4-2",
-    "claude-sonnet-4-5",
-    "claude-opus-4-0",
-    "claude-opus-4-1",
-    "claude-opus-4-2",
-    "claude-opus-4-5",
-    "claude-haiku-4-0",
-    "claude-haiku-4-1",
-    "claude-haiku-4-2",
-    "claude-haiku-4-5",
-)
-# Aliases like "claude-sonnet-4" point at a 4-0 release, which supports prefill; exact matches only, because
-# a prefix check would also match "claude-sonnet-4-6".
-_PREFILL_SUPPORTED_ALIASES = frozenset({"claude-sonnet-4", "claude-opus-4", "claude-haiku-4"})
-# Models without native structured outputs, another closed set: every later Claude model supports them.
-_NON_STRUCTURED_OUTPUT_PREFIXES = ("claude-3-",)
-_NON_STRUCTURED_OUTPUT_ALIASES = frozenset(
-    {
-        "claude-sonnet-4-20250514",
-        "claude-sonnet-4",
-        "claude-sonnet-4-0",
-        "claude-opus-4-20250514",
-        "claude-opus-4",
-        "claude-opus-4-0",
-    },
-)
+# Prefill was deprecated in Claude 4.6. Only known legacy releases still take it.
+_PREFILL_V4_RELEASES = frozenset({(4, 0), (4, 1), (4, 2), (4, 5)})
+_STANDARD_TIERS = frozenset({"opus", "sonnet", "haiku"})
+_THINKING_BINDING_ROUTES: frozenset[ClaudeRouteKind] = frozenset({"anthropic", "vertexai_claude"})
 
 _TRAILING_USER_MESSAGE = "continue"
 _THINKING_BLOCK_TYPES = frozenset({"thinking", "redacted_thinking"})
@@ -101,45 +70,55 @@ _STOP_REASONS: dict[str, StopReason] = {
 }
 
 
-def _core_model_id(model_id: str) -> str:
-    """Strip the decorations that hide which Claude model an id names from the prefix and alias checks.
-
-    A gateway id such as ``anthropic/claude-opus-4-6`` (LiteLLM) loses its provider path, a Bedrock id such as
-    ``us.anthropic.claude-opus-4-6-v1:0`` its region and ``anthropic.`` prefix, and a Vertex AI id such as
-    ``claude-sonnet-4@20250514`` its snapshot. A Bedrock version suffix never changes a check, because every
-    prefix ends before it and no Bedrock id is a bare alias.
-    """
-    return model_id.rsplit("/", 1)[-1].rsplit("anthropic.", 1)[-1].split("@", 1)[0]
-
-
 def supports_prefill(model_id: str) -> bool:
     """Return whether the model accepts a request that ends with an assistant turn."""
-    core_id = _core_model_id(model_id)
-    if not core_id.startswith("claude"):
-        return True
-    return core_id in _PREFILL_SUPPORTED_ALIASES or core_id.startswith(_PREFILL_SUPPORTED_PREFIXES)
+    if (model := parse_claude_model(model_id)) is None:
+        # Preserve prefill for third-party models, but not for an opaque Bedrock profile or floating Claude ID.
+        return not (is_bedrock_arn(model_id) or has_claude_model_marker(model_id))
+    return model.version is not None and (
+        model.version[0] == 3 or (model.tier in _STANDARD_TIERS and model.version in _PREFILL_V4_RELEASES)
+    )
 
 
 def supports_structured_outputs(model_id: str) -> bool:
-    """Return whether the direct API offers ``output_config.format`` for this model, read by its core id as prefill is."""
-    core_id = _core_model_id(model_id)
-    return core_id not in _NON_STRUCTURED_OUTPUT_ALIASES and not core_id.startswith(_NON_STRUCTURED_OUTPUT_PREFIXES)
+    """Return whether this model is outside the closed set that predates ``output_config.format``."""
+    model = parse_claude_model(model_id)
+    return not (
+        model is not None
+        and model.version is not None
+        and (model.version[0] == 3 or (model.version == (4, 0) and model.tier in {"opus", "sonnet"}))
+    )
 
 
 def supports_forced_tool_use(model_id: str, *, manual_thinking: bool) -> bool:
-    """Return whether the model accepts a request that forces one tool call, read by its core id as prefill is.
+    """Return whether the model accepts a forced tool call; manual extended thinking never does."""
+    if manual_thinking:
+        return False
+    if (model := parse_claude_model(model_id)) is None:
+        return not (is_bedrock_arn(model_id) or has_claude_model_marker(model_id))
+    return not model.released_since((5, 1), opus=(5, 5), sonnet=(5, 5), haiku=(6, 0))
 
-    Manual extended thinking (``thinking.type: "enabled"``) rejects forced tool use on every model.
-    """
-    return not manual_thinking and not _core_model_id(model_id).startswith(CLAUDE_NO_FORCED_TOOL_MODEL_PREFIXES)
+
+def _parsed_checks_thinking_prefix(model: ClaudeModel, route: ClaudeRouteKind) -> bool:
+    if route == "bedrock_claude" and model.tier == "mythos" and model.version == (5, 1):
+        return False
+    return model.released_since((5, 1), opus=(5, 5), sonnet=(5, 5), haiku=(5, 5))
 
 
 def checks_thinking_prefix(model_id: str, route: ClaudeRouteKind) -> bool:
-    """Return whether the route rejects or drops this model's replayed thinking once the context before it changed."""
-    core_id = _core_model_id(model_id)
-    if route == "bedrock_claude" and core_id.startswith(CLAUDE_BEDROCK_UNCHECKED_THINKING_MODELS):
-        return False
-    return core_id.startswith(CLAUDE_PREFIX_CHECKED_THINKING_MODELS)
+    """Assume unknown Claude releases check replayed thinking against its original prefix."""
+    if (model := parse_claude_model(model_id)) is None:
+        return route != "anthropic" or has_claude_model_marker(model_id)
+    return _parsed_checks_thinking_prefix(model, route)
+
+
+def supports_thinking_binding(model_id: str, route: ClaudeRouteKind) -> bool:
+    """Return whether the route and versioned release support adaptive thinking binding."""
+    return (
+        route in _THINKING_BINDING_ROUTES
+        and (model := parse_claude_model(model_id)) is not None
+        and _parsed_checks_thinking_prefix(model, route)
+    )
 
 
 def stop_reason_of(raw: str | None) -> StopReason | None:
@@ -582,5 +561,6 @@ __all__ = [
     "supports_forced_tool_use",
     "supports_prefill",
     "supports_structured_outputs",
+    "supports_thinking_binding",
     "tool_call_from_block",
 ]

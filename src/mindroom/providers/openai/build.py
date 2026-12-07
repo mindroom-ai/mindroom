@@ -7,7 +7,6 @@ usable key, a starter placeholder included, fails at its first request with the 
 
 from __future__ import annotations
 
-import re
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from functools import partial
@@ -40,6 +39,7 @@ from mindroom.providers.credentials import model_api_key, own_api_key, uses_alte
 from mindroom.providers.errors import CliLoginError, missing_api_key_error, provider_failure
 from mindroom.providers.extra_kwargs import settings_from_extra_kwargs, settings_keys
 from mindroom.providers.identity import model_identity
+from mindroom.providers.model_families import parse_openai_gpt_version
 from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
 from mindroom.providers.names import provider_route
 from mindroom.providers.openai.adapter_common import SDKClients, uses_openai_local_tokenizer
@@ -62,6 +62,7 @@ from mindroom.providers.openai.settings import (
     CHAT_FIELDS,
     CODEX_FIELDS,
     GROQ_FIELDS,
+    OPENROUTER_DYNAMIC_ROUTING_KEYS,
     RESPONSES_FIELDS,
     ChatSettings,
     ResponsesSettings,
@@ -97,14 +98,11 @@ logger = get_logger(__name__)
 
 # Routes whose public endpoint and model ids support Responses native compaction.
 _NATIVE_COMPACTION_ENDPOINTS = frozenset({OPENAI_BASE_URL_DEFAULT, CODEX_BASE_URL})
-_NATIVE_COMPACTION_MODEL_PREFIXES = ("gpt-5.3-codex", "gpt-5.4", "gpt-6")
 _NATIVE_COMPACTION_AUTHORED_KEYS = frozenset({"context_management", "previous_response_id", "background", "store"})
 # Request fields that let OpenRouter answer with another model than the configured id names.
-_MODEL_REROUTING_KEYS = frozenset({"model", "models", "route", "preset"})
+_MODEL_REROUTING_KEYS = OPENROUTER_DYNAMIC_ROUTING_KEYS | {"model"}
 # Request fields that let OpenRouter answer with another model or upstream provider than the configured id names.
 _REROUTING_KEYS = (*_MODEL_REROUTING_KEYS, "provider")
-# Explicit prompt-cache breakpoints exist on the public API from GPT-5.6.
-_BREAKPOINT_MODEL = re.compile(r"gpt-(\d+)(?:\.(\d+))?(?:-|$)")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -490,6 +488,11 @@ def _build_chat(route_key: str, model_config: ModelConfig, runtime: ProviderRunt
         else base_url
     )
     identity = model_identity(model_config, endpoint=endpoint.rstrip("/") if endpoint else None)
+    sent_model_id = settings.sent_model_id(
+        identity.id,
+        openrouter=route_key == "openrouter" or identity.endpoint == OPENROUTER_BASE_URL_DEFAULT,
+        models=settings.models,
+    )
     structured_output = route.structured_output
     if route_key == "deepseek" and deepseek_request_thinks(settings):
         # DeepSeek rejects a forced tool call in thinking mode (https://api-docs.deepseek.com/api/create-chat-completion).
@@ -498,7 +501,7 @@ def _build_chat(route_key: str, model_config: ModelConfig, runtime: ProviderRunt
         structured_output=structured_output,
         omitted_media=route.omitted_media,
         url_media=frozenset({"image"}),
-        provider_default_sampling=_provider_default_sampling(identity.id),
+        provider_default_sampling=_provider_default_sampling(sent_model_id or identity.id),
         prompt_cache=configured_prompt_cache_policy(model_config),
     )
     adapter = ChatAdapter(
@@ -531,10 +534,8 @@ def _build_chat(route_key: str, model_config: ModelConfig, runtime: ProviderRunt
 
 
 def _supports_explicit_breakpoint(model_id: str, endpoint: str) -> bool:
-    version = _BREAKPOINT_MODEL.match(model_id)
-    if version is None or (int(version[1]), int(version[2] or 0)) < (5, 6):
-        return False
-    return endpoint == OPENAI_BASE_URL_DEFAULT
+    version = parse_openai_gpt_version(model_id)
+    return endpoint == OPENAI_BASE_URL_DEFAULT and version is not None and version >= (5, 6)
 
 
 def _native_compaction_supported(
@@ -550,12 +551,24 @@ def _native_compaction_supported(
     OpenRouter's endpoint serves the same models under ``openai/`` IDs unless a field the request sends lets it
     answer with another model; ``request_params.extra_body`` replaces ``extra_body`` there.
     """
-    return (
-        store is not True
-        and (model_id.removeprefix("openai/") if openrouter else model_id).startswith(_NATIVE_COMPACTION_MODEL_PREFIXES)
-        and (openrouter or endpoint in _NATIVE_COMPACTION_ENDPOINTS)
-        and not settings.has_body_overrides(_NATIVE_COMPACTION_AUTHORED_KEYS)
-        and not (openrouter and ("@preset/" in model_id or settings.has_body_overrides(_MODEL_REROUTING_KEYS)))
+    if (
+        store is True
+        or (not openrouter and endpoint not in _NATIVE_COMPACTION_ENDPOINTS)
+        or settings.has_body_overrides(_NATIVE_COMPACTION_AUTHORED_KEYS)
+        or (openrouter and settings.has_body_overrides(_MODEL_REROUTING_KEYS))
+    ):
+        return False
+    name = model_id.lower()
+    if openrouter:
+        name = name.removeprefix("openai/")
+    if not name.startswith("gpt-"):
+        return False
+    version = parse_openai_gpt_version(name)
+    return version is not None and (
+        version == (5, 4)
+        or version >= (6, 0)
+        or name == "gpt-5.3-codex"
+        or name.startswith(("gpt-5.3-codex-", "gpt-5.3-codex:", "gpt-5.3-codex@"))
     )
 
 
@@ -679,12 +692,20 @@ def _build_responses(
     # Both keyed providers use the OpenAI Responses wire; only the actual OpenRouter endpoint needs sticky replay.
     wire_route: Literal["openai", "codex"] = "codex" if route_key == "codex" else "openai"
     openrouter = wire_route == "openai" and endpoint == OPENROUTER_BASE_URL_DEFAULT
+    sent_model_id = settings.sent_model_id(model_id, openrouter=openrouter)
+    fixed_model_id = sent_model_id or ""
     if openrouter and store is None:
         # OpenRouter's Responses endpoint stores no response and rejects ``store: true``, which an unset one sends.
         store = False
     # Only OpenRouter binds encrypted replay state to the upstream that created it, so only this route resets it.
     reset_scope = f"{identity.provider}:{model_id}:{endpoint}" if openrouter else None
-    native_compaction = _native_compaction_supported(model_id, endpoint, store, settings, openrouter=openrouter)
+    native_compaction = _native_compaction_supported(
+        fixed_model_id,
+        endpoint,
+        store,
+        settings,
+        openrouter=openrouter,
+    )
     on_demand = (
         native_compaction
         and wire_route == "openai"
@@ -695,17 +716,17 @@ def _build_responses(
         structured_output="native",
         omitted_media=frozenset({"audio"}) if openrouter else frozenset({"audio", "video"}),
         url_media=frozenset({"file", "image"}),
-        native_tool_search=openai_native_tool_search_supported(wire_route, model_id, base_url=base_url),
+        native_tool_search=openai_native_tool_search_supported(wire_route, fixed_model_id, base_url=base_url),
         native_compaction=native_compaction,
         native_compaction_on_demand=on_demand,
-        provider_default_sampling=_provider_default_sampling(model_id),
+        provider_default_sampling=_provider_default_sampling(sent_model_id or model_id),
         replay_reset_scope=reset_scope,
         prompt_cache=configured_prompt_cache_policy(model_config),
     )
     wire = ResponsesWire(
         route=wire_route,
         store=store,
-        explicit_breakpoint=wire_route == "openai" and _supports_explicit_breakpoint(model_id, endpoint),
+        explicit_breakpoint=wire_route == "openai" and _supports_explicit_breakpoint(fixed_model_id, endpoint),
         default_instructions=settings.default_instructions or runtime.codex_default_instructions,
         reset_scope=reset_scope,
     )
@@ -752,7 +773,7 @@ def _responses_route(model_config: ModelConfig, runtime_paths: RuntimePaths) -> 
     """Return the Responses route that serves one OpenAI-family model, or None when Chat Completions serves it.
 
     ``provider: openai`` uses Responses when ``api: responses`` is set, or when ``api`` is unset and the
-    model and endpoint support native tool search. ``provider: openrouter`` always requires explicit opt-in.
+    configured model and endpoint support native tool search. ``provider: openrouter`` always requires explicit opt-in.
     """
     route_key = provider_route(model_config.provider)
     if route_key == "codex":
@@ -761,13 +782,13 @@ def _responses_route(model_config: ModelConfig, runtime_paths: RuntimePaths) -> 
         return "openrouter" if model_config.api == "responses" else None
     if route_key != "openai":
         return None
+    if model_config.api == "responses":
+        return "openai"
+    if model_config.api is not None:
+        return None
     extra_kwargs = model_config.extra_kwargs or {}
     base_url = _route_base_url("openai", extra_kwargs.get("client_params"), extra_kwargs.get("base_url"), runtime_paths)
-    if model_config.api == "responses" or (
-        model_config.api is None and openai_native_tool_search_supported("openai", model_config.id, base_url=base_url)
-    ):
-        return "openai"
-    return None
+    return "openai" if openai_native_tool_search_supported("openai", model_config.id, base_url=base_url) else None
 
 
 def accepted_extra_kwargs(model_config: ModelConfig, runtime_paths: RuntimePaths) -> frozenset[str]:

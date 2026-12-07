@@ -1540,6 +1540,10 @@ visibility = [
 path = "mindroom.providers.names"
 depends_on = []
 
+[[modules]]
+path = "mindroom.providers.model_families"
+depends_on = []
+
 # A configured model's identity, read from its config; every provider builder and pricing take it from here.
 [[modules]]
 path = "mindroom.providers.prompt_cache_policy"
@@ -5232,7 +5236,7 @@ depends_on = []
 
 [[modules]]
 path = "mindroom.providers.anthropic.settings"
-depends_on = ["mindroom.providers.extra_kwargs", "mindroom.providers.wire_options"]
+depends_on = ["mindroom.providers.extra_kwargs", "mindroom.providers.wire_options", "mindroom.providers.model_families"]
 
 [[modules]]
 path = "mindroom.providers.anthropic.repairs"
@@ -5271,7 +5275,7 @@ depends_on = [
     "mindroom.token_counting.counts",
     "mindroom.token_counting.requests",
     "mindroom.logging_config",
-    "mindroom.model_defaults",
+    "mindroom.providers.model_families",
 ]
 visibility = ["mindroom.providers.anthropic.messages", "mindroom.providers.claude_code"]
 
@@ -5287,6 +5291,7 @@ visibility = [
 [[modules]]
 path = "mindroom.providers.anthropic.prompt_cache"
 depends_on = [
+    "mindroom.providers.model_families",
     "mindroom.providers.anthropic.repairs",
     "mindroom.providers.anthropic.stored_turns",
     "mindroom.providers.cache_ladder",
@@ -5299,6 +5304,7 @@ visibility = ["mindroom.providers.anthropic.messages"]
 path = "mindroom.providers.anthropic.native_compaction"
 depends_on = [
     "mindroom.native_compaction",
+    "mindroom.providers.model_families",
     "mindroom.providers.anthropic.legacy_stored_turns",
     "mindroom.providers.claude_wire_blocks",
     "mindroom.model_defaults",
@@ -5308,6 +5314,7 @@ visibility = ["mindroom.providers.anthropic.messages"]
 [[modules]]
 path = "mindroom.providers.anthropic.messages"
 depends_on = [
+    "mindroom.providers.model_families",
     "mindroom.providers.prompt_cache_policy",
     "mindroom.constants",
     "mindroom.credentials.environment",
@@ -10858,6 +10865,7 @@ depends_on = ["mindroom.logging_config", "mindroom.redaction"]
 [[modules]]
 path = "mindroom.providers.openai"
 depends_on = [
+    "mindroom.providers.model_families",
     "mindroom.providers.login_notices",
     "mindroom.providers.pipeline",
     "mindroom.runtime_shutdown",
@@ -13462,7 +13470,7 @@ depends_on = [
     "mindroom.providers.tool_policy",
     "mindroom.token_counting.families",
     "mindroom.token_counting.requests",
-    "mindroom.model_defaults",
+    "mindroom.providers.model_families",
     "mindroom.providers.wire_options",
 ]
 
@@ -20007,7 +20015,7 @@ depends_on = ["mindroom.session_ids"]
 
 [[modules]]
 path = "mindroom.model_defaults"
-depends_on = []
+depends_on = ["mindroom.providers.model_families"]
 
 [[modules]]
 path = "mindroom.oauth.registry"

@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal
 
+from mindroom.providers.model_families import parse_claude_model, parse_openai_gpt_version
+
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
@@ -15,10 +17,6 @@ __all__ = (
     "AZURE_OPENAI_API_VERSION_DEFAULT",
     "CARTESIA_TTS",
     "CEREBRAS_HOST_DEFAULT",
-    "CLAUDE_BEDROCK_UNCHECKED_THINKING_MODELS",
-    "CLAUDE_NATIVE_COMPACTION_MODEL_PREFIXES",
-    "CLAUDE_NO_FORCED_TOOL_MODEL_PREFIXES",
-    "CLAUDE_PREFIX_CHECKED_THINKING_MODELS",
     "CODEX_GPT_ALIAS",
     "CODEX_GPT_ENDPOINT",
     "CONFIG_INIT_ADDITIONAL_MODELS",
@@ -29,7 +27,6 @@ __all__ = (
     "ELEVENLABS_TTS",
     "FAL_VIDEO",
     "GOOGLE_IMAGE",
-    "GOOGLE_PROVIDER_DEFAULT_SAMPLING_MODEL_SUFFIXES",
     "GOOGLE_VEO",
     "GROQ_HOST_DEFAULT",
     "GROQ_TRANSCRIPTION",
@@ -49,16 +46,12 @@ __all__ = (
     "OPENAI_EMBEDDING_DIMENSIONS",
     "OPENAI_EMBEDDING_SMALL",
     "OPENAI_IMAGE",
-    "OPENAI_IMAGE_ORIGINAL_NO_PATCH_BUDGET_PREFIXES",
-    "OPENAI_IMAGE_PATCH_MODEL_PREFIXES",
-    "OPENAI_TOOL_SEARCH_MIN_GPT_VERSION",
     "OPENAI_TRANSCRIPTION",
     "OPENAI_TTS",
     "OPENROUTER_BASE_URL_DEFAULT",
     "OPENROUTER_SYSTEM_UPDATE_MODELS",
     "REPLICATE_VIDEO",
     "SENTENCE_TRANSFORMERS_DEFAULT",
-    "TOOL_SEARCH_UNSUPPORTED_MODEL_ID_PREFIXES",
     "ZAI_BASE_URL_DEFAULT",
     "ModelPreset",
     "claude_rejects_sampling_controls",
@@ -98,45 +91,6 @@ _ANTHROPIC_SONNET = "claude-sonnet-5-5"
 _ANTHROPIC_HAIKU = "claude-haiku-5-5"
 # The context window Claude Code gives a model id without its ``[1m]`` suffix.
 _CLAUDE_CODE_CONTEXT_WINDOW = 200_000
-# Prefixes also cover newer point releases (claude-sonnet-5 matches claude-sonnet-5-5).
-CLAUDE_NATIVE_COMPACTION_MODEL_PREFIXES = (
-    "claude-sonnet-4-6",
-    "claude-sonnet-5",
-    "claude-opus-4-6",
-    "claude-opus-4-7",
-    "claude-opus-4-8",
-    "claude-opus-5",
-    "claude-haiku-5",
-    "claude-fable-5",
-    "claude-mythos-5",
-    "claude-mythos-preview",
-)
-# Claude models that reject forced tool use on every request
-# (https://platform.claude.com/docs/en/build-with-claude/thinking#limits-and-feature-compatibility).
-# Literal ids, because a model keeps the rule after the preferred defaults move on from it.
-CLAUDE_NO_FORCED_TOOL_MODEL_PREFIXES = (
-    "claude-fable-5-1",
-    "claude-fable-5-2",
-    "claude-mythos-5-1",
-    "claude-mythos-5-2",
-    "claude-opus-5-5",
-    "claude-sonnet-5-5",
-)
-# Claude models that predate tool_search_tool_regex_20251119 (Opus 4.1 and
-# earlier — a closed set, so new releases take the native tool-search path
-# without a list update). Prefixes cover the aliases plus the dated
-# `-YYYYMMDD` and Vertex `@YYYYMMDD` snapshot spellings.
-TOOL_SEARCH_UNSUPPORTED_MODEL_ID_PREFIXES = (
-    "claude-2",
-    "claude-3",
-    "claude-opus-4-0",
-    "claude-opus-4-1",
-    "claude-opus-4-20250514",
-    "claude-opus-4@",
-    "claude-sonnet-4-0",
-    "claude-sonnet-4-20250514",
-    "claude-sonnet-4@",
-)
 # Claude in Amazon Bedrock (the bedrock-mantle endpoint `bedrock_claude` calls) does not serve Fable 5.2, which
 # Bedrock offers on its bedrock-runtime endpoint only, so this route keeps Fable 5.1.
 _AWS_BEDROCK_CLAUDE_FABLE = "anthropic.claude-fable-5-1"
@@ -154,87 +108,29 @@ _OPENAI_GPT_SOL = "gpt-6.2-sol"
 _OPENAI_GPT_LUNA = "gpt-6-luna"
 # The Decisions API serves only this model, so it does not follow the Luna default.
 OPENAI_DECISIONS_MODEL = "gpt-6-luna"
-# OpenAI model families whose models mostly reject sampling values other than their defaults, as gpt-5-mini, gpt-5.5,
-# and gpt-6-luna reject temperature 0.1; ``openai_rejects_sampling_controls`` matches their ids, and each caller
-# decides which parameters it drops.
-_OPENAI_PROVIDER_DEFAULT_SAMPLING_MODEL_PREFIXES = ("gpt-5", "gpt-6")
-# Original detail preserves patch coverage on these models; the provider's
-# separate rejection limit and maximum pixel dimension still apply.
-OPENAI_IMAGE_ORIGINAL_NO_PATCH_BUDGET_PREFIXES = ("gpt-6", "gpt-5.6")
-OPENAI_IMAGE_PATCH_MODEL_PREFIXES = (*OPENAI_IMAGE_ORIGINAL_NO_PATCH_BUDGET_PREFIXES, "gpt-5.5", "gpt-5.4")
-# OpenAI's Responses-API tool_search tool requires gpt-5.4 or newer; gating
-# parses the gpt-N.M version from the model id so new releases take the
-# native tool-search path without a list update.
-OPENAI_TOOL_SEARCH_MIN_GPT_VERSION = (5, 4)
 OPENAI_AVATAR_PROMPT = _OPENAI_GPT
 _AZURE_OPENAI_DEFAULT_DEPLOYMENT = "your-azure-openai-deployment"
 
 _GOOGLE_GEMINI_HYDROGEN = "gemini-4-hydrogen"
 GOOGLE_IMAGE = "gemini-nano-banana-2.1"
 GOOGLE_VEO = "veo-3.1-generate-001"
-# Direct Gemini API models whose requests keep the provider's sampling defaults. Literal ids, like the Claude lists
-# below, because a model keeps its sampling rule after the preferred defaults move on from it.
-GOOGLE_PROVIDER_DEFAULT_SAMPLING_MODEL_SUFFIXES = (
-    "gemini-4-carbon",
-    "gemini-4-neon",
-    "gemini-4-argon",
-    "gemini-4-hydrogen",
-    "gemini-3.8-flash",
-    "gemini-3.6-flash",
-    "gemini-3.5-flash-lite",
-)
-# The Claude models that reject non-default temperature, top_p, and top_k on every request, Claude 4.7 and later plus
-# Mythos Preview (https://platform.claude.com/docs/en/build-with-claude/thinking#sampling-parameters), by the start of
-# their hyphenated and dotted ids; newer generations join them. Literal ids, because a model keeps the rule after the
-# preferred defaults move on from it.
-_CLAUDE_PROVIDER_DEFAULT_SAMPLING_MODELS = (
-    "claude-fable-5",
-    "claude-mythos-5",
-    "claude-mythos-preview",
-    "claude-opus-5",
-    "claude-opus-4-8",
-    "claude-opus-4.8",
-    "claude-opus-4-7",
-    "claude-opus-4.7",
-    "claude-sonnet-5",
-    "claude-haiku-5-5",
-    "claude-haiku-5.5",
-)
-
-# The Claude models whose API checks each replayed thinking block against the system prompt, tools, and messages sent
-# before it (https://platform.claude.com/docs/en/build-with-claude/preserved-thinking); newer generations join them.
-# Literal ids, because a model keeps the check after the preferred defaults move on from it.
-CLAUDE_PREFIX_CHECKED_THINKING_MODELS = (
-    "claude-fable-5-1",
-    "claude-fable-5-2",
-    "claude-mythos-5-1",
-    "claude-mythos-5-2",
-    "claude-opus-5-5",
-    "claude-sonnet-5-5",
-    "claude-haiku-5-5",
-)
-# The checked models whose replayed thinking Bedrock does not check
-# (https://platform.claude.com/docs/en/build-with-claude/preserved-thinking#feature-availability), so their earlier
-# turns keep their thinking there.
-CLAUDE_BEDROCK_UNCHECKED_THINKING_MODELS = ("claude-mythos-5-1",)
 
 
 def claude_rejects_sampling_controls(model_id: str) -> bool:
-    """Return whether a Claude model id rejects non-default ``temperature``, ``top_p``, and ``top_k``.
-
-    Every spelling of a listed model's id contains its name: direct, dated, Vertex ``@`` snapshot, Bedrock region and
-    version, and gateway path or prefix.
-    """
-    folded = model_id.casefold()
-    return any(name in folded for name in _CLAUDE_PROVIDER_DEFAULT_SAMPLING_MODELS)
+    """Return whether this Claude release rejects non-default sampling on OpenAI-compatible routes."""
+    # Use the named model as a sampling fallback even if a preset can reroute the request.
+    model_id = model_id.lower().split("@preset/", 1)[0]
+    if (model := parse_claude_model(model_id)) is None:
+        return False
+    return model.is_mythos_preview or model.released_since((5, 0), opus=(4, 7), haiku=(5, 5))
 
 
 def openai_rejects_sampling_controls(model_id: str) -> bool:
-    """Return whether an OpenAI model id names a GPT-5 or GPT-6 model, which mostly reject non-default sampling values.
-
-    The id may carry a gateway prefix such as OpenRouter's ``openai/``, in any letter case.
-    """
-    return model_id.casefold().rsplit("/", 1)[-1].startswith(_OPENAI_PROVIDER_DEFAULT_SAMPLING_MODEL_PREFIXES)
+    """Return whether the GPT release mostly rejects non-default sampling values."""
+    model_id = model_id.lower().split("@preset/", 1)[0]
+    # Sampling also recognizes deployment IDs behind other gateways, e.g. azure/gpt-5_mini.
+    version = parse_openai_gpt_version(model_id.rsplit("/", 1)[-1].replace("_", "-"))
+    return version is not None and version >= (5, 0)
 
 
 _OPENROUTER_CLAUDE_FABLE = "anthropic/claude-fable-5.2"

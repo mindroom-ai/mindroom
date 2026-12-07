@@ -28,6 +28,7 @@ __all__ = [
     "CODEX_FIELDS",
     "CODEX_REJECTED_FIELDS",
     "GROQ_FIELDS",
+    "OPENROUTER_DYNAMIC_ROUTING_KEYS",
     "RESPONSES_FIELDS",
     "ChatSettings",
     "CodexAuthScope",
@@ -35,6 +36,8 @@ __all__ = [
 ]
 
 type CodexAuthScope = Literal["shared", "user"]
+
+OPENROUTER_DYNAMIC_ROUTING_KEYS = frozenset({"models", "route", "preset"})
 
 _CLIENT_FIELDS = frozenset(
     {
@@ -83,14 +86,32 @@ class _WireSettings:
             "prompt_cache_options": self.prompt_cache_options,
         }
 
+    def _body_request_params(self) -> Mapping[str, Any]:
+        return self.request_params if isinstance(self.request_params, Mapping) else {}
+
     def effective_extra_body(self) -> Mapping[str, Any]:
         """Return the one extra body the SDK merges, even if the raw option clears the configured one."""
-        body = (self.request_params or {}).get("extra_body", self.extra_body)
+        body = self._body_request_params().get("extra_body", self.extra_body)
         return body if isinstance(body, Mapping) else {}
 
     def effective_body_field(self, name: str, authored: Any = None) -> Any:  # noqa: ANN401 - raw request body values
         """Return a body field after raw request parameters and the SDK's extra body override it."""
-        return self.effective_extra_body().get(name, (self.request_params or {}).get(name, authored))
+        return self.effective_extra_body().get(name, self._body_request_params().get(name, authored))
+
+    def sent_model_id(
+        self,
+        configured: str,
+        *,
+        openrouter: bool = False,
+        models: Sequence[str] | None = None,
+    ) -> str | None:
+        """Return the effective body model, or None when OpenRouter can choose another."""
+        if openrouter and (models or self.has_body_overrides(OPENROUTER_DYNAMIC_ROUTING_KEYS)):
+            return None
+        sent = self.effective_body_field("model", configured)
+        if not isinstance(sent, str) or (openrouter and "@preset/" in sent.lower()):
+            return None
+        return sent
 
     def effective_prompt_cache_options(self) -> Mapping[str, Any] | None:
         """Resolve SDK cache defaults without counting diagnostic comparisons as routing."""
@@ -103,7 +124,7 @@ class _WireSettings:
 
     def has_body_overrides(self, names: Collection[str]) -> bool:
         """Return whether any of these body fields is overridden, including a null override."""
-        body, params = self.effective_extra_body(), self.request_params or {}
+        body, params = self.effective_extra_body(), self._body_request_params()
         return any(name in body or name in params for name in names)
 
     def client_default_headers(self) -> Mapping[str, Any] | None:
