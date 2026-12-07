@@ -4210,6 +4210,7 @@ class TestGenerateSummary:
             for model_id in (
                 "gpt-6-astra",
                 "gpt-6.1-sol",
+                "gpt-6.2_sol",
                 "gpt-6-luna",
                 "gpt-5-mini",
                 "gpt-5-nano",
@@ -4228,6 +4229,7 @@ class TestGenerateSummary:
                     "openai/gpt-5-mini",
                     "openai/gpt-5.5",
                     "anthropic/claude-fable-5.1",
+                    "anthropic/claude-fable-5.2@preset/review",
                     "anthropic/claude-fable-5",
                     "anthropic/claude-opus-5.5",
                     "anthropic/claude-sonnet-5.5",

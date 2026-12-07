@@ -1554,7 +1554,7 @@ async def greeting(ctx: Annotated[PluginContext, Depends(plugin_context)]) -> di
 
 Each call returns the context of the config MindRoom serves at that moment, so a long-lived websocket calls `plugin_context(websocket)` again to see a later config reload; a reload that changes `plugins:`, such as this plugin's `settings`, closes the websocket instead, and the reconnected client reads the new settings.
 
-A tool calls `current_plugin_context(plugin_name)` from `mindroom.plugin_api` with its plugin's manifest `name`, during a tool call in a Matrix conversation or in an OpenAI-compatible API request whose API key is [mapped to a user](https://docs.mindroom.chat/openai-api/#requester-identities-and-delegation).
+A tool calls `current_plugin_context(plugin_name)` from `mindroom.plugin_api` with its plugin's manifest `name`, during a Matrix conversation, a headless turn, or an OpenAI-compatible API request whose API key is [mapped to a user](https://docs.mindroom.chat/openai-api/#requester-identities-and-delegation).
 Anywhere else, such as in the MCP gateway or a worker, it raises `RuntimeError`, so a tool that uses it sets [`requires_primary_runtime=True`](#decorator-fields).
 A plugin that uses its context states `"mindroom_plugin_api": "1.4"` in its manifest, so an older MindRoom skips it with a clear reason.
 
@@ -2298,6 +2298,27 @@ An agent whose code execution tools run in the primary process instead of a work
 
 Plugins can ship typed event hooks for message enrichment, response transformation, lifecycle observation, tool-call gating, reactions, schedules, and custom events.
 See [Hooks](https://docs.mindroom.chat/hooks/) for the `@hook` decorator, events, execution modes, timeouts and errors, the hook context and Matrix helpers, and testing.
+
+## Chat commands
+
+Use `@command` from `mindroom.plugin_api` in the plugin's tools or hooks module, and declare `"mindroom_plugin_api": "1.57"` in its manifest.
+
+```python
+from mindroom.plugin_api import CommandContext, command
+
+
+@command("greet", description="Send a greeting", syntax="/greet [name]", aliases=("hello",))
+async def greet(ctx: CommandContext) -> str:
+    return f"Hello, {ctx.args_text or 'there'}!"
+```
+
+Room users can run `/greet` or `!greet` and find it under `/help` or `/help greet`.
+Names and aliases are case-insensitive and cannot shadow another command or built-in, even if they differ only by hyphens or underscores.
+Return text to reply in the same conversation, or `None` to finish without sending a reply.
+Use `ctx.plugin_context` for this plugin's settings and state directory.
+Set `admin_only=True` to require a platform administrator and `allow_entity_for_human=True` to let an agent run the command on a person's behalf.
+A contact counterparty cannot invoke a plugin command as the room's local owner, and a turn carrying capability denials cannot invoke one at all.
+Set `side_effects=True` for a command that changes state so recovery does not repeat an interrupted invocation.
 
 ## Automations
 

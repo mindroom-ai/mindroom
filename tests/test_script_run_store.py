@@ -362,13 +362,14 @@ def test_run_store_migrates_existing_table_without_workflow_run_id(runtime_paths
     assert (reopened.workflow_run_id, reopened.entry) == ("wf-" + "a" * 32, "workflow")
 
 
-def test_run_store_migrates_existing_call_table_without_effect_columns(runtime_paths: RuntimePaths) -> None:
-    """A database from before workflows gains both call columns; an old claim reads as never proven to have run."""
+def test_run_store_migrates_existing_run_and_call_columns_on_open(runtime_paths: RuntimePaths) -> None:
+    """The primary opens both legacy tables together; an old claim reads as never proven to have run."""
     store = ScriptRunStore(runtime_paths)
     store.create_run(_new_run())
     _claim(store)
-    connection = sqlite3.connect(runtime_paths.control_state_root / "script_runs" / "script_runs.sqlite3")
+    connection = sqlite3.connect(store.database_path)
     try:
+        connection.execute("ALTER TABLE script_runs DROP COLUMN workflow_run_id")
         connection.execute("ALTER TABLE script_calls DROP COLUMN effect_started_at")
         connection.execute("ALTER TABLE script_calls DROP COLUMN metadata_json")
         connection.commit()
@@ -376,6 +377,7 @@ def test_run_store_migrates_existing_call_table_without_effect_columns(runtime_p
         connection.close()
 
     store = ScriptRunStore(runtime_paths)
+    assert store.get_run("run-1").workflow_run_id is None
     old = store.get_call("run-1", "call-1")
     store.mark_call_effect_started("run-1", "call-1")
     store.publish_call_result(

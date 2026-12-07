@@ -21,7 +21,7 @@ import httpx
 import nio
 import pytest
 
-from mindroom import logging_config
+from mindroom import ai, logging_config
 from mindroom.agent_cli.session import (
     ScopedAgentCliEndpoint,
     TurnToolRegistry,
@@ -32,6 +32,8 @@ from mindroom.agent_cli.session import (
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
+from mindroom.delegation.lifecycle import prepare_child_turn
+from mindroom.delegation.state import child_execution_identity
 from mindroom.delegation.targets import minimal_mode_refusal
 from mindroom.headless import HeadlessConfigError, HeadlessSession, run_turn, validate_config
 from mindroom.hooks.decorators import hook
@@ -41,13 +43,18 @@ from mindroom.mcp.manager import MCPServerManager
 from mindroom.mcp.toolkit import require_mcp_server_manager
 from mindroom.providers import model_http_client
 from mindroom.response_turn import detached_turn_context
-from mindroom.tool_system.agent_tool_calls import HeadlessToolAuthority
 from mindroom.tool_system.context_scope import detached_requester_context
 from mindroom.tool_system.output_files import current_tool_workdir
-from mindroom.tool_system.runtime_context import DetachedRequesterContext, current_execution_identity
+from mindroom.tool_system.runtime_context import (
+    DetachedRequesterContext,
+    DetachedToolRuntime,
+    current_execution_identity,
+    detached_tool_scope,
+)
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, durable_conversation_scope
 from tests.conftest import install_model_providers
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
+from tests.listener_helpers import record_listener_sockets
 from tests.minimal_agent_fixtures import ScriptedProvider, offered_tools
 from tests.test_headless import _header_config, _model_server, _run_headers, _sent, _sent_run
 
@@ -56,6 +63,8 @@ if TYPE_CHECKING:
 
     from mindroom.hooks.context import ToolBeforeCallContext
     from mindroom.llm.provider import ModelRequest
+    from mindroom.response_turn import ResponseTurnContext
+    from mindroom.tool_system.tool_function import ToolFunction
 
 
 @pytest.fixture(autouse=True)
@@ -592,6 +601,7 @@ async def test_minimal_bash_calls_file_and_mcp_tools(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Use only Bash on the model wire, with local file and MCP calls over the scoped CLI."""
+    created = record_listener_sockets(monkeypatch)
     monkeypatch.setattr(nio.AsyncClient, "__init__", _forbidden)
     workdir = tmp_path / "work"
     workdir.mkdir()
@@ -627,9 +637,10 @@ async def test_minimal_bash_calls_file_and_mcp_tools(
     assert b"stdio:hello" in last.content
     assert (workdir / "note.txt").read_text() == "written by CLI"
     _assert_process_gone(pidfile)
-    async with httpx.AsyncClient(trust_env=False, timeout=3) as client:
-        with pytest.raises(httpx.ConnectError):
-            await client.get((workdir / "listener.txt").read_text().strip())
+    [(sock, port)] = created
+    assert f"http://127.0.0.1:{port}" == (workdir / "listener.txt").read_text().strip()
+    assert sock.fileno() == -1
+    assert not any(task.get_name() == "headless_agent_cli" for task in asyncio.all_tasks())
 
 
 @pytest.mark.asyncio
@@ -690,6 +701,52 @@ async def test_headless_delegates_to_minimal_child(
     assert (workdir / "child.txt").read_text() == "from child"
 
 
+@pytest.mark.asyncio
+async def test_detached_child_forwards_explicit_turn_metadata(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The delegated response gets the caller's explicit metadata but still runs as the authorized child."""
+    config = validate_config(_header_config("chat"), agent="coder", storage=tmp_path)
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path)
+    requester = "@alice:localhost"
+    owner = ToolExecutionIdentity("headless", "coder", requester, None, None, None, "session")
+    authority = DetachedRequesterContext(requester, config, paths, AgentReplyMembershipIndex(), lambda: config, None)
+    child = prepare_child_turn(
+        "coder",
+        "helper",
+        "Do the work",
+        owner=owner,
+        config=config,
+        runtime_paths=paths,
+        depth=0,
+        budget_monitor=None,
+        model=None,
+        agent_mode="standard",
+        previous=None,
+        persona=None,
+    )
+
+    def allowed(function: ToolFunction) -> bool:
+        return function.name != "run_shell_command"
+
+    async def respond(turn: ResponseTurnContext, *_args: object, **_kwargs: object) -> ai.TurnResult:
+        assert turn.correlation_id == "detached-child-correlation"
+        assert turn.tool_function_filter is allowed
+        assert current_execution_identity() == child_execution_identity(child)
+        return ai.TurnResult("child answer")
+
+    monkeypatch.setattr(ai, "ai_response", respond)
+    with detached_requester_context(authority), detached_tool_scope(owner):
+        result = await ai.run_delegated_child_response(
+            child,
+            prompt=child.task,
+            config=config,
+            runtime_paths=paths,
+            refresh_scheduler=None,
+            correlation_id="detached-child-correlation",
+            tool_function_filter=allowed,
+        )
+    assert result == "child answer"
+
+
 @pytest.mark.parametrize(
     ("tools", "approval", "problem"),
     [
@@ -733,10 +790,10 @@ def test_scoped_listener_does_not_enable_other_detached_channels(tmp_path: Path)
     ):
         assert minimal_mode_refusal("minimal", execution_identity=identity, runtime_context=None) is not None
         with pytest.raises(ValueError, match="headless requester"):
-            cli_turn_owner(None, turn, detached=HeadlessToolAuthority(detached, identity))
+            cli_turn_owner(None, turn, detached=DetachedToolRuntime(detached, identity))
 
         headless = replace(identity, channel="headless")
-        authority = HeadlessToolAuthority(detached, headless)
+        authority = DetachedToolRuntime(detached, headless)
         with pytest.raises(ValueError, match="headless requester"):
             cli_turn_owner(
                 None,
@@ -755,6 +812,7 @@ async def test_concurrent_minimal_turns_share_storage_but_not_grants(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Concurrent Bash calls use isolated listeners, only live grants, and the same atomic launcher."""
+    created = record_listener_sockets(monkeypatch)
     ready = {name: asyncio.Event() for name in ("a", "b")}
     finish = asyncio.Event()
     registries: dict[str, TurnToolRegistry] = {}
@@ -804,6 +862,7 @@ async def test_concurrent_minimal_turns_share_storage_but_not_grants(
         url_a, token_a = (tmp_path / "a" / "grant.txt").read_text().splitlines()
         url_b, token_b = (tmp_path / "b" / "grant.txt").read_text().splitlines()
         assert url_a != url_b
+        sockets = {f"http://127.0.0.1:{port}": sock for sock, port in created}
         async with httpx.AsyncClient(trust_env=False, timeout=3) as client:
 
             async def status(url: str, token: str) -> int:
@@ -820,12 +879,14 @@ async def test_concurrent_minimal_turns_share_storage_but_not_grants(
             turns["a"].cancel()
             with pytest.raises(asyncio.CancelledError):
                 await turns["a"]
-            with pytest.raises(httpx.ConnectError):
-                await client.get(url_a)
+            assert sockets[url_a].fileno() == -1
+            assert sockets[url_b].fileno() != -1
             assert await status(url_b, token_b) == 409
             registries["b"].close()
             assert await status(url_b, token_b) == 401
         finish.set()
 
     assert turns["b"].result().completed
+    assert sockets[url_b].fileno() == -1
+    assert not any(task.get_name() == "headless_agent_cli" for task in asyncio.all_tasks())
     assert [(tmp_path / name / "result.txt").read_text() for name in ready] == ["ok", "ok"]

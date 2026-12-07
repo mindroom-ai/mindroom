@@ -123,6 +123,7 @@ __all__ = [
     "resolve_source",
     "run_info",
     "saved_source",
+    "set_status",
     "settle_from_handle",
     "start_gated",
     "submit_node",
@@ -755,15 +756,7 @@ async def _save_immediate(
         return await _save_wait(engine, run, epoch, node)
     if kind in ("send", "inbox", "state"):
         try:
-            done, value = await asyncio.to_thread(
-                script_op,
-                engine.store,
-                run.run_id,
-                node.key,
-                node.generation,
-                kind,
-                request.args,
-            )
+            done, value = await asyncio.to_thread(script_op, engine.store, node)
         except WorkflowRunStoreError as exc:
             node = replace(node, state=WorkflowNodeState.FAILED, error={"kind": "failed", "message": str(exc)})
         else:
@@ -1296,6 +1289,13 @@ async def append_log(engine: WorkflowEngine, attempt: ScriptRunRecord, text: str
     """Add one progress line to the attempt's run."""
     run = await _current_run(engine, attempt)
     await asyncio.to_thread(engine.store.append_log, run.run_id, run.epoch, text)
+
+
+async def set_status(engine: WorkflowEngine, attempt: ScriptRunRecord, text: str | None) -> None:
+    """Set or clear live progress, preserving line boundaries for display redaction."""
+    run = await _current_run(engine, attempt)
+    normalized = None if text is None else text.strip() or None
+    await asyncio.to_thread(engine.store.set_status, run.run_id, run.epoch, normalized)
 
 
 async def _observe_exit(engine: WorkflowEngine, run_id: str, script_run_id: str) -> None:

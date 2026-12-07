@@ -1,8 +1,8 @@
 from mindroom.workflow import spawn
 
 def main(args):
-    pro = spawn("pro", system="Argue for the proposal. Concede what is right.")
-    con = spawn("con", system="Argue against the proposal. Concede what is right.")
+    pro = spawn("pro", system_prompt="Argue for the proposal. Concede what is right.")
+    con = spawn("con", system_prompt="Argue against the proposal. Concede what is right.")
     turns = [args["proposal"]]
     for _ in range(3):
         turns.append(pro.ask("Respond to this:\n" + turns[-1]))

@@ -44,6 +44,7 @@ if TYPE_CHECKING:
     from mindroom.agent_loop.build import AgentBuild
     from mindroom.agent_modes import AgentMode
     from mindroom.tool_system.tool_function import ToolFunction
+    from mindroom.tool_system.worker_routing import ExecutionChannel
 
 _LISTEN = {"tools": ["memory"], "listen": {"rooms": ["!lobby:localhost"], "tools": ["memory"]}}
 
@@ -80,7 +81,6 @@ def _build(
     native_tool_search: bool = False,
     execution_identity: ToolExecutionIdentity | None = None,
     knowledge: AgentKnowledge | None = None,
-    outside_matrix: bool = False,
     supports_native_tool_approval: bool = True,
     tool_function_filter: Callable[[ToolFunction], bool] | None = None,
     agent_mode: AgentMode = "standard",
@@ -109,7 +109,6 @@ def _build(
         knowledge=knowledge,
         model=turn_model(config, rp, "assistant"),
         plugins=config_plugins(config, rp),
-        outside_matrix=outside_matrix,
         supports_native_tool_approval=supports_native_tool_approval,
         tool_function_filter=tool_function_filter,
         agent_mode=agent_mode,
@@ -213,7 +212,7 @@ def test_matrix_automation_facts_suppressed_by_explicit_identity_override(
 def test_matrix_automation_facts_absent_outside_matrix_and_for_personas(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    channel: str | None,
+    channel: ExecutionChannel | None,
     prompts: dict[str, str] | None,
     persona: SubagentPersona | None,
 ) -> None:
@@ -226,7 +225,6 @@ def test_matrix_automation_facts_absent_outside_matrix_and_for_personas(
         monkeypatch,
         agent_cfg={"participation": {}, **_LISTEN},
         prompts=prompts,
-        outside_matrix=channel is not None,
         execution_identity=identity,
         persona=persona,
     )
@@ -473,23 +471,22 @@ def test_secret_tool_prompt_gating(
 
 
 @pytest.mark.parametrize(
-    ("outside_matrix", "room_id", "expected"),
-    [(True, "!lobby:localhost", False), (False, None, False), (False, "!lobby:localhost", True)],
+    ("channel", "room_id", "expected"),
+    [("openai_compat", "!lobby:localhost", False), ("matrix", None, False), ("matrix", "!lobby:localhost", True)],
 )
 def test_secret_tool_prompt_requires_matrix_room(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    outside_matrix: bool,
+    channel: ExecutionChannel,
     room_id: str | None,
     expected: bool,
 ) -> None:
     """Do not advertise masked cards when the turn cannot post one to its Matrix room."""
-    identity = ToolExecutionIdentity("matrix", "assistant", "@alice:localhost", room_id, None, None, "sess-1")
+    identity = ToolExecutionIdentity(channel, "assistant", "@alice:localhost", room_id, None, None, "sess-1")
     build, _ = _build(
         tmp_path,
         monkeypatch,
         agent_cfg={"tools": ["shell", *_SECRET_TOOLKITS]},
-        outside_matrix=outside_matrix,
         execution_identity=identity,
     )
     assert _secret_tool_hints(build) == ([PROMPT_DEFAULTS["SECRET_TOOLS_PROMPT"]] if expected else [])

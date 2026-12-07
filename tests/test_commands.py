@@ -216,9 +216,8 @@ def test_removed_skill_command_is_unknown() -> None:
 
 
 def test_all_commands_have_documentation() -> None:
-    """Test that all CommandType values have documentation."""
-    # Check that all commands have documentation (except UNKNOWN which is special)
-    commands_needing_docs = set(CommandType) - {CommandType.UNKNOWN}
+    """Every built-in command type has documentation; plugin commands declare their own."""
+    commands_needing_docs = set(CommandType) - {CommandType.UNKNOWN, CommandType.PLUGIN}
     missing_docs = commands_needing_docs - set(_COMMAND_DOCS.keys())
     assert not missing_docs, f"Missing documentation for commands: {missing_docs}"
 

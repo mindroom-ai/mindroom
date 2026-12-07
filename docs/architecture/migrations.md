@@ -19,12 +19,19 @@ Paths below are relative to `src/mindroom/` unless they start with `scripts/` or
 MindRoom migrates storage automatically at startup, without a CLI step or a dashboard action.
 New migrations converge local formats before their runtime owners start, even when those features are disabled.
 Startup eagerly converges `tracking/memory_auto_flush.json`, `knowledge_graph/ingestion/*.json`, `tracking/*_responded.json`, `external_triggers/replay.json`, `mcp_gateway/oauth.sqlite3`, `sync_continuity/*.json`, and legacy Spotify OAuth credentials.
+When multiple configured agents share a workspace, startup leaves history-dependent legacy cursors untouched and logs them as unresolved rather than guessing which agent's conversation database they track.
+Startup can still remove stale cursor metadata that does not depend on conversation history.
 Corrupt or unresolvable state is not replaced with a guess.
+Startup also adopts verified local attachments, Slack watches, Git checkouts and Docker worker records without starting their feature services.
+The script runtime opens and migrates both script store tables during construction, before it can accept calls.
+Chroma conversion is scheduled from existing publications for configured shared bases, verified private bases and file-memory overlays; publication must succeed before legacy vectors are removed. Older private indexes in worker-writable storage are detected without reading their contents and rebuilt from source into primary-owned storage.
 
-1. Ship a **Convergence Bridge** release that eagerly converts the target formats.
-2. After active deployments have booted that release, declare its tag as the supported upgrade floor. Replace the retired conversions with non-destructive `PermanentStartupError` refusals naming the bridge release, and delete the retired `legacy_*.py` modules.
+`src/mindroom/storage_format.py` owns the storage-root compatibility gate. `CURRENT_STORAGE_FORMAT_VERSION` is the stamp written to each primary or dedicated session volume, `MIN_SUPPORTED_STORAGE_FORMAT_VERSION` is the oldest format startup opens, and `BRIDGE_RELEASES` maps older formats to the release and format at the next hop. These are distinct from per-database schema versions and migration receipts.
 
-The bridge hop also applies when restoring a backup older than the floor. This release does not raise the floor.
+1. The **Convergence Bridge** ships with `CURRENT=1`, `MIN=0`, and no bridge hops. Fresh and existing volumes get v1 only after the pre-config and configured migrations and event journal import finish without blockers. Background Chroma knowledge conversion does not gate the stamp.
+2. After active deployments have converged, a later change raises `MIN` to 1 and adds the published v1 bridge release to `BRIDGE_RELEASES[0]`. The gate then refuses unstamped existing storage and directs operators to that bridge before startup can mutate any volume. Legacy conversions may be retired at that point; the stamping release retains them.
+
+The bridge hop also applies when restoring a backup older than the floor. See [Storage format and upgrade hops](../deployment/upgrades.md#storage-format-and-upgrade-hops).
 Immutable Matrix events, unrecoverable compaction provenance, and multi-GB historical turn blobs stay untouched where rewriting is impossible or impractical. Configuration security guards stay in place and reject unsafe input rather than rewriting it.
 
 ## Dependency-owned migrations

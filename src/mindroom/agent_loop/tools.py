@@ -9,6 +9,7 @@ import threading
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, cast
 
+from mindroom.goal_mode import is_goal_start
 from mindroom.llm.events import ToolProgress
 from mindroom.llm.messages import MEDIA_FOLLOW_UP_TEXT, Message
 from mindroom.llm.runs import FailingTool, ToolExecution
@@ -23,6 +24,7 @@ from mindroom.tool_system.invocation import (
     parse_tool_arguments,
 )
 from mindroom.tool_system.progress import shown_progress, tool_progress_reporter, track_tool_output_writes
+from mindroom.tool_system.tool_access import InvalidToolArgumentsError, validate_tool_arguments
 from mindroom.tool_system.tool_function import check_turn_restrictions, turn_restrictions_refusal
 from mindroom.turn_restrictions import TurnRestrictions
 
@@ -343,6 +345,9 @@ def plan_tool_batch(
             outcome = turn_restrictions_refusal(function, denial)
             calls.append(_refused(call_id, function.name, outcome.content, arguments, counts=True))
             continue
+        if is_goal_start(function) and (refusal := _goal_start_refusal(function, arguments or {}, len(tool_calls))):
+            calls.append(_refused(call_id, function.name, refusal, arguments, counts=True))
+            continue
         calls.append(
             PlannedCall(function=function, execution=function.planned_execution(call_id, arguments), index=index),
         )
@@ -370,6 +375,16 @@ def answered_tool_batch(answers: Sequence[Message]) -> ToolBatch:
             for answer in answers
         ),
     )
+
+
+def _goal_start_refusal(function: ToolFunction, arguments: dict[str, Any], batch_size: int) -> str | None:
+    try:
+        validate_tool_arguments(function, arguments)
+    except InvalidToolArgumentsError as exc:
+        return str(exc)
+    if not arguments["goal"].strip():
+        return "Invalid tool arguments: Provide a non-blank goal."
+    return "Call start_goal alone." if batch_size != 1 else None
 
 
 def _refused(call_id: str, name: str, text: str, arguments: dict[str, Any] | None, *, counts: bool) -> RefusedCall:

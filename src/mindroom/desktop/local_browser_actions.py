@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from contextlib import suppress
-from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -19,6 +18,7 @@ from mindroom.desktop.browser_contract import (
     PlaywrightActionOutcomeUnknownError,
     PlaywrightBrowserError,
     browser_act_target,
+    fit_result_text,
     optional_browser_bool,
     optional_browser_nonnegative_int,
     optional_browser_positive_int,
@@ -126,14 +126,31 @@ class LocalBrowserActionHost(Protocol):
         ...
 
 
-def _apply_observation_payload(payload: dict[str, object], obs: dict[str, Any] | None) -> None:
-    if not obs:
-        return
-    bounded = dict(obs)
-    for key in ("snapshot", "snapshotError"):
-        if isinstance(bounded.get(key), str):
-            bounded[key] = truncate_result_text(bounded[key], max_chars=MAX_RESULT_CHARS)
-    payload.update(bounded)
+def _mark_snapshot_undelivered(tab: page_snapshot.BrowserTabState, payload: dict[str, object]) -> None:
+    # A synthetic dialog snapshot carries the last page revision but does not replace its baseline.
+    if "dialog" not in payload and isinstance(revision := payload.get("revision"), int):
+        tab.mark_snapshot_truncated(revision)
+
+
+def _fit_snapshot_payload(
+    tab: page_snapshot.BrowserTabState,
+    payload: dict[str, object],
+    *,
+    max_chars: int = MAX_RESULT_CHARS,
+) -> None:
+    """Bound the delivered snapshot without using unseen rows as the next diff base."""
+    clipped = False
+    if isinstance(text := payload.get("snapshot"), str):
+        payload["snapshot"], clipped = fit_result_text(text, max_chars=max_chars)
+    elif isinstance(elements := payload.get("elements"), list):
+        elements, clipped = bound_list_entries(elements, keep_latest=False)
+        payload.update(elements=elements, count=len(elements))
+        if clipped:
+            payload["truncated"] = True
+    if clipped:
+        _mark_snapshot_undelivered(tab, payload)
+    if isinstance(error := payload.get("snapshotError"), str):
+        payload["snapshotError"] = truncate_result_text(error, max_chars=max_chars)
 
 
 async def _run_open(host: LocalBrowserActionHost, parameters: dict[str, object]) -> BrowserProviderResult:
@@ -145,7 +162,7 @@ async def _run_open(host: LocalBrowserActionHost, parameters: dict[str, object])
     resolved_settle = browser_settle.DEFAULT_SETTLE_MAX_WAIT_MS if settle_ms is None else settle_ms
     target_url = required_browser_str(parameters, "targetUrl")
 
-    async def do_open() -> tuple[str, str, str, dict[str, Any]]:
+    async def do_open() -> tuple[page_snapshot.BrowserTabState, str, str, dict[str, Any]]:
         validated_url = await host.validate_url(target_url)
         tab = await host.open_tab(focus=focus)
         if focus:
@@ -164,16 +181,17 @@ async def _run_open(host: LocalBrowserActionHost, parameters: dict[str, object])
             observation=observation,
             max_chars=MAX_RESULT_CHARS,
         )
-        return tab.target_id, title, url, obs
+        return tab, title, url, obs
 
-    target_id, title, url, obs = await host.run_dispatched("open", do_open())
+    tab, title, url, obs = await host.run_dispatched("open", do_open())
     payload: dict[str, object] = {
         **host.base_payload("open", running=True),
-        "targetId": target_id,
+        "targetId": tab.target_id,
         "title": title,
         "url": url,
+        **obs,
     }
-    _apply_observation_payload(payload, obs)
+    _fit_snapshot_payload(tab, payload)
     return BrowserProviderResult(payload)
 
 
@@ -284,8 +302,9 @@ async def _run_navigate(host: LocalBrowserActionHost, parameters: dict[str, obje
         "targetId": resolved_id,
         "title": title,
         "url": url,
+        **obs,
     }
-    _apply_observation_payload(payload, obs)
+    _fit_snapshot_payload(tab, payload)
     return BrowserProviderResult(payload)
 
 
@@ -324,20 +343,10 @@ async def _run_snapshot(host: LocalBrowserActionHost, parameters: dict[str, obje
         # A stale debugger handle is not a closed tab. Rebind exactly this ID once, never the active tab.
         _, tab = await host.require_bound_tab(target_id, action="snapshot")
         snapshot_payload = await capture(tab)
-    if "snapshot" in snapshot_payload and isinstance(snapshot_payload["snapshot"], str):
-        snapshot_payload["snapshot"] = truncate_result_text(
-            snapshot_payload["snapshot"],
-            max_chars=effective_max_chars,
-        )
-    elif "elements" in snapshot_payload and isinstance(snapshot_payload["elements"], list):
-        elements, truncated = bound_list_entries(snapshot_payload["elements"], keep_latest=False)
-        snapshot_payload["elements"] = elements
-        snapshot_payload["count"] = len(elements)
-        if truncated:
-            snapshot_payload["truncated"] = True
     payload: dict[str, object] = {**snapshot_payload, **host.base_payload("snapshot", running=True)}
     if snapshot_mode is not None:
         payload["snapshotMode"] = snapshot_mode
+    _fit_snapshot_payload(tab, payload, max_chars=effective_max_chars)
     return BrowserProviderResult(payload)
 
 
@@ -435,7 +444,8 @@ async def _run_dialog(host: LocalBrowserActionHost, parameters: dict[str, object
 
         resolved, obs = await host.run_dispatched("dialog", do_resolve())
         payload.update(armed=False, dialogType=resolved.dialog_type, resolved=True)
-        _apply_observation_payload(payload, obs)
+        payload.update(obs)
+        _fit_snapshot_payload(tab, payload)
         return BrowserProviderResult(payload)
     check_browser_input()
     guard = BROWSER_INPUT_GUARD.get()
@@ -579,14 +589,7 @@ def _build_act_payload(
         extra = {**extra, "result": bounded_result}
         if truncated:
             payload["result_truncated"] = True
-    _apply_observation_payload(payload, extra)
-    return payload
-
-
-def _hide_failed_batch_snapshot(tab: page_snapshot.BrowserTabState, observation: dict[str, Any] | None) -> None:
-    """Keep the next read independent of a capture hidden by the tool error."""
-    if observation is not None and "snapshot" in observation and tab.snapshot_baseline:
-        tab.snapshot_baseline = replace(tab.snapshot_baseline, truncated=True)
+    return {**payload, **extra}
 
 
 async def _run_act(host: LocalBrowserActionHost, parameters: dict[str, object]) -> BrowserProviderResult:
@@ -621,8 +624,8 @@ async def _run_act(host: LocalBrowserActionHost, parameters: dict[str, object]) 
         cause = exc.__cause__
         # Ref recovery after dispatch chains the original failure; a snapshot alone does not prove no input ran.
         ref_error = cause if isinstance(cause, page_act_schema.BrowserRefError) else None
-        if requested_kind == "batch" and ref_error is not None:
-            _hide_failed_batch_snapshot(tab, ref_error.snapshot_obs)
+        if ref_error is not None and ref_error.snapshot_obs is not None:
+            _mark_snapshot_undelivered(tab, ref_error.snapshot_obs)
         not_sent = isinstance(ref_error.__cause__ if ref_error else cause, page_forms.BrowserActionNotSentError)
         dry_click = not_sent and requested_kind == "click"
         if dry_click or (
@@ -636,10 +639,12 @@ async def _run_act(host: LocalBrowserActionHost, parameters: dict[str, object]) 
         raise
 
     if kind == "batch" and extra.get("status") == "error":
-        _hide_failed_batch_snapshot(tab, extra)
+        _mark_snapshot_undelivered(tab, extra)
     if kind != "close" and not tab.page.is_closed():
         host.registry.active_target_id = resolved_id
-    return BrowserProviderResult(_build_act_payload(host, kind=kind, target_id=resolved_id, extra=extra))
+    payload = _build_act_payload(host, kind=kind, target_id=resolved_id, extra=extra)
+    _fit_snapshot_payload(tab, payload)
+    return BrowserProviderResult(payload)
 
 
 async def run_tab_state(

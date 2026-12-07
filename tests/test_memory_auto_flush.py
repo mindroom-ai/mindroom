@@ -38,6 +38,7 @@ from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.schema import quote_identifier
 from mindroom.session_storage.store import LoggedRun
 from mindroom.session_storage.types import ConversationSession
+from mindroom.storage_format import finalize_storage_format
 from mindroom.tool_system.runtime_context import detached_tool_scope
 from mindroom.tool_system.worker_routing import (
     ToolExecutionIdentity,
@@ -641,14 +642,64 @@ def _approved_after_a_later_turn(config: Config, session: str) -> None:
     _seed(config, session, [paused], updated_at=T0 + 201)
 
 
-def _save_released_entry(tmp_path: Path, config: Config, session: str, marker: list[int | str]) -> None:
+def _save_released_entry(
+    tmp_path: Path,
+    config: Config,
+    session: str,
+    marker: list[int | str],
+    *,
+    agent: str = "general",
+) -> None:
     """Save the conversation's progress as the released auto-flush wrote it, behind the conversation's last update."""
     path = tmp_path / "tracking" / "memory_auto_flush.json"
     state = json.loads(path.read_text(encoding="utf-8"))
-    [scope] = auto_flush._flush_scopes(config, runtime_paths_for(config), ["general"])
+    [scope] = auto_flush._flush_scopes(config, runtime_paths_for(config), [agent])
     released = {"updated_at": 0, "marker": marker, "failures": 0, "failing_since": 0, "retry_at": 0, "recheck_at": 0}
     state["scopes"].setdefault(scope.key, {})[session] = released
     path.write_text(json.dumps(state), encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_unresolved_shared_workspace_cursor_does_not_skip_the_peers_first_turn(
+    tmp_path: Path,
+    extractor: _Extractor,
+) -> None:
+    """A high-seq legacy marker must not become a seq that skips a peer's first reply after boot."""
+    config = _config(
+        tmp_path,
+        agents={
+            "agent_a": AgentConfig(display_name="Agent A", memory_backend="none"),
+            "agent_b": AgentConfig(display_name="Agent B", memory_backend="file"),
+        },
+    )
+    paths = runtime_paths_for(config)
+    root = paths.storage_root / "agents" / "agent_a"
+    root.mkdir(parents=True)
+    root.with_name("agent_b").symlink_to(root, target_is_directory=True)
+    worker = await _started(config)
+    session = _thread("shared")
+    _seed(config, session, [_run(f"old-{i}", session, T0 + i + 1) for i in range(12)], agent="agent_a")
+    _save_released_entry(tmp_path, config, session, [T0 + 12, "old-11"], agent="agent_a")
+    progress = paths.storage_root / "tracking" / "memory_auto_flush.json"
+    before = progress.read_bytes()
+    blockers: list[str] = []
+    assert await auto_flush.migrate_legacy_auto_flush_state(paths, config, blockers=blockers) == 0
+    assert blockers == ["auto_flush: unresolved shared-workspace legacy cursors in agents/agent_a"]
+    [volume] = finalize_storage_format(paths, blockers=blockers)
+    assert not volume.stamp_path.exists()
+    assert progress.read_bytes() == before
+
+    _seed(config, session, [_run("new_b", session, T0 + 50)], agent="agent_b")
+    await worker._run_cycle(config)
+
+    assert extractor.lines() == [_lines("new_b")]
+    actual = json.loads(progress.read_bytes())["scopes"]
+    assert actual["agents/agent_a"][session]["seq"] == 1
+
+    blockers.clear()
+    assert await auto_flush.migrate_legacy_auto_flush_state(paths, config, blockers=blockers) == 0
+    assert not blockers
+    assert finalize_storage_format(paths, blockers=blockers)[0].status == "current"
 
 
 @pytest.mark.asyncio
@@ -1550,8 +1601,10 @@ async def test_startup_does_not_open_a_database_for_empty_flush_markers(tmp_path
     state = {"scopes": {"agents/general": {"unstarted": {"marker": []}, "broken": malformed}}}
     progress.write_text(json.dumps(state), encoding="utf-8")
 
+    blockers: list[str] = []
     with patch.object(legacy_auto_flush, "open_prepared_conversation_store", side_effect=AssertionError("opened DB")):
-        assert await auto_flush.migrate_legacy_auto_flush_state(paths, config) == 1
+        assert await auto_flush.migrate_legacy_auto_flush_state(paths, config, blockers=blockers) == 1
+    assert not blockers
 
     entries = json.loads(progress.read_bytes())["scopes"]["agents/general"]
     assert entries["unstarted"] == {"updated_at": 0, "seq": None, "failures": 0, "failing_since": 0, "retry_at": 0}
@@ -1570,8 +1623,12 @@ async def test_startup_never_guesses_a_removed_agents_custom_session_path(tmp_pa
     progress.parent.mkdir()
     state = {"scopes": {"agents/removed": {"old": {"marker": [1, "run"]}}}}
     progress.write_text(json.dumps(state), encoding="utf-8")
-    assert await auto_flush.migrate_legacy_auto_flush_state(paths, Config()) == 0
+    blockers: list[str] = []
+    assert await auto_flush.migrate_legacy_auto_flush_state(paths, Config(), blockers=blockers) == 0
+    assert not blockers
     assert json.loads(progress.read_bytes()) == state
+    assert not (tmp_path / "external-sessions").exists()
+    assert [v.status for v in finalize_storage_format(paths, blockers=blockers)] == ["current", "current"]
 
     config = Config(agents={"general": AgentConfig(display_name="General")})
     current = {"scopes": {"agents/general": {"current": {"seq": None}}}}
@@ -1579,7 +1636,6 @@ async def test_startup_never_guesses_a_removed_agents_custom_session_path(tmp_pa
     with patch.object(auto_flush, "_flush_scopes", side_effect=AssertionError("looked up a clean scope")):
         assert await auto_flush.migrate_legacy_auto_flush_state(paths, config) == 0
     assert json.loads(progress.read_bytes()) == current
-    assert not (tmp_path / "external-sessions").exists()
     outside = tmp_path / "outside.json"
     progress.rename(outside)
     progress.symlink_to(outside)

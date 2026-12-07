@@ -23,6 +23,7 @@ from mindroom.custom_tools.workflow import WorkflowTools
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, TextDelta, TurnCompleted
 from mindroom.providers.registry import build_model_provider
+from mindroom.tool_system.toolkits import toolkit_function
 from mindroom.turn_model import ModelScope, resolve_turn_model
 from tests.workflow_live.kill_after_write import Deployment, LiveError, add_send_options, say, until
 
@@ -94,7 +95,11 @@ async def _load_authoring_guide(deployment: Deployment) -> tuple[Config, Runtime
     agent_name = "helper" if "helper" in config.agents else next(iter(config.agents))
     room_id = str(deployment.live["lobby"]["roomId"])
     toolkit = WorkflowTools(config, agent_name, room_id, runtime_paths)
-    return config, runtime_paths, await toolkit.workflow_read(action="help")
+    workflow_write = toolkit_function(toolkit, "workflow_write", key="workflow")
+    assert workflow_write is not None
+    assert workflow_write.description
+    help_text = await toolkit.workflow_read(action="help")
+    return config, runtime_paths, f"{workflow_write.description.rstrip()}\n\n{help_text}"
 
 
 async def _author_script(

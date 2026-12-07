@@ -52,7 +52,7 @@ from mindroom.message_target import MessageTarget
 from mindroom.room_steward import room_steward
 from mindroom.session_ids import create_session_id
 from mindroom.steward_duties import runs_room_hooks
-from mindroom.tool_system.runtime_context import emit_custom_event, tool_runtime_context
+from mindroom.tool_system.runtime_context import custom_event_scope, emit_custom_event, tool_runtime_context
 from tests.authorization_helpers import (
     make_test_tool_runtime_context,
 )
@@ -756,7 +756,7 @@ async def test_emit_custom_event_uses_runtime_context_and_plugin_state_root(tmp_
         correlation_id="corr-tool",
     )
 
-    with tool_runtime_context(tool_context):
+    with tool_runtime_context(tool_context), custom_event_scope():
         await emit_custom_event("todo", "todo:item_added", {"item_id": "123"})
 
     expected_root = runtime_paths.storage_root / "plugins" / "todo-plugin"

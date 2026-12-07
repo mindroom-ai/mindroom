@@ -152,6 +152,7 @@ class FakeWorkflowGateway:
         self.requests: list[tuple[str, str]] = []
         self.nodes: list[dict[str, object]] = []
         self.logs: list[str] = []
+        self.status_updates: list[object] = []
         self.finished: dict[str, object] | None = None
         self.results: dict[str, object] = {}
         self.sources: dict[str, bytes] = {}
@@ -183,7 +184,7 @@ class FakeWorkflowGateway:
         self._server.server_close()
         self._thread.join()
 
-    def _answer(self, method: str, route: str, body: dict[str, object]) -> object:  # noqa: PLR0911
+    def _answer(self, method: str, route: str, body: dict[str, object]) -> object:  # noqa: C901, PLR0911
         if (method, route) == ("GET", "run"):
             return {"run_id": "wf-" + "b" * 32, "attempt": 1, "args": self.args}
         if method == "GET" and route.startswith("sources/"):
@@ -218,6 +219,9 @@ class FakeWorkflowGateway:
             return self.results[route.removeprefix("results/")]
         if (method, route) == ("POST", "log"):
             self.logs.append(str(body["text"]))
+            return {}
+        if (method, route) == ("POST", "status"):
+            self.status_updates.append(body["text"])
             return {}
         if (method, route) == ("POST", "finish"):
             self.finished = body

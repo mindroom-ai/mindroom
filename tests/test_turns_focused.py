@@ -528,6 +528,9 @@ class _SpyTurnPolicy:
     def is_room_steward(self, room_id: str) -> bool:
         return self.inner.is_room_steward(room_id)
 
+    async def has_command_claim(self, room_id: str, event_id: str) -> bool:
+        return await self.inner.has_command_claim(room_id, event_id)
+
     async def aims_command_at_me(self, *args: Any, **kwargs: Any) -> bool:  # noqa: ANN401
         return await self.inner.aims_command_at_me(*args, **kwargs)
 
@@ -710,6 +713,9 @@ def _build_harness(
             matrix_id=matrix_id,
             relations=make_relation_lookup(),
             conversation_reader=conversation_reader,
+            claimed_command_events=lambda room_id, event_ids: (
+                runtime.orchestrator.event_journal_store().command_events_among(room_id, event_ids)
+            ),
         ),
     )
     normalizer = InboundTurnNormalizer(
@@ -823,6 +829,7 @@ def _build_harness(
             runtime=runtime,
             logger=logger,
             runtime_paths=runtime_paths,
+            agent_name=agent_name,
             normalizer=normalizer,
             turn_policy=cast("TurnPolicy", policy),
             turn_store=turn_store,
@@ -1323,6 +1330,16 @@ def _thread_upload_event(msgtype: str, *, event_id: str, origin_server_ts: int) 
     return event
 
 
+def _serve_degraded_history(harness: _Harness) -> None:
+    # A read that must still refetch a revision cannot prove that no newer message exists.
+    reader = harness.ingress.deps.resolver.deps.conversation_reader
+    reader.read.return_value = reader.read_strict.return_value = ConversationPage(
+        messages=(),
+        refresh_pending=(RefreshRequest(_ROOM_ID, _THREAD_ROOT, "$withheld:localhost", "$withheld:localhost", 1, 1),),
+        next_cursor=None,
+    )
+
+
 async def _serve_newer_requester_message(
     harness: _Harness,
     config: Config,
@@ -1367,15 +1384,7 @@ async def _serve_newer_requester_message(
         kind = EventKind.MESSAGE if isinstance(event, nio.RoomMessageText) else EventKind.MEDIA
         await harness.journal_principal.admit(_inbound_event(_ROOM_ID, event, kind, EventClass.ACTIONABLE))
     if history_degraded:
-        # A read that must still refetch a revision cannot prove that no newer message exists.
-        reader = harness.ingress.deps.resolver.deps.conversation_reader
-        reader.read.return_value = reader.read_strict.return_value = ConversationPage(
-            messages=(),
-            refresh_pending=(
-                RefreshRequest(_ROOM_ID, _THREAD_ROOT, "$withheld:localhost", "$withheld:localhost", 1, 1),
-            ),
-            next_cursor=None,
-        )
+        _serve_degraded_history(harness)
     else:
         _serve_conversation(
             harness,

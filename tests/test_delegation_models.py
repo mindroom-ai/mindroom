@@ -155,6 +155,33 @@ async def test_subagent_model_selection(
     assert config.agents["leader"].model == config.agents["worker"].model == "default"
 
 
+def test_run_subagent_offers_model_aliases_with_ids_and_reasoning_levels(tmp_path: Path) -> None:
+    """The override stays an alias, with a distinct configured model ID shown for reference."""
+    config = Config(
+        agents={"leader": AgentConfig(display_name="Leader", delegate_to=["leader"])},
+        models={
+            "sol": ModelConfig(
+                provider="openrouter",
+                id="openai/gpt-6.2-sol",
+                reasoning=ReasoningConfig(levels=["low", "high"], default="high"),
+            ),
+            "devstral": ModelConfig(provider="ollama", id="devstral"),
+            "default": ModelConfig(provider="anthropic", id="claude-opus-5-5"),
+            "unspecified": ModelConfig(provider="openai", id=""),
+        },
+        defaults=DefaultsConfig(tools=[]),
+    )
+    paths = _runtime_paths(tmp_path)
+    workspace = agent_workspace_root_path(paths.storage_root, "leader")
+    function = toolkit_offers(DelegateTools("leader", paths, config, workspace), "run_subagent")
+
+    assert function.parameters["properties"]["model"]["description"] == (
+        "Model name or name@level override. "
+        "Available models (append @<level> for reasoning effort; * = default): "
+        "default (claude-opus-5-5), devstral, sol[low|*high] (openai/gpt-6.2-sol), unspecified."
+    )
+
+
 @pytest.mark.usefixtures("agent_cli_api")
 @pytest.mark.asyncio
 async def test_run_subagent_description_fits_when_all_options_are_offered(tmp_path: Path) -> None:
@@ -211,25 +238,30 @@ async def test_run_subagent_description_fits_when_all_options_are_offered(tmp_pa
 
     assert description is not None
     assert len(description) <= 2048
-    assert "Subagents that support minimal mode: leader." in description
-    assert "background_after" in description
-    assert "profile" in description
-    assert "system_prompt" in description
-    assert "pause for the user's approval" in description
-    assert "stable subagent ID, and child-scoped audit reference" in description
+    assert "No new Matrix thread." in description
+    assert "Waits inline" not in description
+    assert "background_after" not in description
+    assert "Matrix approvals pause the child." in description
+    assert "stable subagent ID and audit ref" in description
     assert "Available models" not in description
     assert "Saved profiles" not in description
     assert "dedicated_worker" not in description
 
     properties = function.parameters["properties"]
     assert {"minimal", "system_prompt", "mount_dir", "mount_read_only"} <= properties.keys()
-    assert "Follow-ups reuse it until idle timeout" in properties["dedicated_worker"]["description"]
+    assert properties["minimal"]["description"].startswith("All targets: short prompt")
+    assert properties["minimal"]["description"].endswith("sandbox=true: Bash-only sandbox.")
+    assert "Explicit model or minimal=true overrides." in properties["profile"]["description"]
+    assert "follow-ups reuse it until idle timeout" in properties["dedicated_worker"]["description"]
     assert "small, standard, or large" in properties["resource_profile"]["description"]
     assert "no credentials" in properties["sandbox"]["description"]
     assert "workspace outside mount_dir" in properties["sandbox"]["description"]
     assert "critic: Checks correctness" in properties["profile"]["description"]
     assert "verifier: Checks correctness" in properties["profile"]["description"]
     model_description = properties["model"]["description"]
-    assert "Available models (append @<level> for reasoning effort; * = default): default, " in model_description
+    assert (
+        "Available models (append @<level> for reasoning effort; * = default): default (gpt-6-astra), "
+        in model_description
+    )
     for name in reasoning_models:
-        assert f"{name}[*low|high]" in model_description
+        assert f"{name}[*low|high] (gpt-6.2-sol)" in model_description

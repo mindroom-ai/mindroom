@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -44,6 +45,8 @@ from mindroom.browser.fetch_guard import (
 from mindroom.browser.input_authority import BROWSER_INPUT_GUARD, BrowserInputDeniedError, BrowserInputGuard
 from mindroom.browser.page_snapshot import friendly_playwright_browser_error_message, give_chromium_a_short_tmpdir
 from mindroom.desktop.browser_contract import (
+    MAX_RESULT_CHARS,
+    MAX_RESULT_JSON_BYTES,
     STABLE_BROWSER_CONTROL_ACTIONS,
     PlaywrightActionOutcomeUnknownError,
     PlaywrightBrowserError,
@@ -775,6 +778,46 @@ async def test_closed_tab_fails_closed_without_touching_neighbor_tabs(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("capture", ["ai", "aria", "observation"])
+async def test_snapshot_json_byte_clipping_invalidates_diff_baseline(tmp_path: Path, capture: str) -> None:
+    """JSON-escaped rows can exceed the transport budget well before the character limit."""
+    page = _FakePage()
+    page.snapshot_rows = [{"selector": f"#button-{i}", "role": "button", "name": "界" * 100} for i in range(50)]
+    provider = _LocalPlaywrightDesktopBrowser(mode="profile", output_dir=tmp_path)
+    provider._context = _FakeContext([page])
+    await provider.sync_contexts()
+    [target_id] = provider.registry.tabs
+    fmt = "aria" if capture == "aria" else "ai"
+    field = "elements" if fmt == "aria" else "snapshot"
+    full = await page_snapshot.capture_snapshot(
+        page_snapshot.BrowserTabState(target_id, page),
+        snapshot_format=fmt,
+        max_chars=MAX_RESULT_CHARS,
+    )
+    assert full["count"] == 50
+    assert len(json.dumps(full[field], ensure_ascii=False)) < MAX_RESULT_CHARS
+    assert len(json.dumps(full[field])) > MAX_RESULT_JSON_BYTES
+
+    snapshot_params = {"targetId": target_id, "snapshotFormat": fmt, "diff": True}
+    try:
+        if capture == "observation":
+            reply = await provider.execute(
+                "act",
+                {"targetId": target_id, "request": {"kind": "wait", "timeMs": 1}, "observation": "snapshot"},
+            )
+            assert reply.payload["snapshotWarning"] == full["warning"]
+        else:
+            reply = await provider.execute("snapshot", snapshot_params)
+            assert reply.payload["warning"] == full["warning"]
+        assert reply.payload[field] != full[field]
+        assert len(json.dumps(reply.payload[field], separators=(",", ":"))) <= MAX_RESULT_JSON_BYTES
+        following = await provider.execute("snapshot", snapshot_params)
+        assert following.payload["diff"] is False
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
 async def test_scoped_snapshot_retries_a_stale_session_on_the_same_target(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -1059,14 +1102,13 @@ async def test_pdf_errors_are_definite(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stale", [False, True], ids=["partial", "stale-ref"])
-async def test_failed_batch_requires_next_full_snapshot_on_its_tab(
+@pytest.mark.parametrize("failure", ["partial-batch", "stale-batch", "stale-click"])
+async def test_failed_act_requires_next_full_snapshot_on_its_tab(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    *,
-    stale: bool,
+    failure: str,
 ) -> None:
-    """A failed batch may refresh internal refs, not the caller's baseline or another tab's."""
+    """A failed action may refresh internal refs, not the caller's baseline or another tab's."""
     page, other = _FakePage(), _FakePage()
     provider = _LocalPlaywrightDesktopBrowser(mode="profile", output_dir=tmp_path)
     provider._context = _FakeContext([page, other])
@@ -1084,16 +1126,14 @@ async def test_failed_batch_requires_next_full_snapshot_on_its_tab(
     try:
         await snapshot(target_id)
         await snapshot(other_id)
-        params = {
-            "targetId": target_id,
-            "request": {
-                "kind": "batch",
-                "steps": [
-                    {"kind": "click", "ref": "e999" if stale else "e1"},
-                    {"kind": "wait", "text": "Ready"},
-                ],
-            },
-        }
+        stale = failure != "partial-batch"
+        click_step = {"kind": "click", "ref": "e999" if stale else "e1"}
+        request = (
+            click_step
+            if failure == "stale-click"
+            else {"kind": "batch", "steps": [click_step, {"kind": "wait", "text": "Ready"}]}
+        )
+        params = {"targetId": target_id, "request": request}
         if stale:
             page.snapshot_rows[0].update(selector="#replacement", name="Replacement")
             guard = BrowserInputGuard(lambda: None, lambda: False, lambda _: None)
@@ -1684,7 +1724,13 @@ def test_cdp_validation_and_provider_factory(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="cdp_url"):
         _LocalPlaywrightDesktopBrowser(mode="cdp", output_dir=tmp_path)
 
-    ext = build_desktop_browser_provider(NativeBrowserConfig(enabled=True), output_dir=tmp_path)
+    with pytest.raises(ValueError, match="extension_hub"):
+        build_desktop_browser_provider(NativeBrowserConfig(enabled=True), output_dir=tmp_path)
+    ext = build_desktop_browser_provider(
+        NativeBrowserConfig(enabled=True),
+        output_dir=tmp_path,
+        extension_hub=BrowserExtensionHub(),
+    )
     assert isinstance(ext, _LocalPlaywrightDesktopBrowser)
     assert browser_provider_capabilities(ext)["stable_targeting"] is True
     assert browser_provider_capabilities(ext)["mode"] == "extension"
@@ -2887,13 +2933,20 @@ def _install_fake_extension_start(
     *,
     timeout: float = 90,
 ) -> tuple[_LocalPlaywrightDesktopBrowser, SimpleNamespace]:
-    provider = _LocalPlaywrightDesktopBrowser(mode="extension", output_dir=tmp_path, call_timeout_seconds=timeout)
+    hub = Mock(spec=BrowserExtensionHub, active_peer=None)
+    provider = _LocalPlaywrightDesktopBrowser(
+        mode="extension",
+        output_dir=tmp_path,
+        call_timeout_seconds=timeout,
+        extension_hub=hub,
+    )
     extension = provider._extension
     assert extension is not None
     relay = SimpleNamespace(peer=SimpleNamespace(connected=True), stop=AsyncMock(return_value=frozenset()))
     _install_fake_extension_page_identity(monkeypatch, context, relay)
 
     async def start_relay(**_kwargs: object) -> str:
+        hub.active_peer = relay.peer
         extension.relay = relay
         return "ws://fixture.invalid"
 
@@ -2915,6 +2968,7 @@ async def test_warm_open_waiting_for_page_proof_does_not_block_disconnect_or_tou
     old_relay = SimpleNamespace(peer=SimpleNamespace(connected=True), stop=AsyncMock(return_value=frozenset()))
     provider._browser = old_browser = _FakeBrowser([old_context])
     extension.relay = old_relay
+    monkeypatch.setattr(extension._hub, "active_peer", old_relay.peer)
     prove = _install_fake_extension_page_identity(monkeypatch, old_context, old_relay)
 
     target = await extension.bind_new_page(existing, old_relay)

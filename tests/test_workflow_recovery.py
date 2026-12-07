@@ -313,6 +313,22 @@ async def test_restart_keeps_the_job_running_and_delivers_one_report(stack: Work
 
 
 @pytest.mark.asyncio
+async def test_restart_clears_progress_before_the_next_attempt_starts(stack: WorkflowStack) -> None:
+    """Recovery retires the old attempt's progress even while the new attempt waits for its job."""
+    await _started(stack)
+    await nodes_module.set_status(stack.engine, stack.attempt, "Checking samples")
+
+    await stack.restart(kill=True)
+    assert await stack.recover() == []
+    waiting = stack.store.get_run(stack.run_id)
+    assert (waiting.state, waiting.attempt, waiting.status_text) == (WorkflowRunState.STARTING, 1, None)
+
+    await stack.continue_jobs()
+    await stack.until(lambda: stack.store.get_run(stack.run_id).attempt == 2)
+    assert stack.store.get_run(stack.run_id).status_text is None
+
+
+@pytest.mark.asyncio
 async def test_restart_after_finish_was_stored_delivers_it_without_a_new_attempt(stack: WorkflowStack) -> None:
     """The script had reported: the run ends with that report, and its job delivers it once."""
     handle = await _started(stack)

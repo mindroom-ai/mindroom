@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import sqlite3
 from dataclasses import replace
@@ -57,6 +58,7 @@ from mindroom.desktop.protocol import (
     DesktopPairingClaim,
     DesktopPairingConfirm,
     DesktopPairingConfirmed,
+    DesktopSetupDescriptor,
     DesktopSetupOffer,
     DesktopSetupRequest,
     desktop_pairing_verification,
@@ -419,7 +421,7 @@ def test_pairing_receiver_registration_owns_desktop_enablement_check(tmp_path: P
 def test_setup_command_uses_public_homeserver_and_access_flag(
     tmp_path: Path,
 ) -> None:
-    """Hosted runtimes can print one reachable Desktop setup command."""
+    """Terminal and legacy Mac setup agree on reachable Desktop settings."""
     runtime_paths = test_runtime_paths(tmp_path)
     config = validate_config_with_runtime(
         {
@@ -470,11 +472,28 @@ def test_setup_command_uses_public_homeserver_and_access_flag(
         "setup",
         scope=replace(scope, runtime_paths=public_runtime_paths),
     )
-    public_setup_command = next(
-        line for line in public_setup_response.splitlines() if line.startswith("mindroom desktop setup")
-    )
+    primary, legacy_heading, legacy = public_setup_response.partition("**Legacy setup for the MindRoom menu bar app**")
+    assert "MindRoom Chat for macOS, choose **Give Mac Access**" in primary
+    assert "```json" not in primary
+    public_setup_command = next(line for line in primary.splitlines() if line.startswith("mindroom desktop setup"))
     assert "--homeserver https://matrix.example.org" in public_setup_command
     assert public_setup_command.endswith("--cloudflare-access")
+    token_match = re.search(r"--code ([A-Za-z0-9_-]+)", public_setup_command)
+    assert token_match is not None
+    assert legacy_heading
+    json_match = re.search(r"```json\n(.*?)\n```", legacy, re.DOTALL)
+    assert json_match is not None
+    assert DesktopSetupDescriptor.from_content(json.loads(json_match.group(1))) == DesktopSetupDescriptor(
+        homeserver="https://matrix.example.org",
+        user_id="@alice:example.org",
+        code=token_match.group(1),
+        controller_user_id="@computer:example.org",
+        controller_device_id="CLOUD",
+        controller_ed25519="cloud-fingerprint",
+        requester_id="@alice:example.org",
+        agent_name="computer",
+        cloudflare_access=True,
+    )
     message_content = format_message_with_mentions(
         config,
         public_runtime_paths,
@@ -608,9 +627,15 @@ def test_chat_confirmation_saves_only_the_initiating_requester_agent_scope(
     assert "--controller-ed25519 cloud-fingerprint" in confirmation
     assert "--allow-requester @alice:example.org" in confirmation
     assert "--allow-agent computer" in confirmation
-    assert "--allow-app APPLICATION_ID" in confirmation
     assert "--allow-control" in confirmation
     assert "add the same option" in confirmation
+    for instruction in (
+        "For a first terminal run with no saved access, use this command",
+        "--allow-app APPLICATION_ID",
+        "older MindRoom.app, return there and click **I've Confirmed in Chat**",
+        "Do not run the old app's bridge and `mindroom desktop run` at the same time",
+    ):
+        assert instruction in confirmation
     assert "Desktop is configured" in handle_desktop_command("", scope=alice_scope)
     assert "Desktop is configured" in handle_desktop_command("status", scope=alice_scope)
     assert "setup is required" in handle_desktop_command("status", scope=bob_scope)
@@ -1235,6 +1260,8 @@ async def test_slash_desktop_setup_named_agent_in_multi_agent_room_and_rejects_o
 
     setup_reply = await run_cmd("setup dev")
     assert "Desktop pairing started" in setup_reply
+    assert "MindRoom Chat for macOS, choose **Give Mac Access**" in setup_reply
+    assert "mindroom desktop setup" in setup_reply
     assert "/desktop confirm dev <code> <verification>" in setup_reply
     token_match = re.search(r"--code ([A-Za-z0-9_-]+)", setup_reply)
     assert token_match is not None
@@ -1248,7 +1275,10 @@ async def test_slash_desktop_setup_named_agent_in_multi_agent_room_and_rejects_o
         device_ed25519="alice-key",
     )
     verification = desktop_pairing_verification(token, "alice-key")
-    assert "Desktop paired" in await run_cmd(f"confirm dev {token} {verification}")
+    confirm_reply = await run_cmd(f"confirm dev {token} {verification}")
+    assert "Desktop paired" in confirm_reply
+    assert "MindRoom Chat for macOS" in confirm_reply
+    assert "**Give Mac Access**" in confirm_reply
     assert "Desktop is configured" in await run_cmd("status dev")
 
     _record_created_desktop_owner(config, runtime_paths, "dev", "@bob:localhost")

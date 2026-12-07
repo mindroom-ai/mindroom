@@ -99,14 +99,12 @@ from mindroom.workers.backends.docker_config import (
     docker_backend_cleanup_signature,
     docker_backend_config_signature,
     docker_primary_runtime_paths,
+    docker_worker_name_prefix,
     docker_workers_root,
     normalize_docker_name_prefix,
 )
 from mindroom.workers.backends.docker_projection import PROJECTED_CONFIGS_DIRNAME, DockerProjectionManager
-from mindroom.workers.backends.legacy_docker_worker_metadata import (
-    drop_retired_docker_worker_record_keys,
-    legacy_docker_worker_keys,
-)
+from mindroom.workers.backends.legacy_docker_worker_metadata import migrate_legacy_docker_worker_records
 from mindroom.workers.backends.local import LocalWorkerStatePaths, local_worker_state_paths_for_root
 from mindroom.workers.backends.worker_security import (
     docker_worker_default_security_options,
@@ -279,6 +277,7 @@ __all__ = [
     "configure_docker_worker_backend",
     "container_config_labels",
     "list_docker_worker_containers",
+    "migrate_docker_worker_metadata",
 ]
 
 
@@ -397,6 +396,41 @@ class _DockerWorkerMetadata:
     worker_key: str
     container_name: str
     lifecycle: WorkerLifecycleState
+
+
+def _new_worker_metadata(worker_key: str, container_name: str, now: float) -> _DockerWorkerMetadata:
+    return _DockerWorkerMetadata(
+        worker_id=container_name,
+        worker_key=worker_key,
+        container_name=container_name,
+        lifecycle=initial_worker_lifecycle_state(now=now),
+    )
+
+
+def _migrate_worker_metadata(workers_root: Path, *, prefix: str, blockers: list[str] | None = None) -> None:
+    def create_idle_record(worker_key: str) -> None:
+        paths = _docker_worker_paths(workers_root, worker_dir_name(worker_key))
+        if paths.root.is_symlink() or paths.metadata_dir.is_symlink():
+            msg = f"Refusing linked Docker control record directory: {paths.metadata_dir}"
+            raise ValueError(msg)
+        name = _container_name_for_worker(worker_key, prefix=prefix, runtime_namespace=namespace)
+        metadata = _new_worker_metadata(worker_key, name, time.time())
+        metadata.lifecycle = mark_worker_idle(metadata.lifecycle)
+        save_worker_metadata(paths, metadata, ensure_root=True, create_only=True)
+
+    namespace = _runtime_namespace_for_workers_root(workers_root)
+    migrate_legacy_docker_worker_records(
+        workers_root,
+        control_root=workers_root / _WORKER_CONTROL_DIRNAME,
+        create_idle_record=create_idle_record,
+        blockers=blockers,
+    )
+
+
+def migrate_docker_worker_metadata(runtime_paths: RuntimePaths, *, blockers: list[str] | None = None) -> None:
+    """Bring preexisting Docker worker metadata up to date without opening a Docker client."""
+    workers_root = docker_workers_root(runtime_paths.storage_root)
+    _migrate_worker_metadata(workers_root, prefix=docker_worker_name_prefix(runtime_paths), blockers=blockers)
 
 
 def _set_docker_request_timeout(client: _DockerClient, timeout_seconds: float) -> None:
@@ -596,8 +630,7 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
         )
         self._runtime_namespace = _runtime_namespace_for_workers_root(self._workers_root)
         self._workers_root.mkdir(parents=True, exist_ok=True)
-        drop_retired_docker_worker_record_keys(self._control_root)
-        self._adopt_legacy_worker_records()
+        _migrate_worker_metadata(self._workers_root, prefix=self.config.name_prefix)
 
     def shutdown(self) -> None:
         """Remove backend-owned containers, then their network, before discarding this Docker manager."""
@@ -755,6 +788,17 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
             self._save_metadata(paths, metadata)
             return self._to_handle(metadata, container, now=timestamp, paths=paths)
 
+    def get_worker(self, worker_key: str, *, now: float | None = None) -> WorkerHandle | None:
+        """Read one worker without waiting for any other worker's startup."""
+        timestamp = time.time() if now is None else now
+        with self._worker_locks.for_key(worker_key):
+            paths = self._worker_paths(worker_key)
+            metadata = self._load_metadata(paths, expected_worker_key=worker_key)
+            if metadata is None:
+                return None
+            container = self._read_owned_container(metadata.worker_key)
+            return self._to_handle(metadata, container, now=timestamp, paths=paths)
+
     def list_workers(self, *, include_idle: bool = True, now: float | None = None) -> list[WorkerHandle]:
         """List workers known to this backend."""
         timestamp = time.time() if now is None else now
@@ -885,31 +929,11 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
                 return self._to_handle(metadata, None, now=timestamp, paths=paths)
             return self._record_failure_locked(paths, metadata, failure_reason, now=timestamp)
 
-    def _adopt_legacy_worker_records(self) -> None:
-        """Give workers from before the control directory a fresh backend-owned record.
-
-        Their containers carry a launch hash of an older form, so the next ensure replaces each one.
-        """
-        worker_keys = legacy_docker_worker_keys(self._workers_root, control_root=self._control_root)
-        if not worker_keys:
-            return
-        now = time.time()
-        for worker_key in worker_keys:
-            metadata = self._default_metadata(worker_key, now)
-            metadata.lifecycle = mark_worker_idle(metadata.lifecycle)
-            self._save_metadata(self._worker_paths(worker_key), metadata)
-
     def _worker_paths(self, worker_key: str) -> _DockerWorkerPaths:
         return _docker_worker_paths(self._workers_root, worker_dir_name(worker_key))
 
     def _default_metadata(self, worker_key: str, now: float) -> _DockerWorkerMetadata:
-        worker_id = self._container_name_for_worker(worker_key)
-        return _DockerWorkerMetadata(
-            worker_id=worker_id,
-            worker_key=worker_key,
-            container_name=worker_id,
-            lifecycle=initial_worker_lifecycle_state(now=now),
-        )
+        return _new_worker_metadata(worker_key, self._container_name_for_worker(worker_key), now)
 
     def _container_name_for_worker(self, worker_key: str) -> str:
         return _container_name_for_worker(

@@ -46,7 +46,7 @@ print(result.text)
 Provider API keys come from the process environment, or from `.env` in `config_dir`.
 Give headless runs a storage of their own: `mindroom run` with its default password accounts cannot start on a storage a headless run used.
 [Budgets](https://docs.mindroom.chat/budgets/) do not count a headless run's spend, so only a `monthly_limit_usd` of `0` switches a priced model to the `fallback_model`.
-Each `run_turn()` call starts a new conversation, and the agent does not write memories on its own after the turn.
+Each `run_turn()` call starts a new conversation.
 
 `HeadlessResult` has these fields:
 
@@ -189,7 +189,8 @@ The checks cover the agent and every agent it can reach through `delegate_to`.
 | A requester who is not in `administrators`, or no administrators | Without a room, only administrators pass every shared agent's responder access, which delegation checks. |
 | A `storage` holding Matrix account credentials, such as one `mindroom run` set up | Headless runs record accounts without credentials, which would stop that instance from starting. |
 
-Memory runs headless: [Mem0](https://docs.mindroom.chat/memory/) memories are recalled into the turn, and file memory is read as in Matrix; set `memory: none` to run without memory.
+Headless turns recall [Mem0](https://docs.mindroom.chat/memory/) memories and read file memory as in Matrix; set `memory: none` to run without memory.
+[`HeadlessSession`](#keep-a-conversation-open) retains session history across turns, but automatic Mem0 extraction and skill review run only on Matrix turns.
 As in the [OpenAI-compatible API](https://docs.mindroom.chat/openai-api/#limitations), tools that need a Matrix room, such as `scheduler`, and tool functions that a [tool approval](https://docs.mindroom.chat/tool-approval/) rule gates are hidden from the agent.
 
 ## MCP servers

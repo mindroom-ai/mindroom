@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import re
 import shlex
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -17,6 +16,8 @@ from mindroom.constants import (
 from mindroom.runtime_env_policy import (
     SHELL_NON_INTERACTIVE_ENV_DEFAULTS,
     sandbox_runner_runtime_state_env,
+    scrub_active_service_venv_env,
+    shell_path_prepend_entries,
     strip_authenticated_proxy_env,
 )
 from mindroom.vendor_telemetry import vendor_telemetry_env_values
@@ -32,7 +33,6 @@ __all__ = [
     "sandbox_broker_environment",
     "sandbox_command_environment",
     "sandbox_home_environment",
-    "shell_path_prepend_entries",
     "shell_subprocess_args",
     "shell_subprocess_env",
 ]
@@ -89,7 +89,9 @@ SANDBOX_CA_FILE_ENV = frozenset(
     ["SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "GIT_SSL_CAINFO", "NODE_EXTRA_CA_CERTS"],
 )
 _CA_ENV = SANDBOX_CA_FILE_ENV | {"SSL_CERT_DIR"}
-_SANDBOX_PYTHON_ENV = frozenset({"VIRTUAL_ENV", "PYTHONPATH"})
+_SANDBOX_PYTHON_ENV = frozenset(
+    {"VIRTUAL_ENV", "VIRTUAL_ENV_PROMPT", "UV_PROJECT_ENVIRONMENT", "UV_ACTIVE", "PYTHONHOME", "PYTHONPATH"},
+)
 _RESERVED_ENV = (
     _SYSTEM_ENV
     | _CA_ENV
@@ -148,15 +150,22 @@ def sandbox_command_environment(
     values = {name: value for name, value in process_env.items() if name in allowed}
     passed = shell_extra_env_values(extra_env_passthrough=extra_env_passthrough, process_env=process_env)
     values.update({name: value for name, value in passed.items() if _extra_env_allowed(name)})
-    path = subprocess_path_with_prepends(values.get("PATH", os.defpath), prepend_entries=path_prepend) or os.defpath
     values["PATH"] = (
-        os.pathsep.join(str(Path(entry).resolve()) for entry in path.split(os.pathsep) if Path(entry).is_absolute())
-        or os.defpath
+        subprocess_path_with_prepends(values.get("PATH", os.defpath), prepend_entries=path_prepend) or os.defpath
     )
     if workspace_writable:
         values.update(sandbox_home_environment(workspace))
     values["MINDROOM_AGENT_WORKSPACE"] = str(workspace)
-    return {**values, **SHELL_NON_INTERACTIVE_ENV_DEFAULTS, **vendor_telemetry_env_values()}
+    values.update(SHELL_NON_INTERACTIVE_ENV_DEFAULTS)
+    values.update(vendor_telemetry_env_values())
+    env = scrub_active_service_venv_env(values, process_env=process_env)
+    env["PATH"] = (
+        os.pathsep.join(
+            str(Path(entry).resolve()) for entry in env["PATH"].split(os.pathsep) if Path(entry).is_absolute()
+        )
+        or os.defpath
+    )
+    return env
 
 
 def sandbox_home_environment(home: Path) -> dict[str, str]:
@@ -178,13 +187,6 @@ def sandbox_broker_environment(broker_env: Mapping[str, str]) -> dict[str, str]:
         for name, value in broker_env.items()
         if name in _BROKER_ENV or name.startswith("GIT_CONFIG_") or _extra_env_allowed(name)
     }
-
-
-def shell_path_prepend_entries(shell_path_prepend: str | None) -> tuple[str, ...]:
-    """Parse configured shell PATH prefixes."""
-    if shell_path_prepend is None:
-        return ()
-    return tuple(part.strip() for part in re.split(r"[\n,]+", shell_path_prepend) if part.strip())
 
 
 def _workspace_home_contract_env_from_process_env(base_process_env: dict[str, str]) -> dict[str, str]:
@@ -256,8 +258,10 @@ def shell_subprocess_env(
     if sandbox:
         # Keep runner state available for validation, and keep runner Python settings out of sandbox commands.
         blocked = _SANDBOX_PYTHON_ENV | sandbox_runner_runtime_state_env(env).keys()
-        return {name: value for name, value in env.items() if name not in blocked}
-    return env
+        env = {name: value for name, value in env.items() if name not in blocked}
+    # The ambient allowlist and shell passthrough already exclude uv runner settings. Values here
+    # may have come from explicit request or workspace-hook overlays, not the runner's process env.
+    return scrub_active_service_venv_env(env)
 
 
 def _login_bash_command_index(args: list[str]) -> int | None:

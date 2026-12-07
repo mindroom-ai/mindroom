@@ -49,7 +49,7 @@ Helper work adds tokens without adding runs, including retries and rejected outp
 | `memory_auto_flush` | Background memory auto-flush extraction |
 | `memory_extraction` | Mem0 memory extraction from conversations, the `memory` tool, and voice-call transcripts, when its LLM provider reports tokens; a team's conversation memory is reported under `system:internal` |
 | `claude_agent` | Each Claude Code turn run by the `claude_agent` tool, for its main conversation's responses but not the subagents it starts or requests Claude Code makes for itself, such as compaction summaries and session titles; it appears in totals but not in request rows |
-| `skill_learning` | Automatic [skill reviews](skills.md) |
+| `skill_learning` | Automatic [skill reviews](skills.md#automatic-skill-learning) and [skill compaction](skills.md#compacting-learned-skills); CLI skill compaction, including dry runs, is reported under `system:internal` |
 | `knowledge_graph` | Fact extraction for the [knowledge graph](knowledge-graph.md) |
 | `listening` | Silent turns of a [listening agent](configuration/agents.md#listening), which no requester asked for |
 | `realtime_voice` | Speech-model tokens of a realtime voice call, one request per response |

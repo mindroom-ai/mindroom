@@ -66,6 +66,7 @@ def migrate_legacy_sync_continuity_records(
     *,
     current_version: str,
     load_record: Callable[[Path, str], object],
+    blockers: list[str] | None = None,
 ) -> int:
     """Rewrite old records, including those of agents that no longer start."""
     directory = storage_root / "sync_continuity"
@@ -74,6 +75,8 @@ def migrate_legacy_sync_continuity_records(
             return 0
         paths = sorted(path for path in directory.iterdir() if path.name.endswith(".json"))
     except OSError as exc:
+        if blockers is not None:
+            blockers.append(f"sync_continuity: cannot list {directory}")
         logger.warning("Sync continuity migration could not list records", path=str(directory), error=str(exc))
         return 0
     migrated = 0
@@ -87,5 +90,7 @@ def migrate_legacy_sync_continuity_records(
             load_record(storage_root, path.stem)
             migrated += 1
         except (OSError, ValueError, RuntimeError) as exc:
+            if blockers is not None:
+                blockers.append(f"sync_continuity: skipped {path}")
             logger.warning("Sync continuity migration skipped a record", path=str(path), error_type=type(exc).__name__)
     return migrated

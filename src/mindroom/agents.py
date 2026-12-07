@@ -59,6 +59,7 @@ from mindroom.egress_broker.env import egress_broker_serves_workers
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.error_handling import MinimalModeUnavailableError, minimal_mode_failure_message
 from mindroom.failure_text import failure_text
+from mindroom.goal_mode import START_GOAL_TOOL_OFFER
 from mindroom.hooks.context import HookBindings
 from mindroom.knowledge.search import KNOWLEDGE_SEARCH_TOOL_NAME
 from mindroom.llm.provider import (
@@ -109,6 +110,7 @@ from mindroom.tool_system.toolkits import (
 )
 from mindroom.tool_system.worker_routing import (
     agent_workspace_root_path,
+    execution_channel,
     resolve_agent_owned_path,
 )
 from mindroom.tools.filesystem import with_view_file_hint
@@ -138,7 +140,12 @@ if TYPE_CHECKING:
     from mindroom.tool_system.registry import ToolRegistry
     from mindroom.tool_system.skills import RefusedWorkspaceSkill, SkillsToolkit
     from mindroom.tool_system.tool_function import ToolFunction
-    from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity, WorkerScope
+    from mindroom.tool_system.worker_routing import (
+        ExecutionChannel,
+        ResolvedWorkerTarget,
+        ToolExecutionIdentity,
+        WorkerScope,
+    )
     from mindroom.turn_model import TurnModel
     from mindroom.workers.models import WorkerSandboxConfig
 
@@ -976,48 +983,36 @@ def _render_agent_identity_context(
     *,
     model_provider: str,
     model_id: str,
-    outside_matrix: bool,
-    headless: bool,
+    channel: ExecutionChannel,
 ) -> str:
-    """Render the agent's identity: in Matrix, in the OpenAI-compatible API, or, with ``headless``, in a headless run."""
-    display_name = agent_config.display_name
-    if outside_matrix:
-        # A headless run answers one prompt, so it has no prior turns for this guidance to describe.
-        openai_compat_history_guidance = "" if headless else config.get_prompt("OPENAI_COMPAT_HISTORY_GUIDANCE")
+    """Render the agent's channel-specific identity."""
+    matrix_prompt = "AGENT_IDENTITY_CONTEXT_TEMPLATE"
+    # Headless can resume sessions but never uses the /v1 fallback history format.
+    fields = {
+        "display_name": agent_config.display_name,
+        "model_provider": model_provider,
+        "model_id": model_id,
+        "openai_compat_history_guidance": (
+            config.get_prompt("OPENAI_COMPAT_HISTORY_GUIDANCE") if channel == "openai_compat" else ""
+        ),
+    }
+    if channel in ("openai_compat", "headless"):
+        headless = channel == "headless"
         prompt_name = (
             "HEADLESS_AGENT_IDENTITY_CONTEXT_TEMPLATE" if headless else "OPENAI_COMPAT_AGENT_IDENTITY_CONTEXT_TEMPLATE"
         )
+        matrix_id = "not available in a headless run" if headless else "not available in OpenAI-compatible API"
         return openai_compat_identity(
             config.prompts,
-            openai_identity=config.render_prompt(
-                prompt_name,
-                agent_name=agent_name,
-                display_name=display_name,
-                model_provider=model_provider,
-                model_id=model_id,
-                openai_compat_history_guidance=openai_compat_history_guidance,
-            ),
-            matrix_identity=config.render_prompt(
-                "AGENT_IDENTITY_CONTEXT_TEMPLATE",
-                display_name=display_name,
-                matrix_id="not available in a headless run" if headless else "not available in OpenAI-compatible API",
-                model_provider=model_provider,
-                model_id=model_id,
-                openai_compat_history_guidance=openai_compat_history_guidance,
-            ),
+            openai_identity=config.render_prompt(prompt_name, agent_name=agent_name, **fields),
+            matrix_identity=config.render_prompt(matrix_prompt, matrix_id=matrix_id, **fields),
             openai_prompt_name=prompt_name,
-            matrix_prompt_name="AGENT_IDENTITY_CONTEXT_TEMPLATE",
+            matrix_prompt_name=matrix_prompt,
         )
 
-    identity = config.render_prompt(
-        "AGENT_IDENTITY_CONTEXT_TEMPLATE",
-        display_name=display_name,
-        matrix_id=entity_identity_registry(config, runtime_paths).current_id(agent_name).full_id,
-        model_provider=model_provider,
-        model_id=model_id,
-        openai_compat_history_guidance="",
-    )
-    if "AGENT_IDENTITY_CONTEXT_TEMPLATE" in config.prompts:
+    matrix_id = entity_identity_registry(config, runtime_paths).current_id(agent_name).full_id
+    identity = config.render_prompt(matrix_prompt, matrix_id=matrix_id, **fields)
+    if matrix_prompt in config.prompts:
         return identity
     automation_lines = _matrix_automation_lines(config, agent_name)
     if not automation_lines:
@@ -1597,6 +1592,8 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
     # A delegated run can still look up its own scoped history, never its parent's owner-option tools.
     if owns_run_tools and (built or deferred_configs):
         owner_tool_offers = (*owner_tool_offers, tool_output_offer())
+    else:
+        owner_tool_offers = tuple(offer for offer in owner_tool_offers if offer is not START_GOAL_TOOL_OFFER)
     if tool_function_filter is not None:
         owner_tool_offers = tuple(
             replace(offer, toolkit=_keep_functions(offer.toolkit, tool_function_filter)) for offer in owner_tool_offers
@@ -1843,8 +1840,7 @@ def _build_agent_role_context(
     agent_runtime: ResolvedAgentRuntime,
     *,
     model_name: str,
-    outside_matrix: bool,
-    headless: bool,
+    channel: ExecutionChannel,
     local_tool_names: tuple[str, ...],
     worker_routed_tool_names: tuple[str, ...],
     unreachable_toolkits: Sequence[str],
@@ -1907,8 +1903,7 @@ def _build_agent_role_context(
             runtime_paths,
             model_provider=model_provider,
             model_id=model_id,
-            outside_matrix=outside_matrix,
-            headless=headless,
+            channel=channel,
         )
 
     context_documents: list[_PreloadChunk] = []
@@ -2145,7 +2140,6 @@ def _create_sandbox_agent(
     model: TurnModel,
     provider: ModelProvider | None,
     plugins: ConfigPlugins,
-    outside_matrix: bool,
     tool_function_filter: Callable[[ToolFunction], bool] | None,
     delegation_depth: int,
     supports_native_tool_approval: bool,
@@ -2276,10 +2270,7 @@ def _create_sandbox_agent(
         request_template=ModelRequest(
             messages=(),
             deferred_tools=DeferredTools(names=frozenset(), portable=False),
-            overrides=RequestOverrides(
-                wait_for_connectivity=not outside_matrix
-                and (execution_identity is None or execution_identity.channel == "matrix"),
-            ),
+            overrides=RequestOverrides(wait_for_connectivity=execution_channel(execution_identity) == "matrix"),
         ),
         history_settings=agent.history_settings,
         tool_policy=bind_live_tools(spec.model_functions, tool_assembly.tool_middleware),
@@ -2386,7 +2377,6 @@ def create_agent(
     model: TurnModel,
     plugins: ConfigPlugins,
     include_interactive_questions: bool = True,
-    outside_matrix: bool = False,
     tool_function_filter: Callable[[ToolFunction], bool] | None = None,
     delegation_depth: int = 0,
     refresh_scheduler: KnowledgeRefreshScheduler | None = None,
@@ -2424,8 +2414,6 @@ def create_agent(
         include_interactive_questions: Whether to include the interactive
             question authoring prompt. Set to False for channels that do not
             support Matrix reaction-based question flows.
-        outside_matrix: Whether the turn answers outside Matrix, through the OpenAI-compatible
-            API or a headless run, so the identity names no Matrix ID.
         tool_function_filter: Optional policy applied to each fully resolved
             function after normal toolkit construction.
         delegation_depth: Current delegation nesting depth. Used to prevent
@@ -2471,7 +2459,6 @@ def create_agent(
             model=model,
             provider=provider,
             plugins=plugins,
-            outside_matrix=outside_matrix,
             tool_function_filter=tool_function_filter,
             delegation_depth=delegation_depth,
             supports_native_tool_approval=supports_native_tool_approval,
@@ -2483,6 +2470,8 @@ def create_agent(
             owner_tool_offers=owner_tool_offers,
             require_persona_tool_routes=require_persona_tool_routes,
         )
+    channel = execution_channel(execution_identity)
+    outside_matrix = channel in ("openai_compat", "headless")
     with _agent_create_timing("resolve_runtime"):
         agent_runtime = resolve_agent_runtime(
             agent_name,
@@ -2646,8 +2635,7 @@ def create_agent(
         runtime_paths,
         agent_runtime,
         model_name=model.model_name,
-        outside_matrix=outside_matrix,
-        headless=execution_identity is not None and execution_identity.channel == "headless",
+        channel=channel,
         local_tool_names=tool_assembly.local_tool_names,
         tools=plugins.tools,
         worker_routed_tool_names=tool_assembly.worker_routed_tool_names,
@@ -2753,10 +2741,7 @@ def create_agent(
         request_template=ModelRequest(
             messages=(),
             deferred_tools=deferred_tools,
-            overrides=RequestOverrides(
-                wait_for_connectivity=not outside_matrix
-                and (execution_identity is None or execution_identity.channel == "matrix"),
-            ),
+            overrides=RequestOverrides(wait_for_connectivity=channel == "matrix"),
         ),
         history_settings=agent.history_settings,
         tool_policy=bind_live_tools(

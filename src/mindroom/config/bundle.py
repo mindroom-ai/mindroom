@@ -22,7 +22,9 @@ from mindroom.constants import exported_process_env, resolve_runtime_paths
 from mindroom.file_locks import advisory_file_lock
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
+
+    from mindroom.constants import RuntimePaths
 
 __all__ = [
     "BundleChange",
@@ -406,7 +408,21 @@ def _require_source_only(target: Path, stage: Path, config: Path) -> None:
         raise ValueError(msg)
 
 
-def install_config_bundle(
+def _retains_revision(root: Path, revision: str | None) -> bool:
+    return root.exists() and (revision is None or _active_revision(root) == revision)
+
+
+def _bootstrap_bundle_root(source: Path, target: Path, *, initialize_only: bool, revision: str | None) -> Path:
+    if initialize_only:
+        if _retains_revision(target, revision):
+            return target
+        pending = target.with_name(f".{target.name}.pending")
+        if not target.exists() and _retains_revision(pending, revision):
+            return pending
+    return _validate_source(source, target)
+
+
+def install_config_bundle(  # noqa: C901 - keep preflight, recovery and publication in order
     source: Path,
     target: Path,
     *,
@@ -417,6 +433,8 @@ def install_config_bundle(
     expected_digest: str | None = None,
     revision: str | None = None,
     process_env: dict[str, str] | None = None,
+    storage_path: Path | None = None,
+    storage_preflight: Callable[[RuntimePaths], object] | None = None,
 ) -> BundleInstallResult:
     """Stage, validate and publish a tree; keep the prior tree at TARGET.previous.
 
@@ -426,12 +444,35 @@ def install_config_bundle(
     Initialize-only preserves an existing directory when the revision is absent or matches.
     Force permits authored replacement, never invalid configuration.
     Source-only refuses a change outside the active and candidate YAML/include sources.
+    Startup preflights the effective environment at the install path before writing, then rechecks staged revisions.
     """
     _validate_revision(revision)
     target = _validate_target(target, config, initialize_only=initialize_only, force=force)
+    candidate_env = exported_process_env() if process_env is None else process_env
+
+    def preflight(bundle_root: Path | None = None) -> None:
+        if storage_preflight is None:
+            return
+        bundle_root = bundle_root or _bootstrap_bundle_root(
+            source,
+            target,
+            initialize_only=initialize_only,
+            revision=revision,
+        )
+        storage_preflight(
+            resolve_runtime_paths(
+                config_path=target / config,
+                config_dir=(target / config).parent,
+                process_env=candidate_env,
+                storage_path=storage_path,
+                env_file_source=(bundle_root / config).parent / ".env",
+            ),
+        )
+
+    preflight()
     with advisory_file_lock(target.with_name(f".{target.name}.lock")):
         _finish_rotation(target)
-        if initialize_only and target.exists() and (revision is None or _active_revision(target) == revision):
+        if initialize_only and _retains_revision(target, revision):
             return BundleInstallResult("initialized", target / config)
         source = _validate_source(source, target)
         stage = Path(tempfile.mkdtemp(prefix=f".{target.name}.stage-", dir=target.parent))
@@ -439,9 +480,11 @@ def install_config_bundle(
             shutil.copytree(source, stage, dirs_exist_ok=True, symlinks=True)
             # Check again after copying so links cannot enter the validated tree.
             _tree_digest(stage)
+            preflight(stage)
             runtime = resolve_runtime_paths(
                 config_path=stage / config,
-                process_env=exported_process_env() if process_env is None else process_env,
+                process_env=candidate_env,
+                storage_path=storage_path,
             )
             loaded = load_config(runtime)
             digest = _tree_digest(stage)

@@ -76,7 +76,12 @@ from mindroom.runtime_env_policy import COMPUTER_ALLOWED_ORIGINS_ENV
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.invocation import CallResult, ToolCallContext, run_tool_call
 from mindroom.tool_system.plugins import config_plugins, dispose_plugins, prepare_plugins, publish_plugins
-from mindroom.tool_system.runtime_context import ToolRuntimeContext, emit_custom_event, tool_runtime_context
+from mindroom.tool_system.runtime_context import (
+    ToolRuntimeContext,
+    custom_event_scope,
+    emit_custom_event,
+    tool_runtime_context,
+)
 from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
 from mindroom.tool_system.toolkits import toolkit_function
 from mindroom.turn_origin import classify_turn_origin
@@ -423,7 +428,7 @@ class LoadedPlugin:
         context = await self._turn_context(agent, sender, room, event_id)
         if event not in _TURN_EVENTS:
             # A custom event comes from a tool call, so it runs as that call emits it, in the call's conversation.
-            with tool_runtime_context(context):
+            with tool_runtime_context(context), custom_event_scope():
                 return await emit_custom_event(fields["source_plugin"], event, fields["payload"])
         base = context.hooks.context_kwargs(
             event,

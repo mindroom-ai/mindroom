@@ -142,6 +142,10 @@ class WarmCacheUnavailableError(RuntimeError):
     """A warm-cache-only request was not dispatched because its route or cache could not be guaranteed."""
 
 
+class RequiredInputUnavailableError(RuntimeError):
+    """An uncommitted continuation could not be served by any route with its required input."""
+
+
 class ModelOutputLimitError(RuntimeError):
     """A run stopped at the output limit before the model could return text or complete its tool calls."""
 
@@ -226,6 +230,7 @@ __all__ = [
     "ProviderError",
     "ProviderUnavailable",
     "RateLimited",
+    "RequiredInputUnavailableError",
     "WarmCacheUnavailableError",
     "fails_over",
     "incomplete_stream_error",

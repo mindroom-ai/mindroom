@@ -35,20 +35,21 @@ class SkillTree:
         """Count the bytes in active regular files."""
         return sum(entry.st_size for entry in self.active_files.values())
 
-    def opaque_files(self, skill_fd: int) -> frozenset[str]:
-        """Find non-UTF-8 or NUL-containing support files; refuse an unbounded content scan."""
+    def text_support_sizes(self, skill_fd: int) -> dict[str, int]:
+        """Count decoded characters in UTF-8 support files, excluding opaque files."""
         if self.total_bytes > MAX_READ_BYTES:
             msg = "Skill is too large to classify its files (64 MiB limit)."
             raise SkillEditError(msg)
-        return frozenset(
-            path
+        return {
+            path: size
             for path, info in self.active_files.items()
-            if path != SKILL_FILENAME and not _is_text(skill_fd, path, info.st_size)
-        )
+            if path != SKILL_FILENAME and (size := _text_size(skill_fd, path, info.st_size)) is not None
+        }
 
 
-def _is_text(skill_fd: int, path: str, size: int) -> bool:
+def _text_size(skill_fd: int, path: str, size: int) -> int | None:
     decoder = codecs.getincrementaldecoder("utf-8")()
+    chars = 0
     with open_regular_file_within_root(skill_fd, path) as file_fd:
         try:
             while data := os.read(file_fd, min(65_536, size + 1)):
@@ -57,12 +58,11 @@ def _is_text(skill_fd: int, path: str, size: int) -> bool:
                     msg = f"Skill file {path!r} grew during classification; retry with its current contents."
                     raise SkillEditError(msg)
                 if b"\0" in data:
-                    return False
-                decoder.decode(data)
-            decoder.decode(b"", final=True)
+                    return None
+                chars += len(decoder.decode(data))
+            return chars + len(decoder.decode(b"", final=True))
         except UnicodeDecodeError:
-            return False
-    return True
+            return None
 
 
 def inventory_skill_tree(skill_fd: int) -> SkillTree:

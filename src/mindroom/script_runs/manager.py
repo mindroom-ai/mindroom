@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 from weakref import WeakValueDictionary
 
+from mindroom.agent_cli_launchers import local_agent_cli_bin_dir
 from mindroom.ai_policy import agent_ai_policy_scope
 from mindroom.background_tasks import run_blocking_until_complete, run_coroutine_until_complete
 from mindroom.config.resolution import agent_policy
@@ -29,6 +30,7 @@ from mindroom.path_confinement import (
     resolve_path_within_root,
     write_file_within_root,
 )
+from mindroom.runtime_env_policy import scrub_active_service_venv_env
 from mindroom.script_runs import launch_contract
 from mindroom.script_runs.models import (
     TERMINAL_SCRIPT_RUN_STATES,
@@ -722,6 +724,11 @@ class ScriptRunManager:
         )
         return [run for run in runs if run.run_kind == "script"]
 
+    def is_run_busy(self, run_id: str) -> bool:
+        """Return whether an in-process operation currently holds the run lock."""
+        lock = self._run_locks.get(run_id)
+        return lock is not None and lock.locked()
+
     async def reconcile_durable(
         self,
         *,
@@ -897,11 +904,12 @@ class ScriptRunManager:
         if ready.cancel_requested_at is not None:
             return await self._complete_cancel_before_spawn(ready)
         socket_path = await asyncio.to_thread(ensure_shell_supervisor)
-        environment = {**os.environ, **context.runtime_paths.process_env}
-        # The script runs on MindRoom's interpreter, so its `mindroom-agent` comes first on PATH.
+        inherited_env = {**os.environ, **context.runtime_paths.process_env}
+        environment = scrub_active_service_venv_env(inherited_env, process_env=inherited_env, cwd=workspace)
+        # Keep our CLI on PATH without also exposing the service interpreter or package installers.
+        launcher_bin = await asyncio.to_thread(local_agent_cli_bin_dir, context.runtime_paths.storage_root)
         environment["PATH"] = (
-            subprocess_path_with_prepends(environment.get("PATH"), prepend_entries=(str(Path(sys.executable).parent),))
-            or ""
+            subprocess_path_with_prepends(environment.get("PATH"), prepend_entries=(launcher_bin,)) or launcher_bin
         )
         try:
             refusal = await launch_supervised_script(
@@ -1176,11 +1184,8 @@ class ScriptRunManager:
             raise ScriptRunManagerError(msg)
         if backend is None or run.worker_id is None or run.worker_key is None:
             return None
-        workers = await asyncio.to_thread(backend.list_workers, include_idle=True)
-        return next(
-            (worker for worker in workers if worker.worker_id == run.worker_id and worker.worker_key == run.worker_key),
-            None,
-        )
+        worker = await asyncio.to_thread(backend.get_worker, run.worker_key)
+        return worker if worker is not None and worker.worker_id == run.worker_id else None
 
     def worker_backend_for(self, run: ScriptRunRecord) -> WorkerBackend | None:
         """Return the published backend only when it is the run's exact owning cleanup backend."""

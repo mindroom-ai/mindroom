@@ -997,7 +997,7 @@ def test_format_tool_started_redacts_top_level_key_value_secret_args() -> None:
 def test_format_tool_started_survives_structured_redaction_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     """A failed argument redaction must not abort tool event formatting."""
 
-    def raise_redaction_error(_value: str) -> str:
+    def raise_redaction_error(_value: str, **_kwargs: object) -> str:
         raise RuntimeError
 
     monkeypatch.setattr(redaction, "_redact_secret_assignments", raise_redaction_error)

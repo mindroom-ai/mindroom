@@ -11,7 +11,7 @@ from mindroom.authorization import responder_candidate_entities_from_cached_room
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.matrix.conversation_hydration import readable_event
 from mindroom.matrix.event_info import EventInfo
-from mindroom.matrix.joined_members import read_joined_members
+from mindroom.matrix.joined_members import read_joined_room
 
 if TYPE_CHECKING:
     from mindroom.agent_reply_membership import AgentReplyMembershipIndex
@@ -33,22 +33,6 @@ class ModelPickerScope:
     def entity_names(self) -> tuple[str, ...]:
         """The responding entities' names, in the order of their accounts."""
         return tuple(name for name, _ in self.entity_user_ids)
-
-
-async def _joined_room(client: nio.AsyncClient, room_id: str) -> nio.MatrixRoom | None:
-    """Read current joined membership without modifying nio's owned room projection."""
-    current = client.rooms.get(room_id)
-    if current is None:
-        return None
-    response = await read_joined_members(client, room_id)
-    if not isinstance(response, nio.JoinedMembersResponse) or response.room_id != room_id:
-        return None
-    room = nio.MatrixRoom(room_id, client.user_id)
-    room.canonical_alias = current.canonical_alias
-    for member in response.members:
-        room.add_member(member.user_id, member.display_name, member.avatar_url)
-    room.members_synced = True
-    return room
 
 
 async def model_picker_thread_root_denial(client: nio.AsyncClient, room_id: str, thread_id: str) -> str | None:
@@ -90,7 +74,7 @@ async def validate_model_picker_scope(  # noqa: PLR0911
     registry = entity_identity_registry(config, runtime_paths)
     required = {requester_user_id, client.user_id}
     try:
-        before = await _joined_room(client, room_id)
+        before = await read_joined_room(client, room_id)
         if before is None:
             return "room_unavailable"
         if not required.issubset(before.users):
@@ -98,7 +82,7 @@ async def validate_model_picker_scope(  # noqa: PLR0911
         if thread_id is not None:
             if (denial := await model_picker_thread_root_denial(client, room_id, thread_id)) is not None:
                 return denial
-            after = await _joined_room(client, room_id) if recheck_membership else before
+            after = await read_joined_room(client, room_id) if recheck_membership else before
         else:
             after = before
     except (nio.EncryptionError, OSError, TimeoutError):

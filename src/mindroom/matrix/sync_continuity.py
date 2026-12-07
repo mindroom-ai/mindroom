@@ -22,11 +22,12 @@ __all__ = ["SyncContinuityRecord", "SyncContinuityStore", "migrate_legacy_sync_c
 _RECORD_VERSION = "mindroom-sync-continuity-v4"
 
 
-def migrate_legacy_sync_continuity_files(storage_root: Path) -> int:
+def migrate_legacy_sync_continuity_files(storage_root: Path, *, blockers: list[str] | None = None) -> int:
     """Converge legacy join fences using the current store's locked reader."""
     return migrate_legacy_sync_continuity_records(
         storage_root,
         current_version=_RECORD_VERSION,
+        blockers=blockers,
         load_record=lambda root, stem: SyncContinuityStore(root, stem).load(),
     )
 

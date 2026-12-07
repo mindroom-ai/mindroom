@@ -8,10 +8,12 @@ import sys
 import time
 import unicodedata
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import TYPE_CHECKING, Any, Protocol
 
-from mindroom.desktop import macos_capture, macos_imageio, macos_input, macos_paste, os_safety
+from mindroom.desktop import macos_capture, macos_imageio, macos_input, macos_paste
 from mindroom.desktop.accessibility import (
+    PRIMARY_SCREEN_APP_ID,
     AccessibilityActionOutcomeUnknownError,
     AccessibilityBackend,
     AccessibilityCapture,
@@ -23,8 +25,12 @@ from mindroom.desktop.accessibility import (
     DesktopApp,
     DesktopRect,
     KeyboardTarget,
+    app_access_refusal,
     create_accessibility_backend,
     rect_inside,
+    require_app_input_access,
+    require_app_observation_access,
+    require_safe_app_access,
 )
 from mindroom.desktop.displays import DisplayGeometry, DisplayMappingError, display_for_region, macos_displays
 from mindroom.desktop.input import (
@@ -34,7 +40,7 @@ from mindroom.desktop.input import (
     normalize_key_chord,
 )
 from mindroom.desktop.native_config import MAX_JPEG_QUALITY, MIN_JPEG_QUALITY
-from mindroom.desktop.os_safety import UserInterruptedError, protected_security_app_error, tag_macos_synthetic_event
+from mindroom.desktop.os_safety import DesktopGUIError, UserInterruptedError, tag_macos_synthetic_event
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -48,7 +54,7 @@ class BackgroundClickEffectUnverifiedError(AccessibilityActionOutcomeUnknownErro
     """Background click events were posted, but their effect could not be verified."""
 
 
-class DesktopProviderError(RuntimeError):
+class DesktopProviderError(DesktopGUIError):
     """One local desktop operation was rejected or failed."""
 
 
@@ -133,10 +139,6 @@ class DesktopProvider(Protocol):
 
     def status(self) -> dict[str, object]:
         """Return coarse screen, cursor, and accessibility status."""
-        ...
-
-    def set_all_apps(self, enabled: bool) -> None:
-        """Extend app targeting from the saved apps to every app but MindRoom's own, or end that."""
         ...
 
     def list_apps(self) -> list[DesktopApp]:
@@ -391,6 +393,7 @@ class PyAutoGuiDesktopProvider:
         self._display_geometry = macos_displays if sys.platform == "darwin" else self._primary_display_geometry
         self._max_screenshot_width = max_screenshot_width
         self._jpeg_quality = jpeg_quality
+        self._allowed_app_ids = allowed_app_ids
         self._accessibility = accessibility_backend or create_accessibility_backend(
             allowed_app_ids,
             self._screen_size,
@@ -412,10 +415,6 @@ class PyAutoGuiDesktopProvider:
             "accessibility": self._accessibility.availability(),
             "displays": displays,
         }
-
-    def set_all_apps(self, enabled: bool) -> None:
-        """Follow the bridge's live control scope: every app but MindRoom's own, or only the saved ones."""
-        self._accessibility.all_apps = enabled
 
     def reset_ax_enablements(self) -> int:
         """Restore any per-app macOS AX enablement attributes flipped during this session."""
@@ -502,10 +501,11 @@ class PyAutoGuiDesktopProvider:
         *,
         screen_width: int,
         screen_height: int,
+        before_capture: Callable[[], None],
     ) -> tuple[macos_imageio.EncodedCapture | None, PillowImage | None]:
         _validate_region(region, screen_width=screen_width, screen_height=screen_height)
-        if (blocked := os_safety.find_visible_protected_security_app()) is not None:
-            raise DesktopProviderError(protected_security_app_error(blocked, via_primary_screen=True))
+        if refusal := app_access_refusal(PRIMARY_SCREEN_APP_ID):
+            raise DesktopProviderError(refusal)
         encoded: macos_imageio.EncodedCapture | None = None
         image: PillowImage | None = None
         if self._capture_screen is _capture_macos_primary_screen:
@@ -515,8 +515,10 @@ class PyAutoGuiDesktopProvider:
                 screen_height=screen_height,
                 max_width=self._max_screenshot_width,
                 jpeg_quality=self._jpeg_quality,
+                before_capture=before_capture,
             )
         else:
+            before_capture()
             image = self._capture_screen()
             source_width, source_height = image.size
             left = round(region.x * source_width / screen_width)
@@ -524,14 +526,16 @@ class PyAutoGuiDesktopProvider:
             right = round((region.x + region.width) * source_width / screen_width)
             bottom = round((region.y + region.height) * source_height / screen_height)
             image = image.crop((left, top, right, bottom))
-        if (blocked := os_safety.find_visible_protected_security_app()) is not None:
-            raise DesktopProviderError(protected_security_app_error(blocked, via_primary_screen=True))
+        if refusal := app_access_refusal(PRIMARY_SCREEN_APP_ID):
+            raise DesktopProviderError(refusal)
         return encoded, image
 
     def _capture_target_window_region(
         self,
         target: AccessibilityCapture,
         region: DesktopRect,
+        *,
+        before_capture: Callable[[], None],
     ) -> tuple[macos_imageio.EncodedCapture | None, PillowImage | None]:
         assert target.process_id is not None
         if self._capture_app_window is None:
@@ -546,7 +550,9 @@ class PyAutoGuiDesktopProvider:
                 allow_xpc_panel=target.allow_xpc_panel,
                 max_width=self._max_screenshot_width,
                 jpeg_quality=self._jpeg_quality,
+                before_capture=before_capture,
             )
+        before_capture()
         return (
             None,
             self._capture_app_window(
@@ -564,14 +570,16 @@ class PyAutoGuiDesktopProvider:
         region = target.state.window
         screen_width, screen_height = self._screen_size()
         display = self._mapped_display(region)
+        before_capture = partial(require_app_observation_access, app_id, self._allowed_app_ids)
         if target.process_id is None:
             encoded, image = self._capture_primary_screen_region(
                 region,
                 screen_width=screen_width,
                 screen_height=screen_height,
+                before_capture=before_capture,
             )
         else:
-            encoded, image = self._capture_target_window_region(target, region)
+            encoded, image = self._capture_target_window_region(target, region, before_capture=before_capture)
         if self._mapped_display(region) != display:
             msg = "The display changed during capture; request fresh app state."
             raise DesktopProviderError(msg)
@@ -776,6 +784,7 @@ class PyAutoGuiDesktopProvider:
         self,
         target: KeyboardTarget,
         *,
+        app_id: str,
         process_id: int,
         text: str,
         is_interrupted: Callable[[], bool] | None,
@@ -814,7 +823,8 @@ class PyAutoGuiDesktopProvider:
             target_pid,
             resolved_window_id,
             text,
-            before_chunk=_interruptible_chunk_guard(target, is_interrupted, guard=chunk_guard),
+            before_chunk=_interruptible_chunk_guard(target, is_interrupted, app_id=app_id, guard=chunk_guard),
+            before_focus=partial(_require_typing_delivery_access, target, is_interrupted, app_id),
         )
 
     def type_text(
@@ -858,14 +868,23 @@ class PyAutoGuiDesktopProvider:
                 allow_value_change=allow_value_change,
             )
         if sys.platform == "darwin" and target.process_id is not None:
-            self._type_text_background(target, process_id=target.process_id, text=text, is_interrupted=is_interrupted)
+            self._type_text_background(
+                target,
+                app_id=app_id,
+                process_id=target.process_id,
+                text=text,
+                is_interrupted=is_interrupted,
+            )
             return
-        chunk_guard = _interruptible_chunk_guard(target, is_interrupted)
+        chunk_guard = _interruptible_chunk_guard(target, is_interrupted, app_id=app_id)
         if sys.platform == "darwin":
             _type_macos_unicode(text, before_chunk=chunk_guard)
         else:
-            chunk_guard()
-            self._pyautogui.write(text, interval=0.01)
+            # PyAutoGUI sleeps between keys without rechecking policy during a write.
+            chunk_size = 32
+            for start in range(0, len(text), chunk_size):
+                chunk_guard()
+                self._pyautogui.write(text[start : start + chunk_size], interval=0.01)
 
     def scroll(
         self,
@@ -1580,15 +1599,18 @@ def _validate_region(region: DesktopRect, *, screen_width: int, screen_height: i
         raise DesktopProviderError(msg)
 
 
-def _capture_macos_primary_screen_cgimage() -> object:
+def _capture_macos_primary_screen_cgimage(*, before_capture: Callable[[], None] | None = None) -> object:
     """Capture the primary macOS display as a raw ``CGImage``."""
     import Quartz  # noqa: PLC0415
 
     if not Quartz.CGPreflightScreenCaptureAccess():  # ty: ignore[missing-attribute]
         msg = "macOS Screen Recording permission is required for desktop screenshots."
         raise DesktopProviderError(msg)
+    display_id = int(Quartz.CGMainDisplayID())  # ty: ignore[missing-attribute]
+    if before_capture is not None:
+        before_capture()
     try:
-        return macos_capture.capture_display(int(Quartz.CGMainDisplayID()))  # ty: ignore[missing-attribute]
+        return macos_capture.capture_display(display_id, before_capture=before_capture)
     except macos_capture.MacOSCaptureError as exc:
         raise DesktopProviderError(str(exc)) from exc
 
@@ -1605,9 +1627,10 @@ def _capture_macos_primary_screen_fast(
     screen_height: int,
     max_width: int,
     jpeg_quality: int,
+    before_capture: Callable[[], None],
 ) -> tuple[macos_imageio.EncodedCapture | None, PillowImage | None]:
     """Use native CoreGraphics crop + ImageIO JPEG fast-path, falling back to Pillow."""
-    cg_image = _capture_macos_primary_screen_cgimage()
+    cg_image = _capture_macos_primary_screen_cgimage(before_capture=before_capture)
     target_cg: object | None = cg_image
     needs_crop = not (
         region.x == 0 and region.y == 0 and region.width == screen_width and region.height == screen_height
@@ -1647,6 +1670,7 @@ def _capture_macos_window_cgimage(
     *,
     attached_sheets: tuple[AttachedSheetCapture, ...] = (),
     allow_xpc_panel: bool = False,
+    before_capture: Callable[[], None] | None = None,
 ) -> object:
     """Capture the one Core Graphics window matching the revalidated AX target as a raw ``CGImage``."""
     import Quartz  # noqa: PLC0415
@@ -1661,6 +1685,8 @@ def _capture_macos_window_cgimage(
         expected_window_id=window_id,
         allow_xpc_panel=allow_xpc,
     )
+    if before_capture is not None:
+        before_capture()
     try:
         cg_image = macos_capture.capture_window(
             resolved_window_id,
@@ -1668,6 +1694,7 @@ def _capture_macos_window_cgimage(
             region,
             attached_sheets=attached_sheets,
             allow_xpc_panel=allow_xpc,
+            before_capture=before_capture,
         )
     except macos_capture.MacOSCaptureError as exc:
         raise DesktopProviderError(str(exc)) from exc
@@ -1713,6 +1740,7 @@ def _capture_macos_window_fast(
     allow_xpc_panel: bool = False,
     max_width: int,
     jpeg_quality: int,
+    before_capture: Callable[[], None],
 ) -> tuple[macos_imageio.EncodedCapture | None, PillowImage | None]:
     """Encode a captured macOS window ``CGImage`` directly via ImageIO, falling back to Pillow."""
     cg_image = _capture_macos_window_cgimage(
@@ -1721,6 +1749,7 @@ def _capture_macos_window_fast(
         window_id,
         attached_sheets=attached_sheets,
         allow_xpc_panel=allow_xpc_panel,
+        before_capture=before_capture,
     )
     encoded = macos_imageio.encode_cgimage_to_jpeg(cg_image, max_width=max_width, jpeg_quality=jpeg_quality)
     if encoded is not None:
@@ -1887,10 +1916,22 @@ def _pillow_image_from_macos_capture(cg_image: object) -> PillowImage:
         return image.copy()
 
 
+def _require_typing_delivery_access(
+    target: KeyboardTarget,
+    is_interrupted: Callable[[], bool] | None,
+    app_id: str,
+) -> None:
+    require_safe_app_access(input_posted=target.input_started)
+    require_app_input_access(app_id, input_posted=target.input_started)
+    if is_interrupted is not None and is_interrupted():
+        raise UserInterruptedError(input_sent=target.input_started)
+
+
 def _interruptible_chunk_guard(
     target: KeyboardTarget,
     is_interrupted: Callable[[], bool] | None,
     *,
+    app_id: str,
     guard: Callable[[], None] | None = None,
 ) -> Callable[[], None]:
     check = target if guard is None else guard
@@ -1898,9 +1939,10 @@ def _interruptible_chunk_guard(
     def checked() -> None:
         if is_interrupted is not None and is_interrupted():
             raise UserInterruptedError(input_sent=target.input_started)
+        require_app_input_access(app_id, input_posted=target.input_started)
         check()
-        if is_interrupted is not None and is_interrupted():
-            raise UserInterruptedError(input_sent=target.input_started)
+        # Lock state may change during AX or visibility checks, even with no app PID.
+        _require_typing_delivery_access(target, is_interrupted, app_id)
         target.mark_input_started()
 
     return checked

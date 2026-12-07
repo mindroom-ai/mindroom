@@ -17,7 +17,6 @@ from contextlib import asynccontextmanager, contextmanager, nullcontext, suppres
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
-from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Self, cast
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
@@ -126,6 +125,7 @@ from tests.conftest import (
     runtime_paths_for,
     swap_fleet_bot,
 )
+from tests.listener_helpers import record_listener_sockets, record_probe_sockets
 from tests.matrix_state_helpers import save_matrix_state
 
 
@@ -213,6 +213,7 @@ async def test_redacted_event_ids_read_only_synced_running_bots(tmp_path: Path) 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
     from contextlib import AbstractContextManager
+    from pathlib import Path
 
     from mindroom.event_journal.store import EventJournalStore
     from mindroom.orchestration.script_runtime import ScriptRuntimeLifecycle
@@ -247,6 +248,7 @@ def _startup_config_loaded() -> AbstractContextManager[AsyncMock]:
 def _mock_runtime_orchestrator() -> MagicMock:
     """Create a lifecycle test double with the runtime readiness contract."""
     orchestrator = MagicMock()
+    orchestrator._bind_event_journal = AsyncMock()
     orchestrator._runtime_ready_event = asyncio.Event()
     orchestrator.wait_until_runtime_ready = orchestrator._runtime_ready_event.wait
     return orchestrator
@@ -605,7 +607,10 @@ async def test_a_failed_start_lets_the_dashboard_api_finish_its_own_shutdown(tmp
 
 
 @pytest.mark.asyncio
-async def test_probes_see_a_live_process_that_is_not_ready_while_conversation_storage_converts(tmp_path: Path) -> None:
+async def test_probes_see_a_live_process_that_is_not_ready_while_conversation_storage_converts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The first start after an upgrade converts before the API binds; probes answer meanwhile and stop when it ends.
 
     A container's startup and liveness probes then pass while a large conversion and the config load run, and
@@ -619,8 +624,9 @@ async def test_probes_see_a_live_process_that_is_not_ready_while_conversation_st
         finder.bind(("127.0.0.1", 0))
         port = finder.getsockname()[1]
     seen: dict[str, httpx.Response] = {}
+    created = record_probe_sockets(monkeypatch)
 
-    async def convert(_runtime_paths: object) -> None:
+    async def convert(_runtime_paths: object, **_kwargs: object) -> None:
         async with httpx.AsyncClient(trust_env=False) as client:
             seen["health"] = await client.get(f"http://127.0.0.1:{port}/api/health")
             seen["ready"] = await client.get(f"http://127.0.0.1:{port}/api/ready")
@@ -650,10 +656,9 @@ async def test_probes_see_a_live_process_that_is_not_ready_while_conversation_st
         503,
         {"status": "starting", "detail": "Converting conversation storage"},
     )
-    # The real API binds the address once the conversion ends; until then nothing answers for it.
-    async with httpx.AsyncClient(trust_env=False) as client:
-        with pytest.raises(httpx.ConnectError):
-            await client.get(f"http://127.0.0.1:{port}/api/health")
+    [(probe_sock, bound_port)] = created
+    assert bound_port == port
+    assert probe_sock.fileno() == -1
 
 
 @pytest.mark.asyncio
@@ -1208,8 +1213,10 @@ class TestAgentBot(AgentBotTestBase):
         self,
         tmp_path: Path,
         unused_tcp_port: int,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """With its port set, the plugin origins listener answers while the API serves, and stops with it."""
+        created = record_listener_sockets(monkeypatch)
         port = unused_tcp_port
         config_path = tmp_path / "config.yaml"
         config_path.write_text("router:\n  model: default\n", encoding="utf-8")
@@ -1247,7 +1254,10 @@ class TestAgentBot(AgentBotTestBase):
 
         [answer] = answers
         assert (answer.status_code, answer.headers["content-security-policy"]) == (404, "frame-ancestors 'self'")
-        socket.create_server(("127.0.0.1", port)).close()
+        [(sock, bound_port)] = created
+        assert bound_port == port
+        assert sock.fileno() == -1
+        assert not any(task.get_name() == "plugin_origins_listener" for task in asyncio.all_tasks())
 
     @pytest.mark.asyncio
     async def test_run_api_server_refuses_a_plugin_origin_port_that_is_the_apis(self, tmp_path: Path) -> None:
@@ -1273,8 +1283,10 @@ class TestAgentBot(AgentBotTestBase):
         self,
         tmp_path: Path,
         unused_tcp_port: int,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """With the gateway's token set, its listener answers from the runtime's config while the API serves."""
+        created = record_listener_sockets(monkeypatch)
         port = unused_tcp_port
         config_path = tmp_path / "config.yaml"
         config_path.write_text("router:\n  model: default\n", encoding="utf-8")
@@ -1314,7 +1326,10 @@ class TestAgentBot(AgentBotTestBase):
 
         assert answers == [(401, {"detail": "Unauthorized"}), (200, [])]
         assert get_app_state(api_main.app).tailnet_ssh_status is None
-        socket.create_server(("127.0.0.1", port)).close()
+        [(sock, bound_port)] = created
+        assert bound_port == port
+        assert sock.fileno() == -1
+        assert not any(task.get_name() == "tailnet_ssh_gateway_listener" for task in asyncio.all_tasks())
 
     @pytest.mark.asyncio
     async def test_run_api_server_binds_process_local_script_runtime(self, tmp_path: Path) -> None:
@@ -2387,12 +2402,11 @@ class TestAgentBot(AgentBotTestBase):
         assert runtime_storage.resolve().is_dir()
 
     @pytest.mark.asyncio
-    async def test_orchestrator_main_offloads_initial_storage_setup(
+    async def test_orchestrator_main_offloads_storage_stamp(
         self,
         tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """Initial storage creation must not block the event loop."""
+        """Final storage stamping must not block the event loop."""
         runtime_paths = self._runtime_paths(tmp_path)
         storage_path = runtime_paths.storage_root
         event_loop_thread_id = threading.get_ident()
@@ -2402,22 +2416,20 @@ class TestAgentBot(AgentBotTestBase):
         mock_orchestrator.start = AsyncMock(side_effect=RuntimeError("stop after setup"))
         mock_orchestrator.stop = AsyncMock()
         stall_detector = MagicMock()
-        original_mkdir = Path.mkdir
 
-        def _record_storage_mkdir(path: Path, *args: object, **kwargs: object) -> None:
-            if path == storage_path:
-                setup_thread_ids.append(threading.get_ident())
-                events.append("storage")
-            original_mkdir(path, *args, **kwargs)
+        def _record_stamp(*_args: object, **_kwargs: object) -> tuple[()]:
+            setup_thread_ids.append(threading.get_ident())
+            events.append("stamp")
+            return ()
 
         def _construct_orchestrator(*_args: object, **_kwargs: object) -> MagicMock:
             assert storage_path.is_dir()
             events.append("orchestrator")
             return mock_orchestrator
 
-        monkeypatch.setattr(Path, "mkdir", _record_storage_mkdir)
         with (
             patch("mindroom.orchestrator.setup_logging"),
+            patch("mindroom.orchestrator.finalize_storage_format", side_effect=_record_stamp),
             patch("mindroom.orchestrator.reset_primary_worker_manager"),
             patch(
                 "mindroom.orchestrator.start_event_loop_stall_detector",
@@ -2430,7 +2442,7 @@ class TestAgentBot(AgentBotTestBase):
             await main(log_level="INFO", runtime_paths=runtime_paths, api=False)
 
         start_detector.assert_called_once_with(runtime_paths)
-        assert events == ["storage", "orchestrator"]
+        assert events == ["orchestrator", "stamp"]
         assert len(setup_thread_ids) == 1
         assert setup_thread_ids[0] != event_loop_thread_id
         stall_detector.stop.assert_called_once_with()
@@ -6452,6 +6464,9 @@ async def test_startup_maintenance_waits_for_first_syncs_when_membership_refresh
         events.append("set_runtime_ready")
         ready.set()
 
+    async def enqueue_chroma(_cfg: Config) -> None:
+        events.append("schedule_chroma")
+
     async def tracked_cleanup(_cfg: Config) -> None:
         events.append("cleanup_orphaned_bots")
         cleanup_called.set()
@@ -6462,6 +6477,7 @@ async def test_startup_maintenance_waits_for_first_syncs_when_membership_refresh
     timeout_seconds = 0.15 if ended_by == "timeout" else 10.0
     with (
         _matrix_free_startup(orchestrator),
+        patch.object(orchestrator._knowledge_source_watcher, "schedule_chroma_migrations", side_effect=enqueue_chroma),
         patch.object(orchestrator.agent_reply_memberships, "needs_refresh", return_value=False),
         patch("mindroom.orchestrator.matrix_sync_startup_timeout_seconds", return_value=timeout_seconds),
         patch("mindroom.orchestrator.set_runtime_ready", side_effect=mark_ready),
@@ -6475,7 +6491,7 @@ async def test_startup_maintenance_waits_for_first_syncs_when_membership_refresh
             # while startup maintenance is still gated on the bot's initial sync.
             await asyncio.sleep(0.05)
             assert not cleanup_called.is_set()
-            assert events == ["set_runtime_ready"]
+            assert events == ["schedule_chroma", "set_runtime_ready"]
 
             if ended_by == "first_sync":
                 slow.first_sync_complete = True
@@ -6493,7 +6509,7 @@ async def test_startup_maintenance_waits_for_first_syncs_when_membership_refresh
                 with suppress(asyncio.CancelledError):
                     await runtime_task
 
-    assert events == ["set_runtime_ready", "cleanup_orphaned_bots", "setup_rooms"]
+    assert events == ["schedule_chroma", "set_runtime_ready", "cleanup_orphaned_bots", "setup_rooms"]
 
 
 @pytest.mark.asyncio

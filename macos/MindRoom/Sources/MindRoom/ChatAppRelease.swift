@@ -3,6 +3,7 @@ import Foundation
 /// Finds the MindRoom Chat disk image to install in GitHub's list of releases.
 enum ChatAppRelease {
     static let listURL = URL(string: "https://api.github.com/repos/mindroom-ai/mindroom-chat/releases?per_page=10")!
+    static let releasesURL = URL(string: "https://github.com/mindroom-ai/mindroom-chat/releases")!
     /// The image's name on a release, then the name older releases gave it.
     private static let imageNames = ["MindRoom-Chat.dmg", "MindRoom.dmg"]
     private static let downloads = "https://github.com/mindroom-ai/mindroom-chat/releases/download/"

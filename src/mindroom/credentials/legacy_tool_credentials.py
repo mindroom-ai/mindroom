@@ -33,11 +33,11 @@ _WORKER_COPIES_RECEIPT_NAME = ".primary-tool-settings-removed-from-workers.json"
 logger = get_logger(__name__)
 
 
-async def migrate_tool_credential_defaults(runtime_paths: RuntimePaths) -> None:
+async def migrate_tool_credential_defaults(runtime_paths: RuntimePaths, *, blockers: list[str] | None = None) -> None:
     """Finish the one-time cleanups before any tool is built from stored settings."""
     # Deleting first spares the Daytona cleanup from rewriting, or waiting to read, worker copies that are about to go.
-    await run_blocking_until_complete(_remove_worker_copies_of_primary_tool_settings, runtime_paths)
-    await run_blocking_until_complete(_migrate_daytona_verify_ssl, runtime_paths)
+    await run_blocking_until_complete(_remove_worker_copies_of_primary_tool_settings, runtime_paths, blockers)
+    await run_blocking_until_complete(_migrate_daytona_verify_ssl, runtime_paths, blockers)
 
 
 # LEGACY_COMPAT: Worker-store copies of settings for tools that never run in a worker.
@@ -49,7 +49,7 @@ async def migrate_tool_credential_defaults(runtime_paths: RuntimePaths) -> None:
 # tests/test_legacy_tool_credentials.py::test_a_worker_store_hidden_from_discovery_keeps_the_cleanup_pending,
 # tests/test_legacy_tool_credentials.py::test_a_worker_copy_that_cannot_be_inspected_keeps_the_cleanup_pending,
 # tests/test_legacy_tool_credentials.py::test_startup_cleans_up_before_credentials_are_used.
-def _remove_worker_copies_of_primary_tool_settings(runtime_paths: RuntimePaths) -> None:
+def _remove_worker_copies_of_primary_tool_settings(runtime_paths: RuntimePaths, blockers: list[str] | None) -> None:
     receipt = get_runtime_credentials_manager(runtime_paths).base_path / _WORKER_COPIES_RECEIPT_NAME
     if receipt.exists():
         return
@@ -65,6 +65,8 @@ def _remove_worker_copies_of_primary_tool_settings(runtime_paths: RuntimePaths) 
             documents=removal.removed,
         )
     if removal.failed:
+        if blockers is not None:
+            blockers.append("tool_credentials: worker credential stores could not be cleaned")
         logger.warning(
             "Keeping the worker copy cleanup pending until every worker credential store can be cleaned",
             stores=removal.failed,
@@ -73,7 +75,7 @@ def _remove_worker_copies_of_primary_tool_settings(runtime_paths: RuntimePaths) 
     write_json_file_durable(receipt, {"version": 1})
 
 
-def _migrate_daytona_verify_ssl(runtime_paths: RuntimePaths) -> None:
+def _migrate_daytona_verify_ssl(runtime_paths: RuntimePaths, blockers: list[str] | None) -> None:
     receipt = get_runtime_credentials_manager(runtime_paths).base_path / _RECEIPT_NAME
     if receipt.exists():
         return
@@ -84,6 +86,8 @@ def _migrate_daytona_verify_ssl(runtime_paths: RuntimePaths) -> None:
             stores=update.rewritten,
         )
     if update.unreadable:
+        if blockers is not None:
+            blockers.append("tool_credentials: unreadable Daytona settings")
         logger.warning(
             "Keeping the Daytona TLS cleanup pending until every stored Daytona document can be read",
             unreadable=update.unreadable,

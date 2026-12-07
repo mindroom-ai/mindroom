@@ -100,6 +100,7 @@ def _image(
     deadline: float,
     *,
     window: bool,
+    before_capture: Callable[[], None] | None,
     include_child_windows: bool = False,
 ) -> object:
     import Quartz  # noqa: PLC0415
@@ -123,6 +124,8 @@ def _image(
         # not opt into child windows.
         if hasattr(configuration, "setIncludeChildWindows_"):
             configuration.setIncludeChildWindows_(include_child_windows)
+    if before_capture is not None:
+        before_capture()
     image = _await_result(
         lambda complete: framework.SCScreenshotManager.captureImageWithFilter_configuration_completionHandler_(
             content_filter,
@@ -140,10 +143,12 @@ def _image(
     return image
 
 
-def _hw_capture_window(window_id: int, region: DesktopRect) -> object:
+def _hw_capture_window(window_id: int, region: DesktopRect, *, before_capture: Callable[[], None] | None) -> object:
     """Capture an off-Space window via SkyLight hardware capture with strict geometry validation."""
     import Quartz  # noqa: PLC0415
 
+    if before_capture is not None:
+        before_capture()
     image = macos_skylight.hw_capture_window(window_id)
     if image is None:
         msg = "Off-space window capture is unavailable; move the window onto the active Space and request fresh app state."
@@ -201,16 +206,24 @@ def _capture_sc_window(
     region: DesktopRect,
     deadline: float,
     *,
+    before_capture: Callable[[], None] | None,
     include_child_windows: bool,
     bounds_error: str,
 ) -> object:
     if not window.isOnScreen():
-        return _hw_capture_window(int(window.windowID()), region)
+        return _hw_capture_window(int(window.windowID()), region, before_capture=before_capture)
     content_filter = framework.SCContentFilter.alloc().initWithDesktopIndependentWindow_(window)
     content_rect = _rect(content_filter.contentRect())
     if content_rect.width != region.width or content_rect.height != region.height:
         raise MacOSCaptureError(bounds_error)
-    return _image(framework, content_filter, deadline, window=True, include_child_windows=include_child_windows)
+    return _image(
+        framework,
+        content_filter,
+        deadline,
+        window=True,
+        before_capture=before_capture,
+        include_child_windows=include_child_windows,
+    )
 
 
 def _composite_attached_sheets(
@@ -256,8 +269,9 @@ def capture_window(
     *,
     attached_sheets: tuple[AttachedSheetCapture, ...] = (),
     allow_xpc_panel: bool = False,
+    before_capture: Callable[[], None] | None = None,
 ) -> object:
-    """Capture only the SCWindow matching the already validated CG window, compositing verified attached sheets."""
+    """Capture the bound window and verified sheets, running the guard before each pixel request."""
     framework, objc = _frameworks()
     deadline = time.monotonic() + _CAPTURE_TIMEOUT_SECONDS
     with objc.autorelease_pool():
@@ -277,6 +291,7 @@ def capture_window(
             parent_window,
             region,
             deadline,
+            before_capture=before_capture,
             include_child_windows=include_children,
             bounds_error="ScreenCaptureKit window bounds changed; request fresh app state.",
         )
@@ -299,6 +314,7 @@ def capture_window(
                 sheet_window,
                 sheet.rect,
                 deadline,
+                before_capture=before_capture,
                 include_child_windows=False,
                 bounds_error="ScreenCaptureKit attached sheet bounds changed; request fresh app state.",
             )
@@ -306,8 +322,8 @@ def capture_window(
         return _composite_attached_sheets(parent_image, region, sheet_images) if sheet_images else parent_image
 
 
-def capture_display(display_id: int) -> object:
-    """Capture one explicit display; callers own policy and logical cropping."""
+def capture_display(display_id: int, *, before_capture: Callable[[], None] | None = None) -> object:
+    """Capture one explicit display, running the guard after preflight and before reading pixels."""
     framework, objc = _frameworks()
     deadline = time.monotonic() + _CAPTURE_TIMEOUT_SECONDS
     with objc.autorelease_pool():
@@ -317,7 +333,7 @@ def capture_display(display_id: int) -> object:
             msg = "ScreenCaptureKit could not bind one exact display."
             raise MacOSCaptureError(msg)
         content_filter = framework.SCContentFilter.alloc().initWithDisplay_excludingWindows_(matching[0], [])
-        return _image(framework, content_filter, deadline, window=False)
+        return _image(framework, content_filter, deadline, window=False, before_capture=before_capture)
 
 
 __all__ = [

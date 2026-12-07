@@ -47,7 +47,7 @@ from mindroom.entity_rooms import get_rooms_for_entity
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.types import EVENT_TOOL_BEFORE_CALL
 from mindroom.knowledge.search import AgentKnowledge, KnowledgeSource, KnowledgeSourceDescription
-from mindroom.knowledge.utils import resolve_agent_knowledge_access
+from mindroom.knowledge.utils import _resolve_agent_knowledge_access
 from mindroom.llm.messages import system_text
 from mindroom.matrix.state import MatrixState
 from mindroom.memory.functions import build_memory_prompt_parts
@@ -306,7 +306,7 @@ def test_agent_identity_prompt_can_be_overridden_from_config() -> None:
     openai_compat_agent = _create_agent_for_test(
         "general",
         config,
-        outside_matrix=True,
+        execution_identity=ToolExecutionIdentity("openai_compat", "general", None, None, None, None, None),
     )
 
     assert "## Custom Identity" in _role(agent)
@@ -371,15 +371,15 @@ def test_agent_identity_prompt_uses_persisted_current_matrix_id(tmp_path: Path) 
     assert "@mindroom_general:localhost" not in _role(agent)
 
 
-def test_create_agent_includes_openai_compat_guidance_only_when_requested() -> None:
-    """OpenAI-compatible prompt guidance should be opt-in at agent construction time."""
+def test_create_agent_includes_openai_compat_guidance_only_in_that_channel() -> None:
+    """Only the OpenAI-compatible channel adds its fallback-history prompt guidance."""
     config = _test_config()
 
     matrix_agent = _create_agent_for_test("general", config)
     openai_compat_agent = _create_agent_for_test(
         "general",
         config,
-        outside_matrix=True,
+        execution_identity=ToolExecutionIdentity("openai_compat", "general", None, None, None, None, None),
     )
 
     assert OPENAI_COMPAT_HISTORY_GUIDANCE not in _role(matrix_agent)
@@ -4866,7 +4866,7 @@ def test_agent_knowledge_search_tool_description_lists_configured_sources_by_cap
         },
     )
 
-    knowledge = resolve_agent_knowledge_access("general", config, runtime_paths).knowledge
+    knowledge = _resolve_agent_knowledge_access("general", config, runtime_paths).knowledge
     assert knowledge is not None
     agent = _create_agent_for_test("general", config, knowledge=knowledge)
 
@@ -4908,7 +4908,7 @@ def test_memory_only_agent_gets_semantic_knowledge_search_description(
 
     monkeypatch.setattr("mindroom.knowledge.utils.get_published_index", _get_published_index)
 
-    knowledge = resolve_agent_knowledge_access("general", config, runtime_paths).knowledge
+    knowledge = _resolve_agent_knowledge_access("general", config, runtime_paths).knowledge
     assert knowledge is not None
     agent = _create_agent_for_test("general", config, knowledge=knowledge)
     assert "search_knowledge_base" in _offered(agent)
@@ -4984,7 +4984,7 @@ def test_agent_knowledge_search_tool_description_preserves_colon_space_source_id
         },
     )
 
-    knowledge = resolve_agent_knowledge_access("general", config, runtime_paths).knowledge
+    knowledge = _resolve_agent_knowledge_access("general", config, runtime_paths).knowledge
     assert knowledge is not None
     agent = _create_agent_for_test("general", config, knowledge=knowledge)
     assert "search_knowledge_base" in _offered(agent)
@@ -5549,11 +5549,12 @@ def test_config_rejects_git_backed_private_knowledge_overlapping_template_conten
         )
 
 
-def test_a_team_member_build_opens_no_conversation_database(tmp_path: Path) -> None:
+@pytest.mark.asyncio
+async def test_a_team_member_build_opens_no_conversation_database(tmp_path: Path) -> None:
     """A member saves through its team's store, so building it leaves its own sessions directory untouched."""
     runtime_paths = _runtime_paths(tmp_path)
     config = _bind_runtime_paths(_test_config(), runtime_paths)
-    members = resolve_exact_team_members(
+    members = await resolve_exact_team_members(
         ["calculator"],
         config=config,
         runtime_paths=runtime_paths,
@@ -5567,7 +5568,8 @@ def test_a_team_member_build_opens_no_conversation_database(tmp_path: Path) -> N
     assert not (agent_state_root_path(tmp_path, "calculator") / "sessions").exists()
 
 
-def test_team_member_matches_solo_agent_construction() -> None:
+@pytest.mark.asyncio
+async def test_team_member_matches_solo_agent_construction() -> None:
     """A team-materialized member must equal the same agent built solo, modulo explicit deltas."""
     config = _test_config()
     runtime_paths = runtime_paths_for(config)
@@ -5581,7 +5583,7 @@ def test_team_member_matches_solo_agent_construction() -> None:
         model=turn_model(config, runtime_paths, "calculator"),
         plugins=config_plugins(config, runtime_paths),
     )
-    members = resolve_exact_team_members(
+    members = await resolve_exact_team_members(
         ["calculator"],
         config=config,
         runtime_paths=runtime_paths,

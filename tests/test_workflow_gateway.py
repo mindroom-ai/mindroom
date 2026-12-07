@@ -86,6 +86,21 @@ async def test_script_reads_its_run_submits_a_node_logs_and_finishes(
 
 
 @pytest.mark.asyncio
+async def test_status_route_preserves_lines_and_clears_progress(
+    stack: WorkflowStack,
+    client: httpx.AsyncClient,
+) -> None:
+    """The attempt can overwrite its live status without adding log lines."""
+    reply = await client.post("status", json={"text": "  Checked \n\t samples.  " + "x" * 510})
+    assert (reply.status_code, reply.json()) == (200, {})
+    assert stack.store.get_run(stack.run_id).status_text == "Checked \n\t samples.  " + "x" * 510
+    assert (await client.post("status", json={"text": 42})).status_code == 422
+    assert (await client.post("status", json={"text": None})).status_code == 200
+    assert stack.store.get_run(stack.run_id).status_text is None
+    assert stack.store.log(stack.run_id) == []
+
+
+@pytest.mark.asyncio
 async def test_node_request_over_one_mebibyte_is_413_with_the_byte_count(
     stack: WorkflowStack,
     client: httpx.AsyncClient,
@@ -141,10 +156,11 @@ async def test_superseded_attempt_is_409(stack: WorkflowStack, client: httpx.Asy
         await client.get("nodes/n1"),
         await client.get("results/n1"),
         await client.post("log", json={"text": "late"}),
+        await client.post("status", json={"text": "late"}),
         await client.post("finish", json={"result": "late"}),
     ]
 
-    assert [answer.status_code for answer in answers] == [409] * 6
+    assert [answer.status_code for answer in answers] == [409] * 7
 
 
 @pytest.mark.asyncio

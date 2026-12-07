@@ -68,6 +68,7 @@ from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.settings import ToolConfigOverrideError
+from mindroom.workflow_runs.peer_delivery import reconcile_peer_delivery
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping
@@ -633,7 +634,9 @@ class ToolJobRuntimeCoordinator:
         with tool_runtime_context(context):
             try:
                 spec = await (
-                    continued_workflow_job(job) if job.kind == "workflow" else continued_subagent_job(job, runtime)
+                    continued_workflow_job(job)
+                    if job.kind == "workflow"
+                    else continued_subagent_job(job, runtime, reconcile_run=reconcile_peer_delivery)
                 )
             except DelegationPendingError:
                 # The bot of a run's agent is still starting: a later pass decides.

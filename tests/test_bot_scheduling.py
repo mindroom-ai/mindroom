@@ -1264,6 +1264,7 @@ class TestRouterSkipsSingleAgent:
             "message": None,
             "requester_user_id": "@user:localhost",
             "restrictions": UNRESTRICTED,
+            "command_event_ids": frozenset(),
             "extra_content": None,
             "media_events": None,
             "handled_turn": TurnRecord.create(

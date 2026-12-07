@@ -492,7 +492,7 @@ async def test_a_team_built_with_jobs_on_gets_its_leaders_job_controls_and_notic
         return BackgroundOutcome("completed", "Member result")
 
     try:
-        members = resolve_exact_team_members(
+        members = await resolve_exact_team_members(
             ["alpha", "zeta"],
             config=config,
             runtime_paths=runtime_paths,
@@ -579,7 +579,7 @@ async def test_a_detached_team_turn_s_leader_job_hooks_come_from_the_plugins_its
 
     try:
         publish_hook_plugin(config, runtime_paths, "job-policy", [captured])
-        members = resolve_exact_team_members(
+        members = await resolve_exact_team_members(
             ["alpha", "zeta"],
             config=config,
             runtime_paths=runtime_paths,
@@ -654,7 +654,7 @@ async def test_the_member_that_posts_an_ad_hoc_teams_replies_hears_when_its_jobs
         return BackgroundOutcome("completed", "Member result")
 
     try:
-        members = resolve_exact_team_members(
+        members = await resolve_exact_team_members(
             ["alpha", "zeta"],
             config=config,
             runtime_paths=runtime_paths,

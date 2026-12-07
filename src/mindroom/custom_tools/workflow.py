@@ -7,12 +7,14 @@ import hashlib
 import json
 from collections import Counter
 from contextlib import closing, contextmanager
+from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import uuid4
 
 from mindroom.config.main import Config  # noqa: TC001  # resolved by tool contract introspection
 from mindroom.constants import RuntimePaths  # noqa: TC001  # resolved by tool contract introspection
+from mindroom.custom_tools._model_catalog import format_model_catalog
 from mindroom.delegation.lifecycle import running_child_id, running_child_run
 from mindroom.delegation.state import child_execution_identity
 from mindroom.matrix.event_types import WORKFLOW_ANSWER_EVENT_TYPE
@@ -34,6 +36,7 @@ from mindroom.tool_system.context_scope import (
     get_detached_requester_context,
     get_tool_runtime_context,
 )
+from mindroom.tool_system.output_files import active_tool_output_file_request, current_tool_output_file_request
 from mindroom.tool_system.runtime_context import (
     DetachedToolRuntime,
     ToolRuntimeContext,
@@ -45,7 +48,15 @@ from mindroom.tool_system.worker_routing import durable_conversation_scope
 from mindroom.tools.native_helpers import validate_action_params
 from mindroom.workers.models import ScriptResourceProfileName  # noqa: TC001 - the tool schema reads it at runtime.
 from mindroom.workflow_runs.answers import handle_workflow_answer
-from mindroom.workflow_runs.limits import WorkflowLimits, ceiling, limit_reached, run_usage, validate_max_cost_usd
+from mindroom.workflow_runs.limits import (
+    WorkflowLimits,
+    ceiling,
+    duration_seconds,
+    limit_reached,
+    run_usage,
+    run_usage_with_breakdown,
+    validate_max_cost_usd,
+)
 from mindroom.workflow_runs.models import (
     LIVE_NODE_STATES,
     TERMINAL_RUN_STATES,
@@ -80,6 +91,7 @@ if TYPE_CHECKING:
 
     from mindroom.tool_jobs.runtime import BackgroundJob, ToolJobRuntime
     from mindroom.tool_system.runtime_context import ToolExecutionContext
+    from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.workflow_runs.engine import WorkflowEngine
     from mindroom.workflow_runs.models import WorkflowNode
 
@@ -88,58 +100,31 @@ __all__ = ["WorkflowTools", "continued_workflow_job", "handle_workflow_event", "
 _WORKFLOW_READ = "workflow_read"
 _WORKFLOW_WRITE = "workflow_write"
 _WORKFLOW_WRITE_DESCRIPTION = """\
-Run durable Python workflows for parallel agent or tool work. Headless calls run inline without background jobs.
-- `start`: pass exactly one of `source` (Python), `path` (workspace file), or `name` (saved workflow). Optional: `args` (JSON object), `title`, `max_concurrent`, `resource_profile`, `max_cost_usd`. Room calls normally return a background job handle; nested and headless calls wait for the report.
-- `resume`: continue an ended run by `run_id`; optionally edit with `source` or `path`, pass `rerun=["n4"]`, or raise `max_cost_usd`.
-- `cancel`: stop a run by `run_id`, keeping completed calls for resume.
-- `save`: save a run's script by `run_id` and `name` to `workflows/<name>.py`, with an optional `description`.
+Run durable Python. `start` with one of `source`, `path`, or saved `name` (optional `args`, `title`, `description`, `max_concurrent`, `resource_profile`, `max_cost_usd`); `resume` (optional `source`/`path`/`rerun`), `cancel`, or `save` by `run_id`.
 
-    from mindroom.workflow import agent
-
+    from mindroom.workflow import agent, foreach, parallel, spawn, shell, tool, PartialFailure
     def main(args):
-        topic = args["topic"]
-        return agent(f"Summarize {topic} and cite sources.")
+        try: notes = foreach(args["items"], lambda x: agent(f"Review {x}", agent_name=args.get("agent")))
+        except PartialFailure as e: notes = e.ok
+        checks = parallel([lambda: agent("Review", title="Review changes"), lambda: shell("pytest").output])
+        return spawn("editor", system_prompt="Edit the report").ask(str([notes, checks]))
 
-MindRoom calls `main(args)` synchronously and accepts a text or JSON report. Resume replays Python and reuses saved calls; make writes through `shell()`, `tool()`, or `agent()`, not plain Python. Verify the effects of indeterminate calls before rerunning them.
-Call workflow_read(action="help") for the full mindroom.workflow SDK reference and available agents/models.
+agent(task, *, agent_name=None, title=None, name=None, model=None, system_prompt=None, schema=None, minimal=False, output_path=None, ...): fresh copy by default; title only labels, name addresses peers. shell(cmd) -> .ok, .exit_code, .output. tool("kit.fn", **kwargs) calls tools. status(text) updates live run progress. Return text or JSON; MindRoom calls main(args). Resume replays Python and reuses saved calls: write via shell/tool/agent; check indeterminate effects before rerun.
+Call workflow_read(action="help") for advanced features (peers, shared state, schemas), saved workflows, and available agents and models.
 """
 _WORKFLOW_SDK_GUIDE = """\
-Script authoring (`action="start"`):
-Define `def main(args):` returning the final report (str or JSON); MindRoom calls `main`—do not call it yourself.
-Use 3-6 word titles and saved names of 1-64 characters matching `[a-z0-9][a-z0-9_-]{0,63}`; optionally document saved scripts with the first line of a module docstring and `ARGS = {"arg": "meaning"}`.
+Advanced workflow reference
 
-    from mindroom.workflow import (agent, foreach, parallel, spawn, ask_user, shell, tool, phase, log,
-                                   run, send, inbox, state, now, random, PartialFailure)
-    def main(args):
-        phase("Research")
-        try: notes = foreach(args["topics"], lambda t: agent(f"Research {t}. Cite sources."), name="Research topics")
-        except PartialFailure as e: notes = e.ok  # or leave uncaught to fail run
-        draft = agent("Write report:\\n\\n" + "\\n\\n".join(notes))
-        for _ in range(3):
-            chk = agent("List factual issues:\\n\\n" + draft, schema={"type": "object", "required": ["problems"],
-                        "properties": {"problems": {"type": "array", "items": {"type": "string"}}}})
-            if not chk["problems"]: break
-            draft = agent(f"Fix: {chk['problems']}\\n\\n{draft}")
-        return draft
-    # Multi-turn loop: dev, rev = spawn("dev"), spawn("rev", system="Review diffs. Reply APPROVE or list issues.")
-    #   tests, r = shell(cmd, name="Run tests"), rev.ask("Review `git diff main`."); dev.ask(f"Fix:\\n{tests.output}\\n{r}")
-    # Peers: parallel([lambda: agent("Propose API to 'fe' via send_peer_message; poll read_peer_messages(20) x4; set_shared_state('contract', d); send DONE.", name="be"),
-    #                  lambda: agent("Poll read_peer_messages(20) x4; reply via send_peer_message; stop on DONE.", name="fe")], name="Design API"); return state.get("contract")
-
-SDK:
-- agent(prompt, *, schema=None, name=None, agent=None, model=None, system=None, tools=None, skills=None, knowledge=None, profile=None, minimal=False, timeout=None, output_path=None, dedicated_worker=None, resource_profile=None, sandbox=None, mount_dir=None, mount_read_only=None): fresh copy of you (all tools, no conversation memory—include full context in prompt); returns text or parsed JSON if schema (JSON Schema dict; retries up to 5 turns, then AgentError kind "schema", or "indeterminate" if a turn used tools; mutually exclusive with output_path). agent="other" runs that configured agent; name is label/peer address only. model: from Models below. system: replaces prompt; tools/skills/knowledge: subset lists (require system). profile: subagents/<profile>.md. minimal=True: cheap single-shell copy. timeout: seconds before cancel. output_path: also writes returned answer to caller workspace file. dedicated_worker=True: isolated container; resource_profile: worker size. sandbox=True (or mount_dir with optional mount_read_only=True on self-copy): isolated K8s sandbox pod with only shell/filesystem (no credentials, memory, skills, knowledge, or peer mail). Failures raise AgentError.
-- foreach(items, fn, *, max_concurrent=None, name=None, item_label=None) / parallel([fn1, fn2], *, max_concurrent=None, name=None): run in parallel (up to max_concurrent), returning ordered results (use foreach over items, not lambda lists; may nest). On any failure, waits for siblings then raises PartialFailure (.ok, .results, .errors; uncaught fails run). name labels the group in the run view.
-  By default, foreach items are not used as labels. An item_label callback labels branches; return only safe display text because labels are visible in the room.
-- s = spawn(name, **agent_opts): stateful session; s.ask(message, *, schema=None, timeout=None) continues it (concurrent asks on one session fail; run two sessions via parallel).
-- ask_user(question, options=None): asks user in thread (option buttons or free text); only this branch waits while parallel branches continue.
-- shell(command, *, timeout=3600, tail=2000, cached=True, worker=None, resource_profile=None, sandbox=None, mount_dir=None, mount_read_only=None, workdir=None, name=None) -> .ok, .exit_code, .output (last 50 KiB max; redirect to file for more; worker= reuses a run-scoped K8s pod, sandbox=True/mount_dir= without worker= runs an ephemeral sandbox pod). workdir changes only this command's starting directory. name labels the command in the run view. tool(toolkit, function, /, *, cached=True, **arguments) calls any other tool of yours.
-- phase(title) groups calls (or use with phase(title):); log(text) emits progress; run(name, args=None) runs a saved workflow inline. now() and random() return a UTC datetime and a float in [0, 1), respectively, both remembered across resume.
-- Peers & shared state: every unsandboxed workflow agent automatically has send_peer_message(to, text), read_peer_messages(wait_seconds=0), list_peers(), get_shared_state(key=None), set_shared_state(key, value), ask_user(question, options=None). Address by name, "*" (all unfinished agents), or "script"; tell agents in prompts whom to message. Unread-only cursor: read_peer_messages/inbox return {messages: [{from, text, sent_at}], note?}; waiting frees slot until mail or timeout ("No message arrived within <N> s.")—prefer short bounded loops (10-30s x N rounds); mail to unstarted peers is queued. Script uses send(to, text), inbox(wait_seconds=0), state.get(key, default=None) (returns value directly), state.set(key, value). set_shared_state/state.set accept raw JSON values (don't json.dumps), last-write-wins (one writer/key); get_shared_state(key) returns {key, found, value} (or full dict if omitted).
-
-Durability & execution:
-- Every agent/tool/shell result is persisted; Python glue re-runs on resume—do all writes (files/git/HTTP) via shell(), tool(), or agent(), never plain Python. Use SDK now()/random() in prompts. Pass cached=False to shell()/tool() to re-run external checks on every resume.
-- `action="resume"` reuses saved calls up to the first change (and unchanged foreach/parallel items), rerunning changed calls and everything after. Only proven-unstarted calls auto-retry; calls that may have written (raised tool, agent with tool calls) end indeterminate—check effects, then pass in `rerun`.
-- In a room, top-level `action="start"` needs `background_tool_jobs.enabled: true` and returns a job handle; nested calls wait inline. In headless turns, start and resume wait inline for `{run_id, status, report}` (or `error`); cancel only returns the state of an ended run. To stop a live headless workflow, cancel the awaiting call or send. `workflow_read(action="get")` shows calls, log tail and cost; `workflow_read(action="node")` inspects a call before deciding whether to rerun it. Uncapped unless `max_cost_usd` is set (stops starting calls at limit, finishes running ones, ends interrupted—resume with higher `max_cost_usd`). Agents needing approval wait for a user in rooms; headless workflows cannot ask users or request approval.
+- Fresh copies from agent(task, ...) do not inherit the conversation. Supply context in task. system_prompt replaces the role; tools/skills/knowledge narrow access (require system_prompt). A saved subagents/<profile>.md provides persona options. timeout is seconds; worker/sandbox options match run_subagent. spawn(name, **agent_opts) creates a conversation; use sequential s.ask(message, *, schema=None, timeout=None). Use separate sessions for concurrent asks.
+- agent and ask return parsed JSON with schema (JSON Schema dict); up to 5 turns to match, then AgentError kind "schema", or "indeterminate" if the agent used tools. schema excludes output_path, which saves the answer in the caller workspace.
+  To persist validated JSON, get the value first, then call tool("filesystem.write_file", path=..., content=json.dumps(value, indent=2)). Avoid script-level open() for writes, which repeat on replay. Check for a "Wrote ..." confirmation: errors are returned as text. This requires the owner's filesystem toolkit (use shell() if unavailable), and the node request must fit within 1 MiB. Resume reuses the cached write receipt; rerun the node to recreate a manually deleted file.
+- foreach(items, fn) and parallel([fn1, fn2]) return in input order and wait for siblings before raising PartialFailure (.ok, .results, .errors, .items). max_concurrent caps parallelism; name labels the group; foreach item_label should return room-safe display text. parallel(fn1, fn2) also works; pass callables, not results. shell(cmd, timeout=3600, tail=2000, ...) returns .ok, .exit_code, .output (last 50 KiB); sandbox=True or mount_dir=... selects a sandbox; worker reuses a run-scoped pod; name labels the command; workdir=None uses the default starting directory (an override affects only that command). tool("kit.fn", **kwargs) calls an owner's tool.
+- Unsandboxed children have send_peer_message(to, text), read_peer_messages(wait_seconds=0), list_peers(), get_shared_state(key=None), set_shared_state(key, value, expected_version=None), and ask_user(question, options=None). Name peers in prompts; use "*" for unfinished agents or "script" for the parent. Mail to unstarted peers queues. Reads return unread {messages: [{from, text, sent_at}], note?}; waits free a lane until mail or timeout. Use bounded loops of short waits (10-30s).
+- In scripts, use send(to, text), inbox(wait_seconds=0), state.get(key, default=None) for the value, or state.get_versioned(key) for {found, value, version}, as in get_shared_state(key) (which also returns key; omit key for the full dict). Pass JSON values directly to state.set(key, value, expected_version=...). Omit expected_version for last-write-wins (state.set returns None), use 0 to create only if absent, or use the read version to update only on a match. On conflict the write returns {key, saved: false, conflict: true, version}; read again with state.get_versioned(key) or get_shared_state(key) before retrying. ask_user(question, options=None) waits without blocking other lanes. Headless runs cannot request input or tool approval.
+- phase(title) labels calls (also a context manager); log(text) appends a progress line. status(text) replaces live run progress; status(None) or status("") clears it. now() and random() are remembered across resumes (UTC datetime and float in [0, 1)). tool and shell accept cached=False to repeat external checks on resume.
+- Resume reuses results until a changed call (unchanged fan-out branches are retained). Only proven-unstarted effects auto-retry; indeterminate calls may have written. Inspect workflow_read(action="node") and verify effects before authorizing rerun=["n4"]. workflow_read(action="get") shows status, usage and logs. max_cost_usd stops new calls at the limit, lets active calls finish, and interrupts the run; resume with a higher cap. Top-level room starts normally return jobs; nested/headless calls wait for the report. Room approvals pause the waiting lane.
+- Pass mindroom_output_path="..." to workflow_read(action="node") to save the full node detail as JSON.
+- Save by run_id and name (1-64 chars, [a-z0-9][a-z0-9_-]{0,63}); document with module docstring and ARGS mapping. Start a saved name, or use run(name, args=None) within a script. Use short 3-6 word titles. For model=, use a listed name or name@level, not the ID in parentheses.
 """
 _OWN_RUN = "A call of a run cannot cancel that run or one it is inside. Return from main() or raise to end the script."
 _AT_MOST_ONE_SOURCE = "Give at most one of source or path."
@@ -160,7 +145,17 @@ _READ_ALLOWED: dict[str, frozenset[str]] = {
 }
 _WRITE_ALLOWED: dict[str, frozenset[str]] = {
     "start": frozenset(
-        {"source", "path", "name", "args", "title", "max_concurrent", "resource_profile", "max_cost_usd"},
+        {
+            "source",
+            "path",
+            "name",
+            "args",
+            "title",
+            "description",
+            "max_concurrent",
+            "resource_profile",
+            "max_cost_usd",
+        },
     ),
     "cancel": frozenset({"run_id"}),
     "resume": frozenset({"run_id", "source", "path", "rerun", "max_cost_usd"}),
@@ -232,6 +227,22 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
         )
         self._authoring_context = (runtime_config, agent_name, current_room_id, runtime_paths)
         super().__init__(name="workflow")
+
+    def offered_function(self, function: ToolFunction) -> ToolFunction:
+        """List model choices in the source parameter, outside Claude Code's tool description limit."""
+        config = self._authoring_context[0]
+        if function.name != _WORKFLOW_WRITE or config is None or not config.models:
+            return function
+        properties = function.parameters["properties"]
+        source = properties["source"]
+        description = (
+            "For agent(..., model=...), use a configured name or name@level, not the ID in parentheses.\n"
+            f"{format_model_catalog(config.models)}"
+        )
+        if previous := source.get("description"):
+            description = f"{previous}\n{description}"
+        properties = {**properties, "source": {**source, "description": description}}
+        return replace(function, parameters={**function.parameters, "properties": properties})
 
     @tool(offer_background_after=False, offer_output_path=True)
     async def workflow_read(
@@ -332,10 +343,7 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
                 context.execution_identity.room_id,
                 context.runtime_paths,
             )
-        models = sorted((config.models if config is not None else {}).items())
-        levels = [f"{name}@{model.reasoning.levels[-1]}" for name, model in models if model.reasoning]
-        effort = f" (add an effort as in {levels[0]})" if levels else ""
-        model_names = ", ".join(name for name, _ in models) or "none configured"
+        models = format_model_catalog(config.models if config is not None else {}, prefix="Models")
         agents = config.agents if config is not None else {}
         others = list(agents[agent_name].delegate_to) if agent_name in agents else []
         if paths is not None:
@@ -346,8 +354,8 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
             ]
         saved = await _saved(context) if context is not None else []
         return (
-            f"{_WORKFLOW_SDK_GUIDE}\nModels: {model_names}{effort}."
-            f"\nAgents you can run with agent=: {', '.join(others) or 'none beyond your own'}."
+            f"{_WORKFLOW_SDK_GUIDE}\n{models or 'Models: none configured.'}"
+            f"\nAgents you can run with agent_name=: {', '.join(others) or 'none beyond your own'}."
             f"\nSaved workflows: {json.dumps(saved, ensure_ascii=False)}"
         )
 
@@ -371,9 +379,12 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
         # What each call used, over every time it ran; a call that asked no model has none.
         summary = await asyncio.to_thread(store.usage_summary, run.run_id, attempt=run.attempt)
         used = summary.by_node
+        usage, breakdown = await asyncio.to_thread(run_usage_with_breakdown, store, run.run_id, summary, listed)
         status: dict[str, Any] = {
             "run_id": run.run_id,
             "title": run.title,
+            "description": run.description,
+            "status_text": None if run.state in TERMINAL_RUN_STATES else run.status_text,
             "status": display_run_status(run, calls),
             "attempt": run.attempt,
             "started_at": run.created_at,
@@ -382,7 +393,8 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
             "runtime_seconds_left": run.runtime_seconds_left,
             "logs": [_clip(line, _LOG_LINE_CHARS) for line in logs],
             "counts": dict(Counter(node.state.value for node in calls)),
-            "usage": await asyncio.to_thread(run_usage, store, run.run_id, root_summary=summary),
+            "usage": usage,
+            "breakdown": breakdown,
             "waiting": [
                 {"id": f"n{node.seq}", "label": node.label, "waiting_on": node.waiting_on}
                 for node in calls
@@ -418,16 +430,31 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
         if node is None:
             msg = f"Run {run.run_id} has no call {node_id}."
             raise WorkflowRunStoreError(msg)
-        detail = _node_metadata(node) | {
-            "state": node.state.value,
-            "request": _node_preview(node.request),
-            "links": node.links,
-        }
+        output_request = current_tool_output_file_request()
+        if output_request is not None:
+            return await asyncio.to_thread(_serialize_full_node_detail, store, node, output_request.policy.max_bytes)
+
+        detail = _node_detail(node)
+        truncated_fields: list[str] = []
+        detail["request"], clipped = _node_preview(node.request)
+        if clipped:
+            truncated_fields.append("request")
         if (error := node.error) is not None:
-            detail["error"] = error | {"message": _node_preview(error["message"])} if "message" in error else error
+            if "message" in error:
+                message, clipped = _node_preview(error["message"])
+                error = error | {"message": message}
+                if clipped:
+                    truncated_fields.append("error.message")
+            detail["error"] = error
         else:
             # Use the prefix in the row rather than loading a file-backed result.
-            detail["result"] = _node_preview(node.result, truncated=node.result_file is not None)
+            detail["result"], clipped = _node_preview(node.result, truncated=node.result_file is not None)
+            if clipped:
+                truncated_fields.append("result")
+        if truncated_fields:
+            detail["truncated_fields"] = truncated_fields
+            if active_tool_output_file_request() is not None:
+                detail["hint"] = 'Pass mindroom_output_path="..." to save the full untruncated node payload as JSON.'
         return json.dumps(detail, indent=2, ensure_ascii=False)
 
     async def _cancel(self, run_id: str) -> str:
@@ -496,6 +523,8 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
                 {
                     "run_id": run.run_id,
                     "title": run.title,
+                    "description": run.description,
+                    "status_text": None if run.state in TERMINAL_RUN_STATES else run.status_text,
                     "status": statuses.get(run.run_id, run.state.value),
                     "attempt": run.attempt,
                     "created_at": run.created_at,
@@ -508,9 +537,10 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
         return json.dumps(payload, indent=2)
 
     async def _save(self, context: ToolExecutionContext, run: WorkflowRun, name: str, description: str | None) -> str:
+        effective_description = description if description is not None and description.strip() else run.description
         try:
             workspace = await asyncio.to_thread(context.agent_workspace_root, create=True)
-            await asyncio.to_thread(save_source, workspace, name, run.source, description)
+            await asyncio.to_thread(save_source, workspace, name, run.source, effective_description)
         except (OSError, ValueError) as exc:
             raise WorkflowRunStoreError(str(exc)) from exc
         return json.dumps({"name": name, "path": f"workflows/{name}.py"})
@@ -833,17 +863,42 @@ def _node_metadata(node: WorkflowNode) -> dict[str, object]:
         "attempt": node.attempt,
         "generation": node.generation,
         "cached": node.cached,
+        "started_at": node.started_at,
+        "ended_at": node.ended_at,
+        "duration_seconds": duration_seconds(node.started_at, node.ended_at),
     }
 
 
-def _node_preview(value: object, *, truncated: bool = False) -> object:
-    """Keep small values and null as JSON; return a text preview when the value is too large or incomplete."""
+def _node_detail(node: WorkflowNode) -> dict[str, object]:
+    return _node_metadata(node) | {"state": node.state.value, "request": node.request, "links": node.links}
+
+
+def _serialize_full_node_detail(store: WorkflowRunStore, node: WorkflowNode, max_bytes: int) -> str:
+    detail = _node_detail(node)
+    if node.error is not None:
+        detail["error"] = node.error
+    elif node.result_file is not None:
+        try:
+            if (store.directory / node.result_file).stat().st_size > max_bytes:
+                msg = "The workflow node result exceeds the output size limit."
+                raise WorkflowRunStoreError(msg)
+            detail["result"] = store.whole_result(node)
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+            msg = "The workflow node result could not be read."
+            raise WorkflowRunStoreError(msg) from None
+    else:
+        detail["result"] = node.result
+    return json.dumps(detail, ensure_ascii=False, separators=(",", ":"))
+
+
+def _node_preview(value: object, *, truncated: bool = False) -> tuple[object, bool]:
+    """Keep small values and null as JSON; report whether the value is too large or incomplete."""
     if value is None:
-        return None
+        return None, truncated
     text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-    if not truncated and len(text) <= _NODE_DETAIL_CHARS:
-        return value
-    return _clip(text, _NODE_DETAIL_CHARS, truncated=truncated)
+    if truncated or len(text) > _NODE_DETAIL_CHARS:
+        return _clip(text, _NODE_DETAIL_CHARS, truncated=True), True
+    return value, False
 
 
 def _clip(text: str, limit: int, *, truncated: bool = False) -> str:
@@ -892,7 +947,12 @@ def _headless_context() -> DetachedToolRuntime | None:
     ):
         msg = "Workflow call does not belong to this headless turn."
         raise WorkflowRunStoreError(msg)
-    return DetachedToolRuntime(authority, identity, persona=None if child is None else child.persona)
+    return DetachedToolRuntime(
+        authority,
+        identity,
+        correlation_id=host.correlation_id,
+        persona=None if child is None else child.persona,
+    )
 
 
 def _detached_store(context: DetachedToolRuntime) -> closing[WorkflowRunStore]:

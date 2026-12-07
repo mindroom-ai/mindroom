@@ -9,15 +9,18 @@ from functools import partial
 from typing import TYPE_CHECKING
 from weakref import WeakValueDictionary
 
+from mindroom.command_registry import command_has_side_effects
 from mindroom.commands.handler import CommandHandlerContext, handle_command
-from mindroom.commands.parsing import COMMAND_TYPES_WITH_SIDE_EFFECTS, CommandType
+from mindroom.commands.parsing import CommandType
 from mindroom.inbound_turn_normalizer import TextNormalizationRequest
+from mindroom.matrix.guarded_rooms import send_refused
 from mindroom.model_selection import model_selection_names_runtime, model_selection_targets_other_runtime
 from mindroom.steward_duties import (
     put_room_state_as_steward,
     room_state_response_as_steward,
     steward_may_write_state,
 )
+from mindroom.tool_system.plugins import config_plugins
 from mindroom.turn_record import canonicalize_turn_record
 
 if TYPE_CHECKING:
@@ -34,6 +37,7 @@ if TYPE_CHECKING:
     from mindroom.message_target import MessageTarget
     from mindroom.model_selection import CommandResultContent
     from mindroom.runtime_protocols import SupportsClientConfigOrchestrator
+    from mindroom.tool_system.plugins import ConfigPlugins
     from mindroom.turn_policy import PreparedDispatch, TurnPolicy
     from mindroom.turn_record import TurnRecord
     from mindroom.turn_store import TurnStore
@@ -54,6 +58,7 @@ class CommandTurnExecutorDeps:
     runtime: SupportsClientConfigOrchestrator
     logger: structlog.stdlib.BoundLogger
     runtime_paths: RuntimePaths
+    agent_name: str
     normalizer: InboundTurnNormalizer
     turn_policy: TurnPolicy
     turn_store: TurnStore
@@ -88,10 +93,13 @@ class CommandTurnExecutor:
         target: MessageTarget,
         handled_turn: TurnRecord,
         acts_for_requester: bool,
+        plugins: ConfigPlugins | None = None,
+        contact_owner_substituted: bool = False,
+        has_turn_restrictions: bool = False,
     ) -> None:
         """Run one explicit command under its durable turn journal.
 
-        ``acts_for_requester`` says an entity wrote the command for ``requester_user_id``.
+        ``acts_for_requester`` says the requester differs from the sender. Contact owner substitution is not delegation.
         """
         lock: asyncio.Lock | nullcontext[None] = nullcontext()
         if command.type is CommandType.MODEL:
@@ -107,6 +115,9 @@ class CommandTurnExecutor:
                 target=target,
                 handled_turn=handled_turn,
                 acts_for_requester=acts_for_requester,
+                plugins=plugins,
+                contact_owner_substituted=contact_owner_substituted,
+                has_turn_restrictions=has_turn_restrictions,
             )
 
     async def _execute(
@@ -119,6 +130,9 @@ class CommandTurnExecutor:
         target: MessageTarget,
         handled_turn: TurnRecord,
         acts_for_requester: bool,
+        plugins: ConfigPlugins | None,
+        contact_owner_substituted: bool,
+        has_turn_restrictions: bool,
     ) -> None:
         """Execute after target ownership and any model command ordering barrier."""
         event = await self.deps.normalizer.resolve_text_event(
@@ -131,6 +145,11 @@ class CommandTurnExecutor:
         )
         if command_turn is None:
             return
+        if command.type is CommandType.PLUGIN and (contact_owner_substituted or send_refused(room.room_id)):
+            # Refuse before a checkpoint or outbox write can commit an unapproved reply.
+            self.deps.logger.info("plugin_command_refused_for_contact", room_id=room.room_id, event_id=event.event_id)
+            await self.deps.turn_store.record_turn(canonicalize_turn_record(command_turn, completed=True))
+            return
         if await self._recover_visible_response(
             room_id=room.room_id,
             command_type=command.type,
@@ -138,9 +157,11 @@ class CommandTurnExecutor:
             response_event_id=recovered_response_event_id,
         ):
             return
+        config = self.deps.runtime.config
+        plugins = plugins if plugins is not None else config_plugins(config, self.deps.runtime_paths)
         command_turn = await self._resume_or_start(
             command_turn,
-            command_type=command.type,
+            has_side_effects=command_has_side_effects(command, plugins.commands),
             target=target,
             recovered_response_event_id=recovered_response_event_id,
         )
@@ -182,7 +203,7 @@ class CommandTurnExecutor:
 
         context = CommandHandlerContext(
             client=self._client(),
-            config=self.deps.runtime.config,
+            config=config,
             runtime_paths=self.deps.runtime_paths,
             logger=self.deps.logger,
             stable_target=target,
@@ -200,15 +221,22 @@ class CommandTurnExecutor:
             budget_monitor=orchestrator.budgets,
             workflow_engine=orchestrator.workflow_engine,
             admit_compaction=admit_compaction,
+            plugins=plugins,
+            current_config=lambda: self.deps.runtime.config,
+            agent_name=self.deps.agent_name,
         )
-        await handle_command(
+        delivered = await handle_command(
             context=context,
             room=room,
             event=event,
             command=command,
             requester_user_id=requester_user_id,
             acts_for_requester=acts_for_requester,
+            contact_owner_substituted=contact_owner_substituted,
+            has_turn_restrictions=has_turn_restrictions,
         )
+        if not delivered:
+            await self.deps.turn_store.record_turn(canonicalize_turn_record(active_command_turn, completed=True))
 
     async def _recover_visible_response(
         self,
@@ -276,7 +304,7 @@ class CommandTurnExecutor:
         self,
         command_turn: TurnRecord,
         *,
-        command_type: CommandType,
+        has_side_effects: bool,
         target: MessageTarget,
         recovered_response_event_id: str | None,
     ) -> TurnRecord | None:
@@ -293,7 +321,7 @@ class CommandTurnExecutor:
                 recovered_response_event_id=recovered_response_event_id,
             )
             return None
-        if command_type in COMMAND_TYPES_WITH_SIDE_EFFECTS:
+        if has_side_effects:
             return await self._persist_checkpoint(command_turn)
         return command_turn
 
@@ -307,6 +335,9 @@ class CommandTurnExecutor:
         dispatch: PreparedDispatch,
         handled_turn: TurnRecord,
         acts_for_requester: bool,
+        contact_owner_substituted: bool,
+        has_turn_restrictions: bool,
+        plugins: ConfigPlugins | None = None,
     ) -> bool:
         """Execute only on the bot that owns this command response."""
         client = self._client()
@@ -333,5 +364,8 @@ class CommandTurnExecutor:
             target=dispatch.target,
             handled_turn=handled_turn,
             acts_for_requester=acts_for_requester,
+            plugins=plugins,
+            contact_owner_substituted=contact_owner_substituted,
+            has_turn_restrictions=has_turn_restrictions,
         )
         return True

@@ -6,12 +6,12 @@ list at config load and again when the model is built.
 
 from __future__ import annotations
 
-import re
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.providers.extra_kwargs import SECRET, reject_unsupported_extra_kwargs, settings_from_extra_kwargs
+from mindroom.providers.model_families import parse_claude_model
 from mindroom.providers.wire_options import (
     merge_headers,
     non_secret_routing_headers,
@@ -38,31 +38,14 @@ ENDPOINT_VARIABLES: dict[ClaudeRouteKind, str] = {
 # (https://docs.aws.amazon.com/bedrock/latest/userguide/quotas-token-burndown.html), and Vertex AI estimates each
 # request's tokens and refunds the unused ones after it
 # (https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/partner-models/claude/quotas), so a large cap
-# there throttles requests; those routes, and a model the direct route does not list, keep this cap.
+# there throttles requests; those routes and older or unrecognized models on the direct route keep this cap.
 _RESERVED_QUOTA_MAX_TOKENS = 8192
-# Each Claude model's maximum output on the synchronous Messages API, by the start of its direct API id, from
-# https://platform.claude.com/docs/en/about-claude/models/overview and each listed model's page (checked 2026-10-29).
-_MAX_OUTPUT_TOKENS: dict[str, int] = {
-    "claude-fable-5": 128_000,
-    "claude-mythos-5": 128_000,
-    "claude-opus-5": 128_000,
-    "claude-sonnet-5": 128_000,
-    "claude-haiku-5": 128_000,
-    "claude-opus-4-8": 128_000,
-    "claude-opus-4-7": 128_000,
-    "claude-opus-4-6": 128_000,
-    "claude-sonnet-4-6": 128_000,
-    "claude-opus-4-5": 64_000,
-    "claude-haiku-4-5": 64_000,
-}
-
 _DEFAULT_API_VERSION = "2026-10-21"
 # Bedrock serves 2026-10-21 for Claude 4.7 and later only
 # (https://platform.claude.com/docs/en/api/migration-2026-10-21#upgrade), so an older model there keeps 2023-06-01,
-# which takes sampling controls. A model id's first one or two short numbers after ``claude-`` are its version.
+# which takes sampling controls.
 _BEDROCK_LEGACY_API_VERSION = "2023-06-01"
 _FIRST_API_2026_BEDROCK_VERSION = (4, 7)
-_CLAUDE_VERSION_NUMBERS = re.compile(r"(?<![0-9])[0-9]{1,2}(?![0-9])")
 
 _UNSET = object()
 
@@ -110,7 +93,7 @@ class ClaudeSettings:
     """
 
     # ``parse_claude_settings`` fills the route's default (``_default_max_tokens``) unless the config sets one.
-    max_tokens: int | None
+    max_tokens: int | None = None
     thinking: Mapping[str, Any] | None = None
     output_config: Mapping[str, Any] | None = None
     temperature: float | None = None
@@ -194,7 +177,8 @@ class ClaudeSettings:
     ) -> tuple[object, ...]:
         """Return the effective route and cache settings of the Messages request."""
         client = self.client_params or {}
-        legacy = self.keeps_legacy_api_version(route, model_id)
+        sent_model_id = self.sent_model_id(model_id)
+        legacy = keeps_legacy_api_version(route, sent_model_id)
         defaults = self.authored_default_headers(route, legacy_version=legacy)
         config = client.get("config")
         scope = config.get("workspace_id") if isinstance(config, Mapping) else getattr(config, "workspace_id", None)
@@ -220,7 +204,7 @@ class ClaudeSettings:
         return (
             endpoint,
             route,
-            self.sent_model_id(model_id),
+            sent_model_id,
             region,
             self.cache_system_prompt,
             self.effective_cache_ttl(),
@@ -236,10 +220,6 @@ class ClaudeSettings:
     def bedrock_region(self) -> str | None:
         """Return the region the Bedrock client gets before any client-parameter override."""
         return self.aws_region if self.session is None else self.aws_region or self.session.region_name
-
-    def keeps_legacy_api_version(self, route: ClaudeRouteKind, model_id: str) -> bool:
-        """Return whether the request goes to an older Bedrock model that needs API version 2023-06-01."""
-        return route == "bedrock_claude" and _predates_bedrock_api_2026(self.sent_model_id(model_id))
 
     def effective_body_field(self, name: str, authored: Any = None) -> Any:  # noqa: ANN401 - raw request body values
         """Return one body field as the SDK merges the body: ``extra_body`` over ``request_params`` over the field."""
@@ -298,23 +278,23 @@ class ClaudeSettings:
         return self.effective_body_field("output_config", self.output_config)
 
 
-def _predates_bedrock_api_2026(model_id: str) -> bool:
-    """Return whether a Claude model id names a model older than 4.7, which Bedrock serves on API version 2023-06-01.
-
-    The version is the first one or two short numbers after ``claude-``, as in ``anthropic.claude-haiku-4-5`` or
-    ``claude-3-5-sonnet-20240620``; a date, an ARN, or an id without a version counts as current.
-    """
-    _, found, name = model_id.casefold().partition("claude-")
-    numbers = [int(number) for number in _CLAUDE_VERSION_NUMBERS.findall(name.split(":")[0])[:2]] if found else []
-    return bool(numbers) and (numbers[0], numbers[1] if len(numbers) > 1 else 0) < _FIRST_API_2026_BEDROCK_VERSION
+def keeps_legacy_api_version(route: ClaudeRouteKind, model_id: str) -> bool:
+    """Return whether the request goes to an older Bedrock model that needs API version 2023-06-01."""
+    return (
+        route == "bedrock_claude"
+        and (model := parse_claude_model(model_id)) is not None
+        and model.version is not None
+        and model.version < _FIRST_API_2026_BEDROCK_VERSION
+    )
 
 
 def _default_max_tokens(route: ClaudeRouteKind, model_id: str) -> int:
     """Return the output cap of a reply whose model config sets no ``max_tokens``."""
-    if route == "anthropic":
-        for prefix, max_tokens in _MAX_OUTPUT_TOKENS.items():
-            if model_id.startswith(prefix):
-                return max_tokens
+    if route == "anthropic" and (model := parse_claude_model(model_id)) is not None and model.version is not None:
+        if model.version >= (4, 6):
+            return 128_000
+        if model.version == (4, 5) and model.tier in {"opus", "haiku"}:
+            return 64_000
     return _RESERVED_QUOTA_MAX_TOKENS
 
 
@@ -326,11 +306,13 @@ def parse_claude_settings(
     """Parse one route's resolved ``extra_kwargs``, rejecting keys the route does not accept.
 
     Bedrock resolves ``aws_profile`` into ``session`` first, so the profile reaches no settings field. An authored
-    ``max_tokens`` replaces the route's default for ``model_id``.
+    ``max_tokens`` replaces the route's default for the effective model.
     """
     reject_unsupported_extra_kwargs(extra_kwargs, ACCEPTED_KEYS[route], provider=route)
-    authored = {"max_tokens": _default_max_tokens(route, model_id), **(extra_kwargs or {})}
-    return settings_from_extra_kwargs(ClaudeSettings, authored, provider=route)
+    settings = settings_from_extra_kwargs(ClaudeSettings, extra_kwargs, provider=route)
+    if "max_tokens" in (extra_kwargs or {}):
+        return settings
+    return replace(settings, max_tokens=_default_max_tokens(route, settings.sent_model_id(model_id)))
 
 
 __all__ = [
@@ -338,5 +320,6 @@ __all__ = [
     "ENDPOINT_VARIABLES",
     "ClaudeRouteKind",
     "ClaudeSettings",
+    "keeps_legacy_api_version",
     "parse_claude_settings",
 ]

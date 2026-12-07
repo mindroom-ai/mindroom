@@ -67,6 +67,7 @@ def run_source(sdk: ModuleType, tmp_path: Path) -> Callable[[str], None]:
         ("spawn", ("peer",)),
         ("phase", ("work",)),
         ("log", ("ready",)),
+        ("status", ("ready",)),
         ("now", ()),
         ("random", ()),
         ("ask_user", ("Ready?",)),
@@ -184,6 +185,36 @@ def test_tool_payload_mapping_can_include_cached_without_changing_replay(
     assert len(gateway.nodes) == 1
 
 
+@pytest.mark.usefixtures("in_main")
+@pytest.mark.parametrize("background", [False, True], ids=["durable", "background"])
+def test_dotted_tool_calls_match_split_calls(
+    gateway: FakeWorkflowGateway,
+    sdk: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    background: bool,
+) -> None:
+    """The dotted spelling routes to the same toolkit and function in both script modes."""
+    calls: list[dict[str, object]] = []
+    if background:
+        sdk._local.lane = None
+        monkeypatch.setenv(ENTRY_ENV, "script")
+
+        def receive(toolkit: str, function: str, **arguments: object) -> None:
+            calls.append({"toolkit": toolkit, "function": function, "arguments": arguments})
+
+        monkeypatch.setattr(sdk, "MindRoomTools", lambda **_: SimpleNamespace(call=receive))
+    sdk.tool("files.read", path="a.txt")
+    sdk.tool("files", "read", path="a.txt")
+    sdk.tool("acme.tools.read", path="a.txt")
+    for malformed in ("files", "files.", ".read"):
+        with pytest.raises(TypeError, match="outside inline Python"):
+            sdk.tool(malformed)
+    if not background:
+        calls = [node["args"] for node in gateway.nodes]
+    assert calls[:2] == [{"toolkit": "files", "function": "read", "arguments": {"path": "a.txt"}}] * 2
+    assert calls[2:] == [{"toolkit": "acme.tools", "function": "read", "arguments": {"path": "a.txt"}}]
+
+
 def test_inline_shell_ignores_display_label(monkeypatch: pytest.MonkeyPatch) -> None:
     """A name is workflow metadata, not an argument the inline shell tool receives."""
     monkeypatch.delenv(RUN_ID_ENV, raising=False)
@@ -204,8 +235,34 @@ def test_failed_tool_raises_tool_error_with_kind(gateway: FakeWorkflowGateway, s
     with pytest.raises(sdk.ToolError, match=r"The call may have run\.") as raised:
         sdk.tool("files", "write", path="a.txt")
     assert raised.value.kind == "indeterminate"
+    assert raised.value.cause is None
     assert raised.value.call_id is raised.value.status is None
     assert isinstance(raised.value, sdk.WorkflowError)
+
+
+@pytest.mark.usefixtures("in_main")
+@pytest.mark.parametrize(
+    ("extra", "expected"),
+    [({}, None), ({"cause": ""}, None), ({"cause": False}, None), ({"cause": "timeout"}, "timeout")],
+)
+def test_indeterminate_agent_error_keeps_only_a_nonempty_string_cause(
+    gateway: FakeWorkflowGateway,
+    sdk: ModuleType,
+    extra: dict[str, object],
+    expected: str | None,
+) -> None:
+    """A diagnostic cause doesn't replace the kind a script must use for replay safety."""
+    error = {"kind": "indeterminate", "message": "The call may have run.", **extra}
+    gateway.respond = lambda _request: {"state": "failed", "error": error}
+    with pytest.raises(sdk.AgentError, match=r"The call may have run\.") as raised:
+        sdk.agent("Say hi")
+    assert (raised.value.kind, raised.value.cause) == ("indeterminate", expected)
+
+
+@pytest.mark.parametrize("error_type", [workflow_sdk.WorkflowError, workflow_sdk.AgentError, workflow_sdk.ToolError])
+def test_workflow_error_cause_is_optional(error_type: type[workflow_sdk.WorkflowError]) -> None:
+    """Every SDK call error can still be constructed without a diagnostic cause."""
+    assert error_type("The call failed.").cause is None
 
 
 @pytest.mark.usefixtures("in_main")
@@ -246,7 +303,7 @@ def test_agent_and_spawn_forward_explicit_nondedicated_sandbox_options(
 @pytest.mark.usefixtures("in_main")
 def test_agent_sends_an_empty_list_as_none_of_them(gateway: FakeWorkflowGateway, sdk: ModuleType) -> None:
     """`tools=[]` asks for a copy without tools: only an option that was not given is left out of the call."""
-    sdk.agent("Summarize", system="Only summarize.", tools=[], skills=[], knowledge=[], minimal=False)
+    sdk.agent("Summarize", system_prompt="Only summarize.", tools=[], skills=[], knowledge=[], minimal=False)
 
     assert gateway.nodes[0]["args"] == {
         "prompt": "Summarize",
@@ -269,16 +326,73 @@ def test_sdk_agent_raises_agent_error_with_kind(gateway: FakeWorkflowGateway, sd
 
 
 @pytest.mark.usefixtures("in_main")
-def test_agent_refuses_an_option_it_does_not_take_before_any_node(
+def test_canonical_agent_and_spawn_options_preserve_the_wire_contract(
     gateway: FakeWorkflowGateway,
     sdk: ModuleType,
 ) -> None:
-    """A misnamed option fails in the script, where the model can fix it."""
-    with pytest.raises(sdk.WorkflowError) as misnamed:
-        sdk.agent("Say hi", system_prompt="Be brief.")
+    """Canonical names preserve the wire keys; a title and explicit defaults do not change replay digests."""
+    canonical = {"agent_name": "coder", "system_prompt": "Be brief.", "output_path": "answer.md"}
+    sdk.agent("Say hi", name="be", **canonical)
+    sdk.agent(task="Say hi", name="be", title=" Backend API ", dedicated_worker=False, minimal=False, **canonical)
+    sdk.agent("Say hi", title="Review")
+    sdk.spawn("editor", **canonical)
+    sdk.spawn(name="editor", sandbox=False, **canonical)
+    agent_node, titled_agent, title_only, session, session_with_defaults = gateway.nodes
+    wire = {"agent": "coder", "system": "Be brief.", "output_path": "answer.md"}
+    assert agent_node["args"] == titled_agent["args"] == {"prompt": "Say hi", "name": "be", **wire}
+    assert session["args"] == session_with_defaults["args"] == {"name": "editor", **wire}
+    assert session["meta"] == session_with_defaults["meta"] == {"cached": True, "name": "editor"}
+    assert titled_agent["meta"] == {**agent_node["meta"], "name": "be", "label": "Backend API"}
+    assert title_only["args"] == {"prompt": "Say hi"}
+    assert title_only["meta"] == {"cached": True, "label": "Review"}
+    for default, explicit in ((agent_node, titled_agent), (session, session_with_defaults)):
+        assert node_digest(default["kind"], default["args"]) == node_digest(explicit["kind"], explicit["args"])
 
-    assert str(misnamed.value) == "agent() has no option 'system_prompt'. Did you mean system?"
+
+@pytest.mark.usefixtures("in_main")
+@pytest.mark.parametrize(
+    ("function", "option", "hint"),
+    [
+        ("agent", "prompt", "task"),
+        ("agent", "agent", "agent_name"),
+        ("agent", "system", "system_prompt"),
+        ("agent", "mindroom_output_path", "output_path"),
+        ("spawn", "agent", "agent_name"),
+        ("spawn", "system", "system_prompt"),
+        ("spawn", "mindroom_output_path", "output_path"),
+        ("spawn", "prompt", None),
+        ("spawn", "title", None),
+    ],
+)
+def test_agent_and_spawn_reject_legacy_options_before_any_node(
+    gateway: FakeWorkflowGateway,
+    sdk: ModuleType,
+    function: str,
+    option: str,
+    hint: str | None,
+) -> None:
+    """Only suggest aliases whose canonical option exists on this function."""
+    with pytest.raises(sdk.WorkflowError) as error:
+        getattr(sdk, function)("example", **{option: "wrong"})
+    message = str(error.value)
+    assert message.startswith(f"{function}() has no option '{option}'.")
+    if hint is not None:
+        assert message.endswith(f"Did you mean {hint}?")
+    else:
+        assert "Did you mean task?" not in message
     assert gateway.nodes == []
+
+
+@pytest.mark.parametrize(("function", "required", "legacy"), [("agent", "task", "prompt"), ("spawn", "name", "title")])
+def test_legacy_options_cannot_supply_a_required_argument(
+    sdk: ModuleType,
+    function: str,
+    required: str,
+    legacy: str,
+) -> None:
+    """Providing only an old option does not satisfy the required Python argument."""
+    with pytest.raises(TypeError, match=rf"required positional argument: '{required}'"):
+        getattr(sdk, function)(**{legacy: "wrong"})
 
 
 @pytest.mark.usefixtures("in_main")
@@ -308,6 +422,20 @@ def test_log_shows_a_progress_line_and_sends_the_capability(gateway: FakeWorkflo
     assert TOKEN != "another-token"  # noqa: S105
     with pytest.raises(sdk.WorkflowError, match="Workflow run not found"):
         sdk.log("unauthorized")
+
+
+@pytest.mark.usefixtures("in_main")
+def test_status_sends_progress_and_clears_it_without_creating_nodes(
+    gateway: FakeWorkflowGateway,
+    sdk: ModuleType,
+) -> None:
+    """Status is a run-level update, not a replayed call or a log entry."""
+    assert "status" in sdk.__all__
+    sdk.status("  Checking samples. \n")
+    sdk.status(None)
+    sdk.status("")
+    assert gateway.status_updates == ["Checking samples.", None, None]
+    assert gateway.nodes == gateway.logs == []
 
 
 @pytest.mark.usefixtures("in_main")
@@ -417,18 +545,11 @@ def test_call_from_a_raw_thread_says_to_use_foreach(gateway: FakeWorkflowGateway
     assert gateway.nodes == []
 
 
-def test_unknown_option_suggests_the_right_name(sdk: ModuleType) -> None:
-    """A misnamed option names the option the caller meant."""
-    allowed = frozenset({"system", "agent", "prompt", "model", "timeout"})
-    sdk._check_options("agent", {"model": "haiku"}, allowed)
-    with pytest.raises(sdk.WorkflowError) as raised:
-        sdk._check_options("agent", {"system_prompt": "x"}, allowed)
-    assert str(raised.value) == "agent() has no option 'system_prompt'. Did you mean system?"
+@pytest.mark.usefixtures("in_main")
+def test_agent_suggests_a_close_option_for_a_typo(sdk: ModuleType) -> None:
+    """An option that is not an alias can still get a correction."""
     with pytest.raises(sdk.WorkflowError, match=r"agent\(\) has no option 'timout'\. Did you mean timeout\?"):
-        sdk._check_options("agent", {"timout": 5}, allowed)
-    with pytest.raises(sdk.WorkflowError) as unknown:
-        sdk._check_options("agent", {"zzz": 5}, allowed)
-    assert str(unknown.value) == "agent() has no option 'zzz'."
+        sdk.agent("Say hi", timout=5)
 
 
 @pytest.mark.usefixtures("in_main")
@@ -882,6 +1003,50 @@ def test_parallel_of_distinct_functions_and_of_default_bound_lambdas_is_fine(
     assert sdk.parallel([lambda: sdk.agent(tone), lambda: sdk.agent(tone + "y")]) == ["X", "XY"]
     assert sdk.parallel([ask, ask]) == ["X", "X"]
     assert gateway.nodes_of_kind("group")[0]["meta"]["members"] == ["/0:p0", "/0:p1"]  # type: ignore[index]
+
+
+@pytest.mark.usefixtures("in_main")
+@pytest.mark.parametrize("durable", [False, True], ids=["inline", "durable"])
+def test_parallel_accepts_one_callable_or_several(
+    sdk: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    durable: bool,
+) -> None:
+    """List, single-callable, and varargs forms work in both modes without accepting eager values."""
+    if not durable:
+        sdk._local.lane = None
+        monkeypatch.delenv(RUN_ID_ENV)
+
+    def one() -> int:
+        return 1
+
+    def two() -> int:
+        return 2
+
+    class CallableIterable:
+        __call__ = staticmethod(one)
+        __iter__ = staticmethod(lambda: iter((two,)))
+
+    assert sdk.parallel(one, two) == sdk.parallel([one, two]) == [1, 2]
+    assert sdk.parallel(one) == [1]
+    assert sdk.parallel(CallableIterable()) == [1]
+    for invalid in ("ab", b"ab", [one, 2]):
+        with pytest.raises(sdk.WorkflowError, match=r"parallel\(\) takes"):
+            sdk.parallel(invalid)
+    with pytest.raises(sdk.WorkflowError, match=r"parallel\(\) takes"):
+        sdk.parallel(one, "ab")
+
+
+@pytest.mark.usefixtures("in_main")
+def test_parallel_accepts_callables_returned_by_calls(sdk: ModuleType) -> None:
+    """A call can construct branches rather than execute them."""
+
+    def make_branch(value: int) -> Callable[[], int]:
+        return lambda: value
+
+    factory = SimpleNamespace(ask=make_branch)
+    assert sdk.parallel(sdk.foreach([1, 2], make_branch)) == [1, 2]
+    assert sdk.parallel([factory.ask(1), factory.ask(2)]) == [1, 2]
 
 
 @pytest.mark.usefixtures("in_main")

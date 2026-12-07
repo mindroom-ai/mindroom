@@ -10,7 +10,8 @@ import sys
 import threading
 import time
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.logging_config import get_logger
 
@@ -49,9 +50,37 @@ _PROTECTED_WINDOW_OWNER_NAMES: dict[str, str] = {
 }
 _SECURITY_CHECK_UNAVAILABLE = "<unverified>"
 
+OBSERVATION_STOPPED_ERROR = "Desktop access stopped before a new observation could be taken."
 SCREEN_LOCKED_ERROR = "Screen is locked. Unlock the Mac before running desktop GUI actions."
 USER_INTERRUPTED_ERROR = "Control interrupted by user pressing Esc — re-observe before asking to resume"
 _MINDROOM_SYNTHETIC_EVENT_USER_DATA = 0x4D524454  # ASCII "MRDT" tag stamped on MindRoom synthetic CGEvents.
+
+
+@dataclass(frozen=True, slots=True)
+class AppAccessRefusal:
+    """A policy denial that downstream callers can distinguish from an operation failure."""
+
+    reason: Literal[
+        "screen_locked",
+        "protected_app",
+        "allowlist",
+        "computer_control_ended",
+        "desktop_stopped",
+        "caller_not_allowed",
+    ]
+    message: str
+
+    def __str__(self) -> str:
+        """Render the user-facing denial."""
+        return self.message
+
+
+class DesktopGUIError(RuntimeError):
+    """Keep app-policy denials typed across accessibility and provider error boundaries."""
+
+    def __init__(self, error: str | AppAccessRefusal) -> None:
+        self.refusal = error if isinstance(error, AppAccessRefusal) else None
+        super().__init__(str(error))
 
 
 class UserInterruptedError(RuntimeError):
@@ -664,8 +693,11 @@ def per_app_guidance_hint(app_id: str) -> str | None:
 
 
 __all__ = [
+    "OBSERVATION_STOPPED_ERROR",
     "SCREEN_LOCKED_ERROR",
     "USER_INTERRUPTED_ERROR",
+    "AppAccessRefusal",
+    "DesktopGUIError",
     "DisplaySleepAssertion",
     "EscapeInterruptMonitor",
     "UserInterruptedError",

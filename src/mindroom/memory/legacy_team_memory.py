@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import os
 import stat
 from contextlib import suppress
@@ -62,35 +63,60 @@ _MEM0_ENTITY_SUFFIX = "_entities"
 _MAX_COPY_BYTES = 64 << 20
 
 
-async def migrate_team_memory(runtime_paths: RuntimePaths, config: Config) -> None:
+async def migrate_team_memory(
+    runtime_paths: RuntimePaths,
+    config: Config,
+    *,
+    blockers: list[str] | None = None,
+) -> None:
     """Finish the one-time merge before any reply reads or writes team memory.
 
     ``config`` names the agents whose Mem0 stores hold copies anyone read and the embedder that wrote them.
     """
-    if not await run_blocking_until_complete(_merge_file_copies_unless_done, runtime_paths):
+    pending: list[str] = []
+    await _migrate_team_memory(runtime_paths, config, pending)
+    if blockers is not None:
+        blockers.extend(pending)
+
+
+async def _migrate_team_memory(runtime_paths: RuntimePaths, config: Config, pending: list[str]) -> None:
+    receipt = tracking_dir(runtime_paths) / _RECEIPT
+    if receipt.exists():
         return
-    if (copies := await run_blocking_until_complete(_read_mem0_copies, runtime_paths, config)) is None:
+    await run_blocking_until_complete(_merge_file_copies, runtime_paths, pending)
+    file_blockers = len(pending)
+    copies = await run_blocking_until_complete(_read_mem0_copies, runtime_paths, config, pending)
+    if copies is None:
+        pending.append("legacy_team_memory: Chroma not installed")
+        return
+    # Do not choose which extraction to keep from an incomplete set of member stores.
+    if len(pending) != file_blockers:
         return
     size = await _trusted_embedding_size(runtime_paths, config) if copies else 0
-    if size is not None:
-        await run_blocking_until_complete(_merge_mem0_copies, runtime_paths, config, copies, size)
+    if size is None:
+        pending.append("legacy_team_memory: configured embedder unavailable")
+        return
+    await run_blocking_until_complete(_merge_mem0_copies, runtime_paths, config, copies, size)
+    if not pending:
+        await run_blocking_until_complete(_write_receipt, receipt)
 
 
-def _merge_file_copies_unless_done(runtime_paths: RuntimePaths) -> bool:
-    """Merge the file copies unless the receipt says the whole merge is done; return whether the Mem0 part remains."""
-    if (tracking_dir(runtime_paths) / _RECEIPT).exists():
-        return False
-    _merge_file_copies(runtime_paths, _subdirectories(runtime_paths.storage_root, Path("agents")))
-    return True
+def _write_receipt(receipt: Path) -> None:
+    write_json_file_durable(receipt, {"version": 1}, strict_atomic_replace=True)
 
 
-def _read_mem0_copies(runtime_paths: RuntimePaths, config: Config) -> list[_MemberCopy] | None:
+def _record_filesystem_failure(pending: list[str], path: Path, error: BaseException) -> None:
+    if isinstance(error, OSError) and error.errno not in {errno.ENOENT, errno.ENOTDIR, errno.ELOOP}:
+        pending.append(f"legacy_team_memory: filesystem error at {path}")
+
+
+def _read_mem0_copies(runtime_paths: RuntimePaths, config: Config, pending: list[str]) -> list[_MemberCopy] | None:
     """Return the Mem0 copies to merge; None while Chroma cannot be installed."""
     storage_root = runtime_paths.storage_root
     stores = [
         storage_root / store
         for store in _mem0_member_stores(config, runtime_paths)
-        if _holds_only_plain_files(storage_root, store)
+        if _holds_only_plain_files(storage_root, store, pending)
     ]
     if not stores:
         return []
@@ -101,10 +127,12 @@ def _read_mem0_copies(runtime_paths: RuntimePaths, config: Config) -> list[_Memb
         logger.warning("Left Mem0 team memory in member stores until Chroma is installed", error=str(error))
         return None
     collection_name = mem0_collection_name(config)
-    return [copy for store in stores if (copy := _member_copy(storage_root, store, collection_name)) is not None]
+    return [
+        copy for store in stores if (copy := _member_copy(storage_root, store, collection_name, pending)) is not None
+    ]
 
 
-def _subdirectories(storage_root: Path, relative: Path) -> list[str]:
+def _subdirectories(storage_root: Path, relative: Path, pending: list[str]) -> list[str]:
     """Return the sorted names of the directories in one directory below the storage root, reached without links."""
     try:
         with open_directory_within_root(storage_root, relative) as directory, os.scandir(directory) as entries:
@@ -112,20 +140,21 @@ def _subdirectories(storage_root: Path, relative: Path) -> list[str]:
     except FileNotFoundError:
         return []
     except (OSError, ValueError) as error:
+        _record_filesystem_failure(pending, relative, error)
         logger.warning("Left team memory in a directory that is not usable", path=str(relative), error=str(error))
         return []
 
 
-def _merge_file_copies(runtime_paths: RuntimePaths, members: list[str]) -> None:
+def _merge_file_copies(runtime_paths: RuntimePaths, pending: list[str]) -> None:
     storage_root = runtime_paths.storage_root
     copies: dict[str, list[tuple[Path, str]]] = {}
-    for member in members:
+    for member in _subdirectories(storage_root, Path("agents"), pending):
         member_files = Path("agents", member, "memory_files")
-        for name in _subdirectories(storage_root, member_files):
+        for name in _subdirectories(storage_root, member_files, pending):
             if not _names_member(storage_root, name, member):
                 continue
             copy = member_files / name
-            if (text := _recognized_copy(storage_root, copy)) is not None:
+            if (text := _recognized_copy(storage_root, copy, pending)) is not None:
                 copies.setdefault(name, []).append((copy, text))
     for scope_dir, team_copies in copies.items():
         target = team_scope(scope_dir, runtime_paths).root
@@ -145,12 +174,13 @@ def _merge_file_copies(runtime_paths: RuntimePaths, members: list[str]) -> None:
                 )
 
 
-def _recognized_copy(storage_root: Path, copy: Path) -> str | None:
+def _recognized_copy(storage_root: Path, copy: Path, pending: list[str]) -> str | None:
     """Return a copy's `MEMORY.md` when the copy holds only what the runtime wrote there, else leave it with a warning."""
     try:
         with open_directory_within_root(storage_root, copy) as directory:
             text = _read_lone_entrypoint(directory)
     except (OSError, ValueError) as error:
+        _record_filesystem_failure(pending, copy, error)
         logger.warning("Left a team memory copy that MindRoom cannot merge", path=str(copy), error=str(error))
         return None
     if not all(_is_runtime_line(line) for line in text.splitlines()):
@@ -165,6 +195,10 @@ def _read_lone_entrypoint(directory: int) -> str:
         if sorted(entry.name for entry in entries) != [FILE_MEMORY_ENTRYPOINT]:
             msg = "it holds more than MEMORY.md"
             raise ValueError(msg)
+    status = os.stat(FILE_MEMORY_ENTRYPOINT, dir_fd=directory, follow_symlinks=False)
+    if not stat.S_ISREG(status.st_mode):
+        msg = "MEMORY.md is not a regular file."
+        raise ValueError(msg)
     return _read_entrypoint(directory)
 
 
@@ -324,8 +358,13 @@ def _held_embedding_size(team_root: Path, collection_name: str) -> int | None:
     return len(payload["embeddings"][0]) if payload["ids"] else None
 
 
-def _merge_mem0_copies(runtime_paths: RuntimePaths, config: Config, copies: list[_MemberCopy], size: int) -> None:
-    """Merge the member stores' Mem0 team records of the trusted size into the team store, then write the receipt."""
+def _merge_mem0_copies(
+    runtime_paths: RuntimePaths,
+    config: Config,
+    copies: list[_MemberCopy],
+    size: int,
+) -> None:
+    """Merge Mem0 records of the trusted size and remove the superseded member copies."""
     copies = [_sized(copy, size) for copy in copies]
     kept = _kept_records(copies)
     target = mem0_chroma_path(team_memory_root(runtime_paths))
@@ -359,7 +398,7 @@ def _merge_mem0_copies(runtime_paths: RuntimePaths, config: Config, copies: list
                 for batch in batched(removed, copy.client.get_max_batch_size(), strict=False):
                     copy.collection.delete(ids=list(batch))
             except Exception as error:
-                # The runtime reads only an agent's own records from its store, so a copy left there is never read.
+                # The runtime no longer reads these copies. Do not retry a published merge after a user may edit it.
                 logger.warning(
                     "Left Mem0 team copies a member store refused to delete",
                     path=str(copy.store),
@@ -368,7 +407,6 @@ def _merge_mem0_copies(runtime_paths: RuntimePaths, config: Config, copies: list
                 all_removed = False
         if not all_removed:
             break
-    write_json_file_durable(tracking_dir(runtime_paths) / _RECEIPT, {"version": 1}, strict_atomic_replace=True)
 
 
 def _sized(copy: _MemberCopy, size: int) -> _MemberCopy:
@@ -389,6 +427,22 @@ def _rejected_record_errors() -> tuple[type[Exception], ...]:
         from chromadb.errors import InvalidArgumentError  # noqa: PLC0415
 
     return (InvalidArgumentError, ValueError)
+
+
+def _retryable_chroma_error(error: Exception) -> bool:
+    with optional_dependency_environment():
+        from chromadb.errors import InternalError  # noqa: PLC0415
+
+    if isinstance(error, (*_rejected_record_errors(), TypeError, KeyError, IndexError)):
+        return False
+    # Chroma's Rust client wraps SQLite errors without a cause. CORRUPT and NOTADB are terminal;
+    # unknown errors (including SQLite read-only, busy, and I/O failures) must allow a retry.
+    return not (
+        isinstance(error, InternalError)
+        and str(error).startswith(
+            ("error returned from database: (code: 11)", "error returned from database: (code: 26)"),
+        )
+    )
 
 
 def _write_team_records(chroma_path: Path, collection_name: str, records: list[_Record]) -> set[tuple[str, str, str]]:
@@ -431,7 +485,7 @@ def _write_team_records(chroma_path: Path, collection_name: str, records: list[_
     return merged
 
 
-def _holds_only_plain_files(storage_root: Path, store: Path) -> bool:
+def _holds_only_plain_files(storage_root: Path, store: Path, pending: list[str]) -> bool:
     """Return whether a member's Chroma store is a directory tree of directories and regular files, without links.
 
     Chroma opens a store's files by path, so a link planted in the store could send its reads and writes elsewhere.
@@ -443,6 +497,7 @@ def _holds_only_plain_files(storage_root: Path, store: Path) -> bool:
     except FileNotFoundError:
         return False
     except (OSError, RecursionError, ValueError) as error:
+        _record_filesystem_failure(pending, store, error)
         logger.warning("Left a Mem0 store that is not a usable directory", path=str(store), error=str(error))
         return False
     logger.warning("Left a Mem0 store holding links or special files", path=str(store))
@@ -462,7 +517,7 @@ def _plain_tree(directory: int) -> bool:
     return True
 
 
-def _member_copy(storage_root: Path, store: Path, collection_name: str) -> _MemberCopy | None:
+def _member_copy(storage_root: Path, store: Path, collection_name: str, pending: list[str]) -> _MemberCopy | None:
     """Return an agent store's records of its teams written by the configured embedder; none when Chroma cannot read it.
 
     The store is worker-writable in some deployments, so one Chroma cannot open leaves its copies where they are
@@ -489,6 +544,8 @@ def _member_copy(storage_root: Path, store: Path, collection_name: str) -> _Memb
             elif records:
                 logger.warning("Left Mem0 team copies of another embedder", path=str(store), count=len(records))
     except Exception as error:
+        if _retryable_chroma_error(error):
+            pending.append(f"legacy_team_memory: Chroma could not read {store}")
         logger.warning("Left a Mem0 store Chroma cannot read", path=str(store), error=str(error))
         return None
     return copy

@@ -65,10 +65,11 @@ from tests.tool_job_helpers import JobApprovalCards, wait_for_status
 from tests.workflow_helpers import NodeFailed, WorkflowStack, set_run, tool_args, workflow_stack
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Mapping
     from pathlib import Path
+    from typing import Literal
 
-    from mindroom.tool_jobs.runtime import BackgroundJob, JobGrant
+    from mindroom.tool_jobs.runtime import BackgroundJob, BackgroundOutcome, JobGrant
     from mindroom.workflow_runs.models import WorkflowNode
 
 _PROMPT: dict[str, object] = {"prompt": "Say hi"}
@@ -595,6 +596,7 @@ async def test_agent_whose_record_cannot_be_read_after_it_wrote_is_not_run_again
         await stack.result("@0", "agent", _PROMPT)
 
     assert diagnostic in str(unknown.value)
+    assert "cause" not in (unknown.value.receipt.error or {})
     assert (unknown.value.kind, _node(stack).state, _node(stack).result) == (
         "indeterminate",
         WorkflowNodeState.INDETERMINATE,
@@ -647,6 +649,7 @@ async def test_job_that_was_started_and_is_gone_leaves_its_call_indeterminate(
 
     assert (receipt.state, receipt.error and receipt.error["kind"]) == ("failed", "indeterminate")
     assert receipt.error is not None
+    assert "cause" not in receipt.error
     assert "job record is no longer retained" in str(receipt.error["message"])
     assert "A resume runs it again" not in str(receipt.error["message"])
     assert (_node(stack).state, _node(stack).generation) == (WorkflowNodeState.INDETERMINATE, 1)
@@ -657,16 +660,18 @@ async def test_job_that_was_started_and_is_gone_leaves_its_call_indeterminate(
 async def test_edited_prompt_at_the_same_key_starts_a_new_job_and_stops_the_old_one(stack: WorkflowStack) -> None:
     """A call that changed replaces its node: the job of the old generation is cancelled, and its late end changes nothing."""
     gate = _hanging(stack, "old answer")
+    old_model = stack.models["watcher"]
     await stack.submit("@0", "agent", {"prompt": "old"})
     old = stack.node_job("@0").job_id
+    await stack.until(lambda: bool(old_model.requests))
     await _replayed(stack)
-    stack.child_script(answer("new answer"))
 
     # Nothing waits for the old job under the run's lock: the call is asked again, as the script's SDK does.
     with pytest.raises(ScriptRuntimeUnavailableError, match="is stopping"):
         await stack.submit("@0", "agent", {"prompt": "new"})
     assert not stack.engine.condition(stack.run_id).locked()
     await wait_for_status(stack.jobs, old, "cancelled")
+    stack.child_script(answer("new answer"))
     assert await stack.result("@0", "agent", {"prompt": "new"}) == "new answer"
     gate.set()
 
@@ -719,6 +724,7 @@ async def test_a_stopped_agent_that_made_a_call_is_not_run_again_without_rerun(
 
     node = _node(stack)
     assert (node.state, node.error and node.error["kind"]) == (WorkflowNodeState.INDETERMINATE, "indeterminate")
+    assert "cause" not in (node.error or {})
     assert stack.node_job("@0").status == "cancelled"
     stack.counting_tool.after_effect = None
     await stack.resume(stack.run_id)
@@ -746,6 +752,7 @@ async def test_agent_that_failed_after_it_called_a_tool_is_not_run_again_without
         await stack.result("@0", "agent", _PROMPT)
     assert failed.value.kind == ("indeterminate" if wrote else "failed")
     assert "The request failed." in str(failed.value)
+    assert "cause" not in (failed.value.receipt.error or {})
 
     await stack.end_attempt(ScriptRunState.FAILED)
     await stack.resume(stack.run_id)
@@ -778,6 +785,7 @@ async def test_restart_diagnostic_does_not_offer_continuation_after_a_write(stac
     assert stopped.value.kind == "indeterminate"
     assert "was interrupted by a runtime restart or shutdown" in str(stopped.value)
     assert "continue it automatically" not in str(stopped.value)
+    assert "cause" not in (stopped.value.receipt.error or {})
     assert (_node(stack).generation, stack.counting_tool.lines) == (1, ["a"])
 
 
@@ -809,14 +817,20 @@ async def test_agent_that_timed_out_after_it_called_a_tool_is_not_run_again_with
         with pytest.raises(NodeFailed) as failed:
             await asyncio.wait_for(stack.result("@0", "agent", _PROMPT, {"timeout": 0.05}), SETTLE_TIMEOUT_SECONDS)
     assert (failed.value.kind, stack.counting_tool.lines) == ("indeterminate", ["a"])
+    node = _node(stack)
+    assert node.state is WorkflowNodeState.INDETERMINATE
+    assert node.error is not None
+    assert str(node.error["message"]).startswith(agent_nodes._TIMED_OUT)
+    assert node.error["cause"] == "timeout"
     assert stack.node_job("@0").status == "cancelled"
 
     await stack.engine.cancel(stack.run_id, reason="Stopped.")
     await stack.resume(stack.run_id)
     stack.child_script(calls(tool_call("append", "c2", line="a")), answer("again"))
-    with pytest.raises(NodeFailed):
+    with pytest.raises(NodeFailed) as replayed:
         await stack.result("@0", "agent", _PROMPT, {"timeout": 30.0})
 
+    assert replayed.value.receipt.error == node.error
     assert stack.counting_tool.lines == ["a"]
 
 
@@ -832,7 +846,7 @@ async def test_a_stop_does_not_wait_forever_for_an_agent_that_does_not_end(
     job_id = stack.node_job("@0").job_id
     asked: list[str] = []
 
-    async def ignored(job_id: str) -> None:
+    async def ignored(job_id: str, **_options: object) -> None:
         asked.append(job_id)
 
     monkeypatch.setattr(stack.jobs, "request_cancel", ignored)
@@ -877,7 +891,7 @@ async def test_a_stop_waits_for_all_its_agents_together_and_not_under_the_runs_l
     polled_states: list[tuple[set[str], bool]] = []
     works = agent_nodes_works
 
-    async def ignored(job_id: str) -> None:
+    async def ignored(job_id: str, **_options: object) -> None:
         asked.setdefault(job_id, clock())
 
     def observed_works(runtime: agent_nodes.AgentRuntime | None, job_id: str) -> bool:
@@ -927,9 +941,9 @@ async def test_a_run_that_ends_starts_no_agent_in_the_place_its_stopped_agent_le
     assert (await stack.submit("@2", "agent", {"prompt": "Never"})).state == "queued"
     slow, cancel, jobs = stack.node_job("@1").job_id, stack.jobs.request_cancel, len(_node_jobs(stack))
 
-    async def all_but_one(job_id: str) -> None:
+    async def all_but_one(job_id: str, *, adapter_patch: Mapping[str, object] | None = None) -> None:
         if job_id != slow:
-            await cancel(job_id)
+            await cancel(job_id, adapter_patch=adapter_patch)
 
     monkeypatch.setattr(stack.jobs, "request_cancel", all_but_one)
 
@@ -963,7 +977,7 @@ async def test_the_pass_that_ends_a_stopped_jobs_run_neither_cuts_that_end_short
     set_run(stack.store, first, job_id="a-stopped-job")
     assert [run.run_id for run in stack.store.list_runs(include_finished=False)] == [first, second]
 
-    async def ignored(_job_id: str) -> None:
+    async def ignored(_job_id: str, **_options: object) -> None:
         return None
 
     monkeypatch.setattr(stack.jobs, "request_cancel", ignored)
@@ -1047,9 +1061,9 @@ async def test_a_stop_of_several_agents_says_of_each_what_its_own_turn_did(
         await stack.submit(key, "agent", {"prompt": f"Task {key}"})
     lock, cancel, locked = stack.engine.condition(stack.run_id), stack.jobs.request_cancel, []
 
-    async def recorded(job_id: str) -> None:
+    async def recorded(job_id: str, *, adapter_patch: Mapping[str, object] | None = None) -> None:
         locked.append(lock.locked())
-        await cancel(job_id)
+        await cancel(job_id, adapter_patch=adapter_patch)
 
     monkeypatch.setattr(stack.jobs, "request_cancel", recorded)
 
@@ -1111,6 +1125,172 @@ async def test_timeout_cancels_the_child_and_waits_for_it_to_end(stack: Workflow
         await stack.result("@0", "agent", _PROMPT, {"timeout": 0.05})
 
     assert (failed.value.kind, stack.node_job("@0").status) == ("timeout", "cancelled")
+    assert _node(stack).state is WorkflowNodeState.FAILED
+    assert failed.value.receipt.error == {"kind": "timeout", "message": agent_nodes._TIMED_OUT}
+
+
+@pytest.mark.asyncio
+async def test_deadline_retries_a_failed_external_stop_drain(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The deadline retries an already requested Stop without taking credit for it."""
+    await_child, cleanup = agent_nodes.await_child, stack.jobs._cleanup
+    stopped = asyncio.Event()
+    drains = 0
+
+    async def wait_after_stop(*args: Any, **kwargs: Any) -> object:  # noqa: ANN401 - forwarded wait options.
+        await stopped.wait()
+        return await await_child(*args, **kwargs)
+
+    async def fail_first_drain(entry: tool_job_runtime._Entry) -> BackgroundOutcome | None:
+        nonlocal drains
+        drains += 1
+        if drains == 1:
+            msg = "Could not drain the stopped job."
+            raise tool_job_runtime.JobRecoveryBlockedError(msg)
+        return await cleanup(entry)
+
+    monkeypatch.setattr(agent_nodes, "await_child", wait_after_stop)
+    monkeypatch.setattr(stack.jobs, "_cleanup", fail_first_drain)
+    _hanging(stack)
+    receipt = await stack.submit("@0", "agent", _PROMPT, {"timeout": 0.05})
+    job_id = stack.node_job("@0").job_id
+    await stack.jobs.cancel(job_id, owner=stack.context.execution_identity, depth=0)
+    await stack.until(lambda: drains == 1 and stack.jobs._entries[job_id].drain is None)
+    assert stack.node_job("@0").status == "cancel_requested"
+
+    stopped.set()
+    settled = await asyncio.wait_for(stack.settled(receipt), 5)
+
+    assert (drains, stack.node_job("@0").status, settled.state) == (2, "cancelled", "cancelled")
+    assert settled.error is not None
+    assert settled.error["kind"] == "cancelled"
+    assert "cause" not in settled.error
+    assert agent_nodes._WORKFLOW_TIMED_OUT_KEY not in stack.node_job("@0").adapter
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("write_turn", ["none", "current", "earlier"])
+async def test_failed_deadline_cancellation_keeps_timeout_cause_only_if_the_agent_may_have_written(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    write_turn: str,
+) -> None:
+    """A cleanup failure keeps its diagnostic; a write in either turn makes the call unsafe to replay."""
+    diagnostic = "The job's cleanup failed."
+    waiting = asyncio.Event()
+    request = dict(_PROMPT)
+    turns = [calls(tool_call("append", "c1", line="a"))] if write_turn != "none" else []
+    if write_turn == "earlier":
+        request["schema"] = {"type": "boolean"}
+        turns.append(answer("not JSON"))
+
+    async def hang() -> None:
+        waiting.set()
+        await asyncio.Event().wait()
+
+    async def failed_cleanup(_entry: tool_job_runtime._Entry) -> BackgroundOutcome:
+        return tool_job_runtime.BackgroundOutcome("failed", diagnostic)
+
+    monkeypatch.setattr(stack.jobs, "_cleanup", failed_cleanup)
+    stack.child_script(*turns, [Await(hang), *answer("true")])
+    receipt = await stack.submit("@0", "agent", request)
+    await asyncio.wait_for(waiting.wait(), SETTLE_TIMEOUT_SECONDS)
+    job_id = stack.node_job("@0").job_id
+    await stack.jobs.request_cancel(job_id, adapter_patch={agent_nodes._WORKFLOW_TIMED_OUT_KEY: True})
+    settled = await stack.settled(receipt)
+
+    assert stack.node_job("@0").status == "failed"
+    assert settled.error is not None
+    message = str(settled.error["message"])
+    if write_turn == "none":
+        assert (settled.state, settled.error["kind"]) == ("failed", "failed")
+        assert "cause" not in settled.error
+        assert agent_nodes._TIMED_OUT not in message
+        return
+
+    assert (settled.state, settled.error["kind"]) == ("indeterminate", "indeterminate")
+    assert settled.error.get("cause") == "timeout"
+    assert "The agent did not finish in time and was stopped." in message
+    assert diagnostic in message
+    jobs = len(_node_jobs(stack))
+    await stack.end_attempt(ScriptRunState.FAILED)
+    await stack.resume(stack.run_id)
+    replayed = await stack.submit("@0", "agent", request)
+    assert replayed.error == settled.error
+    assert (len(_node_jobs(stack)), _node(stack).generation, stack.counting_tool.lines) == (jobs, 1, ["a"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["cancelled", "failed", "completed"])
+async def test_unreadable_deadline_job_keeps_timeout_cause_only_after_cancellation_or_failure(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    status: Literal["cancelled", "failed", "completed"],
+) -> None:
+    """A storage error cannot prove replay safe, or turn a completed job into a timeout."""
+    storage_error, cleanup_error = "The session store is locked.", "The job's cleanup failed."
+
+    async def unreadable(*_args: object, **_options: object) -> None:
+        raise sqlite3.OperationalError(storage_error)
+
+    async def cleanup(_entry: tool_job_runtime._Entry) -> BackgroundOutcome:
+        return tool_job_runtime.BackgroundOutcome(status, cleanup_error if status == "failed" else "The job ended.")
+
+    monkeypatch.setattr(agent_nodes, "read_child_run", unreadable)
+    monkeypatch.setattr(stack.jobs, "_cleanup", cleanup)
+    _hanging(stack)
+    with pytest.raises(NodeFailed) as failed:
+        await stack.result("@0", "agent", _PROMPT, {"timeout": 0.05})
+
+    job = stack.node_job("@0")
+    assert job.status == status
+    assert job.adapter[agent_nodes._WORKFLOW_TIMED_OUT_KEY] is True
+    assert failed.value.kind == "indeterminate"
+    assert storage_error in str(failed.value)
+    error = failed.value.receipt.error or {}
+    if status == "completed":
+        assert "cause" not in error
+        assert agent_nodes._TIMED_OUT not in str(failed.value)
+    else:
+        assert error.get("cause") == "timeout"
+        assert agent_nodes._TIMED_OUT in str(failed.value)
+    if status == "failed":
+        assert cleanup_error in str(failed.value)
+
+
+@pytest.mark.asyncio
+async def test_external_stop_wins_the_race_to_request_cancellation(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A timeout waiter that saw the job running cannot relabel a Stop that took the runtime lock first."""
+    request_cancel, cleanup = stack.jobs.request_cancel, stack.jobs._cleanup
+    release = asyncio.Event()
+
+    async def held_cleanup(entry: tool_job_runtime._Entry) -> BackgroundOutcome | None:
+        await release.wait()
+        return await cleanup(entry)
+
+    async def stop_first(job_id: str, *, adapter_patch: Mapping[str, object] | None = None) -> None:
+        try:
+            await request_cancel(job_id)
+            assert stack.node_job("@0").status == "cancel_requested"
+            await request_cancel(job_id, adapter_patch=adapter_patch)
+        finally:
+            release.set()
+
+    monkeypatch.setattr(stack.jobs, "_cleanup", held_cleanup)
+    monkeypatch.setattr(stack.jobs, "request_cancel", stop_first)
+    _hanging(stack)
+
+    with pytest.raises(NodeFailed) as stopped:
+        await stack.result("@0", "agent", _PROMPT, {"timeout": 0.05})
+
+    assert stopped.value.kind == "cancelled"
+    assert "cause" not in (stopped.value.receipt.error or {})
+    assert agent_nodes._WORKFLOW_TIMED_OUT_KEY not in stack.node_job("@0").adapter
 
 
 @pytest.mark.asyncio
@@ -1384,7 +1564,7 @@ async def test_narrowed_copy_is_offered_the_tools_its_call_lists_and_no_other(
     tools: list[str],
     offered: list[str],
 ) -> None:
-    """`tools=[...]` with `system=` narrows the copy, and an empty list leaves it no tool at all."""
+    """`tools=[...]` with `system_prompt=` narrows the copy, and an empty list leaves it no tool at all."""
     model = stack.child_script(answer("done"))
 
     await stack.result("@0", "agent", _PROMPT | {"system": "Only summarize.", "tools": tools})
@@ -1404,9 +1584,9 @@ async def test_narrowed_copy_is_offered_the_tools_its_call_lists_and_no_other(
         ({"model": "opus5"}, "Cannot delegate: Unknown model 'opus5'. Available models: default."),
         ({"agent": "stranger"}, "Cannot delegate to 'stranger': it is no longer an allowed target."),
         ({"agent": "nobody"}, "Cannot delegate to 'nobody': that agent is not allowed to reply to you."),
-        ({"tools": ["shell"]}, "tools, skills and knowledge narrow a copy only together with system=."),
-        ({"tools": []}, "tools, skills and knowledge narrow a copy only together with system=."),
-        ({"knowledge": []}, "tools, skills and knowledge narrow a copy only together with system=."),
+        ({"tools": ["shell"]}, "tools, skills and knowledge narrow a copy only together with system_prompt=."),
+        ({"tools": []}, "tools, skills and knowledge narrow a copy only together with system_prompt=."),
+        ({"knowledge": []}, "tools, skills and knowledge narrow a copy only together with system_prompt=."),
         ({"dedicated_worker": True}, "Cannot delegate: watcher may not run subagents in dedicated workers."),
     ],
 )
@@ -1441,7 +1621,7 @@ async def test_another_agent_runs_as_configured_when_the_run_may_run_it(
     monkeypatch: pytest.MonkeyPatch,
     target: str,
 ) -> None:
-    """`agent=` runs an agent the owner may delegate to, or one whose bot is in the run's room, with its own tools."""
+    """`agent_name=` runs an agent the owner may delegate to, or one whose bot is in the run's room, with its own tools."""
     names = ("helper", "roommate")
     with workflow_stack(tmp_path, extra_tools=("workflow",), other_agents=names, delegate_to=("helper",)) as stack:
         stack.bot_rooms = {"roommate": (stack.context.room_id,)}
@@ -1540,6 +1720,7 @@ async def test_agent_whose_handle_never_got_its_mark_is_not_run_again_when_its_a
         ["a"],
     )
     assert "Tool job is not available in this conversation." in str(blocked.value)
+    assert "cause" not in (blocked.value.receipt.error or {})
     stack.admission = "allowed"
     await _replayed(stack)
     with pytest.raises(NodeFailed) as still:
@@ -1685,7 +1866,7 @@ async def test_agents_of_a_run_that_a_subagent_started_are_one_level_below_it(st
 
 
 @pytest.mark.asyncio
-async def test_name_that_is_an_agent_logs_that_it_only_labels(stack: WorkflowStack) -> None:
+async def test_name_that_is_an_agent_logs_that_it_does_not_select_an_agent(stack: WorkflowStack) -> None:
     """`name="watcher"` runs a copy of the owner under that label, and the run says how to pick an agent."""
     stack.child_script(answer("a"), answer("b"))
 
@@ -1693,7 +1874,8 @@ async def test_name_that_is_an_agent_logs_that_it_only_labels(stack: WorkflowSta
     await stack.result("@1", "agent", _PROMPT | {"name": "notes"}, {"name": "notes"})
 
     assert stack.store.log(stack.run_id) == [
-        'name="watcher" only labels the node. Use agent="watcher" to run that agent.',
+        'name="watcher" only labels or addresses the node; it does not select an agent. '
+        'Use agent_name="watcher" to run that agent.',
     ]
     assert (_node(stack).label, _node(stack, "@1").label) == ("watcher", "notes")
 
@@ -1729,6 +1911,7 @@ async def test_child_stopped_by_a_config_reload_is_not_saved_as_a_result(
 
     states = {"interrupted": WorkflowNodeState.FAILED, "indeterminate": WorkflowNodeState.INDETERMINATE}
     assert (stopped.value.kind, _node(stack).state, _node(stack).result) == (kind, states[kind], None)
+    assert "cause" not in (stopped.value.receipt.error or {})
     if not tools:
         # What the script reads says what a script can do, not what a caller in a chat could.
         assert str(stopped.value) == "The agent was stopped before it started a tool call. A resume runs it again."

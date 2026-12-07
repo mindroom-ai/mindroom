@@ -2056,7 +2056,7 @@ def test_doctor_summary_keeps_an_unpaired_first_run_free_of_warnings(
 
     output = " ".join(capsys.readouterr().out.split())
     assert _NOT_PAIRED_LINE in output
-    assert output.endswith("4 passed, 1 failed, 0 warnings")
+    assert output.endswith("5 passed, 1 failed, 0 warnings")
 
 
 def _versions_response(payload: dict[str, object]) -> httpx.Response:

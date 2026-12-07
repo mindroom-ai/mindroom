@@ -10655,23 +10655,31 @@ async def test_claim_room_event_same_owner_retry(journal_store: EventJournalStor
 
 
 @pytest.mark.asyncio
-async def test_claim_rows_pruned_after_seven_days(journal_store: EventJournalStore) -> None:
-    """A claim write removes the claims saved more than seven days before it."""
+async def test_transient_claims_expire_but_commands_are_kept(journal_store: EventJournalStore) -> None:
+    """Housekeeping removes seven-day-old transient claims but does not change historical routing."""
     week_ns = 7 * 24 * 60 * 60 * 10**9
     now_ns = time.time_ns()
-    for event_id, age_ns in (("$old", week_ns + 10**9), ("$recent", week_ns - 60 * 10**9)):
+    claims = (
+        ("$old", "member_joined", week_ns + 10**9),
+        ("$recent", "member_joined", week_ns - 60 * 10**9),
+        ("$command", room_claims.COMMAND_CLAIM_PURPOSE, week_ns + 10**9),
+    )
+    for event_id, purpose, age_ns in claims:
         await journal_store.backend.write(
-            lambda transaction, event_id=event_id, age_ns=age_ns: room_claims.claim(
+            lambda transaction, event_id=event_id, purpose=purpose, age_ns=age_ns: room_claims.claim(
                 transaction,
                 _CLAIM_ROOM,
                 event_id,
-                "member_joined",
+                purpose,
                 "alpha",
                 now_ns=now_ns - age_ns,
             ),
         )
     assert await journal_store.claim_room_event(_CLAIM_ROOM, "$old", "member_joined", "beta") == "beta"
     assert await journal_store.claim_room_event(_CLAIM_ROOM, "$recent", "member_joined", "beta") == "alpha"
+    event_ids = ("$old", "$recent", "$command")
+    assert await journal_store.command_events_among(_CLAIM_ROOM, event_ids) == {"$command"}
+    assert not await journal_store.command_events_among("!other:localhost", event_ids)
 
 
 @pytest.mark.parametrize("stale_write", ["install", "drop"])

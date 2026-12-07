@@ -1071,6 +1071,16 @@ class LiveTurnTools(TurnToolBridge):
             msg = "Call cancelled before dispatch: continuation requires a rebuilt tool catalog"
             raise _StaleAttemptError(msg)
 
+    async def authorize_prepared_read(self, key: ToolKey) -> None:
+        """Recheck an eager read outside Bash without opening a window or executing a tool."""
+        if self._revoked or self._binding_retired or self.control_calls or self.shell_env is None:
+            msg = "The CLI turn no longer authorizes prepared reads"
+            raise PermissionError(msg)
+        if key not in self.catalog.prepared_keys(key.toolkit):
+            msg = "The CLI turn does not offer this prepared read"
+            raise PermissionError(msg)
+        await self._authorize(self, key, {})
+
     async def _describe_function(self, key: ToolKey | str) -> dict[str, object]:
         self._check_dispatch()
         await self._authorize(self, key, {})

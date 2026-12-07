@@ -28,9 +28,8 @@ from mindroom.hooks.enrichment import (
     render_transient_context,
 )
 from mindroom.llm.messages import Message, system_text
-from mindroom.tool_system.agent_tool_calls import HeadlessToolAuthority
 from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
-from mindroom.tool_system.runtime_context import current_execution_identity
+from mindroom.tool_system.runtime_context import DetachedToolRuntime, current_execution_identity
 from mindroom.tool_system.tool_access import ToolKey
 
 if TYPE_CHECKING:
@@ -74,11 +73,16 @@ class MinimalTurn:
     context_documents: dict[str, ContextDocument]
 
 
-def minimal_context_documents(build: AgentBuild) -> dict[str, ContextDocument]:
+def minimal_context_documents(
+    build: AgentBuild,
+    *,
+    memory: str = "",
+    enrichment: list[EnrichmentItem] | None = None,
+) -> dict[str, ContextDocument]:
     """Return the agent's context `mindroom-agent context` reads: what the standard prompt would hold, piece by piece.
 
     ``agent-context`` is the build's whole standard system prompt, its stable and turn system messages a blank line
-    apart, toolkit and skill guidance included.
+    apart, toolkit and skill guidance included. A supplied turn's enrichment is readable even when empty.
     """
     surface = build.surface
     documents: dict[str, ContextDocument] = {
@@ -107,6 +111,10 @@ def minimal_context_documents(build: AgentBuild) -> dict[str, ContextDocument]:
         if toolkit.guidance:
             documents[f"toolkit-{index + 1}"] = toolkit.guidance
     documents["agent-context"] = system_text(prompt_for_turn(build))
+    if memory:
+        documents["memory"] = memory
+    if enrichment is not None:
+        documents["enrichment"] = render_enrichment_block(enrichment)
     return documents
 
 
@@ -186,16 +194,16 @@ def minimal_turn(
     )
     required = [item for item in system_enrichment if item.minimal_required]
     turn = join_sections((build.prompt.turn_context, render_system_enrichment_block((*required, *owner_enrichment))))
-    documents = minimal_context_documents(build)
-    if memory := render_transient_context((session_preamble, transient_memory)):
-        documents["memory"] = memory
-    documents["enrichment"] = render_enrichment_block([*system_enrichment, *transient_enrichment])
     return MinimalTurn(
         system_messages=tuple(Message(role="system", content=text) for text in (bootstrap, turn) if text),
         transient_context=render_transient_context(
             (render_enrichment_block([item for item in transient_enrichment if item.minimal_required]),),
         ),
-        context_documents=documents,
+        context_documents=minimal_context_documents(
+            build,
+            memory=render_transient_context((session_preamble, transient_memory)),
+            enrichment=[*system_enrichment, *transient_enrichment],
+        ),
     )
 
 
@@ -267,7 +275,7 @@ async def prepare_minimal_catalog(
         and run.user_id == detached.requester_id == identity.requester_id
         and headless_agent_cli_endpoint(identity) is not None
     ):
-        authority = HeadlessToolAuthority(detached, identity)
+        authority = DetachedToolRuntime(detached, identity)
     else:
         raise MinimalModeUnavailableError(
             _failure(build, delegation_depth, "Minimal catalog requires its authenticated requester"),

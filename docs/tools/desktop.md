@@ -8,7 +8,7 @@ The `desktop` tool lets a cloud-hosted MindRoom agent use a local computer witho
 It can inspect and operate explicitly allowlisted applications, read explicitly selected folders, and run shell commands that a person at the computer approves.
 Applications, [read-only folders](#read-only-folders), and [shell commands](#shell-commands) are separate local choices, and each starts disabled.
 The computer runs an outbound Matrix client, and commands and responses are end-to-end encrypted between the paired devices.
-Pair from MindRoom Chat for macOS, the [MindRoom macOS app](../installation/macos-app.md#computer-access), or the terminal. They share the same saved setup.
+Pair from [MindRoom Chat for macOS on Apple silicon](../installation/macos-app.md#computer-access) or from a terminal.
 
 ## Requirements
 
@@ -60,15 +60,15 @@ To drive the user's signed-in browser, also configure the [`browser`](web-scrapi
 
 ## 2. Pair the Computer
 
-**In MindRoom Chat for macOS**, click the **Give Mac Access** button (shown as **Mac Access** once connected) in the room header, or send `/desktop` with no subcommand. Follow the prompts in the access sheet.
+**In MindRoom Chat for macOS**, click the **Give Mac Access** button (shown as **Mac Access** once connected) in the room header, or send `/desktop` with no subcommand.
+Follow the prompts in the access sheet; there is no setup command or pairing code to copy.
 
 **In a browser or another client**, or if you prefer the terminal, use the manual pairing flow:
 
 1. In a private Matrix room containing only you and one Desktop-enabled agent, plus the owner account if it is in the room, send `!desktop setup`.
-   The reply contains setup data for the macOS app, an equivalent `mindroom desktop setup` command, and a short-lived pairing code.
+   The reply contains a `mindroom desktop setup` command with a short-lived pairing code.
    The pairing code is a secret, so MindRoom refuses `!desktop` when any other member or pending invite is in the room or when it cannot confirm the room's membership.
-2. In the MindRoom macOS app, paste the reply's JSON setup data into **Computer access** and follow the [Computer Access steps](../installation/macos-app.md#computer-access).
-   In a terminal, run the full `mindroom desktop setup` command from the reply once; it reuses a saved Desktop Matrix session or logs in first, then claims the pairing.
+2. In a terminal on the computer you want to pair, run the full `mindroom desktop setup` command from the reply once; it reuses a saved Desktop Matrix session or logs in first, then claims the pairing.
    With a dedicated bridge account, change only the command's `--user-id` to that account; its `--allow-requester` keeps your chat account as the user allowed to drive the agent on this computer.
    Add `--allow-app com.apple.TextEdit` to save an app choice at the same time.
 3. Copy the printed `!desktop confirm <code> <verification>` command back into the same chat.
@@ -124,7 +124,7 @@ mindroom desktop login \
 ```
 
 `cloudflared` opens the browser whenever Access needs authentication, and MindRoom never saves the Access token.
-The session remembers the choice, so later `mindroom desktop run` commands and the macOS app need no flag.
+The session remembers the choice, so later `mindroom desktop run` commands need no flag.
 For a session saved without it, `mindroom desktop run --cloudflare-access` enables Access for that run only.
 
 Two environment variables on the MindRoom server change what `!desktop setup` prints:
@@ -162,7 +162,8 @@ Applications, read-only folders, and shell commands are saved separately, and th
 
 ### Choose Applications
 
-Save applications in the macOS app's **Access** step or with repeated `--allow-app` on `mindroom desktop setup`; `--allow-app` on `mindroom desktop run` applies to that run only.
+In MindRoom Chat, pick applications under **Mac Access → Choose limits…**.
+In the terminal, save them with repeated `--allow-app` on `mindroom desktop setup`; `--allow-app` on `mindroom desktop run` applies to that run only.
 On macOS, use exact bundle identifiers such as `com.apple.TextEdit` or `com.brave.Browser`; you can look one up without granting access:
 
 ```bash
@@ -175,7 +176,7 @@ Controlling `primary-screen`, a terminal emulator, a scripting or automation app
 
 ### Choose Folders and Shell Access from the Terminal
 
-Choose folders and shell access in the macOS app's **Access** step, or save them from the terminal:
+Choose folders and shell access under **Mac Access → Choose limits…** in MindRoom Chat, or save them from the terminal:
 
 ```bash
 mindroom desktop access --allow-folder ~/Documents/project-notes --shell
@@ -187,14 +188,15 @@ It requires completed setup and never starts the bridge or grants auto-approval.
 
 ## 4. Run the Local Bridge
 
-Start the bridge from the macOS app or with:
+MindRoom Chat starts access when pairing completes.
+For a terminal pairing, start the bridge with:
 
 ```bash
 mindroom desktop run
 ```
 
-The command uses the same saved controller, allowlists, folders, shell setting, browser settings, and capture settings as the macOS app.
-Stop the bridge in the interface that started it before switching interfaces.
+The command uses the saved terminal setup.
+Stop access in the interface that started it before switching to the other pairing method.
 Saved changes take effect on the next start.
 Wait for `Desktop bridge online` before sending work when you need confirmation that startup completed.
 
@@ -206,7 +208,8 @@ The `!desktop confirm` reply prints a `mindroom desktop run` command with these 
 ### Grant Application Control
 
 Applications start observe-only.
-To allow input, a person at the computer grants a control lease with **Grant Control…** in the macOS app or by restarting the terminal bridge with `--allow-control`:
+To allow input in MindRoom Chat, choose timed control in **Mac Access → Choose limits…**.
+In the terminal, start or restart the bridge with `--allow-control`:
 
 ```bash
 mindroom desktop run --allow-control --lease-minutes 15
@@ -214,21 +217,16 @@ mindroom desktop run --allow-control --lease-minutes 15
 
 `--lease-minutes` defaults to 15 and accepts 1 to 60.
 After the lease expires, the bridge keeps observing but rejects every control action until a person grants another lease.
-The macOS app can grant or revoke without restarting; the terminal requires a new invocation.
-Leases are never saved or renewed automatically, so a restarted bridge is observe-only again.
+Timed leases are not saved or renewed automatically.
 
 ### Full Control
 
-**Full control of this Mac** in the macOS app gives the primary controller's allowed agents control of the `primary-screen` target and all apps except the [exclusions below](#security-model) with no expiry, until a person turns it off.
-Consent is stored in macOS Keychain, bound to the signed and provisioned MindRoom release, not in an app preference or the bridge's setup.
-Unsigned builds and builds without the Keychain entitlement cannot enable Full Control.
-Each time access starts for that pairing, the app grants the running bridge control until revoked over the whole computer, and at launch the app starts access by itself.
+**Full Access** in MindRoom Chat lets the selected agent see and control the `primary-screen` target and all apps except the [exclusions below](#security-model), and run shell commands without asking, including after restart.
+To remove it, use **Revoke All Access** in the Computer Access menu bar item, or remove the agent in **Settings → This Mac**.
 While that grant is live, `list_apps` returns the permitted saved apps, permitted running apps with a Dock icon, and `primary-screen`, and `status` reports `control_scope` as `computer`.
 A list too long for one reply keeps `primary-screen` and the apps that fit, and sets `apps_truncated`; a permitted installed app can be targeted by bundle ID even when the list omits it.
-When the grant ends, the bridge is observe-only for the saved apps again, and an action that was still running returns its receipt without a new observation of an app that is no longer saved.
-**Revoke** in the macOS app or its menu ends it at once and clears consent, **Stop Access** ends it until access starts again, and turning the switch off does both.
-Changing which controller is primary, changing any paired controller or its allowed agents or requesters, or removing `primary-screen` from the saved apps clears consent.
-Full control does not enable folders, shell commands, or the browser extension, and `mindroom desktop run` does not offer it.
+An action still running when a grant ends returns its receipt without a new observation of an app that is no longer authorized.
+Full Access does not set up the browser extension, and `mindroom desktop run` does not offer persistent Full Access.
 Only a person at the computer can turn it on; no chat message, agent, or cloud setting can.
 
 ### Approve Shell Commands in the Terminal
@@ -263,7 +261,7 @@ To use **Browser extension** mode:
    For a manual unpacked install, find the synced folder using **Open Extension Folder** or **Copy Path** in MindRoom Chat (under **Manual / developer install (unpacked)** if shown, otherwise directly in the extension card), or use the directory printed by `mindroom desktop install-browser-extension`.
    Open the browser's extensions page (`chrome://extensions` or `brave://extensions`), turn on **Developer mode**, click **Load unpacked**, and select that folder.
    Enable **Allow access to file URLs** on the extension's details page only if you want agents to access `file://` pages or upload local files through the browser.
-3. **Start the bridge.** Start computer access in the macOS app, or run `mindroom desktop run --browser-extension` from a terminal.
+3. **Start the bridge.** Pair an agent from **Mac Access** in MindRoom Chat, or run `mindroom desktop run --browser-extension` from a terminal.
    The flag sets `browser.enabled` to `true` for that run; it does not switch a saved `profile` or `cdp` mode to `extension`.
    For this setup, `browser.mode` must be `extension`.
    If browser control is already enabled in that mode, `mindroom desktop run` uses your saved settings.
@@ -292,7 +290,7 @@ For app-level control of the browser window, or for Safari and other browsers, a
 
 ## Security Model
 
-- **Control is local**: Applications are observe-only until a person at the computer grants a control lease in the macOS app's **Computer access** section or the local terminal, or turns on [full control](#full-control) in the macOS app.
+- **Control is local**: Applications are observe-only until a person at the computer grants timed control in MindRoom Chat or the local terminal, or grants [Full Access](#full-control) in MindRoom Chat.
 - **Exact identities**: The bridge accepts commands only from the paired cloud agent device, for locally allowed requesters, agents, and apps, and rejects expired or replayed commands.
 - **Local allowlists**: Subject to the exclusions below, MindRoom can only list, launch, inspect, capture, or control locally selected apps unless full control is live.
   An allowed app can still open a link or document in another app, which the bridge cannot then inspect or control unless that app is also allowlisted.
@@ -305,7 +303,7 @@ For app-level control of the browser window, or for Safari and other browsers, a
   Password-manager extensions in an allowlisted browser remain reachable through that browser.
   A visible third-party password manager does not block `primary-screen` screenshots or input, so close or hide its windows if you do not want the agent to see or interact with them.
 - **No remote authority**: Cloud configuration, chat messages, and model output cannot enable control or full control, extend a lease, change local allowlists or folders, enable shell commands, or approve one.
-- **Ending or interrupting control**: **Revoke** in the macOS app or its menu, **Stop Access**, or stopping the terminal bridge ends a control lease; the pointer position never does.
+- **Ending or interrupting control**: Revoking access in MindRoom Chat or stopping the terminal bridge ends a control lease; the pointer position never does.
   On macOS, when Accessibility event-tap monitoring is available, pressing physical `Esc` during an active desktop control action or batch immediately aborts in-flight control and returns `interrupted_by_user` with `requires_requery` so the agent stops and re-observes before resuming, without revoking idle leases or triggering on MindRoom's own synthetic `Esc` keypresses.
 - **Local audit log**: The bridge logs each completed or rejected command without its parameters, values, or typed text.
 - **One bridge per session**: While a shell command waits for local approval, the bridge refuses GUI input, app launches, and browser control so its own agents cannot interfere with the approval.
@@ -406,7 +404,7 @@ A saved folder that no longer exists makes startup fail with `Cannot open local 
     Neither the selected folders nor the working directory confine it, and it is not a sandbox.
     Approve only commands you would run yourself, and run the bridge in a dedicated operating-system account when you need stronger isolation.
 
-Enable shell requests locally with **Allow shell command requests** in the macOS app's **Access** step or with `mindroom desktop access --shell`.
+Enable shell requests locally under **Mac Access → Choose limits…** in MindRoom Chat or with `mindroom desktop access --shell`.
 
 The `desktop` toolkit exposes `run_desktop_shell(args, tail=100, kill_after=None, cwd=None)` alongside `desktop_read(...)` and `desktop_control(...)`:
 
@@ -422,24 +420,25 @@ Commands or working directories padded with long runs of whitespace, invisible c
 
 ### Local Approval
 
-Every `run_desktop_shell` request waits for a decision from the person at the computer, on the macOS app's approval card or at the `mindroom desktop run` terminal prompt, unless auto-approval is active.
+Every `run_desktop_shell` request waits for a decision from the person at the computer, in MindRoom Chat's local approval window or at the `mindroom desktop run` terminal prompt, unless auto-approval is active.
 The approver sees the exact command, working directory, requester, agent, expiry, and command length, with invisible and control characters escaped and a warning for look-alike non-ASCII characters.
 The choices are reject, approve once, or approve and also auto-approve later commands for 5, 15, or 60 minutes or until shell access is revoked or the bridge stops.
 A chat message, the agent, or cloud configuration cannot approve a command or grant auto-approval.
 A request nobody answers within 120 seconds expires, and rejected or expired requests never run.
 
-!!! warning "Auto-approval covers every allowed caller"
-    Timed and until-stopped auto-approval approves every shell command from all locally allowed requesters and agents, not only the command that prompted it.
-    Auto-approval is never saved: it ends when its time runs out, when you revoke shell access, or when the bridge stops, and a restarted bridge asks for each command again.
+!!! warning "Auto-approval covers later commands"
+    Auto-approval approves all later commands it covers, not only the command that prompted it.
+    In the terminal it covers every locally allowed caller and ends when its time runs out or the bridge stops.
+    In MindRoom Chat you choose shell approval per paired agent; Full Access approves its commands even after restart until revoked.
 
-In the macOS app, **Allow Without Asking…** grants auto-approval before any request arrives; in the terminal, use `--shell-auto-approve-minutes`.
+To grant timed auto-approval before any request arrives, use **Choose limits…** in MindRoom Chat or `--shell-auto-approve-minutes` in the terminal.
 Revoking shell access or stopping the bridge also rejects a waiting request and kills every running command.
 
 ### Handles
 
 A command still running after its short initial wait continues on the computer as a bridge handle managed automatically by `run_desktop_shell` (and by the enclosing managed `job` once it runs past 120 seconds).
 Handles belong to the requester and agent that started them, and checking or stopping your own handle needs no approval.
-The macOS app lists every handle with its requester, agent, command preview, elapsed time, and state, and can kill running ones.
+In MindRoom Chat, use **Settings → This Mac** to review and stop running commands.
 
 The bridge keeps at most 16 handles; a new command drops the handle that finished longest ago, and is refused if all 16 are still running.
 Finished output is kept until it is read in full or dropped for a newer command.
@@ -511,10 +510,11 @@ Adding a rule matching `run_desktop_shell` adds a chat confirmation before a she
   `--replace` does not revoke the old device by itself.
   If a `browser` tool uses the desktop target, update its `device_id` and `device_ed25519` settings to the new device, or its calls fail.
 - **Add or change cloud controllers**: The v2 command journal (`commands.sqlite3`) and `v: 2` native config isolate command history and allowlists per controller inside one storage directory, so a single bridge can serve multiple paired cloud controllers or rotate an existing controller device without switching `--storage-path`.
-  Use the native helper's `upsert_controller` and `remove_controller` actions (used by MindRoom Chat) to add or remove controllers while keeping existing saved access intact. Run `mindroom desktop setup` (or the legacy macOS menu bar app) to re-pair or rotate an existing controller in place, or to replace a single-controller setup; when multiple controllers are configured, adding another agent requires `upsert_controller` or MindRoom Chat.
+  In MindRoom Chat, use **Give Mac Access** in the new agent's room to add another pairing without removing existing access.
+  Run `mindroom desktop setup` to re-pair or rotate an existing terminal controller in place, or to replace a single-controller terminal setup.
 - **Identity mismatch**: A device ID or Ed25519 mismatch is a hard failure; treat it as a rotation or possible substitution and do not bypass it.
-- **Stop**: `Ctrl+C` in the terminal or **Stop Access** in the macOS app stops the bridge and its shell commands.
-  **Stop Access** blocks fresh browser input at the driver handoff, including follow-up input in an action paused at a JavaScript dialog. **Revoke** also blocks new input under the revoked grant; re-granting control does not resume that action.
+- **Stop**: Press `Ctrl+C` to stop the terminal bridge and its shell commands, or use **Revoke All Access** in the MindRoom Chat Computer Access menu bar item to remove all pairings there.
+  Stopping the bridge or revoking control blocks new browser input, including follow-up input in an action paused at a JavaScript dialog; re-granting control does not resume that action.
   If browser startup or tab setup is already in progress, the helper lets it finish or reach its existing browser timeout, then cleans up before reporting that access has stopped.
   An app action or browser input already handed off can still take effect. If the outcome is unknown, observe local state before deciding what to do next; do not retry automatically.
 - **Stronger isolation**: Run the bridge in a dedicated operating-system account and expose only a non-sensitive desktop session.

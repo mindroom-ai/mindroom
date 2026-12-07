@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from mindroom.model_defaults import ANTHROPIC_OPENROUTER_BASE_URL, TOOL_SEARCH_UNSUPPORTED_MODEL_ID_PREFIXES
+from mindroom.model_defaults import ANTHROPIC_OPENROUTER_BASE_URL
 from mindroom.providers.anthropic.repairs import (
     BEDROCK_MAX_INLINE_MEDIA_BYTES,
     MAX_INLINE_IMAGE_BYTES,
@@ -35,6 +35,7 @@ from mindroom.providers.claude_wire_blocks import (
     TOOL_SEARCH_TOOL_TYPE,
     as_dict,
 )
+from mindroom.providers.model_families import parse_claude_model
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -48,13 +49,23 @@ __all__ = ["claude_loaded_tool_names", "native_tool_search_supported", "prepare_
 _NATIVE_TOOL_SEARCH_ROUTES: frozenset[ClaudeRouteKind] = frozenset({"anthropic", "vertexai_claude"})
 
 
+_TOOL_SEARCH_LEGACY_RELEASES = frozenset({("opus", (4, 0)), ("opus", (4, 1)), ("sonnet", (4, 0))})
+
+
 def native_tool_search_supported(route: ClaudeRouteKind, model_id: str) -> bool:
     """Return whether one Claude route and model support server-side tool search.
 
     Every Claude model since Opus 4.5 / Sonnet 4.5 / Haiku 4.5 supports the search tool, so gating denylists
     the closed pre-4.5 set and new model releases take the native path without a code change.
     """
-    return route in _NATIVE_TOOL_SEARCH_ROUTES and not model_id.startswith(TOOL_SEARCH_UNSUPPORTED_MODEL_ID_PREFIXES)
+    if route not in _NATIVE_TOOL_SEARCH_ROUTES:
+        return False
+    model = parse_claude_model(model_id)
+    return not (
+        model is not None
+        and model.version is not None
+        and (model.version[0] in {2, 3} or (model.tier, model.version) in _TOOL_SEARCH_LEGACY_RELEASES)
+    )
 
 
 def claude_loaded_tool_names(messages: Sequence[Message]) -> frozenset[str]:

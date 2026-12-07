@@ -159,7 +159,7 @@ from mindroom.runtime_shutdown import (
 )
 from mindroom.session_storage.summary_rows import Fold, StoredPrefixProof, append_summary
 from mindroom.stop import SpanRegistry
-from mindroom.streaming import StreamCompletion, StreamingDeliveryError, StreamingPresentation
+from mindroom.streaming import StreamCompletion, StreamingDeliveryError
 from mindroom.teams.presentation import TeamStreamPresentation
 from mindroom.teams.resume import continue_paused_team_run
 from mindroom.thread_models import set_thread_model_override
@@ -170,6 +170,7 @@ from mindroom.tool_jobs.follow_ups import follow_up_envelope
 from mindroom.tool_system.approval_exemptions import register_tool_approval_exemption
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.events import (
+    StreamingPresentation,
     StructuredStreamChunk,
     ToolTraceEntry,
     format_tool_started_event,
@@ -5011,7 +5012,6 @@ async def test_team_approval_resume_reuses_persisted_member_models(tmp_path: Pat
                 target=target,
                 tool_trace_collector=[],
                 progress=None,
-                cli_approval_handler=None,
             )
 
     assert isinstance(result, CompletedApprovalRun)
@@ -5154,7 +5154,6 @@ async def test_continuation_tool_context_preserves_original_correlation_id(tmp_p
                 target=request.response_envelope.target,
                 tool_trace_collector=[],
                 progress=progress,
-                cli_approval_handler=None,
             )
 
     # The resumed reply's tools run under the turn ID its request carries, the paused turn's.
@@ -5255,7 +5254,6 @@ async def test_a_chained_approval_s_receipt_records_every_call_the_run_s_approva
                 target=request.response_envelope.target,
                 tool_trace_collector=[],
                 progress=None,
-                cli_approval_handler=None,
             )
 
     granted = (
@@ -8439,8 +8437,12 @@ async def test_claimed_cli_recovery_owns_chained_approval_scope(tmp_path: Path, 
         decision = asyncio.create_task(decide())
         decisions.append(decision)
 
-    async def recover(_self, current, *, tool_context, **kwargs):  # noqa: ANN001, ANN003, ANN202, ARG001
-        assert tool_context.cli_approval_handler is not None
+    async def recover(_self, current, *, tool_context, cli_approval_scope, **kwargs):  # noqa: ANN001, ANN003, ANN202, ARG001
+        assert tool_context.cli_approval_handler is None
+        async with cli_approval_scope as cli_approval_handler:
+            return await recover_with_handler(cli_approval_handler)
+
+    async def recover_with_handler(cli_approval_handler):  # noqa: ANN001, ANN202
         for index in range(2):
             tool = ToolExecution(
                 tool_call_id=f"next-{index}",
@@ -8461,11 +8463,11 @@ async def test_claimed_cli_recovery_owns_chained_approval_scope(tmp_path: Path, 
                 async with response_cli_lifetime() as lifetime:
                     lifetime.grant_expires_at_ns = 1
                     try:
-                        await tool_context.cli_approval_handler(paused)
+                        await cli_approval_handler(paused)
                     except ResponsePausedForApproval as error:
                         return error.paused
             else:
-                resolved = await tool_context.cli_approval_handler(paused)
+                resolved = await cli_approval_handler(paused)
                 assert resolved[0].confirmation is True
         return CompletedApprovalRun(response_text="finished both approvals", metadata_content={})
 
@@ -9389,7 +9391,6 @@ async def test_approval_resume_restores_vetted_cross_room_fork_parent_scopes_for
                 target=target,
                 tool_trace_collector=[],
                 progress=None,
-                cli_approval_handler=None,
             )
 
     if authorized:
@@ -9551,7 +9552,6 @@ async def test_approval_resume_filters_foreign_parent_pdf_attachment_when_reauth
                 target=target,
                 tool_trace_collector=[],
                 progress=None,
-                cli_approval_handler=None,
             )
 
     if mode == "authorized":

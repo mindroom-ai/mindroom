@@ -17,7 +17,7 @@ from mindroom.coalescing.batch import (
 )
 from mindroom.coalescing.ingress_lanes import ReceiptLaneKey
 from mindroom.coalescing.ingress_ticket import IngressTicket
-from mindroom.commands.parsing import CommandType
+from mindroom.commands.parsing import CommandType, command_input
 from mindroom.config.judgment_resolution import participation as agent_participation
 from mindroom.constants import ROUTE_REVISION_KEY, ROUTE_TEAM_OWNER_KEY
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
@@ -44,6 +44,7 @@ from mindroom.inbound_turn_normalizer import (
 )
 from mindroom.matrix.client_visible_messages import extract_visible_edit_body
 from mindroom.matrix.event_info import EventInfo, origin_server_ts_from_event_source
+from mindroom.matrix.guarded_rooms import send_refused
 from mindroom.matrix.media import (
     FileMessageEvent,
     MatrixMediaEvent,
@@ -325,7 +326,17 @@ class TurnIngress:
                     source_event_id=prepared_event.event_id,
                 )
                 return TurnDispatchOutcome.DEFERRED
-        if command_for(facts, dispatch_prompt_for_event(prepared_event)) is not None:
+        command_text = dispatch_prompt_for_event(prepared_event)
+        is_command = command_for(facts, command_text) is not None
+        if (
+            not is_command
+            and turn_dispatch_recovery_active()
+            and command_input(command_text, facts.mention_names).startswith("/")
+            and await self.deps.turn_policy.has_command_claim(room.room_id, prepared_event.event_id)
+        ):
+            facts = replace(facts, recovering_command=True)
+            is_command = command_for(facts, command_text) is not None
+        if is_command:
             return await self._dispatch_command_control_input(
                 room=room,
                 dispatch_event=prepared_event,
@@ -525,7 +536,10 @@ class TurnIngress:
                 room=room,
                 trust_skip_mentions=facts.sender_is_managed,
             )
-            if facts.origin.blocks_unmentioned_managed_sender and not analysis.am_i_mentioned:
+            # A notice queued here could be retried outside the contact-room guard.
+            if send_refused(room.room_id) or (
+                facts.origin.blocks_unmentioned_managed_sender and not analysis.am_i_mentioned
+            ):
                 await self.deps.visible_responses.settle_source_events_ignored(TurnRecord.create([event.event_id]))
                 return True
             # A model selection names one device: no other bot answers for it, and that bot shares the command's claim.

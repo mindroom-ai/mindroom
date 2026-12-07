@@ -802,6 +802,7 @@ async def test_wire_anthropic_direct_fork_preserves_prefix_tools_thinking_and_la
         ("openrouter/auto-code", {}, "model_not_pinned"),
         ("openrouter/free", {}, "model_not_pinned"),
         ("@preset/fast", {}, "model_not_pinned"),
+        ("openai/gpt-6.2-sol", {"extra_body": {"fallbacks": []}}, "model_not_pinned"),
         ("openai/gpt-6.2-sol", {"extra_body": {"route": "fallback"}}, "model_not_pinned"),
         ("openai/gpt-6.2-sol", {"preset": "@preset/fast"}, "model_not_pinned"),
         (

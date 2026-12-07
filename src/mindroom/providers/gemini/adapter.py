@@ -9,7 +9,6 @@ credentials file from the config, else ``GOOGLE_CLOUD_PROJECT``, ``GOOGLE_CLOUD_
 
 from __future__ import annotations
 
-import re
 from collections.abc import Mapping
 from contextlib import aclosing
 from dataclasses import dataclass, field, replace
@@ -29,7 +28,6 @@ from mindroom.llm.messages import system_text
 from mindroom.llm.provider import Capabilities, ModelIdentity
 from mindroom.llm.request_context import apply_request_headers
 from mindroom.llm.request_identity import v2_digest, wire_context_key
-from mindroom.model_defaults import GOOGLE_PROVIDER_DEFAULT_SAMPLING_MODEL_SUFFIXES
 from mindroom.providers.assistant_turn import ABNORMAL_STOP_REASONS, TurnTimer, cache_route_stamp, finished_turn
 from mindroom.providers.credentials import gemini_uses_vertexai, model_api_key
 from mindroom.providers.errors import classify_provider_error, missing_api_key_error, provider_failure
@@ -51,6 +49,7 @@ from mindroom.providers.gemini.wire import (
 )
 from mindroom.providers.google_adc import with_runtime_application_credentials
 from mindroom.providers.identity import model_identity
+from mindroom.providers.model_families import parse_gemini_version
 from mindroom.providers.prompt_cache_policy import configured_prompt_cache_policy
 from mindroom.providers.tool_policy import disables_tools
 from mindroom.providers.wire_options import non_secret_routing_headers
@@ -90,9 +89,17 @@ _NON_CONTEXT_CONFIG_FIELDS = (
 )
 # How the SDK's ``ValueError`` begins when a Gemini API client has no API key at all.
 _NO_API_KEY_ERROR = "No API key was provided."
-# The generation a Gemini model id names, as in ``gemini-3.1-pro-preview`` or ``models/gemini-4-pro``; an alias
-# such as ``gemini-flash-latest`` names none.
-_GEMINI_GENERATION = re.compile(r"gemini-(\d+)(?:[.-]|$)")
+
+
+def _provider_default_sampling(model_id: str) -> bool:
+    version = parse_gemini_version(model_id)
+    if version is None:
+        return False
+    if version >= (3, 6):
+        return True
+    # Gemini 3.5 Flash-Lite also requires default sampling, including its dated and preview variants.
+    name = model_id.lower().rsplit("/", 1)[-1]
+    return name == "gemini-3.5-flash-lite" or name.startswith("gemini-3.5-flash-lite-")
 
 
 @dataclass(slots=True, kw_only=True)
@@ -367,8 +374,8 @@ class GeminiProvider:
         """
         if not self.settings.search or not request.tools or self._client_params()["vertexai"]:
             return False
-        generation = _GEMINI_GENERATION.match(self.identity.id.rsplit("/", 1)[-1].casefold())
-        return generation is not None and int(generation[1]) >= 3
+        version = parse_gemini_version(self.identity.id)
+        return version is not None and version >= (3, 0)
 
     def _tool_settings(
         self,
@@ -500,9 +507,7 @@ def build_provider(model_config: ModelConfig, runtime_paths: RuntimePaths) -> Ge
             structured_output="native",
             # Gemini fetches Cloud Storage and HTTPS files and video links itself.
             url_media=frozenset({"file", "video"}),
-            provider_default_sampling=model_config.id.casefold().endswith(
-                GOOGLE_PROVIDER_DEFAULT_SAMPLING_MODEL_SUFFIXES,
-            ),
+            provider_default_sampling=_provider_default_sampling(model_config.id),
         ),
         settings=settings,
     )

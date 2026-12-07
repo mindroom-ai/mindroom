@@ -558,7 +558,6 @@ async def test_response_runner_and_approval_continuation_stamp_resolved_in_turn(
             target=ctx.target,
             tool_trace_collector=[],
             progress=None,
-            cli_approval_handler=None,
         )
     assert isinstance(res, CompletedApprovalRun)
     assert res.metadata_content == {RESOLVED_IN_TURN_KEY: True}

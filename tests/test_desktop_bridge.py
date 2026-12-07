@@ -3281,6 +3281,7 @@ class _EndingProvider(FakeProvider):
     """End control while an input is in flight, as Revoke does without interrupting it."""
 
     bridge: DesktopBridge
+    fence_after_click = False
 
     def click(
         self,
@@ -3301,7 +3302,10 @@ class _EndingProvider(FakeProvider):
             button=button,
             allow_window_fallback=allow_window_fallback,
         )
-        self.bridge.revoke_local_control()
+        if self.fence_after_click:
+            self.bridge.fence()
+        else:
+            self.bridge.revoke_local_control()
 
 
 @pytest.mark.asyncio
@@ -3325,7 +3329,47 @@ async def test_no_new_observation_starts_once_the_app_left_the_scope(
     assert ("state" in result, _response(transport).screenshot is not None) == (observed, observed)
     assert ("warning" in result) is not observed
     assert [name for name, _ in provider.calls[calls:]] == ["click", *(["get_app_state", "screenshot"] * observed)]
-    assert provider.all_apps is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("app_id", "stop", "expected"),
+    [
+        (OTHER_APP_ID, False, "Whole-computer control is no longer active. Ask the user to resume control."),
+        (APP_ID, True, "Desktop access stopped before a new observation could be taken."),
+    ],
+    ids=["hud-stop", "stop-access"],
+)
+async def test_batch_stop_keeps_partial_receipt_without_follow_up(
+    transport: AsyncMock,
+    app_id: str,
+    *,
+    stop: bool,
+    expected: str,
+) -> None:
+    """Both stop paths block the next step and follow-up without losing the posted step's receipt."""
+    provider = _EndingProvider()
+    provider.fence_after_click = stop
+    bridge = provider.bridge = _granting_bridge(provider, [NOW_SECONDS])
+    bridge.grant_local_control(computer=True)
+    assert await _app_error(bridge, transport, "get_app_state", app_id, 1) is None
+    state_id = _response(transport).result["state"]["state_id"]
+    provider.calls.clear()
+
+    step = {"action": "click", "x": 10, "y": 10, "button": "left"}
+    await _send(bridge, "batch", 2, app=app_id, state_id=state_id, steps=[step, step])
+
+    response = _response(transport)
+    assert response.ok
+    assert response.result["action_outcome"] == "partial"
+    assert response.result["completed_steps"] == 1
+    assert response.result["failed_step"]["error"] == expected
+    assert response.result["follow_up_state"] == "skipped"
+    assert "no follow-up observation was taken" in response.result["warning"]
+    assert "state" not in response.result
+    assert response.screenshot is None
+    assert [name for name, _ in provider.calls] == ["click"]
+    bridge.close()
 
 
 @pytest.mark.asyncio
@@ -3348,7 +3392,6 @@ async def test_computer_scope_targets_every_app_but_mindroom(transport: AsyncMoc
     await _handle(bridge, _event(_command("status", request_id="r20", sequence=20)))
     assert _response(transport).result["bridge"]["control_scope"] == "computer"
     assert "control_lease_expires_at_ms" not in _response(transport).result["bridge"]
-    assert provider.all_apps is True
     assert "chat.mindroom.menubar" not in repr(provider.calls)
 
 
@@ -3378,7 +3421,6 @@ async def test_computer_scope_ends_with_its_grant(transport: AsyncMock, ending: 
     assert provider.calls == calls
     await _handle(bridge, _event(_command("list_apps", request_id="r3", sequence=3)))
     assert _response(transport).result["apps"] == [DesktopApp(APP_ID, "Editor", True).to_result()]
-    assert provider.all_apps is False
 
 
 @pytest.mark.asyncio
@@ -3698,6 +3740,152 @@ async def test_local_stop_fences_admission_without_consuming_command(transport: 
     with pytest.raises(_DesktopBridgeStoppedError):
         await bridge.on_to_device_event(_event(_command("status")))
     transport.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["get_app_state", "list_apps"])
+async def test_local_stop_fences_app_read_waiting_for_pin(
+    transport: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+) -> None:
+    """Neither a saved-app read nor an inventory can start after Stop fences the bridge."""
+    provider = FakeProvider()
+    bridge = _granting_bridge(provider, [NOW_SECONDS])
+    verifying, release = asyncio.Event(), asyncio.Event()
+
+    async def verify_pin(*_args: object) -> None:
+        verifying.set()
+        await release.wait()
+
+    monkeypatch.setattr("mindroom.desktop.bridge.resolve_pinned_device", verify_pin)
+    parameters = {"app": APP_ID, "observation": "tree"} if action == "get_app_state" else {}
+    command = _command(action, parameters=parameters)
+    try:
+        await bridge.on_to_device_event(_event(command))
+        async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+            group.create_task(bridge._execute_pending(shell_starts=False))
+            await verifying.wait()
+            bridge.fence()
+            release.set()
+        await bridge.stop()
+
+        assert provider.calls == []
+        entry = bridge._journal.get(command.request_id)
+        assert entry is not None
+        assert entry.state == "queued"
+        transport.assert_not_awaited()
+    finally:
+        bridge.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", [True, False], ids=["stop", "revoke"])
+async def test_local_stop_discards_fresh_inventory_from_an_in_flight_provider(
+    transport: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    stop: bool,
+) -> None:
+    """Fence a collection already in flight, not a recorded inventory waiting for delivery."""
+    provider = FakeProvider()
+    bridge = _granting_bridge(provider, [NOW_SECONDS])
+    entered, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    saved = DesktopApp(APP_ID, "Fresh Editor Name", True)
+
+    def collect_after_fence() -> list[DesktopApp]:
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(5)
+        return [saved, DesktopApp(OTHER_APP_ID, "Unsaved Terminal", True)]
+
+    monkeypatch.setattr(provider, "list_apps", collect_after_fence)
+    try:
+        bridge.grant_local_control(computer=True)
+        await bridge.on_to_device_event(_event(_command("list_apps")))
+        async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+            group.create_task(bridge._execute_pending(shell_starts=False))
+            try:
+                await entered.wait()
+                if stop:
+                    bridge.fence()
+                else:
+                    bridge.revoke_local_control()
+            finally:
+                release.set()
+
+        if stop:
+            await bridge.stop()
+            response = _response(transport)
+            assert not response.ok
+            assert response.error == "Desktop access stopped before a new observation could be taken."
+            assert "apps" not in response.result
+        else:
+            await bridge._deliver_pending()
+            response = _response(transport)
+            assert response.ok
+            assert response.result["apps"] == [saved.to_result()]
+    finally:
+        bridge.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", [True, False], ids=["stop", "revoke"])
+async def test_local_stop_drains_posted_click_without_follow_up(
+    transport: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    stop: bool,
+) -> None:
+    """Stop keeps the posted click receipt but skips a new observation; Revoke still permits saved-app reads."""
+    provider = FakeProvider()
+    bridge = _granting_bridge(provider, [NOW_SECONDS])
+    posted, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    click = provider.click
+
+    def hold_click(*, app_id: str, state_id: str, x: int, y: int, button: str, **_kwargs: object) -> None:
+        click(app_id=app_id, state_id=state_id, x=x, y=y, button=button)
+        loop.call_soon_threadsafe(posted.set)
+        assert release.wait(5)
+
+    monkeypatch.setattr(provider, "click", hold_click)
+    try:
+        bridge.grant_local_control(60)
+        assert await _app_error(bridge, transport, "get_app_state", APP_ID, 1) is None
+        state_id = _response(transport).result["state"]["state_id"]
+        provider.calls.clear()
+        transport.reset_mock()
+        command = _command(
+            "click",
+            request_id="posted-click",
+            sequence=2,
+            parameters={"app": APP_ID, **CLICK, "state_id": state_id, "button": "left", "observation": "tree"},
+        )
+        await bridge.on_to_device_event(_event(command))
+        async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+            group.create_task(bridge._execute_pending(shell_starts=False))
+            try:
+                await posted.wait()
+                if stop:
+                    bridge.fence()
+                else:
+                    bridge.revoke_local_control()
+            finally:
+                release.set()
+        if stop:
+            await bridge.stop()
+        else:
+            await bridge._deliver_pending()
+
+        transport.assert_awaited_once()
+        response = _response(transport)
+        assert response.ok
+        assert response.result["action_completed"] is True
+        assert ("state" in response.result) is not stop
+        assert [name for name, _ in provider.calls] == (["click"] if stop else ["click", "get_app_state"])
+    finally:
+        bridge.close()
 
 
 @pytest.mark.asyncio
@@ -4366,29 +4554,34 @@ async def test_oversized_ax_state_fits_inline_and_drops_unreturned_elements(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["tree", "both"])
-@pytest.mark.parametrize("app_id", [APP_ID, OTHER_APP_ID])
+@pytest.mark.parametrize(("app_id", "stop"), [(APP_ID, False), (OTHER_APP_ID, False), (APP_ID, True)])
 async def test_app_read_rechecks_live_scope_after_collection(
     transport: AsyncMock,
     monkeypatch: pytest.MonkeyPatch,
     mode: str,
     app_id: str,
+    *,
+    stop: bool,
 ) -> None:
-    """Revoking whole-computer scope mid-read withholds only apps outside the saved allowlist."""
+    """Neither a fenced bridge nor a revoked unsaved app may retain fresh state returned by the provider."""
     provider = FakeProvider()
     bridge = DesktopBridge(object(), provider, _policy(allow_control=True), clock=lambda: NOW_SECONDS)
     collect = provider.get_app_state
 
-    def collect_then_revoke(app: str, **kwargs: object) -> AccessibilityState:
+    def collect_then_end_access(app: str, **kwargs: object) -> AccessibilityState:
         state = collect(app, **kwargs)
-        bridge.revoke_local_control()
+        if stop:
+            bridge.fence()
+        else:
+            bridge.revoke_local_control()
         return state
 
-    monkeypatch.setattr(provider, "get_app_state", collect_then_revoke)
+    monkeypatch.setattr(provider, "get_app_state", collect_then_end_access)
     bridge.grant_local_control(computer=True)
     await _send(bridge, "get_app_state", 1, app=app_id, observation=mode)
     response = _response(transport)
     assert response.ok
-    if app_id == APP_ID:
+    if app_id == APP_ID and not stop:
         assert "state" in response.result
     else:
         assert "state" not in response.result
@@ -4396,6 +4589,104 @@ async def test_app_read_rechecks_live_scope_after_collection(
         assert response.screenshot is None
         assert "Access to this application ended" in response.result["warning"]
     bridge.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["get_app_state", "click"])
+@pytest.mark.parametrize("stop", [True, False], ids=["stop", "revoke"])
+async def test_live_policy_between_mac_ax_walks(
+    transport: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+    *,
+    stop: bool,
+) -> None:
+    """Stop bars additional AX walks during stabilization, including after input was already sent."""
+    backend, services, _ = _fake_mac_backend()
+    provider = FakeProvider()
+    bridge = DesktopBridge(object(), provider, _policy(), clock=lambda: NOW_SECONDS)
+    loop = asyncio.get_running_loop()
+    walking, release = asyncio.Event(), threading.Event()
+
+    def hold_first_walk(count: int) -> None:
+        if count == 1:
+            loop.call_soon_threadsafe(walking.set)
+            assert release.wait(5)
+
+    try:
+        bridge.grant_local_control(computer=True)
+        params: dict[str, object] = {"app": APP_ID, "observation": "tree"}
+        if action == "click":
+            await _send(bridge, "get_app_state", 1, **params)
+            params.update(CLICK)
+        monkeypatch.setattr(provider, "get_app_state", backend.get_app_state)
+        services.collection_hook = hold_first_walk
+        async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+            group.create_task(_send(bridge, action, 2, **params))
+            try:
+                await walking.wait()
+                if stop:
+                    bridge.fence()
+                else:
+                    bridge.revoke_local_control()
+            finally:
+                release.set()
+
+        response = _response(transport)
+        if action == "click":
+            assert response.ok
+            assert response.result["action_completed"] is True
+        assert ("state" in response.result) is not stop
+        if stop:
+            assert services.collection_count == 1
+            assert not backend._states
+        else:
+            assert services.collection_count > 1
+    finally:
+        bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_pending_app_inventory_and_recovered_receipt_use_live_scope(transport: AsyncMock) -> None:
+    """Revoke before first delivery removes unsaved apps from the reply and later receipt recovery."""
+    saved = DesktopApp(APP_ID, "Editor", True).to_result()
+    unsaved = DesktopApp(OTHER_APP_ID, "Terminal", True)
+    provider = FakeProvider(running_apps=[unsaved])
+    bridge = _granting_bridge(provider, [NOW_SECONDS])
+    key = controller_journal_key(CONTROLLER)
+    command = _command("list_apps", request_id="inventory", sequence=1)
+    try:
+        bridge.grant_local_control(computer=True)
+        await bridge.on_to_device_event(_event(command))
+        await _execute(bridge)
+        transport.assert_not_awaited()
+        entry = bridge._journal.get(command.request_id, key)
+        assert entry is not None
+        assert entry.response is not None
+        assert entry.response.result["apps"] == [saved, unsaved.to_result()]
+        original_size = entry.response.result["metrics"]["structured_bytes"]
+
+        bridge.revoke_local_control()
+        await bridge._deliver_pending()
+        response = _response(transport)
+
+        await _send(bridge, "request_status", 2, request_id=command.request_id)
+        receipt = DesktopResponse.from_content(_response(transport).result["response"])
+        for delivered in (response, receipt):
+            assert delivered.ok
+            assert delivered.result["apps"] == [saved]
+            wire_data = {field: value for field, value in delivered.result.items() if field != "metrics"}
+            wire_size = len(json.dumps(wire_data, ensure_ascii=False).encode())
+            assert delivered.result["metrics"]["structured_bytes"] == wire_size
+        assert provider.calls == [("list_apps", None)]
+
+        retained = bridge._journal.get(command.request_id, key)
+        assert retained is not None
+        assert retained.response is not None
+        assert retained.response.result["apps"] == [saved, unsaved.to_result()]
+        assert retained.response.result["metrics"]["structured_bytes"] == original_size
+    finally:
+        bridge.close()
 
 
 @pytest.mark.asyncio
@@ -6207,11 +6498,23 @@ async def test_wait_for_does_not_poll_or_match_after_timeout_elapses(transport: 
 
 
 @pytest.mark.asyncio
-async def test_batch_wait_for_does_not_repoll_after_computer_scope_revoke(
+@pytest.mark.parametrize(
+    ("app_id", "stop", "expected"),
+    [
+        (OTHER_APP_ID, False, "Whole-computer control is no longer active. Ask the user to resume control."),
+        (APP_ID, True, "Desktop access stopped before a new observation could be taken."),
+    ],
+    ids=["unsaved-app-revoked", "saved-app-fenced"],
+)
+async def test_batch_wait_for_does_not_repoll_after_access_ends(
     transport: AsyncMock,
     monkeypatch: pytest.MonkeyPatch,
+    app_id: str,
+    *,
+    stop: bool,
+    expected: str,
 ) -> None:
-    """A standalone batch wait cannot report a match from an app that left observation scope."""
+    """A batch wait cannot poll again after shutdown or after the app leaves observation scope."""
     provider = FakeProvider()
     collect = provider.get_app_state
 
@@ -6219,8 +6522,11 @@ async def test_batch_wait_for_does_not_repoll_after_computer_scope_revoke(
         state = collect(app, **kwargs)
         return replace(state, elements=()) if provider.state_count == 1 else state
 
-    async def revoke_on_backoff(_seconds: float) -> None:
-        bridge.revoke_local_control()
+    async def end_access_on_backoff(_seconds: float) -> None:
+        if stop:
+            bridge.fence()
+        else:
+            bridge.revoke_local_control()
 
     monkeypatch.setattr(provider, "get_app_state", poll)
     bridge = DesktopBridge(
@@ -6228,22 +6534,65 @@ async def test_batch_wait_for_does_not_repoll_after_computer_scope_revoke(
         provider,
         _policy(allow_control=True),
         clock=lambda: NOW_SECONDS,
-        sleep=revoke_on_backoff,
+        sleep=end_access_on_backoff,
     )
     bridge.grant_local_control(computer=True)
     await _send(
         bridge,
         "batch",
         1,
-        app=OTHER_APP_ID,
+        app=app_id,
         observation="none",
         steps=[{"action": "wait_for", "text": "Save", "timeout_ms": 100}],
     )
     response = _response(transport)
     assert not response.ok
-    assert "Access to this application ended" in (response.error or "")
-    assert provider.calls == [("get_app_state", OTHER_APP_ID)]
+    assert response.error == expected
+    assert provider.calls == [("get_app_state", app_id)]
     bridge.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("pairing_id", "requesters"),
+    [
+        ("replacement", frozenset({"@bob:example.org"})),
+        ("replacement", frozenset({"@alice:example.org"})),
+        ("original", frozenset({"@bob:example.org"})),
+    ],
+    ids=["new-pairing-and-caller", "new-pairing", "removed-caller"],
+)
+async def test_wait_for_does_not_repoll_for_a_stale_pairing_or_caller(
+    transport: AsyncMock,
+    pairing_id: str,
+    requesters: frozenset[str],
+) -> None:
+    """Replacing a pairing or removing the requester during backoff ends even saved-app observation."""
+    policy = _policy()
+    original = DesktopControllerPolicy(CONTROLLER, policy.allowed_requester_ids, policy.allowed_agent_names, "original")
+    provider = FakeProvider(state_error_after=1)
+
+    async def reload_on_backoff(_seconds: float) -> None:
+        bridge.update_controllers((replace(original, pairing_id=pairing_id, allowed_requester_ids=requesters),))
+
+    bridge = DesktopBridge(
+        object(),
+        provider,
+        replace(policy, controllers=(original,)),
+        clock=lambda: NOW_SECONDS,
+        sleep=reload_on_backoff,
+    )
+    try:
+        await _send(bridge, "wait_for", 1, app=APP_ID, text="Never", timeout_ms=500, observation="tree")
+        response = _response(transport)
+        assert response.ok
+        assert response.result["matched"] is False
+        assert response.result["warning"] == "Desktop command requester or agent is no longer allowed by local policy."
+        assert "state" not in response.result
+        assert not bridge._observations._states
+        assert provider.calls == [("get_app_state", APP_ID)]
+    finally:
+        bridge.close()
 
 
 @pytest.mark.asyncio
@@ -6306,6 +6655,48 @@ async def test_wait_for_tree_discards_state_on_backoff_revocation_and_ttl_expiry
     assert "expired" in str(exp_resp.result.get("warning", "")).lower()
     assert set(bridge._observations._states) == retained_before
     bridge.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("revoked", [True, False], ids=["scope-revoked", "unrelated-ax-error"])
+async def test_wait_for_preserves_no_match_receipt_when_native_ax_poll_is_refused(
+    transport: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    revoked: bool,
+) -> None:
+    """A native scope refusal has the same receipt as revocation between polls, unlike unrelated AX failures."""
+    backend, services, workspace = _fake_mac_backend()
+    workspace.applications[0].bundle_id = OTHER_APP_ID
+    provider = FakeProvider()
+    bridge = DesktopBridge(object(), provider, _policy(), clock=lambda: NOW_SECONDS)
+
+    def interrupt_ax_poll(_count: int) -> None:
+        if not revoked:
+            msg = "No readable AX window."
+            raise AccessibilityError(msg)
+        bridge.revoke_local_control()
+
+    services.collection_hook = interrupt_ax_poll
+    monkeypatch.setattr(provider, "get_app_state", backend.get_app_state)
+    try:
+        bridge.grant_local_control(computer=True)
+        await _send(bridge, "wait_for", 1, app=OTHER_APP_ID, text="Never", timeout_ms=500, observation="tree")
+
+        response = _response(transport)
+        assert services.collection_count == 1
+        assert not bridge._observations._states
+        assert "state" not in response.result
+        if revoked:
+            assert response.ok
+            assert response.result["matched"] is False
+            assert "Access to this application ended" in response.result["warning"]
+        else:
+            assert not response.ok
+            assert response.error == "No readable AX window."
+            assert "matched" not in response.result
+    finally:
+        bridge.close()
 
 
 @pytest.mark.asyncio

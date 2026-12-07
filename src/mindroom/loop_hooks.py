@@ -56,6 +56,7 @@ from mindroom.tool_jobs.notices import clear_turn_start_job_notes, job_notice_ho
 from mindroom.tool_system.runtime_context import live_runtime_config
 from mindroom.tool_system.tool_hooks import resolve_tool_batch_hooks
 from mindroom.usage.storage import carry_request_usage
+from mindroom.workflow_runs.peer_delivery import peer_mail_hooks
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -63,6 +64,7 @@ if TYPE_CHECKING:
 
     from mindroom.agent_loop.build import AgentBuild
     from mindroom.agent_loop.model_loop import (
+        AfterTurnHook,
         AnswerToolCalls,
         BeforeRequestHook,
         ContinueAfterTextHook,
@@ -102,8 +104,8 @@ class HookTurn:
     history under, so a fold lands in the scope when they replay some; a run without a scope or a plan compacts within
     itself. ``model_name`` is the configured name of the model the run resolved, and ``prompt_id`` the turn's prompt;
     ``lifecycle`` and ``turn_recorder`` are the turn's compaction lifecycle and recorder, when the caller owns one.
-    ``checkpoints`` is off for a run that saves no checkpoint: a voice call's, and an approved run's resume, whose
-    paused row is what settles it when it is cut short, unless a job runs it as its subagent.
+    ``checkpoints`` can be off for voice calls and approval resumes that settle from the paused row. Goal resumes
+    checkpoint completion before requesting more model output.
     ``memory_copy`` is the file of the MEMORY.md copy this turn's system prompt holds
     (``memory.entrypoint_snapshots``), None for a turn that sends none and for a resume, which may send a copy the
     file no longer holds.
@@ -156,6 +158,21 @@ def agent_loop_hooks(
     """
     jobs = build.tool_jobs
     agent_name = build.spec.id
+    optional_input = None
+    after_turn: tuple[AfterTurnHook, ...] = ()
+    continue_after_text = (child_steering_continue_hook(),)
+    if mail_hooks := peer_mail_hooks(
+        build,
+        config=turn.config,
+        runtime_paths=turn.runtime_paths,
+        model_name=turn.model_name,
+        history_inputs=turn.history_inputs,
+        execution_identity=turn.execution_identity,
+        storage=turn.storage,
+    ):
+        optional_input, acknowledge, continue_for_mail = mail_hooks
+        after_turn = (acknowledge,)
+        continue_after_text = (*continue_after_text, continue_for_mail)
     hooks = _loop_hooks(
         turn,
         model=build.spec.model,
@@ -174,10 +191,15 @@ def agent_loop_hooks(
         queued_notices=queued_notices,
         steering=steering,
         before_compaction=(child_steering_before_request_hook(),),
-        continue_after_text=(child_steering_continue_hook(),),
+        continue_after_text=continue_after_text,
     )
     # First, so a delegated child's usage shows before a compaction the request may wait for.
-    hooks = replace(hooks, before_request=(child_usage_hook(turn.config), *hooks.before_request))
+    hooks = replace(
+        hooks,
+        before_request=(child_usage_hook(turn.config), *hooks.before_request),
+        optional_input=optional_input,
+        after_turn=(*after_turn, *hooks.after_turn),
+    )
     memory_copy = turn.memory_copy
     if memory_copy is None:
         return hooks
@@ -264,11 +286,10 @@ def _loop_hooks(
     compaction's sizing see the definitions the request sends; the participation gate decides next, so a reply that
     stays silent never compacts or requests; the bound approval receipt then joins the messages of a run that reads
     it, before its first request as a reader; in-turn tool-image pruning next batch-prunes older seen tool images
-    unless the route enforces strict thinking prefixes or a fallback already answered in this turn. Any parent
-    steering joins the request before mid-turn compaction sizes it, so unread updates count toward the budget but
-    are kept verbatim. The checkpoint then
-    saves the run as that request finds it, and again before each tool batch runs. Queued-message notices
-    follow every tool batch and a resume's entry when ``queued_notices`` is on. A ``steering`` run can end at such a
+    unless the route enforces strict thinking prefixes or a fallback already answered in this turn. Parent steering
+    joins before mid-turn compaction sizes the request. The checkpoint then saves the run's settled input and saves
+    again before each tool batch runs. Queued-message notices follow every tool batch and a resume's entry when
+    ``queued_notices`` is on. A ``steering`` run can end at such a
     batch or before a model request commits; the run hears of the ended jobs of
     ``job_notices_for`` after each batch.
     """

@@ -243,13 +243,16 @@ def test_persona_parameters_hidden_without_self_delegation(tmp_path: Path, monke
     other_only = harness.tools(["child"])
     self_allowed = harness.tools(["leader", "child"])
 
-    def properties(toolkit: DelegateTools) -> set[str]:
-        return set(toolkit_offers(toolkit, "run_subagent").parameters["properties"])
-
-    assert {"system_prompt", "tools", "skills", "knowledge", "profile"}.isdisjoint(properties(other_only))
-    assert {"system_prompt", "tools", "skills", "knowledge", "profile"} <= properties(self_allowed)
-    assert "system_prompt" not in toolkit_offers(other_only, "run_subagent").description
-    assert "system_prompt" in toolkit_offers(self_allowed, "run_subagent").description
+    hidden = toolkit_offers(other_only, "run_subagent")
+    offered = toolkit_offers(self_allowed, "run_subagent")
+    authoring = {"system_prompt", "tools", "skills", "knowledge", "profile"}
+    assert authoring.isdisjoint(hidden.parameters["properties"])
+    assert authoring <= offered.parameters["properties"].keys()
+    assert "system_prompt" not in (hidden.description or "")
+    assert "system_prompt" not in (offered.description or "")
+    assert offered.parameters["properties"]["system_prompt"]["description"] == (
+        "On a self-copy, replace your role/instructions."
+    )
 
 
 def test_run_subagent_profile_parameter_lists_profiles(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

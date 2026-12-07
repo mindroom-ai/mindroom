@@ -554,25 +554,22 @@ def _sandbox_mount_pin(
     return {"path": str(mount.worker_visible_path), "ino": mount.ino}
 
 
-def _labels(*, extra_labels: dict[str, str], worker_id: str) -> dict[str, str]:
-    labels = {
+def _discovery_labels(*, extra_labels: dict[str, str]) -> dict[str, str]:
+    return {
         _LABEL_COMPONENT: _LABEL_COMPONENT_VALUE,
         _LABEL_MANAGED_BY: _LABEL_MANAGED_BY_VALUE,
         _LABEL_NAME: _LABEL_NAME_VALUE,
+        **extra_labels,
     }
-    labels.update(extra_labels)
-    labels[LABEL_WORKER_ID] = worker_id
-    return labels
+
+
+def _labels(*, extra_labels: dict[str, str], worker_id: str) -> dict[str, str]:
+    return _discovery_labels(extra_labels=extra_labels) | {LABEL_WORKER_ID: worker_id}
 
 
 def _list_selector(*, extra_labels: dict[str, str]) -> str:
-    selector = {
-        _LABEL_COMPONENT: _LABEL_COMPONENT_VALUE,
-        _LABEL_MANAGED_BY: _LABEL_MANAGED_BY_VALUE,
-        _LABEL_NAME: _LABEL_NAME_VALUE,
-    }
-    selector.update(extra_labels)
-    return ",".join(f"{key}={value}" for key, value in sorted(selector.items()))
+    labels = _discovery_labels(extra_labels=extra_labels)
+    return ",".join(f"{key}={value}" for key, value in sorted(labels.items()))
 
 
 def _optional_int(value: object, *, field_name: str) -> int | None:
@@ -772,6 +769,12 @@ class KubernetesResourceManager:
     def api_clients(self) -> tuple[_AppsApiProtocol, _CoreApiProtocol]:
         """Return the loaded apps and core API clients."""
         return self._apps, self._core
+
+    def matches_discovery_labels(self, deployment: KubernetesDeployment) -> bool:
+        """Check whether a named Deployment matches the fleet's label selector."""
+        labels = deployment.metadata.labels or {}
+        required = _discovery_labels(extra_labels=self.config.extra_labels)
+        return all(labels.get(key) == value for key, value in required.items())
 
     def list_deployments(self, *, request_timeout: float | None = None) -> list[KubernetesDeployment]:
         """List lightweight worker snapshots without Kubernetes model deserialization."""

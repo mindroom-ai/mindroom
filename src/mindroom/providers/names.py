@@ -1,10 +1,19 @@
-"""Provider name spelling shared by config validation, model dispatch, pricing, and the wire adapters; imports nothing."""
+"""Provider and model naming shared by config validation, model dispatch, pricing, and the wire adapters."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 __all__ = [
     "PROVIDER_ROUTES",
     "ROUTE_PROVIDERS",
     "display_provider_name",
+    "is_openrouter_anthropic_model",
     "is_openrouter_gemini_model",
+    "is_unpinned_openrouter_route",
     "normalized_provider_name",
     "provider_route",
 ]
@@ -60,6 +69,21 @@ def display_provider_name(provider: str | None) -> str | None:
     return ROUTE_PROVIDERS.get(provider_route(stripped), stripped) if stripped else None
 
 
+def is_openrouter_anthropic_model(model: str) -> bool:
+    """Return whether the model ID names an Anthropic route on OpenRouter."""
+    return model.startswith(("anthropic/", "~anthropic/"))
+
+
 def is_openrouter_gemini_model(model: str) -> bool:
     """Return whether OpenRouter routes the ``model`` a request names through its Gemini request translator."""
     return model.casefold().startswith(_OPENROUTER_GEMINI_MODEL_PREFIXES)
+
+
+def is_unpinned_openrouter_route(model: str, body: Mapping[str, object]) -> bool:
+    """Return whether the model ID or authored routing fields leave the OpenRouter model selection unpinned."""
+    normalized = model.casefold()
+    return (
+        normalized.startswith("openrouter/")
+        or "@preset/" in normalized
+        or any(key in body for key in ("models", "fallbacks", "route", "preset"))
+    )

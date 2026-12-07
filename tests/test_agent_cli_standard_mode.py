@@ -227,7 +227,6 @@ def test_mixed_route_nested_toolkit_partitions_functions_by_actual_route(
             runtime.config,
             runtime.runtime_paths,
             execution_identity=runtime.execution_identity,
-            outside_matrix=False,
             knowledge=None,
             model=turn_model(runtime.config, runtime.runtime_paths, "helper"),
             provider=ScriptedModel([]),
@@ -916,6 +915,7 @@ async def test_team_only_workflow_child_runs_shell_without_code_mode(
             agent_cli_registry=running_api,
             budgets=None,
             agent_bots={},
+            workflow_engine=None,
         ),
     )
     config, paths, owner = runtime.config, runtime.runtime_paths, runtime.execution_identity

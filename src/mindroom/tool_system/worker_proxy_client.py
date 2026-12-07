@@ -21,7 +21,11 @@ from pydantic import ValidationError
 from mindroom.credentials.manager import load_scoped_credentials
 from mindroom.credentials.policy import credential_service_policy
 from mindroom.logging_config import get_logger
-from mindroom.runtime_env_policy import SANDBOX_RUNTIME_ENV_BY_KEY
+from mindroom.runtime_env_policy import (
+    SANDBOX_RUNTIME_ENV_BY_KEY,
+    scrub_active_service_venv_path_prepends,
+    shell_path_prepend_entries,
+)
 from mindroom.tool_jobs.control import job_owns_execution
 from mindroom.tool_system.media_transport import decode_media_result, is_media_result_envelope
 from mindroom.tool_system.output_files import saved_output_envelope
@@ -856,10 +860,30 @@ def _create_credential_lease(
 
 
 def strip_primary_shell_settings(tool_name: str, overrides: dict[str, object]) -> None:
-    """Local OS sandbox settings apply only to primary execution, not to a worker rebuild."""
-    if tool_name == "shell":
-        overrides.pop("local_sandbox", None)
-        overrides.pop("local_sandbox_network", None)
+    """Keep primary-only shell settings out of worker requests and leases."""
+    if tool_name != "shell":
+        return
+    overrides.pop("local_sandbox", None)
+    overrides.pop("local_sandbox_network", None)
+    if not isinstance(configured := overrides.get("shell_path_prepend"), str):
+        return
+
+    changed = False
+    cleaned: list[str] = []
+    for entry in shell_path_prepend_entries(configured):
+        current = entry
+        while current:
+            parts = tuple(part for part in current.split(os.pathsep) if part)
+            kept = scrub_active_service_venv_path_prepends(parts)
+            if kept == parts:
+                cleaned.append(current)
+                break
+            changed = True
+            # The runner trims each comma-delimited entry, which can expose another venv bin.
+            current = os.pathsep.join(kept).strip()
+    if changed:
+        # Keep an empty override explicit so the runner does not fall back to another setting.
+        overrides["shell_path_prepend"] = ", ".join(cleaned)
 
 
 def _collect_credential_overrides(

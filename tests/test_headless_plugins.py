@@ -6,12 +6,14 @@ import asyncio
 import json
 import sys
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock
 
 import pytest
 
 from mindroom import headless, logging_config, plugin_worker_services
+from mindroom.ai import ai_response
 from mindroom.constants import resolve_runtime_paths
 from mindroom.headless import HeadlessConfigError, run_turn, run_workflow, validate_config
 from mindroom.hooks.decorators import hook
@@ -21,6 +23,7 @@ from mindroom.shell.supervisor import background_script_supervision_supported
 from mindroom.tool_system import plugin_imports, plugins
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.plugin_imports import PluginValidationError
+from mindroom.tool_system.runtime_context import emit_custom_event
 from mindroom.workflow_runs.models import WorkflowRunState
 from tests.conftest import install_model_providers
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
@@ -33,10 +36,19 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator
     from pathlib import Path
 
+    from mindroom.ai import TurnResult
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.hooks.context import ToolEnvironmentContext, ToolResultTransformContext
+    from mindroom.hooks.context import (
+        CustomEventContext,
+        ToolAfterCallContext,
+        ToolBeforeBatchContext,
+        ToolBeforeCallContext,
+        ToolEnvironmentContext,
+        ToolResultTransformContext,
+    )
     from mindroom.mcp.manager import MCPServerManager
+    from mindroom.response_turn import ResponseTurnContext, TurnSinks
     from mindroom.tool_system.registry import ToolRegistry
 
 pytestmark = pytest.mark.asyncio
@@ -231,6 +243,114 @@ async def active(ctx):
     assert all(entry.plugin_name == "greet" for entry in base.hooks_for("tool:result_transform"))
 
 
+async def test_headless_subagent_custom_events_require_child_tool_call(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A direct child inherits the turn's attribution and tool filter, but not its emission scope."""
+    provider = ScriptedProvider([[("run_subagent", {"agent_name": "coder", "task": "Greet"})], [("greet", {})]])
+    provider.install(monkeypatch)
+
+    async def filtered_response(
+        turn: ResponseTurnContext,
+        paths: RuntimePaths,
+        config: Config,
+        *,
+        sinks: TurnSinks,
+    ) -> TurnResult:
+        turn = replace(turn, tool_function_filter=lambda function: function.name != "calculate")
+        return await ai_response(turn, paths, config, sinks=sinks)
+
+    monkeypatch.setattr(headless, "ai_response", filtered_response)
+    event = "greet:delegated_tool"
+    correlations: dict[str, str] = {}
+    events: list[tuple[object, str]] = []
+    rejected: list[bool] = []
+
+    @hook(event)
+    async def observe(ctx: CustomEventContext) -> None:
+        events.append((ctx.payload["phase"], ctx.correlation_id))
+
+    @hook("tool:before_batch")
+    async def plan(ctx: ToolBeforeBatchContext) -> None:
+        if any(call.tool_name == "greet" for call in ctx.calls):
+            correlations["child"] = ctx.correlation_id
+            with pytest.raises(RuntimeError, match="requires an active tool call or external tool-hook phase"):
+                await emit_custom_event("greet", event, {"phase": "child batch"})
+            rejected.append(True)
+
+    @hook("tool:before_call")
+    async def before(ctx: ToolBeforeCallContext) -> None:
+        if ctx.tool_name == "run_subagent":
+            correlations["parent"] = ctx.correlation_id
+        elif ctx.tool_name == "greet":
+            await emit_custom_event("greet", event, {"phase": "child call"})
+
+    @hook("tool:after_call")
+    async def after(ctx: ToolAfterCallContext) -> None:
+        if ctx.tool_name == "run_subagent":
+            await emit_custom_event("greet", event, {"phase": "parent call"})
+
+    result = await run_turn(
+        _config_for(_plugin(tmp_path / "greet"), "calculator", delegate_to=["coder"]),
+        agent="coder",
+        prompt="go",
+        storage=tmp_path / "state",
+        hooks=[plan, before, after, observe],
+    )
+
+    assert result.completed
+    assert correlations["child"] == correlations["parent"]
+    child_tools = offered_tools(provider.requests[1])
+    assert "greet" in child_tools
+    assert "calculate" not in child_tools
+    assert events == [("child call", correlations["child"]), ("parent call", correlations["parent"])]
+    assert rejected == [True]
+
+
+async def test_task_inheriting_tool_hook_scope_cannot_emit_after_headless_turn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A task started by a tool hook loses its ability to emit when the tool call exits."""
+    ScriptedProvider([[("greet", {})]]).install(monkeypatch)
+    release = asyncio.Event()
+    seen: list[bool] = []
+    rejected: list[RuntimeError] = []
+
+    @hook("greet:late_event")
+    async def observe(ctx: CustomEventContext) -> None:
+        seen.append(ctx.is_active())
+
+    async def emit_later() -> None:
+        await release.wait()
+        try:
+            await emit_custom_event("greet", "greet:late_event", {})
+        except RuntimeError as error:
+            rejected.append(error)
+
+    async with asyncio.TaskGroup() as tasks:
+
+        @hook("tool:after_call")
+        async def spawn(ctx: ToolAfterCallContext) -> None:
+            if ctx.tool_name == "greet":
+                tasks.create_task(emit_later())
+
+        result = await run_turn(
+            _config_for(_plugin(tmp_path / "greet")),
+            agent="coder",
+            prompt="go",
+            storage=tmp_path / "state",
+            hooks=[spawn, observe],
+        )
+        assert result.completed
+        release.set()
+
+    assert not seen
+    [error] = rejected
+    assert "requires an active tool call or external tool-hook phase" in str(error)
+
+
 @pytest.mark.skipif(not background_script_supervision_supported(), reason="Requires process supervision.")
 async def test_workflow_tool_veto_and_agent_nodes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Workflow hooks can veto script tools before effects and also run in both kinds of agent node."""
@@ -238,11 +358,28 @@ async def test_workflow_tool_veto_and_agent_nodes(tmp_path: Path, monkeypatch: p
     provider = ScriptedProvider([[("greet", {})], "standard done", _bash_call(), "minimal done"])
     provider.install(monkeypatch)
     marker = tmp_path / "blocked"
+    events: list[tuple[object, str | None]] = []
+
+    @hook("greet:workflow_tool")
+    async def observe(ctx: CustomEventContext) -> None:
+        events.append((ctx.payload["phase"], ctx.room_id))
+
+    @hook("tool:before_call")
+    async def before(ctx: ToolBeforeCallContext) -> None:
+        if ctx.tool_name == "run_subagent":
+            await emit_custom_event("greet", "greet:workflow_tool", {"phase": "before"})
+
+    @hook("tool:after_call")
+    async def after(ctx: ToolAfterCallContext) -> None:
+        if ctx.tool_name == "run_subagent":
+            await emit_custom_event("greet", "greet:workflow_tool", {"phase": "after"})
+
     result = await run_workflow(
         _config_for(_plugin(tmp_path / "greet"), "workflow", "shell"),
         agent="coder",
         storage=tmp_path / "state",
         args={"marker": str(marker)},
+        hooks=[before, after, observe],
         source="""\
 from mindroom.workflow import ToolError, agent, tool
 
@@ -259,6 +396,7 @@ def main(args):
     assert isinstance(result.result, list)
     assert "marker writes are blocked" in str(result.result[0])
     assert result.result[1:] == ["greet:hello", "standard done", "minimal done"]
+    assert events == [("before", None), ("after", None)] * 2
     assert all("greet:hello" in _last_tool_result(provider.requests[i]) for i in (1, 3))
     for request in provider.requests[::2]:
         assert any("sample-skill" in str(message.content) for message in request.messages)
