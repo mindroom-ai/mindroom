@@ -27,6 +27,7 @@ from mindroom.hooks.context import service_hook_bindings
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.registry import HookRegistry, HookRegistryState
 from mindroom.hooks.types import EVENT_AGENT_STARTED
+from mindroom.matrix.device_identity import PinnedMatrixDevice
 from mindroom.matrix.http_protocol import now_ms
 from mindroom.matrix.http_receiver import MatrixHttpTarget
 from mindroom.plugin_http import ClientUser, RoomMessenger
@@ -582,8 +583,8 @@ class TestBotRunPhase(ThreadingBehaviorTestBase):
     async def test_config_reload_drains_matrix_http_refusals_before_closing_client(self, bot: AgentBot) -> None:
         """Cancel and join only the retiring bot's blocked refusal send before releasing its client."""
         target = MatrixHttpTarget(unexpected_asgi, EPOCH)
-        budget = 32 * 1024 * 1024
-        assert target._try_reserve_bytes(budget)
+        admission = target.request_admission
+        admission.max_in_flight = 1
         receiver = make_bot(
             target,
             bot.runtime_paths,
@@ -608,20 +609,25 @@ class TestBotRunPhase(ThreadingBehaviorTestBase):
                 await pending
             finally:
                 if pending is blocked:
+                    # Cancelling the send is not enough: close must wait for its cleanup.
                     await asyncio.sleep(0)
                     joined.set()
 
         async def close() -> None:
-            assert joined.is_set()
+            assert joined.is_set(), "receiver's refusal send must finish before its client closes"
 
         receiver.client.encrypted_to_device.side_effect = partial(send, started, blocked)
         receiver.client.close.side_effect = close
         peer.client.encrypted_to_device.side_effect = partial(send, peer_started, peer_blocked)
         raw = mxc_request(expires_at_ms=now_ms() + 10_000)
+        holder = PinnedMatrixDevice("@holder:localhost", "DEVICE", "DEVICE")
+        held_key = (holder.user_id, holder.device_id, "held")
+        assert admission.reserve(held_key, holder) is None
         try:
             async with asyncio.timeout(3):
-                await receiver.receive(raw)
-                await peer.receive(raw)
+                # schedule() returns the receiver's synchronous admission result.
+                assert receiver.schedule(raw) is None
+                assert peer.schedule(raw) is None
                 await started.wait()
                 await peer_started.wait()
                 bot._sync_shutdown_budget = ShutdownBudget.start(0)
@@ -631,7 +637,7 @@ class TestBotRunPhase(ThreadingBehaviorTestBase):
             assert not target.closing
         finally:
             await target.drain(timeout_seconds=0)
-            target._release_bytes(budget)
+            del admission.active[held_key]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("already_draining", [False, True], ids=["accepting", "draining"])
