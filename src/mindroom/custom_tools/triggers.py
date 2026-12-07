@@ -3113,11 +3113,12 @@ def _require_target_room_configured_for_entity(
     resolved_room_id: str,
     current_room_id: str,
 ) -> None:
-    entity_rooms = get_rooms_for_entity(agent_name, context.config)
+    config = context.current_config
+    entity_rooms = get_rooms_for_entity(agent_name, config)
     if raw_room_id in entity_rooms or resolved_room_id in entity_rooms:
         return
     configured_entities = configured_routable_entity_names_for_room(
-        context.config,
+        config,
         resolved_room_id,
         context.runtime_paths,
         room_aliases=(raw_room_id,),
@@ -3126,6 +3127,7 @@ def _require_target_room_configured_for_entity(
         return
     if not configured_entities and _targets_own_dynamic_current_room(
         context,
+        config=config,
         agent_name=agent_name,
         resolved_room_id=resolved_room_id,
         current_room_id=current_room_id,
@@ -3138,16 +3140,17 @@ def _require_target_room_configured_for_entity(
 def _targets_own_dynamic_current_room(
     context: ToolRuntimeContext,
     *,
+    config: Config,
     agent_name: str,
     resolved_room_id: str,
     current_room_id: str,
 ) -> bool:
     if agent_name != context.agent_name or resolved_room_id != current_room_id:
         return False
-    agent_config = context.config.agents.get(agent_name)
+    agent_config = config.agents.get(agent_name)
     if agent_config is None:
         return False
-    return agent_config.private is not None or context.config.generated_agent(agent_name) is not None
+    return agent_config.private is not None or config.generated_agent(agent_name) is not None
 
 
 def _bot_joined_room(bot: AgentBot, room_id: str) -> bool:

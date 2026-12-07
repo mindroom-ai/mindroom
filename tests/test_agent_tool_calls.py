@@ -19,7 +19,7 @@ from mindroom.agent_loop.spec import RunContext, UnstoredSession
 from mindroom.agent_loop.tools import offered_toolkits
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.approval import tool_owners as approval_tools
-from mindroom.config.agent import AgentConfig
+from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.calls import CallsConfig, LiveCallProfile
@@ -29,6 +29,7 @@ from mindroom.config.personal_agents import PersonalAgentInstance, PersonalAgent
 from mindroom.config.personal_rooms import PersonalRoomsConfig
 from mindroom.config.slack import SlackConfig
 from mindroom.llm.media import Image
+from mindroom.matrix.state import MatrixState
 from mindroom.mcp.config import MCPServerConfig
 from mindroom.message_target import MessageTarget
 from mindroom.session_storage.types import ConversationSession
@@ -55,6 +56,7 @@ from mindroom.workers.placements import DedicatedWorkerPlacement, dedicated_work
 from tests.access_schema_support import with_responder_access
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.conftest import gc_paused, make_conversation_reader_mock, make_relation_lookup, test_runtime_paths
+from tests.matrix_state_helpers import save_matrix_state
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -1204,6 +1206,67 @@ async def test_a_prepared_cli_call_survives_the_placement_its_subagent_turn_adds
         await approval_tools.authorize_prepared_tool_call(binding, expected_worker_target=expected)
 
 
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize(
+    ("dropped", "replacement", "permitted"),
+    [
+        ("!room-b:example.test", None, True),
+        ("room-b", None, True),
+        ("room-a", "!room-a:example.test", True),
+        ("room-a", None, False),
+        ("#unresolved:example.test", None, False),
+    ],
+)
+async def test_prepared_team_call_room_reload(
+    tmp_path: Path,
+    dropped: str,
+    replacement: str | None,
+    permitted: bool,
+) -> None:
+    """A prepared team member call keeps its team grant only when the active room is not revoked."""
+
+    def action() -> str:
+        return "executed"
+
+    catalog = await _catalog(tmp_path, [_function(action)])
+    runtime = catalog.runtime_context
+    assert runtime is not None
+    room_a = "!room-a:example.test"
+    room_b = "!room-b:example.test"
+    state = MatrixState()
+    state.add_room("room-a", room_a, "", "Room A")
+    state.add_room("room-b", room_b, "", "Room B")
+    save_matrix_state(state, runtime.runtime_paths)
+    kept = room_b if dropped == "room-a" else room_a
+    config = Config(
+        agents={"helper": AgentConfig(display_name="Helper")},
+        teams={"crew": TeamConfig(display_name="Crew", role="Help", agents=["helper"], rooms=[kept, dropped])},
+    )
+    current = with_responder_access(config, "crew", users=[runtime.requester_id])
+    runtime = replace(
+        runtime,
+        config=config,
+        config_provider=lambda: current,
+        target=replace(runtime.target, room_id=room_a),
+        transport_agent_name="crew",
+    )
+    catalog.authority = runtime
+    catalog.allow_team_member = True
+    binding = await catalog.bind(ToolKey("actions", "action"))
+    expected_target = catalog.worker_target()
+    await approval_tools.authorize_prepared_tool_call(binding, expected_worker_target=expected_target)
+
+    current = config.model_copy(deep=True)
+    current.teams["crew"].rooms = [kept] if replacement is None else [kept, replacement]
+    authorize = approval_tools.authorize_prepared_tool_call(binding, expected_worker_target=expected_target)
+    if permitted:
+        await authorize
+    else:
+        with pytest.raises(PermissionError, match="no longer permits"):
+            await authorize
+
+
 def _remove_helper(config: Config) -> None:
     del config.agents["helper"]
 
@@ -1250,6 +1313,7 @@ _CONFIG_EDITS: dict[str, tuple[Callable[[Config], object], bool]] = {
     "room_model_added": (lambda config: config.room_models.__setitem__("lobby", "spare"), True),
     "own_room_appended": (lambda config: config.agents["helper"].rooms.append("new-room"), True),
     "own_room_removed": (lambda config: config.agents["helper"].rooms.remove("lobby"), False),
+    "own_active_room_removed": (lambda config: config.agents["helper"].rooms.remove("!room:test"), False),
     "memory_search_exclude": (lambda config: config.memory.search.exclude.append("archive/**"), False),
     "default_tools": (lambda config: setattr(config.defaults, "tools", ["calculator"]), False),
     "default_worker_routing": (lambda config: setattr(config.defaults, "worker_scope", "user"), False),
@@ -1371,7 +1435,12 @@ async def test_a_prepared_cli_call_survives_config_edits_that_leave_its_agent_un
     catalog = await _catalog(tmp_path, [_function(action)])
     config = Config(
         agents={
-            "helper": AgentConfig(display_name="Helper", tools=["shell"], instructions=["Be brief."], rooms=["lobby"]),
+            "helper": AgentConfig(
+                display_name="Helper",
+                tools=["shell"],
+                instructions=["Be brief."],
+                rooms=["!room:test", "lobby"],
+            ),
             "other": AgentConfig(display_name="Other", instructions=["Be thorough."]),
         },
         models={
