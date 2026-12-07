@@ -295,6 +295,8 @@ class TestBotSyncLifecycle(ThreadingBehaviorTestBase):
 
         with (
             patch.object(bot, "_schedule_delivery_recovery"),
+            # A grant refresh would schedule turn recovery, which runs a retention pass of its own.
+            patch.object(bot.orchestrator.agent_reply_membership_sync, "request_refresh"),
         ):
             await publish_frame()
             assert await bot._turn_store.get_turn_record("$old:localhost") is not None
