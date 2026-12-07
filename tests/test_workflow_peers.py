@@ -159,6 +159,21 @@ def _delivered_mail(request: ModelRequest) -> list[str]:
     ]
 
 
+def _unread_texts(stack: WorkflowStack, key: str, name: str) -> list[str]:
+    with peers.peek_unread(stack.store, stack.run_id, _ref(stack, key), (name, "*")) as unread:
+        return [mail["text"] for _, mail in unread]
+
+
+def _enable_compaction(stack: WorkflowStack, monkeypatch: pytest.MonkeyPatch) -> ScriptedModel:
+    config = stack.context.config
+    config.models["default"] = ModelConfig(provider="openai", id="child-model", context_window=12_000)
+    config.models["summary"] = ModelConfig(provider="openai", id="summary-model", context_window=16_000)
+    config.defaults.compaction = CompactionConfig(model="summary", replay_window_tokens=4_000, reserve_tokens=0)
+    summary = summary_model("Report summary", default=None)
+    install_model_providers(monkeypatch, {"summary": summary})
+    return summary
+
+
 def _tool_outputs(request: ModelRequest) -> list[dict[str, Any]]:
     return [json.loads(m.content) for m in request.messages if m.role == "tool" and isinstance(m.content, str)]
 
@@ -212,15 +227,7 @@ async def test_approval_gated_peer_read_does_not_deliver_mail_implicitly(stack: 
     (request,) = model.requests
     assert "read_peer_messages" in {tool.name for tool in request.tools}
     assert not _delivered_mail(request)
-    pending = peers.read_call(
-        stack.store,
-        stack.run_id,
-        op_id="pending",
-        reader=_ref(stack, "@1"),
-        names=("reviewer", "*"),
-    )
-    assert pending is not None
-    assert [mail["text"] for mail in pending["messages"]] == ["Review the appendix"]
+    assert _unread_texts(stack, "@1", "reviewer") == ["Review the appendix"]
 
 
 @pytest.mark.asyncio
@@ -244,8 +251,7 @@ async def test_peer_delivery_rechecks_approval_after_reload(stack: WorkflowStack
     assert "read_peer_messages" in {tool.name for tool in model.requests[0].tools}
     assert len(model.requests) == (2 if first_stop == "tool" else 1)
     assert not _delivered_mail(model.requests[-1])
-    with peers.peek_unread(stack.store, stack.run_id, _ref(stack, "@0"), ("reviewer", "*")) as unread:
-        assert [mail["text"] for _, mail in unread] == [note]
+    assert _unread_texts(stack, "@0", "reviewer") == [note]
 
 
 @pytest.mark.asyncio
@@ -276,8 +282,7 @@ async def test_peer_delivery_rechecks_requester_access_without_reload(
     _, retry = model.requests
     assert "read_peer_messages" in {tool.name for tool in retry.tools}
     assert not _delivered_mail(retry)
-    with peers.peek_unread(stack.store, stack.run_id, _ref(stack, "@0"), ("reviewer", "*")) as unread:
-        assert [mail["text"] for _, mail in unread] == [note]
+    assert _unread_texts(stack, "@0", "reviewer") == [note]
 
 
 @pytest.mark.asyncio
@@ -295,15 +300,7 @@ async def test_peer_delivery_stops_at_the_first_message_that_does_not_fit(stack:
     (request,) = model.requests  # No continuation: the next message still does not fit.
     assert _delivered_mail(request) == ["First note"]
     assert model.request_tokens(request) <= 7_000
-    pending = peers.read_call(
-        stack.store,
-        stack.run_id,
-        op_id="pending",
-        reader=_ref(stack, "@3"),
-        names=("reviewer", "*"),
-    )
-    assert pending is not None
-    assert [mail["text"] for mail in pending["messages"]] == [oversized, "Later note"]
+    assert _unread_texts(stack, "@3", "reviewer") == [oversized, "Later note"]
 
 
 @pytest.mark.asyncio
@@ -343,8 +340,7 @@ async def test_peer_delivery_fits_against_reported_usage_and_the_replay_limit(st
     assert (fit := sizer.size(request)).anchor_index is not None
     assert (overflow := sizer.size(both)).anchor_index == fit.anchor_index
     assert fit.tokens <= 4_000 < overflow.tokens < 12_000
-    with peers.peek_unread(stack.store, stack.run_id, _ref(stack, "@0"), ("reviewer", "*")) as unread:
-        assert [mail["text"] for _, mail in unread] == notes[1:]
+    assert _unread_texts(stack, "@0", "reviewer") == notes[1:]
 
 
 @pytest.mark.asyncio
@@ -372,8 +368,7 @@ async def test_peer_delivery_rechecks_replay_budget_after_reload(stack: Workflow
     assert len(model.requests) == (2 if first_stop == "tool" else 1)
     assert result == "done"
     assert not _delivered_mail(model.requests[-1])
-    with peers.peek_unread(stack.store, stack.run_id, _ref(stack, "@0"), ("reviewer", "*")) as unread:
-        assert [mail["text"] for _, mail in unread] == [oversized]
+    assert _unread_texts(stack, "@0", "reviewer") == [oversized]
 
 
 @pytest.mark.asyncio
@@ -452,10 +447,7 @@ async def test_mail_during_final_text_continues_once_with_the_latest_structured_
     assert not any("Use green" in text for text in _user_texts(model.requests[0]))
     if not request_limited:
         assert any("Use green" in text for text in _user_texts(model.requests[1]))
-    reader = _ref(stack, "@0")
-    pending = peers.read_call(stack.store, stack.run_id, op_id="check-pending", reader=reader, names=("designer", "*"))
-    assert pending is not None
-    assert [m["text"] for m in pending["messages"]] == updates[-1:]
+    assert _unread_texts(stack, "@0", "designer") == updates[-1:]
 
 
 @pytest.mark.asyncio
@@ -486,6 +478,43 @@ async def test_mail_continuation_keeps_latest_text_when_a_tool_stops_the_structu
     }
     _, continuation = model.requests
     assert _delivered_mail(continuation) == ["Use green"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("continued_text", [None, '{"color": "green"}'])
+async def test_mail_continuation_keeps_structured_answer_after_compaction_and_terminal_tool(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    continued_text: str | None,
+) -> None:
+    """After compaction folds the draft and any revision, a textless tool stop still returns the latest JSON."""
+    _enable_compaction(stack, monkeypatch)
+
+    async def get_shared_state(_self: WorkflowPeerTools) -> ToolOutcome:
+        return ToolOutcome(content="Stopped", stop_after_call=True)
+
+    monkeypatch.setattr(WorkflowPeerTools, "get_shared_state", get_shared_state)
+
+    async def send_mail() -> None:
+        await stack.result("@1", "send", {"to": "designer", "text": "Use green"})
+
+    draft = '{"color": "blue"}'
+    model = stack.child_script(
+        [Await(send_mail), *answer(draft)],
+        calls(tool_call("list_peers", "check")),
+        # No new mail is staged on the request that may revise the draft.
+        calls(tool_call("list_peers", "recheck"), content=continued_text, metrics=usage(4_500, 10)),
+        calls(tool_call("get_shared_state", "stop")),
+        answer('{"color": "red"}'),  # An erroneous schema retry would replace valid JSON with this.
+    )
+    args = {"prompt": "Pick a color", "name": "designer", "schema": {"type": "object", "required": ["color"]}}
+    result = await stack.result("@0", "agent", args, {"name": "designer"})
+    _, continuation, _, compacted, *_ = model.requests
+    assert _delivered_mail(continuation) == ["Use green"]
+    assert any(is_compaction_summary(message) for message in compacted.messages)
+    assert not any(message.get_content_string() in (draft, continued_text) for message in compacted.messages)
+    assert result == {"color": "green" if continued_text else "blue"}
+    assert len(model.requests) == 4
 
 
 @pytest.mark.asyncio
@@ -520,33 +549,46 @@ async def test_empty_provider_reply_retries_with_delivered_mail_and_persists_its
 
 
 @pytest.mark.asyncio
-async def test_empty_provider_retry_does_not_resend_or_acknowledge_withdrawn_mail(stack: WorkflowStack) -> None:
-    """A sender rerun withdraws its unread mail before the receiver's empty-response retry."""
-    await stack.result("@0", "send", {"to": "designer", "text": "Use green"})
-    sender = _ref(stack, "@0")
+async def test_empty_provider_retry_does_not_compact_or_acknowledge_withdrawn_mail(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A sender rerun withdraws near-budget mail before it can influence compaction of the retry."""
+    summary = _enable_compaction(stack, monkeypatch)
+    stale = "Use green. " * 65
+
+    async def send_mail() -> None:
+        await stack.result("@0", "send", {"to": "designer", "text": stale})
 
     async def rerun_sender() -> None:
         # Replay just this node while the receiving child is still running.
+        sender = _ref(stack, "@0")
         epoch = stack.store.get_run(stack.run_id).epoch
         assert stack.store.update_node(stack.run_id, sender.key, sender.generation, epoch, stale=True)
         await stack.result("@0", "send", {"to": "designer", "text": "Use blue"})
         assert _ref(stack, "@0").generation == sender.generation + 1
 
     model = stack.child_script(
+        [Await(send_mail), *calls(tool_call("get_shared_state", "check"), metrics=usage(3_750, 5))],
         [Await(rerun_sender), TurnCompleted(message=Message(role="assistant"), stop_reason="output_limit")],
         answer("Blue it is"),
     )
     args = {"prompt": "Pick a color", "name": "designer"}
     assert await stack.result("@1", "agent", args, {"name": "designer"}) == "Blue it is"
-    first, retry = model.requests
-    assert _delivered_mail(first) == ["Use green"]
+    _, first_delivery, retry = model.requests
+    assert _delivered_mail(first_delivery) == [stale]
     assert _delivered_mail(retry) == ["Use blue"]
+    assert not summary.requests
+    notice = next(m for m in retry.messages if "hit the output token limit" in m.get_content_string())
+    with_stale_mail = replace(first_delivery, messages=(*first_delivery.messages, notice))
+    sizer = request_sizer(model, stack.context.config, "default")
+    assert sizer.size(first_delivery).tokens <= 4_000 < sizer.size(with_stale_mail).tokens
     with stack.store.read_connection() as conn:
         rows = conn.execute(
             "SELECT text, withdrawn, was_read FROM workflow_messages WHERE run_id = ? ORDER BY seq",
             (stack.run_id,),
         ).fetchall()
-    assert [tuple(row) for row in rows] == [("Use green", 1, 0), ("Use blue", 0, 1)]
+    assert [tuple(row) for row in rows] == [(stale, 1, 0), ("Use blue", 0, 1)]
 
 
 @pytest.mark.asyncio
@@ -576,12 +618,7 @@ async def test_peer_mail_survives_compaction_until_a_request_has_seen_it(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Fold earlier deliveries into a summary but keep the new mail verbatim in the next request."""
-    config = stack.context.config
-    config.models["default"] = ModelConfig(provider="openai", id="child-model", context_window=12_000)
-    config.models["summary"] = ModelConfig(provider="openai", id="summary-model", context_window=16_000)
-    config.defaults.compaction = CompactionConfig(model="summary", replay_window_tokens=4_000, reserve_tokens=0)
-    summary = summary_model("Report summary", default=None)
-    install_model_providers(monkeypatch, {"summary": summary})
+    summary = _enable_compaction(stack, monkeypatch)
 
     await stack.result("@0", "send", {"to": "reviewer", "text": "Earlier criteria"})
     generating, resume = asyncio.Event(), asyncio.Event()
@@ -858,6 +895,7 @@ async def test_rerun_agent_sees_the_messages_its_predecessor_read_and_its_old_un
         for m in req.messages
         if m.role == "tool" and isinstance(m.content, str)
     ]
+    assert not any(_delivered_mail(req) for req in b_model.requests)
     assert b_tool_outputs == [{"messages": []}]
 
 
@@ -1308,13 +1346,15 @@ async def test_real_sdk_script_sends_after_agent_finishes_no_false_deadlock(
 ) -> None:
     """Opus B1: a script lane finishing agent() and then calling send() does not falsely deadlock a waiting peer."""
     seen: list[dict[str, Any]] = []
+    b_started = asyncio.Event()
 
     def _handle(req: ModelRequest) -> list[ScriptStep]:
         prompt = _user_texts(req)[0]
         outs = _tool_outputs(req)
         if prompt == "quick a":
-            return answer("a-done")
+            return [Await(b_started.wait), *answer("a-done")]
         if not outs:
+            b_started.set()  # B has already staged its empty inbox for this request.
             return calls(tool_call("read_peer_messages", "r1", wait_seconds=600))
         seen.append(outs[0])
         return answer("b-done")

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-from functools import partial
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
@@ -23,34 +22,6 @@ if TYPE_CHECKING:
     from mindroom.workflow_runs.models import WorkflowNode
 
 __all__ = ["WorkflowPeerTools"]
-
-
-def _bind(
-    op: str = "",
-    args: object = None,
-    *,
-    bound_run_id: str,
-    bound_node_key: str,
-) -> tuple[WorkflowEngine, str, WorkflowNode, NodeRef, str]:
-    """Resolve engine, run, node, ref, and deterministic op_id strictly from the child agent's own binding."""
-    obs, engine = running_child_run(), workflow_peer_engine()
-    if not obs or not obs.child.workflow_run_id or not obs.child.workflow_node_key or engine is None:
-        msg = "workflow_peers tools can only be called by an agent inside a workflow run."
-        raise WorkflowRunStoreError(msg)
-    if obs.child.workflow_run_id != bound_run_id or obs.child.workflow_node_key != bound_node_key:
-        msg = "workflow_peers tools can only be called by the bound workflow node."
-        raise WorkflowRunStoreError(msg)
-    run_id, key = obs.child.workflow_run_id, obs.child.workflow_node_key
-    node = engine.store.get_node(run_id, key)
-    if node is None:
-        msg = f"Workflow node {key} is no longer available."
-        raise WorkflowRunStoreError(msg)
-    gen = obs.child.workflow_generation or node.generation
-    ref = NodeRef(key, gen, node.name or f"n{node.seq}", node.session_key)
-    call = current_tool_call()
-    model_run = (call.context.run_id if call and call.context.run_id else obs.child.run_id) or ""
-    call_id = call.context.call_id if call and call.context.call_id else uuid4().hex
-    return engine, run_id, node, ref, peer_op_id(key, gen, model_run, call_id, op, args) if op else ""
 
 
 class WorkflowPeerTools(Toolkit):
@@ -107,7 +78,25 @@ class WorkflowPeerTools(Toolkit):
         )
 
     def _bound(self, op: str = "", args: object = None) -> tuple[WorkflowEngine, str, WorkflowNode, NodeRef, str]:
-        return _bind(op, args, bound_run_id=self._run_id, bound_node_key=self._node_key)
+        """Resolve engine, run, node, ref, and deterministic op_id strictly from the child agent's own binding."""
+        obs, engine = running_child_run(), workflow_peer_engine()
+        if not obs or not obs.child.workflow_run_id or not obs.child.workflow_node_key or engine is None:
+            msg = "workflow_peers tools can only be called by an agent inside a workflow run."
+            raise WorkflowRunStoreError(msg)
+        if obs.child.workflow_run_id != self._run_id or obs.child.workflow_node_key != self._node_key:
+            msg = "workflow_peers tools can only be called by the bound workflow node."
+            raise WorkflowRunStoreError(msg)
+        run_id, key = obs.child.workflow_run_id, obs.child.workflow_node_key
+        node = engine.store.get_node(run_id, key)
+        if node is None:
+            msg = f"Workflow node {key} is no longer available."
+            raise WorkflowRunStoreError(msg)
+        gen = obs.child.workflow_generation or node.generation
+        ref = NodeRef(key, gen, node.name or f"n{node.seq}", node.session_key)
+        call = current_tool_call()
+        model_run = (call.context.run_id if call and call.context.run_id else obs.child.run_id) or ""
+        call_id = call.context.call_id if call and call.context.call_id else uuid4().hex
+        return engine, run_id, node, ref, peer_op_id(key, gen, model_run, call_id, op, args) if op else ""
 
     async def send_peer_message(self, to: str, text: str) -> str:
         """Send a message to a peer by name, '*' (all unfinished peers), or 'script' (up to 1 MiB)."""
@@ -141,8 +130,7 @@ class WorkflowPeerTools(Toolkit):
     async def set_shared_state(self, key: str, value: Any) -> str:  # noqa: ANN401 - arbitrary JSON value
         """Write any JSON value (dict, list, or primitive; pass the value directly, don't json.dumps it; up to 1 MiB) under `key`. Last write wins, so pick one writer per key."""
         engine, run_id, _, _, op_id = self._bound("set_shared_state", {"key": key, "value": value})
-        call = partial(set_state, engine.store, run_id, op_id=op_id, key=key, value=value)
-        return json.dumps(await asyncio.to_thread(call))
+        return json.dumps(await asyncio.to_thread(set_state, engine.store, run_id, op_id=op_id, key=key, value=value))
 
     async def ask_user(self, question: str, options: list[str] | None = None) -> str:
         """Ask the workflow requester a question in the thread and wait for their answer."""

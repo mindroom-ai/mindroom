@@ -915,6 +915,7 @@ async def test_team_only_workflow_child_runs_shell_without_code_mode(
             agent_cli_registry=running_api,
             budgets=None,
             agent_bots={},
+            workflow_engine=None,
         ),
     )
     config, paths, owner = runtime.config, runtime.runtime_paths, runtime.execution_identity

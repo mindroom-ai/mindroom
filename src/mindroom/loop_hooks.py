@@ -158,6 +158,7 @@ def agent_loop_hooks(
     """
     jobs = build.tool_jobs
     agent_name = build.spec.id
+    before_compaction: tuple[BeforeRequestHook, ...] = ()
     before_checkpoint: tuple[BeforeRequestHook, ...] = ()
     after_turn: tuple[AfterTurnHook, ...] = ()
     continue_after_text = (child_steering_continue_hook(),)
@@ -168,7 +169,8 @@ def agent_loop_hooks(
         model_name=turn.model_name,
         history_inputs=turn.history_inputs,
     ):
-        stage, acknowledge, continue_for_mail = mail_hooks
+        unstage, stage, acknowledge, continue_for_mail = mail_hooks
+        before_compaction = (unstage,)
         before_checkpoint = (stage,)
         after_turn = (acknowledge,)
         continue_after_text = (*continue_after_text, continue_for_mail)
@@ -189,7 +191,7 @@ def agent_loop_hooks(
         job_notices_for=jobs.name if jobs is not None and jobs.depth == 0 and not jobs.inline_only else None,
         queued_notices=queued_notices,
         steering=steering,
-        before_compaction=(child_steering_before_request_hook(),),
+        before_compaction=(*before_compaction, child_steering_before_request_hook()),
         before_checkpoint=before_checkpoint,
         continue_after_text=continue_after_text,
     )

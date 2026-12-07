@@ -13,7 +13,6 @@ a team leader's delegation does for a paused member.
 from __future__ import annotations
 
 import asyncio
-from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from itertools import chain
@@ -68,7 +67,7 @@ from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.usage.storage import carry_request_usage
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+    from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 
     from mindroom.agent_loop.spec import RunContext
     from mindroom.agent_loop.tools import NestedToolHost, PreparedTools, ToolBatch
@@ -399,37 +398,36 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
             async for event in _answer_resumed(resumed, state, progress, hooks, nested_host):
                 yield event
         while not (progress.stopped or progress.paused):
-            with _stage_retry_notice(state, retry_notice):
-                decision = await _before_request(hooks, state)
-                if isinstance(decision, EndRun):
-                    stop_reason = decision.reason
-                    break
-                request = state.request()
-                tracker = StreamTracker(identity)
-                turn: TurnCompleted | _SteeredBeforeOutput | _RetryEmptyOutput | None = None
-                started_prose = False
-                steer = (
-                    control.stream_steer()
-                    if control is not None
-                    else hooks.stream_steer()
-                    if hooks.stream_steer
-                    else None
-                )
-                events = _stream_turn(model, request, state, tracker, hooks, steer=steer, retry_notice=retry_notice)
-                async with closing_async_stream(events):
-                    async for streamed in events:
-                        # No await or break between taking the turn and asking for the next event: _stream_turn settles
-                        # the usage of a turn it still holds, and _accept_turn counts a handed-off one.
-                        if isinstance(streamed, TurnCompleted | _SteeredBeforeOutput | _RetryEmptyOutput):
-                            turn = streamed
-                        elif isinstance(streamed, TextDelta) and streamed.text and not started_prose:
-                            started_prose = True
-                            yield replace(streamed, separate=True) if earlier_prose else streamed
-                        else:
-                            yield streamed
+            if retry_notice is not None:
+                state.messages.append(retry_notice)
+                state.staged_message_ids.add(retry_notice.id)
+            decision = await _before_request(hooks, state)
+            if isinstance(decision, EndRun):
+                stop_reason = decision.reason
+                break
+            request = state.request()
+            tracker = StreamTracker(identity)
+            turn: TurnCompleted | _SteeredBeforeOutput | _RetryEmptyOutput | None = None
+            started_prose = False
+            steer = (
+                control.stream_steer() if control is not None else hooks.stream_steer() if hooks.stream_steer else None
+            )
+            events = _stream_turn(model, request, state, tracker, hooks, steer=steer, retry_notice=retry_notice)
+            async with closing_async_stream(events):
+                async for streamed in events:
+                    # No await or break between taking the turn and asking for the next event: _stream_turn settles
+                    # the usage of a turn it still holds, and _accept_turn counts a handed-off one.
+                    if isinstance(streamed, TurnCompleted | _SteeredBeforeOutput | _RetryEmptyOutput):
+                        turn = streamed
+                    elif isinstance(streamed, TextDelta) and streamed.text and not started_prose:
+                        started_prose = True
+                        yield replace(streamed, separate=True) if earlier_prose else streamed
+                    else:
+                        yield streamed
             if isinstance(turn, _SteeredBeforeOutput):
                 break
             if isinstance(turn, _RetryEmptyOutput):
+                _discard_staged_inputs(state)
                 retry_notice = turn.notice
                 continue
             assert turn is not None
@@ -452,10 +450,7 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
     finally:
         if control is not None:
             control.discard_unsent()
-        if state.staged_message_ids:
-            # Unaccepted staged inputs still belong to their source, not the aborted turn's replay.
-            state.messages[:] = state.history_messages
-            state.staged_message_ids.clear()
+        _discard_staged_inputs(state)
     if not progress.paused and _interrupted(hooks):
         stop_reason = "interrupted"
     if state.model_call_budget is not None:
@@ -526,18 +521,11 @@ def _interrupted(hooks: LoopHooks) -> bool:
     return hooks.turn_control is not None and hooks.turn_control.is_interrupted()
 
 
-@contextmanager
-def _stage_retry_notice(state: LoopState, notice: Message | None) -> Iterator[None]:
-    """Size a correction with the next request, but omit it from replay if that request never starts."""
-    if notice is not None:
-        state.messages.append(notice)
-        state.staged_message_ids.add(notice.id)
-    try:
-        yield
-    finally:
-        if notice is not None and notice.id in state.staged_message_ids:
-            state.staged_message_ids.remove(notice.id)
-            state.messages[:] = [message for message in state.messages if message.id != notice.id]
+def _discard_staged_inputs(state: LoopState) -> None:
+    """Leave unaccepted input with its source, not in the run's replay."""
+    if state.staged_message_ids:
+        state.messages[:] = state.history_messages
+        state.staged_message_ids.clear()
 
 
 async def _before_request(hooks: LoopHooks, state: LoopState) -> RequestDecision:

@@ -84,6 +84,25 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.skipif(not background_script_supervision_supported(), reason="Requires process supervision.")
 
 
+_REVIEWER_SOURCE = """
+from mindroom.workflow import agent, send
+
+def main(args):
+    send("reviewer", "Review the appendix")
+    return agent("Review the draft", name="reviewer", minimal=args["minimal"])
+"""
+
+
+def _unread_reviewer_mail(storage: Path, result: WorkflowRun) -> list[str]:
+    (node,) = [node for node in result.nodes if node.name == "reviewer"]
+    reader = NodeRef(node.key, node.generation, "reviewer")
+    with (
+        closing(WorkflowRunStore(storage / "control_state" / "workflow_runs" / "workflow_runs.sqlite3")) as store,
+        peek_unread(store, result.run_id, reader, ("reviewer", "*")) as unread,
+    ):
+        return [mail["text"] for _, mail in unread]
+
+
 @pytest.fixture(autouse=True)
 def _roomless(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(nio.AsyncClient, "__init__", _forbidden)
@@ -388,13 +407,6 @@ async def test_headless_peer_delivery_follows_the_offered_read_surface(
     config["models"] = _header_config("chat")["models"]
     if withheld:
         config["tool_approval"] = {"rules": [{"match": "read_peer_messages", "action": "require_approval"}]}
-    source = """
-from mindroom.workflow import agent, send
-
-def main(args):
-    send("reviewer", "Review the appendix")
-    return agent("Review the draft", name="reviewer", minimal=args["minimal"])
-"""
 
     def respond(request: httpx2.Request) -> _Reply:
         body = json.loads(request.content)
@@ -411,19 +423,13 @@ def main(args):
             config,
             agent="coder",
             storage=tmp_path,
-            source=source,
+            source=_REVIEWER_SOURCE,
             args={"minimal": minimal},
             max_wall_seconds=15,
         )
     assert (result.state, result.result) == (WorkflowRunState.COMPLETED, "done"), result.error
     assert len(wire.requests) == 1
-    (node,) = [node for node in result.nodes if node.name == "reviewer"]
-    reader = NodeRef(node.key, node.generation, "reviewer")
-    with (
-        closing(WorkflowRunStore(tmp_path / "control_state" / "workflow_runs" / "workflow_runs.sqlite3")) as store,
-        peek_unread(store, result.run_id, reader, ("reviewer", "*")) as unread,
-    ):
-        assert [mail["text"] for _, mail in unread] == (["Review the appendix"] if withheld else [])
+    assert _unread_reviewer_mail(tmp_path, result) == (["Review the appendix"] if withheld else [])
 
 
 @pytest.mark.asyncio
@@ -461,25 +467,14 @@ async def test_minimal_peer_delivery_rechecks_prepared_catalog_after_reload(
         _config("workflow", "shell"),
         agent="coder",
         storage=tmp_path,
-        source="""
-from mindroom.workflow import agent, send
-
-def main(args):
-    send("reviewer", "Review the appendix")
-    return agent("Review the draft", name="reviewer", minimal=True)
-""",
+        source=_REVIEWER_SOURCE,
+        args={"minimal": True},
     )
     assert (result.state, result.result) == (WorkflowRunState.COMPLETED, "done"), result.error
     first, retry = model.requests
     assert any(message.meta.runtime_event == "workflow_peer" for message in first.messages)
     assert not any(message.meta.runtime_event == "workflow_peer" for message in retry.messages)
-    (node,) = [node for node in result.nodes if node.name == "reviewer"]
-    reader = NodeRef(node.key, node.generation, "reviewer")
-    with (
-        closing(WorkflowRunStore(tmp_path / "control_state" / "workflow_runs" / "workflow_runs.sqlite3")) as store,
-        peek_unread(store, result.run_id, reader, ("reviewer", "*")) as unread,
-    ):
-        assert [mail["text"] for _, mail in unread] == ["Review the appendix"]
+    assert _unread_reviewer_mail(tmp_path, result) == ["Review the appendix"]
 
 
 @pytest.mark.asyncio

@@ -7,7 +7,6 @@ import json
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
-from functools import partial
 from typing import TYPE_CHECKING
 
 from mindroom.agent_cli.lifetime import current_cli_lifetime
@@ -29,7 +28,7 @@ from mindroom.tool_system.tool_access import ToolKey
 from mindroom.workflow_runs.peers import MAX_PEER_BYTES, NodeRef, ack_unread, peek_unread
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Iterator
 
     from mindroom.agent_loop.build import AgentBuild
     from mindroom.agent_loop.model_loop import (
@@ -57,6 +56,7 @@ __all__ = [
 
 _PEER_ENGINE: ContextVar[WorkflowEngine | None] = ContextVar("headless_workflow_peer_engine", default=None)
 _PEER_CONTINUED = "workflow_peer_continued"
+_PEER_CONTINUED_ANSWER = "workflow_peer_continued_answer"
 _MAIL_HEADER = "Unread workflow peer messages:\n"
 _PEER_READER = ToolKey("workflow_peers", "read_peer_messages")
 
@@ -84,7 +84,7 @@ def workflow_peer_engine() -> WorkflowEngine | None:
     """Resolve the peer service shared by automatic delivery and explicit tool calls."""
     context = get_tool_runtime_context()
     if context is not None and context.orchestrator is not None:
-        return getattr(context.orchestrator, "workflow_engine", None)
+        return context.orchestrator.workflow_engine
     return _PEER_ENGINE.get()
 
 
@@ -125,29 +125,6 @@ def _managed_peer_read_allowed(build: AgentBuild, runtime_paths: RuntimePaths) -
             except JobAccessError:
                 return False
     return True
-
-
-def _peer_read_allowed(
-    state: LoopState,
-    live: Config | None,
-    *,
-    build: AgentBuild,
-    config: Config,
-    runtime_paths: RuntimePaths,
-) -> bool:
-    # The runtime-attached peer tool uses the managed caller's authority, not config tool availability.
-    if not _managed_peer_read_allowed(build, runtime_paths):
-        return False
-    if live is None or live is config:
-        return True
-    agent_name = build.spec.id
-    if not agent_rooms_preserved(config, live, agent_name):
-        return False
-    key = _PEER_READER
-    alias = toolkit_approval_alias(live, config_plugins(live, runtime_paths).tools, key.toolkit, key.function)
-    if tool_may_require_approval(live, key.function, alias, agent_name=agent_name):
-        return False
-    return build.surface.mode != "minimal" or _minimal_peer_read_allowed(state, live)
 
 
 async def _inbox(state: LoopState) -> _Inbox | None:
@@ -201,37 +178,10 @@ def _delivery(
     return _Delivery(inbox, fitted, tuple(seqs)) if fitted is not None else None
 
 
-async def _load_delivery(
-    state: LoopState,
-    *,
-    sizer: RequestSizer,
-    config: Config,
-    initial_limit: int | None,
-    may_read: Callable[[LoopState, Config | None], bool],
-    live_input_limit: Callable[[Config], int | None],
-    first_only: bool = False,
-) -> _Delivery | None:
-    inbox = await _inbox(state)
-    if inbox is None:
-        return None
-    live = live_runtime_config()
-    if not may_read(state, live):
-        return None
-    limit = initial_limit if live is None or live is config else live_input_limit(live)
-    request = state.request()
-    return await asyncio.to_thread(_delivery, inbox, sizer, request, limit, first_only=first_only)
-
-
 async def _acknowledge(state: LoopState, delivery: _Delivery) -> None:
     store, run_id, reader, _names = delivery.inbox
     await asyncio.to_thread(ack_unread, store, run_id, reader, delivery.seqs)
     state.staged_message_ids.discard(delivery.message.id)
-
-
-def _input_limit(inputs: HistoryPreparationInputs) -> int | None:
-    # Delivery follows compaction: protect both its configured replay budget and the model's input window.
-    plan = inputs.execution_plan
-    return min((cap for cap in (plan.limit_tokens, plan.fit_limit_tokens) if cap is not None), default=None)
 
 
 def _live_input_limit(
@@ -241,27 +191,24 @@ def _live_input_limit(
     model_name: str,
     initial_inputs: HistoryPreparationInputs,
 ) -> int | None:
-    settings = initial_inputs.history_settings
-    if agent_name in live.agents:
-        settings = live.resolve_scope(agent_name).history_settings
     inputs = resolve_history_preparation_inputs(
         config=live,
-        history_settings=settings,
+        history_settings=live.resolve_scope(agent_name).history_settings,
         active_model_name=model_name,
         active_context_window=initial_inputs.execution_plan.active_context_window,
         pin_active_context_window=True,
     )
-    return _input_limit(inputs)
+    return inputs.execution_plan.limit_tokens
 
 
-def peer_mail_hooks(
+def peer_mail_hooks(  # noqa: C901 - Counts branches across the independent hooks sharing this closure.
     build: AgentBuild,
     *,
     config: Config,
     runtime_paths: RuntimePaths,
     model_name: str,
     history_inputs: HistoryPreparationInputs | None,
-) -> tuple[BeforeRequestHook, AfterTurnHook, ContinueAfterTextHook] | None:
+) -> tuple[BeforeRequestHook, BeforeRequestHook, AfterTurnHook, ContinueAfterTextHook] | None:
     """Stage mail when the child offers an ungated read and acknowledge it only once the model answers."""
     if not _offers_peer_inbox(build):
         return None
@@ -270,27 +217,45 @@ def peer_mail_hooks(
         history_settings=build.history_settings,
         active_model_name=model_name,
     )
-    load_delivery = partial(
-        _load_delivery,
-        sizer=request_sizer(build.spec.model, config, model_name),
-        config=config,
-        initial_limit=_input_limit(initial_inputs),
-        may_read=partial(_peer_read_allowed, build=build, config=config, runtime_paths=runtime_paths),
-        live_input_limit=partial(
-            _live_input_limit,
-            agent_name=build.spec.id,
-            model_name=model_name,
-            initial_inputs=initial_inputs,
-        ),
-    )
+    sizer = request_sizer(build.spec.model, config, model_name)
+    initial_limit = initial_inputs.execution_plan.limit_tokens
     staged: _Delivery | None = None
 
-    async def stage(state: LoopState) -> SendRequest:
+    async def load_delivery(state: LoopState, *, first_only: bool = False) -> _Delivery | None:
+        inbox = await _inbox(state)
+        if inbox is None:
+            return None
+        live = live_runtime_config()
+        # The runtime-attached peer tool uses the managed caller's authority, not config tool availability.
+        if not _managed_peer_read_allowed(build, runtime_paths):
+            return None
+        if live is None or live is config:
+            limit = initial_limit
+        else:
+            agent_name = build.spec.id
+            if not agent_rooms_preserved(config, live, agent_name):
+                return None
+            key = _PEER_READER
+            alias = toolkit_approval_alias(live, config_plugins(live, runtime_paths).tools, key.toolkit, key.function)
+            if tool_may_require_approval(live, key.function, alias, agent_name=agent_name):
+                return None
+            if build.surface.mode == "minimal" and not _minimal_peer_read_allowed(state, live):
+                return None
+            limit = _live_input_limit(live, agent_name=agent_name, model_name=model_name, initial_inputs=initial_inputs)
+        return await asyncio.to_thread(_delivery, inbox, sizer, state.request(), limit, first_only=first_only)
+
+    async def unstage(state: LoopState) -> SendRequest:
+        # Only mail accepted on an earlier step belongs in the next step's compaction input.
         nonlocal staged
         if staged is not None:
             message_id = staged.message.id
             state.messages[:] = [m for m in state.messages if m.id != message_id]
             state.staged_message_ids.discard(message_id)
+            staged = None
+        return SendRequest()
+
+    async def stage(state: LoopState) -> SendRequest:
+        nonlocal staged
         # An unacknowledged batch is still in the inbox unless it was withdrawn in the meantime.
         staged = await load_delivery(state)
         if staged is not None:
@@ -300,7 +265,12 @@ def peer_mail_hooks(
 
     async def acknowledge(state: LoopState, _request: ModelRequest, answer: Message) -> None:
         nonlocal staged
-        if staged is None or not (answer.tool_calls or answer.get_content_string().strip()):
+        metadata = state.record.metadata
+        text = answer.get_content_string()
+        has_text = bool(text.strip())
+        if metadata is not None and metadata.get(_PEER_CONTINUED) and has_text:
+            metadata[_PEER_CONTINUED_ANSWER] = text
+        if staged is None or not (answer.tool_calls or has_text):
             return
         # Make the mail replayable along with the accepted turn even if an orderly shutdown interrupts the hook.
         await run_coroutine_until_complete(_acknowledge(state, staged))
@@ -308,26 +278,33 @@ def peer_mail_hooks(
 
     async def continue_for_mail(state: LoopState, turn: TurnCompleted) -> TextContinuation:
         metadata = state.record.metadata or {}
-        if not state.can_request or metadata.get(_PEER_CONTINUED) or not turn.message.get_content_string().strip():
+        if (
+            not state.can_request
+            or metadata.get(_PEER_CONTINUED)
+            or not (text := turn.message.get_content_string()).strip()
+        ):
             return PassText()
         if await load_delivery(state, first_only=True) is None:
             return PassText()
         # Also retained on a pause, so resuming the same run does not restore its allowance.
-        state.record.metadata = {**metadata, _PEER_CONTINUED: True}
+        state.record.metadata = {**metadata, _PEER_CONTINUED: True, _PEER_CONTINUED_ANSWER: text}
         return ContinueText()
 
-    return stage, acknowledge, continue_for_mail
+    return unstage, stage, acknowledge, continue_for_mail
 
 
 def peer_continuation_answer(record: RunRecord, *, structured: bool) -> str:
     """Hand over only the final answer for a schema, not a draft and its revision concatenated."""
-    if structured and (record.metadata or {}).get(_PEER_CONTINUED):
+    metadata = record.metadata or {}
+    if structured and metadata.get(_PEER_CONTINUED):
+        # A mid-turn fold may have replaced the last accepted answer with a summary.
+        fallback = metadata.get(_PEER_CONTINUED_ANSWER)
         return next(
             (
                 text
                 for message in reversed(record.messages)
                 if is_own_model_message(message) and (text := message.get_content_string()).strip()
             ),
-            "",
+            fallback if isinstance(fallback, str) else "",
         )
     return record.handover_content or ""
