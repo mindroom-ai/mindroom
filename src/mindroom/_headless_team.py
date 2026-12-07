@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from mindroom.agent_loop.model_loop import LoopStopReason
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.owner_run_options import OwnerRun
     from mindroom.teams.runtime import TeamRunEvent
     from mindroom.tool_system.events import StreamInputChunk
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
@@ -85,6 +86,7 @@ async def run_detached_team(
     model_prompt: str | None,
     observe: _ChunkObserver | None,
     inline_tool_approval: InlineToolApproval | None,
+    owner_run: OwnerRun | None = None,
 ) -> _TeamOutcome:
     """Drain one detached team stream under its caller's owned resources and authority."""
     team = identity.agent_name
@@ -106,6 +108,7 @@ async def run_detached_team(
                 model_call_budget=budget,
                 model_prompt=model_prompt,
                 inline_tool_approval=inline_tool_approval,
+                owner_run=owner_run,
             ),
             observe,
         )
@@ -126,7 +129,9 @@ async def run_detached_team(
             metadata[AI_RUN_METADATA_KEY].update(
                 {key: stored[key] for key in ("prepared_context", "compaction") if key in stored},
             )
-    stop = "interrupted" if record is not None and record.status is RunStatus.cancelled else "completed"
+    stop: Literal["interrupted", "completed"] = (
+        "interrupted" if record is not None and record.status is RunStatus.cancelled else "completed"
+    )
     return _TeamOutcome(
         text=(record.handover_content if record is not None else None) or "",
         metadata=metadata,

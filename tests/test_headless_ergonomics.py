@@ -11,13 +11,14 @@ from dataclasses import replace
 from datetime import date
 from functools import partial
 from tempfile import TemporaryDirectory
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import pytest
 from pydantic import BaseModel, ConfigDict
 
 from mindroom import _headless_config, agents, headless
 from mindroom.file_locks import advisory_file_lock
+from mindroom.goal_mode import GOAL_INSTRUCTIONS
 from mindroom.headless import (
     HeadlessApprovalDecision,
     HeadlessApprovalRequest,
@@ -37,6 +38,7 @@ from mindroom.headless import (
 )
 from mindroom.hooks.decorators import hook
 from mindroom.llm.errors import ProviderError
+from mindroom.llm.messages import is_continuation_notice, system_text
 from mindroom.llm.provider import Capabilities, ModelIdentity, ReasoningDelta, TextDelta, UsageReported
 from mindroom.llm.request_context import apply_request_headers
 from mindroom.memory import file_backend
@@ -47,6 +49,7 @@ from mindroom.providers.pipeline import prompt_hold
 from mindroom.providers.pipeline.prompt_hold import held_request, prompt_hold_stream
 from mindroom.providers.pipeline.wrapped import RequestProjection, WrappedProvider
 from mindroom.runtime_env_policy import SESSION_STORAGE_PATH_ENV
+from mindroom.session_storage.store import ConversationStore
 from mindroom.teams import members
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.context_scope import current_tool_call
@@ -58,7 +61,7 @@ from tests.test_headless import _config, _sent
 from tests.test_tool_approval_aliases import _PLUGIN_TOOLS
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Iterator
+    from collections.abc import AsyncIterator, Callable, Iterator, Sequence
     from pathlib import Path
     from typing import Any
 
@@ -66,6 +69,7 @@ if TYPE_CHECKING:
     from mindroom.hooks.context import ToolBeforeBatchContext
     from mindroom.llm.provider import ModelRequest, StreamEvent
     from mindroom.tool_system.tool_function import ToolFunction
+    from tests.fakes.scripted_model import ScriptStep
 
 pytestmark = pytest.mark.asyncio
 
@@ -398,6 +402,115 @@ async def test_context_exit_joins_close_while_teardown_is_in_progress(
 
 class _Answer(BaseModel):
     count: int
+
+
+def _goal_steps(turn: str, final: str) -> list[Sequence[ScriptStep]]:
+    return [answer("Checking."), calls(tool_call("complete_goal", turn)), answer(final)]
+
+
+async def test_standalone_goal_parses_the_final_block_after_progress(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A progress reply continues the goal, and the native receipt makes the next reply final."""
+    final = '```json\n{"count": 2}\n```'
+    model = ScriptedModel(_goal_steps("finish", final))
+    install_model_providers(monkeypatch, {"default": model})
+
+    result = await run_agent("Count the items", model="test", goal=True, schema=_Answer)
+
+    first, progress, _ = model.requests
+    assert {tool.name for tool in first.tools} == {"complete_goal"}
+    assert GOAL_INSTRUCTIONS in system_text(first.messages)
+    assert is_continuation_notice(progress.messages[-1])
+    assert (result.stop_reason, result.tool_calls, result.parsed) == ("completed", 1, _Answer(count=2))
+    assert result.text == f"Checking.\n\n{final}"
+
+
+async def test_minimal_goal_offers_completion_next_to_bash(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An empty agent tool list still gets the native goal tool next to the inherited Bash entry point."""
+    model = ScriptedModel(_goal_steps("finish", "Done."))
+    install_model_providers(monkeypatch, {"default": model})
+    config = _config(tools=[])
+    config["defaults"]["tools"] = ["shell"]
+
+    result = await run_turn(config, agent="coder", prompt="Check the items", minimal=True, goal=True)
+
+    assert (result.stop_reason, result.model_calls) == ("completed", 3)
+    assert {tool.name for tool in model.requests[0].tools} == {"bash", "complete_goal"}
+    assert GOAL_INSTRUCTIONS in system_text(model.requests[0].messages)
+
+
+@pytest.mark.parametrize("default", [False, True])
+async def test_session_goal_overrides_are_per_send(monkeypatch: pytest.MonkeyPatch, *, default: bool) -> None:
+    """A send can override either default; an earlier receipt cannot fulfill a new goal in the same session."""
+    active = (default, not default, default)
+    model = ScriptedModel(
+        [
+            step
+            for index, goal in enumerate(active)
+            for step in (_goal_steps(str(index), "Done.") if goal else [answer("Done.")])
+        ],
+    )
+    install_model_providers(monkeypatch, {"default": model})
+    async with HeadlessSession.from_agent(model="test", goal=default) as session:
+        for index, override in enumerate((None, not default, None)):
+            start = len(model.requests)
+            result = await session.send(f"Prompt {index}", goal=override)
+            request = model.requests[start]
+            assert (GOAL_INSTRUCTIONS in system_text(request.messages)) is active[index]
+            assert ("complete_goal" in {tool.name for tool in request.tools}) is active[index]
+            assert (result.stop_reason, result.model_calls, result.tool_calls) == (
+                ("completed", 3, 1) if active[index] else ("completed", 1, 0)
+            )
+        assert "Prompt 0" in _sent(request, "user")
+
+
+@pytest.mark.parametrize("invalid", ["false", 1, None])
+async def test_goal_rejects_non_bools_before_opening_resources(tmp_path: Path, invalid: object) -> None:
+    """Only send accepts None; truthy non-bools cannot opt in to a goal or claim a send."""
+    goal = cast("bool", invalid)
+    storage = tmp_path / "untouched"
+    with pytest.raises(HeadlessConfigError, match="goal must be a bool"):
+        HeadlessSession(_config(), agent="coder", storage=storage, goal=goal)
+    with pytest.raises(HeadlessConfigError, match="goal must be a bool"):
+        await run_team(_team_config(), team="squad", prompt="Check", storage=storage, goal=goal)
+    if invalid is not None:
+        session = HeadlessSession.from_agent(model="test", storage=storage)
+        with pytest.raises(HeadlessConfigError, match="goal must be a bool or None"):
+            await session.send("Check", goal=goal)
+    assert not storage.exists()
+
+
+@pytest.mark.parametrize("schema", [None, _Answer], ids=["plain", "structured"])
+async def test_goal_model_budget_does_not_persist_an_unsent_notice(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    schema: type[_Answer] | None,
+) -> None:
+    """Budget exhaustion settles progress without validating it or saving an unsent continuation notice."""
+    model = ScriptedModel([answer("Checking."), answer("Still checking.")])
+    install_model_providers(monkeypatch, {"default": model})
+    async with HeadlessSession.from_agent(model="test", storage=tmp_path, goal=True) as session:
+        result = await session.send("Check", schema=schema, max_model_calls=2)
+        session_id = session.session_id
+
+    assert (result.stop_reason, result.model_calls) == ("max_model_calls", 2)
+    assert result.parsed is None
+    assert result.error is None
+    assert result.text == "Checking.\n\nStill checking."
+    store = ConversationStore(tmp_path / "agents/agent/sessions/agent.db", read_only=True)
+    [record] = store.list_runs(session_id)
+    assert sum(map(is_continuation_notice, record.messages)) == 1
+    assert record.messages[-1].content == "Still checking."
+
+
+async def test_goal_tool_budget_allows_text_to_end_the_turn(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exhausting tools before a prose reply is not a model-budget stop, even on the final allowed request."""
+    model = ScriptedModel([calls(tool_call("read_file", "read", path="absent")), answer("Nothing to check.")])
+    install_model_providers(monkeypatch, {"default": model})
+    config = _config(tools=["file"], max_tool_calls_per_turn=1)
+
+    result = await run_turn(config, agent="coder", prompt="Check", goal=True, max_model_calls=2)
+
+    assert (result.stop_reason, result.model_calls, result.text) == ("completed", 2, "Nothing to check.")
 
 
 async def test_structured_model_uses_json_mode(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -749,6 +862,41 @@ def _delegate(*members: str) -> list[Any]:
         *(tool_call("delegate_task_to_member", name, member_id=name, task="Review") for name in members),
         metrics=usage(1000, 10),
     )
+
+
+async def test_team_goal_is_leader_only_and_has_a_fresh_receipt_each_turn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The leader continues after progress in both turns, but its member never gets goal effects."""
+    first, second = _goal_steps("first", "First done."), _goal_steps("second", "Second done.")
+    leader = ScriptedModel([first[0], _delegate("coder"), *first[1:], *second])
+    worker = ScriptedModel([answer("Reviewed.")])
+    install_model_providers(monkeypatch, {"default": leader, "worker": worker})
+    config = _team_config()
+    sid = "headless:" + "a" * 32
+    for prompt, final, count in (("Review this", "First done.", 4), ("Review another", "Second done.", 3)):
+        start = len(leader.requests)
+        result = await run_team(config, team="squad", prompt=prompt, storage=tmp_path, session_id=sid, goal=True)
+        assert (result.stop_reason, result.model_calls) == ("completed", count)
+        assert result.text == f"Checking.\n\n{final}"
+        assert "complete_goal" in {tool.name for tool in leader.requests[start].tools}
+        assert GOAL_INSTRUCTIONS in system_text(leader.requests[start].messages)
+        assert is_continuation_notice(leader.requests[start + 1].messages[-1])
+    [member_request] = worker.requests
+    assert "complete_goal" not in {tool.name for tool in member_request.tools}
+    assert GOAL_INSTRUCTIONS not in system_text(member_request.messages)
+    assert "Review this" in _sent(leader.requests[-1], "user")
+
+
+async def test_team_goal_reports_leader_model_budget_stop(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An unfinished goal leader hits the same request boundary as a single-agent goal."""
+    model = ScriptedModel([answer("Leader progress.")])
+    install_model_providers(monkeypatch, {"default": model})
+
+    result = await run_team(_team_config(), team="squad", prompt="Check", goal=True, max_model_calls=1)
+
+    assert (result.stop_reason, result.model_calls, result.text) == ("max_model_calls", 1, "Leader progress.")
 
 
 class _HeadersModel(ScriptedModel):
