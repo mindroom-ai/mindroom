@@ -14,7 +14,11 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
-from mindroom.desktop.browser_extension_install import bundled_browser_extension_version, is_extension_version_outdated
+from mindroom.desktop.browser_extension_install import (
+    bundled_browser_extension_version,
+    installed_browser_extension_version,
+    is_extension_version_outdated,
+)
 from mindroom.desktop.native_messaging_framing import (
     MAX_FRAME_BYTES,
     ChunkReassembler,
@@ -32,6 +36,7 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 _DEFAULT_RPC_TIMEOUT_SECONDS = 30.0
+_INSTALLED_VERSION_CHECK_SECONDS = 2.0
 _MAX_PENDING_REQUESTS_PER_PEER = 256
 # Keep in sync with PAUSED_RPC_METHODS in browser_extension/background.js.
 _PAUSED_RPC_METHODS = frozenset(
@@ -229,6 +234,7 @@ class BrowserExtensionHub:
         self._bound_socket_path: Path | None = None
         self._bound_socket_inode: tuple[int, int] | None = None
         self._server: asyncio.AbstractServer | None = None
+        self._installed_extension_version: str | None = None
         self._peers: dict[str, ExtensionPeer] = {}
         self._relay_tabs: dict[str, dict[object, set[int]]] = {}
         self._active_peer_id: str | None = None
@@ -344,6 +350,7 @@ class BrowserExtensionHub:
         self._bound_socket_inode = (st.st_dev, st.st_ino)
         target_path.chmod(0o600)
         self._bound_socket_path = target_path
+        self._spawn_client_task(self._watch_installed_extension(), name="browser_extension_watch_install")
         return target_path
 
     async def stop(self) -> None:
@@ -371,6 +378,7 @@ class BrowserExtensionHub:
         if server is not None:
             await server.wait_closed()
         self._preferred_instance_id = None
+        self._installed_extension_version = None
         if self._peers or self._active_peer_id is not None:
             had_active, self._active_peer_id = self._active_peer_id is not None, None
             self._peers.clear()
@@ -498,20 +506,38 @@ class BrowserExtensionHub:
         if not replaced:
             self._notify_peer_topology()
 
+    async def _watch_installed_extension(self) -> None:
+        # The CLI can stage an update from another process. Only check disk while a browser is listening.
+        while True:
+            if self._peers:
+                version = await asyncio.to_thread(installed_browser_extension_version)
+                if version != self._installed_extension_version:
+                    self._installed_extension_version = version
+                    self._broadcast_hub_info()
+            await asyncio.sleep(_INSTALLED_VERSION_CHECK_SECONDS)
+
     def _notify_peer_topology(self) -> None:
+        if not self._peers:
+            self._installed_extension_version = None
         self._notify_status()
+        self._broadcast_hub_info()
+
+    def _broadcast_hub_info(self) -> None:
         if self._server is not None:  # Do not spawn more tasks while stopping.
             for peer in self._peers.values():
                 self._spawn_client_task(self._send_hub_info(peer), name="browser_extension_hub_info")
 
     async def _send_hub_info(self, peer: ExtensionPeer) -> None:
+        installed = self._installed_extension_version
+        can_reload = is_extension_version_outdated(peer.extension_version, installed)
         with suppress(_ExtensionPeerDisconnectedError, OSError):
             await peer.send_message(
                 {
                     "t": "hub_info",
-                    "bundledExtensionVersion": self._bundled_extension_version,
+                    # Existing popups use these fields to label and show the Reload button.
+                    "bundledExtensionVersion": installed if can_reload else self._bundled_extension_version,
                     "activePeer": peer.peer_id == self._active_peer_id,
-                    "outdated": is_extension_version_outdated(peer.extension_version, self._bundled_extension_version),
+                    "outdated": can_reload,
                 },
             )
 

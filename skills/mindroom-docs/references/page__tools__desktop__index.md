@@ -279,7 +279,8 @@ Restricted pages, such as browser settings and the Chrome Web Store, cannot be a
 - **Waiting for MindRoom**: The extension has reached the local Native Messaging host but is waiting for the bridge.
   Start computer access in MindRoom Chat or run `mindroom desktop run` with browser control enabled.
 - **Updates**: Chrome Web Store installs update automatically through the browser.
-  For a manual unpacked install, click **Reload** in the popup when the update banner appears after a newer bundled version is synced.
+  For an unpacked install in the default folder, start computer access with **Browser extension** enabled or run `mindroom desktop install-browser-extension` to sync newer files.
+  Then click **Reload** when the update banner appears in the popup.
 
 See [`browser`](https://docs.mindroom.chat/tools/web-scraping-and-browser/#browser) for desktop target configuration and supported actions, and the [Privacy Policy](https://docs.mindroom.chat/privacy/#browser-extension) for what data the extension handles.
 To allow loopback destinations (`localhost`, `*.localhost`, `127.0.0.1`, `[::1]`) in the [desktop browser network checks](#security-model) without also allowing other private destinations, turn on **Allow localhost and loopback sites** in **Settings → This Mac → Browser Control** or set `browser.allow_loopback: true` in the desktop native config and restart the desktop bridge.

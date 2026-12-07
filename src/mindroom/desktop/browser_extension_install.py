@@ -300,18 +300,25 @@ def _sync_browser_extension_dir(
     return target
 
 
+def installed_browser_extension_version() -> str | None:
+    """Read the version staged in the default unpacked directory, without modifying it."""
+    try:
+        manifest = _read_manifest(_default_user_extension_dir() / "manifest.json")
+        if manifest.get("manifest_version") != 3 or _manifest_extension_id(manifest) != MINDROOM_BROWSER_EXTENSION_ID:
+            return None
+        version = _manifest_version(manifest)
+        return version if _version_tuple(version) else None
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
 def sync_installed_browser_extension() -> None:
     """Refresh an outdated unpacked install, leaving developer symlinks alone."""
     try:
         dest = _default_user_extension_dir()
-        manifest_file = dest / "manifest.json"
-        if dest.is_symlink() or manifest_file.is_symlink() or not manifest_file.is_file():
+        if dest.is_symlink() or (dest / "manifest.json").is_symlink():
             return
-        manifest = _read_manifest(manifest_file)
-        if _manifest_extension_id(manifest) != MINDROOM_BROWSER_EXTENSION_ID:
-            return
-        version = _manifest_version(manifest)
-        if not _version_tuple(version):
+        if (version := installed_browser_extension_version()) is None:
             return
         source = _bundled_browser_extension_dir()
         if is_extension_version_outdated(version, bundled_browser_extension_version(source)):
@@ -583,6 +590,7 @@ __all__ = [
     "bundled_browser_extension_version",
     "inspect_browser_extension",
     "install_browser_extension",
+    "installed_browser_extension_version",
     "is_extension_version_outdated",
     "sync_installed_browser_extension",
 ]

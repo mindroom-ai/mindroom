@@ -502,8 +502,8 @@ async def test_hub_multi_browser_active_peer_switching_and_failover(short_sock_d
 
     version = bundled_browser_extension_version()
 
-    def hub_info(*, active: bool, outdated: bool) -> dict[str, object]:
-        return {"t": "hub_info", "bundledExtensionVersion": version, "activePeer": active, "outdated": outdated}
+    def hub_info(*, active: bool) -> dict[str, object]:
+        return {"t": "hub_info", "bundledExtensionVersion": version, "activePeer": active, "outdated": False}
 
     try:
         r1, w1 = await _connect_raw_peer(
@@ -512,7 +512,7 @@ async def test_hub_multi_browser_active_peer_switching_and_failover(short_sock_d
             instance_id="chrome-1",
             extension_version="1.2.0",
         )
-        assert await _read_shim_message(r1) == hub_info(active=True, outdated=True)
+        assert await _read_shim_message(r1) == hub_info(active=True)
         chrome_peer = hub.active_peer
         assert chrome_peer is not None
 
@@ -522,8 +522,8 @@ async def test_hub_multi_browser_active_peer_switching_and_failover(short_sock_d
             instance_id="brave-1",
             extension_version=f" {version} ",
         )
-        assert await _read_shim_message(r1) == hub_info(active=True, outdated=True)
-        assert await _read_shim_message(r2) == hub_info(active=False, outdated=False)
+        assert await _read_shim_message(r1) == hub_info(active=True)
+        assert await _read_shim_message(r2) == hub_info(active=False)
         assert hub.active_peer is chrome_peer
         status = hub.status_summary()
         assert status["bundled_extension_version"] == version
@@ -532,8 +532,8 @@ async def test_hub_multi_browser_active_peer_switching_and_failover(short_sock_d
 
         w2.write(_frame_json({"t": "event", "method": "extension.activatePeer", "params": []}))
         await w2.drain()
-        assert await _read_shim_message(r1) == hub_info(active=False, outdated=True)
-        assert await _read_shim_message(r2) == hub_info(active=True, outdated=False)
+        assert await _read_shim_message(r1) == hub_info(active=False)
+        assert await _read_shim_message(r2) == hub_info(active=True)
         brave_peer = hub.active_peer
         assert brave_peer is not None
         assert hub.status_summary()["outdated"] is False
@@ -546,7 +546,7 @@ async def test_hub_multi_browser_active_peer_switching_and_failover(short_sock_d
 
         w2.close()
         await w2.wait_closed()
-        assert await _read_shim_message(r1) == hub_info(active=True, outdated=True)
+        assert await _read_shim_message(r1) == hub_info(active=True)
         assert hub.active_peer is chrome_peer
         w1.close()
         await w1.wait_closed()
@@ -577,7 +577,7 @@ async def test_hub_reconnect_replaces_active_peer_without_transient_failover(sho
             "t": "hub_info",
             "bundledExtensionVersion": "1.2.1",
             "activePeer": True,
-            "outdated": True,
+            "outdated": False,
         }
         assert (await _read_shim_message(r1))["method"] == "tabs.list"
         r3, w3 = await _connect_raw_peer(hub.socket_path, browser_name="Brave", instance_id=" brave-1 ")
@@ -585,7 +585,7 @@ async def test_hub_reconnect_replaces_active_peer_without_transient_failover(sho
             "t": "hub_info",
             "bundledExtensionVersion": "1.2.1",
             "activePeer": True,
-            "outdated": True,
+            "outdated": False,
         }
         replacement = hub.active_peer
         assert replacement is not None
@@ -921,7 +921,8 @@ async def test_browser_session_start_autosyncs_only_outdated_installed_extension
     *,
     updated: bool,
 ) -> None:
-    """Refresh unpacked files only when extension integration starts, even if the relay is already bound."""
+    """Refresh unpacked files and tell existing peers to reload only once the update is staged."""
+    monkeypatch.setattr("mindroom.desktop.browser_extension_hub._INSTALLED_VERSION_CHECK_SECONDS", 0.05)
     source = shutil.copytree(_bundled_browser_extension_dir(), tmp_path / "bundle")
     manifest_file = source / "manifest.json"
     manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
@@ -959,6 +960,12 @@ async def test_browser_session_start_autosyncs_only_outdated_installed_extension
     async with AsyncExitStack() as resources:
         await hub.start()
         resources.push_async_callback(hub.stop)
+        reader = None
+        if updated:
+            assert version is not None
+            reader, writer = await _connect_raw_peer(hub.socket_path, extension_version=version)
+            resources.callback(writer.close)
+            assert (await _read_shim_message(reader))["outdated"] is False
         session = await start_desktop_bridge_session(
             config,
             SAVED_SESSION,
@@ -968,6 +975,13 @@ async def test_browser_session_start_autosyncs_only_outdated_installed_extension
             deps=offline_session_deps(FakeMatrixOwner()),
         )
         resources.push_async_callback(session.close)
+        if reader is not None:
+            assert await _read_shim_message(reader) == {
+                "t": "hub_info",
+                "bundledExtensionVersion": "1.3.1",
+                "activePeer": True,
+                "outdated": True,
+            }
         if version is None:
             assert not dest.parent.exists()
         else:
@@ -978,6 +992,37 @@ async def test_browser_session_start_autosyncs_only_outdated_installed_extension
         if layout == "copy-failure":
             assert "Failed to sync installed browser extension" in caplog.text
             assert not list(dest.parent.glob(f".{dest.name}.staging-*"))
+
+
+@pytest.mark.asyncio
+async def test_hub_notifies_connected_peer_when_install_stages_newer_files(
+    short_sock_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An installer outside the hub can stage an update without restarting the connected browser."""
+    monkeypatch.setattr("mindroom.desktop.browser_extension_hub._INSTALLED_VERSION_CHECK_SECONDS", 0.05)
+    hub = BrowserExtensionHub(socket_path=short_sock_dir / "run" / "relay.sock", bundled_extension_version="1.99.0")
+    await hub.start()
+    try:
+        reader, writer = await _connect_raw_peer(hub.socket_path, extension_version="1.2.0")
+        try:
+            assert (await _read_shim_message(reader))["outdated"] is False
+            assert hub.status_summary()["outdated"] is True  # Older than the bundle, but not reloadable yet.
+
+            installed = await asyncio.to_thread(install_browser_extension)
+            assert await _read_shim_message(reader) == {
+                "t": "hub_info",
+                "bundledExtensionVersion": installed.inspection["installed_version"],
+                "activePeer": True,
+                "outdated": True,
+            }
+            await asyncio.to_thread(shutil.rmtree, installed.extension_dir)
+            assert (await _read_shim_message(reader))["outdated"] is False
+        finally:
+            writer.close()
+            await writer.wait_closed()
+    finally:
+        await hub.stop()
 
 
 def test_installer_atomic_sync_manifests_and_cli_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
