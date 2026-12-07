@@ -139,8 +139,8 @@ class _AuthorizedParticipantAudioInput:
         self._participant_identities = participant_identities
         self._continuous_audio = continuous_audio
         self._pending_frame: asyncio.Task[rtc.AudioFrame] | None = None
-        self._next_frame_at = 0.0
-        self._closed_event = asyncio.Event()
+        self._next_frame_at: float | None = None
+        self._closed_future: asyncio.Future[None] | None = None
         self._mixer = rtc_module.AudioMixer(
             _AUDIO_SAMPLE_RATE,
             _AUDIO_CHANNELS,
@@ -173,34 +173,49 @@ class _AuthorizedParticipantAudioInput:
             return await self._mixer.__anext__()
         if self._closed:
             raise StopAsyncIteration
-        if self._pending_frame is None:
-            self._pending_frame = asyncio.create_task(self._mixer.__anext__())
+        return await self._read_continuous_frame()
 
+    async def _read_continuous_frame(self) -> rtc.AudioFrame:
+        loop = asyncio.get_running_loop()
+        if self._closed_future is None:
+            self._closed_future = loop.create_future()
         # Keep one mixer read across silence deadlines and consumer cancellation.
         # Cancelling and restarting reads can lose a frame arriving at the boundary.
-        loop = asyncio.get_running_loop()
-        try:
-            async with asyncio.timeout(max(0.0, self._next_frame_at - loop.time())):
-                await self._closed_event.wait()
-        except TimeoutError:
-            pass
-        if self._closed:
-            raise StopAsyncIteration
-        # Carry ordinary late wakeups forward without accumulating audio latency.
-        # After a full missed frame, rebase rather than emitting a catch-up burst.
-        now = loop.time()
+        if self._pending_frame is None:
+            self._pending_frame = asyncio.create_task(self._mixer.__anext__())
         frame_duration = _AUDIO_FRAME_SIZE_MS / 1000
-        if self._next_frame_at < now - frame_duration:
-            self._next_frame_at = now
-        self._next_frame_at += frame_duration
-        if self._pending_frame.done():
-            pending_frame, self._pending_frame = self._pending_frame, None
-            return pending_frame.result()
-        return self._rtc.AudioFrame.create(
-            _AUDIO_SAMPLE_RATE,
-            _AUDIO_CHANNELS,
-            _AUDIO_SAMPLE_RATE * _AUDIO_FRAME_SIZE_MS // 1000,
-        )
+        if self._next_frame_at is None:
+            self._next_frame_at = loop.time()
+
+        while True:
+            if not self._pending_frame.done():
+                await asyncio.wait(
+                    {self._pending_frame, self._closed_future},
+                    return_when=asyncio.FIRST_COMPLETED,
+                    timeout=max(0.0, self._next_frame_at - loop.time()),
+                )
+            # Close wins even if the mixer read finished at the same time.
+            if self._closed:
+                raise StopAsyncIteration
+            now = loop.time()
+            if self._pending_frame.done():
+                pending_frame, self._pending_frame = self._pending_frame, None
+                frame = pending_frame.result()
+                # Don't pace real frames: a wall-clock gate would keep a startup or jitter backlog queued.
+                # Wait one expected frame interval plus one of jitter tolerance before inserting silence.
+                self._next_frame_at = now + 2 * frame_duration
+                return frame
+            if now >= self._next_frame_at:
+                # Carry ordinary late wakeups forward without accumulating silence drift.
+                # After a full missed frame, rebase rather than emitting a catch-up burst.
+                if self._next_frame_at < now - frame_duration:
+                    self._next_frame_at = now
+                self._next_frame_at += frame_duration
+                return self._rtc.AudioFrame.create(
+                    _AUDIO_SAMPLE_RATE,
+                    _AUDIO_CHANNELS,
+                    _AUDIO_SAMPLE_RATE * _AUDIO_FRAME_SIZE_MS // 1000,
+                )
 
     @property
     def source(self) -> AudioInput | None:
@@ -324,7 +339,8 @@ class _AuthorizedParticipantAudioInput:
     async def _close(self) -> None:
         """Own teardown until every audio resource has settled, even on cancellation."""
         self._closed = True
-        self._closed_event.set()
+        if self._closed_future is not None and not self._closed_future.done():
+            self._closed_future.set_result(None)
         self._room.off("participant_connected", self._on_participant_connected)
         self._room.off("participant_disconnected", self._on_participant_disconnected)
         self._room.off("track_published", self._on_track_published)
