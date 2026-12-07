@@ -616,19 +616,17 @@ def _absolute_env_path(value: str, cwd: Path | None) -> Path | None:
     return cwd / path if cwd is not None else None
 
 
-def _venv_bin_stats(bins: set[Path]) -> tuple[set[tuple[int, int]], set[Path]]:
+def _venv_bin_ids(bins: set[Path]) -> set[tuple[int, int]]:
     bin_ids: set[tuple[int, int]] = set()
-    missing_bins: set[Path] = set()
     # Do not adopt targets outside bins (e.g. service/Scripts -> the base interpreter's bin).
     for resolved in bins.intersection(bin_path.resolve() for bin_path in bins):
         try:
             info = resolved.stat()
         except OSError:
-            missing_bins.add(resolved)
-        else:
-            if info.st_ino:
-                bin_ids.add((info.st_dev, info.st_ino))
-    return bin_ids, missing_bins
+            continue
+        if info.st_ino:
+            bin_ids.add((info.st_dev, info.st_ino))
+    return bin_ids
 
 
 def _without_venv_bins(entries: tuple[str, ...], roots: frozenset[Path], cwd: Path | None) -> tuple[str, ...]:
@@ -645,7 +643,7 @@ def _without_venv_bins(entries: tuple[str, ...], roots: frozenset[Path], cwd: Pa
         )
 
     lexical_bins = {os.path.abspath(bin_path) for bin_path in bins}  # noqa: PTH100 - keep symlink spellings
-    bin_ids, missing_bins = _venv_bin_stats(bins)
+    bin_ids = _venv_bin_ids(bins)
 
     # PATH can contain worker-writable aliases. Recheck them on every scrub, only deduplicating within this one.
     @cache
@@ -662,7 +660,8 @@ def _without_venv_bins(entries: tuple[str, ...], roots: frozenset[Path], cwd: Pa
         try:
             info = os.stat(target)  # noqa: PTH116 - no Path allocation on the fast path
         except OSError:
-            return not missing_bins or Path(target).resolve() not in missing_bins
+            # Resolution can still reach an existing bin through a missing segment before '..'.
+            return Path(target).resolve() not in bins
         return (info.st_dev, info.st_ino) not in bin_ids if info.st_ino else Path(target).resolve() not in bins
 
     return tuple(entry for entry in entries if keep(entry))

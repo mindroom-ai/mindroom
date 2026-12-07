@@ -394,6 +394,13 @@ def test_path_scrub_follows_symlinks_before_parent_segments(tmp_path: Path, serv
     assert scrub_active_service_venv_path(str(alias / ".." / "bin")) == os.defpath
 
 
+def test_path_scrub_resolves_parent_segments_through_missing_dirs(tmp_path: Path, service_env: dict[str, str]) -> None:
+    """A failed stat does not hide an existing service bin from the resolution fallback."""
+    alias = tmp_path / "venv-link"
+    alias.symlink_to(service_env["VIRTUAL_ENV"], target_is_directory=True)
+    assert scrub_active_service_venv_path(str(alias / "missing" / ".." / "bin")) == os.defpath
+
+
 def test_path_scrub_rechecks_retargeted_aliases(tmp_path: Path, service_env: dict[str, str]) -> None:
     """Identical PATH text can name a different directory after a symlink changes."""
     alias = tmp_path / "bin-link"
