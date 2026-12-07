@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -117,7 +118,7 @@ def test_connections_are_reused_per_thread_and_closed_by_the_store(open_store: O
             assert connection.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
             assert connection.execute("PRAGMA synchronous").fetchone()[0] == 2  # FULL
             assert connection.execute("PRAGMA foreign_keys").fetchone()[0] == 1
-            assert connection.execute("PRAGMA cache_size").fetchone()[0] == -16384
+            assert connection.execute("PRAGMA cache_size").fetchone()[0] == -2_000  # SQLite default
             return connection
 
     main = take_connection()
@@ -148,6 +149,30 @@ def test_get_run_reuses_a_decoded_run_without_sharing_mutable_payloads(open_stor
         finally:
             connection.set_trace_callback(None)
     assert sum("SELECT * FROM workflow_runs" in query for query in queries) == 1
+
+
+def test_get_run_copies_deeply_nested_json(open_store: OpenStore, tmp_path: Path) -> None:
+    """A cacheable payload can nest more deeply than Python's recursion limit."""
+    store = open_store(tmp_path / "w.sqlite3")
+    store.reserve_run(_run())
+    depth = sys.getrecursionlimit() // 2 + 1
+    payload = '[{"child":' * depth + "1" + "}]" * depth
+    # Insert text directly to exercise the read path without the Python encoder's recursion limit.
+    with store.write_transaction() as connection:
+        connection.execute("UPDATE workflow_runs SET args_json = ? WHERE run_id = ?", (payload, _RUN_A))
+
+    first = store.get_run(_RUN_A).args
+    second = store.get_run(_RUN_A).args
+    for _ in range(depth):
+        assert isinstance(first, list)
+        assert isinstance(second, list)
+        assert first is not second
+        (first,), (second,) = first, second
+        assert isinstance(first, dict)
+        assert isinstance(second, dict)
+        assert first is not second
+        first, second = first["child"], second["child"]
+    assert first == second == 1
 
 
 def test_get_run_does_not_cache_large_reports(open_store: OpenStore, tmp_path: Path) -> None:

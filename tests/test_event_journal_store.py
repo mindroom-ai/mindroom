@@ -9413,6 +9413,34 @@ class TestOffloadedStatementsOutliveTheAwaitThatStartedThem:
         finally:
             await backend.close()
 
+    async def test_sqlite_write_commits_while_all_reader_workers_are_busy(self, tmp_path: Path) -> None:
+        """A read burst cannot make a journal batch wait for a free worker."""
+        backend = SqliteBackend.open(tmp_path / "busy-readers.db", publish=ApprovalSignals().publish)
+        reader_workers = 8
+        all_reading = threading.Barrier(reader_workers + 1)
+        release = threading.Event()
+
+        def read(transaction: Transaction) -> None:
+            transaction.fetchall("SELECT 1 FROM room_membership LIMIT 1")
+            all_reading.wait(SETTLE_TIMEOUT_SECONDS)
+            release.wait()
+
+        try:
+            async with asyncio.TaskGroup() as tasks:
+                for _ in range(reader_workers):
+                    tasks.create_task(backend.read(read))
+                try:
+                    await asyncio.to_thread(all_reading.wait, SETTLE_TIMEOUT_SECONDS)
+                    writing = tasks.create_task(
+                        backend.write(lambda tx: tx.execute(_INSERT_MEMBERSHIP, ("agent@alice", ROOM, 1))),
+                    )
+                    finished, _ = await asyncio.wait({writing}, timeout=SETTLE_TIMEOUT_SECONDS)
+                finally:
+                    release.set()
+            assert writing in finished, "the write waited for a reader worker to become free"
+        finally:
+            await backend.close()
+
     async def test_finished_statement_is_released_before_its_completion_is_reported(self) -> None:
         """A worker thread that has not yet dropped its work item keeps nothing the statement used.
 

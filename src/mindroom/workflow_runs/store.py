@@ -823,7 +823,6 @@ class WorkflowRunStore:
                 connection.create_function("octet_length", 1, _octet_length, deterministic=True)
             connection.execute("PRAGMA synchronous = FULL")
             connection.execute("PRAGMA foreign_keys = ON")
-            connection.execute("PRAGMA cache_size = -16384")
         except BaseException:
             connection.close()
             raise
@@ -871,11 +870,28 @@ def _dumps(value: object) -> str:
 
 def _copy_decoded_json[T](value: T) -> T:
     """Copy a JSON tree's containers, reusing its immutable keys and scalars."""
-    if isinstance(value, dict):
-        return cast("T", {key: _copy_decoded_json(item) for key, item in value.items()})
-    if isinstance(value, list):
-        return cast("T", [_copy_decoded_json(item) for item in value])
-    return value
+    if not isinstance(value, (dict, list)):
+        return value
+
+    stack: list[dict[str, object] | list[object]] = []
+
+    def copy_container(item: dict[str, object] | list[object]) -> dict[str, object] | list[object]:
+        copied = item.copy()
+        stack.append(copied)
+        return copied
+
+    root = copy_container(value)
+    while stack:
+        container = stack.pop()
+        if isinstance(container, dict):
+            for key, item in container.items():
+                if isinstance(item, (dict, list)):
+                    container[key] = copy_container(item)
+        else:
+            for index, item in enumerate(container):
+                if isinstance(item, (dict, list)):
+                    container[index] = copy_container(item)
+    return cast("T", root)
 
 
 def _column(field_name: str, json_fields: frozenset[str]) -> str:

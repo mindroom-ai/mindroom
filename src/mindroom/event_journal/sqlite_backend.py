@@ -149,7 +149,7 @@ class SqliteBackend:
         backend._writer = backend._connect_writer()
         backend._writes = WriteQueue(
             apply=backend._apply,
-            offload=backend._offload,
+            offload=ThreadOffload.serial(thread_name_prefix="mindroom-event-journal-writer"),
             task_name=f"event_journal_sqlite_writer_{database_path.name}",
             publish=publish,
         )
@@ -168,9 +168,8 @@ class SqliteBackend:
         return self._writer_connection()
 
     def _writer_connection(self) -> sqlite3.Connection:
-        # The writer runs on whichever owned-pool thread is free, so the
-        # connection has to outlive its creating thread. Only ever one write is
-        # in flight, because a single task drains the queue.
+        # The writer connection opens before the worker starts, so the write
+        # queue uses it serially from a different thread.
         connection = sqlite3.connect(
             self.database_path,
             isolation_level=None,
@@ -306,13 +305,14 @@ class SqliteBackend:
                 self._offload.drain(),
                 self._recovery_offload.drain(),
             )
-            await self._offload.run(self._writer.close)
+            await self._writes.offload.run(self._writer.close)
             with self._reader_lock:
                 readers = tuple(self._open_readers)
                 self._open_readers.clear()
             for reader in readers:
                 await self._offload.run(reader.close)
         finally:
+            self._writes.offload.shutdown()
             self._offload.shutdown()
             self._recovery_offload.shutdown()
             hold, self._hold = self._hold, None
