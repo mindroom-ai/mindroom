@@ -7839,18 +7839,27 @@ depends_on = [
     "mindroom.matrix.media",
 ]
 
+[[interfaces]]
+from = ["mindroom.matrix.authenticated_user"]
+expose = ["AUTHENTICATED_USER_SCOPE_KEY", "AuthenticatedMatrixUser"]
+
+[[modules]]
+path = "mindroom.matrix.authenticated_user"
+depends_on = []
+visibility = ["mindroom.api.client_sessions", "mindroom.matrix.http_asgi", "mindroom.matrix.http_receiver"]
+
 [[modules]]
 path = "mindroom.matrix.http_asgi"
 depends_on = [
-    "mindroom.api.client_sessions",
+    "mindroom.matrix.authenticated_user",
     "mindroom.matrix.http_protocol",
 ]
 
 [[modules]]
 path = "mindroom.matrix.http_receiver"
 depends_on = [
-    "mindroom.api.client_sessions",
     "mindroom.logging_config",
+    "mindroom.matrix.authenticated_user",
     "mindroom.matrix.device_identity",
     "mindroom.matrix.http_asgi",
     "mindroom.matrix.http_media",
@@ -14330,6 +14339,7 @@ path = "mindroom.api.client_sessions"
 depends_on = [
     "mindroom.api.app_state",
     "mindroom.api.config_lifecycle",
+    "mindroom.matrix.authenticated_user",
     "mindroom.matrix_openid",
     "mindroom.origins",
     "mindroom.runtime_env_policy",

@@ -13,9 +13,9 @@ import pytest
 
 from mindroom.api.app_state import app_state
 from mindroom.api.client_api import create_client_api_app
-from mindroom.api.client_sessions import AUTHENTICATED_USER_SCOPE_KEY, AuthenticatedMatrixUser
 from mindroom.config.models import ModelConfig
 from mindroom.matrix import http_receiver
+from mindroom.matrix.authenticated_user import AUTHENTICATED_USER_SCOPE_KEY, AuthenticatedMatrixUser
 from mindroom.matrix.http_protocol import (
     MAX_ENVELOPE_JSON_BYTES,
     MAX_INLINE_BODY_BYTES,

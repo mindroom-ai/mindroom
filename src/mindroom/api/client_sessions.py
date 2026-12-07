@@ -6,13 +6,14 @@ import asyncio
 import secrets
 import time
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING
 
 from fastapi import APIRouter, FastAPI, HTTPException, Request, WebSocket
 from pydantic import BaseModel, ConfigDict
 
 from mindroom.api import config_lifecycle
 from mindroom.api.app_state import ensure_app_state
+from mindroom.matrix.authenticated_user import AUTHENTICATED_USER_SCOPE_KEY, AuthenticatedMatrixUser
 from mindroom.matrix_openid import MatrixOpenIDError, MatrixOpenIDToken, verify_bound_matrix_openid
 from mindroom.origins import allowed_client_origins
 from mindroom.runtime_env_policy import COMPUTER_ALLOWED_ORIGINS_ENV
@@ -49,19 +50,7 @@ _BEARER_PREFIX = "bearer "
 SESSION_PROTOCOL = "mindroom-session"
 _SESSION_TOKEN_PREFIX = f"{SESSION_PROTOCOL}."
 
-AUTHENTICATED_USER_SCOPE_KEY = "mindroom.authenticated_user"
-
 router = APIRouter(prefix="/api/client-sessions")
-
-
-@dataclass(frozen=True, slots=True)
-class AuthenticatedMatrixUser:
-    """Internal identity supplied by authenticated Matrix Olm ingress, never by HTTP headers."""
-
-    user_id: str
-    device_id: str
-    curve25519_key: str
-    transport: Literal["matrix_olm"] = "matrix_olm"
 
 
 @dataclass(frozen=True)

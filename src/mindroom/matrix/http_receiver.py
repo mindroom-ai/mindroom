@@ -13,8 +13,8 @@ from typing import TYPE_CHECKING
 
 import nio
 
-from mindroom.api.client_sessions import AuthenticatedMatrixUser
 from mindroom.logging_config import get_logger
+from mindroom.matrix.authenticated_user import AuthenticatedMatrixUser
 from mindroom.matrix.device_identity import PinnedMatrixDevice
 from mindroom.matrix.http_asgi import invoke_client_api_asgi
 from mindroom.matrix.http_media import download_encrypted_http_body, upload_encrypted_http_body

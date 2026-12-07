@@ -7,7 +7,7 @@ from __future__ import annotations
 import asyncio
 from typing import TYPE_CHECKING
 
-from mindroom.api.client_sessions import AUTHENTICATED_USER_SCOPE_KEY
+from mindroom.matrix.authenticated_user import AUTHENTICATED_USER_SCOPE_KEY
 from mindroom.matrix.http_protocol import (
     NULL_BODY_STATUSES,
     HttpProtocolError,
@@ -21,7 +21,7 @@ if TYPE_CHECKING:
 
     from starlette.types import ASGIApp, Message, Scope
 
-    from mindroom.api.client_sessions import AuthenticatedMatrixUser
+    from mindroom.matrix.authenticated_user import AuthenticatedMatrixUser
     from mindroom.matrix.http_protocol import HttpMatrixRequest
 
 __all__ = ["invoke_client_api_asgi"]

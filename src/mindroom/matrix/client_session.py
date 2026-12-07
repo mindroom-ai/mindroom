@@ -157,13 +157,14 @@ class MindRoomAsyncClient(nio.AsyncClient):
     cross_signed_device_id: str | None = None
     on_matrix_http_event: Callable[[nio.AuthenticatedToDeviceEvent], asyncio.Task[None] | None] | None = None
 
-    def _iter_to_device(self, response: nio.SyncResponse | nio.SlidingSyncResponse) -> Iterator[_SyncItem]:
+    def _iter_to_device(self, response: nio.Response) -> Iterator[_SyncItem]:
         # In pinned nio, durable sync consumes this iterator inside its synchronous
         # crypto transaction. Never yield a clear RPC to the record freezer (even
         # for malformed or unauthenticated RPCs); raw sync retains only the Olm
         # ciphertext for encrypted events. Dispatch best-effort after the commit.
         durable = self._durable_session
-        for item in super()._iter_to_device(response):
+        # Nio calls this hook only with its sync response variants.
+        for item in super()._iter_to_device(response):  # ty: ignore[invalid-argument-type]
             event = item.event
             if (
                 durable is None

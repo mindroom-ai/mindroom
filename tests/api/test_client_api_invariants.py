@@ -16,11 +16,12 @@ from mindroom.api import main
 from mindroom.api.app_state import app_state
 from mindroom.api.auth import verify_user
 from mindroom.api.client_api import create_client_api_app
-from mindroom.api.client_sessions import AUTHENTICATED_USER_SCOPE_KEY, AuthenticatedMatrixUser, router
+from mindroom.api.client_sessions import router
 from mindroom.api.composer import ComposerLimiter
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
+from mindroom.matrix.authenticated_user import AUTHENTICATED_USER_SCOPE_KEY, AuthenticatedMatrixUser
 from tests.api.test_plugin_room_agents import ALICE, CAROL, ROOM, _paths, _Room
 
 if TYPE_CHECKING:
