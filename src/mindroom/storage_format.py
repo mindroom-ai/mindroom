@@ -390,34 +390,25 @@ def _stamp(volume: VolumeFormatStatus, *, initial: bool) -> VolumeFormatStatus:
     )
 
 
-def check_storage_format(
-    runtime_paths: RuntimePaths,
-    *,
-    initialize_fresh: bool = False,
-    initialize_session_storage: bool = True,
-) -> tuple[VolumeFormatStatus, ...]:
-    """Refuse incompatible volumes before optionally initializing fresh ones.
-
-    Startup defers dedicated session storage initialization until the private-storage migration checks its mount.
-    """
+def check_storage_format(runtime_paths: RuntimePaths) -> tuple[VolumeFormatStatus, ...]:
+    """Inspect all volumes and refuse incompatible storage without writing anything."""
     statuses = inspect_storage_format(runtime_paths)
     _check(statuses)
-    if not initialize_fresh:
-        return statuses
-    return tuple(
-        _stamp(v, initial=True) if v.status == "fresh" and (v.label == "storage" or initialize_session_storage) else v
-        for v in statuses
-    )
+    return statuses
 
 
 def finalize_storage_format(
     runtime_paths: RuntimePaths,
     *,
     blockers: Sequence[str] = (),
+    initial_statuses: Sequence[VolumeFormatStatus] = (),
 ) -> tuple[VolumeFormatStatus, ...]:
-    """Stamp converged volumes after both startup migration passes have completed."""
+    """Stamp converged volumes once startup migrations and journal imports have finished."""
     statuses = inspect_storage_format(runtime_paths)
-    _check(statuses)
+    fresh_roots = {v.root for v in (initial_statuses or statuses) if v.status == "fresh"}
+    # Startup itself can create state on a fresh volume. At a raised floor that state is not legacy v0.
+    # This exception is only for unstamped state, never an incompatible or unreadable stamp.
+    _check(tuple(v for v in statuses if not (v.root in fresh_roots and v.format_version == 0)))
     if all(v.status == "current" for v in statuses):
         return statuses
     if blockers:
@@ -428,4 +419,4 @@ def finalize_storage_format(
             target_version=CURRENT_STORAGE_FORMAT_VERSION,
         )
         return statuses
-    return tuple(_stamp(v, initial=False) if v.status != "current" else v for v in statuses)
+    return tuple(_stamp(v, initial=v.root in fresh_roots) if v.status != "current" else v for v in statuses)

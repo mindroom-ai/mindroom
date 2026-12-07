@@ -173,6 +173,7 @@ if TYPE_CHECKING:
     from mindroom.event_journal.store import EventJournalStore
     from mindroom.event_journal.views import ApprovalDeliveryView
     from mindroom.matrix.users import AgentMatrixUser
+    from mindroom.storage_format import VolumeFormatStatus
 
     from .config.main import Config
     from .constants import RuntimePaths
@@ -2214,7 +2215,7 @@ async def main(
     each other's replies over, so the second refuses to start.
     """
     # The lock creates tracking/runtime.lock, so refuse incompatible storage before even taking it.
-    await run_blocking_until_complete(check_storage_format, runtime_paths)
+    initial_statuses = await run_blocking_until_complete(check_storage_format, runtime_paths)
     runtime_lock = try_exclusive_file_lock(tracking_dir(runtime_paths) / "runtime.lock")
     if runtime_lock is None:
         msg = f"Another MindRoom is already running with the storage at {runtime_paths.storage_root}"
@@ -2223,6 +2224,7 @@ async def main(
         await _run_runtime(
             log_level,
             runtime_paths,
+            initial_statuses=initial_statuses,
             api=api,
             api_port=api_port,
             api_host=api_host,
@@ -2236,6 +2238,7 @@ async def _run_runtime(  # noqa: C901, PLR0915
     log_level: str,
     runtime_paths: RuntimePaths,
     *,
+    initial_statuses: tuple[VolumeFormatStatus, ...],
     api: bool,
     api_port: int,
     api_host: str,
@@ -2309,7 +2312,9 @@ async def _run_runtime(  # noqa: C901, PLR0915
             # Hold the journal and finish its legacy imports before serving API requests or starting bots.
             blockers = [*pre_blockers, *post_blockers]
             await orchestrator._bind_event_journal(blockers=blockers)
-            await run_blocking_until_complete(partial(finalize_storage_format, runtime_paths, blockers=blockers))
+            await run_blocking_until_complete(
+                partial(finalize_storage_format, runtime_paths, blockers=blockers, initial_statuses=initial_statuses),
+            )
         # Before the config watcher starts, so it covers every included file while startup waits.
         orchestrator.config_reload.record_load_sources(startup_config.source_files, loaded=True)
         config_reload = orchestrator.config_reload

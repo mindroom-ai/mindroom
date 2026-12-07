@@ -96,7 +96,7 @@ async def _migrate_team_memory(runtime_paths: RuntimePaths, config: Config, pend
     if size is None:
         pending.append("legacy_team_memory: configured embedder unavailable")
         return
-    await run_blocking_until_complete(_merge_mem0_copies, runtime_paths, config, copies, size, pending)
+    await run_blocking_until_complete(_merge_mem0_copies, runtime_paths, config, copies, size)
     if not pending:
         await run_blocking_until_complete(_write_receipt, receipt)
 
@@ -167,7 +167,6 @@ def _merge_file_copies(runtime_paths: RuntimePaths, pending: list[str]) -> None:
             except OSError as error:
                 # The runtime no longer reads member copies. Until the receipt is written, each start merges one left
                 # behind again, so an entry deleted from the team's file meanwhile would come back.
-                _record_filesystem_failure(pending, copy, error)
                 logger.warning(
                     "Left a merged team memory copy MindRoom could not remove",
                     path=str(copy),
@@ -364,7 +363,6 @@ def _merge_mem0_copies(
     config: Config,
     copies: list[_MemberCopy],
     size: int,
-    pending: list[str],
 ) -> None:
     """Merge Mem0 records of the trusted size and remove the superseded member copies."""
     copies = [_sized(copy, size) for copy in copies]
@@ -400,14 +398,12 @@ def _merge_mem0_copies(
                 for batch in batched(removed, copy.client.get_max_batch_size(), strict=False):
                     copy.collection.delete(ids=list(batch))
             except Exception as error:
-                # The runtime reads only an agent's own records from its store, so a copy left there is never read.
+                # The runtime no longer reads these copies. Do not retry a published merge after a user may edit it.
                 logger.warning(
                     "Left Mem0 team copies a member store refused to delete",
                     path=str(copy.store),
                     error=str(error),
                 )
-                if _retryable_chroma_error(error):
-                    pending.append(f"legacy_team_memory: Chroma could not delete copies at {copy.store}")
                 all_removed = False
         if not all_removed:
             break

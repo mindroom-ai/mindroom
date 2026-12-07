@@ -83,7 +83,7 @@ def test_bridge_config_and_two_hop_floor(tmp_path: Path, monkeypatch: pytest.Mon
     paths = _paths(tmp_path / "data")
     _write(paths.storage_root / "matrix_state.yaml")
     with pytest.raises(PermanentStartupError) as caught:
-        check_storage_format(paths, initialize_fresh=True)
+        finalize_storage_format(paths)
     message = str(caught.value)
     for text in (str(paths.storage_root), "unstamped pre-v1 (v0)", "requires at least v2", UPGRADE_GUIDE_URL):
         assert text in message
@@ -91,7 +91,7 @@ def test_bridge_config_and_two_hop_floor(tmp_path: Path, monkeypatch: pytest.Mon
     assert [message.index(step) for step in steps] == sorted(message.index(step) for step in steps)
     assert not (paths.storage_root / _STAMP).exists()
     paths = _paths(tmp_path / "new")
-    assert check_storage_format(paths, initialize_fresh=True)[0].format_version == 2
+    assert finalize_storage_format(paths)[0].format_version == 2
 
 
 @pytest.mark.parametrize("hops", [{}, {0: 1}, {0: 1, 1: 0}, {0: 0}, {0: 3, 1: 2}])
@@ -198,7 +198,7 @@ def test_unreadable_indicator_is_corrupt_only_without_known_state(tmp_path: Path
     retired.chmod(0)
     try:
         with pytest.raises(StorageFormatError, match="Permission denied"):
-            check_storage_format(paths, initialize_fresh=True)
+            finalize_storage_format(paths)
         assert not (paths.storage_root / _STAMP).exists()
         _write(paths.storage_root / "matrix_state.yaml")
         assert inspect_storage_format(paths)[0].status == "older_supported"
@@ -222,8 +222,8 @@ def test_session_volume_has_its_own_indicators(tmp_path: Path, indicator: str) -
     session = tmp_path / "sessions"
     paths = _paths(tmp_path / "data", session)
     _write(session / indicator)
-    primary, dedicated = check_storage_format(paths, initialize_fresh=True)
-    assert (primary.label, primary.status) == ("storage", "current")
+    primary, dedicated = check_storage_format(paths)
+    assert (primary.label, primary.status) == ("storage", "fresh")
     assert (dedicated.label, dedicated.status, dedicated.format_version) == ("session_storage", "older_supported", 0)
     assert not (session / _STAMP).exists()
     assert finalize_storage_format(paths)[1].status == "current"
@@ -237,7 +237,7 @@ def test_real_and_symlinked_mount_roots_are_deduplicated(tmp_path: Path) -> None
     mount = tmp_path / "mount"
     mount.symlink_to(root, target_is_directory=True)
     for path in (root, mount):
-        [volume] = check_storage_format(_paths(mount, path), initialize_fresh=True)
+        [volume] = finalize_storage_format(_paths(mount, path))
         assert volume.root == root
         assert volume.status == "current"
         assert volume.stamp_path == root / _STAMP
@@ -257,7 +257,7 @@ def test_configured_invalid_root_is_not_a_fresh_volume(tmp_path: Path, is_sessio
     assert volume.status == "corrupt"
     assert volume.label == ("session_storage" if is_session else "storage")
     with pytest.raises(StorageFormatError, match="failed storage format validation"):
-        check_storage_format(paths, initialize_fresh=True)
+        finalize_storage_format(paths)
     assert not (tmp_path / "data").exists()
     assert not (tmp_path / "missing").exists()
 
@@ -316,7 +316,7 @@ def test_malformed_stamp_is_not_replaced(tmp_path: Path, data: bytes) -> None:
     assert volume.status == "corrupt"
     assert volume.format_version is None
     with pytest.raises(StorageFormatError, match="Do not delete or manually forge"):
-        check_storage_format(paths, initialize_fresh=True)
+        finalize_storage_format(paths)
     assert stamp.read_bytes() == data
 
 
@@ -328,7 +328,7 @@ def test_split_volumes_report_all_failures_before_any_write(tmp_path: Path, monk
     assert inspect_storage_format(paths)[1].status == "too_new"
     assert inspect_storage_format(paths)[1].mindroom_version is None
     with pytest.raises(StorageFormatError, match="release supporting storage format v2"):
-        check_storage_format(paths, initialize_fresh=True)
+        finalize_storage_format(paths)
     assert not root.exists()
     _set_floor(monkeypatch)
     _write(root / "matrix_state.yaml")
@@ -361,24 +361,26 @@ def test_stamp_lifecycle_waits_for_blockers_and_never_rewrites_current(tmp_path:
     paths = _paths(tmp_path / "data", tmp_path / "sessions")
     root = paths.storage_root
     _write(root / "matrix_state.yaml")
+    initial = check_storage_format(paths)
+    existing, fresh = initial
+    assert (existing.status, fresh.status) == ("older_supported", "fresh")
+    assert not any(v.stamp_path.exists() for v in initial)
+    # Startup writes state on the once-fresh session volume before the final gate.
+    _write(fresh.root / "tracking" / "conversion.json")
     with capture_logs() as logs:
-        existing, fresh = check_storage_format(paths, initialize_fresh=True)
-        assert existing.status == "older_supported"
-        assert not existing.stamp_path.exists()
-        assert fresh.status == "current"
+        finalize_storage_format(paths, blockers=("pending test migration",), initial_statuses=initial)
+        assert not any(v.stamp_path.exists() for v in initial)
+        assert logs[-1]["event"] == "storage_format_stamp_withheld"
+        assert logs[-1]["volumes"] == [str(root), str(fresh.root)]
+        converted, initialized = finalize_storage_format(paths, initial_statuses=initial)
+        assert (converted.status, initialized.status) == ("current", "current")
+        assert logs[-2]["previous_version"] == 0
         assert logs[-1]["initial"] is True
         stat_before = fresh.stamp_path.stat()
-        assert finalize_storage_format(paths, blockers=("pending test migration",)) == (existing, fresh)
-        assert logs[-1]["event"] == "storage_format_stamp_withheld"
-        assert logs[-1]["volumes"] == [str(root)]
-        converted, unchanged = finalize_storage_format(paths)
-        assert converted.status == "current"
-        assert unchanged == fresh
-        assert logs[-1]["previous_version"] == 0
-        assert finalize_storage_format(paths, blockers=("not relevant",)) == (converted, fresh)
+        assert finalize_storage_format(paths, blockers=("not relevant",)) == (converted, initialized)
         assert [entry["event"] for entry in logs] == [
-            "storage_format_stamped",
             "storage_format_stamp_withheld",
+            "storage_format_stamped",
             "storage_format_stamped",
         ]
     raw = converted.stamp_path.read_bytes()
@@ -399,7 +401,7 @@ def test_stamp_write_failure_is_actionable(tmp_path: Path, monkeypatch: pytest.M
         StorageFormatError,
         match=r"Could not write storage format stamp at .*storage_format.json: disk full",
     ):
-        check_storage_format(paths, initialize_fresh=True)
+        finalize_storage_format(paths)
     assert not (paths.storage_root / _STAMP).exists()
 
 
@@ -511,25 +513,51 @@ def test_doctor_reports_format_and_does_not_touch_incompatible_storage(
 
 
 @pytest.mark.asyncio
-async def test_fresh_split_startup_stamps_session_after_the_private_mount_check(
+async def test_fresh_split_startup_does_not_stamp_before_finalization(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Validate both roots first; do not create the dedicated root until private migration returns."""
+    """Neither startup preflight nor private volume validation can create storage stamps."""
     paths = _paths(tmp_path / "data", tmp_path / "sessions")
-    primary_stamp = paths.storage_root / _STAMP
-    session_stamp = tmp_path / "sessions" / _STAMP
+    initial = check_storage_format(paths)
     migrate = storage_preparation.migrate_private_storage
 
     async def check_mount_before_migrating(runtime_paths: RuntimePaths) -> None:
-        assert primary_stamp.is_file()
-        assert not session_stamp.parent.parent.exists()
+        assert not any(v.root.exists() for v in initial)
         await migrate(runtime_paths)
-        assert not session_stamp.parent.parent.exists()
+        assert not initial[1].root.exists()
 
     monkeypatch.setattr(storage_preparation, "migrate_private_storage", check_mount_before_migrating)
-    await prepare_runtime_storage(paths, before_conversion=lambda: session_stamp.read_text())
-    assert [v.status for v in inspect_storage_format(paths)] == ["current", "current"]
+    assert not await prepare_runtime_storage(paths)
+    assert not any(v.stamp_path.exists() for v in initial)
+    assert [v.status for v in finalize_storage_format(paths, initial_statuses=initial)] == ["current", "current"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+async def test_fresh_storage_is_not_stamped_when_separate_replay_migration_fails(tmp_path: Path) -> None:
+    """A fresh primary volume can still depend on external legacy state that startup cannot migrate."""
+    control = tmp_path / "control"
+    paths = resolve_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        storage_path=tmp_path / "data",
+        process_env={"MINDROOM_CONTROL_STATE_PATH": str(control)},
+    )
+    payload = b'{"nonces": {}, "events": {}}\n'
+    replay = _write(control / "external_triggers" / "replay.json", payload)
+    initial = check_storage_format(paths)
+    assert initial[0].status == "fresh"
+    replay.parent.chmod(0o500)
+    try:
+        blockers = await prepare_runtime_storage(paths)
+    finally:
+        replay.parent.chmod(0o700)
+    assert blockers == ("external_trigger_replay: delivery replay store is unavailable",)
+    with capture_logs() as logs:
+        finalize_storage_format(paths, blockers=blockers, initial_statuses=initial)
+    assert [entry["event"] for entry in logs] == ["storage_format_stamp_withheld"]
+    assert replay.read_bytes() == payload
+    assert not initial[0].stamp_path.exists()
 
 
 @pytest.mark.asyncio
@@ -561,5 +589,6 @@ async def test_config_owned_avatars_and_doctor_locks_do_not_trip_the_raised_floo
     if legacy_access:
         assert (root / "tracking" / "personal_agents.lock").is_file()
     paths = resolve_runtime_paths(config_path=config, storage_path=root, process_env={})
-    await prepare_runtime_storage(paths)
-    assert inspect_storage_format(paths)[0].status == "current"
+    initial = check_storage_format(paths)
+    blockers = await prepare_runtime_storage(paths)
+    assert finalize_storage_format(paths, blockers=blockers, initial_statuses=initial)[0].status == "current"

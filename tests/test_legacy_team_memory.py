@@ -560,24 +560,29 @@ async def test_a_storage_error_writing_a_team_store_stops_the_start_and_the_next
 
 
 @pytest.mark.asyncio
-async def test_a_copy_a_member_store_refuses_to_delete_withholds_the_receipt(storage: Path) -> None:
-    """A read-only Chroma store keeps its copies and the whole migration is retried."""
+async def test_a_copy_a_member_store_refuses_to_delete_is_not_remerged(storage: Path) -> None:
+    """Failure to delete old Chroma rows cannot resurrect a fact removed from the team store."""
+    config = _config(storage, "mem0")
+    paths = runtime_paths_for(config)
     with patch.object(Collection, "delete", _delete_refused_in("general")):
-        await _migrate(storage)
+        blockers = await prepare_configured_storage(paths, config)
 
+    assert not blockers
+    assert _receipt(storage).exists()
+    assert finalize_storage_format(paths, blockers=blockers)[0].status == "current"
     assert _team_records(storage) == _expected_team_records()
-    assert set(_stored(storage / "agents" / "general" / "chroma")) == {
-        row["id"] for row in _RECORDED["general"][_COLLECTION]
-    }
-    assert not _receipt(storage).exists()
-    await _migrate(storage)
-    _assert_merged(storage)
+    member = _stored(storage / "agents" / "general" / "chroma")
+    stale_id = min(member.keys() & _team_records(storage).keys())
+    _client(storage / "team_memory" / "chroma").get_collection(_COLLECTION).delete(ids=[stale_id])
+    assert not await prepare_configured_storage(paths, config)
+    assert stale_id not in _team_records(storage)
+    assert stale_id in _stored(storage / "agents" / "general" / "chroma")
 
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
-async def test_a_file_copy_that_cannot_be_removed_withholds_receipt_and_stamp(storage: Path) -> None:
-    """A merged copy whose directory refuses removal must be retried before stamping."""
+async def test_a_file_copy_that_cannot_be_removed_is_not_remerged(storage: Path) -> None:
+    """A stale file copy cannot resurrect an entry removed from the authoritative team file."""
     config = _config(storage, "mem0")
     paths = runtime_paths_for(config)
     copy = storage / "agents" / "general" / "memory_files" / _TEAM
@@ -587,14 +592,17 @@ async def test_a_file_copy_that_cannot_be_removed_withholds_receipt_and_stamp(st
     finally:
         copy.chmod(0o700)
 
-    assert (storage / "team_memory" / _TEAM / "MEMORY.md").read_text().count("[id=") == 3
-    assert (copy / "MEMORY.md").exists()
-    assert not _receipt(storage).exists()
-    assert any("legacy_team_memory: filesystem error" in blocker for blocker in blockers)
-    assert finalize_storage_format(paths, blockers=blockers)[0].status == "older_supported"
+    assert not blockers
+    assert _receipt(storage).exists()
+    assert finalize_storage_format(paths, blockers=blockers)[0].status == "current"
+    target = storage / "team_memory" / _TEAM / "MEMORY.md"
+    source = copy / "MEMORY.md"
+    assert target.read_text().count("[id=") == 3
+    assert source.exists()
+    target.unlink()
     assert not await prepare_configured_storage(paths, config)
-    _assert_merged(storage)
-    assert finalize_storage_format(paths)[0].status == "current"
+    assert not target.exists()
+    assert source.exists()
 
 
 @pytest.mark.asyncio

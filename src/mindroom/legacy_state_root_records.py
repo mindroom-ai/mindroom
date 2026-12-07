@@ -58,7 +58,7 @@ def _migrate(runtime_paths: RuntimePaths) -> list[str]:
         try:
             (storage_root / relative).unlink(missing_ok=True)
         except OSError as error:
-            pending.append(f"state_root_records: could not unlink {relative}")
+            # Readers only use the tracking copy now. Retrying cleanup could revive a deleted record.
             logger.warning("Left a moved record in a worker-mounted state root", path=str(relative), error=str(error))
     if not pending:
         write_json_file_durable(receipt, {"version": 1}, strict_atomic_replace=True)

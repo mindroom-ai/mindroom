@@ -17,7 +17,6 @@ from contextlib import asynccontextmanager, contextmanager, nullcontext, suppres
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
-from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Self, cast
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
@@ -213,6 +212,7 @@ async def test_redacted_event_ids_read_only_synced_running_bots(tmp_path: Path) 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
     from contextlib import AbstractContextManager
+    from pathlib import Path
 
     from mindroom.event_journal.store import EventJournalStore
     from mindroom.orchestration.script_runtime import ScriptRuntimeLifecycle
@@ -2388,12 +2388,11 @@ class TestAgentBot(AgentBotTestBase):
         assert runtime_storage.resolve().is_dir()
 
     @pytest.mark.asyncio
-    async def test_orchestrator_main_offloads_initial_storage_setup(
+    async def test_orchestrator_main_offloads_storage_stamp(
         self,
         tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """Initial storage creation must not block the event loop."""
+        """Final storage stamping must not block the event loop."""
         runtime_paths = self._runtime_paths(tmp_path)
         storage_path = runtime_paths.storage_root
         event_loop_thread_id = threading.get_ident()
@@ -2403,22 +2402,20 @@ class TestAgentBot(AgentBotTestBase):
         mock_orchestrator.start = AsyncMock(side_effect=RuntimeError("stop after setup"))
         mock_orchestrator.stop = AsyncMock()
         stall_detector = MagicMock()
-        original_mkdir = Path.mkdir
 
-        def _record_storage_mkdir(path: Path, *args: object, **kwargs: object) -> None:
-            if path == storage_path:
-                setup_thread_ids.append(threading.get_ident())
-                events.append("storage")
-            original_mkdir(path, *args, **kwargs)
+        def _record_stamp(*_args: object, **_kwargs: object) -> tuple[()]:
+            setup_thread_ids.append(threading.get_ident())
+            events.append("stamp")
+            return ()
 
         def _construct_orchestrator(*_args: object, **_kwargs: object) -> MagicMock:
             assert storage_path.is_dir()
             events.append("orchestrator")
             return mock_orchestrator
 
-        monkeypatch.setattr(Path, "mkdir", _record_storage_mkdir)
         with (
             patch("mindroom.orchestrator.setup_logging"),
+            patch("mindroom.orchestrator.finalize_storage_format", side_effect=_record_stamp),
             patch("mindroom.orchestrator.reset_primary_worker_manager"),
             patch(
                 "mindroom.orchestrator.start_event_loop_stall_detector",
@@ -2431,7 +2428,7 @@ class TestAgentBot(AgentBotTestBase):
             await main(log_level="INFO", runtime_paths=runtime_paths, api=False)
 
         start_detector.assert_called_once_with(runtime_paths)
-        assert events == ["storage", "orchestrator"]
+        assert events == ["orchestrator", "stamp"]
         assert len(setup_thread_ids) == 1
         assert setup_thread_ids[0] != event_loop_thread_id
         stall_detector.stop.assert_called_once_with()

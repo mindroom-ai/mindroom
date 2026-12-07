@@ -135,7 +135,7 @@ async def test_startup_moves_records_before_serving(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("operation", ["list", "read", "unlink"])
+@pytest.mark.parametrize("operation", ["list", "read"])
 async def test_retryable_state_root_record_error_withholds_receipt_and_stamp(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -151,7 +151,6 @@ async def test_retryable_state_root_record_error_withholds_receipt_and_stamp(
     receipt = root / "tracking" / "state_root_records_moved.json"
     denied = PermissionError(13, "denied")
     listdir = type(record).iterdir
-    unlink = type(record).unlink
     read = legacy_state_root_records.read_regular_file_within_root
 
     blocked_dir = record.parent / "personal_rooms"
@@ -166,20 +165,13 @@ async def test_retryable_state_root_record_error_withholds_receipt_and_stamp(
             raise denied
         return read(directory, name, max_bytes=max_bytes)
 
-    def fail_unlink(path: Path, *, missing_ok: bool = False) -> None:
-        if path == record:
-            raise denied
-        unlink(path, missing_ok=missing_ok)
-
     with monkeypatch.context() as fault:
         if operation == "list":
             # The helper is a real directory; make the migration's scan of its personal rooms fail.
             blocked_dir.mkdir()
             fault.setattr(type(record), "iterdir", fail_list)
-        elif operation == "read":
-            fault.setattr(legacy_state_root_records, "read_regular_file_within_root", fail_read)
         else:
-            fault.setattr(type(record), "unlink", fail_unlink)
+            fault.setattr(legacy_state_root_records, "read_regular_file_within_root", fail_read)
         blockers = await storage_preparation.prepare_runtime_storage(paths)
         assert any(blocker.startswith("state_root_records:") for blocker in blockers)
         assert not receipt.exists()
@@ -188,3 +180,38 @@ async def test_retryable_state_root_record_error_withholds_receipt_and_stamp(
     assert not blockers
     assert receipt.exists()
     assert finalize_storage_format(paths)[0].status == "current"
+
+
+@pytest.mark.asyncio
+async def test_published_state_root_record_is_not_reimported_after_cleanup_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stale source must not resurrect a record deleted from tracking after migration."""
+    paths = _runtime(tmp_path)
+    root = paths.storage_root
+    relative = personal_room_record_path(paths, "helper", _ALICE).relative_to(root / "tracking")
+    source = root / relative
+    target = root / "tracking" / relative
+    record = PersonalRoomRecord(user_id=_ALICE, alias="#personal:example.org", source_room_id="!lobby:example.org")
+    _write(source, record.model_dump_json())
+    unlink = type(source).unlink
+
+    def fail_unlink(path: Path, *, missing_ok: bool = False) -> None:
+        if path == source:
+            msg = "cannot remove old record"
+            raise PermissionError(msg)
+        unlink(path, missing_ok=missing_ok)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(type(source), "unlink", fail_unlink)
+        blockers = await storage_preparation.prepare_runtime_storage(paths)
+    assert not blockers
+    assert (root / "tracking" / "state_root_records_moved.json").exists()
+    assert finalize_storage_format(paths, blockers=blockers)[0].status == "current"
+    assert source.exists()
+    assert read_personal_room(target) == record
+    target.unlink()
+    assert not await storage_preparation.prepare_runtime_storage(paths)
+    assert not target.exists()
+    assert source.exists()
