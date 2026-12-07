@@ -52,6 +52,7 @@ from mindroom.reactive_triggers.models import (
 from mindroom.reactive_triggers.script_check import (
     check_script_check_access,
     is_owner_joined_in_state,
+    read_owner_joined,
 )
 from mindroom.reactive_triggers.store import ReactiveTriggerStore, ReactiveTriggerStoreError
 from mindroom.requester_identity import (
@@ -91,6 +92,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "DispatchResult",
+    "RoomOwnerAccess",
     "check_reactive_source_access",
     "check_reactive_target_access",
     "check_room_source_owner_authorization",
@@ -104,6 +106,9 @@ _MAX_DISPATCH_TEXT_CHARS = 8_000
 _MAX_DISPATCH_DATA_CHARS = 8_000
 _HealthNoticeKind = Literal["failed", "recovered"]
 _POLL_OUTPUT_RESTRICTIONS = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}))
+
+# For one authorization pass and one rule owner: a targeted join result or the full state needed by a source plugin.
+type RoomOwnerAccess = RoomStateSnapshot | bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -187,7 +192,7 @@ async def check_reactive_source_access(
     config: Config,
     runtime_paths: RuntimePaths,
     memberships: AgentReplyMembershipIndex,
-    known_room_states: Mapping[str, RoomStateSnapshot] | None = None,
+    known_room_states: Mapping[str, RoomOwnerAccess] | None = None,
     event_sources: EventSourceRegistry | None = None,
 ) -> DispatchResult | None:
     """Recheck source-side authorization and membership before triage and before every delivery."""
@@ -245,7 +250,7 @@ async def _check_script_check_source_access(
     config: Config,
     runtime_paths: RuntimePaths,
     memberships: AgentReplyMembershipIndex,
-    known_room_states: Mapping[str, RoomStateSnapshot] | None,
+    known_room_states: Mapping[str, RoomOwnerAccess] | None,
     require_placement: bool,
 ) -> DispatchResult | None:
     if failure := check_script_check_access(
@@ -256,19 +261,17 @@ async def _check_script_check_source_access(
         require_placement=require_placement,
     ):
         return DispatchResult(status="skipped", reason=failure.code)
-    room_state = await _resolve_source_room_state(
+    joined = await _resolve_source_owner_joined(
         source.room_id,
         source_bot=source_bot,
         known_room_states=known_room_states,
-    )
-    if room_state is None:
-        return DispatchResult(status="retry", reason="source_room_state_unreadable")
-    if not is_owner_joined_in_state(
-        room_state,
         owner_user_id=rule.owner_user_id,
         config=config,
         runtime_paths=runtime_paths,
-    ):
+    )
+    if joined is None:
+        return DispatchResult(status="retry", reason="source_room_state_unreadable")
+    if not joined:
         return DispatchResult(status="skipped", reason="source_room_not_joined")
     observed_room = _observed_room_for_bot(source_bot, source.room_id)
     try:
@@ -294,7 +297,7 @@ async def _check_external_source_access(
     source_bot: AgentBot | None,
     config: Config,
     runtime_paths: RuntimePaths,
-    known_room_states: Mapping[str, RoomStateSnapshot] | None,
+    known_room_states: Mapping[str, RoomOwnerAccess] | None,
     event_sources: EventSourceRegistry | None,
 ) -> DispatchResult | None:
     source = rule.source
@@ -303,13 +306,14 @@ async def _check_external_source_access(
         registered = event_sources.for_rule(rule) if event_sources is not None else None
         if registered is None:
             return DispatchResult(status="skipped", reason="source_removed")
+        target_state = known_room_states.get(rule.target.room_id) if known_room_states is not None else None
         ctx = EventSourceContext(
             owner_user_id=rule.owner_user_id,
             config=config,
             runtime_paths=runtime_paths,
             target_room_id=rule.target.room_id,
             target_agent=rule.target.agent,
-            target_room_state=(known_room_states.get(rule.target.room_id) if known_room_states is not None else None),
+            target_room_state=target_state if isinstance(target_state, RoomStateSnapshot) else None,
             client=source_bot.client if source_bot is not None else None,
         )
         denial = await registered.check_delivery_access(ctx, rule=rule, event=event)
@@ -326,20 +330,32 @@ async def _check_external_source_access(
     return DispatchResult(status="skipped", reason=reason) if reason is not None else None
 
 
-async def _resolve_source_room_state(
+async def _resolve_source_owner_joined(
     source_room_id: str,
     *,
     source_bot: AgentBot | None,
-    known_room_states: Mapping[str, RoomStateSnapshot] | None,
-) -> RoomStateSnapshot | None:
-    if known_room_states is not None and source_room_id in known_room_states:
-        return known_room_states[source_room_id]
+    known_room_states: Mapping[str, RoomOwnerAccess] | None,
+    owner_user_id: str,
+    config: Config,
+    runtime_paths: RuntimePaths,
+) -> bool | None:
+    known = known_room_states.get(source_room_id) if known_room_states is not None else None
+    if isinstance(known, bool):
+        return known
+    if known is not None:
+        return is_owner_joined_in_state(known, owner_user_id=owner_user_id, config=config, runtime_paths=runtime_paths)
     if source_bot is None or not source_bot.running or source_bot.client is None:
         return None
     rooms = getattr(source_bot.client, "rooms", None)
     if not isinstance(rooms, Mapping) or source_room_id not in rooms:
         return None
-    return await read_room_state(source_bot.client, source_room_id)
+    return await read_owner_joined(
+        source_bot.client,
+        source_room_id,
+        owner_user_id=owner_user_id,
+        config=config,
+        runtime_paths=runtime_paths,
+    )
 
 
 async def _check_room_source_access(
@@ -351,26 +367,23 @@ async def _check_room_source_access(
     config: Config,
     runtime_paths: RuntimePaths,
     memberships: AgentReplyMembershipIndex,
-    known_room_states: Mapping[str, RoomStateSnapshot] | None,
+    known_room_states: Mapping[str, RoomOwnerAccess] | None,
 ) -> DispatchResult | None:
     """Verify owner source-room membership (live) and room_message sender authorization."""
     if isinstance(source, ThreadTagSourceSpec) and event.actor is None:
         return DispatchResult(status="skipped", reason="missing_tag_actor")
     source_room_id = source.room_id
-    room_state = await _resolve_source_room_state(
+    joined = await _resolve_source_owner_joined(
         source_room_id,
         source_bot=source_bot,
         known_room_states=known_room_states,
-    )
-    if room_state is None:
-        return DispatchResult(status="retry", reason="source_room_state_unreadable")
-
-    if not is_owner_joined_in_state(
-        room_state,
         owner_user_id=rule.owner_user_id,
         config=config,
         runtime_paths=runtime_paths,
-    ):
+    )
+    if joined is None:
+        return DispatchResult(status="retry", reason="source_room_state_unreadable")
+    if not joined:
         return DispatchResult(status="skipped", reason="source_room_not_joined")
 
     owner_rejection = check_room_source_owner_authorization(
@@ -601,7 +614,7 @@ async def dispatch_reactive_trigger_health_notice(
     memberships: AgentReplyMembershipIndex,
 ) -> DispatchResult:
     """Post a passive health notice after rechecking owner access to the target and source."""
-    room_states: dict[str, RoomStateSnapshot] = {}
+    room_states: dict[str, RoomOwnerAccess] = {}
     rejection = await check_reactive_target_access(
         rule=rule,
         target_bot=target_bot,
@@ -691,7 +704,7 @@ async def check_reactive_target_access(
     config: Config,
     runtime_paths: RuntimePaths,
     memberships: AgentReplyMembershipIndex,
-    room_states: dict[str, RoomStateSnapshot] | None = None,
+    room_states: dict[str, RoomOwnerAccess] | None = None,
 ) -> DispatchResult | None:
     """Verify policy, target bot readiness, owner reply authorization, and live owner target-room membership."""
     if not config.triggers.is_reactive_active:
@@ -710,21 +723,33 @@ async def check_reactive_target_access(
     if not isinstance(rooms, Mapping) or rule.target.room_id not in rooms:
         return DispatchResult(status="retry", reason="target_bot_not_joined")
 
-    target_room_state = await read_room_state(target_bot.client, rule.target.room_id)
-    if target_room_state is None:
-        return DispatchResult(status="retry", reason="room_state_unreadable")
-    if room_states is not None:
-        room_states[rule.target.room_id] = target_room_state
-    return (
-        None
-        if is_owner_joined_in_state(
-            target_room_state,
+    target_access: RoomOwnerAccess | None
+    if isinstance(rule.source, ExternalEventSourceSpec) and rule.source.is_registered:
+        # Registered event sources may check the whole roster (e.g. whether the room is private).
+        target_access = await read_room_state(target_bot.client, rule.target.room_id)
+    else:
+        target_access = await read_owner_joined(
+            target_bot.client,
+            rule.target.room_id,
             owner_user_id=rule.owner_user_id,
             config=config,
             runtime_paths=runtime_paths,
         )
-        else DispatchResult(status="skipped", reason="owner_not_joined")
+    if target_access is None:
+        return DispatchResult(status="retry", reason="room_state_unreadable")
+    if room_states is not None:
+        room_states[rule.target.room_id] = target_access
+    joined = (
+        target_access
+        if isinstance(target_access, bool)
+        else is_owner_joined_in_state(
+            target_access,
+            owner_user_id=rule.owner_user_id,
+            config=config,
+            runtime_paths=runtime_paths,
+        )
     )
+    return None if joined else DispatchResult(status="skipped", reason="owner_not_joined")
 
 
 async def _check_dispatch_preconditions(
@@ -739,7 +764,7 @@ async def _check_dispatch_preconditions(
     event_sources: EventSourceRegistry | None = None,
 ) -> DispatchResult | None:
     """Return a skip/retry DispatchResult when preconditions are not met, or None to proceed."""
-    room_states: dict[str, RoomStateSnapshot] = {}
+    room_states: dict[str, RoomOwnerAccess] = {}
     rejection = await check_reactive_target_access(
         rule=rule,
         target_bot=target_bot,

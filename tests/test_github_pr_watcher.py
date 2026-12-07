@@ -75,6 +75,7 @@ from mindroom.turn_restrictions import (
     TurnRestrictions,
     github_allowed_repos_digest,
 )
+from tests.access_schema_support import joined_member_state_response, joined_members_response
 from tests.agent_tool_helpers import toolkit_offers
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.conftest import bind_runtime_paths, make_conversation_reader_mock, make_relation_lookup, thread_reply_client
@@ -140,7 +141,8 @@ def _config(
 
 
 def _room_client(*, resolved_thread: bool = False) -> SimpleNamespace:
-    rooms = {_ROOM: SimpleNamespace(room_id=_ROOM, users={_OWNER: SimpleNamespace(user_id=_OWNER)})}
+    joined_users = {_OWNER: SimpleNamespace(user_id=_OWNER)}
+    rooms = {_ROOM: SimpleNamespace(room_id=_ROOM, users=joined_users)}
     rkey = json.dumps([_THREAD, "resolved"], separators=(",", ":"))
     tag_state: dict[str, dict[str, Any] | None] = {
         "resolved": {"set_by": _OWNER, "set_at": "2026-11-25T10:00:00Z"} if resolved_thread else None,
@@ -150,12 +152,13 @@ def _room_client(*, resolved_thread: bool = False) -> SimpleNamespace:
         evs = [
             {
                 "type": "m.room.member",
-                "state_key": _OWNER,
-                "sender": _OWNER,
-                "event_id": "$m1",
+                "state_key": user_id,
+                "sender": user_id,
+                "event_id": f"$m{index}",
                 "origin_server_ts": 1000,
                 "content": {"membership": "join"},
-            },
+            }
+            for index, user_id in enumerate(joined_users, start=1)
         ]
         if (tag_c := tag_state["resolved"]) is not None:
             evs.append(
@@ -171,6 +174,8 @@ def _room_client(*, resolved_thread: bool = False) -> SimpleNamespace:
         return nio.RoomGetStateResponse(events=evs, room_id=room_id)
 
     async def get_ev(room_id: str, event_type: str, state_key: str = "") -> object:
+        if event_type == "m.room.member":
+            return joined_member_state_response(room_id, event_type, state_key, joined_users=joined_users)
         if event_type == THREAD_TAGS_EVENT_TYPE and state_key == rkey and (tag_c := tag_state["resolved"]) is not None:
             return nio.RoomGetStateEventResponse(tag_c, event_type, state_key, room_id)
         if event_type == "m.room.power_levels":
@@ -178,14 +183,13 @@ def _room_client(*, resolved_thread: bool = False) -> SimpleNamespace:
             return nio.RoomGetStateEventResponse(pl, event_type, "", room_id)
         if event_type == "m.room.create":
             return nio.RoomGetStateEventResponse({"creator": _OWNER, "room_version": "10"}, event_type, "", room_id)
-        return nio.RoomGetStateEventError(message="not found", status_code="M_NOT_FOUND")
+        return nio.RoomGetStateEventError(message="not found", status_code="M_NOT_FOUND", room_id=room_id)
 
     async def put_state(room_id: str, event_type: str, content: dict[str, Any], state_key: str = "") -> object:
         if event_type == THREAD_TAGS_EVENT_TYPE and state_key == rkey:
             tag_state["resolved"] = content
         return nio.RoomPutStateResponse(event_id="$reopen_tag", room_id=room_id)
 
-    members = nio.JoinedMembersResponse(members=[nio.RoomMember(_OWNER, None, None)], room_id=_ROOM)
     return SimpleNamespace(
         rooms=rooms,
         user_id="@mindroom_dev:example.org",
@@ -193,7 +197,7 @@ def _room_client(*, resolved_thread: bool = False) -> SimpleNamespace:
         room_get_state=AsyncMock(side_effect=get_state),
         room_get_state_event=AsyncMock(side_effect=get_ev),
         room_put_state=AsyncMock(side_effect=put_state),
-        joined_members=AsyncMock(return_value=members),
+        joined_members=AsyncMock(return_value=joined_members_response(_ROOM, *joined_users)),
     )
 
 

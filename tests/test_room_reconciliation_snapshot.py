@@ -93,6 +93,24 @@ async def test_snapshot_transport_failure_is_unavailable(error: Exception) -> No
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("http_status", "expected"), [(404, False), (503, None)])
+async def test_member_state_not_found_requires_http_404(http_status: int, expected: bool | None) -> None:
+    """An unavailable homeserver cannot prove that a user is not joined."""
+    client = AsyncMock()
+    room_id = "!room:example.com"
+    user_id = "@owner:example.com"
+    client.room_get_state_event.return_value = nio.RoomGetStateEventError(
+        "not found",
+        "M_NOT_FOUND",
+        room_id=room_id,
+        http_status=http_status,
+    )
+
+    assert await room_reconciliation.read_room_member_joined(client, room_id, [user_id]) is expected
+    client.room_get_state_event.assert_awaited_once_with(room_id, "m.room.member", user_id)
+
+
+@pytest.mark.asyncio
 async def test_snapshot_preserves_power_levels_and_existing_topic(tmp_path: Path) -> None:
     """Managed policy updates preserve foreign power keys and reuse known topic/encryption."""
     config = membership_config(tmp_path, agent_rooms=["lobby"])

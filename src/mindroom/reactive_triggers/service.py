@@ -28,6 +28,7 @@ from mindroom.matrix.room_reconciliation import RoomStateSnapshot, read_room_sta
 from mindroom.matrix.transport_progress import is_unfinished_reply
 from mindroom.reactive_triggers.dispatch import (
     DispatchResult,
+    RoomOwnerAccess,
     check_reactive_source_access,
     check_reactive_target_access,
     check_room_source_owner_authorization,
@@ -1503,7 +1504,7 @@ class ReactiveTriggerService:
             await self._run_store_update_safe(store.mark_skipped, firing.id, "disabled_or_expired")
             return False
 
-        room_states: dict[str, RoomStateSnapshot] = {}
+        room_states: dict[str, RoomOwnerAccess] = {}
         target_bot = self.bots().get(rule.target.agent)
         target_rejection = await check_reactive_target_access(
             rule=rule,

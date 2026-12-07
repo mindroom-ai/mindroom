@@ -5868,7 +5868,6 @@ path = "mindroom.orchestration.script_checks"
 depends_on = [
     "mindroom.background_tasks",
     "mindroom.reactive_triggers.monty_check",
-    "mindroom.matrix.room_reconciliation",
     "mindroom.reactive_triggers.models",
     "mindroom.reactive_triggers.script_check",
     "mindroom.reactive_triggers.script_check_poller",
@@ -7389,7 +7388,7 @@ visibility = [
 
 [[modules]]
 path = "mindroom.matrix.room_reconciliation"
-depends_on = ["mindroom.matrix.room_power", "mindroom.logging_config"]
+depends_on = ["mindroom.matrix.room_power", "mindroom.matrix.state_failures", "mindroom.logging_config"]
 visibility = [
     "mindroom.api.matrix_room_policies",
     "mindroom.custom_tools.triggers",
@@ -7399,8 +7398,8 @@ visibility = [
     "mindroom.matrix.rooms",
     "mindroom.orchestration.plugin_http_runtime",
     "mindroom.orchestration.rooms",
-    "mindroom.orchestration.script_checks",
     "mindroom.reactive_triggers.dispatch",
+    "mindroom.reactive_triggers.script_check",
     "mindroom.reactive_triggers.service",
     "mindroom.thread_tags",
     "mindroom.thread_workflow",
@@ -17147,6 +17146,7 @@ depends_on = [
 path = "mindroom.reactive_triggers.script_check"
 depends_on = [
     "mindroom.approval.tool_approval",
+    "mindroom.matrix.room_reconciliation",
     "mindroom.reactive_triggers.models",
     "mindroom.redaction",
     "mindroom.requester_identity",

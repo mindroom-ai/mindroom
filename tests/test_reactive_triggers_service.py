@@ -87,6 +87,7 @@ from mindroom.turn_restrictions import (
     github_allowed_repos_digest,
     turn_restrictions_from_trusted_content,
 )
+from tests.access_schema_support import joined_member_state_response
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.conftest import (
     SETTLE_TIMEOUT_SECONDS,
@@ -290,6 +291,7 @@ def _make_fake_bot(
         room_get_state=AsyncMock(
             side_effect=lambda room_id: nio.RoomGetStateResponse([_member_state_source(_OWNER)], room_id),
         ),
+        room_get_state_event=AsyncMock(side_effect=partial(joined_member_state_response, joined_users=(_OWNER,))),
     )
     return SimpleNamespace(
         agent_name=agent_name,
@@ -996,7 +998,6 @@ async def test_room_message_poll_end_to_end_triage_once_and_cursor_persistence(t
 
     with (
         patch("mindroom.reactive_triggers.service.read_room_state", side_effect=_fake_read_room_state),
-        patch("mindroom.reactive_triggers.dispatch.read_room_state", side_effect=_fake_read_room_state),
         patch("mindroom.reactive_triggers.service.evaluate_triage", side_effect=_fake_triage),
         patch(
             "mindroom.reactive_triggers.dispatch.send_matrix_message",
@@ -1545,9 +1546,13 @@ async def test_drain_script_health_notices_rechecks_source_on_retry(tmp_path: Pa
 
         _record_script_health_recovery(store, rule)
         if owner_leaves:
-            bot.client.room_get_state.side_effect = lambda room_id: nio.RoomGetStateResponse(
-                [_member_state_source(membership="leave" if room_id == _ROOM_A else "join")],
-                room_id,
+            bot.client.room_get_state_event.side_effect = lambda room_id, event_type, user_id: (
+                nio.RoomGetStateEventResponse(
+                    {"membership": "leave" if room_id == _ROOM_A else "join"},
+                    event_type,
+                    user_id,
+                    room_id,
+                )
             )
         retry_due_at = max(deferred.next_retry_at, time.time())
         with patch.object(store, "list_due_health_notices", new=partial(list_due, now=retry_due_at)):
@@ -2272,12 +2277,12 @@ async def test_source_access_rechecked_before_triage_and_delivery_for_room_messa
     )
 
     # Alice left _ROOM_A (only _OTHER remains joined in _ROOM_A, while Alice is still in _ROOM_B)
-    async def _room_get_state(room_id: str) -> nio.RoomGetStateResponse:
-        if room_id == _ROOM_A:
-            return nio.RoomGetStateResponse([_member_state_source(_OTHER)], _ROOM_A)
-        return nio.RoomGetStateResponse([_member_state_source(_OWNER)], room_id)
-
-    bot.client.room_get_state = AsyncMock(side_effect=_room_get_state)
+    bot.client.room_get_state_event.side_effect = lambda room_id, event_type, user_id: joined_member_state_response(
+        room_id,
+        event_type,
+        user_id,
+        joined_users=(_OTHER,) if room_id == _ROOM_A else (_OWNER,),
+    )
 
     service = ReactiveTriggerService(
         runtime_paths=runtime_paths,
@@ -2327,12 +2332,12 @@ async def test_cross_room_thread_tag_skipped_when_owner_leaves_watched_room(tmp_
     await service.observe_state_event(_ROOM_A, _tag_state_source(present=True, event_id="$res-1"))
     assert len(store.list_due_firings()) == 1
 
-    async def _room_get_state(room_id: str) -> nio.RoomGetStateResponse:
-        if room_id == _ROOM_A:
-            return nio.RoomGetStateResponse([_member_state_source(_OTHER)], _ROOM_A)
-        return nio.RoomGetStateResponse([_member_state_source(_OWNER)], room_id)
-
-    bot.client.room_get_state = AsyncMock(side_effect=_room_get_state)
+    bot.client.room_get_state_event.side_effect = lambda room_id, event_type, user_id: joined_member_state_response(
+        room_id,
+        event_type,
+        user_id,
+        joined_users=(_OTHER,) if room_id == _ROOM_A else (_OWNER,),
+    )
     send_mock = AsyncMock()
     with patch("mindroom.reactive_triggers.dispatch.send_matrix_message", new=send_mock):
         await service._drain_due_firings_once()
@@ -2722,9 +2727,7 @@ async def test_target_access_checked_before_triage_and_claim_preserves_once_rule
     store = ReactiveTriggerStore(runtime_paths)
     bot = _make_fake_bot()
     # Owner is NOT joined in target room _ROOM_B
-    bot.client.room_get_state = AsyncMock(
-        return_value=nio.RoomGetStateResponse([_member_state_source(_OTHER)], _ROOM_B),
-    )
+    bot.client.room_get_state_event.side_effect = partial(joined_member_state_response, joined_users=(_OTHER,))
 
     store.create_trigger(
         _external_event_rule(
@@ -3227,10 +3230,7 @@ async def test_include_bots_polling_and_dispatch_allow_other_mindroom_bot_and_bl
 
     # Draining delivers all 3 enqueued firings cleanly even though access.users only lists _OWNER
     send_mock = AsyncMock(return_value=DeliveredMatrixEvent(event_id="$posted", content_sent={}))
-    with (
-        patch("mindroom.reactive_triggers.dispatch.read_room_state", new=AsyncMock(return_value=snapshot)),
-        patch("mindroom.reactive_triggers.dispatch.send_matrix_message", new=send_mock),
-    ):
+    with patch("mindroom.reactive_triggers.dispatch.send_matrix_message", new=send_mock):
         await service._drain_due_firings_once()
     assert send_mock.await_count == 3
 
@@ -3292,11 +3292,11 @@ async def test_watch_room_filters_remote_counterparties_and_derives_denials(
         store=store,
     )
     room_state = AsyncMock(return_value=_room_state_snapshot(CONTACT_ROOM, [CO_OWNER, remote, other]))
+    bot.client.room_get_state_event.side_effect = partial(joined_member_state_response, joined_users=(CO_OWNER,))
     send = AsyncMock(return_value=DeliveredMatrixEvent("$wake", {}))
     skip_remote = status == "active" and not include_bots
     with (
         patch("mindroom.reactive_triggers.service.read_room_state", room_state),
-        patch("mindroom.reactive_triggers.dispatch.read_room_state", room_state),
         patch("mindroom.reactive_triggers.dispatch.send_matrix_message", send),
     ):
         await service._poll_room_messages_once()
@@ -3433,10 +3433,7 @@ async def test_include_bots_derives_only_trusted_managed_message_restrictions(
         {"$m_persisted_helper"} if no_tools else set()
     )
     send = AsyncMock(return_value=DeliveredMatrixEvent(event_id="$wake", content_sent={}))
-    with (
-        patch("mindroom.reactive_triggers.dispatch.read_room_state", new=AsyncMock(return_value=snapshot)),
-        patch("mindroom.reactive_triggers.dispatch.send_matrix_message", new=send),
-    ):
+    with patch("mindroom.reactive_triggers.dispatch.send_matrix_message", new=send):
         await service._drain_due_firings_once()
     by_key = {
         call.args[2][REACTIVE_TRIGGER_DEDUPE_KEY]: stamped(call.args[2], call.kwargs["provenance"])
@@ -3540,6 +3537,7 @@ async def test_watch_room_inherits_denials_from_attachment_only_matrix_message(
         [_member_state_source(user_id) for user_id in (_OWNER, helper_id, research_id)],
         _ROOM_A,
     )
+    watcher.client.room_get_state_event.side_effect = partial(joined_member_state_response, joined_users=(_OWNER,))
     watcher.client.room_send.side_effect = [nio.RoomSendResponse(f"$wake{i}", _ROOM_A) for i in range(2)]
     store = ReactiveTriggerStore(runtime_paths)
     store.create_trigger(
@@ -3640,6 +3638,7 @@ async def test_watch_room_inherits_denials_from_captioned_matrix_voice_message(
         [_member_state_source(user_id) for user_id in (_OWNER, helper_id, research_id)],
         _ROOM_A,
     )
+    watcher.client.room_get_state_event.side_effect = partial(joined_member_state_response, joined_users=(_OWNER,))
     watcher.client.room_send.return_value = nio.RoomSendResponse("$wake", _ROOM_A)
     store = ReactiveTriggerStore(runtime_paths)
     store.create_trigger(
