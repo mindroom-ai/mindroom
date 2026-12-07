@@ -120,6 +120,7 @@ if TYPE_CHECKING:
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.llm.usage import RunMetrics
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
+    from mindroom.owner_run_options import OwnerRun
     from mindroom.reply_ai_run_progress import ReplyAiRunProgress
     from mindroom.response_turn import TurnRunState
     from mindroom.run_storage import RunStorage
@@ -127,6 +128,7 @@ if TYPE_CHECKING:
     from mindroom.teams.members import BuiltTeam
     from mindroom.teams.runtime import TeamRunEvent, TeamUsageHook
     from mindroom.timing import DispatchPipelineTiming
+    from mindroom.tool_system.owner_tools import OwnerToolOffer
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from mindroom.turn_model import TeamTurnModelSelection, TurnBudget
 
@@ -329,6 +331,8 @@ async def _build_detached_team(
     models: TeamTurnModelSelection,
     correlation_id: str | None = None,
     inline_tool_approval: InlineToolApproval | None = None,
+    owner_enrichment: str = "",
+    owner_tool_offers: tuple[OwnerToolOffer, ...] = (),
 ) -> BuiltTeam:
     """Build one configured team, whose members build on their first delegation.
 
@@ -360,6 +364,8 @@ async def _build_detached_team(
             model_name=models.team_model_name,
             configured_team_name=team_name,
             timezone=entity_timezone(config, team_name),
+            owner_enrichment=owner_enrichment,
+            owner_tool_offers=owner_tool_offers,
         ),
     )
 
@@ -378,6 +384,7 @@ async def detached_team_events(
     model_call_budget: ModelCallBudget | None = None,
     model_prompt: str | None = None,
     inline_tool_approval: InlineToolApproval | None = None,
+    owner_run: OwnerRun | None = None,
 ) -> AsyncGenerator[TeamRunEvent]:
     """Prepare and stream one configured team's raw events outside Matrix; the caller serializes the session."""
     team_models = resolve_team_turn_models(
@@ -387,6 +394,7 @@ async def detached_team_events(
         config.teams[team_name].agents,
         budget,
     )
+    owner_effects = resolve_owner_run(owner_run)
     unavailable_bases: dict[str, KnowledgeAvailabilityDetail] = {}
     with detached_tool_scope(execution_identity):
         # Like the Matrix turn driver, finish the off-loop load even if cancelled before releasing the session.
@@ -421,6 +429,8 @@ async def detached_team_events(
                 models=team_models,
                 correlation_id=ctx.correlation_id,
                 inline_tool_approval=inline_tool_approval,
+                owner_enrichment=render_system_enrichment_block(owner_effects.enrichment),
+                owner_tool_offers=owner_effects.owner_tool_offers,
             ),
         )
         logger.info(
@@ -434,6 +444,7 @@ async def detached_team_events(
             ctx,
             transient_enrichment_items=append_knowledge_availability_enrichment((), unavailable_bases),
             preserve_raw_prompt=model_prompt is not None,
+            owner_run=owner_run,
         )
         prepared = await _prepare_materialized_team_execution(
             ctx,
@@ -491,6 +502,7 @@ async def detached_team_events(
             compaction_lifecycle=None,
             turn_recorder=None,
             wait_for_connectivity=execution_channel(execution_identity) == "matrix",
+            continue_after_text=owner_effects.continue_after_text,
             model_call_budget=model_call_budget,
         )
         return leader.start(

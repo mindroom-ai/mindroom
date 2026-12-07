@@ -25088,6 +25088,7 @@ print(result.text)
 | `workdir` | The existing directory where `shell` runs and `filesystem` resolves paths, for the agent and its subagents; without it they work in the agent's workspace under `storage`. |
 | `requester_id` | The Matrix user ID the agent answers; it must be in `administrators`, and defaults to the first of them. |
 | `minimal` | Run the lead agent in [minimal mode](https://docs.mindroom.chat/tools/agent-cli/) instead of standard mode. |
+| `goal` | Set `True` to run the turn in [goal mode](#goal-mode); defaults to `False`. |
 | `max_model_calls` | Cap the lead agent's logical model requests per turn. Use an integer of at least `1` (not a boolean), or `None` to use the agent's configured [`max_model_calls_per_turn`](https://docs.mindroom.chat/configuration/agents/#configuration-options), which is unlimited by default. |
 | `request_headers` | A function that takes a `HeadlessRun` and returns the headers that run's model requests carry; see [Request headers](#request-headers). |
 
@@ -25128,6 +25129,14 @@ For multiple turns without a config, use `HeadlessSession.from_agent()` to [keep
 Pass `instructions` as a string or a sequence of strings and grant only the `tools` or in-process `toolkits` the agent needs.
 Memory and default tools are disabled, and local shell execution is not opted in.
 
+## Goal mode
+
+Pass `goal=True` to `run_turn()`, `run_agent()`, `HeadlessSession(...)`, or `HeadlessSession.from_agent()` for a task that needs work across multiple model requests.
+Progress text does not end the turn: the agent should call `complete_goal` when it achieves the goal or is genuinely blocked, then give its final response.
+Each goal turn needs its own completion, even when it reuses a conversation.
+If `max_model_calls` prevents another request, `stop_reason` is `"max_model_calls"`; if the tool budget leaves no room for another goal step after a text reply, the turn ends as `"completed"` even without `complete_goal`.
+`run_workflow()` is separate and does not accept `goal`.
+
 ## Stream events and validate the answer
 
 `run_turn()`, `run_agent()`, `run_team()`, and `session.send()` take an optional `on_event` callback.
@@ -25138,6 +25147,7 @@ Do not call `send()` or `close()` on the same session from a callback.
 Await the result for the terminal text and status; there are no terminal stream events.
 
 Pass `schema=` as a JSON Schema mapping or a Pydantic `BaseModel` subclass to validate the final answer.
+If the reply contains prose before the JSON (such as goal progress), it must end with a fenced `json` block.
 MindRoom checks the schema before starting the turn, keeps the original prompt in history, and streams only raw events, never partial parsed values.
 For a completed answer that does not match, `error.type` is `"invalid_structured_output"`; the raw text and usage remain available and no retry is made.
 Budget stops, interruptions, and provider errors are not validated.
@@ -25182,6 +25192,7 @@ async def review(config, proposal: str):
 ```
 
 The request limit and structured schema apply to the leader, and shared `request_headers` callbacks identify the team, not individual roster members.
+With `run_team(..., goal=True)`, only the leader gets goal instructions and `complete_goal`; members run normally.
 Configured workflow tools are not exposed inside headless team runs.
 Use explicit storage and `session_id` to reopen a team's conversation.
 
@@ -25239,7 +25250,8 @@ async def converse(config):
         return first, follow_up
 ```
 
-`send(prompt, *, max_model_calls=None, request_headers=None, schema=None, on_event=None, include_reasoning=False)` returns a `HeadlessResult`.
+`send(prompt, *, goal=None, max_model_calls=None, request_headers=None, schema=None, on_event=None, include_reasoning=False)` returns a `HeadlessResult`.
+`goal=None` inherits the session default; `goal=True` or `goal=False` overrides it for that send only.
 Passing `max_model_calls` or `request_headers` overrides the session default for that send only.
 The model-call limit uses the send override first, then the session default, then the agent's configured limit.
 
@@ -25385,7 +25397,8 @@ Use `run_subagent(..., minimal=True)` to run an eligible child in minimal mode, 
 
 ## Minimal mode
 
-With `minimal=True`, the lead sees only Bash and uses `mindroom-agent` inside Bash to call its tools over a private loopback listener.
+With `minimal=True`, the lead uses `mindroom-agent` inside Bash to call its tools over a private loopback listener.
+It sees only Bash directly, plus `complete_goal` when `goal=True`.
 The lead and any minimal subagent each need a local `shell` with `run_shell_command` enabled and `defaults.allow_shell_without_worker: true`.
 An OS-sandboxed or approval-gated shell cannot run in headless minimal mode.
 
