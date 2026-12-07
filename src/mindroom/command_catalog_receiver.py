@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
-import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
@@ -17,6 +15,7 @@ from mindroom.matrix.device_identity import PinnedMatrixDevice
 from mindroom.matrix.joined_members import read_joined_room
 from mindroom.matrix.olm_to_device import (
     ToDeviceAdmission,
+    ToDeviceDroppedError,
     authenticated_sender_matches,
     pinned_authenticated_sender,
     register_admitted_to_device_callback,
@@ -118,18 +117,18 @@ class _Receiver:
             reason = "rate_limited_window"
         return True if reason is None else _drop(event, request, reason)
 
-    async def _respond(  # noqa: PLR0911
+    async def _respond(
         self,
         event: nio.AuthenticatedToDeviceEvent,
         request: _Request,
         target: PinnedMatrixDevice,
-    ) -> str | None:
+    ) -> None:
         if not authenticated_sender_matches(self.client, event, target):
-            return "sender_device_changed"
+            raise ToDeviceDroppedError(reason="sender_device_changed")
         config = self.config_getter()
         after = await read_joined_room(self.client, request.room_id)
         if after is None or not {event.sender, self.client.user_id}.issubset(after.users):
-            return "not_joined"
+            raise ToDeviceDroppedError(reason="not_joined")
         candidates = responder_candidate_entities_from_cached_room(
             after,
             event.sender,
@@ -138,12 +137,12 @@ class _Receiver:
             self.membership_index,
         )
         if not any(candidate.full_id in after.users for candidate in candidates):
-            return "no_addressable_entity"
+            raise ToDeviceDroppedError(reason="no_addressable_entity")
 
         registry = config_plugins(config, self.paths).commands
         commands = registry.catalog_entries()
         if len(commands) > _MAX_COMMANDS:
-            return "too_many_commands"
+            raise ToDeviceDroppedError(reason="too_many_commands")
         content: dict[str, object] = {
             "version": 1,
             "request_id": request.request_id,
@@ -153,44 +152,28 @@ class _Receiver:
         }
         # Match the transport's default JSON representation, including escapes.
         if len(json.dumps(content).encode("utf-8")) > _MAX_RESPONSE_BYTES:
-            return "response_too_large"
+            raise ToDeviceDroppedError(reason="response_too_large")
 
         # No await since the authoritative member read. Recheck live config, poster and device at NIO handoff.
         if self.config_getter() is not config or not self.answers_in_room(request.room_id):
-            return "room_scope_changed"
+            raise ToDeviceDroppedError(reason="room_scope_changed")
         if not authenticated_sender_matches(self.client, event, target):
-            return "sender_device_changed"
+            raise ToDeviceDroppedError(reason="sender_device_changed")
         await send_encrypted_to_device(self.client, target, event_type=_RESPONSE_TYPE, content=content)
-        return None
 
     async def on_event(self, event: nio.AuthenticatedToDeviceEvent) -> None:
-        request = _parse(event)
-        if request is None:
+        if (request := _parse(event)) is None:
             return
-        key = (event.sender, event.authenticated_sender.device_id, request)
-        admitted = self.admission.active.get(key)
-        if admitted is None:
-            return
-        deadline, target = admitted
-        remaining = deadline - time.monotonic()
-        try:
-            if remaining <= 0:
-                _drop(event, request, "timeout")
-                return
-            async with asyncio.timeout(remaining):
-                reason = await self._respond(event, request, target)
-        except TimeoutError:
-            _drop(event, request, "timeout")
-        except asyncio.CancelledError:
-            _drop(event, request, "cancelled")
-            raise
-        except Exception as exc:
-            logger.warning("command_catalog_failed", sender=event.sender, error_type=type(exc).__name__)
-        else:
-            if reason is not None:
-                _drop(event, request, reason)
-        finally:
-            self.admission.active.pop(key, None)
+        await self.admission.run_admitted(
+            (event.sender, event.authenticated_sender.device_id, request),
+            lambda target: self._respond(event, request, target),
+            on_drop=lambda reason, _received: _drop(event, request, reason),
+            on_error=lambda exc, _received: logger.warning(
+                "command_catalog_failed",
+                sender=event.sender,
+                error_type=type(exc).__name__,
+            ),
+        )
 
 
 def register_command_catalog_receiver(

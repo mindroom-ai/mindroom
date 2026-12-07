@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -24,6 +25,14 @@ type ToDeviceCallbackWrapper = Callable[[_ToDeviceCallback], Callable[..., Await
 
 class OlmToDeviceError(RuntimeError):
     """One pinned encrypted to-device operation failed closed."""
+
+
+class ToDeviceDroppedError(Exception):
+    """A request this device declines without replying."""
+
+    def __init__(self, *, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
 
 
 async def resolve_pinned_device(client: nio.AsyncClient, target: PinnedMatrixDevice) -> OlmDevice:
@@ -167,6 +176,46 @@ class ToDeviceAdmission[Request: Hashable]:
         self.active[key] = (now + self.window_seconds, target)
         return None
 
+    async def run_admitted[Result](
+        self,
+        key: tuple[str, str, Request],
+        handler: Callable[[PinnedMatrixDevice], Awaitable[Result]],
+        *,
+        on_drop: Callable[[str, float], object],
+        on_error: Callable[[Exception, float], None],
+        on_answered: Callable[[Result, float], None] | None = None,
+    ) -> None:
+        """Run reserved work under its original deadline and report the outcome and receipt time."""
+        if (admitted := self.active.get(key)) is None:
+            return
+        deadline, target = admitted
+        received = deadline - self.window_seconds
+        remaining = deadline - time.monotonic()
+        deadline_scope = asyncio.timeout(remaining)
+        try:
+            # A zero-delay timeout alone lets the handler run until it yields.
+            if remaining <= 0:
+                on_drop("timeout", received)
+                return
+            async with deadline_scope:
+                result = await handler(target)
+        except ToDeviceDroppedError as dropped:
+            on_drop(dropped.reason, received)
+        except asyncio.CancelledError:
+            on_drop("cancelled", received)
+            raise
+        except Exception as exc:
+            # An inner TimeoutError is not the expiry of this request deadline.
+            if isinstance(exc, TimeoutError) and deadline_scope.expired():
+                on_drop("timeout", received)
+                return
+            on_error(exc, received)
+        else:
+            if on_answered is not None:
+                on_answered(result, received)
+        finally:
+            self.active.pop(key, None)
+
 
 def register_admitted_to_device_callback(
     client: nio.AsyncClient,
@@ -189,6 +238,7 @@ __all__ = [
     "OlmToDeviceError",
     "ToDeviceAdmission",
     "ToDeviceCallbackWrapper",
+    "ToDeviceDroppedError",
     "authenticated_sender_is_current",
     "authenticated_sender_matches",
     "pinned_authenticated_sender",
