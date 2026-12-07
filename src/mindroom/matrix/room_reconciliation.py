@@ -68,10 +68,11 @@ async def read_room_member_joined(client: nio.AsyncClient, room_id: str, user_id
             logger.warning("room_reconciliation_membership_read_failed", room_id=room_id, exc_info=True)
             return None
         if isinstance(response, nio.RoomGetStateEventResponse):
-            if not isinstance(response.content, dict):
+            content = response.content
+            if not isinstance(content, dict) or not isinstance(membership := content.get("membership"), str):
                 logger.warning("room_reconciliation_membership_content_invalid", room_id=room_id)
                 return None
-            if response.content.get("membership") == "join":
+            if membership == "join":
                 return True
         elif not (isinstance(response, nio.RoomGetStateEventError) and state_failure(response) is StateFailure.MISSING):
             logger.warning("room_reconciliation_membership_unavailable", room_id=room_id, error=str(response))

@@ -1,4 +1,4 @@
-"""A room's full state reads without nio's JSON schema validation, keeping nio's answers for bad bodies."""
+"""Full and targeted reads of remote Matrix room state."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 from mindroom.matrix.client_session import MindRoomAsyncClient
+from mindroom.matrix.room_reconciliation import read_room_member_joined
 
 
 def _state_event(state_key: str) -> dict[str, object]:
@@ -69,3 +70,32 @@ async def test_room_state_drops_malformed_events_and_answers_bad_bodies_with_err
     assert isinstance(denied, nio.RoomGetStateError)
     assert denied.status_code == "M_FORBIDDEN"
     assert isinstance(odd, nio.RoomGetStateError)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content", [None, {}, {"membership": ["join"]}], ids=["html", "missing", "not-a-string"])
+async def test_unreadable_membership_does_not_check_alias(content: dict[str, object] | None) -> None:
+    """A 200 with unreadable membership (including HTML that nio decodes as {}) is not a non-join."""
+    owner, alias = "@owner:localhost", "@alias:localhost"
+    queried: list[str] = []
+
+    async def member_state(request: web.Request) -> web.Response:
+        user_id = request.match_info["user_id"]
+        queried.append(user_id)
+        if user_id == alias:
+            return web.json_response({"membership": "join"})
+        if content is None:
+            return web.Response(text="<html>Maintenance</html>", content_type="text/html")
+        return web.json_response(content)
+
+    app = web.Application()
+    app.router.add_get("/_matrix/client/{version}/rooms/{room_id}/state/m.room.member/{user_id}", member_state)
+    async with TestServer(app) as server:
+        client = MindRoomAsyncClient(str(server.make_url("")), "@bot:localhost")
+        try:
+            client.access_token = "token"  # noqa: S105
+            assert await read_room_member_joined(client, "!room:localhost", [owner, alias]) is None
+        finally:
+            await client.close()
+
+    assert queried == [owner]
