@@ -5,7 +5,7 @@ from __future__ import annotations
 import functools
 import os
 import ssl
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 import certifi
 
@@ -13,6 +13,8 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
 __all__ = ["httpx_ssl_context", "httpx_trust_stamp", "verifying_ssl_context"]
+
+type _CAFileStamp = tuple[str, int, int, int, int, int]
 
 
 def verifying_ssl_context(env: Mapping[str, str], *, shared: bool = True) -> ssl.SSLContext:
@@ -28,19 +30,22 @@ def verifying_ssl_context(env: Mapping[str, str], *, shared: bool = True) -> ssl
     return (_shared_context if shared else _new_context)(operator_trust=operator_trust)
 
 
-def httpx_trust_stamp(env: Mapping[str, str]) -> tuple[object, ...] | None:
+def httpx_trust_stamp(env: Mapping[str, str]) -> _CAFileStamp | None:
     """Identify a cacheable HTTPX CA store; pass an empty mapping when environment trust is disabled."""
-    if cafile := env.get("SSL_CERT_FILE"):
-        try:
-            # Follow symlinks and stat the exact path passed to OpenSSL.
-            st = os.stat(cafile)  # noqa: PTH116
-        except OSError:
-            return None
-        return ("file", cafile, st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
-    if env.get("SSL_CERT_DIR"):
+    cafile = env.get("SSL_CERT_FILE")
+    if not cafile and env.get("SSL_CERT_DIR"):
         # An overwritten certificate need not change the directory's own metadata.
         return None
-    return ("certifi",)
+    return _ca_file_stamp(cafile or certifi.where())
+
+
+def _ca_file_stamp(cafile: str) -> _CAFileStamp | None:
+    try:
+        # Follow symlinks and stat the exact path passed to OpenSSL.
+        st = os.stat(cafile)  # noqa: PTH116
+    except OSError:
+        return None
+    return (cafile, st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
 
 
 def httpx_ssl_context(env: Mapping[str, str]) -> ssl.SSLContext:
@@ -52,14 +57,13 @@ def httpx_ssl_context(env: Mapping[str, str]) -> ssl.SSLContext:
         return ssl.create_default_context(cafile=cafile)
     if capath := env.get("SSL_CERT_DIR"):
         return ssl.create_default_context(capath=capath)
-    return _cached_httpx_context(("certifi",))
+    return ssl.create_default_context(cafile=certifi.where())
 
 
 @functools.lru_cache(maxsize=16)
-def _cached_httpx_context(stamp: tuple[object, ...]) -> ssl.SSLContext:
+def _cached_httpx_context(stamp: _CAFileStamp) -> ssl.SSLContext:
     # httpcore sets ALPN on the supplied context, so never share this with other TLS clients.
-    cafile = certifi.where() if stamp == ("certifi",) else cast("str", stamp[1])
-    return ssl.create_default_context(cafile=cafile)
+    return ssl.create_default_context(cafile=stamp[0])
 
 
 def _new_context(*, operator_trust: bool) -> ssl.SSLContext:

@@ -8567,7 +8567,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.http_pool"
-depends_on = ["mindroom.tls_trust"]
+depends_on = ["mindroom.background_tasks", "mindroom.tls_trust"]
 
 [[modules]]
 path = "mindroom.tls_trust"

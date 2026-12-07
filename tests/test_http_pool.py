@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import ssl
 from contextlib import AsyncExitStack
@@ -141,6 +142,114 @@ async def test_pool_uses_replaced_ca_bundle(
             assert reused is second
             assert not reused.is_closed
     assert second.is_closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("default_httpx_ca")
+async def test_pool_uses_updated_certifi_bundle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Overwriting certifi's bundle at the same path refreshes both the context and the pooled client."""
+    first_root, next_root = httpx_ssl_context({}).get_ca_certs(binary_form=True)[:2]
+    ca_file = tmp_path / "certifi.pem"
+    ca_file.write_text(ssl.DER_cert_to_PEM_cert(first_root))
+    monkeypatch.setattr(certifi, "where", lambda: str(ca_file))
+    create_client = Mock(wraps=httpx.AsyncClient)
+    monkeypatch.setattr(httpx, "AsyncClient", create_client)
+
+    pool = LoopHttpPool()
+    async with pool.connections():
+        async with pool.client(_client_factory) as first:
+            original = httpx_ssl_context({})
+            assert create_client.call_args.kwargs["verify"] is original
+            assert original.get_ca_certs(binary_form=True) == [first_root]
+
+        ca_file.write_text(ssl.DER_cert_to_PEM_cert(next_root))
+        refreshed = httpx_ssl_context({})
+        assert refreshed is not original
+        assert refreshed.get_ca_certs(binary_form=True) == [next_root]
+        async with pool.client(_client_factory) as second:
+            assert second is not first
+            assert create_client.call_args.kwargs["verify"] is refreshed
+        assert first.is_closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("default_httpx_ca")
+@pytest.mark.parametrize("variable", ["https_proxy", "no_proxy"])
+@pytest.mark.parametrize("trust_env", [True, False], ids=["trust-env", "ignore-env"])
+async def test_pool_tracks_environment_proxy_routes(
+    monkeypatch: pytest.MonkeyPatch,
+    variable: str,
+    *,
+    trust_env: bool,
+) -> None:
+    """Only environment-trusting clients rotate when the proxy or its bypass rules change."""
+    for name in tuple(os.environ):
+        if name.lower() in {"http_proxy", "https_proxy", "all_proxy", "no_proxy"}:
+            monkeypatch.delenv(name)
+    monkeypatch.setenv("https_proxy", "http://proxy.example:8080")
+    monkeypatch.setenv("no_proxy", "direct.example")
+
+    pool = LoopHttpPool()
+    factory = partial(stateless_http_client, timeout=20.0, trust_env=trust_env)
+    async with pool.connections():
+        async with pool.client(factory, trust_env=trust_env) as first:
+            assert not first.is_closed
+        monkeypatch.setenv(variable, "http://proxy.example:8081" if variable == "https_proxy" else "other.example")
+        async with pool.client(factory, trust_env=trust_env) as second:
+            assert (second is not first) == trust_env
+            assert first.is_closed == trust_env
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["idle-retirement", "borrower-release", "owner-exit"])
+async def test_pool_drains_close_before_propagating_cancellation(
+    ca_bundle: tuple[Path, bytes, bytes],
+    monkeypatch: pytest.MonkeyPatch,
+    phase: str,
+) -> None:
+    """Cancelling the task that closes a client must not interrupt the close or leave it running in the background."""
+    ca_file, _, next_root = ca_bundle
+    close_started = asyncio.Event()
+    finish_close = asyncio.Event()
+    pool = LoopHttpPool()
+
+    async def borrow_once() -> None:
+        async with pool.client(_client_factory):
+            pass
+
+    async with AsyncExitStack() as owner, AsyncExitStack() as borrow:
+        await owner.enter_async_context(pool.connections())
+        first = await borrow.enter_async_context(pool.client(_client_factory))
+        original_close = first.aclose
+
+        async def paused_close() -> None:
+            close_started.set()
+            await finish_close.wait()
+            await original_close()
+
+        monkeypatch.setattr(first, "aclose", paused_close)
+        if phase == "owner-exit":
+            await borrow.aclose()
+            close_task = asyncio.create_task(owner.aclose())
+        else:
+            ca_file.write_text(ssl.DER_cert_to_PEM_cert(next_root))
+            if phase == "idle-retirement":
+                await borrow.aclose()
+                close_task = asyncio.create_task(borrow_once())
+            else:
+                await borrow_once()
+                close_task = asyncio.create_task(borrow.aclose())
+
+        try:
+            await asyncio.wait_for(close_started.wait(), timeout=5)
+            close_task.cancel()
+            await asyncio.sleep(0)
+            assert not close_task.done()
+        finally:
+            finish_close.set()
+            (outcome,) = await asyncio.gather(close_task, return_exceptions=True)
+        assert isinstance(outcome, asyncio.CancelledError)
+        assert first.is_closed
 
 
 @pytest.mark.asyncio

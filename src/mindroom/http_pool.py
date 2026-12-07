@@ -10,7 +10,9 @@ from http.cookiejar import CookieJar, DefaultCookiePolicy
 from typing import TYPE_CHECKING
 
 import httpx
+from httpx._utils import get_environment_proxies
 
+from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.tls_trust import httpx_ssl_context, httpx_trust_stamp
 
 if TYPE_CHECKING:
@@ -37,7 +39,7 @@ type _ClientFactory = Callable[[], httpx.AsyncClient]
 
 @dataclass(slots=True, eq=False)
 class _PooledClient:
-    stamp: tuple[object, ...]
+    stamp: tuple[object, ...] = field(repr=False)  # Proxy URLs can contain credentials.
     client: httpx.AsyncClient
     in_use: int = 0
     retired: bool = False
@@ -70,7 +72,8 @@ class LoopHttpPool:
                 del self._scopes[loop]
                 try:
                     entries = (*scope.clients.values(), *scope.retired)
-                    await asyncio.gather(*(entry.client.aclose() for entry in entries))
+                    if entries:
+                        await run_coroutine_until_complete(_close_clients(entries))
                 finally:
                     scope.clients.clear()
                     scope.retired.clear()
@@ -79,12 +82,14 @@ class LoopHttpPool:
     async def client(self, factory: _ClientFactory, *, trust_env: bool = True) -> AsyncIterator[httpx.AsyncClient]:
         """Borrow a client using the same trust_env setting as its factory."""
         scope = self._scopes.get(asyncio.get_running_loop())
-        stamp = httpx_trust_stamp(os.environ if trust_env else {}) if scope is not None else None
-        if scope is None or stamp is None:
+        ca_stamp = httpx_trust_stamp(os.environ if trust_env else {}) if scope is not None else None
+        if scope is None or ca_stamp is None:
             async with factory() as standalone:
                 yield standalone
             return
 
+        # Reuse HTTPX's routing map, including NO_PROXY bypass rules, rather than parsing the environment again.
+        stamp = (ca_stamp, tuple(get_environment_proxies().items()) if trust_env else ())
         stale = None
         entry = scope.clients.get(factory)
         if entry is None or entry.stamp != stamp:
@@ -101,13 +106,20 @@ class LoopHttpPool:
         entry.in_use += 1
         try:
             if stale is not None:
-                await stale.aclose()
+                await run_coroutine_until_complete(stale.aclose())
             yield entry.client
         finally:
             entry.in_use -= 1
             if entry.retired and entry.in_use == 0:
                 scope.retired.discard(entry)
-                await entry.client.aclose()
+                await run_coroutine_until_complete(entry.client.aclose())
+
+
+async def _close_clients(entries: tuple[_PooledClient, ...]) -> None:
+    results = await asyncio.gather(*(entry.client.aclose() for entry in entries), return_exceptions=True)
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result
 
 
 runtime_http_pool = LoopHttpPool()

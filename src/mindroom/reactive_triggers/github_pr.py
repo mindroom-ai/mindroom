@@ -9,6 +9,7 @@ import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import nullcontext
 from datetime import UTC, datetime
+from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, NoReturn
 from urllib.parse import quote
 
@@ -70,6 +71,7 @@ _MAX_SEEDED_FAILED_CHECKS = 10
 _MAX_SEEDED_URL_LEN = 2048
 _MAX_BACKOFF_SECONDS = 3600.0
 _API_ERRORS = (httpx.HTTPError, TimeoutError, ghc.GitHubClientError)
+_github_pr_http_client = partial(stateless_http_client, timeout=20.0)
 
 type _JsonDict = dict[str, Any]
 type _FetchFn = Callable[[str, str | None], Awaitable[ghc.GitHubGetResult]]
@@ -243,7 +245,7 @@ async def seed_github_pr_watch(
         token, auth_mode = await ghc.resolve_owner_github_token(owner_user_id, config, runtime_paths)
     except (CredentialsUnreadableError, OAuthProviderError) as exc:
         _fail(f"Unable to resolve GitHub credentials for PR watch: {exc}", exc)
-    async with nullcontext(client) if client is not None else _new_http_client() as http_client:
+    async with nullcontext(client) if client is not None else _github_pr_http_client() as http_client:
 
         async def _fetch(path: str, etag: str | None) -> ghc.GitHubGetResult:
             response = await ghc.github_get_json(path, token=token, etag=etag, client=http_client)
@@ -347,7 +349,7 @@ class GitHubPRPoller:
         if not due_watches:
             return 0
         async with (
-            self._http_pool.client(_new_http_client) if self._client is None else nullcontext(self._client)
+            self._http_pool.client(_github_pr_http_client) if self._client is None else nullcontext(self._client)
         ) as http_client:
             coros = (
                 self._poll_rule(rule, checkpoint, config, http_client, current_time) for rule, checkpoint in due_watches
@@ -906,10 +908,6 @@ def _build_event(
             "summary": "\n".join(summaries)[:2000] if summaries else None,
         },
     )
-
-
-def _new_http_client() -> httpx.AsyncClient:
-    return stateless_http_client(timeout=20.0)
 
 
 def _fail(msg: str, cause: Exception | None = None) -> NoReturn:

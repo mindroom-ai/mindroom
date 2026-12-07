@@ -584,7 +584,7 @@ async def test_service_reuses_the_pr_client_until_stop(tmp_path: Path, monkeypat
 
     monkeypatch.setattr(ghc, "github_get_json", get)
     factory = MagicMock(return_value=http)
-    monkeypatch.setattr(github_pr, "_new_http_client", factory)
+    monkeypatch.setattr(github_pr, "_github_pr_http_client", factory)
     service = ReactiveTriggerService(
         runtime_paths=paths,
         config_provider=lambda: cfg,

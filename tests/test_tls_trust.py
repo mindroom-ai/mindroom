@@ -6,13 +6,12 @@ import ssl
 from typing import TYPE_CHECKING
 
 import certifi
+import pytest
 
 from mindroom import tls_trust
 
 if TYPE_CHECKING:
     from pathlib import Path
-
-    import pytest
 
 
 def test_verifying_context_is_built_once_per_trust_choice(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -74,3 +73,12 @@ def test_httpx_ca_file_tracks_replacement_of_symlink_target(tmp_path: Path) -> N
 def test_httpx_does_not_share_contexts_with_other_tls_clients() -> None:
     """HTTPX may set ALPN without changing the context used by Matrix or Realtime speech."""
     assert tls_trust.httpx_ssl_context({}) is not tls_trust.verifying_ssl_context({})
+
+
+def test_httpx_missing_certifi_bundle_is_uncached(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A certifi path that cannot be stat'ed skips caching and reports the load failure."""
+    monkeypatch.setattr(certifi, "where", lambda: str(tmp_path / "missing.pem"))
+
+    assert tls_trust.httpx_trust_stamp({}) is None
+    with pytest.raises(FileNotFoundError):
+        tls_trust.httpx_ssl_context({})
