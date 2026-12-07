@@ -38,6 +38,7 @@ from mindroom.matrix.health import (
     mark_matrix_sync_loop_started,
     mark_matrix_sync_success,
 )
+from mindroom.matrix.http_receiver import register_matrix_http_receiver
 from mindroom.matrix.invited_rooms_store import read_invited_rooms
 from mindroom.matrix.personal_rooms import PersonalRoomService
 from mindroom.matrix.presence import build_agent_status_message, set_presence_status
@@ -1380,11 +1381,13 @@ class AgentBot:
 
     def _server_state_content(self, config: Config) -> dict[str, object]:
         """Return the server state this entity publishes under ``config``."""
+        client = self.client
         return server_state_content(
             self.agent_name,
             config,
             self.runtime_paths,
             api_enabled=self.orchestrator.api_enabled,
+            matrix_http_device_id=client.device_id if client is not None and client.olm is not None else None,
         )
 
     async def refresh_server_state(self, previous_config: Config) -> None:
@@ -1983,6 +1986,13 @@ class AgentBot:
                 config_getter=lambda: self.config,
                 membership_index=self._runtime_view.agent_reply_memberships,
                 answers_in_room=answers_in_room,
+                callback_wrapper=callback_wrapper,
+            )
+            register_matrix_http_receiver(
+                client=client,
+                runtime_paths=self.runtime_paths,
+                answers_in_room=lambda room_id: self.orchestrator.room_steward(room_id) is self,
+                target_getter=lambda: self.orchestrator.matrix_http_target,
                 callback_wrapper=callback_wrapper,
             )
             register_provider_usage_receiver(

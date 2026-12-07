@@ -20,7 +20,7 @@ from mindroom.agent_reply_membership import AgentReplyMembershipIndex, RefreshOu
 from mindroom.agent_reply_membership_sync import AgentReplyMembershipSync
 from mindroom.agents import ensure_default_agent_workspaces
 from mindroom.api.api_socket_holder import borrow_listening_sockets
-from mindroom.api.app_state import EmbeddedRuntime
+from mindroom.api.app_state import EmbeddedRuntime, ensure_app_state
 from mindroom.api.startup_probes import serve_startup_probes
 from mindroom.approval.hook_events import ApprovalHookEvents
 from mindroom.approval.manager import approval_card_store, initialize_approval_store
@@ -64,6 +64,7 @@ from mindroom.knowledge.watch import KnowledgeSourceWatcher
 from mindroom.knowledge_graph.runtime import KnowledgeGraphRuntime
 from mindroom.listening.service import ListeningService
 from mindroom.matrix.health import reset_matrix_sync_health
+from mindroom.matrix.http_receiver import MatrixHttpTarget
 from mindroom.matrix.provisioning_heartbeat import run_provisioning_heartbeat
 from mindroom.matrix.room_cleanup import cleanup_all_orphaned_bots
 from mindroom.matrix.users import load_agent_user
@@ -186,7 +187,9 @@ __all__ = ["main"]
 logger = get_logger(__name__)
 
 
-_EMBEDDED_API_SHUTDOWN_GRACE_SECONDS = 5.0
+_MATRIX_HTTP_DRAIN_SECONDS = 5.0
+# The Matrix drain precedes Uvicorn's connection and lifespan shutdown.
+_EMBEDDED_API_SHUTDOWN_GRACE_SECONDS = _MATRIX_HTTP_DRAIN_SECONDS + 5.0
 _EVENT_JOURNAL_CHECK_SECONDS = 30.0
 _FIRST_SYNC_POLL_SECONDS = 0.05
 
@@ -236,6 +239,8 @@ def _raise_embedded_api_server_exit(
 class _SignalAwareUvicornServer(uvicorn.Server):
     """Uvicorn server that sets the shared shutdown event on a signal and stops whenever that event is set."""
 
+    on_stopping: Callable[[], Awaitable[None]] | None = None
+
     def __init__(
         self,
         config: uvicorn.Config,
@@ -261,6 +266,15 @@ class _SignalAwareUvicornServer(uvicorn.Server):
         if self._on_started is not None:
             await self._on_started(bound_host, bound_port)
         logger.info("embedded_api_server_started", host=bound_host, port=bound_port)
+
+    async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
+        """Drain in-process client requests before Uvicorn closes shared lifespan resources."""
+        if self.on_stopping is not None:
+            # Stop accepting direct connections while Matrix handlers finish using the app.
+            for listener in self.servers:
+                listener.close()
+            await self.on_stopping()
+        await super().shutdown(sockets=sockets)
 
     def handle_exit(self, sig: int, frame: FrameType | None) -> None:
         """Surface a signal as the runtime's shutdown request; a SIGINT during shutdown forces exit, as in Uvicorn."""
@@ -298,6 +312,7 @@ class _MultiAgentOrchestrator:
     # The config startup loaded, then each one a reload publishes; every bot reads it here.
     config: Config
     api_enabled: bool = True
+    matrix_http_target: MatrixHttpTarget | None = field(default=None, init=False, repr=False)
     on_session_poisoned: Callable[[str], None] | None = None
     fleet: EntityFleet = field(init=False)
     scheduled_tasks: ScheduledTaskRuntime = field(init=False)
@@ -1841,10 +1856,14 @@ async def _run_api_server(  # noqa: PLR0915
         ws="websockets-sansio",
     )
 
+    target = MatrixHttpTarget(api_main.client_api_app, ensure_app_state(api_main.app).boot_epoch)
+    holder_watcher: asyncio.Task[None] | None = None
+
     async def on_started(bound_host: str, bound_port: int) -> None:
         nonlocal holder_watcher
         gateway_url = await optional_script_gateway_url(runtime_paths, host=bound_host, port=bound_port)
         script_runtime.bind_api(gateway_url)
+        orchestrator.matrix_http_target = target
         if borrowed is not None:
             # Start after binding; Uvicorn skips its shutdown if should_exit is set during startup.
             holder_watcher = asyncio.create_task(
@@ -1852,10 +1871,14 @@ async def _run_api_server(  # noqa: PLR0915
                 name="api_socket_holder_watch",
             )
 
+    async def drain_matrix_http() -> None:
+        orchestrator.matrix_http_target = None
+        await target.drain(timeout_seconds=_MATRIX_HTTP_DRAIN_SECONDS)
+
     server = _SignalAwareUvicornServer(config, shutdown_requested, on_started=on_started)
+    server.on_stopping = drain_matrix_http
     logger.info("embedded_api_server_starting", **api_server.log_context())
     borrowed = None
-    holder_watcher = None
     stack = ExitStack()
     try:
         if api_socket_holder is not None:
@@ -1897,10 +1920,14 @@ async def _run_api_server(  # noqa: PLR0915
                     log_level=log_level,
                 ),
             ):
-                if borrowed is not None:
-                    await server.serve(sockets=borrowed.sockets)
-                else:
-                    await server.serve()
+                try:
+                    if borrowed is not None:
+                        await server.serve(sockets=borrowed.sockets)
+                    else:
+                        await server.serve()
+                finally:
+                    # An aborted serve may not reach Uvicorn's shutdown hook. A finished drain is a no-op here.
+                    await drain_matrix_http()
         except SystemExit as exc:
             _raise_embedded_api_server_exit(api_server, reason="server.serve() raised SystemExit", cause=exc)
     finally:

@@ -9,6 +9,7 @@ import nio
 
 from mindroom.logging_config import get_logger
 from mindroom.matrix.event_types import MINDROOM_SERVER_EVENT_TYPE
+from mindroom.matrix.http_protocol import HTTP_PROTOCOL_VERSION
 from mindroom.matrix.state_failures import StateFailure, state_failure
 from mindroom.matrix_openid import openid_audience
 from mindroom.worker_computer.provider import worker_computer_provider
@@ -31,11 +32,13 @@ def server_state_content(
     runtime_paths: RuntimePaths,
     *,
     api_enabled: bool,
+    matrix_http_device_id: str | None = None,
 ) -> dict[str, object]:
     """Return the origin Chat must open (the OpenID audience), whether the entity has a worker computer, and its role.
 
     Without a usable origin, or with the API off (`mindroom run --no-api`), the content has no origin, which also clears
     what an earlier process published.
+    An active Olm device provides an independent, untrusted discovery hint even without an origin.
     The configured role of an agent or team, which Chat shows under its name, is there whenever it is set.
     """
     content: dict[str, object] = {}
@@ -45,6 +48,8 @@ def server_state_content(
             "api_origin": origin,
             "computer": worker_computer_provider(entity_name, config, runtime_paths) is not None,
         }
+    if api_enabled and matrix_http_device_id and len(matrix_http_device_id) <= 255:
+        content["matrix_http"] = {"v": HTTP_PROTOCOL_VERSION, "device_id": matrix_http_device_id}
     entity = config.agents.get(entity_name) or config.teams.get(entity_name)
     role = entity.role.strip() if entity is not None else ""
     if role:

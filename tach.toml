@@ -3352,6 +3352,10 @@ depends_on = [
 from = ["mindroom.api.workflow_gateway"]
 expose = ["bind_workflow_engine", "router"]
 
+[[interfaces]]
+from = ["mindroom.api.client_api"]
+expose = ["CLIENT_API_ROUTERS", "create_client_api_app", "install_client_api_routes"]
+
 [[modules]]
 path = "mindroom.api.client_api"
 depends_on = [
@@ -5959,6 +5963,7 @@ visibility = ["mindroom.orchestrator"]
 [[modules]]
 path = "mindroom.orchestrator"
 depends_on = [
+    "mindroom.matrix.http_receiver",
     "mindroom.storage_format",
     "mindroom.event_journal.legacy_ledger",
     "mindroom.memory.auto_flush",
@@ -7566,6 +7571,7 @@ depends_on = [
 path = "mindroom.matrix.device_identity"
 depends_on = []
 visibility = [
+    "mindroom.matrix.http_receiver",
     "mindroom.desktop.configuration",
     "mindroom.desktop.native_config",
     "mindroom.cli.desktop",
@@ -7767,10 +7773,93 @@ visibility = ["mindroom.cli.desktop", "mindroom.desktop.native_host"]
 path = "mindroom.desktop.protocol"
 depends_on = ["mindroom.desktop.input", "mindroom.matrix.encrypted_file"]
 
+[[interfaces]]
+from = ["mindroom.matrix.http_protocol"]
+expose = [
+    "DEFAULT_TIMEOUT_MS",
+    "ERROR_CODES",
+    "EXPIRY_GRACE_MS",
+    "HELLO_TIMEOUT_MS",
+    "HTTP_HELLO_REQUEST_TYPE",
+    "HTTP_HELLO_RESPONSE_TYPE",
+    "HTTP_PROTOCOL_VERSION",
+    "HTTP_REQUEST_TYPE",
+    "HTTP_RESPONSE_TYPE",
+    "MAX_ENVELOPE_JSON_BYTES",
+    "MAX_EXPIRES_AHEAD_MS",
+    "MAX_HEADERS_TOTAL_BYTES",
+    "MAX_HEADER_COUNT",
+    "MAX_HEADER_VALUE_BYTES",
+    "MAX_INLINE_BODY_BYTES",
+    "MAX_MXC_BODY_BYTES",
+    "MAX_PATH_BYTES",
+    "MAX_QUERY_BYTES",
+    "MAX_TIMEOUT_MS",
+    "MEDIA_MIMETYPE",
+    "MIN_TIMEOUT_MS",
+    "MXC_IO_MAX_TIMEOUT_MS",
+    "NULL_BODY_STATUSES",
+    "REQUEST_HEADER_ALLOWLIST",
+    "RESPONSE_HEADER_ALLOWLIST",
+    "EncryptedHttpBody",
+    "HttpCapabilities",
+    "HttpHelloRequest",
+    "HttpHelloResponse",
+    "HttpMatrixError",
+    "HttpMatrixRequest",
+    "HttpMatrixResponse",
+    "HttpProtocolError",
+    "encoded_json_size",
+    "filter_request_headers",
+    "filter_response_headers",
+    "now_ms",
+    "request_id_from_content",
+    "validate_http_path",
+]
+
+[[modules]]
+path = "mindroom.matrix.http_protocol"
+depends_on = [
+    "mindroom.matrix.encrypted_file",
+]
+
+[[interfaces]]
+from = ["mindroom.matrix.http_media"]
+expose = ["HttpMediaError", "download_encrypted_http_body", "upload_encrypted_http_body"]
+
+[[modules]]
+path = "mindroom.matrix.http_media"
+depends_on = [
+    "mindroom.matrix.http_protocol",
+    "mindroom.matrix.media",
+]
+
+[[modules]]
+path = "mindroom.matrix.http_asgi"
+depends_on = [
+    "mindroom.api.client_sessions",
+    "mindroom.matrix.http_protocol",
+]
+
+[[modules]]
+path = "mindroom.matrix.http_receiver"
+depends_on = [
+    "mindroom.api.client_sessions",
+    "mindroom.logging_config",
+    "mindroom.matrix.device_identity",
+    "mindroom.matrix.http_asgi",
+    "mindroom.matrix.http_media",
+    "mindroom.matrix.http_protocol",
+    "mindroom.matrix.joined_members",
+    "mindroom.matrix.media",
+    "mindroom.matrix.olm_to_device",
+    "mindroom.matrix_openid",
+]
+
 [[modules]]
 path = "mindroom.matrix.encrypted_file"
 depends_on = []
-visibility = ["mindroom.desktop.protocol", "mindroom.matrix.media", "mindroom.matrix.runtime_media"]
+visibility = ["mindroom.matrix.http_protocol", "mindroom.desktop.protocol", "mindroom.matrix.media", "mindroom.matrix.runtime_media"]
 
 [[modules]]
 path = "mindroom.matrix.inline_media"
@@ -8682,6 +8771,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.bot"
 depends_on = [
+    "mindroom.matrix.http_receiver",
     "mindroom.matrix.provenance",
     "mindroom.turn_rerun",
     "mindroom.active_runs",
@@ -14425,6 +14515,7 @@ visibility = ["mindroom.orchestrator", "mindroom.plugin_testing"]
 [[modules]]
 path = "mindroom.orchestration.server_state"
 depends_on = [
+    "mindroom.matrix.http_protocol",
     "mindroom.matrix_openid",
     "mindroom.worker_computer.provider",
     "mindroom.matrix.state_failures",

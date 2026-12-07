@@ -216,6 +216,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.event_journal.store import EventJournalStore
+    from mindroom.matrix.http_receiver import MatrixHttpTarget
     from mindroom.orchestration.script_runtime import ScriptRuntimeLifecycle
     from mindroom.tool_jobs.runtime import ToolJobRuntime
 
@@ -1058,6 +1059,65 @@ class TestAgentBot(AgentBotTestBase):
             reset_runtime_state()
 
     @pytest.mark.asyncio
+    async def test_matrix_http_drain_leaves_time_for_fastapi_lifespan_shutdown(self, tmp_path: Path) -> None:
+        """A full Matrix grace period must not starve Uvicorn's own shutdown or unbind runtime state early."""
+        runtime = _serving_runtime(self._runtime_paths(tmp_path))
+        shutdown = asyncio.Event()
+        events: list[str] = []
+
+        async def run_orchestrator() -> None:
+            await asyncio.Event().wait()
+
+        async def stuck_matrix_work() -> None:
+            try:
+                await asyncio.Event().wait()
+            finally:
+                events.append("matrix_handler_joined")
+
+        @asynccontextmanager
+        async def lifespan(_app: object) -> AsyncIterator[None]:
+            yield
+            assert get_app_state(api_main.app).embedded is not None
+            events.append("lifespan_shutdown")
+
+        with patch.object(api_main.app.router, "lifespan_context", lifespan):
+            api_task = asyncio.create_task(_run_api_server("127.0.0.1", 0, "ERROR", runtime, shutdown))
+            orchestrator_task = asyncio.create_task(run_orchestrator())
+            shutdown_wait_task = asyncio.create_task(shutdown.wait())
+            monitor = asyncio.create_task(
+                _wait_for_runtime_completion(
+                    orchestrator_task=orchestrator_task,
+                    shutdown_wait_task=shutdown_wait_task,
+                    api_task=api_task,
+                    shutdown_requested=shutdown,
+                    api_server=_EmbeddedApiServerContext(host="127.0.0.1", port=0),
+                ),
+            )
+            tasks = (api_task, orchestrator_task, shutdown_wait_task, monitor)
+            try:
+                await _await_until(lambda: runtime.matrix_http_target is not None)
+                target = runtime.matrix_http_target
+                address = get_api_server_address()
+                assert target is not None
+                assert address is not None
+                target.send_notice(("@alice:example.org", "DEVICE", "pending"), stuck_matrix_work)
+                shutdown.set()
+                await _await_until(lambda: runtime.matrix_http_target is None)
+                assert events == []
+                with pytest.raises(ConnectionRefusedError):
+                    await asyncio.open_connection(address.host, address.port)
+                await monitor
+                await api_task
+            finally:
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+        assert events == ["matrix_handler_joined", "lifespan_shutdown"]
+        assert get_app_state(api_main.app).embedded is None
+
+    @pytest.mark.asyncio
     async def test_run_api_server_fails_fast_when_serve_returns_unexpectedly(self, tmp_path: Path) -> None:
         """server.serve() returning outside shutdown should be a fatal API lifecycle failure."""
 
@@ -1113,6 +1173,8 @@ class TestAgentBot(AgentBotTestBase):
         runtime = _serving_runtime(self._runtime_paths(tmp_path))
         app_state = get_app_state(api_main.app)
 
+        targets: list[MatrixHttpTarget] = []
+
         class ReturningServer:
             should_exit = True
             force_exit = False
@@ -1125,9 +1187,17 @@ class TestAgentBot(AgentBotTestBase):
                 *,
                 on_started: Callable[[str, int], Awaitable[None]] | None = None,
             ) -> None:
-                del on_started
+                self.on_started = on_started
 
             async def serve(self) -> None:
+                assert runtime.matrix_http_target is None
+                assert self.on_started is not None
+                await self.on_started("127.0.0.1", 8765)
+                target = runtime.matrix_http_target
+                assert target is not None
+                assert target.asgi_app is api_main.client_api_app
+                assert target.boot_epoch == app_state.boot_epoch
+                targets.append(target)
                 lent = app_state.runtime
                 assert lent.knowledge_refresh_scheduler is runtime.knowledge_refresh_scheduler
                 assert lent.agent_reply_memberships is runtime.agent_reply_memberships
@@ -1152,6 +1222,9 @@ class TestAgentBot(AgentBotTestBase):
         ):
             await _run_api_server("127.0.0.1", 8765, "INFO", runtime, shutdown_requested)
 
+        assert runtime.matrix_http_target is None
+        assert len(targets) == 1
+        assert targets[0].closing
         assert app_state.embedded is None
         assert app_state.agent_cli_registry is None
         assert api_main.app.state.script_tool_broker is None
