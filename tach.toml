@@ -3948,6 +3948,7 @@ expose = [
     "matches_detached_owner",
     "owned_run",
     "redact_json_text",
+    "sum_usage",
 ]
 
 [[modules]]
@@ -4118,6 +4119,7 @@ expose = [
 path = "mindroom.workflow_runs.limits"
 depends_on = [
     "mindroom.delegation.state",
+    "mindroom.workflow_runs.graph",
     "mindroom.workflow_runs.models",
     "mindroom.workflow_runs.store",
 ]
@@ -4128,9 +4130,11 @@ expose = [
     "WorkflowLimits",
     "budget_exceeded",
     "ceiling",
+    "duration_seconds",
     "fits_ceiling",
     "limit_reached",
     "run_usage",
+    "run_usage_with_breakdown",
     "usd",
     "validate_max_cost_usd",
 ]

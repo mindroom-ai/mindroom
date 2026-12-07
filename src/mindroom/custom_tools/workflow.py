@@ -7,7 +7,6 @@ import hashlib
 import json
 from collections import Counter
 from contextlib import closing, contextmanager
-from datetime import datetime
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import uuid4
@@ -47,7 +46,15 @@ from mindroom.tool_system.worker_routing import durable_conversation_scope
 from mindroom.tools.native_helpers import validate_action_params
 from mindroom.workers.models import ScriptResourceProfileName  # noqa: TC001 - the tool schema reads it at runtime.
 from mindroom.workflow_runs.answers import handle_workflow_answer
-from mindroom.workflow_runs.limits import WorkflowLimits, ceiling, limit_reached, run_usage, validate_max_cost_usd
+from mindroom.workflow_runs.limits import (
+    WorkflowLimits,
+    ceiling,
+    duration_seconds,
+    limit_reached,
+    run_usage,
+    run_usage_with_breakdown,
+    validate_max_cost_usd,
+)
 from mindroom.workflow_runs.models import (
     LIVE_NODE_STATES,
     TERMINAL_RUN_STATES,
@@ -356,6 +363,7 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
         # What each call used, over every time it ran; a call that asked no model has none.
         summary = await asyncio.to_thread(store.usage_summary, run.run_id, attempt=run.attempt)
         used = summary.by_node
+        usage, breakdown = await asyncio.to_thread(run_usage_with_breakdown, store, run.run_id, summary, listed)
         status: dict[str, Any] = {
             "run_id": run.run_id,
             "title": run.title,
@@ -369,7 +377,8 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
             "runtime_seconds_left": run.runtime_seconds_left,
             "logs": [_clip(line, _LOG_LINE_CHARS) for line in logs],
             "counts": dict(Counter(node.state.value for node in calls)),
-            "usage": await asyncio.to_thread(run_usage, store, run.run_id, root_summary=summary),
+            "usage": usage,
+            "breakdown": breakdown,
             "waiting": [
                 {"id": f"n{node.seq}", "label": node.label, "waiting_on": node.waiting_on}
                 for node in calls
@@ -829,19 +838,6 @@ async def _workflow_job_outcome(engine: WorkflowEngine, run: WorkflowRun) -> Bac
     return BackgroundOutcome(status, text, encode_result_payload(ToolResultPayload(value=text)))
 
 
-def _duration_seconds(started_at: str | None, ended_at: str | None) -> float | None:
-    """Return elapsed wall-clock seconds from the stored timestamps, if both are usable."""
-    if started_at is None or ended_at is None:
-        return None
-    try:
-        start = datetime.fromisoformat(started_at)
-        end = datetime.fromisoformat(ended_at)
-        delta = (end - start).total_seconds()
-    except (TypeError, ValueError):
-        return None
-    return round(max(0.0, delta), 3)
-
-
 def _node_metadata(node: WorkflowNode) -> dict[str, object]:
     return {
         "id": f"n{node.seq}",
@@ -853,7 +849,7 @@ def _node_metadata(node: WorkflowNode) -> dict[str, object]:
         "cached": node.cached,
         "started_at": node.started_at,
         "ended_at": node.ended_at,
-        "duration_seconds": _duration_seconds(node.started_at, node.ended_at),
+        "duration_seconds": duration_seconds(node.started_at, node.ended_at),
     }
 
 
