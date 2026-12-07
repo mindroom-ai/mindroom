@@ -4095,7 +4095,6 @@ depends_on = [
     "mindroom.workflow_runs.store",
     "mindroom.workflow_runs.structured",
     "mindroom.budgets.pricing",
-    "mindroom.script_runs.models",
     "mindroom.logging_config",
     "mindroom.script_runs.broker",
     "mindroom.event_journal",
@@ -4292,6 +4291,7 @@ expose = [
     "saved_source",
     "set_status",
     "settle_from_handle",
+    "sleep_remaining",
     "start_gated",
     "submit_node",
 ]

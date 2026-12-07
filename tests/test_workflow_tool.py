@@ -2148,6 +2148,8 @@ async def test_workflow_help_teaches_the_sdk_and_lists_available_agents_models_a
         )
     )
     assert "[a-z0-9][a-z0-9_-]{0,63}" in guide
+    for contract in ("i in e.errors", "e.errors.items()", "Exit code N", "Output:", "Stderr:", "2>/dev/null"):
+        assert contract in guide
     assert 'tool("filesystem.write_file", path=..., content=json.dumps(value, indent=2))' in guide
     assert "3-6 word" in guide
     assert f"\nModels {catalog}\n" in guide

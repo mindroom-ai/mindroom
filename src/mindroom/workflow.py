@@ -155,9 +155,12 @@ class ToolError(WorkflowError):
 class PartialFailure(WorkflowError):  # noqa: N818 - the name the workflow's author catches.
     """Some calls of a foreach() or parallel() failed.
 
-    ok: the results that succeeded, in order.
-    results: one entry per position; a failed position holds None, so check `errors`, since None can also be a real result.
-    errors: {position: exception}. items: the foreach items.
+    `ok` is a list of succeeded results in input order.
+    `results` is a list in input order with None at failed positions. None can also be a real result, so check
+    `i in e.errors`. `errors` is a `dict[int, BaseException]` keyed by 0-based position for failures only;
+    iterate `for i, exc in e.errors.items()`, not `zip(e.items, e.errors)`.
+    `items` is the original foreach() input list in input order, retaining the original items at failed positions,
+    or None for parallel().
     """
 
     def __init__(self, results: list[object], errors: dict[int, BaseException], items: list[object] | None) -> None:
@@ -176,7 +179,12 @@ def _describe(error: BaseException) -> str:
 
 @dataclass(frozen=True, slots=True)
 class ShellResult:
-    """How a `shell()` command ended: `ok` is `exit_code == 0`, `output` its last lines."""
+    """How a `shell()` command ended: `ok` is `exit_code == 0`; `exit_code` is the integer exit status.
+
+    `output` is combined formatted text (last 50 KiB per stream, subject to tailing): stdout then `Stderr:` on
+    exit 0; `Exit code N` then `Output:`/`Stderr:` on non-zero exit; `Stopped after Ns.` followed by any output
+    sections on timeout. Empty streams are omitted and tail notices may appear.
+    """
 
     ok: bool
     exit_code: int
@@ -855,10 +863,11 @@ def shell(
 ) -> ShellResult:
     """Run a command with the owner's shell tool; returns ShellResult(ok, exit_code, output) and never raises on a non-zero exit.
 
-    `output` is the last `tail` lines. With cached=False the command runs again on every resume.
+    See ShellResult for the combined stdout/stderr layout. To keep stderr out of successful output, redirect it
+    in the command with `2>/tmp/err.log` or `2>/dev/null`. Redirect stdout to a file if you need more than the tail.
+    With cached=False the command runs again on every resume.
     `workdir` changes only this command's starting directory, not the workspace.
     `name` labels the command in the run view and is ignored outside durable workflows.
-    shell() returns at most the last 50 KiB of output; redirect to a file and read it for more.
     """
     extra = {
         key: value
