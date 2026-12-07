@@ -124,10 +124,15 @@ def _new_session_state() -> IngestionSessionState:
     }
 
 
-async def migrate_legacy_knowledge_graph_ingestion_state(runtime_paths: RuntimePaths, config: Config) -> int:
+async def migrate_legacy_knowledge_graph_ingestion_state(
+    runtime_paths: RuntimePaths,
+    config: Config,
+    *,
+    blockers: list[str] | None = None,
+) -> int:
     """Convert progress for every resolvable graph, without starting ingestion or creating databases."""
     return await run_blocking_until_complete(
-        migrate_ingestion_progress,
+        partial(migrate_ingestion_progress, blockers=blockers),
         runtime_paths,
         config,
         _new_session_state,

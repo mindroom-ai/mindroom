@@ -34,6 +34,7 @@ from mindroom.automations.runner import AutomationRunner
 from mindroom.background_tasks import (
     SupervisedLoop,
     create_background_task,
+    run_blocking_until_complete,
     wait_for_background_tasks,
 )
 from mindroom.budgets.monitor import BudgetMonitor
@@ -57,11 +58,9 @@ from mindroom.hooks.execution import emit, service_bot_ready_emission
 from mindroom.hooks.registry import HookRegistry, HookRegistryLifetime, HookRegistryState
 from mindroom.hooks.types import EVENT_CONFIG_RELOADED
 from mindroom.integrations import bind_integrations, unbind_integrations
-from mindroom.knowledge.git_source import migrate_legacy_knowledge_git_checkouts
 from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler, runtime_refresh_scheduler
 from mindroom.knowledge.status import reconcile_knowledge_mode_transition_states
 from mindroom.knowledge.watch import KnowledgeSourceWatcher
-from mindroom.knowledge_graph.ingestion import migrate_legacy_knowledge_graph_ingestion_state
 from mindroom.knowledge_graph.runtime import KnowledgeGraphRuntime
 from mindroom.listening.service import ListeningService
 from mindroom.matrix.health import reset_matrix_sync_health
@@ -71,9 +70,7 @@ from mindroom.matrix.users import load_agent_user
 from mindroom.matrix_rtc.call_manager import preload_matrix_call_dependencies
 from mindroom.mcp.manager import MCPServerManager
 from mindroom.mcp.toolkit import bind_mcp_server_manager
-from mindroom.memory.auto_flush import MemoryAutoFlushService, migrate_legacy_auto_flush_state
-from mindroom.memory.legacy_team_memory import migrate_team_memory
-from mindroom.oauth.spotify import migrate_legacy_spotify_credentials
+from mindroom.memory.auto_flush import MemoryAutoFlushService
 from mindroom.plugin_lifecycle import PluginLifespans
 from mindroom.providers.model_http_client import aclose_model_http_client
 from mindroom.response_activity import ActiveResponseIdentity
@@ -93,11 +90,10 @@ from mindroom.runtime_state import (
     set_runtime_starting,
 )
 from mindroom.scheduling.runtime import ScheduledTaskRuntime
-from mindroom.session_storage.agent_storage import prepare_configured_conversation_storage
 from mindroom.skill_learning.runner import SkillReviewRunner
-from mindroom.slack.legacy_watch_migration import migrate_startup_slack_watches
 from mindroom.startup_errors import EventJournalLostError, MatrixSessionPoisonedError, PermanentStartupError
 from mindroom.startup_maintenance import StartupMaintenanceController
+from mindroom.storage_format import check_storage_format, finalize_storage_format
 from mindroom.token_counting.families import start_loading_o200k
 from mindroom.tool_system.plugin_imports import PluginValidationError
 from mindroom.tool_system.plugins import (
@@ -151,7 +147,7 @@ from .orchestration.runtime import (
 )
 from .orchestration.script_checks import build_script_check_tick_runner
 from .orchestration.script_runtime import ScriptRuntimeLifecycle, build_script_runtime, optional_script_gateway_url
-from .orchestration.storage_preparation import prepare_runtime_storage
+from .orchestration.storage_preparation import prepare_configured_storage, prepare_runtime_storage
 from .orchestration.thread_auto_reopen_runtime import ThreadAutoReopenCoordinator
 from .orchestration.thread_snooze_runtime import ThreadSnoozeRuntimeCoordinator
 from .orchestration.todo_poke_runtime import TodoPokeRuntimeCoordinator
@@ -177,6 +173,7 @@ if TYPE_CHECKING:
     from mindroom.event_journal.store import EventJournalStore
     from mindroom.event_journal.views import ApprovalDeliveryView
     from mindroom.matrix.users import AgentMatrixUser
+    from mindroom.storage_format import VolumeFormatStatus
 
     from .config.main import Config
     from .constants import RuntimePaths
@@ -1109,7 +1106,8 @@ class _MultiAgentOrchestrator:
                 update_runtime_state=not self.running,
             )
             self.agent_reply_memberships.invalidate(config, reason="initial_config")
-            await self._bind_event_journal()
+            if not self._journal_held:
+                await self._bind_event_journal()
             await self._tool_job_runtime.initialize()
         except BaseException:
             dispose_plugins(generation)
@@ -1596,7 +1594,7 @@ class _MultiAgentOrchestrator:
         finally:
             await self._script_runtime.reopen_script_calls()
 
-    async def _bind_event_journal(self) -> None:
+    async def _bind_event_journal(self, *, blockers: list[str] | None = None) -> None:
         """Refuse startup unless the configured database is this install's journal.
 
         Runs before any bot is created, so a store this install is not bound to
@@ -1618,7 +1616,7 @@ class _MultiAgentOrchestrator:
             msg = "Another MindRoom runtime is already using this event journal"
             raise PermanentStartupError(msg)
         self._journal_held = True
-        await import_all_legacy_ledger_files(store, storage_path=self.runtime_paths.storage_root)
+        await import_all_legacy_ledger_files(store, storage_path=self.runtime_paths.storage_root, blockers=blockers)
         # Every bot follows the paused replies of its principal from these on.
         await store.load_approval_signals()
         # Each paused turn ends as its approval does: the approval's end is the one place every paused turn ends.
@@ -2216,6 +2214,8 @@ async def main(
     Two runtimes on one storage root would both answer every message and take
     each other's replies over, so the second refuses to start.
     """
+    # The lock creates tracking/runtime.lock, so refuse incompatible storage before even taking it.
+    initial_statuses = await run_blocking_until_complete(check_storage_format, runtime_paths)
     runtime_lock = try_exclusive_file_lock(tracking_dir(runtime_paths) / "runtime.lock")
     if runtime_lock is None:
         msg = f"Another MindRoom is already running with the storage at {runtime_paths.storage_root}"
@@ -2224,6 +2224,7 @@ async def main(
         await _run_runtime(
             log_level,
             runtime_paths,
+            initial_statuses=initial_statuses,
             api=api,
             api_port=api_port,
             api_host=api_host,
@@ -2237,6 +2238,7 @@ async def _run_runtime(  # noqa: C901, PLR0915
     log_level: str,
     runtime_paths: RuntimePaths,
     *,
+    initial_statuses: tuple[VolumeFormatStatus, ...],
     api: bool,
     api_port: int,
     api_host: str,
@@ -2280,7 +2282,7 @@ async def _run_runtime(  # noqa: C901, PLR0915
         # The first start after an upgrade converts every conversation database before the API binds, which can take
         # minutes, so probes meanwhile see a live process that is not ready yet instead of a closed port.
         with ExitStack() as probes:
-            await prepare_runtime_storage(
+            pre_blockers = await prepare_runtime_storage(
                 runtime_paths,
                 before_conversion=(
                     partial(
@@ -2298,21 +2300,21 @@ async def _run_runtime(  # noqa: C901, PLR0915
             )
             # Before the API serves and before the homeserver answers, so the dashboard has this one load meanwhile.
             startup_config = await load_startup_config(runtime_paths, api_enabled=api)
-            await migrate_team_memory(runtime_paths, startup_config)
-            await migrate_legacy_spotify_credentials(runtime_paths, startup_config)
-            await prepare_configured_conversation_storage(runtime_paths, startup_config)
-            await migrate_legacy_auto_flush_state(runtime_paths, startup_config)
-            await migrate_legacy_knowledge_graph_ingestion_state(runtime_paths, startup_config)
-            await migrate_startup_slack_watches(runtime_paths, startup_config)
-            await migrate_legacy_knowledge_git_checkouts(runtime_paths, startup_config)
+            post_blockers = await prepare_configured_storage(runtime_paths, startup_config)
 
-        logger.info("Starting orchestrator...")
-        orchestrator = _MultiAgentOrchestrator(
-            runtime_paths=runtime_paths,
-            config=startup_config,
-            api_enabled=api,
-            on_session_poisoned=request_poisoned_session_shutdown,
-        )
+            logger.info("Starting orchestrator...")
+            orchestrator = _MultiAgentOrchestrator(
+                runtime_paths=runtime_paths,
+                config=startup_config,
+                api_enabled=api,
+                on_session_poisoned=request_poisoned_session_shutdown,
+            )
+            # Hold the journal and finish its legacy imports before serving API requests or starting bots.
+            blockers = [*pre_blockers, *post_blockers]
+            await orchestrator._bind_event_journal(blockers=blockers)
+            await run_blocking_until_complete(
+                partial(finalize_storage_format, runtime_paths, blockers=blockers, initial_statuses=initial_statuses),
+            )
         # Before the config watcher starts, so it covers every included file while startup waits.
         orchestrator.config_reload.record_load_sources(startup_config.source_files, loaded=True)
         config_reload = orchestrator.config_reload

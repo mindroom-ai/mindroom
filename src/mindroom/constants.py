@@ -498,15 +498,26 @@ class RuntimePaths:
         return hashlib.sha256(json.dumps(inputs, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
+def _storage_volume_path(path: Path, *, base_dir: Path | None = None) -> Path:
+    """Canonicalize a healthy volume, but preserve broken roots for startup diagnostics."""
+    try:
+        path = path.expanduser()
+        if base_dir is not None:
+            path = base_dir / path
+        return path if path.is_symlink() and not path.exists() else path.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return path
+
+
 def resolve_session_state_root(state_root: Path, runtime_paths: RuntimePaths) -> Path:
     """Map a canonical state root into optional dedicated session storage."""
     configured_root = runtime_paths.env_value(runtime_env_policy.SESSION_STORAGE_PATH_ENV)
     if configured_root is None:
         return state_root
 
-    session_storage_root = Path(configured_root).expanduser()
-    if not session_storage_root.is_absolute():
-        session_storage_root = runtime_paths.config_dir / session_storage_root
+    session_storage_root = _storage_volume_path(Path(configured_root), base_dir=runtime_paths.config_dir)
+    if state_root == runtime_paths.storage_root:
+        return session_storage_root
     session_storage_root = session_storage_root.resolve()
     canonical_storage_root = runtime_paths.storage_root.expanduser().resolve()
     canonical_state_root = state_root.expanduser().resolve()
@@ -597,7 +608,7 @@ def _storage_root_from_env_values(env_file_values: dict[str, str], *, config_dir
     value = env_file_values.get("MINDROOM_STORAGE_PATH")
     if value is None or not value.strip():
         return None
-    return _resolve_runtime_relative_path(value, base_dir=config_dir)
+    return _storage_volume_path(Path(value), base_dir=config_dir)
 
 
 def _control_state_root_from_env_values(env_values: Mapping[str, str], *, config_dir: Path) -> Path | None:
@@ -608,7 +619,11 @@ def _control_state_root_from_env_values(env_values: Mapping[str, str], *, config
 
 
 def _default_control_state_root(storage_root: Path) -> Path:
-    return (storage_root / "control_state").resolve()
+    path = storage_root / "control_state"
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return path  # The startup gate diagnoses the malformed storage root before using this path.
 
 
 def resolve_runtime_paths(
@@ -617,10 +632,12 @@ def resolve_runtime_paths(
     config_dir: Path | None = None,
     storage_path: Path | None = None,
     process_env: dict[str, str] | None = None,
+    env_file_source: Path | None = None,
 ) -> RuntimePaths:
     """Resolve the runtime config/env/storage paths for one execution context.
 
     An explicit ``config_dir`` anchors relative paths and ``.env`` independently of the resolved config file.
+    ``env_file_source`` reads a staged .env as if installed beside the target config.
     This is a pure resolver. It does not mutate `os.environ` or any module globals.
     """
     resolved_config_arg = Path(config_path).expanduser().resolve() if config_path is not None else None
@@ -628,19 +645,19 @@ def resolve_runtime_paths(
     resolved_config_path = resolved_config_arg or find_config_path(process_env=resolved_process_env)
     config_dir = config_dir.expanduser().resolve() if config_dir is not None else resolved_config_path.parent
     env_path = config_dir / ".env"
-    env_file_values = _runtime_env_file_values_for_path(env_path, resolved_process_env)
+    env_file_values = _runtime_env_file_values_for_path(env_file_source or env_path, resolved_process_env)
 
     configured_storage_root = resolved_process_env.get("MINDROOM_STORAGE_PATH", "").strip()
-    configured_storage_path = Path(configured_storage_root).expanduser().resolve() if configured_storage_root else None
+    configured_storage_path = _storage_volume_path(Path(configured_storage_root)) if configured_storage_root else None
 
     if storage_path is not None:
-        resolved_storage_root = Path(storage_path).expanduser().resolve()
+        resolved_storage_root = _storage_volume_path(Path(storage_path))
     elif configured_storage_path is not None:
         resolved_storage_root = configured_storage_path
     elif env_storage_root := _storage_root_from_env_values(env_file_values, config_dir=config_dir):
         resolved_storage_root = env_storage_root
     else:
-        resolved_storage_root = (config_dir / "mindroom_data").resolve()
+        resolved_storage_root = _storage_volume_path(config_dir / "mindroom_data")
     resolved_control_state_root = _control_state_root_from_env_values(
         resolved_process_env,
         config_dir=config_dir,

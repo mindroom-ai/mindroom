@@ -120,14 +120,21 @@ def _read_ledger(path: Path) -> object:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-async def import_all_legacy_ledger_files(store: EventJournalStore, *, storage_path: Path) -> int:
+async def import_all_legacy_ledger_files(
+    store: EventJournalStore,
+    *,
+    storage_path: Path,
+    blockers: list[str] | None = None,
+) -> int:
     """Import ledgers for all agents after taking the journal's lease; return the number of turns written."""
+    pending = [] if blockers is None else blockers
     directory = legacy_responses_file_path(storage_path, "x").parent
     try:
         if directory.is_symlink() or not directory.is_dir():
             return 0
         paths = sorted(path for path in directory.iterdir() if path.name.endswith(_LEDGER_SUFFIX))
     except OSError as exc:
+        pending.append(f"handled_turn_ledger: cannot list {directory}")
         logger.warning("Handled-turn ledger migration could not list files", path=str(directory), error=str(exc))
         return 0
     imported = 0
@@ -136,7 +143,9 @@ async def import_all_legacy_ledger_files(store: EventJournalStore, *, storage_pa
         try:
             if agent_name and path.is_file(follow_symlinks=False):
                 imported += await import_legacy_ledger_file(store.turn_records(agent_name), path=path)
-        except (OSError, OverflowError, ValueError) as exc:
+        except (OSError, OverflowError, RecursionError, ValueError) as exc:
+            if isinstance(exc, OSError):
+                pending.append(f"handled_turn_ledger: skipped {path}")
             logger.warning(
                 "Handled-turn ledger migration skipped a file",
                 path=str(path),

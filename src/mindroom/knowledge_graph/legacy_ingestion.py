@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import stat
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from mindroom.durable_write import write_json_file_durable
@@ -38,39 +39,60 @@ def migrate_ingestion_progress(
     config: Config,
     new_session_state: Callable[[], IngestionSessionState],
     translate_markers: _MarkerTranslator,
+    *,
+    blockers: list[str] | None = None,
 ) -> int:
     """Convert the legacy progress files, resolving graphs only once a file needs migration."""
+    pending = [] if blockers is None else blockers
     directory = runtime_paths.storage_root / "knowledge_graph" / "ingestion"
     scopes: dict[str, GraphScope | None] | None = None
-    migrated = 0
-    for path, state, legacy in _legacy_graphs(directory):
+
+    def is_active(graph: str) -> bool:
+        nonlocal scopes
         if scopes is None:
-            scopes = _migration_scopes(config, runtime_paths)
-        if path.stem not in scopes:
-            logger.debug("Knowledge graph migration skipped an orphaned graph", graph=path.stem)
+            scopes = _migration_scopes(config, runtime_paths, pending)
+        return graph in scopes
+
+    migrated = 0
+    for path, state, legacy in _legacy_graphs(directory, pending):
+        history = sum(entry.old_marker for entry in legacy.values())
+        active = (state is None or history > 0) and is_active(path.stem)
+        if state is None:
+            if active:
+                pending.append(f"knowledge_graph: could not read {path}")
             continue
-        scope = scopes[path.stem]
-        storage = None
-        if history_count := sum(entry.old_marker for entry in legacy.values()):
-            if scope is None:
-                logger.warning(
-                    "Knowledge graph legacy cursors unresolved in a shared workspace",
-                    graph=path.stem,
-                    unresolved_count=history_count,
-                )
-            else:
-                storage = _migration_storage(scope, config, runtime_paths)
-        changed = _convert_graph_progress(path, legacy, storage, new_session_state, translate_markers)
-        if changed:
-            state["sessions"].update(changed)
-            try:
-                write_json_file_durable(path, state, strict_atomic_replace=True)
-            except (OSError, ValueError, RuntimeError) as exc:
-                logger.warning("Could not save migrated graph ingestion progress", path=str(path), error=str(exc))
-                continue
+        scope = scopes.get(path.stem) if scopes is not None else None
+        storage = _migration_storage(scope, config, runtime_paths, pending) if history and scope is not None else None
+        if history and active and scope is None:
+            pending.append(f"knowledge_graph: unresolved shared-workspace legacy cursors in {path.stem}")
+            logger.warning(
+                "Knowledge graph legacy cursors unresolved in a shared workspace",
+                graph=path.stem,
+                unresolved_count=history,
+            )
+        changed = _convert_graph_progress(path, legacy, storage, new_session_state, translate_markers, pending)
+        if _save_graph_progress(path, state, changed):
             migrated += len(changed)
-            logger.info("Migrated knowledge graph ingestion progress", graph=path.stem, migrated_count=len(changed))
+        elif is_active(path.stem):
+            pending.append(f"knowledge_graph: could not save {path}")
     return migrated
+
+
+def _save_graph_progress(
+    path: Path,
+    state: dict[str, Any],
+    changed: dict[str, dict[str, Any]],
+) -> bool:
+    if not changed:
+        return True
+    state["sessions"].update(changed)
+    try:
+        write_json_file_durable(path, state, strict_atomic_replace=True)
+    except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+        logger.warning("Could not save migrated graph ingestion progress", path=str(path), error=str(exc))
+        return False
+    logger.info("Migrated knowledge graph ingestion progress", graph=path.stem, migrated_count=len(changed))
+    return True
 
 
 class _LegacySession(NamedTuple):
@@ -88,41 +110,59 @@ def _legacy_sessions(sessions: dict[str, Any]) -> Iterator[tuple[str, _LegacySes
             yield session_id, _LegacySession(entry, markers, old_marker)
 
 
-def _legacy_graphs(directory: Path) -> Iterator[tuple[Path, dict[str, Any], dict[str, _LegacySession]]]:
+def _legacy_graphs(
+    directory: Path,
+    blockers: list[str],
+) -> Iterator[tuple[Path, dict[str, Any] | None, dict[str, _LegacySession]]]:
     try:
-        if directory.parent.is_symlink() or directory.is_symlink() or not directory.is_dir():
+        if not all(stat.S_ISDIR(path.lstat().st_mode) for path in (directory.parent, directory)):
             return
         # Path.glob suppresses scan errors, making unreadable directories look empty.
         paths = sorted(path for path in directory.iterdir() if path.name.endswith(".json"))
+    except (FileNotFoundError, NotADirectoryError):
+        return
     except OSError as exc:
+        blockers.append(f"knowledge_graph: cannot list {directory}")
         logger.warning("Knowledge graph migration could not list ingestion files", path=str(directory), error=str(exc))
         return
     for path in paths:
         try:
-            if not path.is_file(follow_symlinks=False):
-                continue
-            state = json.loads(path.read_text(encoding="utf-8"))
-            if not isinstance(state, dict) or not isinstance(sessions := state.get("sessions"), dict):
-                logger.warning("Invalid knowledge graph ingestion progress", path=str(path))
-                continue
-            if legacy := dict(_legacy_sessions(sessions)):
-                yield path, state, legacy
-        except (OSError, ValueError, RuntimeError) as exc:
+            if (result := _read_legacy_graph(path)) is not None:
+                yield path, *result
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except (OSError, ValueError, RecursionError) as exc:
             logger.warning("Knowledge graph migration skipped a file", path=str(path), error_type=type(exc).__name__)
+            if isinstance(exc, OSError):
+                yield path, None, {}
 
 
-def _migration_scopes(config: Config, runtime_paths: RuntimePaths) -> dict[str, GraphScope | None]:
+def _read_legacy_graph(path: Path) -> tuple[dict[str, Any], dict[str, _LegacySession]] | None:
+    if not stat.S_ISREG(path.lstat().st_mode):
+        return None
+    state = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(state, dict) or not isinstance(sessions := state.get("sessions"), dict):
+        logger.warning("Invalid knowledge graph ingestion progress", path=str(path))
+        return None
+    return (state, legacy) if (legacy := dict(_legacy_sessions(sessions))) else None
+
+
+def _migration_scopes(config: Config, runtime_paths: RuntimePaths, pending: list[str]) -> dict[str, GraphScope | None]:
     scopes: dict[str, GraphScope | None] = {}
     for agent in config.agents:
         try:
             instances = agent_instances(config, runtime_paths, [agent])
-        except (OSError, ValueError, RuntimeError) as exc:
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+            if isinstance(exc, OSError | sqlite3.Error):
+                pending.append(f"knowledge_graph: could not list instances of {agent}")
             logger.warning("Knowledge graph migration could not list agent instances", agent=agent, error=str(exc))
             continue
         for name, requester in instances:
             try:
                 scope = graph_scope_for_instance(name, requester, config, runtime_paths)
-            except (OSError, ValueError, RuntimeError) as exc:
+            except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+                if isinstance(exc, OSError | sqlite3.Error):
+                    pending.append(f"knowledge_graph: could not resolve scope for {name}")
                 logger.warning("Knowledge graph migration skipped an agent scope", agent=name, error=str(exc))
                 continue
             graph = scope.graph_name
@@ -133,13 +173,20 @@ def _migration_scopes(config: Config, runtime_paths: RuntimePaths) -> dict[str, 
     return scopes
 
 
-def _migration_storage(scope: GraphScope, config: Config, runtime_paths: RuntimePaths) -> ConversationStore | None:
+def _migration_storage(
+    scope: GraphScope,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    pending: list[str],
+) -> ConversationStore | None:
     try:
         path = agent_session_database_path(scope.agent_name, config, runtime_paths, scope.execution_identity)
         if (storage := open_prepared_conversation_store(path)) is not None:
             return storage
         logger.warning("Knowledge graph migration could not find the session database", graph=scope.graph_name)
     except (OSError, TypeError, ValueError, RuntimeError, sqlite3.Error) as exc:
+        if isinstance(exc, OSError | sqlite3.Error):
+            pending.append(f"knowledge_graph: could not read the session database for {scope.graph_name}")
         logger.warning(
             "Knowledge graph migration could not read the session database",
             graph=scope.graph_name,
@@ -154,6 +201,7 @@ def _convert_graph_progress(
     storage: ConversationStore | None,
     new_session_state: Callable[[], IngestionSessionState],
     translate_markers: _MarkerTranslator,
+    pending: list[str],
 ) -> dict[str, dict[str, Any]]:
     changed = {}
     for session_id, candidate in legacy.items():
@@ -164,6 +212,9 @@ def _convert_graph_progress(
             try:
                 current = translate_markers(markers, matrix_turns(storage, session_id))
             except Exception as exc:
+                # Only active graphs receive a storage handle. Preserve their retryable failures.
+                if isinstance(exc, OSError | sqlite3.Error):
+                    pending.append(f"knowledge_graph: could not read session {session_id} for {path.stem}")
                 # Like the runtime reader, isolate any decode failure to the session whose rows we read.
                 logger.warning(
                     "Knowledge graph migration skipped a session",

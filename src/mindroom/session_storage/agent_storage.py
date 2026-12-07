@@ -129,9 +129,14 @@ def agent_session_database_path(
     return TableNames(agent_name).database_path(resolved_storage.session_state_root)
 
 
-async def prepare_configured_conversation_storage(runtime_paths: RuntimePaths, config: Config) -> None:
+async def prepare_configured_conversation_storage(
+    runtime_paths: RuntimePaths,
+    config: Config,
+    *,
+    blockers: list[str] | None = None,
+) -> None:
     """Prepare existing configured agent and team databases before translating older progress cursors."""
-    await migrate_configured_conversation_storage(runtime_paths, config, agent_session_database_path)
+    await migrate_configured_conversation_storage(runtime_paths, config, agent_session_database_path, blockers=blockers)
 
 
 __all__ = [

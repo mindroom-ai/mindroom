@@ -135,10 +135,15 @@ def _new_conversation() -> FlushConversationState:
     return {"updated_at": 0, "seq": None, "failures": 0, "failing_since": 0, "retry_at": 0}
 
 
-async def migrate_legacy_auto_flush_state(runtime_paths: RuntimePaths, config: Config) -> int:
+async def migrate_legacy_auto_flush_state(
+    runtime_paths: RuntimePaths,
+    config: Config,
+    *,
+    blockers: list[str] | None = None,
+) -> int:
     """Convert the old progress cursors before the auto-flush worker starts, even if disabled."""
     return await run_blocking_until_complete(
-        migrate_auto_flush_progress,
+        partial(migrate_auto_flush_progress, blockers=blockers),
         tracking_dir(runtime_paths) / _STATE_FILENAME,
         runtime_paths,
         config,

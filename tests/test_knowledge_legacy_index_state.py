@@ -19,6 +19,7 @@ import mindroom.knowledge.legacy_index_state as legacy_module
 from mindroom.config.agent import AgentConfig
 from mindroom.config.knowledge import KnowledgeBaseConfig
 from mindroom.config.main import Config
+from mindroom.constants import resolve_runtime_paths
 from mindroom.embeddings.errors import EmbedderRequestError
 from mindroom.knowledge.availability import KnowledgeAvailability
 from mindroom.knowledge.index_metadata import load_publication, load_refresh_status, publication_path
@@ -26,11 +27,13 @@ from mindroom.knowledge.legacy_index_state import migrate_knowledge_index_state
 from mindroom.knowledge.refresh_worker import _refresh_knowledge_binding as refresh_knowledge_binding
 from mindroom.knowledge.registry import get_published_index, published_index_storage_path, resolve_published_index_key
 from mindroom.knowledge.vector_store import KnowledgeCollection, list_collection_names
+from mindroom.orchestration.storage_preparation import prepare_runtime_storage
+from mindroom.storage_format import finalize_storage_format
 from tests.conftest import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 from tests.knowledge_test_support import install_knowledge_embedder, row_paths
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterator, Sequence
 
     from mindroom.constants import RuntimePaths
 
@@ -312,6 +315,72 @@ async def test_a_second_start_changes_nothing_and_an_interrupted_conversion_fini
     assert {path.name: path.read_bytes() for path in storage.iterdir() if path.suffix == ".json"} == converted
 
 
+@pytest.mark.asyncio
+async def test_cleanup_retry_preserves_a_publication_written_by_refresh(
+    tmp_path: Path,
+    embedder: _RecordingEmbedder,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A legacy cleanup failure cannot replay an older publication over a subsequent refresh."""
+    del embedder
+    config, runtime_paths, storage = _install("two_publications", tmp_path)
+    state_file = storage / "indexing_settings.json"
+    unlink = Path.unlink
+
+    def deny_state_unlink(path: Path, *, missing_ok: bool = False) -> None:
+        if path == state_file:
+            msg = "cannot unlink legacy state"
+            raise PermissionError(msg)
+        unlink(path, missing_ok=missing_ok)
+
+    blockers: list[str] = []
+    with monkeypatch.context() as failure:
+        failure.setattr(Path, "unlink", deny_state_unlink)
+        await migrate_knowledge_index_state(runtime_paths, blockers=blockers)
+    assert blockers == [f"knowledge_index_state: cannot remove legacy state in {storage}"]
+    assert state_file.is_file()
+    converted = load_publication(storage)
+    assert converted is not None
+
+    (tmp_path / "docs" / "a.md").write_text("new publication after cleanup failed", encoding="utf-8")
+    assert (await refresh_knowledge_binding("docs", config=config, runtime_paths=runtime_paths)).published
+    refreshed = load_publication(storage)
+    assert refreshed is not None
+    assert refreshed.source_signature != converted.source_signature
+
+    retry_blockers: list[str] = []
+    await migrate_knowledge_index_state(runtime_paths, blockers=retry_blockers)
+    assert retry_blockers == []
+    assert not any((storage / name).exists() for name in _LEGACY_FILES)
+    assert load_publication(storage) == refreshed
+
+
+@pytest.mark.asyncio
+async def test_unreadable_publication_blocks_conversion_and_cleanup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An I/O error must not be interpreted as a missing or malformed publication."""
+    _config, runtime_paths, storage = _install("two_publications", tmp_path)
+    publication_file = publication_path(storage)
+    publication_file.write_text("{}", encoding="utf-8")
+    read_text = Path.read_text
+
+    def deny_publication_read(path: Path, *, encoding: str | None = None) -> str:
+        if path == publication_file:
+            msg = "cannot read publication"
+            raise PermissionError(msg)
+        return read_text(path, encoding=encoding)
+
+    blockers: list[str] = []
+    with monkeypatch.context() as failure:
+        failure.setattr(Path, "read_text", deny_publication_read)
+        await migrate_knowledge_index_state(runtime_paths, blockers=blockers)
+    assert blockers == [f"knowledge_index_state: cannot read publication in {storage}"]
+    assert publication_file.read_text(encoding="utf-8") == "{}"
+    assert (storage / "indexing_settings.json").is_file()
+
+
 async def _convert_failing_every_collection_upgrade(
     runtime_paths: RuntimePaths,
     monkeypatch: pytest.MonkeyPatch,
@@ -434,3 +503,52 @@ async def test_a_collection_an_unfinished_record_names_is_resumed(
     result = await refresh_knowledge_binding("docs", config=config, runtime_paths=runtime_paths)
     assert result.published
     assert embedder.texts == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("location", ["knowledge_db", "knowledge_db/private", "state_file"])
+async def test_retryable_index_scan_or_cleanup_withholds_the_stamp(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    location: str,
+) -> None:
+    """An unreadable scan or failed cleanup leaves legacy index state behind for the bridge to retry."""
+    root = tmp_path / "data"
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=root, process_env={})
+    legacy = root / "knowledge_db" / "private" / "namespace" / "knowledge_db" / "base" / "indexing_settings.json"
+    legacy.parent.mkdir(parents=True)
+    legacy.write_text("{}")
+    iterdir, unlink = Path.iterdir, Path.unlink
+
+    def deny_list(path: Path) -> Iterator[Path]:
+        if path == root / location:
+            msg = "legacy index cannot be listed"
+            raise PermissionError(msg)
+        return iterdir(path)
+
+    def deny_unlink(path: Path, *, missing_ok: bool = False) -> None:
+        if path == legacy:
+            msg = "legacy index cannot be removed"
+            raise PermissionError(msg)
+        unlink(path, missing_ok=missing_ok)
+
+    with monkeypatch.context() as failure:
+        if location == "state_file":
+            failure.setattr(Path, "unlink", deny_unlink)
+        else:
+            failure.setattr(Path, "iterdir", deny_list)
+        blockers = await prepare_runtime_storage(paths)
+    [volume] = finalize_storage_format(paths, blockers=blockers)
+    expected = (
+        f"cannot remove legacy state in {legacy.parent}"
+        if location == "state_file"
+        else f"cannot list {root / location}"
+    )
+    assert blockers == (f"knowledge_index_state: {expected}",)
+    assert legacy.is_file()
+    assert not volume.stamp_path.exists()
+
+    blockers = await prepare_runtime_storage(paths)
+    assert not blockers
+    assert not legacy.exists()
+    assert finalize_storage_format(paths)[0].status == "current"

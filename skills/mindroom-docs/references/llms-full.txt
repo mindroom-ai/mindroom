@@ -29516,6 +29516,19 @@ Keep the pre-upgrade backup and investigate these warnings before advancing past
 
 The bridge moves legacy Spotify tokens out of the `spotify` credential document and into the OAuth database, leaving tool settings in place. If you roll back to a release that reads tokens from that document, the Spotify connection will need to be re-established there unless you restore its pre-bridge credentials backup.
 
+## Storage format and upgrade hops
+
+MindRoom records each storage volume's format in `tracking/storage_format.json`. The stamp records the format, the MindRoom release that wrote it, and the time it was written. A separate `MINDROOM_SESSION_STORAGE_PATH` has its own stamp; mount both volumes before starting and back up and restore them together.
+
+- **Fresh storage** has no MindRoom runtime state. Logs, configuration and agent workspaces alone do not make a primary volume an existing install. MindRoom stamps fresh storage after startup migrations and the journal import finish without blockers.
+- **Existing storage without a stamp** is pre-v1 (v0). The v1 bridge still accepts it and stamps it after the startup migrations converge. If a conversion is skipped or pending, `storage_format_stamp_withheld` lists the blockers. Resolve them and restart before proceeding with the upgrade. Background Chroma knowledge conversion is separate and does not delay the stamp.
+- **Storage older than the release supports** stops startup before migration. Stop all writers and back up the volumes. Start each bridge release named in the error, in order, with the same configuration and volumes. Wait for startup to finish and confirm the expected format stamp on each volume before moving to the next release. Then start the desired release. Use the same hops for restored backups.
+- **Storage newer than the release supports** also stops startup. Install a release that supports the stored version or restore the coordinated backup from before the upgrade. Downgrading in place is unsupported, even if the older binary predates the format check.
+
+The format gate protects `mindroom run`; offline utilities such as `mindroom journal adopt` are not covered. A storage root configured as a broken symlink is reported as corrupt rather than silently recreated.
+
+Run `mindroom doctor` to see each volume's format and any needed upgrade hops. It does not write format stamps and skips checks that could modify storage when a volume is incompatible or corrupt. Do not delete or edit a stamp to bypass a refusal. Fix inaccessible paths or invalid symlinks, or restore a known-good backup.
+
 ## Upgrading to the top-level `judgments` registry
 
 Inline `judgment:` backend blocks on `router`, `participation`, `mid_turn`, `cold_cache`, `contacts`, and reactive trigger triage are removed with no compatibility shim.

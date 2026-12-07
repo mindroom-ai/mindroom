@@ -1234,8 +1234,17 @@ def _recover_attachment_record(
     attachment_id: str,
     raw_payload: dict[str, Any],
     incoming_media: Path,
+    *,
+    blockers: list[str] | None = None,
 ) -> dict[str, Any] | None:
     """Recover a moved copy before treating the old path as a legacy in-place source."""
+
+    def persist(payload: dict[str, Any]) -> bool:
+        saved = _persist_attachment_record(storage_path, attachment_id, payload)
+        if not saved and blockers is not None:
+            blockers.append(f"attachments: could not save {attachment_id}")
+        return saved
+
     try:
         relocated = _relocated_retained_attachment_path(
             raw_payload["local_path"],
@@ -1243,6 +1252,8 @@ def _recover_attachment_record(
             incoming_media,
         )
     except OSError as exc:
+        if blockers is not None:
+            blockers.append(f"attachments: could not verify {attachment_id}")
         logger.warning(
             "Could not verify relocated retained attachment; leaving record for retry",
             attachment_id=attachment_id,
@@ -1254,12 +1265,13 @@ def _recover_attachment_record(
             _attachment_record_path(storage_path, attachment_id),
             raw_payload,
             retain_media=partial(_retain_legacy_attachment_media, storage_path, attachment_id),
-            persist=partial(_persist_attachment_record, storage_path, attachment_id),
+            persist=persist,
+            blockers=blockers,
         )
 
     updated = {**raw_payload, "local_path": str(relocated)}
     # Leave the record for a later load if the write fails; legacy adoption could delete it.
-    return updated if _persist_attachment_record(storage_path, attachment_id, updated) else None
+    return updated if persist(updated) else None
 
 
 def load_attachment(storage_path: Path, attachment_id: str) -> AttachmentRecord | None:  # noqa: PLR0911
@@ -1286,7 +1298,12 @@ def load_attachment(storage_path: Path, attachment_id: str) -> AttachmentRecord 
         return None
     incoming_media = _incoming_media_dir(storage_path.resolve())
     if not _is_retained_attachment_path(local_path, incoming_media=incoming_media):
-        raw_payload = _recover_attachment_record(storage_path, normalized_attachment_id, raw_payload, incoming_media)
+        raw_payload = _recover_attachment_record(
+            storage_path,
+            normalized_attachment_id,
+            raw_payload,
+            incoming_media,
+        )
         if raw_payload is None:
             return None
         local_path = raw_payload["local_path"]
@@ -1319,14 +1336,29 @@ def load_attachment(storage_path: Path, attachment_id: str) -> AttachmentRecord 
     )
 
 
-def migrate_legacy_attachments(storage_path: Path) -> None:
+def migrate_legacy_attachments(storage_path: Path, *, blockers: list[str] | None = None) -> None:
     """Repair relocated retained records and adopt legacy in-place records at startup."""
     incoming_media = _incoming_media_dir(storage_path.resolve())
-    migrate_legacy_attachment_records(
-        _attachments_dir(storage_path),
-        is_retained_path=partial(_is_retained_attachment_path, incoming_media=incoming_media),
-        load=partial(load_attachment, storage_path),
-    )
+
+    def migrate(path: Path) -> bool:
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (RecursionError, ValueError):
+            return False  # Invalid legacy metadata is left alone.
+        if not isinstance(payload, dict) or payload.get("kind") not in {"audio", "file", "image", "video"}:
+            return False
+        local_path = payload.get("local_path")
+        if (
+            not isinstance(local_path, str)
+            or not local_path
+            or _is_retained_attachment_path(local_path, incoming_media=incoming_media)
+        ):
+            return False
+        return (
+            _recover_attachment_record(storage_path, path.stem, payload, incoming_media, blockers=blockers) is not None
+        )
+
+    migrate_legacy_attachment_records(_attachments_dir(storage_path), migrate=migrate, blockers=blockers)
 
 
 def resolve_attachments(storage_path: Path, attachment_ids: list[str]) -> list[AttachmentRecord]:

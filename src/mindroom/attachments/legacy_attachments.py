@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import errno
-import json
 import os
 from contextlib import contextmanager, suppress
 from pathlib import Path
@@ -65,6 +64,7 @@ def adopt_legacy_attachment(
     *,
     retain_media: Callable[[int, str | None, str], Path],
     persist: Callable[[dict[str, Any]], bool],
+    blockers: list[str] | None = None,
 ) -> dict[str, Any] | None:
     """Retain a verified copy of a legacy record's in-place file and point the record at it."""
     attachment_id = record_path.stem
@@ -93,6 +93,8 @@ def adopt_legacy_attachment(
             not source_opened and exc.errno in {errno.ENOENT, errno.ENOTDIR, errno.ELOOP}
         ):
             _discard_unadoptable_legacy_record(record_path)
+        elif blockers is not None:
+            blockers.append(f"attachments: could not adopt {record_path}")
         return None
     filename = raw_payload.get("filename")
     adopted_payload = {
@@ -106,45 +108,37 @@ def adopt_legacy_attachment(
     return adopted_payload
 
 
-def _needs_legacy_handling(path: Path, is_retained_path: Callable[[object], bool]) -> bool:
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except ValueError:
-        return True  # Leave malformed records to the normal loader's policy.
-    local_path = payload.get("local_path") if isinstance(payload, dict) else None
-    return not is_retained_path(local_path)
-
-
 def migrate_legacy_attachment_records(
     directory: Path,
     *,
-    is_retained_path: Callable[[object], bool],
-    load: Callable[[str], object | None],
+    migrate: Callable[[Path], bool],
+    blockers: list[str] | None = None,
 ) -> None:
     """Only load records that may need relocation or legacy handling."""
+    pending = [] if blockers is None else blockers
     migrated = 0
     try:
         if not directory.is_dir(follow_symlinks=False):
             return
         with os.scandir(directory) as entries:
             for entry in entries:
-                if not entry.name.endswith(".json"):
-                    continue
                 path = Path(entry.path)
-                if normalize_attachment_id(path.stem) != path.stem:
+                if path.suffix != ".json" or normalize_attachment_id(path.stem) != path.stem:
                     continue
                 try:
                     if not entry.is_file(follow_symlinks=False):
                         continue
-                    if _needs_legacy_handling(path, is_retained_path) and load(path.stem) is not None:
+                    if migrate(path):
                         migrated += 1
                 except Exception as exc:
+                    pending.append(f"attachments: skipped {path}")
                     logger.warning(
                         "Could not migrate attachment metadata",
                         path=str(path),
                         error_type=type(exc).__name__,
                     )
     except OSError as exc:
+        pending.append(f"attachments: cannot scan {directory}")
         logger.warning("Could not scan attachment metadata", path=str(directory), error_type=type(exc).__name__)
     if migrated:
         logger.info("Updated attachment storage paths", migrated_count=migrated)

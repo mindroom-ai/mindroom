@@ -18,12 +18,14 @@ from mindroom.credentials.manager import (
     sync_shared_credentials_to_worker,
 )
 from mindroom.credentials.sync import get_api_key_for_provider, get_embedder_api_key
+from mindroom.orchestration.storage_preparation import prepare_runtime_storage
 from mindroom.providers.credentials import missing_model_api_key_provider
 from mindroom.runtime_env_policy import (
     CREDENTIALS_ENCRYPTION_KEY_ENV,
     SANDBOX_RUNTIME_ENV_BY_KEY,
     SANDBOX_STARTUP_MANIFEST_PATH_ENV,
 )
+from mindroom.storage_format import finalize_storage_format
 from tests.conftest import load_config_yaml
 
 _RUNNER_MODE = SANDBOX_RUNTIME_ENV_BY_KEY["runner_mode"]
@@ -709,7 +711,8 @@ def test_the_environment_layer_is_never_written_to_disk(tmp_path: Path) -> None:
 # The one-time removal of the copies earlier releases imported.
 
 
-def test_an_unreadable_copy_is_kept_until_an_open_can_read_it(tmp_path: Path) -> None:
+@pytest.mark.asyncio
+async def test_an_unreadable_copy_is_kept_until_an_open_can_read_it(tmp_path: Path) -> None:
     """A copy that cannot be read stays, hides the variable, and is removed by the first open that can read it."""
     written_key = _encryption_key(b"a")
     store = CredentialsManager(tmp_path / "storage" / "credentials", encryption_key=written_key)
@@ -719,15 +722,22 @@ def test_an_unreadable_copy_is_kept_until_an_open_can_read_it(tmp_path: Path) ->
     env = {"OPENAI_API_KEY": "sk-env"}
 
     runtime_paths = _restart(tmp_path, {**env, CREDENTIALS_ENCRYPTION_KEY_ENV: _encryption_key(b"b")})
+    blockers = await prepare_runtime_storage(runtime_paths)
+    assert blockers == ("legacy_env_credentials: unreadable stored credential documents",)
+    [volume] = finalize_storage_format(runtime_paths, blockers=blockers)
+    assert volume.status == "older_supported"
+    assert not volume.stamp_path.exists()
     manager = get_runtime_credentials_manager(runtime_paths)
+    assert manager.unreadable_env_copy_count == 1
 
     assert manager.load_credentials("openai") is None
     assert get_api_key_for_provider("openai", runtime_paths) is None
     assert copy_path.read_bytes() == copy_bytes
 
     runtime_paths = _restart(tmp_path, {**env, CREDENTIALS_ENCRYPTION_KEY_ENV: written_key})
-    manager = get_runtime_credentials_manager(runtime_paths)
-
+    blockers = await prepare_runtime_storage(runtime_paths)
+    assert not blockers
+    assert finalize_storage_format(runtime_paths)[0].status == "current"
     assert not copy_path.exists()
     assert get_api_key_for_provider("openai", runtime_paths) == "sk-env"
 

@@ -242,12 +242,12 @@ def run(
     # Fail before setup and pairing ask a person for anything when this machine cannot run the service.
     service_manager = require_login_service() if service else None
     console.print(make_banner())
-    if bootstrap_config_bundle is not None:
-        initialize_runtime_bundle(bootstrap_config_bundle, config_path, storage_path, bootstrap_config_bundle_revision)
-
     from mindroom.matrix.provisioning_env import local_pairing_required  # noqa: PLC0415
 
+    if bootstrap_config_bundle is not None:
+        initialize_runtime_bundle(bootstrap_config_bundle, config_path, storage_path, bootstrap_config_bundle_revision)
     runtime_paths = activate_cli_runtime(path=config_path, storage_path=storage_path)
+    _require_compatible_storage(runtime_paths)
     interactive = terminal_is_interactive()
     first_run = not ensure_writable_config_path(runtime_paths=runtime_paths) and (interactive or provider is not None)
     if first_run:
@@ -315,6 +315,16 @@ def run(
             runtime_paths=None if paired else runtime_paths,
         ),
     )
+
+
+def _require_compatible_storage(runtime_paths: RuntimePaths) -> None:
+    from mindroom.storage_format import StorageFormatError, check_storage_format  # noqa: PLC0415
+
+    try:
+        check_storage_format(runtime_paths)
+    except StorageFormatError as exc:
+        print_literal("[red]Error:[/red] ", exc)
+        raise typer.Exit(1) from None
 
 
 def _prepare_dashboard_auth(

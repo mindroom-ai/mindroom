@@ -137,7 +137,9 @@ def _connect_read_only_by_name(path: Path, *, timeout: float = BUSY_TIMEOUT_SECO
     try:
         connection = sqlite3.connect(uri, uri=True, timeout=timeout, isolation_level=None)
     except sqlite3.OperationalError:
-        if not path.exists(follow_symlinks=False):
+        try:
+            path.lstat()
+        except FileNotFoundError:
             return None
         raise
     return _verify_database_path(connection, path, expected)

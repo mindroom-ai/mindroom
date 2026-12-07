@@ -407,7 +407,7 @@ def _new_worker_metadata(worker_key: str, container_name: str, now: float) -> _D
     )
 
 
-def _migrate_worker_metadata(workers_root: Path, *, prefix: str) -> None:
+def _migrate_worker_metadata(workers_root: Path, *, prefix: str, blockers: list[str] | None = None) -> None:
     def create_idle_record(worker_key: str) -> None:
         paths = _docker_worker_paths(workers_root, worker_dir_name(worker_key))
         if paths.root.is_symlink() or paths.metadata_dir.is_symlink():
@@ -423,13 +423,14 @@ def _migrate_worker_metadata(workers_root: Path, *, prefix: str) -> None:
         workers_root,
         control_root=workers_root / _WORKER_CONTROL_DIRNAME,
         create_idle_record=create_idle_record,
+        blockers=blockers,
     )
 
 
-def migrate_docker_worker_metadata(runtime_paths: RuntimePaths) -> None:
+def migrate_docker_worker_metadata(runtime_paths: RuntimePaths, *, blockers: list[str] | None = None) -> None:
     """Bring preexisting Docker worker metadata up to date without opening a Docker client."""
     workers_root = docker_workers_root(runtime_paths.storage_root)
-    _migrate_worker_metadata(workers_root, prefix=docker_worker_name_prefix(runtime_paths))
+    _migrate_worker_metadata(workers_root, prefix=docker_worker_name_prefix(runtime_paths), blockers=blockers)
 
 
 def _set_docker_request_timeout(client: _DockerClient, timeout_seconds: float) -> None:
