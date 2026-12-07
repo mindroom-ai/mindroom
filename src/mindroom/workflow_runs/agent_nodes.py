@@ -650,14 +650,8 @@ async def await_child(  # noqa: C901
         if reason != waiting_reason:
             waiting_reason = reason
             await on_waiting(reason, left)
-        elif (
-            not waiting
-            and left is not None
-            and left <= 0
-            and job.status not in TERMINAL_STATUSES
-            and job.status != "cancel_requested"
-        ):
-            # Asked once; the job's end then says what the turn had done.
+        elif not waiting and left is not None and left <= 0 and job.status not in TERMINAL_STATUSES:
+            # Ask once, also retrying a stalled cancellation drain without relabeling an earlier Stop.
             left = None
             await jobs.request_cancel(job_id, adapter_patch={_WORKFLOW_TIMED_OUT_KEY: True})
         else:
@@ -683,6 +677,10 @@ async def _read_claimed_job(
             logger.exception("workflow_agent_outcome_unreadable", run_id=node.run_id, key=node.key)
             cost = delegation_child(job).cost_usd
             usage = unreadable_turn_usage(node, cost=cost, attempt=_final_attempt(job, run, node))
+            if job.status in ("cancelled", "failed") and job.adapter.get(_WORKFLOW_TIMED_OUT_KEY) is True:
+                failure = job.result if job.status == "failed" else None
+                diagnostic = "\n\n".join(part for part in (failure, str(exc)) if part)
+                return _timed_out_indeterminate(diagnostic), usage, None
             return _ChildOutcome("indeterminate", str(exc)), usage, None
         raise
     return outcome, usage, claim
@@ -718,6 +716,28 @@ def _job_turns(job: BackgroundJob) -> list[DelegationChild]:
 
 def _final_attempt(job: BackgroundJob, reading: WorkflowRun, node: WorkflowNode) -> int:
     return reading.attempt if job.adapter.get(SPENT_RUNS_KEY) else node.attempt
+
+
+def _timed_out_indeterminate(diagnostic: str) -> _ChildOutcome:
+    text = f"{_TIMED_OUT}\n\n{diagnostic}" if diagnostic else _TIMED_OUT
+    return _ChildOutcome("indeterminate", text, cause="timeout")
+
+
+def _deadline_outcome(
+    job: BackgroundJob,
+    text: str,
+    *,
+    stopped: str | None,
+    could_have_written: bool,
+) -> _ChildOutcome | None:
+    if stopped or job.adapter.get(_WORKFLOW_TIMED_OUT_KEY) is not True:
+        return None
+    if job.status == "cancelled":
+        kind = "indeterminate" if could_have_written else "timeout"
+        return _ChildOutcome(kind, _TIMED_OUT, cause="timeout" if could_have_written else None)
+    if job.status == "failed" and could_have_written:
+        return _timed_out_indeterminate(job.result or text)
+    return None
 
 
 async def _job_outcome(
@@ -797,10 +817,14 @@ async def _job_outcome(
     )
     unread = None in records[:-1] or (record is None and job.status == "interrupted")
     could_have_written = may_have_written(None if unread else made)
-    timed_out = job.status == "cancelled" and not stopped and job.adapter.get(_WORKFLOW_TIMED_OUT_KEY) is True
-    if timed_out:
-        kind = "indeterminate" if could_have_written else "timeout"
-        return _ChildOutcome(kind, _TIMED_OUT, cause="timeout" if could_have_written else None), usage
+    deadline = _deadline_outcome(
+        job,
+        text,
+        stopped=stopped,
+        could_have_written=could_have_written or bool(node.links.get("made")),
+    )
+    if deadline is not None:
+        return deadline, usage
     if could_have_written:
         # The delegation's restart advice does not apply once the workflow node is settled.
         diagnostic = (

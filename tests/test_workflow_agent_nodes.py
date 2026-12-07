@@ -67,6 +67,7 @@ from tests.workflow_helpers import NodeFailed, WorkflowStack, set_run, tool_args
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Mapping
     from pathlib import Path
+    from typing import Literal
 
     from mindroom.tool_jobs.runtime import BackgroundJob, BackgroundOutcome, JobGrant
     from mindroom.workflow_runs.models import WorkflowNode
@@ -1126,6 +1127,137 @@ async def test_timeout_cancels_the_child_and_waits_for_it_to_end(stack: Workflow
     assert (failed.value.kind, stack.node_job("@0").status) == ("timeout", "cancelled")
     assert _node(stack).state is WorkflowNodeState.FAILED
     assert failed.value.receipt.error == {"kind": "timeout", "message": agent_nodes._TIMED_OUT}
+
+
+@pytest.mark.asyncio
+async def test_deadline_retries_a_failed_external_stop_drain(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The deadline retries an already requested Stop without taking credit for it."""
+    await_child, cleanup = agent_nodes.await_child, stack.jobs._cleanup
+    stopped = asyncio.Event()
+    drains = 0
+
+    async def wait_after_stop(*args: Any, **kwargs: Any) -> object:  # noqa: ANN401 - forwarded wait options.
+        await stopped.wait()
+        return await await_child(*args, **kwargs)
+
+    async def fail_first_drain(entry: tool_job_runtime._Entry) -> BackgroundOutcome | None:
+        nonlocal drains
+        drains += 1
+        if drains == 1:
+            msg = "Could not drain the stopped job."
+            raise tool_job_runtime.JobRecoveryBlockedError(msg)
+        return await cleanup(entry)
+
+    monkeypatch.setattr(agent_nodes, "await_child", wait_after_stop)
+    monkeypatch.setattr(stack.jobs, "_cleanup", fail_first_drain)
+    _hanging(stack)
+    receipt = await stack.submit("@0", "agent", _PROMPT, {"timeout": 0.05})
+    job_id = stack.node_job("@0").job_id
+    await stack.jobs.cancel(job_id, owner=stack.context.execution_identity, depth=0)
+    await stack.until(lambda: drains == 1 and stack.jobs._entries[job_id].drain is None)
+    assert stack.node_job("@0").status == "cancel_requested"
+
+    stopped.set()
+    settled = await asyncio.wait_for(stack.settled(receipt), 5)
+
+    assert (drains, stack.node_job("@0").status, settled.state) == (2, "cancelled", "cancelled")
+    assert settled.error is not None
+    assert settled.error["kind"] == "cancelled"
+    assert "cause" not in settled.error
+    assert agent_nodes._WORKFLOW_TIMED_OUT_KEY not in stack.node_job("@0").adapter
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("write_turn", ["none", "current", "earlier"])
+async def test_failed_deadline_cancellation_keeps_timeout_cause_only_if_the_agent_may_have_written(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    write_turn: str,
+) -> None:
+    """A cleanup failure keeps its diagnostic; a write in either turn makes the call unsafe to replay."""
+    diagnostic = "The job's cleanup failed."
+    waiting = asyncio.Event()
+    request = dict(_PROMPT)
+    turns = [calls(tool_call("append", "c1", line="a"))] if write_turn != "none" else []
+    if write_turn == "earlier":
+        request["schema"] = {"type": "boolean"}
+        turns.append(answer("not JSON"))
+
+    async def hang() -> None:
+        waiting.set()
+        await asyncio.Event().wait()
+
+    async def failed_cleanup(_entry: tool_job_runtime._Entry) -> BackgroundOutcome:
+        return tool_job_runtime.BackgroundOutcome("failed", diagnostic)
+
+    monkeypatch.setattr(stack.jobs, "_cleanup", failed_cleanup)
+    stack.child_script(*turns, [Await(hang), *answer("true")])
+    receipt = await stack.submit("@0", "agent", request)
+    await asyncio.wait_for(waiting.wait(), SETTLE_TIMEOUT_SECONDS)
+    job_id = stack.node_job("@0").job_id
+    await stack.jobs.request_cancel(job_id, adapter_patch={agent_nodes._WORKFLOW_TIMED_OUT_KEY: True})
+    settled = await stack.settled(receipt)
+
+    assert stack.node_job("@0").status == "failed"
+    assert settled.error is not None
+    message = str(settled.error["message"])
+    if write_turn == "none":
+        assert (settled.state, settled.error["kind"]) == ("failed", "failed")
+        assert "cause" not in settled.error
+        assert agent_nodes._TIMED_OUT not in message
+        return
+
+    assert (settled.state, settled.error["kind"]) == ("indeterminate", "indeterminate")
+    assert settled.error.get("cause") == "timeout"
+    assert "The agent did not finish in time and was stopped." in message
+    assert diagnostic in message
+    jobs = len(_node_jobs(stack))
+    await stack.end_attempt(ScriptRunState.FAILED)
+    await stack.resume(stack.run_id)
+    replayed = await stack.submit("@0", "agent", request)
+    assert replayed.error == settled.error
+    assert (len(_node_jobs(stack)), _node(stack).generation, stack.counting_tool.lines) == (jobs, 1, ["a"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["cancelled", "failed", "completed"])
+async def test_unreadable_deadline_job_keeps_timeout_cause_only_after_cancellation_or_failure(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    status: Literal["cancelled", "failed", "completed"],
+) -> None:
+    """A storage error cannot prove replay safe, or turn a completed job into a timeout."""
+    storage_error, cleanup_error = "The session store is locked.", "The job's cleanup failed."
+
+    async def unreadable(*_args: object, **_options: object) -> None:
+        raise sqlite3.OperationalError(storage_error)
+
+    async def cleanup(_entry: tool_job_runtime._Entry) -> BackgroundOutcome:
+        return tool_job_runtime.BackgroundOutcome(status, cleanup_error if status == "failed" else "The job ended.")
+
+    monkeypatch.setattr(agent_nodes, "read_child_run", unreadable)
+    monkeypatch.setattr(stack.jobs, "_cleanup", cleanup)
+    _hanging(stack)
+    with pytest.raises(NodeFailed) as failed:
+        await stack.result("@0", "agent", _PROMPT, {"timeout": 0.05})
+
+    job = stack.node_job("@0")
+    assert job.status == status
+    assert job.adapter[agent_nodes._WORKFLOW_TIMED_OUT_KEY] is True
+    assert failed.value.kind == "indeterminate"
+    assert storage_error in str(failed.value)
+    error = failed.value.receipt.error or {}
+    if status == "completed":
+        assert "cause" not in error
+        assert agent_nodes._TIMED_OUT not in str(failed.value)
+    else:
+        assert error.get("cause") == "timeout"
+        assert agent_nodes._TIMED_OUT in str(failed.value)
+    if status == "failed":
+        assert cleanup_error in str(failed.value)
 
 
 @pytest.mark.asyncio
