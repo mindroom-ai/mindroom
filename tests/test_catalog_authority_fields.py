@@ -35,16 +35,15 @@ from mindroom.config.models import (
     ToolTracePreviewConfig,
 )
 from mindroom.config.participation import ParticipationConfig
+from mindroom.config.personal_agents import PersonalAgentRoster, PersonalAgentRosterEntry
 from mindroom.config.personal_rooms import PersonalRoomsConfig
 from mindroom.config.plugin import PluginEntryConfig
 from mindroom.config.room_activity import AgentRoomActivityConfig, RoomActivityConfig
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.config.skill_learning import SkillLearningConfig
-from mindroom.constants import RuntimePaths
-from mindroom.custom_tools import triggers
 from mindroom.custom_tools.scheduler import SchedulerTools
 from mindroom.mcp.config import MCPServerConfig
 from mindroom.message_target import MessageTarget
-from mindroom.reactive_triggers.store import ReactiveTriggerStoreError
 from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_system.agent_tool_calls import PreparedAgentToolCatalog
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
@@ -54,37 +53,31 @@ from tests.conftest import (
     bind_runtime_paths,
     make_conversation_reader_mock,
     make_relation_lookup,
-    runtime_paths_for,
+    test_runtime_paths,
 )
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
+    from mindroom.constants import RuntimePaths
+
 
 def _runtime_context(
-    tmp_path: Path,
+    paths: RuntimePaths,
     *,
     config: Config | None = None,
     agent_name: str = "helper",
 ) -> ToolRuntimeContext:
-    paths = RuntimePaths(
-        config_path=tmp_path / "config.yaml",
-        config_dir=tmp_path,
-        env_path=tmp_path / ".env",
-        storage_root=tmp_path / "storage",
-        control_state_root=tmp_path / "control",
-    )
-    bound = bind_runtime_paths(
-        config
-        if config is not None
-        else Config(
-            agents={agent_name: AgentConfig(display_name="Helper", context_files=["SHARED.md"])},
-            defaults=DefaultsConfig(tools=[]),
-            models={"default": ModelConfig(provider="openai", id="test-model")},
-        ),
-        paths,
-    )
+    if config is None:
+        config = bind_runtime_paths(
+            Config(
+                agents={agent_name: AgentConfig(display_name="Helper", context_files=["SHARED.md"])},
+                defaults=DefaultsConfig(tools=[]),
+                models={"default": ModelConfig(provider="openai", id="test-model")},
+            ),
+            paths,
+        )
     return replace(
         make_test_tool_runtime_context(
             agent_name=agent_name,
@@ -97,8 +90,8 @@ def _runtime_context(
             ),
             requester_id="@alice:example.test",
             client=SimpleNamespace(),
-            config=bound,
-            runtime_paths=runtime_paths_for(bound),
+            config=config,
+            runtime_paths=paths,
             relations=make_relation_lookup(),
             conversation_reader=make_conversation_reader_mock(),
         ),
@@ -108,7 +101,7 @@ def _runtime_context(
 
 
 def _catalog(runtime: ToolRuntimeContext) -> PreparedAgentToolCatalog:
-    session = ConversationSession(session_id="session-1", kind="agent", owner_id="helper")
+    session = ConversationSession(session_id="session-1", kind="agent", owner_id=runtime.agent_name)
     return PreparedAgentToolCatalog(
         run=RunContext(run_id="generation-1", user_id=runtime.requester_id, session=session),
         authority=runtime,
@@ -320,7 +313,7 @@ def test_non_catalog_field_exclusions_match_model_schemas_and_fail_closed() -> N
 
 @pytest.mark.parametrize("edit_name", _NON_CATALOG_EDITS)
 def test_non_catalog_config_edits_preserve_catalog_authority(tmp_path: Path, edit_name: str) -> None:
-    runtime = _runtime_context(tmp_path)
+    runtime = _runtime_context(test_runtime_paths(tmp_path))
     current = runtime.config.model_copy(deep=True)
     _NON_CATALOG_EDITS[edit_name](current)
     assert current.model_dump() != runtime.config.model_dump()
@@ -332,7 +325,7 @@ def test_non_catalog_config_edits_preserve_catalog_authority(tmp_path: Path, edi
 
 @pytest.mark.parametrize("edit_name", _AUTHORITY_EDITS)
 def test_security_and_tool_config_edits_invalidate_catalog_authority(tmp_path: Path, edit_name: str) -> None:
-    runtime = _runtime_context(tmp_path)
+    runtime = _runtime_context(test_runtime_paths(tmp_path))
     current = runtime.config.model_copy(deep=True)
     _AUTHORITY_EDITS[edit_name](current)
     assert current.model_dump() != runtime.config.model_dump()
@@ -343,33 +336,58 @@ def test_security_and_tool_config_edits_invalidate_catalog_authority(tmp_path: P
         tool_owners.check_prepared_catalog_authority(catalog, key=ToolKey("calculator", "calculate"))
 
 
-def test_trigger_target_room_reload_uses_current_rooms(tmp_path: Path) -> None:
-    """The running turn may still act in its own room, but cannot create a trigger targeting the removed room."""
-    runtime = _runtime_context(tmp_path)
+@pytest.mark.parametrize("use_override", [False, True], ids=["template", "user-override"])
+@pytest.mark.parametrize("edit", ["drop-other-room", "drop-active-room", "remove-tool"])
+def test_personal_agent_prepared_catalog_room_reload(tmp_path: Path, use_override: bool, edit: str) -> None:
+    """A roster-backed agent keeps its catalog only while its active room and tools remain permitted."""
+    room_a = "!room:example.test"
     room_b = "!room-b:example.test"
-    runtime.config.agents["helper"].rooms = [runtime.room_id, room_b]
-    current = runtime.config.model_copy(deep=True)
-    current.agents["helper"].rooms.remove(room_b)
-    runtime = replace(runtime, config_provider=lambda: current)
+    entry = PersonalAgentRosterEntry(
+        template="assistant",
+        user_id="@alice:example.test",
+        username="alice",
+        agent_name="assistant_alice",
+        matrix_username=None,
+        user_display_name="Alice",
+        source_room_id=room_a,
+    )
+    paths = test_runtime_paths(tmp_path)
+    roster = PersonalAgentRoster(entries=[entry])
+    fields: dict[str, object] = {"rooms": [room_a, room_b], "tools": ["calculator"]}
+    agent: dict[str, object] = {"display_name": "Assistant"}
+    template: dict[str, object] = {"agent": agent}
+    if use_override:
+        template["users"] = {entry.user_id: fields}
+    else:
+        agent.update(fields)
+        fields = agent
+    data = {
+        "models": {"default": {"provider": "openai", "id": "test-model"}},
+        "defaults": {"tools": []},
+        "personal_agents": {entry.template: template},
+    }
+    original = validate_config_with_runtime(data, paths, roster=roster)
+    runtime = _runtime_context(paths, config=original, agent_name=entry.agent_name)
+    assert original.agents[entry.agent_name].rooms == [runtime.room_id, room_b]
 
-    def require_target(room_id: str) -> None:
-        triggers._require_target_room_configured_for_entity(
-            runtime,
-            agent_name="helper",
-            raw_room_id=room_id,
-            resolved_room_id=room_id,
-            current_room_id=runtime.room_id,
-        )
-
-    require_target(runtime.room_id)
-    with pytest.raises(ReactiveTriggerStoreError, match="must already be configured"):
-        require_target(room_b)
+    if edit == "remove-tool":
+        fields["tools"] = []
+    else:
+        fields["rooms"] = [room_a] if edit == "drop-other-room" else [room_b]
+    current = validate_config_with_runtime(data, paths, roster=roster)
+    catalog = _catalog(replace(runtime, config_provider=lambda: current))
+    key = ToolKey("calculator", "calculate")
+    if edit == "drop-other-room":
+        assert tool_owners.check_prepared_catalog_authority(catalog, key=key) is current
+    else:
+        with pytest.raises(PermissionError, match="no longer permits"):
+            tool_owners.check_prepared_catalog_authority(catalog, key=key)
 
 
 @pytest.mark.asyncio
 async def test_scheduler_list_reads_current_config_live(tmp_path: Path) -> None:
     """Scheduler listing reads live `current_config` so `timezone` reloads take effect without invalidating catalogs."""
-    runtime = _runtime_context(tmp_path)
+    runtime = _runtime_context(test_runtime_paths(tmp_path))
     current = runtime.config.model_copy(deep=True)
     current.timezone = "America/Los_Angeles"
     live_runtime = replace(runtime, config_provider=lambda: current)

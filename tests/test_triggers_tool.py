@@ -9,6 +9,7 @@ import re
 import sqlite3
 import time
 from contextlib import closing
+from dataclasses import replace
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
@@ -344,6 +345,35 @@ async def test_watch_room_cross_room_target_defaults_to_room_timeline(tmp_path: 
     assert payload["trigger"]["target"]["agent"] == "other"
     assert payload["trigger"]["target"]["room_id"] == "!other-room:example.org"
     assert payload["trigger"]["target"]["thread_id"] is None
+
+
+@pytest.mark.asyncio
+async def test_watch_room_rejects_target_removed_on_reload(tmp_path: Path) -> None:
+    """A live turn cannot create a trigger targeting a room removed from its agent's config."""
+    _record_rooms(tmp_path)
+    client = _room_state_client(
+        room_members={
+            "!lobby:example.org": ["@owner:example.org"],
+            "!other-room:example.org": ["@owner:example.org"],
+        },
+    )
+    config = _config()
+    config.agents["watcher"].rooms.append("other-room")
+    current = config.model_copy(deep=True)
+    current.agents["watcher"].rooms.remove("other-room")
+    context = _context(tmp_path, client=client, config=config)
+
+    with tool_runtime_context(replace(context, config_provider=lambda: current)):
+        payload = _payload(
+            await TriggersTools().triggers_write(
+                action="watch_room",
+                prompt="Forward alert to other room.",
+                target_room_id="other-room",
+            ),
+        )
+
+    assert payload["status"] == "error", payload
+    assert "must already be configured for target entity 'watcher'" in payload["message"]
 
 
 @pytest.mark.asyncio

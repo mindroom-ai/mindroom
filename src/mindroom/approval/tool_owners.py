@@ -325,12 +325,12 @@ def _catalog_authority(config: Config, agent_name: str) -> dict[str, Any] | None
     part of the catalog's authority.
 
     ``agents`` keeps only this agent's own entry (with room removals checked against the active room),
-    ``personal_agents`` keeps only this agent's own template, ``teams`` is re-checked live in
-    ``_prepared_requester_allowed``, and ``tool_approval`` is checked per called key in ``_call_approval_authority``.
-    Tools that read excluded fields on
-    invocation (``debug.log_llm_requests``, ``triggers``, ``judgments``, ``timezone``, ``tool_trace_preview``) read
-    ``current_config`` live; ``thread_mode`` and ``room_thread_modes`` shape Matrix reply threading rather than tool
-    permissions.
+    ``personal_agents`` keeps this agent's template metadata: its ``agent`` fields and ``users`` overrides are
+    already reflected in the expanded agent entry. ``teams`` is re-checked live in ``_prepared_requester_allowed``,
+    and ``tool_approval`` is checked per called key in ``_call_approval_authority``.
+    Tools that consult excluded fields (``debug.log_llm_requests``, ``triggers``, ``judgments``, ``timezone``,
+    ``tool_trace_preview``) read ``current_config`` live; ``thread_mode`` and ``room_thread_modes`` shape Matrix
+    reply threading rather than tool permissions.
     """
     agent = config.agents.get(agent_name)
     if agent is None:
@@ -348,9 +348,7 @@ def _catalog_authority(config: Config, agent_name: str) -> dict[str, Any] | None
         **dump,
         "agent": agent.model_dump(exclude=set(_NON_CATALOG_AGENT_FIELDS) | {"rooms"}),
         "personal_agent_template": (
-            own_template.model_dump(exclude={"agent": set(_NON_CATALOG_AGENT_FIELDS)})
-            if own_template is not None
-            else None
+            own_template.model_dump(exclude={"agent", "users"}) if own_template is not None else None
         ),
         "private": {
             name: value.get(agent_name) if name in _PER_AGENT_PRIVATE_FIELDS else value
