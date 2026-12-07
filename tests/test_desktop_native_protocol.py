@@ -29,10 +29,16 @@ def _request(**updates: object) -> bytes:
     return json.dumps(payload).encode()
 
 
-def test_parse_native_request_accepts_strict_record() -> None:
+@pytest.mark.parametrize("version", [1, 2])
+def test_parse_native_request_accepts_strict_record(version: int) -> None:
     request_id = str(uuid4())
-    request = parse_native_request(_request(request_id=request_id))
-    assert (request.request_id, request.action, request.parameters) == (request_id, "status", {})
+    request = parse_native_request(_request(v=version, request_id=request_id))
+    assert (request.request_id, request.action, request.parameters, request.version) == (
+        request_id,
+        "status",
+        {},
+        version,
+    )
 
 
 def test_parse_native_request_accepts_app_selection_update() -> None:
@@ -55,8 +61,6 @@ def test_parse_native_request_accepts_local_access_actions(action: str) -> None:
     [
         (b"{", "invalid_json"),
         (b"[]", "invalid_request"),
-        (_request(v=3), "invalid_request"),
-        (_request(v=1), "invalid_request"),
         (_request(v=True), "invalid_request"),
         (_request(request_id="not-a-uuid"), "invalid_request"),
         (_request(action="shell"), "invalid_request"),
@@ -66,8 +70,6 @@ def test_parse_native_request_accepts_local_access_actions(action: str) -> None:
     ids=[
         "invalid-json",
         "non-object",
-        "unsupported-version",
-        "retired-version",
         "boolean-version",
         "invalid-request-id",
         "unknown-action",
@@ -79,6 +81,15 @@ def test_parse_native_request_rejects_invalid_records(line: bytes, code: str) ->
     with pytest.raises(NativeProtocolError) as caught:
         parse_native_request(line)
     assert caught.value.code == code
+
+
+@pytest.mark.parametrize("version", [0, 99])
+def test_unsupported_protocol_version_has_correlated_error(version: int) -> None:
+    request_id = str(uuid4())
+    with pytest.raises(NativeProtocolError, match="protocol version is unsupported") as caught:
+        parse_native_request(_request(v=version, request_id=request_id))
+    assert caught.value.request_id == request_id
+    assert caught.value.response_version == NATIVE_PROTOCOL_VERSION
 
 
 @pytest.mark.parametrize("action", ["configure", "import_setup"])

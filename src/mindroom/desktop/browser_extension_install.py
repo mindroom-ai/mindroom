@@ -327,7 +327,7 @@ def _is_directory(path: Path) -> bool:
 _MACOS_CHROME_HOST_DIR_PARTS = ("Library", "Application Support", "Google", "Chrome", "NativeMessagingHosts")
 
 
-def _detect_browser_native_messaging_dirs(
+def _browser_manifest_paths(
     *,
     home: Path | None = None,
     platform: str | None = None,
@@ -344,6 +344,7 @@ def _detect_browser_native_messaging_dirs(
         if target_platform == "darwin"
         else set()
     )
+    manifest_name = f"{NATIVE_MESSAGING_HOST_NAME}.json"
     found: list[tuple[str, Path]] = []
     for browser_name, parts in entries:
         host_dir = base_home.joinpath(*parts)
@@ -353,11 +354,11 @@ def _detect_browser_native_messaging_dirs(
             or _is_directory(host_dir.parent)
             or (browser_name != "Brave" and browser_name in app_bundles)
         ):
-            found.append((browser_name, host_dir))
+            found.append((browser_name, host_dir / manifest_name))
     if target_platform == "darwin" and ("Brave" in app_bundles or any(name == "Brave" for name, _ in found)):
         chrome_host_dir = base_home.joinpath(*_MACOS_CHROME_HOST_DIR_PARTS)
         # Report Brave even if Chrome shares its registration path.
-        found.append(("Brave (Chrome)", chrome_host_dir))
+        found.append(("Brave (Chrome)", chrome_host_dir / manifest_name))
     return found
 
 
@@ -464,13 +465,10 @@ def inspect_browser_extension(
     """Inspect the default installation and detected browsers without creating files or directories."""
     dest = _default_user_extension_dir(home=home, platform=platform)
     inspection = _inspect_extension_copy(dest, None)
-    for name, host_dir in _detect_browser_native_messaging_dirs(
-        home=home,
-        platform=platform,
-        applications_dir=applications_dir,
-    ):
-        path = host_dir / f"{NATIVE_MESSAGING_HOST_NAME}.json"
-        inspection["browsers"].append(_inspect_browser_manifest(name, path))
+    inspection["browsers"] = [
+        _inspect_browser_manifest(name, path)
+        for name, path in _browser_manifest_paths(home=home, platform=platform, applications_dir=applications_dir)
+    ]
     return inspection
 
 
@@ -500,12 +498,11 @@ def install_browser_extension(
     installed: list[InstalledNativeMessagingManifest] = []
     writes: dict[Path, _InspectionError | None] = {}
     inspection = _inspect_extension_copy(synced_dir, source_dir)
-    for name, host_dir in _detect_browser_native_messaging_dirs(
+    for name, path in _browser_manifest_paths(
         home=home,
         platform=platform,
         include_missing=include_missing_browsers,
     ):
-        path = host_dir / f"{NATIVE_MESSAGING_HOST_NAME}.json"
         if path not in writes:
             try:
                 _atomic_write_bytes(path, payload, mode=0o644)

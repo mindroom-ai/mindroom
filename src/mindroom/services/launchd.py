@@ -101,12 +101,16 @@ def _get_service_status() -> ServiceStatus:
     if not _get_plist_path().exists():
         return ServiceStatus(installed=False, running=False)
 
-    result = subprocess.run(
-        ["launchctl", "print", f"gui/{os.getuid()}/{_LABEL}"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        result = subprocess.run(
+            ["launchctl", "print", f"gui/{os.getuid()}/{_LABEL}"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ServiceStatus(installed=True, running=False)
     if result.returncode != 0:
         return ServiceStatus(installed=True, running=False)
 

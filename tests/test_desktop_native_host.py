@@ -314,6 +314,24 @@ def test_hello_advertises_multi_account_capabilities(tmp_path: Path) -> None:
     assert set(host.status()) == {"device", "accounts"}
 
 
+def test_stdio_echoes_supported_request_versions_and_correlates_errors(tmp_path: Path) -> None:
+    requests = [
+        json.loads(_wire_record(action)) | {"v": version}
+        for action, version in (("status", 1), ("status", 2), ("configure", 1), ("status", 99))
+    ]
+    records = b"".join(json.dumps(record).encode() + b"\n" for record in requests)
+    output = io.BytesIO()
+    asyncio.run(_serve_native_stream(_host(tmp_path), input_stream=io.BytesIO(records), output_stream=output))
+
+    messages = [json.loads(line) for line in output.getvalue().splitlines()]
+    assert messages[0]["v"] == messages[0]["protocol_version"] == 2
+    responses = [message for message in messages if message["type"] == "response"]
+    assert [message["request_id"] for message in responses] == [record["request_id"] for record in requests]
+    assert [(message["v"], message["ok"]) for message in responses] == [(1, True), (2, True), (1, False), (2, False)]
+    assert responses[-1]["error"]["code"] == "invalid_request"
+    assert "protocol version is unsupported" in responses[-1]["error"]["message"]
+
+
 def test_status_restores_saved_identity_without_exposing_or_changing_session(tmp_path: Path) -> None:
     path = _account_root(tmp_path) / "desktop_bridge" / "matrix_session.json"
     save_desktop_session(
@@ -2453,16 +2471,16 @@ async def test_dashboard_owner_lookup_does_not_block_stop_admission(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("shutdown", [False, True], ids=["abandoned", "shutdown"])
-async def test_cancel_native_sso_closes_loopback_listener(
+@pytest.mark.parametrize("end", ["abandoned", "shutdown", "deadline"])
+async def test_cancel_native_sso_closes_loopback_listener(  # noqa: PLR0915 - assert the complete worker lifecycle
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    *,
-    shutdown: bool,
+    end: str,
 ) -> None:
     loop = asyncio.get_running_loop()
     callback_url: asyncio.Future[str] = loop.create_future()
-    worker_done = asyncio.Event()
+    listener_closed = asyncio.Event()
+    release_worker = Event()
     fallback_stop = Event()
 
     def capture_redirect(url: str) -> bool:
@@ -2487,15 +2505,19 @@ async def test_cancel_native_sso_closes_loopback_listener(
                 browser_opener=capture_redirect,
             )
         finally:
-            loop.call_soon_threadsafe(worker_done.set)
+            loop.call_soon_threadsafe(listener_closed.set)
+            assert release_worker.wait(timeout=3)
 
     monkeypatch.setattr("mindroom.desktop.sso.receive_sso_login_token", receive)
     monkeypatch.setattr(
         "mindroom.desktop.session.resolve_desktop_login_method",
         AsyncMock(return_value=DesktopLoginMethod.SSO),
     )
+    if end == "deadline":
+        monkeypatch.setattr("mindroom.desktop.native_host._SSO_CALLBACK_TIMEOUT_SECONDS", 0.2)
     host = _host(tmp_path)
     login = asyncio.create_task(host.handle(_request("login", homeserver="https://example.org", method="sso")))
+    shutdown = None
     try:
         async with asyncio.timeout(3):
             callback = urlsplit(await callback_url)
@@ -2504,19 +2526,36 @@ async def test_cancel_native_sso_closes_loopback_listener(
             address = (callback.hostname, callback.port)
             # An already-accepted but idle connection must not pin the callback thread either.
             with socket.create_connection(address, timeout=1):
-                if shutdown:
-                    await host.shutdown()
-                else:
+                if end == "shutdown":
+                    shutdown = asyncio.create_task(host.shutdown())
+                elif end == "abandoned":
                     login.cancel()
-                with pytest.raises(asyncio.CancelledError):
-                    await login
-                await worker_done.wait()
-            with pytest.raises(ConnectionRefusedError):
-                socket.create_connection(address, timeout=1).close()
+                await listener_closed.wait()
+                assert host._setup_lock.locked()
+                assert not login.done()
+                with pytest.raises(ConnectionRefusedError):
+                    socket.create_connection(address, timeout=1).close()
+                release_worker.set()
+                if end == "deadline":
+                    with pytest.raises(NativeProtocolError, match="sign-in timed out") as caught:
+                        await login
+                    assert caught.value.code == "login_failed"
+                    controller = PinnedMatrixDevice("@controller:example.org", "DEVICE", "key")
+                    await host.handle(_upsert_request(0, controller))
+                else:
+                    with pytest.raises(asyncio.CancelledError):
+                        await login
+            if shutdown is not None:
+                await shutdown
+            assert not host._setup_lock.locked()
     finally:
-        login.cancel()
+        release_worker.set()
         fallback_stop.set()
+        if not login.done():
+            login.cancel()
         await asyncio.gather(login, return_exceptions=True)
+        if shutdown is not None:
+            await shutdown
 
 
 def test_eof_waits_for_inflight_stop_and_retains_runtime_ownership(tmp_path: Path) -> None:

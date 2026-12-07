@@ -31,6 +31,7 @@ from mindroom.services.launchd import _generate_plist
 from mindroom.services.launchd import _get_log_args as _get_launchd_log_args
 from mindroom.services.launchd import _get_log_command as _get_launchd_log_command
 from mindroom.services.launchd import _get_service_environment as _get_launchd_service_environment
+from mindroom.services.launchd import _get_service_status as _get_launchd_service_status
 from mindroom.services.launchd import _restart_service as _restart_launchd_service
 from mindroom.services.launchd import _start_service as _start_launchd_service
 from mindroom.services.launchd import _stop_service as _stop_launchd_service
@@ -384,6 +385,25 @@ def test_systemd_lifecycle_actions_propagate_systemctl_errors(mock_run: MagicMoc
     assert stop_result.message == "Failed to stop service: unit failed"
     assert restart_result.success is False
     assert restart_result.message == "Failed to restart service: unit failed"
+
+
+def test_launchd_service_status_times_out_without_a_verified_pid(tmp_path: Path) -> None:
+    """A stuck launchctl status check is bounded and never reports a live service PID."""
+    plist = tmp_path / "installed.plist"
+    plist.touch()
+    with (
+        patch("mindroom.services.launchd._get_plist_path", return_value=plist),
+        patch("mindroom.services.launchd.os.getuid", return_value=501),
+        patch("mindroom.services.launchd.subprocess.run", side_effect=subprocess.TimeoutExpired("launchctl", 5)) as run,
+    ):
+        assert _get_launchd_service_status() == ServiceStatus(installed=True, running=False)
+    run.assert_called_once_with(
+        ["launchctl", "print", "gui/501/chat.mindroom.local"],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
 
 
 @patch("mindroom.services.launchd.os.getuid", return_value=501)

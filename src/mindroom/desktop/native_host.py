@@ -75,6 +75,9 @@ _CAPABILITIES = ("observe", "control", "browser", "files", "shell", "multi_accou
 _DEVICE_ACTIONS = frozenset({"status", "dashboard_configuration", "request_permission", "install_browser_extension"})
 _MAX_REGULAR_NATIVE_REQUESTS = 4
 _MAX_STOP_NATIVE_REQUESTS = 1
+# Allow the bounded launchctl (5s) and lsof (10s) checks to finish, including on stdin EOF.
+_DASHBOARD_LOOKUP_TIMEOUT_SECONDS = 20
+_SSO_CALLBACK_TIMEOUT_SECONDS = 120
 _CONFIG_EDIT_FIELDS = {
     "set_allowed_apps": {"allowed_app_ids"},
     "set_browser_config": {"browser"},
@@ -356,7 +359,15 @@ class _NativeDesktopHost:
         if action == "dashboard_configuration":
             _expect_keys(parameters, set())
             # The port-owner check runs launchctl and lsof; the bridge tasks share this loop.
-            return await asyncio.to_thread(local_dashboard_configuration, self._runtime_paths)
+            try:
+                async with asyncio.timeout(_DASHBOARD_LOOKUP_TIMEOUT_SECONDS):
+                    return await asyncio.to_thread(local_dashboard_configuration, self._runtime_paths)
+            except TimeoutError as exc:
+                raise NativeProtocolError(
+                    "dashboard_unavailable",
+                    "The local dashboard lookup timed out.",
+                    retryable=True,
+                ) from exc
         if action == "install_browser_extension":
             from mindroom.desktop.browser_extension_install import install_browser_extension
 
@@ -1201,7 +1212,6 @@ async def _login(
         resolve_desktop_login_method,
         save_desktop_session,
     )
-    from mindroom.desktop.sso import receive_sso_login_token
 
     homeserver = _required_text(parameters, "homeserver")
     user_id = _optional_text(parameters, "user_id")
@@ -1224,18 +1234,7 @@ async def _login(
         if password is not None:
             raise NativeProtocolError("invalid_request", "SSO login does not accept a password.")
         if login_token is None:
-            stop = Event()
-            try:
-                login_token = await asyncio.to_thread(
-                    receive_sso_login_token,
-                    homeserver,
-                    open_browser=True,
-                    announce=lambda message: print(message, file=sys.stderr, flush=True),
-                    idp_id=_optional_text(parameters, "sso_idp"),
-                    stop=stop,
-                )
-            finally:
-                stop.set()
+            login_token = await _wait_for_sso_callback(homeserver, idp_id=_optional_text(parameters, "sso_idp"))
     destination: RuntimePaths | None = None
 
     def authenticated(session: DesktopMatrixSession) -> RuntimePaths:
@@ -1264,6 +1263,44 @@ async def _login(
         }
     finally:
         await owner.close()
+
+
+async def _wait_for_sso_callback(homeserver: str, *, idp_id: str | None) -> str:
+    from mindroom.desktop.sso import receive_sso_login_token
+
+    stop = Event()
+    worker = asyncio.create_task(
+        asyncio.to_thread(
+            receive_sso_login_token,
+            homeserver,
+            open_browser=True,
+            announce=lambda message: print(message, file=sys.stderr, flush=True),
+            idp_id=idp_id,
+            stop=stop,
+        ),
+    )
+    try:
+        async with asyncio.timeout(_SSO_CALLBACK_TIMEOUT_SECONDS):
+            return await asyncio.shield(worker)
+    except TimeoutError as exc:
+        raise NativeProtocolError(
+            "login_failed",
+            "Matrix SSO sign-in timed out.",
+            recovery="Start a new sign-in and finish it in your browser.",
+            retryable=True,
+        ) from exc
+    finally:
+        # Do not unlock setup until the worker has closed its listener, even on repeated cancellation.
+        stop.set()
+        drained = asyncio.gather(worker, return_exceptions=True)
+        cancelled = False
+        while not drained.done():
+            try:
+                await asyncio.shield(drained)
+            except asyncio.CancelledError:
+                cancelled = True
+        if cancelled:
+            raise asyncio.CancelledError
 
 
 async def _pair(
@@ -1366,10 +1403,10 @@ async def _serve_native_stream(
     stop_tasks: set[asyncio.Task[None]] = set()
     stop_all_tasks: set[asyncio.Task[None]] = set()
 
-    async def respond_error(request_id: str | None, error: NativeProtocolError) -> None:
+    async def respond_error(request_id: str | None, error: NativeProtocolError, *, version: int) -> None:
         await emit(
             {
-                "v": NATIVE_PROTOCOL_VERSION,
+                "v": version,
                 "type": "response",
                 "request_id": request_id,
                 "ok": False,
@@ -1382,7 +1419,7 @@ async def _serve_native_stream(
             result = await host.handle(request)
             await emit(
                 {
-                    "v": NATIVE_PROTOCOL_VERSION,
+                    "v": request.version,
                     "type": "response",
                     "request_id": request.request_id,
                     "ok": True,
@@ -1392,14 +1429,15 @@ async def _serve_native_stream(
             if request.action != "status":
                 await emit_status_if_changed()
         except NativeProtocolError as exc:
-            await respond_error(request.request_id, exc)
+            await respond_error(request.request_id, exc, version=request.version)
 
+    reached_eof = False
     try:
         while line := await _read_native_line(input_stream):
             try:
                 request = parse_native_request(line.rstrip(b"\r\n"))
             except NativeProtocolError as exc:
-                await respond_error(None, exc)
+                await respond_error(exc.request_id, exc, version=exc.response_version)
                 continue
             if request.action in _IMMEDIATE_NATIVE_ACTIONS:
                 await answer(request)
@@ -1421,14 +1459,18 @@ async def _serve_native_stream(
                         recovery="Wait for the current operation to finish, then retry.",
                         retryable=True,
                     ),
+                    version=request.version,
                 )
                 continue
             task = asyncio.create_task(answer(request), name=f"native_desktop_request_{request.action}")
             tasks.add(task)
             task.add_done_callback(tasks.discard)
             await asyncio.sleep(0)
+        reached_eof = True
     finally:
-        for task in regular_tasks | dashboard_tasks:
+        # One-shot dashboard callers close stdin before reading the reply. Keep that bounded read
+        # alive on normal EOF, while shutdown starts fencing and cancelling other work immediately.
+        for task in regular_tasks if reached_eof else regular_tasks | dashboard_tasks:
             task.cancel()
         shutdown = asyncio.create_task(host.shutdown(), name="native_desktop_shutdown")
         try:

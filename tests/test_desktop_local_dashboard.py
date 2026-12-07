@@ -277,3 +277,45 @@ def test_dashboard_configuration_bypasses_saturated_regular_stdio_lane() -> None
     }
     assert responses[dashboard_request.request_id]["result"] == {"url": "http://127.0.0.1:8765", "api_key": None}
     assert sum(response.get("error", {}).get("code") == "busy" for response in responses.values()) == 1
+
+
+@pytest.mark.asyncio
+async def test_dashboard_one_shot_caller_gets_reply_after_closing_stdin(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Normal EOF starts shutdown immediately without discarding a slow dashboard response."""
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", process_env={"MINDROOM_API_KEY": "test-key"})
+    host = _NativeDesktopHost(paths, helper_version="test")
+    shutdown = host.shutdown
+    shutdown_started = asyncio.Event()
+    release_port_check = threading.Event()
+
+    async def notify_shutdown() -> None:
+        shutdown_started.set()
+        await shutdown()
+
+    monkeypatch.setattr(host, "shutdown", notify_shutdown)
+    monkeypatch.setattr(local_dashboard, "_service_owns_port", lambda _port: release_port_check.wait(timeout=3))
+    request = {"v": 1, "request_id": str(uuid4()), "action": "dashboard_configuration", "parameters": {}}
+    output = io.BytesIO()
+    serving = asyncio.create_task(
+        _serve_native_stream(host, input_stream=io.BytesIO(json.dumps(request).encode() + b"\n"), output_stream=output),
+    )
+    try:
+        await asyncio.wait_for(shutdown_started.wait(), timeout=2)
+        assert not serving.done()
+    finally:
+        release_port_check.set()
+        await serving
+
+    responses = [msg for line in output.getvalue().splitlines() if (msg := json.loads(line))["type"] == "response"]
+    assert responses == [
+        {
+            "v": 1,
+            "type": "response",
+            "request_id": request["request_id"],
+            "ok": True,
+            "result": {"url": "http://127.0.0.1:8765", "api_key": "test-key"},
+        },
+    ]

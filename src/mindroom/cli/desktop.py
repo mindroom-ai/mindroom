@@ -1226,9 +1226,13 @@ def desktop_install_browser_extension(
         _print_plain(
             "No installed Chromium-family browsers were detected. Pass --all-browsers to pre-register manifests.",
         )
+    registration_failed = False
     for browser in result.inspection["browsers"]:
         if error := browser["error"]:
             print_literal(f"{browser['browser_name']}: ", error["message"], console=_error_console)
+            registration_failed = True
+    if registration_failed:
+        raise typer.Exit(1)
     _print_plain(f"Chrome Web Store: {MINDROOM_CHROME_WEB_STORE_URL}")
     _print_plain(
         "Next step: install MindRoom Browser Control from the Chrome Web Store above, or use 'Load unpacked' "

@@ -1347,3 +1347,24 @@ def test_desktop_run_accepts_jpeg_quality_20_and_rejects_19(
 
     bad = runner.invoke(desktop_app, [*_RUN_ARGS, "--jpeg-quality", "19"])
     assert bad.exit_code == 2
+
+
+def test_install_browser_extension_exits_nonzero_on_partial_registration(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A successful registration remains visible when another detected browser fails."""
+    blocked = tmp_path / "NativeMessagingHosts"
+    blocked.touch()
+    installable = tmp_path / "chromium" / "NativeMessagingHosts" / "chat.mindroom.browser.json"
+    monkeypatch.setattr(
+        "mindroom.desktop.browser_extension_install._browser_manifest_paths",
+        lambda **_: [("Chrome", blocked / "chat.mindroom.browser.json"), ("Chromium", installable)],
+    )
+
+    result = runner.invoke(desktop_app, ["install-browser-extension", "--extension-dir", str(tmp_path / "extension")])
+
+    assert result.exit_code == 1, result.output
+    assert "Chrome:" in result.stderr
+    assert "Chromium:" in result.stdout
+    assert installable.is_file()

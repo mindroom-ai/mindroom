@@ -1012,7 +1012,7 @@ def test_installer_launcher_preserves_venv_symlink_and_executes_cleanly(
 
 def test_macos_brave_only_install_writes_chrome_native_messaging_manifest(tmp_path: Path) -> None:
     """Brave-only macOS installs also write Google/Chrome/NativeMessagingHosts/chat.mindroom.browser.json."""
-    from mindroom.desktop.browser_extension_install import _detect_browser_native_messaging_dirs  # noqa: PLC0415
+    from mindroom.desktop.browser_extension_install import inspect_browser_extension  # noqa: PLC0415
 
     brave_home = tmp_path / "brave-only-home"
     (brave_home / "Library" / "Application Support" / "BraveSoftware" / "Brave-Browser").mkdir(parents=True)
@@ -1041,11 +1041,11 @@ def test_macos_brave_only_install_writes_chrome_native_messaging_manifest(tmp_pa
     fresh_home = tmp_path / "fresh-home"
     apps_dir = tmp_path / "Applications"
     (apps_dir / "Brave Browser.app").mkdir(parents=True)
-    detected_dirs = _detect_browser_native_messaging_dirs(
+    inspected = inspect_browser_extension(
         home=fresh_home,
         platform="darwin",
         applications_dir=apps_dir,
     )
-    assert [path for _, path in detected_dirs] == [
-        fresh_home / "Library" / "Application Support" / "Google" / "Chrome" / "NativeMessagingHosts",
+    assert [browser["manifest_path"] for browser in inspected["browsers"]] == [
+        str(fresh_home / chrome_manifest.relative_to(brave_home)),
     ]

@@ -14,6 +14,8 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
 NATIVE_PROTOCOL_VERSION = 2
+# LEGACY_COMPAT: Transitional app clients still send v1 requests using the same envelope.
+_REQUEST_VERSIONS = frozenset({1, NATIVE_PROTOCOL_VERSION})
 MAX_NATIVE_INPUT_BYTES = 65_536
 _MAX_NATIVE_OUTPUT_BYTES = 262_144
 _NATIVE_ACTIONS = frozenset(
@@ -55,11 +57,15 @@ class NativeProtocolError(ValueError):
         *,
         recovery: str | None = None,
         retryable: bool = False,
+        request_id: str | None = None,
+        response_version: int = NATIVE_PROTOCOL_VERSION,
     ) -> None:
         super().__init__(message)
         self.code = code
         self.recovery = recovery
         self.retryable = retryable
+        self.request_id = request_id
+        self.response_version = response_version
 
     def to_payload(self) -> dict[str, object]:
         """Return the stable error object used on the wire."""
@@ -78,6 +84,7 @@ class NativeRequest:
     request_id: str
     action: str
     parameters: dict[str, object]
+    version: int = NATIVE_PROTOCOL_VERSION
 
 
 def parse_native_request(line: bytes) -> NativeRequest:
@@ -94,12 +101,6 @@ def parse_native_request(line: bytes) -> NativeRequest:
     if not isinstance(raw, dict):
         raise NativeProtocolError("invalid_request", "Native desktop request must be a JSON object.")
     payload = cast("dict[str, object]", raw)
-    unknown = set(payload) - _REQUEST_KEYS
-    if unknown:
-        raise NativeProtocolError("invalid_request", "Native desktop request has unsupported fields.")
-    version = payload.get("v")
-    if type(version) is not int or version != NATIVE_PROTOCOL_VERSION:
-        raise NativeProtocolError("invalid_request", "Native desktop protocol version is unsupported.")
     request_id = payload.get("request_id")
     if not isinstance(request_id, str):
         raise NativeProtocolError("invalid_request", "Native desktop request_id must be a UUID.")
@@ -107,13 +108,25 @@ def parse_native_request(line: bytes) -> NativeRequest:
         UUID(request_id)
     except ValueError as exc:
         raise NativeProtocolError("invalid_request", "Native desktop request_id must be a UUID.") from exc
+    version = payload.get("v")
+    if type(version) is not int or version not in _REQUEST_VERSIONS:
+        raise NativeProtocolError(
+            "invalid_request",
+            "Native desktop protocol version is unsupported.",
+            request_id=request_id,
+        )
+
     action = payload.get("action")
-    if not isinstance(action, str) or action not in _NATIVE_ACTIONS:
-        raise NativeProtocolError("invalid_request", "Native desktop action is unsupported.")
     parameters = payload.get("parameters")
-    if not isinstance(parameters, dict) or any(not isinstance(key, str) for key in parameters):
-        raise NativeProtocolError("invalid_request", "Native desktop parameters must be a JSON object.")
-    return NativeRequest(request_id=request_id, action=action, parameters=cast("dict[str, object]", parameters))
+    if payload.keys() - _REQUEST_KEYS:
+        message = "Native desktop request has unsupported fields."
+    elif not isinstance(action, str) or action not in _NATIVE_ACTIONS:
+        message = "Native desktop action is unsupported."
+    elif not isinstance(parameters, dict):
+        message = "Native desktop parameters must be a JSON object."
+    else:
+        return NativeRequest(request_id, action, cast("dict[str, object]", parameters), version)
+    raise NativeProtocolError("invalid_request", message, request_id=request_id, response_version=version)
 
 
 def encode_native_message(payload: Mapping[str, object]) -> bytes:
