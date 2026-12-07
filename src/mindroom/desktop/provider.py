@@ -50,6 +50,8 @@ if TYPE_CHECKING:
 
     from PIL.Image import Image as PillowImage
 
+    from mindroom.desktop.accessibility import EditorValueSample
+
 _WINDOW_BINDING_ERROR = "macOS could not bind the accessibility target to one exact application window."
 _PASTE_VERIFY_BACKOFF_SECONDS = (0.05, 0.1, 0.15, 0.2)
 
@@ -1022,7 +1024,7 @@ class PyAutoGuiDesktopProvider:
             )
         )
         before: tuple[object, str] | None = None
-        read_value: Callable[[], tuple[object, str] | None] | None = None
+        read_value: Callable[[object | None], EditorValueSample] | None = None
 
         def observe(recipient: KeyboardTarget) -> KeyboardTarget:
             nonlocal read_value
@@ -1031,7 +1033,8 @@ class PyAutoGuiDesktopProvider:
 
             def record_before_paste() -> None:
                 nonlocal before
-                before = reader() if reader is not None else None
+                sample = reader(recipient.element_reference) if reader is not None else None
+                before = sample if isinstance(sample, tuple) else None
                 recipient()  # Sampling can race with focus changes; guard after it.
 
             observed = replace(recipient, guard=record_before_paste, preflight_guard=recipient.preflight)
@@ -1078,7 +1081,13 @@ class PyAutoGuiDesktopProvider:
                     f"If menu paste is needed, ask the user to bring the app to the front and re-observe.{hint}"
                 )
                 raise AccessibilityError(msg) from exc
-        _verify_paste_change(before, read_value, is_interrupted=is_interrupted, deadline_monotonic=deadline_monotonic)
+        _verify_paste_change(
+            before,
+            read_value,
+            check_observation_access=partial(require_app_observation_access, destination.app_id, self._allowed_app_ids),
+            is_interrupted=is_interrupted,
+            deadline_monotonic=deadline_monotonic,
+        )
 
     def keypress(
         self,
@@ -1976,8 +1985,9 @@ def _validate_paste_request(text: str, fmt: str) -> None:
 
 def _verify_paste_change(
     before: tuple[object, str] | None,
-    read_value: Callable[[], tuple[object, str] | None] | None,
+    read_value: Callable[[object | None], EditorValueSample] | None,
     *,
+    check_observation_access: Callable[[], None],
     is_interrupted: Callable[[], bool] | None,
     deadline_monotonic: float | None,
 ) -> None:
@@ -1993,15 +2003,20 @@ def _verify_paste_change(
     verify_deadline = time.monotonic() + timeout
     poll_deadline = verify_deadline if deadline_monotonic is None else min(verify_deadline, deadline_monotonic)
     backoff = BoundedBackoff(delays=_PASTE_VERIFY_BACKOFF_SECONDS, budget_seconds=timeout, deadline=verify_deadline)
-    # HTML import can block the editor's AX server. Retry only the read, never the paste.
+    # Retry only the read. The deadline bounds polling, not a synchronous AX call already in flight.
     while True:
         check_interrupted()
         if time.monotonic() >= poll_deadline:
             break
-        after = read_value()
-        check_interrupted()
+        try:
+            check_observation_access()
+            after = read_value(before[0])
+            check_interrupted()
+            check_observation_access()
+        except AccessibilityError as exc:
+            raise AccessibilityActionOutcomeUnknownError(exc.refusal or msg) from exc
         now = time.monotonic()
-        if now >= poll_deadline or (after is not None and after[0] != before[0]):
+        if now >= poll_deadline or after == "focus_changed" or (after is not None and after[0] != before[0]):
             break
         if after is not None and after[1] != before[1]:
             return

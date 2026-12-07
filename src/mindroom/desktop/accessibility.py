@@ -472,6 +472,10 @@ class _KeyboardInputProgress:
     started: bool = False
 
 
+# None means AX could not supply a sample, not that focus was confirmed elsewhere.
+type EditorValueSample = tuple[object, str] | Literal["focus_changed"] | None
+
+
 @dataclass(frozen=True, slots=True)
 class KeyboardTarget:
     """One validated keyboard target and pre-input guard."""
@@ -485,8 +489,8 @@ class KeyboardTarget:
     element_reference: object | None = None
     recipient_focus_guard: Callable[[int], None] | None = None
     preflight_guard: Callable[[], None] | None = None
-    read_editor_value: Callable[[], tuple[object, str] | None] | None = None
-    read_recipient_editor_value: Callable[[int, int, object | None], tuple[object, str] | None] | None = None
+    read_editor_value: Callable[[object | None], EditorValueSample] | None = None
+    read_recipient_editor_value: Callable[[int, int, object | None], EditorValueSample] | None = None
     _progress: _KeyboardInputProgress = field(default_factory=_KeyboardInputProgress, repr=False, compare=False)
 
     @property
@@ -511,16 +515,16 @@ class KeyboardTarget:
         reader = None
         if window_id is not None:
             read_editor = self.read_recipient_editor_value
-            if read_editor is None or (editor := read_editor(pid, window_id, reference)) is None:
+            if read_editor is None or not isinstance(editor := read_editor(pid, window_id, reference), tuple):
                 raise AccessibilityError(_XPC_PASTE_TARGET_CHANGED)
             reference = editor[0]
-            reader = partial(read_editor, pid, window_id, reference)
+            reader = partial(read_editor, pid, window_id)
 
         def guard() -> None:
             self.guard()
             if check_focus is not None:
                 check_focus(pid)
-            if reader is not None and reader() is None:
+            if reader is not None and not isinstance(reader(reference), tuple):
                 raise AccessibilityError(_XPC_PASTE_TARGET_CHANGED)
 
         return replace(self, guard=guard, element_reference=reference, read_editor_value=reader)
@@ -1875,9 +1879,7 @@ class _MacAccessibilityBackend:
             input_window_id=input_window_id,
             allow_xpc_panel=current.allow_xpc_panel,
             element_reference=reference,
-            read_editor_value=None
-            if app_reference is None
-            else partial(self._editor_value, app_reference, reference=reference),
+            read_editor_value=None if app_reference is None else partial(self._editor_value, app_reference),
             recipient_focus_guard=partial(self._require_nonsecure_recipient_focus, progress),
             read_recipient_editor_value=self._recipient_editor_value,
             _progress=progress,
@@ -1930,35 +1932,42 @@ class _MacAccessibilityBackend:
             timeout_seconds=_ELEMENT_FOCUS_CONFIRM_TIMEOUT_SECONDS,
         )
 
-    def _recipient_editor_value(self, pid: int, window_id: int, reference: object | None) -> tuple[object, str] | None:
+    def _recipient_editor_value(self, pid: int, window_id: int, reference: object | None) -> EditorValueSample:
         app_reference = self._services.AXUIElementCreateApplication(pid)
-        editor = self._editor_value(app_reference, reference=reference)
+        editor = self._editor_value(app_reference, reference)
+        if not isinstance(editor, tuple):
+            return editor
         window = self._copy_attribute(app_reference, self._services.kAXFocusedWindowAttribute)
-        if (
-            editor is None
-            or window is None
-            or macos_skylight.ax_window_id(window) != window_id
-            or macos_skylight.ax_window_id(editor[0]) != window_id
-            or self._copy_attribute(app_reference, self._services.kAXFocusedUIElementAttribute) != editor[0]
-        ):
+        if window is None:
             return None
-        return editor
+        window_ids = (macos_skylight.ax_window_id(window), macos_skylight.ax_window_id(editor[0]))
+        if any(wid is not None and wid != window_id for wid in window_ids):
+            return "focus_changed"
+        if None in window_ids:
+            return None
+        focused = self._copy_attribute(app_reference, self._services.kAXFocusedUIElementAttribute)
+        if focused is None:
+            return None
+        return editor if focused == editor[0] else "focus_changed"
 
     def _editor_value(
         self,
         app_reference: object,
+        reference: object | None,
         *,
-        reference: object | None = None,
         window: object | None = None,
-    ) -> tuple[object, str] | None:
-        if (
-            window is not None
-            and self._copy_attribute(app_reference, self._services.kAXFocusedWindowAttribute) != window
-        ):
-            return None
+    ) -> EditorValueSample:
+        if window is not None:
+            focused_window = self._copy_attribute(app_reference, self._services.kAXFocusedWindowAttribute)
+            if focused_window is None:
+                return None
+            if focused_window != window:
+                return "focus_changed"
         focused = self._copy_attribute(app_reference, self._services.kAXFocusedUIElementAttribute)
-        if focused is None or (reference is not None and focused != reference):
+        if focused is None:
             return None
+        if reference is not None and focused != reference:
+            return "focus_changed"
         role = self._copy_attribute(focused, self._services.kAXRoleAttribute)
         subrole = self._copy_attribute(focused, self._services.kAXSubroleAttribute)
         if role not in _TEXT_FIELD_ROLES or subrole == "AXSecureTextField":
@@ -1976,7 +1985,12 @@ class _MacAccessibilityBackend:
         reference = target.element_reference
         if target.process_id != stored.application.processIdentifier():
             reader = target.read_editor_value
-            if not target.allow_xpc_panel or reference is None or reader is None or reader() is None:
+            if (
+                not target.allow_xpc_panel
+                or reference is None
+                or reader is None
+                or not isinstance(reader(reference), tuple)
+            ):
                 raise AccessibilityError(_XPC_PASTE_TARGET_CHANGED)
         elif target.allow_xpc_panel:
             return None
@@ -4282,6 +4296,7 @@ __all__ = [
     "DesktopAppScope",
     "DesktopRect",
     "DesktopWindowInfo",
+    "EditorValueSample",
     "ElementActionTarget",
     "InputDestination",
     "KeyboardTarget",

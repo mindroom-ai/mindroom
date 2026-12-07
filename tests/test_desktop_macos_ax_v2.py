@@ -33,6 +33,7 @@ from mindroom.desktop.accessibility import (
     KeyboardTarget,
     _bounded_public_text,
     _MacAccessibilityBackend,
+    desktop_app_scope,
     matches_wait_condition,
 )
 from mindroom.desktop.bridge import DesktopBridge, DesktopBridgePolicy, DesktopControllerPolicy
@@ -66,6 +67,8 @@ from tests.test_desktop_accessibility import (
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
     from pathlib import Path
+
+    from mindroom.desktop.accessibility import DesktopAppScope, EditorValueSample
 
 
 class _BatchedMacServices(FakeMacServices):
@@ -2319,12 +2322,12 @@ def test_inactive_editor_markdown_paste_and_undo(
 
         def move_focus_during_sample(
             app_reference: object,
+            reference: object | None,
             *,
-            reference: object | None = None,
             window: object | None = None,
-        ) -> tuple[object, str] | None:
+        ) -> EditorValueSample:
             services.focused_element = "password"
-            return editor_value(app_reference, reference=reference, window=window)
+            return editor_value(app_reference, reference, window=window)
 
         monkeypatch.setattr(backend, "_editor_value", move_focus_during_sample)
 
@@ -2358,20 +2361,23 @@ def test_inactive_editor_markdown_paste_and_undo(
 
 
 @pytest.mark.parametrize("first_read", ["ax-timeout", "unchanged", "different-editor"])
+@pytest.mark.parametrize("element_index", [None, 1], ids=["untargeted", "pinned-element"])
 def test_markdown_paste_polls_the_original_editor(
     monkeypatch: pytest.MonkeyPatch,
     inactive_editor: tuple[_MacAccessibilityBackend, _BatchedMacServices, FakeWorkspace, _FakePasteboard],
     paste_clock: _PasteClock,
     first_read: str,
+    element_index: int | None,
 ) -> None:
     """Transient AX errors and old values can recover, but a different editor cannot verify the paste."""
     backend, services, _, _ = inactive_editor
     copy_attribute = services.AXUIElementCopyAttributeValue
+    focus_attr = services.kAXFocusedWindowAttribute if element_index is None else services.kAXFocusedUIElementAttribute
     post_paste_reads = 0
 
     def read_with_delayed_edit(ref: object, attr: str, unused: object) -> tuple[int, object | None]:
         nonlocal post_paste_reads
-        if services.performed_actions and attr == services.kAXFocusedWindowAttribute:
+        if services.performed_actions and attr == focus_attr:
             post_paste_reads += 1
             if post_paste_reads == 1 and first_read == "ax-timeout":
                 return -25204, None  # AppKit cannot answer while it imports the HTML.
@@ -2388,14 +2394,61 @@ def test_markdown_paste_polls_the_original_editor(
     destination = InputDestination(APP_ID, state.state_id)
     if first_read == "different-editor":
         with pytest.raises(AccessibilityActionOutcomeUnknownError, match="Could not verify"):
-            provider.paste(destination=destination, text="**body**", fmt="md")
+            provider.paste(destination=destination, text="**body**", fmt="md", element_index=element_index)
         assert post_paste_reads == 1
         assert paste_clock.sleeps == []
+        assert ("other-editor", services.kAXValueAttribute) not in services.single_attr_calls
     else:
-        provider.paste(destination=destination, text="**body**", fmt="md")
+        provider.paste(destination=destination, text="**body**", fmt="md", element_index=element_index)
         assert services.attributes["button"]["value"] == "body\n"
         assert post_paste_reads == 2
         assert paste_clock.sleeps == [0.05]
+    assert services.performed_actions == [("paste", "AXPress")]
+
+
+@pytest.mark.parametrize("revoke_during", ["sleep", "read"])
+def test_markdown_paste_verification_obeys_live_observation_scope(
+    monkeypatch: pytest.MonkeyPatch,
+    inactive_editor: tuple[_MacAccessibilityBackend, _BatchedMacServices, FakeWorkspace, _FakePasteboard],
+    paste_clock: _PasteClock,
+    revoke_during: str,
+) -> None:
+    """Revocation skips the next AX sample or discards an edit from a sample already in flight."""
+    backend, services, _, _ = inactive_editor
+    allowed_app_ids = frozenset({"com.example.Previous"})
+    backend._allowed_app_ids = allowed_app_ids
+    provider = PyAutoGuiDesktopProvider(allowed_app_ids=allowed_app_ids, accessibility_backend=backend)
+    scope: DesktopAppScope = "computer"
+    value_reads = 0
+    copy_attribute = services.AXUIElementCopyAttributeValue
+    sleep = paste_clock.sleep
+
+    def read_value(ref: object, attr: str, unused: object) -> tuple[int, object | None]:
+        nonlocal scope, value_reads
+        if services.performed_actions and (ref, attr) == ("button", services.kAXValueAttribute):
+            assert scope == "computer", "Verification must not read AXValue after observation scope ends"
+            value_reads += 1
+            if revoke_during == "read":
+                scope = "computer_control_ended"
+                services.attributes["button"]["value"] = "body\n"
+        return copy_attribute(ref, attr, unused)
+
+    def revoke_while_waiting(delay: float) -> None:
+        nonlocal scope
+        sleep(delay)
+        scope = "computer_control_ended"
+        services.attributes["button"]["value"] = "body\n"
+
+    monkeypatch.setattr(services, "AXUIElementCopyAttributeValue", read_value)
+    if revoke_during == "sleep":
+        monkeypatch.setattr(paste_clock, "sleep", revoke_while_waiting)
+    with desktop_app_scope(lambda: scope):
+        state = backend.get_app_state(APP_ID)
+        with pytest.raises(AccessibilityActionOutcomeUnknownError, match="Whole-computer control is no longer active"):
+            provider.paste(destination=InputDestination(APP_ID, state.state_id), text="**body**", fmt="md")
+    assert scope == "computer_control_ended"
+    assert value_reads == 1
+    assert paste_clock.sleeps == ([0.05] if revoke_during == "sleep" else [])
     assert services.performed_actions == [("paste", "AXPress")]
 
 
@@ -2598,6 +2651,7 @@ def xpc_paste_editor(monkeypatch: pytest.MonkeyPatch) -> tuple[PyAutoGuiDesktopP
 
     provider = object.__new__(PyAutoGuiDesktopProvider)
     provider._accessibility = backend
+    provider._allowed_app_ids = frozenset({APP_ID})
     return provider, services, state.state_id
 
 
@@ -2632,7 +2686,6 @@ def test_xpc_paste_verifies_only_the_recipient_editor(
             provider.paste(destination=InputDestination(APP_ID, state_id), text="new name")
 
 
-@pytest.mark.usefixtures("paste_clock")
 @pytest.mark.parametrize(
     "drift",
     ["wrong-window", "native-field", "native-read-error", "clipboard-field", "after-delivery"],
@@ -2640,6 +2693,7 @@ def test_xpc_paste_verifies_only_the_recipient_editor(
 def test_xpc_paste_does_not_retarget_to_another_field(
     monkeypatch: pytest.MonkeyPatch,
     xpc_paste_editor: tuple[PyAutoGuiDesktopProvider, _BatchedMacServices, str],
+    paste_clock: _PasteClock,
     drift: str,
 ) -> None:
     """Wrong-window and pre-delivery field drift send no input; drift after delivery is not verified."""
@@ -2687,6 +2741,8 @@ def test_xpc_paste_does_not_retarget_to_another_field(
         provider.paste(destination=InputDestination(APP_ID, state_id), text="new name")
     assert type(raised.value) is error
     assert delivered == (["filename"] if drift == "after-delivery" else [])
+    assert paste_clock.sleeps == []
+    assert ("other-field", services.kAXValueAttribute) not in services.single_attr_calls
     assert services.attributes["other-field"]["value"] == "other text"
 
 

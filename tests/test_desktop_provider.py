@@ -326,7 +326,7 @@ class FakeAccessibilityBackend:
             window=self.window,
             input_window_id=self.input_window_id,
             allow_xpc_panel=self.allow_xpc_panel,
-            read_editor_value=lambda: read_editor(self.process_id),
+            read_editor_value=lambda _reference: read_editor(self.process_id),
             read_recipient_editor_value=lambda pid, _wid, _reference: read_editor(pid),
         )
 
