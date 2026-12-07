@@ -24,6 +24,7 @@ import pytest_asyncio
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.agents import _apply_tool_approval_capability
 from mindroom.config.agent import AgentConfig
+from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig, ModelConfig
 from mindroom.custom_tools.workflow import WorkflowTools
 from mindroom.delegation import lifecycle
@@ -53,6 +54,7 @@ from mindroom.workflow_runs.limits import WorkflowLimits, ceiling, duration_seco
 from mindroom.workflow_runs.models import WorkflowNode, WorkflowNodeState, WorkflowRunState
 from mindroom.workflow_runs.start import reserve_workflow
 from tests.access_schema_support import with_responder_access
+from tests.agent_tool_helpers import toolkit_offers
 from tests.conftest import SETTLE_TIMEOUT_SECONDS
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.test_tool_hooks import _plugin
@@ -2076,7 +2078,7 @@ def test_a_workflow_job_is_granted_while_the_agent_has_the_toolkit_and_the_reque
 async def test_workflow_help_teaches_the_sdk_and_lists_available_agents_models_and_scripts(
     stack: WorkflowStack,
 ) -> None:
-    """The manual and deployment inventory are on demand and do not appear in either offered schema."""
+    """Workflow authoring offers the model choices up front and keeps the full guide on demand."""
     config, room_id = stack.context.config, stack.context.room_id
     config.agents["watcher"].delegate_to = ["helper"]
     config.agents |= {
@@ -2102,14 +2104,13 @@ async def test_workflow_help_teaches_the_sdk_and_lists_available_agents_models_a
     )
     guide = await stack.call("workflow_read", action="help")
 
-    assert write_description.rstrip().endswith(
-        'Call workflow_read(action="help") only for advanced features (peers, shared state, schemas, saved workflows) '
-        "or the model/agent catalog.",
-    )
+    choices = "haiku (test-haiku), opus[*low|high] (test-opus)."
+    catalog = f"(append @<level> for reasoning effort; * = default): {choices}"
+    assert write_description.endswith(f"\nAvailable models {catalog}")
     assert "shell(cmd) -> .ok, .exit_code, .output." in write_description
     assert all(action in write_description for action in ("`start`", "`resume`", "`cancel`", "`save`"))
     assert "SDK:" not in write_description + read_description
-    assert "Models:" not in write_description + read_description
+    assert choices not in read_description
     assert all(
         f"{name}(" in guide
         for name in (
@@ -2148,7 +2149,7 @@ async def test_workflow_help_teaches_the_sdk_and_lists_available_agents_models_a
     assert "[a-z0-9][a-z0-9_-]{0,63}" in guide
     assert 'tool("filesystem.write_file", path=..., content=json.dumps(value, indent=2))' in guide
     assert "3-6 word" in guide
-    assert "Models: haiku, opus (add an effort as in opus@high)." in guide
+    assert f"\nModels {catalog}\n" in guide
     assert "Agents you can run with agent_name=: helper, roommate." in guide
     assert "elsewhere" not in guide
     assert all(value in guide for value in ("daily", "Daily report.", "Report topic"))
@@ -2176,6 +2177,30 @@ async def test_workflow_help_teaches_the_sdk_and_lists_available_agents_models_a
         "description",
     }
     assert functions["workflow_write"].parameters["required"] == ["action"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "models",
+    [None, {}, {"fast": ModelConfig(provider="anthropic", id="claude-haiku-5-5")}],
+    ids=["no-config", "no-models", "configured-model"],
+)
+async def test_workflow_write_offers_models_only_when_configured(models: dict[str, ModelConfig] | None) -> None:
+    """Only the write schema grows, and only when the runtime config supplies models."""
+    runtime_config = Config(models=models) if models is not None else None
+    toolkit = WorkflowTools(runtime_config=runtime_config)
+    description = toolkit_offers(toolkit, "workflow_write").description
+    read = toolkit_offers(toolkit, "workflow_read")
+
+    assert description is not None
+    assert read.description == toolkit_offers(WorkflowTools(), "workflow_read").description
+    help_text = await toolkit.workflow_read(action="help")
+    if models:
+        assert description.endswith("\nAvailable models: fast (claude-haiku-5-5).")
+        assert "\nModels: fast (claude-haiku-5-5).\n" in help_text
+    else:
+        assert "Available models" not in description
+        assert "\nModels: none configured.\n" in help_text
 
 
 def test_offered_workflow_description_example_is_valid_python(stack: WorkflowStack) -> None:
@@ -2209,7 +2234,7 @@ async def test_the_registered_toolkit_takes_its_limits_from_the_agents_tool_entr
 
     assert isinstance(toolkit, WorkflowTools)
     assert toolkit.limits == WorkflowLimits(max_concurrent_runs=2, max_runtime_hours=0)
-    assert "Models: default." in await toolkit.workflow_read(action="help")
+    assert "Models: default (test-model)." in await toolkit.workflow_read(action="help")
     assert "mindroom_output_path" in functions["workflow_read"].parameters["properties"]
     assert "mindroom_output_path" not in functions["workflow_write"].parameters["properties"]
     assert functions["workflow_read"].offer_background_after is False

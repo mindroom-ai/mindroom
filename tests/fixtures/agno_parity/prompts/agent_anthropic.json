@@ -269,7 +269,7 @@
               },
               "model": {
                 "type": "string",
-                "description": "Model name or name@level override. Available models: default."
+                "description": "Model name or name@level override. Available models: default (claude-sonnet-5-5)."
               },
               "title": {
                 "type": "string",
@@ -662,7 +662,7 @@
               },
               "model": {
                 "type": "string",
-                "description": "Model name or name@level override. Available models: default."
+                "description": "Model name or name@level override. Available models: default (claude-sonnet-5-5)."
               },
               "title": {
                 "type": "string",

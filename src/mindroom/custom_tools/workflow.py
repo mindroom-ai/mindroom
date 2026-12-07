@@ -7,12 +7,14 @@ import hashlib
 import json
 from collections import Counter
 from contextlib import closing, contextmanager
+from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import uuid4
 
 from mindroom.config.main import Config  # noqa: TC001  # resolved by tool contract introspection
 from mindroom.constants import RuntimePaths  # noqa: TC001  # resolved by tool contract introspection
+from mindroom.custom_tools._model_catalog import format_model_catalog
 from mindroom.delegation.lifecycle import running_child_id, running_child_run
 from mindroom.delegation.state import child_execution_identity
 from mindroom.matrix.event_types import WORKFLOW_ANSWER_EVENT_TYPE
@@ -89,6 +91,7 @@ if TYPE_CHECKING:
 
     from mindroom.tool_jobs.runtime import BackgroundJob, ToolJobRuntime
     from mindroom.tool_system.runtime_context import ToolExecutionContext
+    from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.workflow_runs.engine import WorkflowEngine
     from mindroom.workflow_runs.models import WorkflowNode
 
@@ -107,7 +110,7 @@ Run durable Python. `start` with one of `source`, `path`, or saved `name` (optio
         return spawn("editor", system_prompt="Edit the report").ask(str([notes, checks]))
 
 agent(task, *, agent_name=None, title=None, name=None, model=None, system_prompt=None, schema=None, minimal=False, output_path=None, ...): fresh copy by default; title only labels, name addresses peers. shell(cmd) -> .ok, .exit_code, .output. tool("kit.fn", **kwargs) calls tools. status(text) updates live run progress. Return text or JSON; MindRoom calls main(args). Resume replays Python and reuses saved calls: write via shell/tool/agent; check indeterminate effects before rerun.
-Call workflow_read(action="help") only for advanced features (peers, shared state, schemas, saved workflows) or the model/agent catalog.
+Call workflow_read(action="help") for advanced features (peers, shared state, schemas), saved workflows, or the agent catalog.
 """
 _WORKFLOW_SDK_GUIDE = """\
 Advanced workflow reference
@@ -225,6 +228,15 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
         self._authoring_context = (runtime_config, agent_name, current_room_id, runtime_paths)
         super().__init__(name="workflow")
 
+    def offered_function(self, function: ToolFunction) -> ToolFunction:
+        """List configured model choices where the model authors workflow code."""
+        config = self._authoring_context[0]
+        if function.name != _WORKFLOW_WRITE or config is None:
+            return function
+        if catalog := format_model_catalog(config.models):
+            return replace(function, description=f"{(function.description or '').rstrip()}\n{catalog}")
+        return function
+
     @tool(offer_background_after=False, offer_output_path=True)
     async def workflow_read(
         self,
@@ -324,10 +336,7 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
                 context.execution_identity.room_id,
                 context.runtime_paths,
             )
-        models = sorted((config.models if config is not None else {}).items())
-        levels = [f"{name}@{model.reasoning.levels[-1]}" for name, model in models if model.reasoning]
-        effort = f" (add an effort as in {levels[0]})" if levels else ""
-        model_names = ", ".join(name for name, _ in models) or "none configured"
+        models = format_model_catalog(config.models if config is not None else {}, prefix="Models")
         agents = config.agents if config is not None else {}
         others = list(agents[agent_name].delegate_to) if agent_name in agents else []
         if paths is not None:
@@ -338,7 +347,7 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
             ]
         saved = await _saved(context) if context is not None else []
         return (
-            f"{_WORKFLOW_SDK_GUIDE}\nModels: {model_names}{effort}."
+            f"{_WORKFLOW_SDK_GUIDE}\n{models or 'Models: none configured.'}"
             f"\nAgents you can run with agent_name=: {', '.join(others) or 'none beyond your own'}."
             f"\nSaved workflows: {json.dumps(saved, ensure_ascii=False)}"
         )
