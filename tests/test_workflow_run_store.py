@@ -354,6 +354,25 @@ def test_reservation_compares_canonical_json_arguments(open_store: OpenStore, tm
     assert store.list_runs() == [first]
 
 
+def test_status_is_fenced_and_does_not_change_the_reservation(open_store: OpenStore, tmp_path: Path) -> None:
+    """Progress is written only by the current live attempt and is not part of start identity."""
+    store = open_store(tmp_path / "w.sqlite3")
+    intent = _run(origin_job_id="job-1", description="Scan samples")
+    store.reserve_run(intent)
+    running = set_run(store, intent.run_id, state=WorkflowRunState.RUNNING)
+    store.set_status(running.run_id, running.epoch, "Scanning")
+    with pytest.raises(SupersededAttemptError):
+        store.set_status(running.run_id, intent.epoch, "Stale")
+
+    retried, created = store.reserve_run(replace(intent, description="Another description"))
+    assert not created
+    assert (retried.description, retried.status_text) == ("Scan samples", "Scanning")
+    ended = set_run(store, intent.run_id, state=WorkflowRunState.COMPLETED)
+    with pytest.raises(SupersededAttemptError):
+        store.set_status(ended.run_id, ended.epoch, None)
+    assert store.get_run(ended.run_id).status_text == "Scanning"
+
+
 def test_reserve_refuses_a_run_id_that_exists_or_is_malformed(open_store: OpenStore, tmp_path: Path) -> None:
     """Run IDs are generated, validated and never reused."""
     store = open_store(tmp_path / "w.sqlite3")
@@ -877,7 +896,7 @@ def test_migrations_run_in_order_from_version_zero(
     path = tmp_path / "w.sqlite3"
     store = open_store(path)
     store.reserve_run(_run())
-    assert _schema_version(path) == store_module.SCHEMA_VERSION == 5
+    assert _schema_version(path) == store_module.SCHEMA_VERSION == 6
 
     calls: list[str] = []
 
@@ -1251,6 +1270,39 @@ def test_migration_preserves_run_turn_restrictions(open_store: OpenStore, tmp_pa
     assert migrated.get_run(_RUN_A).turn_restrictions == _MALFORMED_TURN_RESTRICTIONS
 
 
+@pytest.mark.parametrize("has_description", [False, True])
+def test_v4_migration_adds_run_description_and_status(
+    open_store: OpenStore,
+    tmp_path: Path,
+    has_description: bool,
+) -> None:
+    """A v4 run survives migration even if one of the new columns is already present."""
+    path = tmp_path / "workflow.sqlite3"
+    with closing(WorkflowRunStore(path)) as store:
+        original, _ = store.reserve_run(_run(description="Check samples" if has_description else None))
+    assert _schema_version(path) == store_module.SCHEMA_VERSION
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute("ALTER TABLE workflow_runs DROP COLUMN status_text")
+        connection.execute("ALTER TABLE workflow_state DROP COLUMN version")
+        if not has_description:
+            connection.execute("ALTER TABLE workflow_runs DROP COLUMN description")
+        connection.execute("UPDATE workflow_schema SET version = 4")
+
+    migrated = open_store(path)
+    assert migrated.get_run(_RUN_A) == original
+    with migrated.read_connection() as connection:
+        assert tuple(connection.execute("SELECT description, status_text FROM workflow_runs").fetchone()) == (
+            original.description,
+            None,
+        )
+    assert _schema_version(path) == store_module.SCHEMA_VERSION
+    assert peers.get_state(migrated, _RUN_A, op_id="missing", key="phase") == {
+        "found": False,
+        "value": None,
+        "version": 0,
+    }
+
+
 def test_usage_summary_scopes_by_node_to_current_generations_while_keeping_totals(
     open_store: OpenStore,
     tmp_path: Path,
@@ -1378,15 +1430,18 @@ def test_workflow_run_authority(open_store: OpenStore, tmp_path: Path) -> None:
 
 
 def test_migration_adds_state_versions_without_changing_recorded_results(open_store: OpenStore, tmp_path: Path) -> None:
-    """A v4 database retains state values and exact retry results, and its live rows start at version 1."""
+    """A v5 database retains state values and exact retry results, and its live rows start at version 1."""
     path = tmp_path / "workflow.sqlite3"
     with closing(WorkflowRunStore(path)) as legacy:
-        legacy.reserve_run(_run())
+        legacy.reserve_run(_run(description="Check samples", status_text="Checking"))
+        original = legacy.get_run(_RUN_A)
+        assert original is not None
+        assert (original.description, original.status_text) == ("Check samples", "Checking")
     old_read = {"found": True, "value": "earlier"}
     old_write = {"key": "phase", "saved": True}
     with closing(sqlite3.connect(path)) as conn, conn:
         conn.execute("ALTER TABLE workflow_state DROP COLUMN version")
-        conn.execute("UPDATE workflow_schema SET version = 4")
+        conn.execute("UPDATE workflow_schema SET version = 5")
         conn.execute("INSERT INTO workflow_state VALUES (?, ?, ?)", (_RUN_A, "phase", '"latest"'))
         conn.executemany(
             "INSERT INTO workflow_peer_calls VALUES (?, ?, ?)",
@@ -1395,6 +1450,7 @@ def test_migration_adds_state_versions_without_changing_recorded_results(open_st
 
     store = open_store(path)
     assert _schema_version(path) == store_module.SCHEMA_VERSION
+    assert store.get_run(_RUN_A) == original
     assert peers.get_state(store, _RUN_A, op_id="old-read", key="phase") == old_read
     assert peers.set_state(store, _RUN_A, op_id="old-write", key="phase", value="earlier") == old_write
     assert peers.get_state(store, _RUN_A, op_id="new-read", key="phase") == {

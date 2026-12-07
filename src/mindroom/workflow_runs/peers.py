@@ -287,7 +287,7 @@ def script_op(
     """Run one script `send`, `state`, or immediate `inbox` node; return `(completed, result)`."""
     # LEGACY_COMPAT: Replay original script peer calls after an upgrade.
     # Legacy format: Receipts keyed by node key and generation can outlive a crash before the node is saved.
-    # Last legacy release: v2026.12.222; schema v5 adds version-aware calls.
+    # Last legacy release: v2026.12.223; schema v6 adds version-aware calls.
     # Handling: Keep IDs for original calls; suffix new calls with their request digest to avoid collisions.
     # Coverage: tests/test_workflow_peers.py::test_resume_after_migration_separates_versioned_calls_from_orphaned_receipts.
     op_id = f"{key}:{gen}"

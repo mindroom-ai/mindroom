@@ -375,10 +375,10 @@ def default_timeout_ms_for_event(event_name: str) -> int:
     return _DEFAULT_EVENT_TIMEOUT_MS.get(event_name, _DEFAULT_CUSTOM_EVENT_TIMEOUT_MS)
 
 
-def validate_event_name(event_name: str) -> str:
-    """Validate one hook event name and return the normalized value."""
+def validate_event_name(event_name: str, *, allow_builtin: bool = True) -> str:
+    """Validate and normalize a hook name, allowing only custom names when emitting a custom event."""
     normalized = event_name.strip()
-    if normalized in BUILTIN_EVENT_NAMES:
+    if allow_builtin and normalized in BUILTIN_EVENT_NAMES:
         return normalized
     if not _EVENT_NAME_PATTERN.fullmatch(normalized):
         msg = f"Invalid hook event name: {event_name!r}"

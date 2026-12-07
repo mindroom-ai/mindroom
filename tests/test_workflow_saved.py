@@ -412,7 +412,13 @@ async def test_start_by_name_snapshots_the_file(tool_stack: WorkflowStack) -> No
     save_source(workspace, "daily-brief", original, description="Daily brief.")
 
     handle = json.loads(
-        await tool_stack.call("workflow_write", action="start", name="daily-brief", args={"day": "mon"}),
+        await tool_stack.call(
+            "workflow_write",
+            action="start",
+            name="daily-brief",
+            args={"day": "mon"},
+            description=" ",
+        ),
     )
     run_id = handle["run_id"]
     await tool_stack.until(lambda: tool_stack.store.get_run(run_id).state is WorkflowRunState.RUNNING)
@@ -422,6 +428,7 @@ async def test_start_by_name_snapshots_the_file(tool_stack: WorkflowStack) -> No
     stored = tool_stack.store.get_run(run_id)
     assert "original" in stored.source
     assert "edited" not in stored.source
+    assert stored.description == "Daily brief."
 
     with pytest.raises(CallFailed, match=r"Give exactly one of source, path, or name\."):
         await tool_stack.call("workflow_write", action="start", source=original, name="daily-brief")
@@ -431,17 +438,18 @@ async def test_start_by_name_snapshots_the_file(tool_stack: WorkflowStack) -> No
 async def test_save_workflow_refuses_another_owners_run(tool_stack: WorkflowStack) -> None:
     """Another requester cannot save a run they do not own, while the owner can save it once."""
     source = "def main(args):\n    return 'ok'\n"
-    handle = json.loads(await tool_stack.call("workflow_write", action="start", source=source))
+    handle = json.loads(
+        await tool_stack.call("workflow_write", action="start", source=source, description="  My flow. \n"),
+    )
     run_id = handle["run_id"]
     await tool_stack.until(lambda: tool_stack.store.get_run(run_id).state is WorkflowRunState.RUNNING)
+    assert tool_stack.store.get_run(run_id).description == "My flow."
 
     other = replace(tool_stack.context, requester_id="@bob:example.test")
     with pytest.raises(CallFailed, match=rf"No workflow run {run_id} in your runs\."):
         await tool_stack.call("workflow_write", action="save", context=other, run_id=run_id, name="stolen")
 
-    saved = json.loads(
-        await tool_stack.call("workflow_write", action="save", run_id=run_id, name="my-flow", description="My flow."),
-    )
+    saved = json.loads(await tool_stack.call("workflow_write", action="save", run_id=run_id, name="my-flow"))
     assert saved == {"name": "my-flow", "path": "workflows/my-flow.py"}
     workspace = tool_stack.context.agent_workspace_root(create=False)
     listed = list_saved(workspace)
@@ -480,10 +488,11 @@ def main(args):
     return args
 """,
     )
-    own = json.loads(
-        await tool_stack.call("workflow_write", action="start", source="def main(args):\n    return 1\n", title="Mine"),
-    )
+    source = '"""\nCheck samples.\nThis line is not a summary.\n"""\ndef main(args):\n    return 1\n'
+    own = json.loads(await tool_stack.call("workflow_write", action="start", source=source, title="Mine"))
     await tool_stack.until(lambda: tool_stack.store.get_run(own["run_id"]).state is WorkflowRunState.RUNNING)
+    run = tool_stack.store.get_run(own["run_id"])
+    tool_stack.store.set_status(run.run_id, run.epoch, "Checking samples")
 
     other_thread = replace(
         tool_stack.context,
@@ -520,9 +529,20 @@ def main(args):
     listing = json.loads(await tool_stack.call("workflow_read", action="list"))
     assert [run["run_id"] for run in listing["runs"]] == [own["run_id"]]
     assert listing["runs"][0]["title"] == "Mine"
+    assert listing["runs"][0]["description"] == "Check samples."
+    assert listing["runs"][0]["status_text"] == "Checking samples"
+    details = json.loads(await tool_stack.call("workflow_read", action="get", run_id=own["run_id"]))
+    assert (details["description"], details["status_text"]) == ("Check samples.", "Checking samples")
     assert listing["saved"] == [
         {"name": "audit", "description": "Audit a repository.", "args": {"branch": "Branch name"}},
     ]
+
+    tool_stack.run_id = own["run_id"]
+    await tool_stack.finish_attempt(result="Done")
+    ended = json.loads(await tool_stack.call("workflow_read", action="get", run_id=own["run_id"]))
+    assert (ended["description"], ended["status_text"]) == ("Check samples.", None)
+    listing = json.loads(await tool_stack.call("workflow_read", action="list"))
+    assert listing["runs"][0]["status_text"] is None
 
 
 @pytest.mark.asyncio

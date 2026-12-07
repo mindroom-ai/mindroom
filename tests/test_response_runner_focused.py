@@ -159,7 +159,7 @@ from mindroom.runtime_shutdown import (
 )
 from mindroom.session_storage.summary_rows import Fold, StoredPrefixProof, append_summary
 from mindroom.stop import SpanRegistry
-from mindroom.streaming import StreamCompletion, StreamingDeliveryError, StreamingPresentation
+from mindroom.streaming import StreamCompletion, StreamingDeliveryError
 from mindroom.teams.presentation import TeamStreamPresentation
 from mindroom.teams.resume import continue_paused_team_run
 from mindroom.thread_models import set_thread_model_override
@@ -170,6 +170,7 @@ from mindroom.tool_jobs.follow_ups import follow_up_envelope
 from mindroom.tool_system.approval_exemptions import register_tool_approval_exemption
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.events import (
+    StreamingPresentation,
     StructuredStreamChunk,
     ToolTraceEntry,
     format_tool_started_event,

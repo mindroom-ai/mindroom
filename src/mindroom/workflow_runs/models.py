@@ -145,6 +145,8 @@ class WorkflowRun:
     created_at: str = field(default_factory=utc_timestamp)
     finished_at: str | None = None
     turn_restrictions: TurnRestrictions = field(default_factory=TurnRestrictions)
+    description: str | None = None
+    status_text: str | None = None
 
     @property
     def entry(self) -> Literal["workflow"]:

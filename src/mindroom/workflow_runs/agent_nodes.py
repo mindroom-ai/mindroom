@@ -51,7 +51,7 @@ from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
 from mindroom.script_runs.models import utc_timestamp
 from mindroom.tool_jobs.runtime import JobAccessError
-from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_execution_scope
+from mindroom.tool_system.runtime_context import DetachedToolRuntime, ToolRuntimeContext, tool_execution_scope
 from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT
 from mindroom.tool_system.worker_routing import parse_tool_execution_identity_payload
 from mindroom.workflow_runs.graph import redacted_title
@@ -141,7 +141,10 @@ _NARROWING = frozenset({"tools", "skills", "knowledge"})
 _STOPPED_JOB_STATUSES = frozenset({"cancel_requested", "cancelled", "denied"})
 _NOT_READABLE_YET = "The agent of this call cannot be read yet. Try again in a moment."
 _NARROWS_WITH_SYSTEM = "tools, skills and knowledge narrow a copy only together with system_prompt=."
-_SCHEMA_WITH_OUTPUT_PATH = "schema and output_path cannot be used together: return the value and write it."
+_SCHEMA_WITH_OUTPUT_PATH = (
+    "schema and output_path cannot be used together: return the value, then save it with "
+    'tool("filesystem.write_file", path=..., content=json.dumps(value, indent=2)).'
+)
 _INTERRUPTED = "The agent was stopped before it started a tool call. A resume runs it again."
 _NO_ANSWER = "The agent's turn left no record of how it ended."
 _NODE_ENDED = "The call ended before its agent started."
@@ -385,7 +388,9 @@ def _prepare_turn_spec(
         config=authorized,
         runtime_paths=paths,
         depth=run.depth,
-        budget_monitor=context.budget_monitor if isinstance(context, ToolRuntimeContext) else None,
+        budget_monitor=(
+            context.budget_monitor if isinstance(context, ToolRuntimeContext) else context.authority.budget_monitor
+        ),
         model=target.model,
         agent_mode=target.agent_mode,
         previous=previous,
@@ -396,6 +401,15 @@ def _prepare_turn_spec(
     )
     child.workflow_run_id, child.workflow_node_key, child.workflow_generation = run.run_id, node.key, node.generation
     orchestrator = context.orchestrator if isinstance(context, ToolRuntimeContext) else None
+    run_child = (
+        partial(
+            run_delegated_child_response,
+            correlation_id=context.correlation_id,
+            tool_function_filter=context.tool_function_filter,
+        )
+        if isinstance(context, DetachedToolRuntime)
+        else run_delegated_child_response
+    )
     spec = delegation_call_job(
         child,
         job_id=job_id,
@@ -404,7 +418,7 @@ def _prepare_turn_spec(
         parent_run_id=None,
         tool_name=tool_name,
         arguments=call_args,
-        run_child=run_delegated_child_response,
+        run_child=run_child,
         prompt=prompt,
         config=authorized,
         runtime_paths=paths,

@@ -295,7 +295,7 @@ async def test_state_write_is_not_reapplied_on_resume_over_a_newer_value(stack: 
 
 @pytest.mark.asyncio
 async def test_resume_after_migration_separates_versioned_calls_from_orphaned_receipts(stack: WorkflowStack) -> None:
-    """An edited resume cannot inherit a v4 receipt from before the matching node was saved."""
+    """An edited resume cannot inherit a v5 receipt from before the matching node was saved."""
     run_id = stack.run_id
     key = "phase"
     old_read = {"found": True, "value": "earlier"}
@@ -303,7 +303,7 @@ async def test_resume_after_migration_separates_versioned_calls_from_orphaned_re
     await stack.finish_attempt(error="interrupted")
     with stack.store.write_transaction() as conn:
         conn.execute("ALTER TABLE workflow_state DROP COLUMN version")
-        conn.execute("UPDATE workflow_schema SET version = 4")
+        conn.execute("UPDATE workflow_schema SET version = 5")
         conn.execute("INSERT INTO workflow_state VALUES (?, ?, ?)", (run_id, key, '"latest"'))
         conn.executemany(
             "INSERT INTO workflow_peer_calls VALUES (?, ?, ?)",
@@ -768,7 +768,7 @@ async def test_message_edges_carry_counts_and_the_full_history_is_owner_checked(
     assert "SUPER-SECRET-STATE-VALUE" not in raw_room
     built = views._build(stack.run_id)
     assert built is not None
-    _run, _nodes, _usage, graph = built
+    _run, _nodes, _usage, graph, _show_status = built
     assert graph.edges == [{"from": "n1", "to": "n2", "kind": "message", "count": 2}]
     assert len(graph.messages) == 2
     for preview in graph.messages:

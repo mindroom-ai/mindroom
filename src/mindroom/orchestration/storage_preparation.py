@@ -6,6 +6,7 @@ import sqlite3
 from functools import partial
 from typing import TYPE_CHECKING
 
+from mindroom.attachments.storage import migrate_legacy_attachments
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.credentials.legacy_tool_credentials import migrate_tool_credential_defaults
 from mindroom.delegation.legacy_snapshots import migrate_subagent_sessions
@@ -18,6 +19,7 @@ from mindroom.matrix.sync_continuity import migrate_legacy_sync_continuity_files
 from mindroom.mcp_gateway.store import migrate_existing_gateway_oauth_store
 from mindroom.private_storage.legacy_private_storage import migrate_private_storage
 from mindroom.session_storage.legacy_agno3_conversion import migrate_conversation_storage
+from mindroom.workers.backends.docker import migrate_docker_worker_metadata
 from mindroom.workers.backends.legacy_state_root_mounts import retire_state_root_worker_mounts
 
 if TYPE_CHECKING:
@@ -61,3 +63,5 @@ async def prepare_runtime_storage(
     if before_conversion is not None:
         before_conversion()
     await migrate_conversation_storage(runtime_paths)
+    await run_blocking_until_complete(migrate_legacy_attachments, runtime_paths.storage_root)
+    await run_blocking_until_complete(migrate_docker_worker_metadata, runtime_paths)

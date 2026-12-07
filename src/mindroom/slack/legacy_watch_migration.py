@@ -6,6 +6,7 @@ import json
 import time
 from typing import TYPE_CHECKING, Any
 
+from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.file_locks import advisory_file_lock
 from mindroom.logging_config import get_logger
 from mindroom.reactive_triggers.models import (
@@ -14,7 +15,7 @@ from mindroom.reactive_triggers.models import (
     ReactiveTriggerRecord,
     TriggerTargetSpec,
 )
-from mindroom.reactive_triggers.store import THREAD_KEY_TTL_SECONDS
+from mindroom.reactive_triggers.store import THREAD_KEY_TTL_SECONDS, ReactiveTriggerStore
 from mindroom.slack.event_source import SLACK_EVENT_SOURCE_ID, SlackEventSource
 from mindroom.slack.turns import slack_replay_store
 
@@ -26,9 +27,8 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.delivery_replay import DeliveryReplayStore
     from mindroom.event_sources import ExternalMatchValue
-    from mindroom.reactive_triggers.store import ReactiveTriggerStore
 
-__all__ = ["migrate_legacy_slack_watches"]
+__all__ = ["migrate_legacy_slack_watches", "migrate_startup_slack_watches"]
 
 logger = get_logger(__name__)
 
@@ -118,9 +118,10 @@ def _archive_legacy_watches_file(watches_path: Path) -> None:
 # Legacy format: `watches.json` with `{"watches": {<id>: {owner_id, agent_name, room_id, team_id, slack_user_id,
 #   mentions, direct_messages, channels, created_at}}}` plus `slack/replay` entries under scope `slack:watch:<id>`.
 # Last legacy release: v2026.11.651; replacement: `reactive_triggers.db` rules with `source_id="slack"`.
-# Handling: Atomically import into SQLite once under `watches.json.lock` with marker `slack_watches_v1`, then archive
+# Handling: At primary startup or Slack bind, atomically import into SQLite once under `watches.json.lock` with marker `slack_watches_v1`, then archive
 #   `watches.json` to `watches.json.migrated` only after commit.
-# Coverage: tests/slack/test_event_source.py::test_migrate_legacy_slack_watches_and_replay_roots_once.
+# Coverage: tests/slack/test_event_source.py::test_migrate_legacy_slack_watches_and_replay_roots_once;
+# tests/test_startup_convergence.py::test_post_config_adopts_local_git_and_slack_without_starting_their_services.
 def migrate_legacy_slack_watches(runtime_paths: RuntimePaths, store: ReactiveTriggerStore, config: Config) -> int:
     """Import legacy ``watches.json`` rules and unexpired replay watch thread roots once, then archive the file."""
     control_state_root = runtime_paths.control_state_root
@@ -168,3 +169,18 @@ def migrate_legacy_slack_watches(runtime_paths: RuntimePaths, store: ReactiveTri
         imported = store.import_triggers_once(_LEGACY_MIGRATION_NAME, records, thread_keys, now=now)
         _archive_legacy_watches_file(watches_path)
         return imported
+
+
+async def migrate_startup_slack_watches(runtime_paths: RuntimePaths, config: Config) -> None:
+    """Import on primary startup even if Slack cannot start; leave failures for retry."""
+    await run_blocking_until_complete(_migrate_existing_watches, runtime_paths, config)
+
+
+def _migrate_existing_watches(runtime_paths: RuntimePaths, config: Config) -> None:
+    control_root = runtime_paths.control_state_root
+    try:
+        if control_root is None or not (control_root / "slack" / "watches.json").is_file(follow_symlinks=False):
+            return
+        migrate_legacy_slack_watches(runtime_paths, ReactiveTriggerStore(runtime_paths), config)
+    except Exception:
+        logger.warning("Startup could not migrate legacy Slack watches", exc_info=True)

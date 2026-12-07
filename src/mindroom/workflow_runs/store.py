@@ -596,6 +596,12 @@ class WorkflowRunStore:
                 (utc_timestamp(), text, run_id),
             )
 
+    def set_status(self, run_id: str, epoch: int, text: str | None) -> None:
+        """Replace the live progress text for the holder of *epoch*."""
+        with self.write_transaction(run_id) as connection:
+            _fenced(connection, run_id, epoch)
+            connection.execute("UPDATE workflow_runs SET status_text = ? WHERE run_id = ?", (text, run_id))
+
     def log(self, run_id: str, limit: int = 50, *, attempt: int | None = None) -> list[str]:
         """Return the newest *limit* lines of a run's log, oldest first; optional *attempt* narrows to one attempt."""
         query = (
@@ -1018,7 +1024,7 @@ _SCHEMA_STATEMENTS = (
         parent_run_id TEXT, parent_node_key TEXT, depth INTEGER NOT NULL,
         epoch INTEGER NOT NULL, owner TEXT, claims_json TEXT NOT NULL,
         agent_name TEXT NOT NULL, owner_user_id TEXT NOT NULL, room_id TEXT NOT NULL, thread_root_event_id TEXT,
-        execution_identity_json TEXT NOT NULL, persona_json TEXT NOT NULL, title TEXT,
+        execution_identity_json TEXT NOT NULL, persona_json TEXT NOT NULL, title TEXT, description TEXT, status_text TEXT,
         source TEXT NOT NULL, source_digest TEXT NOT NULL, previous_source_digest TEXT, args_json TEXT NOT NULL,
         max_concurrent INTEGER NOT NULL, max_cost_usd REAL, large INTEGER NOT NULL, resource_profile TEXT,
         runtime_seconds_left REAL, state TEXT NOT NULL, attempt INTEGER NOT NULL, idle_resumes INTEGER NOT NULL,
@@ -1220,9 +1226,22 @@ def _add_run_turn_restrictions(connection: sqlite3.Connection) -> None:
         connection.execute("ALTER TABLE workflow_runs ADD COLUMN turn_restrictions_json TEXT")
 
 
-# LEGACY_COMPAT: Workflow schema v4 and earlier stored unversioned shared state.
+# LEGACY_COMPAT: Workflow schema v4 and earlier before run descriptions and live progress text.
+# Legacy format: No description or status_text columns.
+# Last legacy release: v2026.12.222; unreleased schema v5 writes both columns.
+# Handling: Add nullable columns in place, leaving existing runs without a description or live progress text.
+# Coverage: tests/test_workflow_run_store.py::test_v4_migration_adds_run_description_and_status.
+def _add_run_description_and_status(connection: sqlite3.Connection) -> None:
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(workflow_runs)")}
+    if "description" not in columns:
+        connection.execute("ALTER TABLE workflow_runs ADD COLUMN description TEXT")
+    if "status_text" not in columns:
+        connection.execute("ALTER TABLE workflow_runs ADD COLUMN status_text TEXT")
+
+
+# LEGACY_COMPAT: Workflow schema v5 and earlier stored unversioned shared state.
 # Legacy format: workflow_state has no version column; recorded peer results have no version.
-# Last legacy release: v2026.12.222; unreleased schema v5 versions shared state.
+# Last legacy release: v2026.12.223; unreleased schema v6 versions shared state.
 # Handling: Start existing keys at version 1 without changing values or inventing versions for historical results.
 # Coverage: tests/test_workflow_run_store.py::test_migration_adds_state_versions_without_changing_recorded_results.
 def _add_state_version(connection: sqlite3.Connection) -> None:
@@ -1237,6 +1256,7 @@ _MIGRATIONS: tuple[Callable[[sqlite3.Connection], None] | None, ...] = (
     _add_log_attempt,
     None,  # v3 added hook_source; v4 can read it when already present but no longer creates it.
     _add_run_turn_restrictions,
+    _add_run_description_and_status,
     _add_state_version,
 )
 SCHEMA_VERSION = len(_MIGRATIONS)

@@ -1069,7 +1069,6 @@ async def prepare_agent_execution_context(
     current_timestamp_ms: float | None,
     current_event_id: str | None,
     current_prompt_is_structured: bool,
-    outside_matrix: bool,
     pipeline_timing: DispatchPipelineTiming | None,
     pruned_tool_output_version: int = PRUNED_TOOL_OUTPUT_VERSION,
 ) -> _PreparedExecutionContext:
@@ -1080,7 +1079,9 @@ async def prepare_agent_execution_context(
     """
     agent_name = ctx.entity_label
     response_sender = None
-    if not outside_matrix:
+    if ctx.outside_matrix:
+        current_sender_id = None
+    else:
         response_sender_id = entity_identity_registry(config, runtime_paths).current_ids.get(agent_name)
         response_sender = response_sender_id.full_id if response_sender_id is not None else None
     offered = PreparedTools(functions=build.spec.model_functions).specs()

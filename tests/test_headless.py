@@ -900,6 +900,7 @@ async def test_an_authored_matrix_identity_still_opens_the_headless_one(
     assert "I am Coder (not available in a headless run)." in system
     assert "You are Coder, the MindRoom agent `coder`, answering a prompt from another program." in system
     assert "OpenAI-compatible" not in system
+    assert "`role: body`" not in system
 
 
 @pytest.mark.asyncio

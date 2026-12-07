@@ -129,6 +129,22 @@ class TestToolCallDeltas:
         assert '<tool id="1" state="start">' in first_text
         assert '<tool id="2" state="start">' in second_text
 
+    def test_matching_call_ids_in_different_runs_stay_independent(self) -> None:
+        """Completing one run's call leaves the other run's matching call pending."""
+        tool_state = ToolStreamState()
+        call = ToolExecution(tool_name="search", tool_args={}, tool_call_id="call_1", result="ok").call
+
+        assert format_stream_tool_event(ToolStarted(call), tool_state, run_scope="first") == (
+            '<tool id="1" state="start">search()</tool>'
+        )
+        assert format_stream_tool_event(ToolStarted(call), tool_state, run_scope="second") == (
+            '<tool id="2" state="start">search()</tool>'
+        )
+        assert format_stream_tool_event(ToolCompleted(call), tool_state, run_scope="second") == (
+            '<tool id="2" state="done">search()\nok</tool>'
+        )
+        assert finalize_pending_tools(tool_state) == '<tool id="1" state="done">(interrupted)</tool>'
+
     def test_completed_without_start_allocates_new_id(self) -> None:
         """A completion that was never announced still gets a usable tool ID."""
         tool_state = ToolStreamState()

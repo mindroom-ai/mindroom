@@ -402,7 +402,10 @@ async def test_schema_and_output_path_are_refused_together(stack: WorkflowStack)
         await stack.result("@0", "agent", {**_ASK, "output_path": "answer.txt"})
 
     assert (failed.value.kind, model.requests) == ("schema", [])
-    assert str(failed.value) == "schema and output_path cannot be used together: return the value and write it."
+    assert str(failed.value) == (
+        "schema and output_path cannot be used together: return the value, then save it with "
+        'tool("filesystem.write_file", path=..., content=json.dumps(value, indent=2)).'
+    )
     assert list(stack.tmp_path.rglob("answer.txt")) == []
 
 
