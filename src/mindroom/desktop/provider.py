@@ -22,6 +22,7 @@ from mindroom.desktop.accessibility import (
     AccessibilityScrollPartialError,
     AccessibilityState,
     AttachedSheetCapture,
+    BoundedBackoff,
     DesktopApp,
     DesktopRect,
     InputDestination,
@@ -42,6 +43,7 @@ from mindroom.desktop.input import (
 )
 from mindroom.desktop.native_config import MAX_JPEG_QUALITY, MIN_JPEG_QUALITY
 from mindroom.desktop.os_safety import DesktopGUIError, UserInterruptedError, tag_macos_synthetic_event
+from mindroom.desktop.protocol import DEFAULT_WAIT_FOR_TIMEOUT_MS
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -49,6 +51,7 @@ if TYPE_CHECKING:
     from PIL.Image import Image as PillowImage
 
 _WINDOW_BINDING_ERROR = "macOS could not bind the accessibility target to one exact application window."
+_PASTE_VERIFY_BACKOFF_SECONDS = (0.05, 0.1, 0.15, 0.2)
 
 
 class BackgroundClickEffectUnverifiedError(AccessibilityActionOutcomeUnknownError):
@@ -319,6 +322,7 @@ class DesktopProvider(Protocol):
         element_index: int | None = None,
         allow_value_change: bool = False,
         is_interrupted: Callable[[], bool] | None = None,
+        deadline_monotonic: float | None = None,
     ) -> None:
         """Paste plain, Markdown, or HTML content into a validated app or focused text element."""
         ...
@@ -998,6 +1002,7 @@ class PyAutoGuiDesktopProvider:
         element_index: int | None = None,
         allow_value_change: bool = False,
         is_interrupted: Callable[[], bool] | None = None,
+        deadline_monotonic: float | None = None,
     ) -> None:
         """Insert plain text natively where possible, otherwise paste through the saved/restored clipboard."""
         _validate_paste_request(text, fmt)
@@ -1073,10 +1078,7 @@ class PyAutoGuiDesktopProvider:
                     f"If menu paste is needed, ask the user to bring the app to the front and re-observe.{hint}"
                 )
                 raise AccessibilityError(msg) from exc
-        after = read_value() if before is not None and read_value is not None else None
-        if before is None or after is None or after[0] != before[0] or after[1] == before[1]:
-            msg = "Could not verify a change in the target editor after paste; the outcome is unknown."
-            raise AccessibilityActionOutcomeUnknownError(msg)
+        _verify_paste_change(before, read_value, is_interrupted=is_interrupted, deadline_monotonic=deadline_monotonic)
 
     def keypress(
         self,
@@ -1970,6 +1972,44 @@ def _validate_paste_request(text: str, fmt: str) -> None:
     if sys.platform != "darwin":
         msg = "Rich clipboard paste is currently supported only on macOS."
         raise DesktopProviderError(msg)
+
+
+def _verify_paste_change(
+    before: tuple[object, str] | None,
+    read_value: Callable[[], tuple[object, str] | None] | None,
+    *,
+    is_interrupted: Callable[[], bool] | None,
+    deadline_monotonic: float | None,
+) -> None:
+    msg = "Could not verify a change in the target editor after paste; the outcome is unknown."
+    if before is None or read_value is None:
+        raise AccessibilityActionOutcomeUnknownError(msg)
+
+    def check_interrupted() -> None:
+        if is_interrupted is not None and is_interrupted():
+            raise UserInterruptedError(input_sent=True)
+
+    timeout = DEFAULT_WAIT_FOR_TIMEOUT_MS / 1000.0
+    verify_deadline = time.monotonic() + timeout
+    poll_deadline = verify_deadline if deadline_monotonic is None else min(verify_deadline, deadline_monotonic)
+    backoff = BoundedBackoff(delays=_PASTE_VERIFY_BACKOFF_SECONDS, budget_seconds=timeout, deadline=verify_deadline)
+    # HTML import can block the editor's AX server. Retry only the read, never the paste.
+    while True:
+        check_interrupted()
+        if time.monotonic() >= poll_deadline:
+            break
+        after = read_value()
+        check_interrupted()
+        now = time.monotonic()
+        if now >= poll_deadline or (after is not None and after[0] != before[0]):
+            break
+        if after is not None and after[1] != before[1]:
+            return
+        delay = backoff.next_delay(now, hard_deadline=deadline_monotonic)
+        if delay is None:
+            break
+        time.sleep(delay)
+    raise AccessibilityActionOutcomeUnknownError(msg)
 
 
 def _validated_click_count(click_count: int) -> int:

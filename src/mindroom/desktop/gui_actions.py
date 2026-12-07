@@ -89,6 +89,7 @@ async def execute_fallback_control(
     destination: InputDestination,
     allow_value_change: bool = False,
     is_interrupted: Callable[[], bool] | None = None,
+    deadline_monotonic: float | None = None,
 ) -> None:
     """Run one pointer, text, paste, scroll, or key-chord input against the observed app state."""
     action = command.action
@@ -116,6 +117,7 @@ async def execute_fallback_control(
         _drop_default_click_options(args)
     elif action == "paste":
         args["fmt"] = args.pop("format")
+        args["deadline_monotonic"] = deadline_monotonic
     if action in {"type_text", "paste"}:
         args["allow_value_change"] = allow_value_change
     args["is_interrupted"] = is_interrupted
@@ -275,4 +277,5 @@ async def execute_batch_step(
         destination=destination,
         allow_value_change=allow_value_change,
         is_interrupted=is_interrupted,
+        deadline_monotonic=deadline_monotonic,
     )

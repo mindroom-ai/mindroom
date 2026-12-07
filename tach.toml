@@ -7803,6 +7803,7 @@ depends_on = [
     "mindroom.desktop.native_config",
     "mindroom.desktop.os_safety",
     "mindroom.desktop.macos_imageio",
+    "mindroom.desktop.protocol",
 ]
 
 [[modules]]

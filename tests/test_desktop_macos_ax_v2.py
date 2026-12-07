@@ -18,6 +18,7 @@ from PIL import Image
 
 from mindroom.custom_tools.desktop import _action_parameters, _AppArguments
 from mindroom.desktop import macos_imageio, macos_input, macos_paste, macos_skylight
+from mindroom.desktop import provider as desktop_provider
 from mindroom.desktop.accessibility import (
     _MAX_ACCESSIBILITY_ELEMENTS,
     _VALUE_VERIFICATION_ATTEMPTS,
@@ -2105,9 +2106,33 @@ def test_blocking_sheet_refusal_tracks_keyboard_delivery(monkeypatch: pytest.Mon
     assert services.attributes["button"]["value"] == ("first chunk" if sent_chunks else "draft")
 
 
+class _PasteClock:
+    def __init__(self) -> None:
+        self.now = 100.0
+        self.sleeps: list[float] = []
+
+    def monotonic(self) -> float:
+        """Return the current fake monotonic time."""
+        return self.now
+
+    def sleep(self, delay: float) -> None:
+        """Advance time and record the requested delay."""
+        self.sleeps.append(delay)
+        self.now += delay
+
+
+@pytest.fixture
+def paste_clock(monkeypatch: pytest.MonkeyPatch) -> _PasteClock:
+    """Advance paste verification time without real sleeps or changes to the AX and clipboard clocks."""
+    clock = _PasteClock()
+    monkeypatch.setattr(desktop_provider, "time", clock)
+    return clock
+
+
 @pytest.mark.parametrize(("element_targeted", "applies_change"), [(True, True), (False, True), (True, False)])
 def test_plain_paste_edits_native_selection_in_background_without_clipboard(
     monkeypatch: pytest.MonkeyPatch,
+    paste_clock: _PasteClock,
     element_targeted: bool,
     applies_change: bool,
 ) -> None:
@@ -2148,7 +2173,8 @@ def test_plain_paste_edits_native_selection_in_background_without_clipboard(
         with pytest.raises(AccessibilityActionOutcomeUnknownError, match="Could not verify"):
             paste()
         assert services.attributes["button"]["value"] == "earlier edit"
-    assert ("button", "AXSelectedText", "first line\nsecond line") in services.set_attribute_calls
+        assert sum(paste_clock.sleeps) == pytest.approx(3.0)
+    assert services.set_attribute_calls.count(("button", "AXSelectedText", "first line\nsecond line")) == 1
     assert services.performed_actions == []
     assert not workspace.applications[0].active
     assert workspace.applications[0].activation_options == []
@@ -2267,6 +2293,7 @@ def _paste_into_inactive_editor(backend: _MacAccessibilityBackend) -> None:
     provider.paste(destination=InputDestination(APP_ID, state.state_id), text="**body**", fmt="md", element_index=1)
 
 
+@pytest.mark.usefixtures("paste_clock")
 @pytest.mark.parametrize("result", ["inserted", "no-edit", "disabled", "focus-drift"])
 def test_inactive_editor_markdown_paste_and_undo(
     monkeypatch: pytest.MonkeyPatch,
@@ -2328,6 +2355,119 @@ def test_inactive_editor_markdown_paste_and_undo(
     assert workspace.frontmostApplication() is previous
     assert all(not app.activation_options for app in workspace.applications)
     assert services.frontmost_calls == []
+
+
+@pytest.mark.parametrize("first_read", ["ax-timeout", "unchanged", "different-editor"])
+def test_markdown_paste_polls_the_original_editor(
+    monkeypatch: pytest.MonkeyPatch,
+    inactive_editor: tuple[_MacAccessibilityBackend, _BatchedMacServices, FakeWorkspace, _FakePasteboard],
+    paste_clock: _PasteClock,
+    first_read: str,
+) -> None:
+    """Transient AX errors and old values can recover, but a different editor cannot verify the paste."""
+    backend, services, _, _ = inactive_editor
+    copy_attribute = services.AXUIElementCopyAttributeValue
+    post_paste_reads = 0
+
+    def read_with_delayed_edit(ref: object, attr: str, unused: object) -> tuple[int, object | None]:
+        nonlocal post_paste_reads
+        if services.performed_actions and attr == services.kAXFocusedWindowAttribute:
+            post_paste_reads += 1
+            if post_paste_reads == 1 and first_read == "ax-timeout":
+                return -25204, None  # AppKit cannot answer while it imports the HTML.
+            if post_paste_reads == 2:
+                services.attributes["button"]["value"] = "body\n"
+        return copy_attribute(ref, attr, unused)
+
+    monkeypatch.setattr(services, "AXUIElementCopyAttributeValue", read_with_delayed_edit)
+    if first_read == "different-editor":
+        services.attributes["other-editor"] = {"role": "AXTextArea", "value": "other text"}
+        services.action_hooks[("paste", "AXPress")] = lambda: setattr(services, "focused_element", "other-editor")
+    state = backend.get_app_state(APP_ID)
+    provider = PyAutoGuiDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
+    destination = InputDestination(APP_ID, state.state_id)
+    if first_read == "different-editor":
+        with pytest.raises(AccessibilityActionOutcomeUnknownError, match="Could not verify"):
+            provider.paste(destination=destination, text="**body**", fmt="md")
+        assert post_paste_reads == 1
+        assert paste_clock.sleeps == []
+    else:
+        provider.paste(destination=destination, text="**body**", fmt="md")
+        assert services.attributes["button"]["value"] == "body\n"
+        assert post_paste_reads == 2
+        assert paste_clock.sleeps == [0.05]
+    assert services.performed_actions == [("paste", "AXPress")]
+
+
+@pytest.mark.parametrize("during_read", [False, True])
+def test_markdown_paste_reports_escape_during_verification_as_input_sent(
+    monkeypatch: pytest.MonkeyPatch,
+    inactive_editor: tuple[_MacAccessibilityBackend, _BatchedMacServices, FakeWorkspace, _FakePasteboard],
+    paste_clock: _PasteClock,
+    during_read: bool,
+) -> None:
+    """Escape after delivery skips the AX read or takes priority over the edit it verifies."""
+    backend, services, _, _ = inactive_editor
+    interrupted = False
+    copy_attribute = services.AXUIElementCopyAttributeValue
+
+    def read_with_escape(ref: object, attr: str, unused: object) -> tuple[int, object | None]:
+        nonlocal interrupted
+        if services.performed_actions and (ref, attr) == ("button", services.kAXValueAttribute):
+            interrupted = True
+        return copy_attribute(ref, attr, unused)
+
+    monkeypatch.setattr(services, "AXUIElementCopyAttributeValue", read_with_escape)
+    services.action_hooks[("paste", "AXPress")] = lambda: services.attributes["button"].update(value="body\n")
+    state = backend.get_app_state(APP_ID)
+    provider = PyAutoGuiDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
+    with pytest.raises(UserInterruptedError) as raised:
+        provider.paste(
+            destination=InputDestination(APP_ID, state.state_id),
+            text="**body**",
+            fmt="md",
+            is_interrupted=lambda: interrupted if during_read else bool(services.performed_actions),
+        )
+    assert raised.value.input_sent
+    assert interrupted is during_read
+    assert paste_clock.sleeps == []
+    assert services.performed_actions == [("paste", "AXPress")]
+
+
+@pytest.mark.parametrize(("slow_read", "expected_sleeps"), [(False, [0.05, 0.025]), (True, [])])
+def test_markdown_paste_respects_verification_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+    inactive_editor: tuple[_MacAccessibilityBackend, _BatchedMacServices, FakeWorkspace, _FakePasteboard],
+    paste_clock: _PasteClock,
+    slow_read: bool,
+    expected_sleeps: list[float],
+) -> None:
+    """Clip the last sleep, and never retry after a blocking AX read uses up the budget."""
+    backend, services, _, _ = inactive_editor
+    copy_attribute = services.AXUIElementCopyAttributeValue
+    post_paste_reads = 0
+
+    def read_unchanged(ref: object, attr: str, unused: object) -> tuple[int, object | None]:
+        nonlocal post_paste_reads
+        if services.performed_actions and (ref, attr) == ("button", services.kAXValueAttribute):
+            post_paste_reads += 1
+            if slow_read:
+                paste_clock.now += 0.1
+        return copy_attribute(ref, attr, unused)
+
+    monkeypatch.setattr(services, "AXUIElementCopyAttributeValue", read_unchanged)
+    state = backend.get_app_state(APP_ID)
+    provider = PyAutoGuiDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
+    with pytest.raises(AccessibilityActionOutcomeUnknownError, match="Could not verify"):
+        provider.paste(
+            destination=InputDestination(APP_ID, state.state_id),
+            text="**body**",
+            fmt="md",
+            deadline_monotonic=paste_clock.now + 0.075,
+        )
+    assert paste_clock.sleeps == pytest.approx(expected_sleeps)
+    assert post_paste_reads == (1 if slow_read else 2)
+    assert services.performed_actions == [("paste", "AXPress")]
 
 
 def test_plain_text_paste_without_native_insertion_explains_disabled_menu(
@@ -2461,6 +2601,7 @@ def xpc_paste_editor(monkeypatch: pytest.MonkeyPatch) -> tuple[PyAutoGuiDesktopP
     return provider, services, state.state_id
 
 
+@pytest.mark.usefixtures("paste_clock")
 @pytest.mark.parametrize("delivery", ["clipboard", "no-edit", "native"])
 def test_xpc_paste_verifies_only_the_recipient_editor(
     monkeypatch: pytest.MonkeyPatch,
@@ -2491,6 +2632,7 @@ def test_xpc_paste_verifies_only_the_recipient_editor(
             provider.paste(destination=InputDestination(APP_ID, state_id), text="new name")
 
 
+@pytest.mark.usefixtures("paste_clock")
 @pytest.mark.parametrize(
     "drift",
     ["wrong-window", "native-field", "native-read-error", "clipboard-field", "after-delivery"],
@@ -2672,6 +2814,11 @@ async def test_bridge_executes_batch_with_wait_for_paste_and_select_text_and_rep
         bridge._observations.remember(initial_state, read_cmd, controller_key=ctrl_key)
         el_ref = initial_state.element_ref(0)
 
+        paste_cmd = _command("paste", parameters={"app": APP_ID, "state_id": initial_state.state_id, "text": "Hello"})
+        paste_execution = await bridge._execute_desktop(bridge._prepare_command(paste_cmd, ctrl_key), ctrl_key)
+        assert paste_execution.result["action_completed"] is True  # type: ignore[union-attr]
+        assert provider.paste_deadlines == [100.75]  # 1s remaining, with reply headroom capped at 25%.
+
         # (a) Full batch: click_element -> wait_for -> select_text -> paste succeeds end-to-end.
         batch_cmd = replace(
             _command(
@@ -2697,6 +2844,7 @@ async def test_bridge_executes_batch_with_wait_for_paste_and_select_text_and_rep
         assert ("click_element", (APP_ID, initial_state.state_id, 0)) in provider.calls
         assert ("select_text", (APP_ID, initial_state.state_id, 0, "draft", None, None)) in provider.calls
         assert ("paste", (APP_ID, initial_state.state_id, "Hello\n**world**", "md", None)) in provider.calls
+        assert provider.paste_deadlines == pytest.approx([100.75, 109.05])  # Batch paste follows a 50ms wait.
         # Untargeted paste after an earlier mutating step uses same-window validation.
         assert ("paste", True) in provider.window_fallback_calls
 
