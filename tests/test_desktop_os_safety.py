@@ -69,6 +69,7 @@ from tests.test_desktop_accessibility import (
     FakeMacServices,
     FakeRunningApplication,
     FakeWorkspace,
+    _fake_mac_backend,
 )
 
 _CONTROLLER = PinnedMatrixDevice("@cloud:example.org", "CLOUD", "cloud-fingerprint")
@@ -1443,6 +1444,63 @@ def _make_macos_chunked_input_bridge(
     )
     bridge.grant_local_control(computer=True)
     return bridge, captured_callback
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["type_text", "batch"])
+@pytest.mark.parametrize("backend", ["ax", "screenshot_only"])
+async def test_primary_screen_typing_after_lock_is_not_safe_to_retry(
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+    backend: str,
+) -> None:
+    """A lock after the first HID chunk stops typing without claiming that no input was sent."""
+    transport = _stub_bridge_transport(monkeypatch)
+    bridge, _ = _make_macos_chunked_input_bridge(monkeypatch)
+    assert isinstance(bridge.provider, PyAutoGuiDesktopProvider)
+    bridge.provider._accessibility = (
+        _fake_mac_backend()[0]
+        if backend == "ax"
+        else _ScreenshotOnlyAccessibilityBackend(frozenset({PRIMARY_SCREEN_APP_ID}), lambda: (1920, 1080))
+    )
+    posted: list[dict[str, object]] = []
+    monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: len(posted) >= 2)
+    monkeypatch.setitem(
+        sys.modules,
+        "Quartz",
+        SimpleNamespace(
+            CGEventCreateKeyboardEvent=lambda _src, _code, down: {"down": down},
+            CGEventSetIntegerValueField=lambda *_args: None,
+            CGEventKeyboardSetUnicodeString=lambda event, _length, text: event.update(text=text),
+            CGEventPost=lambda _tap, event: posted.append(event),
+            kCGHIDEventTap=0,
+        ),
+    )
+
+    try:
+        target: dict[str, object] = {"app": PRIMARY_SCREEN_APP_ID, "observation": "tree"}
+        await _handle(bridge, _event(_command("get_app_state", request_id="lock-read", sequence=1, parameters=target)))
+        target["state_id"] = _response(transport).result["state"]["state_id"]
+        prefix = "A" * 16
+        text = prefix + "B" * 16
+        if action == "batch":
+            target["steps"] = [{"action": "type_text", "text": text}, {"action": "type_text", "text": "later"}]
+        else:
+            target["text"] = text
+        await _handle(bridge, _event(_command(action, request_id="lock-type", sequence=2, parameters=target)))
+
+        response = _response(transport)
+        assert [(event["down"], event["text"]) for event in posted] == [(True, prefix), (False, prefix)]
+        assert response.result.get("action_outcome") == "unknown"
+        assert response.ok
+        warning = str(response.result["warning"])
+        assert SCREEN_LOCKED_ERROR in warning
+        assert "do not repeat" in warning
+        if action == "batch":
+            assert response.result["completed_steps"] == 0
+            assert response.result["failed_step"] == {"index": 0, "action": "type_text"}
+    finally:
+        bridge.close()
 
 
 @pytest.mark.asyncio

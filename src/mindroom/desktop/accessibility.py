@@ -3202,7 +3202,7 @@ class _MacAccessibilityBackend:
         return pid
 
     def _primary_screen_keyboard_guard(self, *, input_posted: bool) -> None:
-        _require_safe_primary_screen()
+        _require_safe_primary_screen(input_posted=input_posted)
         if callable(create_system_wide := getattr(self._services, "AXUIElementCreateSystemWide", None)):
             self._require_nonsecure_keyboard_focus(create_system_wide(), input_posted=input_posted)
 
@@ -3516,7 +3516,8 @@ class _ScreenshotOnlyAccessibilityBackend:
     ) -> KeyboardTarget:
         """Validate that keyboard fallback still targets the latest screen geometry."""
         self.prepare_fallback(app_id, state_id, allow_window_fallback=allow_window_fallback)
-        return KeyboardTarget(_require_safe_primary_screen)
+        progress = _KeyboardInputProgress()
+        return KeyboardTarget(lambda: _require_safe_primary_screen(input_posted=progress.started), _progress=progress)
 
     def prepare_capture(self, app_id: str, state_id: str) -> AccessibilityCapture:
         """Validate that capture still targets the latest screen geometry."""
@@ -3693,9 +3694,10 @@ def _require_allowed_app(app_id: str, allowed_app_ids: frozenset[str]) -> None:
         raise AccessibilityError(refusal)
 
 
-def _require_safe_primary_screen() -> None:
+def _require_safe_primary_screen(*, input_posted: bool = False) -> None:
     if refusal := app_access_refusal(PRIMARY_SCREEN_APP_ID):
-        raise AccessibilityError(refusal)
+        error_type = AccessibilityActionOutcomeUnknownError if input_posted else AccessibilityError
+        raise error_type(refusal)
 
 
 def _application_name(application: _RunningApplication, app_id: str) -> str:
