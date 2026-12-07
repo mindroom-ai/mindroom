@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 import threading
 from contextlib import aclosing, asynccontextmanager, contextmanager
 from dataclasses import replace
@@ -461,6 +462,26 @@ async def test_structured_failure_preserves_usage_and_never_retries(monkeypatch:
     assert result.parsed is None
     assert result.run_metadata["io.mindroom.ai_run"]["status"] == "completed"
     assert (len(model.requests), _usage(result)["output_tokens"]) == (1, 4)
+
+
+async def test_deeply_nested_structured_reply_returns_an_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An overly nested JSON reply still returns the original run data."""
+    depth = sys.getrecursionlimit() + 1
+    raw = "[" * depth + "]" * depth
+    install_model_providers(monkeypatch, {"default": ScriptedModel([answer(raw, usage(10, 4))])})
+
+    result = await run_agent("Go", model="test", schema=_Answer)
+
+    assert not result.completed
+    assert result.failed
+    assert result.stop_reason == "error"
+    assert result.error is not None
+    assert result.error.type == "invalid_structured_output"
+    assert result.error.message == "JSON value is too deeply nested"
+    assert result.parsed is None
+    assert result.text == raw
+    assert result.run_metadata["io.mindroom.ai_run"]["status"] == "completed"
+    assert (_usage(result)["input_tokens"], _usage(result)["output_tokens"]) == (10, 4)
 
 
 async def test_bad_schema_is_preflight_and_budget_stop_is_not_validation(

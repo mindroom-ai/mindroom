@@ -38,7 +38,6 @@ from mindroom.llm.usage import team_run_usage
 from mindroom.logging_config import get_logger
 from mindroom.teams.delegate_tools import DELEGATION_TOOLS, answer_delegation, delegate_functions
 from mindroom.tool_system.context_bound_streams import callback_event_stream, closing_async_stream
-from mindroom.tool_system.worker_routing import detached_execution_identity
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
@@ -426,13 +425,10 @@ class _MemberRuns:
         record carries (``handover_content``), so one member's failure does not fail the team run; only cancellation
         propagates.
         """
-        identity = detached_execution_identity()
-        show_progress = identity is not None and identity.channel == "headless"
         try:
             async with closing_async_stream(stream):
                 async for event in stream:
-                    # Matrix team replies do not show members' live tool output.
-                    if not isinstance(event, RunFinished) and (show_progress or not isinstance(event, ToolProgress)):
+                    if not isinstance(event, RunFinished):
                         self.emit(MemberEvent(member.id, member.name, run_id, event))
         except Exception as error:
             logger.warning(

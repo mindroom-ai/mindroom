@@ -343,8 +343,8 @@ class _StructuredOutput:
                 if self.model is not None:
                     value = self.model.model_validate_json(json.dumps(value, allow_nan=False))
                 return replace(result, parsed=value)
-        except (SchemaError, ValidationError) as exc:
-            problem = str(exc)
+        except (SchemaError, ValidationError, RecursionError) as exc:
+            problem = "JSON value is too deeply nested" if isinstance(exc, RecursionError) else str(exc)
         return replace(
             result,
             completed=False,

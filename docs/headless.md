@@ -123,6 +123,7 @@ result = await run_agent("Summarize the previous example.", model="gpt-6.2-sol",
 Pass the team name in `team=`, not in `run_turn(agent=...)`.
 In streamed events `member` is the member's configured agent name, or `None` for the leader.
 The request limit and structured schema apply to the leader, and shared `request_headers` callbacks identify the team, not individual roster members.
+Configured workflow tools are not exposed inside headless team runs.
 Use explicit storage and `session_id` to reopen a team's conversation.
 
 ## Decide tool approvals inline
@@ -135,7 +136,7 @@ It cannot be used with `minimal=True`, and there is no pause and resume across p
 Without a callback gated calls remain hidden or refused.
 
 Set `approval_timeout` in positive seconds to cap the wait; a shorter rule timeout takes precedence, and if neither is set, `tool_approval.timeout_days` applies.
-Keep sync callbacks short and use an async callback for waits or I/O.
+Keep sync callbacks short and use async callbacks that respond promptly to cancellation for waits or I/O.
 Denials, timeouts, and callback or policy failures do not execute the gated call, and the model can continue with a refusal.
 Interrupting a pending approval abandons the entire not-yet-dispatched batch.
 

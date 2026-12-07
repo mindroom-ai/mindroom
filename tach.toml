@@ -6441,7 +6441,6 @@ depends_on = [
     "mindroom.llm",
     "mindroom.teams.delegate_tools",
     "mindroom.tool_system.context_bound_streams",
-    "mindroom.tool_system.worker_routing",
     "mindroom.logging_config",
 ]
 visibility = [
