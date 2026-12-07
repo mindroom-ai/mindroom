@@ -22,7 +22,7 @@ from pydantic.alias_generators import to_camel
 
 from mindroom.constants import PROVIDER_ENV_KEYS
 from mindroom.credentials.environment import get_secret_from_env
-from mindroom.llm.errors import QUOTA_EXHAUSTED, InvalidRequest, ProviderError
+from mindroom.llm.errors import QUOTA_EXHAUSTED, InvalidRequest, ProviderError, ToolFreeRequestUnsupported
 from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import system_text
 from mindroom.llm.provider import Capabilities, ModelIdentity
@@ -189,7 +189,11 @@ class GeminiProvider:
         extra_body = self.settings.effective_http_extra_body()
         if "contents" in extra_body or (disables_tools(request.tool_choice) and extra_body):
             return None
-        config = self._request_config(replace(request, messages=()), None)
+        try:
+            config = self._request_config(replace(request, messages=()), None)
+        except ToolFreeRequestUnsupported:
+            # Sizing this history must not reject a request that could answer on a different route.
+            return None
         if not isinstance(config, dict):
             config = config.model_dump(mode="json", exclude_none=True, exclude={"http_options"})
         # Typed system text takes precedence; it already contributes through the message prefixes.
@@ -211,7 +215,7 @@ class GeminiProvider:
         gemini_request_parts(
             request.messages[start:],
             parts,
-            tools=self._generation_config(request, None).get("tools", ()),
+            tools=() if request.tool_free_text else self._generation_config(request, None).get("tools", ()),
             server_tool_parts=self._sends_server_tool_parts(request),
             static=not start,
             fallback_model=request.fallback_model,
@@ -300,10 +304,18 @@ class GeminiProvider:
         system_instruction: str | list[Any] | None,
         injected: Mapping[str, str] | None = None,
     ) -> dict[str, Any] | GenerateContentConfig:
-        """Return the generation config of one request; a decision request keeps its function schemas uncallable."""
+        """Return the generation config, suppressing tools and rejecting opaque settings when tools are disabled."""
         config = self._generation_config(request, system_instruction, injected)
         if disables_tools(request.tool_choice):
-            return self._decision_config(config)
+            if self.settings.effective_http_extra_body():
+                msg = "Cannot disable tools with Gemini body overrides. Configure a tool-free model or fallback."
+                raise ToolFreeRequestUnsupported(msg, provider=self.identity.provider)
+            return without_tool_selection(
+                config,
+                vertexai=self._client_params()["vertexai"],
+                provider=self.identity.provider,
+                text_reply=request.tool_free_text,
+            )
         return config
 
     def _generation_config(
@@ -398,14 +410,6 @@ class GeminiProvider:
         elif declarations is not None:
             chosen["tools"] = [declarations]
         return chosen
-
-    def _decision_config(self, config: dict[str, Any]) -> dict[str, Any] | GenerateContentConfig:
-        """Keep function schemas but disable function calling and native tools for a decision request."""
-        settings = self.settings
-        if settings.effective_http_extra_body():
-            msg = "Participation decisions cannot safely apply Gemini body overrides"
-            raise ValueError(msg)
-        return without_tool_selection(config, vertexai=self._client_params()["vertexai"]) if config else config
 
     def _sdk_client(self) -> Client:
         if self._client is None:

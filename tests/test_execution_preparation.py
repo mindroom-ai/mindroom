@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 from dataclasses import replace
 from functools import partial
@@ -86,10 +87,14 @@ from tests.fakes.scripted_model import ScriptedModel
 from tests.fakes.summary_model import summary_model
 from tests.fakes.token_counter import quarter_tokens
 from tests.history_helpers import _runtime_paths, replay_settings
+from tests.providers.gemini_ollama_support import build_adapter as build_gemini_adapter
+from tests.providers.gemini_ollama_support import gemini_sse
 from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
+
+    import httpx
 
     from mindroom.agent_loop.build import AgentBuild
     from mindroom.history.request_messages import TurnMessages
@@ -761,6 +766,96 @@ async def test_scheduled_history_limit_zero_yields_prompt_only_context() -> None
     assert prepared.turn.context == ()
     assert prepared.turn.in_request_order() == (prepared.turn.prompt,)
     assert "Current request" in str(prepared.turn.prompt.content)
+
+
+@pytest.mark.asyncio
+async def test_no_tools_turn_forces_compaction_without_gemini_grounding(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The portable summary keeps the draft-only policy even on a model configured to search."""
+    runtime_paths = _runtime_paths(tmp_path)
+    model_config = {
+        "provider": "google",
+        "id": "gemini-3.1-pro-preview",
+        "api_key": "test-key",
+        "context_window": 16_000,
+        "extra_kwargs": {"search": True},
+    }
+    config = bind_runtime_paths(
+        Config.model_validate(
+            {
+                "agents": {"test_agent": {"display_name": "Test Agent", "tools": []}},
+                "defaults": {"tools": [], "compaction": {"enabled": True, "reserve_tokens": 200}},
+                "models": {"default": model_config},
+            },
+        ),
+        runtime_paths,
+    )
+    requests: list[dict[str, Any]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(json.loads(request.content))
+        return gemini_sse(
+            {
+                "candidates": [
+                    {
+                        "index": 0,
+                        "content": {"role": "model", "parts": [{"text": "Release notes discussed."}]},
+                        "finishReason": "STOP",
+                    },
+                ],
+            },
+        )
+
+    install_model_providers(monkeypatch, {"default": build_gemini_adapter(model_config, tmp_path, respond)})
+    storage = create_agent_state_storage("test_agent", tmp_path)
+    scope = HistoryScope(kind="agent", scope_id="test_agent")
+    run = RunRecord(
+        run_id="history-1",
+        agent_id="test_agent",
+        session_id="session-1",
+        status=RunStatus.completed,
+        messages=[Message(role="user", content="Release notes?"), Message(role="assistant", content="In progress.")],
+    )
+    session = seed_session(
+        storage,
+        ConversationSession(session_id="session-1", kind="agent", owner_id="test_agent", runs=[run]),
+    )
+    set_force_compaction(storage, session=session, forced=True)
+    scope_context = ScopeSessionContext(scope, storage, session, "session-1", lambda: storage)
+    build = _build(config, runtime_paths)
+    authority = DetachedRequesterContext(
+        "@alice:localhost",
+        config,
+        runtime_paths,
+        isolated_membership_index(),
+        lambda: config,
+        None,
+        turn_restrictions=TurnRestrictions(no_tools=True),
+    )
+    with detached_requester_context(authority):
+        prepared = await _prepare_agent_execution_context_for_test(
+            make_turn_context("test_agent", reply_to_event_id="$draft"),
+            scope_context=scope_context,
+            build=build,
+            system_messages=prompt_for_turn(build),
+            prompt="Draft a PR update.",
+            thread_history=None,
+            runtime_paths=runtime_paths,
+            config=config,
+            resolved_runtime_model=resolve_turn_model(config, runtime_paths, ModelScope(entity="test_agent"), None),
+        )
+
+    assert prepared.prepared_history.compaction_reply_outcome == "success"
+    [summary_request] = requests
+    assert "tools" not in summary_request
+    assert "toolConfig" not in summary_request
+    assert "responseMimeType" not in summary_request.get("generationConfig", {})
+    persisted = storage.load_session("session-1")
+    assert persisted is not None
+    assert persisted.summary is not None
+    assert persisted.summary.text == "Release notes discussed."
 
 
 @pytest.mark.asyncio

@@ -238,6 +238,8 @@ async def test_execute_external_trigger_sends_to_fixed_thread_target_with_source
     assert restrictions.no_tools is draft_only
     assert ("Draft-only wake:" in content["body"]) is draft_only
     assert reopen.await_count == int(draft_only)
+    if draft_only:
+        assert reopen.await_args.kwargs["no_tools"] is True
     assert PER_FIRE_THREAD_ROOT_KEY not in content
     assert content["io.mindroom.external_trigger.id"] == "campground"
     assert content["io.mindroom.external_trigger.kind"] == "campground.availability"
@@ -491,8 +493,10 @@ async def test_execute_external_trigger_reopen_on_fire_ordering_skips_and_resili
         thread_root_id: str,
         *,
         requester_user_id: str | None = None,
+        no_tools: bool = False,
     ) -> bool:
         assert (reopen_client, room_id, requester_user_id) == (client, "!fixed:localhost", "@owner:localhost")
+        assert not no_tools
         events_order.append(f"reopen:{thread_root_id}")
         return True
 

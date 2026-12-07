@@ -51,6 +51,7 @@ from mindroom.llm.errors import (
     ProviderError,
     ProviderUnavailable,
     RateLimited,
+    ToolFreeRequestUnsupported,
     WarmCacheUnavailableError,
 )
 from mindroom.llm.media import Audio, File, Image, Video
@@ -4020,7 +4021,7 @@ async def test_decisions_fail_before_sending_on_routes_whose_hosted_search_alway
 ) -> None:
     built = _Built(tmp_path, model_config, _chat_reply())
 
-    with pytest.raises(ValueError, match=error):
+    with pytest.raises(ToolFreeRequestUnsupported, match=error):
         await _turn(built, ModelRequest(messages=[_user()], tools=[_DECISION_TOOL], tool_choice="none"))
 
     assert built.requests == []

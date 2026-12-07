@@ -5178,6 +5178,7 @@ depends_on = [
     "mindroom.history.types",
     "mindroom.llm",
     "mindroom.tool_system.context_bound_streams",
+    "mindroom.tool_system.context_scope",
     "mindroom.logging_config",
     "mindroom.timing",
 ]
@@ -8167,6 +8168,7 @@ depends_on = [
     "mindroom.logging_config",
     "mindroom.matrix.room_thread_pages",
     "mindroom.matrix.room_thread_reads",
+    "mindroom.turn_restrictions",
 ]
 
 [[modules]]
@@ -9351,6 +9353,7 @@ visibility = [
     "mindroom.delegation.parent_updates",
     "mindroom.delegation.targets",
     "mindroom.history.compaction",
+    "mindroom.history.summary_call",
     "mindroom.oauth.client",
     "mindroom.orchestration.tool_job_runtime",
     "mindroom.plugin_context",

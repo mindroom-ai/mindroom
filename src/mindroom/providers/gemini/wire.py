@@ -26,7 +26,7 @@ from google.genai.types import (
     ToolConfig,
 )
 
-from mindroom.llm.errors import MALFORMED_TOOL_CALL, InvalidRequest, ProviderError
+from mindroom.llm.errors import MALFORMED_TOOL_CALL, InvalidRequest, ProviderError, ToolFreeRequestUnsupported
 from mindroom.llm.media import canonical_mime_type, file_text, image_mime_type, is_text_mime_type, rendered_label
 from mindroom.llm.messages import stored_tool_call, system_text, tool_result_view
 from mindroom.llm.provider import ReasoningDelta, TextDelta, ToolCallReady, UsageReported, hosted_tool_started
@@ -491,25 +491,30 @@ def function_declarations(tools: Sequence[ToolSpec]) -> dict[str, Any] | None:
     return {"function_declarations": declarations} if declarations else None
 
 
-def without_tool_selection(config: Mapping[str, Any], *, vertexai: bool) -> GenerateContentConfig:
-    """Return the config of a decision request: function schemas kept, native tools gone, JSON output requested.
+def without_tool_selection(
+    config: Mapping[str, Any],
+    *,
+    vertexai: bool,
+    provider: str,
+    text_reply: bool,
+) -> GenerateContentConfig:
+    """Remove native tools when selection is disabled; a text reply also drops function schemas and JSON mode.
 
-    ``config`` is the request dict this adapter builds. JSON output is requested except on Vertex AI when the
-    request keeps function declarations.
+    A decision keeps function schemas uncallable and requests JSON, except on Vertex AI with function declarations.
     """
     generation_config = GenerateContentConfig.model_validate(config)
     if generation_config.cached_content:
         # Cached content may contain native tools that this request cannot inspect.
-        msg = "Participation decisions cannot inspect tools in Gemini cached content"
-        raise ValueError(msg)
+        msg = "Cannot disable tools in Gemini cached content. Configure a tool-free model or fallback."
+        raise ToolFreeRequestUnsupported(msg, provider=provider)
     if generation_config.http_options is not None and generation_config.http_options.extra_body:
-        msg = "Participation decisions cannot safely apply Gemini body overrides"
-        raise ValueError(msg)
+        msg = "Cannot disable tools with Gemini body overrides. Configure a tool-free model or fallback."
+        raise ToolFreeRequestUnsupported(msg, provider=provider)
     # Function-calling NONE does not disable grounding or other native tools.
     declaration_tools: list[Tool] = [
         Tool(function_declarations=tool.function_declarations)
         for tool in generation_config.tools or []
-        if isinstance(tool, Tool) and tool.function_declarations
+        if not text_reply and isinstance(tool, Tool) and tool.function_declarations
     ]
     # Without declarations, function-calling settings govern nothing and are dropped.
     function_calling = FunctionCallingConfig(mode=FunctionCallingConfigMode.NONE)
@@ -520,8 +525,8 @@ def without_tool_selection(config: Mapping[str, Any], *, vertexai: bool) -> Gene
     # Accepted risk: models that reject JSON output with declarations, or JSON output at all (reportedly
     # older Gemini models and Gemma), fail every check closed, the same outcome as a leaked function call.
     # Vertex AI acceptance beside declarations is unverified, so Vertex gets JSON only without them.
-    json_output = not (vertexai and declaration_tools)
-    # The reply's authored output schema never shapes a decision.
+    json_output = not text_reply and not (vertexai and declaration_tools)
+    # The authored output schema does not shape a text reply or a decision.
     return generation_config.model_copy(
         update={
             "tools": declaration_tools or None,

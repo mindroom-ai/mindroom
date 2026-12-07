@@ -1830,6 +1830,7 @@ async def test_dispatch_reactive_trigger_reopen_on_fire_flows(  # noqa: PLR0915
     events_order: list[str] = []
 
     sent_policies: list[bool] = []
+    reopen_policies: list[bool] = []
 
     async def fake_read_state(_client: object, room_id: str) -> RoomStateSnapshot:
         return _joined_room_state(room_id, _OWNER)
@@ -1840,8 +1841,10 @@ async def test_dispatch_reactive_trigger_reopen_on_fire_flows(  # noqa: PLR0915
         thread_root_id: str,
         *,
         requester_user_id: str | None = None,
+        no_tools: bool = False,
     ) -> bool:
         assert requester_user_id == _OWNER
+        reopen_policies.append(no_tools)
         events_order.append(f"reopen:{room_id}:{thread_root_id}")
         return True
 
@@ -1896,6 +1899,7 @@ async def test_dispatch_reactive_trigger_reopen_on_fire_flows(  # noqa: PLR0915
     assert events_order == [f"reopen:{_ROOM_B}:$fixed-root", "send"]
 
     assert sent_policies == [False, True]
+    assert reopen_policies == [False, True]
 
     origin_rule = _rule(
         trigger_id="reopen_origin",

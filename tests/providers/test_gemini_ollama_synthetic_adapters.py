@@ -35,6 +35,7 @@ from mindroom.llm.errors import (
     ProviderError,
     ProviderUnavailable,
     RateLimited,
+    ToolFreeRequestUnsupported,
     WarmCacheUnavailableError,
 )
 from mindroom.llm.media import Audio, File, Image, Video
@@ -1258,12 +1259,17 @@ async def test_gemini_decision_requests_drop_authored_native_tools(tmp_path: Pat
         config,
         _request(tools=[WEATHER]).without_tools() if draft_only else _request(tool_choice="none"),
         tmp_path,
-        gemini_sse(_gemini_chunk({"text": "{}"})),
+        gemini_sse(_gemini_chunk({"text": "Draft reply" if draft_only else "{}"})),
     )
 
     body = request["body"]
-    assert body["tools"] == [{"functionDeclarations": [{"name": "read_status", "description": "Read status"}]}]
-    assert body["toolConfig"] == {"functionCallingConfig": {"mode": "NONE"}}
+    if draft_only:
+        assert "tools" not in body
+        assert "toolConfig" not in body
+        assert "responseMimeType" not in body.get("generationConfig", {})
+    else:
+        assert body["tools"] == [{"functionDeclarations": [{"name": "read_status", "description": "Read status"}]}]
+        assert body["toolConfig"] == {"functionCallingConfig": {"mode": "NONE"}}
     assert config["extra_kwargs"]["generation_config"] == authored
 
 
@@ -1282,7 +1288,7 @@ async def test_gemini_decision_requests_fail_on_tools_they_cannot_inspect(
     tmp_path: Path,
 ) -> None:
     """Cached content and raw body overrides can carry native tools, so a decision refuses to send them."""
-    with pytest.raises(ValueError, match=error):
+    with pytest.raises(ToolFreeRequestUnsupported, match=error):
         await run_adapter(
             _config(GEMINI, **extra_kwargs),
             _request(tool_choice="none"),
@@ -1307,7 +1313,7 @@ async def test_gemini_decision_requests_fail_on_client_body_overrides(tmp_path: 
         request = _request(tools=[WEATHER], tool_choice="none")
 
         assert adapter.context_key(request) is None
-        with pytest.raises(ValueError, match="body overrides"):
+        with pytest.raises(ToolFreeRequestUnsupported, match="body overrides"):
             [event async for event in adapter.stream(request)]
         assert sent == []
 

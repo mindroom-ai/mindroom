@@ -533,6 +533,7 @@ async def dispatch_reactive_trigger(
                 rule.target.room_id,
                 visible_thread_id,
                 requester_user_id=rule.owner_user_id,
+                no_tools=rule.target.draft_only or firing.event.no_tools,
             )
         except Exception as exc:
             logger.warning(

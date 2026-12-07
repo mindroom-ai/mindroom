@@ -125,6 +125,7 @@ async def execute_external_trigger(
                 room_id,
                 visible_thread_id,
                 requester_user_id=snapshot.owner_user_id,
+                no_tools=snapshot.target.draft_only,
             )
         except Exception:
             logger.warning(

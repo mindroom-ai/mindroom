@@ -23,6 +23,7 @@ from mindroom.matrix.room_reconciliation import read_room_creators
 from mindroom.matrix.room_thread_pages import room_thread_mode_from_state_events
 from mindroom.matrix.room_thread_reads import enumerate_room_thread_root_ids
 from mindroom.matrix.state_failures import StateFailure, state_failure
+from mindroom.turn_restrictions import TurnRestrictions, restamp_derived_turn_restrictions
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable
@@ -540,12 +541,17 @@ async def _put_thread_tag_state(
     record: ThreadTagRecord | None,
     *,
     error_prefix: str,
+    no_tools: bool = False,
 ) -> None:
     """Write one tag state event and fail on Matrix errors."""
+    content = _thread_tag_record_content(record) if record is not None else {}
+    if no_tools:
+        # Observers can follow a tag removal even if the wake never posts or the process restarts.
+        restamp_derived_turn_restrictions(content, TurnRestrictions(no_tools=True))
     response = await client.room_put_state(
         room_id=room_id,
         event_type=THREAD_TAGS_EVENT_TYPE,
-        content=_thread_tag_record_content(record) if record is not None else {},
+        content=content,
         state_key=_thread_tag_state_key(thread_root_id, tag),
     )
     if isinstance(response, nio.RoomPutStateResponse):
@@ -987,6 +993,7 @@ async def remove_thread_tag(
     *,
     requester_user_id: str | None = None,
     expected_record: ThreadTagRecord | None = None,
+    no_tools: bool = False,
 ) -> ThreadTagsState:
     """Remove one tag from the persisted thread state.
 
@@ -1004,6 +1011,7 @@ async def remove_thread_tag(
             tag,
             requester_user_id=requester_user_id,
             expected_record=expected_record,
+            no_tools=no_tools,
         )
 
 
@@ -1031,8 +1039,9 @@ async def _remove_thread_tag_under_lock(
     thread_root_id: str,
     tag: str,
     *,
-    requester_user_id: str | None = None,
-    expected_record: ThreadTagRecord | None = None,
+    requester_user_id: str | None,
+    expected_record: ThreadTagRecord | None,
+    no_tools: bool,
 ) -> ThreadTagsState:
     """Remove one tag while the caller holds the thread mutation lock."""
     normalized_thread_root_id = _require_non_empty_string(
@@ -1082,6 +1091,7 @@ async def _remove_thread_tag_under_lock(
             normalized_tag,
             None,
             error_prefix="Failed to update thread tags state",
+            no_tools=no_tools,
         )
         removed_state = existing_state.model_copy(
             update={"tags": {name: record for name, record in existing_state.tags.items() if name != normalized_tag}},
@@ -1115,10 +1125,12 @@ async def reopen_thread_if_resolved(
     thread_root_id: str,
     *,
     requester_user_id: str | None = None,
+    no_tools: bool = False,
 ) -> bool:
     """Remove the ``resolved`` tag from a thread if currently set.
 
     Fast-paths with one state GET so open threads incur zero extra reads or writes.
+    ``no_tools`` stamps a removal so its observers cannot wake an unrestricted turn.
     """
     normalized_thread_root_id = _require_non_empty_string(
         thread_root_id,
@@ -1142,6 +1154,7 @@ async def reopen_thread_if_resolved(
         RESOLVED_THREAD_TAG,
         requester_user_id=requester_user_id,
         expected_record=record,
+        no_tools=no_tools,
     )
     if RESOLVED_THREAD_TAG in state.tags:
         msg = f"Thread {normalized_thread_root_id} in {room_id} is still resolved after a concurrent tag change."

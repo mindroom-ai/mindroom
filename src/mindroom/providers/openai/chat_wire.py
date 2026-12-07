@@ -37,7 +37,7 @@ from mindroom.providers.names import is_openrouter_gemini_model
 from mindroom.providers.openai.media import chat_audio_part, chat_file_part, chat_image_part, chat_video_part
 from mindroom.providers.openai.schema import strict_response_schema
 from mindroom.providers.openai.tool_ids import chat_call_id, reformat_tool_call_ids
-from mindroom.providers.tool_policy import disable_tool_selection, disables_tools
+from mindroom.providers.tool_policy import disable_tool_selection
 from mindroom.providers.wire_options import merge_body_layers, merge_headers
 
 if TYPE_CHECKING:
@@ -473,10 +473,8 @@ def _add_tools(
 def _add_route_params(
     params: dict[str, Any],
     *,
-    model_id: str,
     settings: ChatSettings,
     wire: ChatWire,
-    tool_choice: ToolChoice | None,
 ) -> None:
     """Apply authored request parameters, then the route's own rules on top of them."""
     params.update(settings.request_params or {})
@@ -486,9 +484,6 @@ def _add_route_params(
         _deepseek_thinking(params, settings)
     if wire.route == "kimi" and settings.prompt_cache_key:
         params.setdefault("prompt_cache_key", settings.prompt_cache_key)
-    if disables_tools(tool_choice) and (native := native_tool_kind(params, model_id)) is not None:
-        msg = f"Participation decisions cannot disable native {native}"
-        raise ValueError(msg)
 
 
 @cache
@@ -555,7 +550,7 @@ def chat_request_kwargs(
     )
     if output_tool:
         params["tool_choice"] = {"type": "function", "function": {"name": STRUCTURED_OUTPUT_TOOL}}
-    _add_route_params(params, model_id=model_id, settings=settings, wire=wire, tool_choice=tool_choice)
+    _add_route_params(params, settings=settings, wire=wire)
     wrap_gemini_tool_results = wraps_openrouter_gemini_tool_results(wire, params, model_id)
     params = {
         "model": model_id,

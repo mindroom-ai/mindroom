@@ -141,9 +141,10 @@ def _config(
 
 def _room_client(*, resolved_thread: bool = False) -> SimpleNamespace:
     rooms = {_ROOM: SimpleNamespace(room_id=_ROOM, users={_OWNER: SimpleNamespace(user_id=_OWNER)})}
-    tag_state = {"resolved": resolved_thread}
     rkey = json.dumps([_THREAD, "resolved"], separators=(",", ":"))
-    tag_c = {"set_by": _OWNER, "set_at": "2026-11-25T10:00:00Z"}
+    tag_state: dict[str, dict[str, Any] | None] = {
+        "resolved": {"set_by": _OWNER, "set_at": "2026-11-25T10:00:00Z"} if resolved_thread else None,
+    }
 
     async def get_state(room_id: str) -> object:
         evs = [
@@ -156,7 +157,7 @@ def _room_client(*, resolved_thread: bool = False) -> SimpleNamespace:
                 "content": {"membership": "join"},
             },
         ]
-        if tag_state["resolved"]:
+        if (tag_c := tag_state["resolved"]) is not None:
             evs.append(
                 {
                     "type": THREAD_TAGS_EVENT_TYPE,
@@ -170,7 +171,7 @@ def _room_client(*, resolved_thread: bool = False) -> SimpleNamespace:
         return nio.RoomGetStateResponse(events=evs, room_id=room_id)
 
     async def get_ev(room_id: str, event_type: str, state_key: str = "") -> object:
-        if tag_state["resolved"] and event_type == THREAD_TAGS_EVENT_TYPE and state_key == rkey:
+        if event_type == THREAD_TAGS_EVENT_TYPE and state_key == rkey and (tag_c := tag_state["resolved"]) is not None:
             return nio.RoomGetStateEventResponse(tag_c, event_type, state_key, room_id)
         if event_type == "m.room.power_levels":
             pl = {"users": {_OWNER: 100, "@mindroom_dev:example.org": 100}, "events_default": 0, "state_default": 50}
@@ -180,8 +181,8 @@ def _room_client(*, resolved_thread: bool = False) -> SimpleNamespace:
         return nio.RoomGetStateEventError(message="not found", status_code="M_NOT_FOUND")
 
     async def put_state(room_id: str, event_type: str, content: dict[str, Any], state_key: str = "") -> object:
-        if event_type == THREAD_TAGS_EVENT_TYPE and state_key == rkey and not content:
-            tag_state["resolved"] = False
+        if event_type == THREAD_TAGS_EVENT_TYPE and state_key == rkey:
+            tag_state["resolved"] = content
         return nio.RoomPutStateResponse(event_id="$reopen_tag", room_id=room_id)
 
     members = nio.JoinedMembersResponse(members=[nio.RoomMember(_OWNER, None, None)], room_id=_ROOM)
@@ -1199,7 +1200,7 @@ async def test_terminal_pr_close_lifecycle_reopen_thread_and_auto_disable_false(
     assert (delivered.status, delivered.matrix_event_id, room_cli.tag_state["resolved"]) == (
         "delivered",
         "$delivered_merge",
-        False,
+        {TURN_RESTRICTIONS_KEY: {"denied": [], "no_tools": True}},
     )
 
     assert _rule(store, "pr-keep").enabled is True

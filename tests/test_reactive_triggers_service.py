@@ -616,13 +616,15 @@ async def test_thread_tag_live_observer_transitions_edits_and_rearming(tmp_path:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["live", "restore"])
-@pytest.mark.parametrize("transition", ["added", "removed"])
+@pytest.mark.parametrize(("transition", "no_tools_claim"), [("added", False), ("removed", False), ("removed", True)])
 @pytest.mark.parametrize("author", ["human", "current", "retired", "unpersisted"])
 async def test_tag_firing_uses_physical_sender_denials(
     tmp_path: Path,
     mode: str,
     transition: Literal["added", "removed"],
     author: str,
+    *,
+    no_tools_claim: bool,
 ) -> None:
     """Both observers checkpoint the same transition and dispatch with the physical writer's restrictions."""
     config, paths = _make_config(tmp_path)
@@ -641,6 +643,8 @@ async def test_tag_firing_uses_physical_sender_denials(
     source = _tag_state_source(present=present, sender=sender, event_id="$changed")
     if present:
         source["content"]["set_by"] = current if author == "human" else _OWNER
+    if no_tools_claim:
+        source["content"][TURN_RESTRICTIONS_KEY] = TurnRestrictions(no_tools=True).to_dict()
     store = ReactiveTriggerStore(paths)
     rule = store.create_trigger(
         _thread_tag_rule(transition=transition),
@@ -664,6 +668,8 @@ async def test_tag_firing_uses_physical_sender_denials(
     [firing] = store.list_due_firings()
     assert firing.event.actor == sender
     assert firing.event.denied_capabilities == (() if author == "human" else (ALL_CAPABILITIES,))
+    no_tools = no_tools_claim and author in {"current", "retired"}
+    assert firing.event.no_tools is no_tools
     content, provenance = _build_dispatch_content(
         rule=rule,
         firing=firing,
@@ -674,7 +680,7 @@ async def test_tag_firing_uses_physical_sender_denials(
         config=config,
         runtime_paths=paths,
     )
-    expected = None if author == "human" else {"denied": [ALL_CAPABILITIES]}
+    expected = TurnRestrictions(denied=frozenset(firing.event.denied_capabilities), no_tools=no_tools).to_dict()
     assert stamped(content, provenance).get(TURN_RESTRICTIONS_KEY) == expected
 
 
