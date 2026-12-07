@@ -3724,8 +3724,13 @@ async def test_local_stop_fences_admission_without_consuming_command(transport: 
 
 
 @pytest.mark.asyncio
-async def test_local_stop_fences_command_waiting_for_pin(transport: AsyncMock, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A saved-app read already in pin verification cannot start after Stop fences the bridge."""
+@pytest.mark.parametrize("action", ["get_app_state", "list_apps"])
+async def test_local_stop_fences_app_read_waiting_for_pin(
+    transport: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+) -> None:
+    """Neither a saved-app read nor an inventory can start after Stop fences the bridge."""
     provider = FakeProvider()
     bridge = _granting_bridge(provider, [NOW_SECONDS])
     verifying, release = asyncio.Event(), asyncio.Event()
@@ -3735,7 +3740,8 @@ async def test_local_stop_fences_command_waiting_for_pin(transport: AsyncMock, m
         await release.wait()
 
     monkeypatch.setattr("mindroom.desktop.bridge.resolve_pinned_device", verify_pin)
-    command = _command("get_app_state", parameters={"app": APP_ID, "observation": "tree"})
+    parameters = {"app": APP_ID, "observation": "tree"} if action == "get_app_state" else {}
+    command = _command(action, parameters=parameters)
     try:
         await bridge.on_to_device_event(_event(command))
         async with asyncio.timeout(5), asyncio.TaskGroup() as group:

@@ -1091,8 +1091,11 @@ class DesktopBridge:
             prepared = self._prepare_command(command, controller_key)
         except DesktopProtocolError as exc:
             return self._error_response(command, str(exc))
+        uses_app_scope = command.action in DESKTOP_APP_ACTIONS or command.action == "list_apps"
         with self._interruption_boundary():
-            if not self._accepting or self._in_flight.get((controller_key, command.request_id)) is not command:
+            # Stop new app observations, but let the file lane drain and the fenced shell return its refusal.
+            fenced = uses_app_scope and not self._accepting
+            if fenced or self._in_flight.get((controller_key, command.request_id)) is not command:
                 return None
             self._journal.remember_started(command, command_fingerprint, controller_key)
         execution_command = replace(
@@ -1108,7 +1111,7 @@ class DesktopBridge:
                 lambda: self._app_scope(controller_key),
                 input_refusal=lambda app_id: self._app_input_refusal(app_id, controller_key),
             )
-            if command.action in DESKTOP_APP_ACTIONS or command.action == "list_apps"
+            if uses_app_scope
             else nullcontext()
         )
         with scope:
