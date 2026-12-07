@@ -946,6 +946,39 @@ async def test_a_shown_call_s_chat_preview_is_what_the_reply_s_tool_trace_shows(
     assert (previews, content[TOOL_TRACE_CONTENT_KEY]["events"][0]["args_preview"]) == ([preview, preview], preview)
 
 
+def test_implicit_tool_read_honors_matrix_and_detached_turn_restrictions(tmp_path: Path) -> None:
+    """A capability denial leaves the read to the explicit tool regardless of where the turn runs."""
+    capability = "notes:read"
+    restrictions = TurnRestrictions(frozenset({capability}))
+    reader = ToolFunction(
+        name="read_notes",
+        description=None,
+        parameters={},
+        required_capability=capability,
+        entrypoint=lambda: "",
+    )
+    context = _tool_runtime_context(tmp_path)
+    config, paths = context.config, context.runtime_paths
+    detached = DetachedRequesterContext(
+        requester_id=context.requester_id,
+        config=config,
+        runtime_paths=paths,
+        agent_reply_memberships=AgentReplyMembershipIndex(),
+        config_provider=lambda: config,
+        budget_monitor=None,
+        turn_restrictions=restrictions,
+    )
+
+    def allowed() -> bool:
+        return tool_hooks.implicit_tool_read_allowed(reader, config, paths, detached_registry=None, live=config)
+
+    assert allowed()
+    with tool_runtime_context(replace(context, turn_restrictions=restrictions)):
+        assert not allowed()
+    with detached_requester_context(detached):
+        assert not allowed()
+
+
 @pytest.mark.asyncio
 async def test_live_turn_restrictions_recheck_after_before_hooks(tmp_path: Path) -> None:
     """Live config changes during hooks can revoke an exception."""

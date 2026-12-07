@@ -60,6 +60,7 @@ from mindroom.tool_jobs.execution_authority import check_current_execution_autho
 from mindroom.tool_system.call_record import record_call, tool_call_summary, tool_call_summary_only
 from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
 from mindroom.tool_system.declarations import is_ai_service_tool
+from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.progress import tool_progress_through
 from mindroom.tool_system.runtime_context import (
     current_execution_identity,
@@ -100,6 +101,8 @@ __all__ = [
     "SyncToolCompletionTracker",
     "build_tool_hook_middleware",
     "dispatch_external_tool_hooks",
+    "given_secret_masker",
+    "implicit_tool_read_allowed",
     "mask_given_secret_text",
     "owned_sync_tool_completion",
     "resolve_tool_batch_hooks",
@@ -252,6 +255,14 @@ class _ResolvedToolContext:
     def current_config(self) -> Config:
         """Read the live runtime config, or fall back to the resolved snapshot when detached."""
         return live_runtime_config() or self.config
+
+    def restriction_denial(self, function: ToolFunction, arguments: Mapping[str, Any]) -> str | None:
+        return check_turn_restrictions(
+            self.turn_restrictions,
+            function=function,
+            arguments=arguments,
+            runtime_context=get_tool_runtime_context(),
+        )
 
     @property
     def agent_name(self) -> str | None:
@@ -410,6 +421,32 @@ def resolve_tool_batch_hooks(
         runtime_paths=runtime_paths,
         origin=None,
     )
+
+
+def implicit_tool_read_allowed(
+    function: ToolFunction,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    *,
+    detached_registry: HookRegistry | None,
+    live: Config | None,
+) -> bool:
+    """Allow a read without a tool call only when no call policy could gate or transform its default result."""
+    fallback = HookBindings() if detached_registry is None else HookBindings(registry=detached_registry)
+    resolved = _resolve_tool_context(
+        None,
+        detached_hooks=lambda: fallback,
+        config=config,
+        runtime_paths=runtime_paths,
+        origin=None,
+    )
+    events = (EVENT_TOOL_BEFORE_CALL, EVENT_TOOL_ENVIRONMENT, EVENT_TOOL_RESULT_TRANSFORM)
+    if resolved.restriction_denial(function, {}) is not None or any(map(resolved.hooks.registry.has_hooks, events)):
+        return False
+    # Without pinned context hooks, also honor policies added since the tools were assembled.
+    if resolved.hooks is fallback and live is not None and live is not config:
+        return not any(map(config_plugins(live, runtime_paths).hooks.has_hooks, events))
+    return True
 
 
 async def run_sync_tool_entrypoint(call: Callable[[], _ToolHookResult]) -> _ToolHookResult:
@@ -799,12 +836,7 @@ async def _execute_bridge(  # noqa: C901, PLR0915
     _require_live_ai_tool_policy(resolved_context, registered_toolkit, config, admitted_config)
 
     def restriction_refusal(arguments: Mapping[str, Any]) -> ToolOutcome | None:
-        denial = check_turn_restrictions(
-            resolved_context.turn_restrictions,
-            function=function,
-            arguments=arguments,
-            runtime_context=get_tool_runtime_context(),
-        )
+        denial = resolved_context.restriction_denial(function, arguments)
         return turn_restrictions_refusal(function, denial) if denial is not None else None
 
     if (refusal := restriction_refusal(args)) is not None:
@@ -1009,9 +1041,17 @@ def _given_secret_masker(given: Mapping[str, str], *, broker_token: str | None =
     return masked_text
 
 
-async def mask_given_secret_text(text: str, identity: ToolExecutionIdentity, runtime_paths: RuntimePaths) -> str:
+async def given_secret_masker(
+    identity: ToolExecutionIdentity | None,
+    runtime_paths: RuntimePaths,
+) -> Callable[[str], str]:
     """Mask issued CLI and broker tokens and exact copies of active conversation secrets."""
-    return _given_secret_masker(await _given_secrets(identity, runtime_paths))(text)
+    return _given_secret_masker(await _given_secrets(identity, runtime_paths))
+
+
+async def mask_given_secret_text(text: str, identity: ToolExecutionIdentity, runtime_paths: RuntimePaths) -> str:
+    """Mask one string using the conversation's current secrets."""
+    return (await given_secret_masker(identity, runtime_paths))(text)
 
 
 def _mask_tool_value(value: ToolValue, mask: Callable[[str], str], *, mask_structured: bool) -> ToolValue:

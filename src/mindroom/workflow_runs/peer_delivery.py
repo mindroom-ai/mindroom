@@ -15,6 +15,7 @@ from mindroom.approval.tool_approval import tool_may_require_approval, toolkit_a
 from mindroom.approval.tool_owners import agent_rooms_preserved, check_prepared_catalog_authority
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.delegation.lifecycle import running_child_run
+from mindroom.delegation.state import child_execution_identity
 from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.history.request_size import request_sizer
 from mindroom.llm.message_meta import MessageMeta
@@ -23,12 +24,13 @@ from mindroom.tool_jobs.instances import get_background_runtime
 from mindroom.tool_jobs.runtime import JobAccessError
 from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.plugins import config_plugins
-from mindroom.tool_system.runtime_context import live_runtime_config
+from mindroom.tool_system.runtime_context import current_execution_identity, live_runtime_config
 from mindroom.tool_system.tool_access import ToolKey
+from mindroom.tool_system.tool_hooks import given_secret_masker, implicit_tool_read_allowed
 from mindroom.workflow_runs.peers import MAX_PEER_BYTES, NodeRef, ack_unread, peek_unread
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
     from mindroom.agent_loop.build import AgentBuild
     from mindroom.agent_loop.model_loop import (
@@ -40,10 +42,13 @@ if TYPE_CHECKING:
     )
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.delegation.state import DelegationChild
     from mindroom.history.request_size import RequestSizer
     from mindroom.history.types import HistoryPreparationInputs
     from mindroom.llm.provider import ModelRequest, TurnCompleted
     from mindroom.llm.runs import RunRecord
+    from mindroom.tool_system.tool_function import ToolFunction
+    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from mindroom.workflow_runs.engine import WorkflowEngine
     from mindroom.workflow_runs.store import WorkflowRunStore
 
@@ -88,19 +93,21 @@ def workflow_peer_engine() -> WorkflowEngine | None:
     return _PEER_ENGINE.get()
 
 
-def _offers_peer_inbox(build: AgentBuild) -> bool:
+def _offered_peer_reader(build: AgentBuild) -> ToolFunction | None:
     """Use the approved surface, including eager bindings that minimal mode prepares behind Bash."""
     minimal = build.surface.mode == "minimal"
     # model_functions includes wire-deferred tools, whose schemas tool search reveals later.
     offered = build.spec.functions if minimal else build.spec.model_functions
     reader = offered.get(_PEER_READER.function)
-    return (
+    if (
         reader is not None
         and reader.registered_toolkit == _PEER_READER.toolkit
         and reader.gate is None
         and not reader.require_explicit_approval
         and not (minimal and reader.direct_only)
-    )
+    ):
+        return reader
+    return None
 
 
 def _minimal_peer_read_allowed(state: LoopState, live: Config) -> bool:
@@ -115,7 +122,7 @@ def _minimal_peer_read_allowed(state: LoopState, live: Config) -> bool:
 
 
 def _managed_peer_read_allowed(build: AgentBuild, runtime_paths: RuntimePaths) -> bool:
-    """Recheck requester access even when the running turn's configuration has not changed."""
+    """Recheck the managed caller's access even when the tool's configuration has not changed."""
     context = get_tool_runtime_context()
     if context is not None and build.tool_jobs is not None:
         tool = build.tool_jobs.tools.get(_PEER_READER.function)
@@ -127,15 +134,29 @@ def _managed_peer_read_allowed(build: AgentBuild, runtime_paths: RuntimePaths) -
     return True
 
 
-async def _inbox(state: LoopState) -> _Inbox | None:
-    obs = running_child_run()
-    if obs is None or not obs.owns(state.record) or obs.child.worker_sandbox is not None:
-        return None
-    run_id, key = obs.child.workflow_run_id, obs.child.workflow_node_key
+def _reloaded_peer_read_allowed(
+    build: AgentBuild,
+    state: LoopState,
+    config: Config,
+    live: Config,
+    runtime_paths: RuntimePaths,
+) -> bool:
+    agent_name = build.spec.id
+    if not agent_rooms_preserved(config, live, agent_name):
+        return False
+    key = _PEER_READER
+    alias = toolkit_approval_alias(live, config_plugins(live, runtime_paths).tools, key.toolkit, key.function)
+    if tool_may_require_approval(live, key.function, alias, agent_name=agent_name):
+        return False
+    return build.surface.mode != "minimal" or _minimal_peer_read_allowed(state, live)
+
+
+async def _inbox(child: DelegationChild) -> _Inbox | None:
+    run_id, key = child.workflow_run_id, child.workflow_node_key
     if not run_id or not key or (engine := workflow_peer_engine()) is None:
         return None
     node = await asyncio.to_thread(engine.store.get_node, run_id, key)
-    if node is None or node.stale or obs.child.workflow_generation not in (None, node.generation):
+    if node is None or node.stale or child.workflow_generation not in (None, node.generation):
         return None
     reader = NodeRef(key, node.generation, node.name or f"n{node.seq}", node.session_key)
     names = (node.name, "*") if node.name else ("*",)
@@ -154,6 +175,7 @@ def _delivery(
     sizer: RequestSizer,
     request: ModelRequest,
     limit: int | None,
+    mask: Callable[[str], str],
     *,
     first_only: bool = False,
 ) -> _Delivery | None:
@@ -163,7 +185,8 @@ def _delivery(
     fitted = None
     with peek_unread(*inbox) as unread:
         for seq, payload in unread:
-            entries.append(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+            masked = {key: mask(value) for key, value in payload.items()}
+            entries.append(json.dumps(masked, ensure_ascii=False, separators=(",", ":")))
             message = Message(
                 role="user",
                 content=f"{_MAIL_HEADER}[{','.join(entries)}]",
@@ -208,9 +231,10 @@ def peer_mail_hooks(  # noqa: C901 - Counts branches across the independent hook
     runtime_paths: RuntimePaths,
     model_name: str,
     history_inputs: HistoryPreparationInputs | None,
+    execution_identity: ToolExecutionIdentity | None,
 ) -> tuple[BeforeRequestHook, BeforeRequestHook, AfterTurnHook, ContinueAfterTextHook] | None:
     """Stage mail when the child offers an ungated read and acknowledge it only once the model answers."""
-    if not _offers_peer_inbox(build):
+    if (reader := _offered_peer_reader(build)) is None:
         return None
     initial_inputs = history_inputs or resolve_history_preparation_inputs(
         config=config,
@@ -222,27 +246,38 @@ def peer_mail_hooks(  # noqa: C901 - Counts branches across the independent hook
     staged: _Delivery | None = None
 
     async def load_delivery(state: LoopState, *, first_only: bool = False) -> _Delivery | None:
-        inbox = await _inbox(state)
-        if inbox is None:
+        obs = running_child_run()
+        if obs is None or not obs.owns(state.record) or obs.child.worker_sandbox is not None:
             return None
+        inbox = await _inbox(obs.child)
         live = live_runtime_config()
-        # The runtime-attached peer tool uses the managed caller's authority, not config tool availability.
-        if not _managed_peer_read_allowed(build, runtime_paths):
+        if (
+            inbox is None
+            or not implicit_tool_read_allowed(
+                reader,
+                config,
+                runtime_paths,
+                detached_registry=build.tool_hook_registry,
+                live=live,
+            )
+            or not _managed_peer_read_allowed(build, runtime_paths)
+        ):
             return None
         if live is None or live is config:
             limit = initial_limit
         else:
-            agent_name = build.spec.id
-            if not agent_rooms_preserved(config, live, agent_name):
+            if not _reloaded_peer_read_allowed(build, state, config, live, runtime_paths):
                 return None
-            key = _PEER_READER
-            alias = toolkit_approval_alias(live, config_plugins(live, runtime_paths).tools, key.toolkit, key.function)
-            if tool_may_require_approval(live, key.function, alias, agent_name=agent_name):
-                return None
-            if build.surface.mode == "minimal" and not _minimal_peer_read_allowed(state, live):
-                return None
-            limit = _live_input_limit(live, agent_name=agent_name, model_name=model_name, initial_inputs=initial_inputs)
-        return await asyncio.to_thread(_delivery, inbox, sizer, state.request(), limit, first_only=first_only)
+            limit = _live_input_limit(
+                live,
+                agent_name=build.spec.id,
+                model_name=model_name,
+                initial_inputs=initial_inputs,
+            )
+        context = get_tool_runtime_context()
+        identity = current_execution_identity() or execution_identity or child_execution_identity(obs.child)
+        mask = await given_secret_masker(identity, context.runtime_paths if context is not None else runtime_paths)
+        return await asyncio.to_thread(_delivery, inbox, sizer, state.request(), limit, mask, first_only=first_only)
 
     async def unstage(state: LoopState) -> SendRequest:
         # Only mail accepted on an earlier step belongs in the next step's compaction input.

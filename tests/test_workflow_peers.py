@@ -8,6 +8,7 @@ import json
 import socket
 import sqlite3
 import sys
+import time
 from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -16,6 +17,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 import pytest_asyncio
 
+from mindroom import secret_requests
 from mindroom import workflow as workflow_sdk
 from mindroom.agents import create_agent
 from mindroom.api.listener import serve_listener
@@ -39,13 +41,16 @@ from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision
 from mindroom.history.conversation_text import utterances
 from mindroom.history.request_size import request_sizer
 from mindroom.history.summary_message import is_compaction_summary
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.types import EVENT_TOOL_BEFORE_CALL
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import TurnCompleted
 from mindroom.orchestration import tool_job_runtime as coordinator_module
+from mindroom.redaction import REDACTED
 from mindroom.tool_jobs.execution import wait_mode
 from mindroom.tool_jobs.runtime import JobAccessError
 from mindroom.tool_system.plugins import config_plugins
-from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.tool_system.runtime_context import current_execution_identity, tool_runtime_context
 from mindroom.tool_system.tool_function import ToolGate, ToolOutcome
 from mindroom.turn_model import ModelScope, resolve_turn_model
 from mindroom.workflow_runs import agent_nodes, peers
@@ -66,7 +71,12 @@ from mindroom.workflow_runs.peers import (
     peer_op_id,
 )
 from mindroom.workflow_runs.store import WorkflowRunNotFoundError, WorkflowRunStore, WorkflowRunStoreError
-from tests.conftest import SETTLE_TIMEOUT_SECONDS, bound_worker_launch_config, install_model_providers
+from tests.conftest import (
+    SETTLE_TIMEOUT_SECONDS,
+    bound_worker_launch_config,
+    install_model_providers,
+    publish_hook_plugin,
+)
 from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call, usage
 from tests.fakes.summary_model import summary_model
 from tests.test_workflow_local_integration import LocalWorkflowStack
@@ -79,7 +89,9 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
     from pathlib import Path
 
+    from mindroom.hooks.context import ToolBeforeCallContext
     from mindroom.llm.provider import ModelRequest, StreamEvent
+    from mindroom.llm.runs import RunRecord
     from mindroom.tool_jobs.runtime import JobGrant
 
 
@@ -150,7 +162,7 @@ def _user_texts(request: ModelRequest) -> list[str]:
     return [_unwrap_prompt(str(message.content)) for message in request.messages if message.role == "user"]
 
 
-def _delivered_mail(request: ModelRequest) -> list[str]:
+def _delivered_mail(request: ModelRequest | RunRecord) -> list[str]:
     return [
         mail["text"]
         for message in request.messages
@@ -228,6 +240,81 @@ async def test_approval_gated_peer_read_does_not_deliver_mail_implicitly(stack: 
     assert "read_peer_messages" in {tool.name for tool in request.tools}
     assert not _delivered_mail(request)
     assert _unread_texts(stack, "@1", "reviewer") == ["Review the appendix"]
+
+
+@pytest.mark.asyncio
+async def test_peer_delivery_defers_to_the_matrix_tool_read_hook(stack: WorkflowStack) -> None:
+    """A before-call hook keeps both waiting and newly arrived mail behind the explicit read."""
+
+    @hook(EVENT_TOOL_BEFORE_CALL)
+    async def decline_read(ctx: ToolBeforeCallContext) -> None:
+        if ctx.tool_name == "read_peer_messages":
+            ctx.decline("Inbox read declined")
+
+    context = stack.context
+    plugins = publish_hook_plugin(context.config, context.runtime_paths, "inbox-policy", [decline_read])
+    stack.context = replace(context, plugins=plugins, hooks=replace(context.hooks, registry=plugins.hooks))
+    await stack.result("@0", "send", {"to": "reviewer", "text": "Review the appendix"})
+
+    async def send_update() -> None:
+        await stack.result("@2", "send", {"to": "reviewer", "text": "Check the references"})
+
+    model = stack.child_script(
+        calls(tool_call("read_peer_messages", "read")),
+        [Await(send_update), *answer("done")],
+        answer("done"),
+    )
+    args = {"prompt": "Review the draft", "name": "reviewer"}
+    assert await stack.result("@1", "agent", args, {"name": "reviewer"}) == "done"
+    first, final = model.requests
+    assert not _delivered_mail(first)
+    assert not _delivered_mail(final)
+    assert "Inbox read declined" in final.messages[-1].get_content_string()
+    assert _unread_texts(stack, "@1", "reviewer") == ["Review the appendix", "Check the references"]
+
+
+@pytest.mark.asyncio
+async def test_peer_delivery_masks_credentials_before_sending_and_saving(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Mask exact copies in JSON values without changing acknowledgement of the stored mail."""
+    store = secret_requests._TemporarySecrets()
+    monkeypatch.setattr(secret_requests, "_TEMPORARY_SECRETS", store)
+    sample = 'sample "quoted" value with a \\ path'
+    token = "mrcli_" + "x" * 32
+
+    async def send_mail() -> None:
+        holder = secret_requests.secret_holder(current_execution_identity())
+        assert holder is not None
+        paths = stack.context.runtime_paths
+        await asyncio.to_thread(
+            store.give,
+            holder,
+            "SAMPLE",
+            sample,
+            keep="memory",
+            now=time.time(),
+            storage_root=paths.storage_root,
+        )
+        await stack.result("@1", "send", {"to": "reviewer", "text": f"Values: {token} and {sample}."})
+
+    model = stack.child_script(
+        [Await(send_mail), *answer("draft")],
+        calls(tool_call("read_peer_messages", "read")),
+        answer("done"),
+    )
+    args = {"prompt": "Review the draft", "name": "reviewer"}
+    assert await stack.result("@0", "agent", args, {"name": "reviewer"}) == "draft\n\ndone"
+
+    masked = [f"Values: {REDACTED} and {REDACTED}."]
+    assert _delivered_mail(model.requests[1]) == masked
+    child = delegation_child(stack.node_job("@0"))
+    record = await read_child_run(child, stack.context.config, stack.context.runtime_paths)
+    assert record is not None
+    assert _delivered_mail(record) == masked
+    assert _tool_outputs(model.requests[-1]) == [{"messages": []}]
+    assert _unread_texts(stack, "@0", "reviewer") == []
 
 
 @pytest.mark.asyncio

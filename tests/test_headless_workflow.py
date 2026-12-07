@@ -32,6 +32,8 @@ from mindroom.headless import (
     run_workflow,
     validate_config,
 )
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.types import EVENT_TOOL_RESULT_TRANSFORM
 from mindroom.llm.request_context import current_llm_request_log_context
 from mindroom.providers import model_http_client
 from mindroom.runtime_resolution import resolve_agent_storage
@@ -55,7 +57,7 @@ from mindroom.workflow_runs.peers import NodeRef, peek_unread
 from mindroom.workflow_runs.start import reserve_workflow
 from mindroom.workflow_runs.store import WorkflowRunStore, WorkflowRunStoreError
 from tests.budget_helpers import budget_monitor_with_spend
-from tests.conftest import install_model_providers
+from tests.conftest import install_model_providers, publish_hook_plugin
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.providers.golden_support import Wire
 from tests.test_headless import _header_config, _last_tool_result, _Reply, _run_headers, _wire_reply
@@ -76,6 +78,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.hooks.context import ToolResultTransformContext
     from mindroom.tool_system.plugins import ConfigPlugins
     from mindroom.tool_system.runtime_context import DetachedRequesterContext
     from mindroom.workflow_runs.engine import ResumeAccess
@@ -430,6 +433,63 @@ async def test_headless_peer_delivery_follows_the_offered_read_surface(
     assert (result.state, result.result) == (WorkflowRunState.COMPLETED, "done"), result.error
     assert len(wire.requests) == 1
     assert _unread_reviewer_mail(tmp_path, result) == (["Review the appendix"] if withheld else [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hook_source", ["pinned", "build", "reload"])
+async def test_headless_peer_delivery_defers_to_result_hooks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    hook_source: str,
+) -> None:
+    """Detached delivery honors a pinned or assembled hook, and a reload without pinned hooks."""
+
+    @hook(EVENT_TOOL_RESULT_TRANSFORM)
+    async def transform(_ctx: ToolResultTransformContext) -> None:
+        pass
+
+    requester_context = headless._requester_context
+    live: Config | None = None
+
+    @asynccontextmanager
+    async def reloadable_context(
+        config: Config,
+        runtime_paths: RuntimePaths,
+        identity: ToolExecutionIdentity,
+        *,
+        plugins: ConfigPlugins,
+    ) -> AsyncIterator[DetachedRequesterContext]:
+        nonlocal live
+        live = config
+        async with requester_context(config, runtime_paths, identity, plugins=plugins) as context:
+            yield replace(context, hooks=None, config_provider=lambda: live)
+
+    async def reload() -> None:
+        nonlocal live
+        context = get_detached_requester_context()
+        assert live is not None
+        assert context is not None
+        assert context.hooks is None
+        live = live.model_copy(update={"plugins": []})
+        publish_hook_plugin(live, context.runtime_paths, "inbox-policy", [transform])
+
+    if hook_source != "pinned":
+        monkeypatch.setattr(headless, "_requester_context", reloadable_context)
+    turns = [[Await(reload), *answer("")], answer("done")] if hook_source == "reload" else [answer("done")]
+    model = ScriptedModel(turns)
+    install_model_providers(monkeypatch, {"default": model})
+    result = await run_workflow(
+        _config("workflow", "shell"),
+        agent="coder",
+        storage=tmp_path,
+        source=_REVIEWER_SOURCE,
+        args={"minimal": False},
+        hooks=[] if hook_source == "reload" else [transform],
+    )
+    assert (result.state, result.result) == (WorkflowRunState.COMPLETED, "done"), result.error
+    assert len(model.requests) == (2 if hook_source == "reload" else 1)
+    assert all("Review the appendix" not in message.get_content_string() for message in model.requests[-1].messages)
+    assert _unread_reviewer_mail(tmp_path, result) == ["Review the appendix"]
 
 
 @pytest.mark.asyncio

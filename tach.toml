@@ -4081,9 +4081,11 @@ depends_on = [
     "mindroom.tool_system.plugins",
     "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.tool_access",
+    "mindroom.tool_system.tool_hooks",
     "mindroom.agent_loop",
     "mindroom.background_tasks",
     "mindroom.delegation.lifecycle",
+    "mindroom.delegation.state",
     "mindroom.llm",
     "mindroom.tool_system.context_scope",
     "mindroom.workflow_runs.peers",
@@ -9957,6 +9959,7 @@ depends_on = [
     "mindroom.tool_jobs.control",
     "mindroom.tool_jobs.execution_authority",
     "mindroom.tool_system.call_record",
+    "mindroom.tool_system.plugins",
     "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.tool_calls",
     "mindroom.tool_system.tool_environment",
@@ -12287,6 +12290,11 @@ visibility = ["mindroom.loop_hooks"]
 expose = ["mask_given_secret_text"]
 from = ["mindroom.tool_system.tool_hooks"]
 visibility = ["mindroom.custom_tools.code_mode"]
+
+[[interfaces]]
+expose = ["given_secret_masker", "implicit_tool_read_allowed"]
+from = ["mindroom.tool_system.tool_hooks"]
+visibility = ["mindroom.workflow_runs.peer_delivery"]
 
 [[modules]]
 path = "mindroom.api.mcp_gateway"

@@ -168,6 +168,7 @@ def agent_loop_hooks(
         runtime_paths=turn.runtime_paths,
         model_name=turn.model_name,
         history_inputs=turn.history_inputs,
+        execution_identity=turn.execution_identity,
     ):
         unstage, stage, acknowledge, continue_for_mail = mail_hooks
         before_compaction = (unstage,)
