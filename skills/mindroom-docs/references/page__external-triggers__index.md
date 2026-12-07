@@ -601,14 +601,18 @@ Use `triggers_write(action="watch_pr", repo="owner/repo", number=..., events=...
 - **Delivery modes (`delivery_mode`):**
   - **`"webhook"`:** Selected automatically at creation when an authorized shared `github` webhook event source covers `repo` **and** its `allowed_events` covers every requested category (`"pull_request"` always; `"issue_comment"`, `"pull_request_review"`, and `"pull_request_review_comment"` when `"activity"` is watched; at least one of `"check_run"` or `"check_suite"` when `"ci"` is watched).
     Webhook-backed watches do not poll while idle and check the PR immediately when an in-scope webhook other than `ping` arrives for `repo`.
-    On service startup or restart, idle webhook-backed watches make one ETag catch-up check to recover changes from webhooks missed during downtime; config hot reload does not trigger this check.
+    On startup or restart, webhook-backed watches that are idle or waiting for a Check Suite make one ETag catch-up check for missed webhooks; watches in error or rate-limit backoff keep their schedule.
+    Config hot reload does not trigger this check.
     Later revocation fails closed without falling back to periodic polling.
   - **`"poll"`:** Selected at creation when no covering webhook source exists and `triggers.github_pr_polling_enabled` is `true` (interval clamped to `min_github_pr_poll_interval_seconds..86400`, default `300s`).
     Outside shared rooms, if an authorized source covers the repository but lacks required events, the success result includes `webhook_fallback_hint`; when polling is disabled, the error includes the same hint.
 - **Draft-only default:** New polled watches default to `draft_only=True`; watches backed by a configured webhook default to `False`. Both accept an explicit override. To use `silent=True` on a polled watch, pass `draft_only=False`. The default prompt asks for a summary and either a draft for human review or confirmation before any action not already explicitly authorized.
 - **Existing watches:** Watches keep their saved settings until updated. To enable draft-only mode on an existing watch, run `triggers_write(action="update", trigger_id=..., draft_only=True)`, pass `silent=False` if the watch is silent, and update any action-oriented saved prompt.
-- **CI scope (`"ci"`):** Tracks GitHub Check Runs (fail-fast on failed runs and one all-green notification when every Check Run passes); legacy GitHub Commit Statuses are not tracked.
+- **CI scope (`"ci"`):** Tracks GitHub Check Runs (fail-fast on failed runs and one all-green notification when all runs pass and no active Check Suite is pending); legacy GitHub Commit Statuses are not tracked.
   Creating a watch returns the seeded baseline in `ci`, plus an actionable `note` when checks already failed, passed, or completed without all passing, when the check list was truncated, or when `head_sha` was unavailable.
+  During a rerun, an active Check Suite can keep `ci.status` at `"pending"` even when `pending_checks` is `0`, because that count measures Check Runs, not suites.
+  An untouched third-party Check Suite that sits `queued` with zero runs and no prior runs for that SHA does not block `ci_passing`.
+  Webhook-backed watches temporarily poll for completion when an active suite holds up an otherwise all-green result.
   CI notifications fire only for subsequent transitions, not for the seeded baseline.
 - **Auth modes (`auth_mode`):** Uses the watch owner's connected GitHub credentials (`"app"` or `"token"`), falling back to `"anonymous"` only when no owner credentials exist. Unreadable owner credential stores fail closed and never downgrade to anonymous requests.
 - **Health notices:** Both delivery modes post passive failure and recovery notices for GitHub poll errors, even when the successful poll closes the watch.

@@ -3954,6 +3954,14 @@ def _withdraw_embedded_runtime_from_the_shared_api_app() -> Generator[None]:
 def _clear_shared_tls_context() -> None:
     """Build the shared TLS context anew in each test, so a test that patches CA loading sees its patch."""
     tls_trust_module._shared_context.cache_clear()
+    tls_trust_module._cached_httpx_context.cache_clear()
+
+
+@pytest.fixture
+def default_httpx_ca(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise the default HTTPX pool even on hosts that export a custom CA store."""
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    monkeypatch.delenv("SSL_CERT_DIR", raising=False)
 
 
 @pytest.fixture(autouse=True)
@@ -4425,7 +4433,7 @@ def _reset_voice_transcript_locks() -> Generator[None]:
 
 
 @pytest.fixture(autouse=True)
-def bypass_authorization(request: pytest.FixtureRequest) -> Generator[None]:
+def bypass_authorization(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
     """Bypass authorization checks in tests by default.
 
     This allows test users like @user:example.com to interact with agents
@@ -4433,9 +4441,10 @@ def bypass_authorization(request: pytest.FixtureRequest) -> Generator[None]:
 
     Tests in test_authorization.py are excluded since they test authorization itself.
     """
+    if "test_authorization" in request.node.parent.name or "enforce_turn_authorization" in request.fixturenames:
+        return
 
-    # These defaults never need call tracking. Plain stubs avoid creating six
-    # MagicMocks (and their reference cycles) for every test in the suite.
+    # Plain stubs avoid mock call tracking and reference cycles on every test.
     def allow_reply(*_args: object, **_kwargs: object) -> _ReplyAuthorizationDecision:
         return _ReplyAuthorizationDecision.ALLOWED
 
@@ -4445,48 +4454,16 @@ def bypass_authorization(request: pytest.FixtureRequest) -> Generator[None]:
     async def allow_target_room(*_args: object, **_kwargs: object) -> bool:
         return True
 
-    # Don't bypass authorization for tests that are specifically testing it
-    if "test_authorization" in request.node.parent.name:
-        yield
-    else:
-        with ExitStack() as stack:
-            if "enforce_turn_authorization" not in request.fixturenames:
-                stack.enter_context(
-                    patch(
-                        "mindroom.authorization._responder_reply_authorization",
-                        new=allow_reply,
-                    ),
-                )
-                stack.enter_context(patch("mindroom.authorization.is_sender_allowed_for_responder", new=allow_sender))
-                stack.enter_context(
-                    patch(
-                        "mindroom.turn_policy.TurnPolicy.can_reply_to_sender_in_room",
-                        new=allow_sender,
-                    ),
-                )
-                stack.enter_context(
-                    patch("mindroom.approval.inbound.is_sender_allowed_for_responder", new=allow_sender),
-                )
-                stack.enter_context(
-                    patch(
-                        "mindroom.custom_tools.attachment_helpers.is_sender_allowed_for_responder",
-                        new=allow_sender,
-                    ),
-                )
-                stack.enter_context(
-                    patch(
-                        "mindroom.custom_tools.attachment_helpers._requester_joined_status",
-                        new=allow_target_room,
-                    ),
-                )
-                stack.enter_context(
-                    patch("mindroom.delegation.lifecycle.is_sender_allowed_for_responder", new=allow_sender),
-                )
-                # The module is imported at collection, so it binds the real check before this bypass starts.
-                stack.enter_context(
-                    patch.object(todo_tool_module, "is_sender_allowed_for_responder", new=allow_sender),
-                )
-            yield
+    # Share the test's undo stack so test overrides unwind before the defaults they replaced.
+    monkeypatch.setattr("mindroom.authorization._responder_reply_authorization", allow_reply)
+    monkeypatch.setattr("mindroom.authorization.is_sender_allowed_for_responder", allow_sender)
+    monkeypatch.setattr(TurnPolicy, "can_reply_to_sender_in_room", allow_sender)
+    monkeypatch.setattr("mindroom.approval.inbound.is_sender_allowed_for_responder", allow_sender)
+    monkeypatch.setattr("mindroom.custom_tools.attachment_helpers.is_sender_allowed_for_responder", allow_sender)
+    monkeypatch.setattr("mindroom.custom_tools.attachment_helpers._requester_joined_status", allow_target_room)
+    monkeypatch.setattr("mindroom.delegation.lifecycle.is_sender_allowed_for_responder", allow_sender)
+    # The module is imported at collection, so it binds the real check before this bypass starts.
+    monkeypatch.setattr(todo_tool_module, "is_sender_allowed_for_responder", allow_sender)
 
 
 @pytest.fixture

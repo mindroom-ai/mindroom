@@ -140,6 +140,8 @@ class BrowserProviderResult:
 
     payload: dict[str, object]
     image: BrowserImage | None = None
+    # Esc recovery must distinguish a confirmed empty browser from a filtered or offline listing.
+    authoritative_empty_tabs: bool = False
 
 
 class BrowserProvider(Protocol):
@@ -151,6 +153,18 @@ class BrowserProvider(Protocol):
 
     async def close(self) -> None:
         """Close local browser-provider resources."""
+        ...
+
+
+class NativeBrowserProvider(BrowserProvider, Protocol):
+    """Browser lifecycle controls reserved to the native helper."""
+
+    async def connect_locally(self) -> None:
+        """Connect at the local user's request."""
+        ...
+
+    async def disconnect_locally(self) -> None:
+        """Disconnect at the local user's request, not as an agent session stop."""
         ...
 
 
@@ -296,6 +310,7 @@ __all__ = [
     "BrowserImage",
     "BrowserProvider",
     "BrowserProviderResult",
+    "NativeBrowserProvider",
     "PlaywrightActionOutcomeUnknownError",
     "PlaywrightBrowserError",
     "browser_act_target",

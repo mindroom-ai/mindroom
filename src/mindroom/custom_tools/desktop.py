@@ -6,7 +6,7 @@ import re
 import time
 from dataclasses import asdict, dataclass, fields, replace
 from itertools import count
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 from uuid import uuid4
 
 from mindroom.credentials.manager import CredentialsManager, CredentialsUnreadableError
@@ -23,24 +23,15 @@ from mindroom.desktop.configuration import (
     desktop_configuration_state,
 )
 from mindroom.desktop.credentials import load_desktop_credentials
-from mindroom.desktop.input import (
-    CLICK_MODIFIERS,
-    DESKTOP_SAFE_KEYS,
-    DESKTOP_SCROLL_DIRECTIONS,
-    PASTE_FORMATS,
-)
 from mindroom.desktop.media import DesktopMediaError, download_encrypted_media, download_encrypted_screenshot
 from mindroom.desktop.protocol import (
-    BATCH_STEP_ACTIONS,
     DEFAULT_WAIT_FOR_TIMEOUT_MS,
     DESKTOP_APP_ACTIONS,
     DESKTOP_APP_CONTROL_ACTIONS,
     DESKTOP_CONTROL_ACTIONS,
     DESKTOP_FILE_ACTIONS,
     DESKTOP_GUI_CONTROL_ACTIONS,
-    MAX_BATCH_STEP_WAIT_MS,
-    MAX_BATCH_STEPS,
-    MAX_BATCH_TOTAL_WAIT_MS,
+    DESKTOP_NATIVE_CONTROL_ACTIONS,
     MAX_SETTLE_MS,
     MAX_WAIT_FOR_TIMEOUT_MS,
     DesktopCommand,
@@ -56,6 +47,7 @@ from mindroom.desktop.protocol import (
     desktop_wait_for_timeout_ms,
     desktop_wait_state,
     desktop_window_id,
+    gui_control_parameter_properties,
     normalize_gui_control_action,
     validate_batch_steps,
 )
@@ -72,6 +64,7 @@ if TYPE_CHECKING:
     import nio
 
     from mindroom.desktop.client import DeviceCapabilities
+    from mindroom.desktop.protocol import DesktopAction
     from mindroom.matrix.device_identity import PinnedMatrixDevice
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.tool_function import ToolFunction
@@ -87,25 +80,8 @@ _READ_ACTIONS = [
     "list_directory",
     "read_file",
 ]
-_CONTROL_ACTIONS = [
-    "launch_app",
-    "click_element",
-    "set_value",
-    "scroll_element",
-    "perform_action",
-    "select_text",
-    "click",
-    "double_click",
-    "hover",
-    "drag",
-    "type_text",
-    "paste",
-    "scroll",
-    "keypress",
-    "batch",
-]
 _READ_ACTION_SET = frozenset(_READ_ACTIONS)
-_CONTROL_ACTION_SET = frozenset(_CONTROL_ACTIONS)
+_CONTROL_ACTION_SET = frozenset(DESKTOP_NATIVE_CONTROL_ACTIONS)
 _LOCAL_ACTIONS = DESKTOP_FILE_ACTIONS
 _MAX_LOCAL_PATH_LENGTH = 4096
 _APP_PROPERTY: dict[str, object] = {
@@ -209,153 +185,13 @@ _DESKTOP_READ_PARAMETERS: dict[str, object] = {
     },
     "required": ["action"],
 }
-_KEY_ENUM = sorted(DESKTOP_SAFE_KEYS | {"command", "cmd", "ctrl", "shift", "a", "c", "x", "v", "z", "f", "s", "l", "k"})
-_MODIFIER_ENUM = sorted(CLICK_MODIFIERS)
-_PASTE_FORMAT_ENUM = sorted(PASTE_FORMATS)
-_BATCH_STEP_SCHEMA: dict[str, object] = {
-    "type": "object",
-    "additionalProperties": False,
-    "properties": {
-        "action": {"type": "string", "enum": list(BATCH_STEP_ACTIONS)},
-        "state_id": {"type": "string", "description": "Optional state_id override for this step."},
-        "element_ref": {"type": "string"},
-        "element_index": {"type": "integer", "minimum": 0},
-        "action_name": {"type": "string"},
-        "value": {"type": "string", "maxLength": 2000},
-        "x": {"type": "integer", "minimum": 0, "maximum": 1000},
-        "y": {"type": "integer", "minimum": 0, "maximum": 1000},
-        "button": {"type": "string", "enum": ["left", "middle", "right"]},
-        "click_count": {"type": "integer", "minimum": 1, "maximum": 3},
-        "modifiers": {
-            "type": "array",
-            "items": {"type": "string", "enum": _MODIFIER_ENUM},
-            "maxItems": 4,
-        },
-        "start_x": {"type": "integer", "minimum": 0, "maximum": 1000},
-        "start_y": {"type": "integer", "minimum": 0, "maximum": 1000},
-        "end_x": {"type": "integer", "minimum": 0, "maximum": 1000},
-        "end_y": {"type": "integer", "minimum": 0, "maximum": 1000},
-        "duration_ms": {"type": "integer", "minimum": 100, "maximum": 2000},
-        "text": {"type": "string", "minLength": 1, "maxLength": 2000},
-        "format": {"type": "string", "enum": _PASTE_FORMAT_ENUM},
-        "start": {"type": "integer", "minimum": 0},
-        "end": {"type": "integer", "minimum": 0},
-        "direction": {"type": "string", "enum": sorted(DESKTOP_SCROLL_DIRECTIONS)},
-        "pages": {"type": "integer", "minimum": 1, "maximum": 10},
-        "keys": {
-            "type": "array",
-            "items": {"type": "string", "enum": _KEY_ENUM},
-            "minItems": 1,
-            "maxItems": 3,
-        },
-        "ms": {
-            "type": "integer",
-            "minimum": 1,
-            "maximum": MAX_BATCH_STEP_WAIT_MS,
-            "description": "Milliseconds to wait (wait step only).",
-        },
-        "role": {"type": "string", "minLength": 1, "maxLength": 256},
-        "state": {"type": "string", "enum": ["present", "absent"]},
-        "timeout_ms": {"type": "integer", "minimum": 1, "maximum": MAX_BATCH_STEP_WAIT_MS},
-        "window_id": {"type": "integer", "minimum": 1},
-    },
-    "required": ["action"],
-}
 _DESKTOP_CONTROL_PARAMETERS: dict[str, object] = {
     "type": "object",
     "additionalProperties": False,
     "properties": {
-        "action": {"type": "string", "enum": _CONTROL_ACTIONS},
+        "action": {"type": "string", "enum": list(DESKTOP_NATIVE_CONTROL_ACTIONS)},
         "app": _APP_PROPERTY,
-        "state_id": {
-            "type": "string",
-            "description": "App state ID (required except launch_app; default for batch steps; expires after 120s).",
-        },
-        "element_ref": {
-            "type": "string",
-            "description": "Element ref from state_id (preferred over element_index).",
-        },
-        "element_index": {
-            "type": "integer",
-            "minimum": 0,
-            "description": "Element index from state_id.",
-        },
-        "action_name": {
-            "type": "string",
-            "description": "Semantic action advertised by element.",
-        },
-        "value": {"type": "string", "maxLength": 2000},
-        "x": {"type": "integer", "minimum": 0, "maximum": 1000, "description": "Fallback x in window."},
-        "y": {"type": "integer", "minimum": 0, "maximum": 1000, "description": "Fallback y in window."},
-        "button": {"type": "string", "enum": ["left", "middle", "right"], "default": "left"},
-        "click_count": {
-            "type": "integer",
-            "minimum": 1,
-            "maximum": 3,
-            "default": 1,
-            "description": "Optional click count (1-3) for click or click_element.",
-        },
-        "modifiers": {
-            "type": "array",
-            "items": {"type": "string", "enum": _MODIFIER_ENUM},
-            "maxItems": 4,
-            "description": "Optional modifier keys (cmd, shift, alt, ctrl) held during click or click_element.",
-        },
-        "start_x": {"type": "integer", "minimum": 0, "maximum": 1000},
-        "start_y": {"type": "integer", "minimum": 0, "maximum": 1000},
-        "end_x": {"type": "integer", "minimum": 0, "maximum": 1000},
-        "end_y": {"type": "integer", "minimum": 0, "maximum": 1000},
-        "duration_ms": {"type": "integer", "minimum": 100, "maximum": 2000, "default": 500},
-        "text": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 2000,
-            "description": (
-                "Text for type_text (without element_ref/element_index, no newlines/tabs/control chars; "
-                "use keypress for Enter/Tab), paste (supports multiline text/md/html), or select_text substring match."
-            ),
-        },
-        "format": {
-            "type": "string",
-            "enum": _PASTE_FORMAT_ENUM,
-            "default": "text",
-            "description": "Paste format: text (default), md (Markdown->HTML), or html.",
-        },
-        "start": {
-            "type": "integer",
-            "minimum": 0,
-            "description": "0-based inclusive start character index for select_text.",
-        },
-        "end": {
-            "type": "integer",
-            "minimum": 0,
-            "description": "0-based exclusive end character index for select_text.",
-        },
-        "direction": {"type": "string", "enum": sorted(DESKTOP_SCROLL_DIRECTIONS)},
-        "pages": {"type": "integer", "minimum": 1, "maximum": 10, "default": 1},
-        "keys": {
-            "type": "array",
-            "items": {
-                "type": "string",
-                "enum": _KEY_ENUM,
-            },
-            "minItems": 1,
-            "maxItems": 3,
-            "description": (
-                "Navigation (including space), shift+nav/return, command/ctrl+a/c/x/v/z/f/s/l/k/enter, "
-                "or command/ctrl+shift+z/f (no OS shortcuts; optional element_ref/element_index targets one element)."
-            ),
-        },
-        "steps": {
-            "type": "array",
-            "items": _BATCH_STEP_SCHEMA,
-            "minItems": 1,
-            "maxItems": MAX_BATCH_STEPS,
-            "description": (
-                f"Ordered list of 1-{MAX_BATCH_STEPS} steps for action='batch' "
-                f"(sum of wait/drag ms + settle_ms <= {MAX_BATCH_TOTAL_WAIT_MS})."
-            ),
-        },
+        **gui_control_parameter_properties(),
         "observation": {
             "type": "string",
             "enum": ["none", "tree", "screenshot", "both"],
@@ -767,7 +603,7 @@ class DesktopTools(Toolkit):
                 sequence=next(self._command_sequences),
                 issued_at_ms=now_ms,
                 expires_at_ms=now_ms + round(timeout_seconds * 1000),
-                action=action,  # ty: ignore[invalid-argument-type] - validated by the action parameter builders.
+                action=cast("DesktopAction", action),  # Validated by the action parameter builders.
                 requester_id=requester_id,
                 agent_name=agent_name,
                 parameters=wire_params,

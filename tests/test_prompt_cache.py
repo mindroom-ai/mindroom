@@ -216,7 +216,15 @@ def test_an_override_disables_even_an_exact_anchor() -> None:
         ("ollama", {"keep_alive": 60}, PromptCachePolicy.fixed(60)),
         ("ollama", {"keep_alive": 30, "request_params": {"keep_alive": "0s"}}, None),
         ("gemini", {"cache_system_prompt": False}, None),
-        ("codex", {"extra_body": {"prompt_cache_retention": "24h"}}, PromptCachePolicy.fixed(86400)),
+        (
+            "codex",
+            {"extra_body": {"prompt_cache_retention": "24h"}},
+            PromptCachePolicy(
+                warm_ttl_seconds=240,
+                cold_ttl_seconds=FIXED_24H_PROMPT_CACHE.cold_ttl_seconds,
+                fixed_ttl=False,
+            ),
+        ),
         ("synthetic", {}, None),
     ],
 )
@@ -279,7 +287,11 @@ def test_configured_model_family_cache_policy(config: ModelConfig, expected: Pro
                     "extra_body": {"prompt_cache_retention": "24h"},
                 },
             },
-            FIXED_24H_PROMPT_CACHE,
+            PromptCachePolicy(
+                warm_ttl_seconds=240,
+                cold_ttl_seconds=FIXED_24H_PROMPT_CACHE.cold_ttl_seconds,
+                fixed_ttl=False,
+            ),
         ),
         (
             "codex",

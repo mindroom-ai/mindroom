@@ -99,16 +99,18 @@ _UNSET = _Unset.VALUE
 
 @dataclass(slots=True)
 class _Places:
-    """The places among one run's working calls: at most `limit` agent and tool calls of the run work at one time.
+    """An attempt's slots: at most `limit` agent and tool calls work at one time.
 
     A call holds its place from its start to its end (except while waiting on peer messages or a child ask_user).
     Waking waiters take freed places before `queued` calls.
     """
 
     limit: int
+    epoch: int = 0
     working: set[str] = field(default_factory=set)
     queued: deque[tuple[str, Callable[[], Awaitable[object]]]] = field(default_factory=deque)
     waking: int = 0
+    budget_recheck: bool = False
 
 
 @dataclass(slots=True)
@@ -288,10 +290,10 @@ class WorkflowEngine:
         return holder
 
     def places_for(self, run: WorkflowRun) -> _Places:
-        """Return the slot pool for *run*, initializing it if absent."""
+        """Return the slot pool for *run*'s attempt, initializing it if absent."""
         state = self._state(run.run_id)
-        if state.places is None:
-            state.places = _Places(max(1, run.max_concurrent))
+        if state.places is None or state.places.epoch != run.epoch:
+            state.places = _Places(max(1, run.max_concurrent), epoch=run.epoch)
         return state.places
 
     def spawn[T](self, owner: str | None, work: Coroutine[None, None, T]) -> asyncio.Task[T]:
@@ -339,7 +341,7 @@ class WorkflowEngine:
                 # A call whose node names its work by now keeps its place, for the wait that settles it.
                 saved = self.store.get_node(run.run_id, node.key)
                 if saved is None or saved.generation != node.generation or saved.handle is None:
-                    self.drop_slot(run.run_id, node.key)
+                    self.drop_slot(run.run_id, node.key, epoch=run.epoch)
                 raise
         put = partial(self.store.put_node, replace(node, state=WorkflowNodeState.QUEUED), run.epoch)
         queued = await asyncio.to_thread(put, dirty_after=dirty_after)
@@ -352,51 +354,61 @@ class WorkflowEngine:
         self.places_for(run).queued.append((key, start))
         self.drop_slot(run.run_id, None)
 
-    def drop_slot(self, run_id: str, key: str | None) -> None:
-        """Release *key*'s slot and pump queued work while capacity remains and nobody is waking."""
+    def drop_slot(self, run_id: str, key: str | None, *, epoch: int | None = None) -> _Places | None:
+        """Pump queued work and return the attempt's pool only if *key* released a slot there."""
         state = self._runs.get(run_id)
-        if state is None or (places := state.places) is None:
-            return
+        if state is None or (places := state.places) is None or (epoch is not None and places.epoch != epoch):
+            return None
+        held = key is not None and key in places.working
         places.working.discard(key or "")
         while not places.waking and places.queued and len(places.working) < places.limit and not self.closed:
             queued, start = places.queued.popleft()
             places.working.add(queued)
-            self.spawn(run_id, self.start_queued(run_id, queued, start))
+            self.spawn(run_id, self.start_queued(run_id, queued, start, places.epoch))
+        return places if held else None
 
-    async def release_slot(self, run_id: str, key: str) -> None:
-        """Release *key*, check budget before pumping queued work, restate, and notify waiters."""
+    async def release_slot(self, run_id: str, key: str, epoch: int) -> None:
+        """Release *key* in its own attempt, check budget before pumping queued work, and notify waiters."""
         async with (cond := self.condition(run_id)):
-            if (state := self._runs.get(run_id)) is not None and state.places is not None:
-                state.places.working.discard(key)
+            try:
+                run = self.store.get_run(run_id)
+            except WorkflowRunNotFoundError:
+                return
+            if run.epoch != epoch:
+                return
+            state = self._runs.get(run_id)
+            if state is not None and (places := state.places) is not None and places.epoch == epoch:
+                places.working.discard(key)
             with suppress(WorkflowRunNotFoundError):
-                await self.check_budget(self.store.get_run(run_id))
-            self.drop_slot(run_id, None)
+                await self.check_budget(run, settled_key=key)
+            self.drop_slot(run_id, None, epoch=epoch)
             await self.restate(run_id)
             cond.notify_all()
 
-    async def reacquire_place(self, run_id: str, key: str) -> None:
-        """Reacquire a concurrency slot for *key* with priority over queued calls."""
+    async def reacquire_place(self, run_id: str, key: str, places: _Places | None) -> None:
+        """Reclaim a slot only in the pool it was yielded from, with priority over queued calls."""
+        if places is None:
+            return
+
+        def active() -> bool:
+            state = self._runs.get(run_id)
+            return state is not None and state.places is places and not self.closed and not self.run_ended(run_id)
+
         async with (cond := self.condition(run_id)):
-            if self.closed or self.run_ended(run_id):
+            if not active():
                 return
-            places = self.places_for(self.store.get_run(run_id))
             if key in places.working or len(places.working) < places.limit:
                 places.working.add(key)
                 return
             places.waking += 1
             try:
-
-                def active() -> bool:
-                    st = self._runs.get(run_id)
-                    return st is not None and st.places is places and not self.closed and not self.run_ended(run_id)
-
-                while active() and len(places.working) >= places.limit:
+                while len(places.working) >= places.limit and active():
                     await self.wait_for_change(cond)
                 if active():
                     places.working.add(key)
             finally:
                 places.waking -= 1
-                self.drop_slot(run_id, None)
+                self.drop_slot(run_id, None, epoch=places.epoch)
 
     @asynccontextmanager
     async def yield_slot(
@@ -404,6 +416,7 @@ class WorkflowEngine:
         run_id: str,
         key: str,
         *,
+        places: _Places | None,
         before_reacquire: Callable[[], Awaitable[object]] | None = None,
         after_reacquire: Callable[[], Awaitable[object]] | None = None,
     ) -> AsyncIterator[None]:
@@ -418,18 +431,18 @@ class WorkflowEngine:
             if not cancelled:
                 if before_reacquire is not None:
                     await before_reacquire()
-                await self.reacquire_place(run_id, key)
+                await self.reacquire_place(run_id, key, places)
                 if after_reacquire is not None:
                     await after_reacquire()
 
-    async def start_queued(self, run_id: str, key: str, start: Callable[[], Awaitable[object]]) -> None:
+    async def start_queued(self, run_id: str, key: str, start: Callable[[], Awaitable[object]], epoch: int) -> None:
         """Start a call that waited for a place, under the run's lock, again while its agent cannot be decided yet."""
         try:
             while True:
                 try:
                     async with self.condition(run_id):
                         state = self._runs.get(run_id)
-                        if state is None or (places := state.places) is None or state.stopping:
+                        if state is None or state.stopping or (places := state.places) is None or places.epoch != epoch:
                             return
                         places.working.discard(key)
                         if await self.check_budget(self.store.get_run(run_id)):
@@ -443,27 +456,132 @@ class WorkflowEngine:
                     await asyncio.sleep(RECHECK_SECONDS)
         except SupersededAttemptError:
             # The run moved on: what it left queued is the next attempt's to run.
-            self.drop_slot(run_id, key)
+            self.drop_slot(run_id, key, epoch=epoch)
         except BaseException:
             node = self.store.get_node(run_id, key)
             if node is None or node.handle is None:
-                self.drop_slot(run_id, key)
+                self.drop_slot(run_id, key, epoch=epoch)
             raise
         await self.notify(run_id)
 
-    async def check_budget(self, run: WorkflowRun) -> bool:
-        """Return whether *run* or an ancestor reached `max_cost_usd`; clear queued work and stop once idle."""
+    async def check_budget(self, run: WorkflowRun, *, settled_key: str | None = None) -> bool:
+        """Refuse new work at the run's or an ancestor's cap; let in-flight work and clean reports finish."""
         if run.state not in SERVED_RUN_STATES or (run.max_cost_usd is None and run.parent_run_id is None):
             return False
+        run_id, epoch = run.run_id, run.epoch
+        state = self._runs.get(run_id)
+        places = state.places if state is not None else None
+        places = places if places is not None and places.epoch == epoch else None
         if (reason := await asyncio.to_thread(budget_exceeded, self.store, run)) is None:
+            if places is not None:
+                places.budget_recheck = False
             return False
-        state = self._runs.get(run.run_id)
-        places = None if state is None else state.places
         if places is not None:
             places.queued.clear()
-        if (places is None or (not places.working and not places.waking)) and not self.is_stopping(run.run_id):
-            self.cancel_as_task(run.run_id, reason=reason, state=WorkflowRunState.INTERRUPTED, epoch=run.epoch)
+        if self.is_stopping(run_id) or (places is not None and (places.working or places.waking)):
+            return True
+        if settled_key is not None:
+            can_report = await asyncio.to_thread(self._can_report_over_budget, run_id, run.attempt, settled_key)
+            if can_report:
+                if places is not None:
+                    places.budget_recheck = False
+                return True
+        if await self.defer_budget_stop(run):
+            return True
+        self.cancel_as_task(run_id, reason=reason, state=WorkflowRunState.INTERRUPTED, epoch=epoch, budget_stop=True)
         return True
+
+    def _can_report_over_budget(self, run_id: str, attempt: int, settled_key: str) -> bool:
+        """Check for a clean settlement without blocking replay of inherited agent jobs."""
+        snapshot = self.store.nodes(run_id, light=True)
+        if not self._attempt_completed_cleanly(snapshot, attempt):
+            return False
+        # Inherited jobs and expired timers may just be waiting for replay to reconcile them.
+        return any(n.key == settled_key and n.state is WorkflowNodeState.COMPLETED for n in snapshot) and all(
+            (n.handle is not None and n.handle.kind == "job")
+            or (n.kind == "sleep" and n.state is WorkflowNodeState.WAITING and nodes.sleep_remaining(n) <= 0)
+            for n in snapshot
+            if n.attempt != attempt and n.state in LIVE_NODE_STATES
+        )
+
+    async def budget_stop_for_report(self, run: WorkflowRun) -> str | None:
+        """Return the cost-limit stop reason if *run* is over budget without a clean current-attempt drain."""
+        if run.state not in SERVED_RUN_STATES or (run.max_cost_usd is None and run.parent_run_id is None):
+            return None
+        if (reason := await asyncio.to_thread(budget_exceeded, self.store, run)) is None:
+            return None
+        snapshot = await asyncio.to_thread(self.store.nodes, run.run_id, light=True)
+        return None if self._attempt_completed_cleanly(snapshot, run.attempt) else reason
+
+    @staticmethod
+    def _attempt_completed_cleanly(snapshot: Sequence[WorkflowNode], attempt: int) -> bool:
+        return all(n.state is WorkflowNodeState.COMPLETED for n in snapshot if n.attempt == attempt)
+
+    async def defer_budget_stop(self, run: WorkflowRun) -> bool:
+        """Under the run lock, remember to recheck the cap if work still needs to drain."""
+        places = self.places_for(run)
+        places.budget_recheck = bool(places.working or places.waking or await self._has_in_flight_work(run.run_id))
+        return places.budget_recheck
+
+    def _live_handles(self, run_id: str) -> list[DispatchHandle]:
+        return [
+            node.handle
+            for node in self.store.nodes(run_id, include_stale=True, light=True)
+            if node.state in LIVE_NODE_STATES and node.handle is not None
+        ]
+
+    def _is_current_epoch(self, run_id: str, epoch: int) -> bool:
+        """Check whether a slot pool still belongs to the current attempt."""
+        with suppress(WorkflowRunNotFoundError):
+            return self.store.get_run(run_id).epoch == epoch
+        return False
+
+    async def _has_in_flight_work(self, run_id: str) -> bool:
+        """Check for live jobs and nested calls a stop would reach, even without a slot in this run."""
+        runtime = self.agents()
+        seen = {run_id}
+        pending = [run_id]
+        while pending:
+            for handle in await asyncio.to_thread(self._live_handles, pending.pop()):
+                if handle.kind == "job" and runtime is not None and works(runtime, handle.ref):
+                    return True
+                if handle.kind != "run" or (child_id := handle.ref) in seen:
+                    continue
+                seen.add(child_id)
+                if (
+                    (child_state := self._runs.get(child_id)) is not None
+                    and (child_places := child_state.places) is not None
+                    and (child_places.working or child_places.waking)
+                    and await asyncio.to_thread(self._is_current_epoch, child_id, child_places.epoch)
+                ):
+                    return True
+                pending.append(child_id)
+        return False
+
+    async def _recheck_budget(self, run: WorkflowRun) -> None:
+        """Revisit a budget stop deferred by work that might finish without releasing a slot here."""
+        state = self._runs.get(run.run_id)
+        if state is None or (places := state.places) is None or places.epoch != run.epoch or not places.budget_recheck:
+            return
+        condition = self.condition(run.run_id)
+        # A live run may hold this lock while posting a question. Leave busy runs to the next pass.
+        try:
+            async with asyncio.timeout(0):
+                await condition.acquire()
+        except TimeoutError:
+            return
+        try:
+            current = self.store.get_run(run.run_id)
+            if (
+                current.epoch == run.epoch
+                and not self.is_stopping(run.run_id)
+                and state.places is places
+                and places.budget_recheck
+                and not (places.working or places.waking)
+            ):
+                await self.check_budget(current)
+        finally:
+            condition.release()
 
     async def restate(self, run_id: str) -> None:
         """Show the run as waiting while a call waits for a person or timer and none runs, and as running otherwise.
@@ -531,6 +649,23 @@ class WorkflowEngine:
     async def settle_node(self, node: WorkflowNode, epoch: int, *, ignore: bool = False, **changes: object) -> bool:
         """Apply a fenced `settle_node` off the event loop."""
         return await self._fenced(self.store.settle_node, node, epoch, ignore, **changes)
+
+    async def refuse_dispatch(
+        self,
+        node: WorkflowNode,
+        epoch: int,
+        error: dict[str, object],
+        *,
+        dirty_after: bool = False,
+    ) -> NodeReceipt:
+        """Record a refusal before dropping the slot and reading the persisted receipt."""
+        state = WorkflowNodeState.FAILED
+        settled = await self.settle_node(node, epoch, state=state, error=error, dirty_after=dirty_after)
+        if not settled and not node.seq:
+            refused = replace(node, state=state, error=error, ended_at=utc_timestamp())
+            await asyncio.to_thread(self.store.put_node, refused, epoch, dirty_after=True)
+        self.drop_slot(node.run_id, node.key, epoch=epoch)
+        return receipt(cast("WorkflowNode", self.store.get_node(node.run_id, node.key)))
 
     async def _fenced(self, op: Callable[..., bool], n: WorkflowNode, epoch: int, ignore: bool, **kw: object) -> bool:
         try:
@@ -716,12 +851,14 @@ class WorkflowEngine:
         state: WorkflowRunState = WorkflowRunState.CANCELLED,
         owner: str | None = None,
         epoch: int | None = None,
+        budget_stop: bool = False,
     ) -> WorkflowRun:
         """Revoke the run's attempt, end its process and end the run in *state*; completed nodes stay saved.
 
         An attempt that ended before the stop ends the run as it did. With *owner*, only a run that is still that
         invocation's is stopped, and with *epoch* only that attempt: a run that a resume took since is left. A stop
         wins against a launch: when the run got an attempt before the stop's write, that attempt is stopped too.
+        A *budget_stop* reports the spend after the jobs' usage has been reconciled.
         """
         async with self.condition(run_id):
             run = self.store.get_run(run_id)
@@ -737,7 +874,7 @@ class WorkflowEngine:
                 if attempt.state in TERMINAL_SCRIPT_RUN_STATES:
                     # The same rule as the maintenance pass: an attempt that ended before the stop ends as it did.
                     outcome = _run_outcome(self.store.get_run(run_id), attempt, stopped=state)
-            run = await self.end_run(run, *outcome)
+            run = await self.end_run(run, *outcome, budget_stop=budget_stop and outcome == (state, reason))
         return run
 
     def cancel_as_task(self, run_id: str, **how: Any) -> asyncio.Task[WorkflowRun]:  # noqa: ANN401 - forwards to cancel
@@ -772,9 +909,8 @@ class WorkflowEngine:
             # Before any call of the run is stopped: the place it gives up starts no call that waited for one.
             state.stopping, state.places = True, None
             cond.notify_all()
-            live_nodes = await asyncio.to_thread(self.store.nodes, run.run_id, include_stale=True, light=True)
+            handles = await asyncio.to_thread(self._live_handles, run.run_id)
         deadline = asyncio.get_running_loop().time() + _STOP_SECONDS
-        handles = [node.handle for node in live_nodes if node.state in LIVE_NODE_STATES and node.handle is not None]
         runtime = self.agents()
         jobs = [handle.ref for handle in handles if handle.kind == "job" and runtime is not None]
         inside = [self.cancel(handle.ref, reason=RUN_ENDED) for handle in handles if handle.kind == "run"]
@@ -820,6 +956,7 @@ class WorkflowEngine:
         *,
         finished_at: str | None | _Unset = _UNSET,
         previous_source_digest: str | None | _Unset = _UNSET,
+        budget_stop: bool = False,
     ) -> WorkflowRun:
         """End *run*: stop its node tasks, read each unsettled node from its handle, store the state, wake waiters.
 
@@ -841,6 +978,8 @@ class WorkflowEngine:
                     return current
                 ended = state in TERMINAL_RUN_STATES
                 current = await self._stop_and_reconcile(run, ended=ended)
+                # Reconciliation may have recorded spend from jobs that finished without a watcher.
+                budget_reason = await asyncio.to_thread(budget_exceeded, self.store, current) if budget_stop else None
                 if state is WorkflowRunState.COMPLETED:
                     # What the completed script no longer reaches leaves the run's current view.
                     await asyncio.to_thread(self.store.mark_stale, run.run_id, run.epoch)
@@ -858,7 +997,7 @@ class WorkflowEngine:
                     run.run_id,
                     run.epoch,
                     state=state,
-                    error=error,
+                    error=budget_reason or error,
                     finished_at=at,
                     runtime_seconds_left=current.runtime_seconds_left if left is None else left,
                     previous_source_digest=(
@@ -1096,6 +1235,7 @@ class WorkflowEngine:
 
         The run ends as the attempt and the script's report say. With *replay*, a run that an infrastructure
         interruption stopped waits for its next attempt instead, its working time charged up to here and no longer.
+        A live attempt with a deferred budget stop gets another check once idle.
         """
         if run.state is WorkflowRunState.STARTING:
             return run
@@ -1104,6 +1244,7 @@ class WorkflowEngine:
         except ScriptRunNotFoundError:
             attempt = None
         if attempt is not None and attempt.state not in TERMINAL_SCRIPT_RUN_STATES:
+            await self._recheck_budget(run)
             return run
         state, error = _run_outcome(self.store.get_run(run.run_id), attempt)
         if replay and state is WorkflowRunState.INTERRUPTED and error in AUTO_RESUME_REASONS:

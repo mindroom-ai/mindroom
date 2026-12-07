@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import stat
@@ -531,6 +532,127 @@ async def test_fresh_split_startup_does_not_stamp_before_finalization(
     assert not await prepare_runtime_storage(paths)
     assert not any(v.stamp_path.exists() for v in initial)
     assert [v.status for v in finalize_storage_format(paths, initial_statuses=initial)] == ["current", "current"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "permission_error",
+    [
+        pytest.param("chmod", marks=pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")),
+        "simulated",
+    ],
+)
+async def test_startup_ignores_noise_in_knowledge_storage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    permission_error: str,
+) -> None:
+    """Skip OS entries and the private container, but still migrate a private knowledge base."""
+    paths = _paths(tmp_path / "data")
+    knowledge = paths.storage_root / "knowledge_db"
+    private = knowledge / "private"
+    private_bases = private / "namespace" / "knowledge_db"
+    noise = [parent / "lost+found" for parent in (knowledge, private, private_bases)]
+    for directory in noise:
+        directory.mkdir(parents=True)
+    settings = b'{"reason": "filesystem_watch"}'
+    container_settings = _write(private / "indexing_settings.json", settings)
+    base_settings = _write(private_bases / "docs" / "indexing_settings.json", settings)
+
+    if permission_error == "simulated":
+        real_stat = type(knowledge).stat
+
+        def deny_traversal(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+            # The directory itself can be stat'ed; inspecting anything inside it fails.
+            if any(directory in path.parents for directory in noise):
+                raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
+            return real_stat(path, follow_symlinks=follow_symlinks)
+
+        monkeypatch.setattr(type(knowledge), "stat", deny_traversal)
+    else:
+        for directory in noise:
+            directory.chmod(0o000)
+
+    try:
+        with capture_logs() as logs:
+            blockers = await prepare_runtime_storage(paths)
+            (volume,) = finalize_storage_format(paths, blockers=blockers)
+    finally:
+        if permission_error == "chmod":
+            for directory in noise:
+                directory.chmod(0o700)
+
+    stamp_events = [entry["event"] for entry in logs if entry["event"].startswith("storage_format_stamp")]
+    assert (blockers, stamp_events, volume.stamp_path.exists()) == ((), ["storage_format_stamped"], True)
+    assert json.loads(volume.stamp_path.read_bytes())["format_version"] == 1
+    assert container_settings.read_bytes() == settings
+    assert not (private / "refresh_status.json").exists()
+    assert not base_settings.exists()
+    assert json.loads(base_settings.with_name("refresh_status.json").read_bytes())["reason"] == "filesystem_watch"
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+@pytest.mark.parametrize("layout", ["shared", "primary-private", "session-private"])
+async def test_startup_ignores_noise_in_state_scanners(tmp_path: Path, layout: str) -> None:
+    """OS entries must not prevent the scanners from completing or the volumes from converging."""
+    root, sessions = tmp_path / "data", tmp_path / "sessions"
+    paths = _paths(root, sessions if layout == "session-private" else None)
+    if layout == "shared":
+        namespaces = [root / name for name in ("agents", "teams", "workers")]
+    else:
+        namespaces = [(sessions if layout == "session-private" else root) / "private_instances"]
+    noise = [namespace / "lost+found" for namespace in namespaces]
+    for directory in noise:
+        directory.mkdir(parents=True)
+        _write(directory.with_name(".DS_Store"), b"OS metadata")
+        directory.chmod(0o000)
+
+    try:
+        with capture_logs() as logs:
+            pre = await prepare_runtime_storage(paths)
+            post = await prepare_configured_storage(paths, Config())
+            volumes = finalize_storage_format(paths, blockers=(*pre, *post))
+    finally:
+        for directory in noise:
+            directory.chmod(0o700)
+
+    stamp_events = [entry["event"] for entry in logs if entry["event"].startswith("storage_format_stamp")]
+    stamps = [volume.stamp_path.exists() for volume in volumes]
+    assert (pre, post, stamp_events, stamps) == (
+        (),
+        (),
+        ["storage_format_stamped"] * len(volumes),
+        [True] * len(volumes),
+    )
+    assert not [entry for entry in logs if entry["event"].startswith("Leaving an invalid private storage entry")]
+    assert {volume.root for volume in volumes} == ({root, sessions} if layout == "session-private" else {root})
+    assert all(json.loads(volume.stamp_path.read_bytes())["format_version"] == 1 for volume in volumes)
+    for receipt in (
+        "tracking/private_storage_migrated.json",
+        "tracking/state_root_records_moved.json",
+        "tracking/team_memory_merged.json",
+        "credentials/.primary-tool-settings-removed-from-workers.json",
+    ):
+        assert json.loads((root / receipt).read_bytes())["version"] == 1
+    for directory in noise:
+        assert directory.is_dir()
+        assert directory.with_name(".DS_Store").read_bytes() == b"OS metadata"
+
+
+@pytest.mark.asyncio
+async def test_startup_does_not_read_worker_metadata_inside_os_noise(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Even a readable OS directory must not be considered a Docker worker."""
+    paths = _paths(tmp_path / "data")
+    metadata = _write(paths.storage_root / "workers" / ".Spotlight-V100" / "metadata" / "worker.json", b"not JSON")
+
+    assert not await prepare_runtime_storage(paths)
+
+    assert not [record for record in caplog.records if record.name.endswith(".legacy_docker_worker_metadata")]
+    assert metadata.read_bytes() == b"not JSON"
 
 
 @pytest.mark.asyncio

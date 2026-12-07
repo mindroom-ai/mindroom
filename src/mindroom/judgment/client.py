@@ -7,12 +7,14 @@ import json
 import math
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import partial
 from time import monotonic, time
 from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import uuid4
 
 import httpx
 
+from mindroom.http_pool import runtime_http_pool, stateless_http_client
 from mindroom.json_utils import DuplicateJSONKeyError, object_with_unique_keys
 from mindroom.judgment._provider_calls import current_provider_call_sink
 from mindroom.judgment.answers import (
@@ -44,6 +46,8 @@ __all__ = [
 ]
 
 _MAX_RESPONSE_BYTES = 64 * 1024
+# Evaluators are rebuilt for individual judgments; the runtime loop owns their connections.
+_judgment_http_client = partial(stateless_http_client, timeout=None, trust_env=False)
 
 
 class InvalidJudgmentResponseError(ValueError):
@@ -246,16 +250,17 @@ class JudgmentClient:
         body: bytes,
         decode: Callable[[object], JudgmentResponse[T]],
     ) -> JudgmentResponse[T]:
-        async with httpx.AsyncClient(
-            transport=self._transport,
-            timeout=httpx.Timeout(self._timeout_seconds),
-            trust_env=False,
+        async with (
+            runtime_http_pool.client(_judgment_http_client, trust_env=False)
+            if self._transport is None
+            else httpx.AsyncClient(transport=self._transport, trust_env=False)
         ) as client:
             outbound = client.build_request(
                 "POST",
                 self._wire.endpoint,
                 headers={"Authorization": f"Bearer {self._api_key}", "Content-Type": "application/json"},
                 content=body,
+                timeout=self._timeout_seconds,
             )
             sink = current_provider_call_sink.get()
             outcome: Literal["completed", "failed", "interrupted"] = "failed"

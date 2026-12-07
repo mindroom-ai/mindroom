@@ -516,7 +516,7 @@ async def test_start_queued_survives_places_cleared_during_budget_check(
         started = True
 
     monkeypatch.setattr(stack.engine, "check_budget", clear_places_during_budget)
-    await stack.engine.start_queued(stack.run_id, "@1", start)
+    await stack.engine.start_queued(stack.run_id, "@1", start, epoch=places.epoch)
     assert started
     await stack.end_attempt(ScriptRunState.EXITED)
 

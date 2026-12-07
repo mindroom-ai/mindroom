@@ -126,7 +126,7 @@ if TYPE_CHECKING:
     import nio
     from nio import AuthenticatedToDeviceEvent
 
-    from mindroom.desktop.accessibility import AccessibilityState, DesktopAppScope
+    from mindroom.desktop.accessibility import AccessibilityState, DesktopAppScope, InputDestination
     from mindroom.desktop.command_journal import DesktopCommandJournalEntry
     from mindroom.desktop.protocol import EncryptedDesktopMedia
     from mindroom.desktop.shell import DesktopApprovalInterlock, DesktopShellRequest
@@ -304,12 +304,51 @@ class _PreparedCommand:
     mode: DesktopObservationMode
     settle_ms: int
     settle_ms_supplied: bool = False
-    allow_window_fallback: bool = False
+    input_destination: InputDestination | None = None
     pinned_window_id: int | None = None
     previous_fingerprint: str | None = None
     app_state_options: DesktopAppStateOptions = field(default_factory=DesktopAppStateOptions)
     observed_root: ObservedRootRef | None = None
     batch_steps: tuple[ResolvedBatchStep, ...] = ()
+
+
+@dataclass(slots=True)
+class _ActionProgress:
+    """Accumulate confirmed steps separately from evidence that local input may have run."""
+
+    total_steps: int | None = None
+    completed_steps: int = 0
+    outcome: Literal["not_sent", "partial", "unknown", "completed"] = "not_sent"
+
+    @property
+    def action_may_have_run(self) -> bool:
+        return self.outcome != "not_sent"
+
+    def step_completed(self, *, mutating: bool) -> None:
+        self.completed_steps += 1
+        if mutating:
+            self.outcome = "partial"
+
+    def record_error(self, exc: Exception) -> None:
+        # A refusal before sending this step's input cannot erase earlier effects.
+        if isinstance(exc, UserInterruptedError) and exc.input_sent:
+            self.outcome = exc.action_outcome
+        elif isinstance(exc, AccessibilityActionOutcomeUnknownError):
+            self.outcome = "unknown"
+        elif isinstance(exc, AccessibilityScrollPartialError) or (
+            isinstance(exc, AccessibilityBlockingSheetError) and exc.input_sent
+        ):
+            self.outcome = "partial"
+
+    def fields(self, action: str, *, interrupted: bool = False) -> dict[str, object]:
+        result: dict[str, object] = {"action": action}
+        if self.outcome != "completed":
+            result["action_outcome"] = self.outcome
+        if not interrupted and self.outcome in {"completed", "partial"}:
+            result["action_completed"] = self.outcome == "completed"
+        if self.total_steps is not None:
+            result.update(completed_steps=self.completed_steps, total_steps=self.total_steps)
+        return result
 
 
 @dataclass(frozen=True, slots=True)
@@ -1169,17 +1208,17 @@ class DesktopBridge:
                 msg = "Desktop batch wait/drag and settle duration exceeds the remaining command lifetime."
                 raise DesktopProtocolError(msg)
             batch_steps = self._observations.resolve_batch(command, validated_steps, controller_key=controller_key)
-            pinned_window_id = self._observations.pinned_window_id(command.parameters.get("state_id"))
-            non_wait_steps = [step for step in batch_steps if step.action not in {"wait", "wait_for"}]
+            destination = self._observations.input_destination(command.parameters.get("state_id"))
+            input_steps = [step.destination for step in batch_steps if step.destination is not None]
             previous_fingerprint = (
-                self._observations.state_fingerprint(non_wait_steps[0].state_id) if len(non_wait_steps) == 1 else None
+                self._observations.state_fingerprint(input_steps[0].state_id) if len(input_steps) == 1 else None
             )
             return _PreparedCommand(
                 command=command,
                 mode=mode,
                 settle_ms=settle_ms,
                 settle_ms_supplied=settle_ms_supplied,
-                pinned_window_id=pinned_window_id,
+                input_destination=destination,
                 previous_fingerprint=previous_fingerprint,
                 batch_steps=batch_steps,
             )
@@ -1196,8 +1235,7 @@ class DesktopBridge:
                 mode=mode,
                 settle_ms=settle_ms,
                 settle_ms_supplied=settle_ms_supplied,
-                allow_window_fallback=self._observations.allows_window_fallback(state_id),
-                pinned_window_id=self._observations.pinned_window_id(state_id),
+                input_destination=self._observations.input_destination(state_id),
                 previous_fingerprint=self._observations.state_fingerprint(state_id),
                 app_state_options=options,
                 observed_root=observed_root,
@@ -1330,7 +1368,9 @@ class DesktopBridge:
         try:
             return await self._execute(prepared, controller_key)
         except UserInterruptedError as exc:
-            return self._interrupted_execution_response(command, exc)
+            progress = _ActionProgress()
+            progress.record_error(exc)
+            return self._action_interrupted_response(command, progress)
         except (AccessibilityActionOutcomeUnknownError, PlaywrightActionOutcomeUnknownError) as exc:
             if isinstance(exc, AccessibilityError):
                 self._invalidate_app_diff_bases_for_command(command)
@@ -1369,11 +1409,7 @@ class DesktopBridge:
         mode: DesktopObservationMode,
     ) -> DesktopResponse | None:
         if command.action in DESKTOP_CONTROL_ACTIONS and self._is_controller_interrupted(controller_key):
-            self._observations.invalidate_diff_bases(app_id)
-            return self._user_interrupted_response(
-                command,
-                extra={"action": command.action, "action_outcome": "unknown"},
-            )
+            return self._action_interrupted_response(command, _ActionProgress(outcome="unknown"), app_id=app_id)
         refused = self._observation_refused(
             command,
             execution.result,
@@ -1687,6 +1723,7 @@ class DesktopBridge:
     def _policy_error(self, command: DesktopCommand, controller_key: str) -> str | None:
         now_ms = round(self.clock() * 1000)
         controller_entry = self._controllers.get(controller_key)
+        error: str | None
         if command.issued_at_ms > now_ms + _MAX_FUTURE_SKEW_MS:
             error = "Desktop command was issued too far in the future."
         elif command.expires_at_ms <= now_ms:
@@ -1799,11 +1836,7 @@ class DesktopBridge:
         if isinstance(result, DesktopResponse):
             return result
         payload = result.payload
-        # An offline extension's empty placeholder says nothing about Chrome's tabs.
-        empty_inventory = payload.get("tabs") == [] and (
-            payload.get("running") is True or payload.get("provider") != "local_playwright_extension"
-        )
-        if reobserve and payload.get("status") == "ok" and (action == "snapshot" or empty_inventory):
+        if reobserve and payload.get("status") == "ok" and (action == "snapshot" or result.authoritative_empty_tabs):
             with self._interruption_boundary():
                 if not self._clear_interruption(controller_key, "browser"):
                     return self._user_interrupted_response(command)
@@ -2002,73 +2035,50 @@ class DesktopBridge:
         controller_key: str,
     ) -> _Execution | DesktopResponse:
         command = prepared.command
-        parameters = command.parameters
-        app_id = required_str_parameter(parameters, "app")
+        destination = prepared.input_destination
         if command.action == "batch":
-            if not prepared.batch_steps:
-                msg = "Desktop batch requires at least one validated step."
-                raise DesktopProtocolError(msg)
-            return await self._execute_batch(
-                provider,
-                command,
-                controller_key,
-                app_id=app_id,
-                batch_steps=prepared.batch_steps,
-                mode=prepared.mode,
-                initial_pinned_window_id=prepared.pinned_window_id,
-                previous_fingerprint=prepared.previous_fingerprint,
-            )
-        state_id = required_str_parameter(parameters, "state_id")
+            return await self._execute_batch(provider, prepared, controller_key)
+        required_str_parameter(command.parameters, "state_id")
+        assert destination is not None
+        app_id = destination.app_id
         if self._is_controller_interrupted(controller_key):
             return self._user_interrupted_response(command)
+        progress = _ActionProgress()
         result: dict[str, object]
+        execute_control = (
+            execute_semantic_control if command.action in DESKTOP_SEMANTIC_CONTROL_ACTIONS else execute_fallback_control
+        )
         with self._active_control_scope(controller_key):
             try:
-                if command.action in DESKTOP_SEMANTIC_CONTROL_ACTIONS:
-                    await execute_semantic_control(
-                        provider,
-                        command,
-                        app_id=app_id,
-                        state_id=state_id,
-                        is_interrupted=self._user_interrupted_event.is_set,
-                    )
-                else:
-                    await execute_fallback_control(
-                        provider,
-                        command,
-                        app_id=app_id,
-                        state_id=state_id,
-                        allow_window_fallback=prepared.allow_window_fallback,
-                        is_interrupted=self._user_interrupted_event.is_set,
-                    )
+                await execute_control(
+                    provider,
+                    command,
+                    destination=destination,
+                    is_interrupted=self._user_interrupted_event.is_set,
+                )
             except UserInterruptedError as exc:
-                return self._interrupted_execution_response(command, exc, app_id=app_id)
+                progress.record_error(exc)
+                return self._action_interrupted_response(command, progress, app_id=app_id)
             except BackgroundClickEffectUnverifiedError as exc:
                 self._observations.invalidate_diff_bases(app_id)
-                result = self._unknown_control_result(command, exc)
+                result = self._unknown_control_result(command, exc, progress=progress)
             except AccessibilityScrollPartialError as exc:
                 self._observations.invalidate_diff_bases(app_id)
-                result = {
-                    "action": command.action,
-                    "action_completed": False,
-                    "action_outcome": "partial",
-                    "warning": str(exc),
-                }
+                progress.record_error(exc)
+                result = {**progress.fields(command.action), "warning": str(exc)}
             else:
-                result = {"action": command.action, "action_completed": True}
+                progress.outcome = "completed"
+                result = progress.fields(command.action)
             finally:
                 self._observations.invalidate_fingerprints(app_id)
         if self._is_controller_interrupted(controller_key):
-            self._observations.invalidate_diff_bases(app_id)
-            return self._user_interrupted_response(
-                command,
-                extra={"action": command.action, "action_outcome": "unknown"},
-            )
+            progress.outcome = "unknown"
+            return self._action_interrupted_response(command, progress, app_id=app_id)
         return _Execution(
             self._with_chromium_browser_hint(result, app_id),
             follow_up_app=app_id,
-            pinned_window_id=prepared.pinned_window_id,
-            previous_fingerprint=prepared.previous_fingerprint if result.get("action_outcome") != "partial" else None,
+            pinned_window_id=destination.pinned_window_id,
+            previous_fingerprint=prepared.previous_fingerprint if progress.outcome != "partial" else None,
         )
 
     async def _execute_app_state_read(
@@ -2125,43 +2135,34 @@ class DesktopBridge:
                 self._observations.invalidate_diff_bases(app_id)
                 self._observations.invalidate_fingerprints(app_id)
         if self._is_controller_interrupted(controller_key):
-            return self._user_interrupted_response(
-                command,
-                extra={"action": command.action, "action_outcome": "unknown"},
-            )
+            progress = _ActionProgress(outcome="unknown")
+            return self._user_interrupted_response(command, extra=progress.fields(command.action, interrupted=True))
         return _Execution(
-            self._with_chromium_browser_hint({"action": command.action, "action_completed": True}, app_id),
+            self._with_chromium_browser_hint(_ActionProgress(outcome="completed").fields(command.action), app_id),
             follow_up_app=app_id,
         )
 
     async def _execute_batch(
         self,
         provider: DesktopProvider,
-        command: DesktopCommand,
+        prepared: _PreparedCommand,
         controller_key: str,
-        *,
-        app_id: str,
-        batch_steps: tuple[ResolvedBatchStep, ...],
-        mode: DesktopObservationMode = "both",
-        initial_pinned_window_id: int | None = None,
-        previous_fingerprint: str | None = None,
     ) -> _Execution | DesktopResponse:
-        total_steps = len(batch_steps)
-        completed_steps = 0
-        had_side_effect = False
+        command = prepared.command
+        batch_steps = prepared.batch_steps
+        if not batch_steps:
+            msg = "Desktop batch requires at least one validated step."
+            raise DesktopProtocolError(msg)
+        app_id = required_str_parameter(command.parameters, "app")
+        progress = _ActionProgress(total_steps=len(batch_steps))
         mutated_window_ids: set[int | None] = set()
         edited_targets: set[tuple[str | None, int | None]] = set()
-        follow_up_pinned_window_id = initial_pinned_window_id
+        initial_destination = prepared.input_destination
+        follow_up_pinned_window_id = None if initial_destination is None else initial_destination.pinned_window_id
         if self._is_controller_interrupted(controller_key):
-            return self._batch_interrupted_response(
-                command,
-                app_id=app_id,
-                completed_steps=0,
-                total_steps=total_steps,
-                action_outcome="not_sent",
-            )
+            return self._action_interrupted_response(command, progress, app_id=app_id)
         with self._active_control_scope(controller_key):
-            for index, step in enumerate(batch_steps):
+            for step in batch_steps:
                 pre_error = self._batch_step_precheck_error(
                     command,
                     controller_key,
@@ -2173,64 +2174,48 @@ class DesktopBridge:
                         command,
                         controller_key,
                         app_id=app_id,
-                        completed_steps=completed_steps,
-                        had_side_effect=had_side_effect,
-                        total_steps=total_steps,
-                        failed_index=index,
-                        failed_action=step.action,
+                        progress=progress,
+                        step_action=step.action,
                         error=pre_error,
                         pinned_window_id=follow_up_pinned_window_id,
                     )
                 # Both components were validated against the caller's observation before step 0.
-                target = (step.state_id, cast("int | None", step.parameters.get("element_index")))
+                destination = step.destination
+                target = (
+                    None if destination is None else destination.state_id,
+                    cast("int | None", step.parameters.get("element_index")),
+                )
                 step_failure = await self._run_batch_step(
                     provider,
                     command,
                     controller_key,
                     app_id=app_id,
                     step=step,
-                    index=index,
-                    completed_steps=completed_steps,
-                    had_side_effect=had_side_effect,
-                    total_steps=total_steps,
-                    prior_mutated=step.window_id in mutated_window_ids,
+                    progress=progress,
+                    prior_mutated=destination is not None and destination.window_id in mutated_window_ids,
                     allow_value_change=target in edited_targets,
                     pinned_window_id=follow_up_pinned_window_id,
-                    deadline_monotonic=self._poll_deadline_monotonic(command, mode=mode),
+                    deadline_monotonic=self._poll_deadline_monotonic(command, mode=prepared.mode),
                 )
                 if step_failure is not None:
                     return step_failure
-                completed_steps = index + 1
-                if step.action not in {"wait", "wait_for"}:
-                    had_side_effect = True
-                    mutated_window_ids.add(step.window_id)
-                    follow_up_pinned_window_id = step.pinned_window_id
+                progress.step_completed(mutating=destination is not None)
+                if destination is not None:
+                    mutated_window_ids.add(destination.window_id)
+                    follow_up_pinned_window_id = destination.pinned_window_id
                 if target[1] is not None and step.action in {"set_value", "type_text", "paste"}:
                     edited_targets.add(target)
                 if self._is_controller_interrupted(controller_key):
                     break
         # Include Esc arriving as the active scope disarms, without losing the batch's progress.
         if self._is_controller_interrupted(controller_key):
-            return self._batch_interrupted_response(
-                command,
-                app_id=app_id,
-                completed_steps=completed_steps,
-                total_steps=total_steps,
-                action_outcome="partial" if had_side_effect else "not_sent",
-            )
+            return self._action_interrupted_response(command, progress, app_id=app_id)
+        progress.outcome = "completed"
         return _Execution(
-            self._with_chromium_browser_hint(
-                {
-                    "action": command.action,
-                    "action_completed": True,
-                    "completed_steps": completed_steps,
-                    "total_steps": total_steps,
-                },
-                app_id,
-            ),
+            self._with_chromium_browser_hint(progress.fields(command.action), app_id),
             follow_up_app=app_id,
             pinned_window_id=follow_up_pinned_window_id,
-            previous_fingerprint=previous_fingerprint,
+            previous_fingerprint=prepared.previous_fingerprint,
         )
 
     async def _sleep_for_batch_step(self, seconds: float) -> None:
@@ -2259,10 +2244,7 @@ class DesktopBridge:
         *,
         app_id: str,
         step: ResolvedBatchStep,
-        index: int,
-        completed_steps: int,
-        had_side_effect: bool,
-        total_steps: int,
+        progress: _ActionProgress,
         prior_mutated: bool,
         allow_value_change: bool,
         pinned_window_id: int | None,
@@ -2272,59 +2254,44 @@ class DesktopBridge:
             await execute_batch_step(
                 provider,
                 command,
-                app_id=app_id,
                 step_action=step.action,
                 step_parameters=step.parameters,
-                state_id=step.state_id,
-                allow_window_fallback=step.allow_window_fallback,
+                destination=step.destination,
                 prior_mutated=prior_mutated,
                 allow_value_change=allow_value_change,
                 sleep=self._sleep_for_batch_step,
                 is_interrupted=self._user_interrupted_event.is_set,
                 monotonic_clock=self.monotonic_clock,
                 deadline_monotonic=deadline_monotonic,
-                pinned_window_id=pinned_window_id,
+                wait_window_id=pinned_window_id,
                 check_wait=lambda: self._wait_for_blocked_error(app_id, command, controller_key),
             )
-        except (UserInterruptedError, AccessibilityActionOutcomeUnknownError) as exc:
-            if isinstance(exc, UserInterruptedError) or (
-                isinstance(exc, BackgroundClickEffectUnverifiedError)
-                and self._is_controller_interrupted(controller_key)
+        except UserInterruptedError as exc:
+            progress.record_error(exc)
+            return self._action_interrupted_response(command, progress, app_id=app_id)
+        except AccessibilityActionOutcomeUnknownError as exc:
+            if isinstance(exc, BackgroundClickEffectUnverifiedError) and self._is_controller_interrupted(
+                controller_key,
             ):
-                outcome = "unknown"
-                if isinstance(exc, UserInterruptedError):
-                    outcome = "partial" if had_side_effect and not exc.input_sent else exc.action_outcome
-                return self._batch_interrupted_response(
-                    command,
-                    app_id=app_id,
-                    completed_steps=completed_steps,
-                    total_steps=total_steps,
-                    action_outcome=outcome,
-                )
+                progress.record_error(exc)
+                return self._action_interrupted_response(command, progress, app_id=app_id)
             self._observations.invalidate_diff_bases(app_id)
-            return self._unknown_control_response(
-                command,
-                reason=exc,
-                completed_steps=completed_steps,
-                total_steps=total_steps,
-                failed_step={"index": index, "action": step.action},
-            )
+            return self._unknown_control_response(command, reason=exc, progress=progress, step_action=step.action)
         except (DesktopGUIError, DesktopProtocolError) as exc:
+            progress.record_error(exc)
             if isinstance(exc, AccessibilityError):
                 self._observations.invalidate_diff_bases(app_id)
-            partial_scroll = isinstance(exc, AccessibilityScrollPartialError)
+            if isinstance(exc, AccessibilityScrollPartialError) and step.destination is not None:
+                pinned_window_id = step.destination.pinned_window_id
             return self._batch_safe_failure(
                 command,
                 controller_key,
                 app_id=app_id,
-                completed_steps=completed_steps,
-                had_side_effect=had_side_effect or partial_scroll,
-                total_steps=total_steps,
-                failed_index=index,
-                failed_action=step.action,
+                progress=progress,
+                step_action=step.action,
                 error=(exc.refusal if isinstance(exc, DesktopGUIError) else None) or str(exc),
-                pinned_window_id=step.pinned_window_id if partial_scroll else pinned_window_id,
-                blocking_sheet=exc if isinstance(exc, AccessibilityBlockingSheetError) else None,
+                pinned_window_id=pinned_window_id,
+                blocking_sheet=isinstance(exc, AccessibilityBlockingSheetError),
             )
         except Exception:
             self._observations.invalidate_diff_bases(app_id)
@@ -2332,36 +2299,28 @@ class DesktopBridge:
                 "desktop_command_execution_failed",
                 request_id=command.request_id,
                 action=command.action,
-                step_index=index,
+                step_index=progress.completed_steps,
                 step_action=step.action,
             )
-            return self._unknown_control_response(
-                command,
-                completed_steps=completed_steps,
-                total_steps=total_steps,
-                failed_step={"index": index, "action": step.action},
-            )
+            return self._unknown_control_response(command, progress=progress, step_action=step.action)
         finally:
             if step.action not in {"wait", "wait_for"}:
                 self._observations.invalidate_fingerprints(app_id)
         return None
 
-    def _interrupted_execution_response(
+    def _action_interrupted_response(
         self,
         command: DesktopCommand,
-        exc: UserInterruptedError,
+        progress: _ActionProgress,
         *,
         app_id: str | None = None,
     ) -> DesktopResponse:
-        if exc.input_sent:
+        if progress.action_may_have_run:
             if app_id is not None:
                 self._observations.invalidate_diff_bases(app_id)
             else:
                 self._invalidate_app_diff_bases_for_command(command)
-        return self._user_interrupted_response(
-            command,
-            extra={"action": command.action, "action_outcome": exc.action_outcome},
-        )
+        return self._user_interrupted_response(command, extra=progress.fields(command.action, interrupted=True))
 
     def _batch_step_precheck_error(
         self,
@@ -2388,70 +2347,35 @@ class DesktopBridge:
             return f"Desktop command expired before batch {step.action} could complete."
         return None
 
-    def _batch_interrupted_response(
-        self,
-        command: DesktopCommand,
-        *,
-        app_id: str,
-        completed_steps: int,
-        total_steps: int,
-        action_outcome: str,
-    ) -> DesktopResponse:
-        if action_outcome != "not_sent":
-            self._observations.invalidate_diff_bases(app_id)
-        return self._user_interrupted_response(
-            command,
-            extra={
-                "action": command.action,
-                "action_outcome": action_outcome,
-                "completed_steps": completed_steps,
-                "total_steps": total_steps,
-            },
-        )
-
     def _batch_safe_failure(
         self,
         command: DesktopCommand,
         controller_key: str,
         *,
         app_id: str,
-        completed_steps: int,
-        had_side_effect: bool,
-        total_steps: int,
-        failed_index: int,
-        failed_action: str,
+        progress: _ActionProgress,
+        step_action: str,
         error: AppAccessRefusal | str,
         pinned_window_id: int | None = None,
-        blocking_sheet: AccessibilityBlockingSheetError | None = None,
+        blocking_sheet: bool = False,
     ) -> _Execution | DesktopResponse:
         if error == USER_INTERRUPTED_ERROR:
-            return self._batch_interrupted_response(
-                command,
-                app_id=app_id,
-                completed_steps=completed_steps,
-                total_steps=total_steps,
-                action_outcome="partial" if had_side_effect else "not_sent",
-            )
+            return self._action_interrupted_response(command, progress, app_id=app_id)
         error_text = self._with_shell_hint(str(error))
-        result: dict[str, object] = {"refusal_reason": "blocking_sheet"} if blocking_sheet is not None else {}
-        if not had_side_effect and not (blocking_sheet is not None and blocking_sheet.input_sent):
-            if blocking_sheet is not None:
-                result["action_outcome"] = "not_sent"
+        result: dict[str, object] = {"refusal_reason": "blocking_sheet"} if blocking_sheet else {}
+        if not progress.action_may_have_run:
+            if blocking_sheet:
+                result["action_outcome"] = progress.outcome
             return self._error_response(command, error_text, result=result)
         self._observations.invalidate_diff_bases(app_id)
         if len(error_text) > _MAX_ERROR_CHARS:
             error_text = f"{error_text[: _MAX_ERROR_CHARS - 3]}..."
-        result.update(
-            action=command.action,
-            action_completed=False,
-            action_outcome="partial",
-            completed_steps=completed_steps,
-            total_steps=total_steps,
-            failed_step={"index": failed_index, "action": failed_action, "error": error_text},
-        )
+        failed_index = progress.completed_steps
+        result.update(progress.fields(command.action))
+        result["failed_step"] = {"index": failed_index, "action": step_action, "error": error_text}
         warning = (
-            f"Desktop batch completed {completed_steps} of {total_steps} steps before step {failed_index} "
-            f"({failed_action}) failed: {error_text} Do not repeat the completed steps automatically; "
+            f"Desktop batch completed {progress.completed_steps} of {progress.total_steps} steps before step {failed_index} "
+            f"({step_action}) failed: {error_text} Do not repeat the completed steps automatically; "
         )
         if isinstance(error, AppAccessRefusal) or self._app_access_refusal(app_id, controller_key):
             warning += "no follow-up observation was taken. Request get_app_state once access is safe before deciding the next step."
@@ -3149,10 +3073,12 @@ class DesktopBridge:
         exc: AccessibilityBlockingSheetError,
     ) -> DesktopResponse:
         result: dict[str, object] = {"refusal_reason": "blocking_sheet"}
-        if not exc.input_sent:
-            result["action_outcome"] = "not_sent"
+        progress = _ActionProgress()
+        progress.record_error(exc)
+        if not progress.action_may_have_run:
+            result["action_outcome"] = progress.outcome
             return self._error_response(command, str(exc), result=result)
-        result.update(action=command.action, action_completed=False, action_outcome="partial", warning=str(exc))
+        result.update(progress.fields(command.action), warning=str(exc))
         return success_response(command, result=result)
 
     def _unknown_control_response(
@@ -3160,13 +3086,13 @@ class DesktopBridge:
         command: DesktopCommand,
         *,
         reason: str | AccessibilityActionOutcomeUnknownError | None = None,
-        completed_steps: int | None = None,
-        total_steps: int | None = None,
-        failed_step: dict[str, object] | None = None,
+        progress: _ActionProgress | None = None,
+        step_action: str | None = None,
     ) -> DesktopResponse:
-        result = self._unknown_control_result(command, reason)
-        step_details = {"completed_steps": completed_steps, "total_steps": total_steps, "failed_step": failed_step}
-        result.update({key: value for key, value in step_details.items() if value is not None})
+        progress = progress if progress is not None else _ActionProgress()
+        result = self._unknown_control_result(command, reason, progress=progress)
+        if step_action is not None:
+            result["failed_step"] = {"index": progress.completed_steps, "action": step_action}
         if fits_inline(command, result):
             return success_response(command, result=result)
         return self._bounded_fallback_response(command, result)
@@ -3175,6 +3101,8 @@ class DesktopBridge:
     def _unknown_control_result(
         command: DesktopCommand,
         reason: str | AccessibilityActionOutcomeUnknownError | None,
+        *,
+        progress: _ActionProgress,
     ) -> dict[str, object]:
         unverified_click = isinstance(reason, BackgroundClickEffectUnverifiedError)
         if unverified_click:
@@ -3202,7 +3130,8 @@ class DesktopBridge:
             agent_name=command.agent_name,
             error=None if reason is None else str(reason),
         )
-        return {"action": command.action, "action_outcome": "unknown", "warning": warning}
+        progress.outcome = "unknown"
+        return {**progress.fields(command.action), "warning": warning}
 
     def _interrupted_response(self, command: DesktopCommand) -> DesktopResponse:
         if command.action in DESKTOP_CONTROL_ACTIONS | _EFFECTFUL_SHELL_ACTIONS:

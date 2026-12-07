@@ -223,6 +223,23 @@ class AccessibilityMenuShortcutDisabledError(AccessibilityError):
 
 
 @dataclass(frozen=True, slots=True)
+class InputDestination:
+    """An observed window (or primary screen) and the revalidation required before input."""
+
+    app_id: str
+    state_id: str
+    window_id: int | None = None
+    # Unlike window_id (the observed window), this is set only for explicitly pinned observations.
+    pinned_window_id: int | None = None
+    validation: Literal["fresh_state", "same_window"] = "fresh_state"
+
+    @property
+    def is_screen(self) -> bool:
+        """Distinguish screen input from window input, even when the window ID is unavailable."""
+        return self.app_id == PRIMARY_SCREEN_APP_ID
+
+
+@dataclass(frozen=True, slots=True)
 class DesktopRect:
     """One rectangle in logical desktop coordinates."""
 
@@ -664,23 +681,11 @@ class AccessibilityBackend(Protocol):
         """Revalidate state and bind capture to its exact local process."""
         ...
 
-    def prepare_fallback(
-        self,
-        app_id: str,
-        state_id: str,
-        *,
-        allow_window_fallback: bool = False,
-    ) -> AccessibilityCapture:
-        """Validate a fresh state, focus its app, and bind coordinate fallback to its process."""
+    def prepare_fallback(self, destination: InputDestination) -> AccessibilityCapture:
+        """Revalidate the destination and bind coordinate fallback to its observed process or screen."""
         ...
 
-    def prepare_keyboard(
-        self,
-        app_id: str,
-        state_id: str,
-        *,
-        allow_window_fallback: bool = False,
-    ) -> KeyboardTarget:
+    def prepare_keyboard(self, destination: InputDestination) -> KeyboardTarget:
         """Validate a fresh state and return a background keyboard target and pre-input guard."""
         ...
 
@@ -1299,16 +1304,17 @@ class _MacAccessibilityBackend:
             raise AccessibilityError(msg)
         return stored
 
-    def prepare_fallback(
-        self,
-        app_id: str,
-        state_id: str,
-        *,
-        allow_window_fallback: bool = False,
-    ) -> AccessibilityCapture:
+    def _revalidate_input(self, destination: InputDestination) -> _StoredMacState:
+        revalidate = (
+            self._current_window_state
+            if destination.validation == "same_window" and not destination.is_screen
+            else self._fresh_state
+        )
+        return revalidate(destination.app_id, destination.state_id)
+
+    def prepare_fallback(self, destination: InputDestination) -> AccessibilityCapture:
         """Revalidate exact state without activating and return the process/window target."""
-        revalidate = self._current_window_state if allow_window_fallback else self._fresh_state
-        stored = revalidate(app_id, state_id)
+        stored = self._revalidate_input(destination)
         if stored.application is None:
             require_safe_app_access(PRIMARY_SCREEN_APP_ID)
         process_id = None if stored.application is None else int(stored.application.processIdentifier())
@@ -1320,16 +1326,9 @@ class _MacAccessibilityBackend:
             input_window_id=self._discover_child_window_id(stored),
         )
 
-    def prepare_keyboard(
-        self,
-        app_id: str,
-        state_id: str,
-        *,
-        allow_window_fallback: bool = False,
-    ) -> KeyboardTarget:
+    def prepare_keyboard(self, destination: InputDestination) -> KeyboardTarget:
         """Revalidate a target without activating and return a guard to run before each keyboard input."""
-        revalidate = self._current_window_state if allow_window_fallback else self._fresh_state
-        stored = revalidate(app_id, state_id)
+        stored = self._revalidate_input(destination)
         progress = _KeyboardInputProgress()
         application = stored.application
         if application is None:
@@ -1352,7 +1351,7 @@ class _MacAccessibilityBackend:
         def check_window() -> None:
             try:
                 resolved = self._resolve_window(
-                    app_id,
+                    destination.app_id,
                     expected_pid=expected_pid,
                     expected_window=expected_window,
                     expected_window_id=expected_window_id,
@@ -1584,11 +1583,11 @@ class _MacAccessibilityBackend:
             return bounds
 
         viewport = scroll_rects[0]
-        for rect in scroll_rects[1:]:
-            if (viewport := _intersect_rects(viewport, rect)) is None:
+        for rect in (*scroll_rects[1:], container):
+            overlap = _intersect_rects(viewport, rect)
+            if overlap is None:
                 return None
-        if (viewport := _intersect_rects(viewport, container)) is None:
-            return None
+            viewport = overlap
         if bounds is not None and (clipped := _intersect_rects(bounds, viewport)) is not None:
             return clipped
         # An offscreen document can use its viewport, but a hidden scroll area cannot use its parent's.
@@ -2415,8 +2414,8 @@ class _MacAccessibilityBackend:
     def _fresh_state(self, app_id: str, state_id: str) -> _StoredMacState:
         stored = self._stored_state(app_id, state_id)
         if app_id == PRIMARY_SCREEN_APP_ID:
-            current = _primary_screen_state(self._screen_size(), state_id=state_id)
-            if state_fingerprint(current) != stored.fingerprint:
+            screen_state = _primary_screen_state(self._screen_size(), state_id=state_id)
+            if state_fingerprint(screen_state) != stored.fingerprint:
                 self._states.pop(state_id, None)
                 msg = "Accessibility state changed; request get_app_state again before acting."
                 raise AccessibilityError(msg)
@@ -3563,26 +3562,13 @@ class _ScreenshotOnlyAccessibilityBackend:
         self._state = replace(_primary_screen_state(self._screen_size(), state_id=uuid4().hex), filtered=is_filtered)
         return self._state
 
-    def prepare_fallback(
-        self,
-        app_id: str,
-        state_id: str,
-        *,
-        allow_window_fallback: bool = False,
-    ) -> AccessibilityCapture:
+    def prepare_fallback(self, destination: InputDestination) -> AccessibilityCapture:
         """Validate that coordinate fallback still targets the latest screen geometry."""
-        del allow_window_fallback
-        return self.prepare_capture(app_id, state_id)
+        return self.prepare_capture(destination.app_id, destination.state_id)
 
-    def prepare_keyboard(
-        self,
-        app_id: str,
-        state_id: str,
-        *,
-        allow_window_fallback: bool = False,
-    ) -> KeyboardTarget:
+    def prepare_keyboard(self, destination: InputDestination) -> KeyboardTarget:
         """Validate that keyboard fallback still targets the latest screen geometry."""
-        self.prepare_fallback(app_id, state_id, allow_window_fallback=allow_window_fallback)
+        self.prepare_fallback(destination)
         progress = _KeyboardInputProgress()
         return KeyboardTarget(
             lambda: require_safe_app_access(PRIMARY_SCREEN_APP_ID, input_posted=progress.started),
@@ -3610,7 +3596,7 @@ class _ScreenshotOnlyAccessibilityBackend:
         element_index: int,
     ) -> ElementActionTarget:
         """Reject semantic element use when only pixels are available."""
-        self.prepare_fallback(app_id, state_id)
+        self.prepare_capture(app_id, state_id)
         msg = f"Accessibility elements are unavailable; element index {element_index} cannot be used."
         raise AccessibilityError(msg)
 
@@ -4297,6 +4283,7 @@ __all__ = [
     "DesktopRect",
     "DesktopWindowInfo",
     "ElementActionTarget",
+    "InputDestination",
     "KeyboardTarget",
     "app_access_refusal",
     "app_targetable",

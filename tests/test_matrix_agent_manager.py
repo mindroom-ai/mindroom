@@ -17,7 +17,10 @@ import httpx
 import nio
 import pytest
 import yaml
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 from nio.durable import DurableSyncConfig
+from structlog.testing import capture_logs
 
 from mindroom import constants as constants_mod
 from mindroom.config.matrix import MindRoomUserConfig
@@ -38,6 +41,7 @@ from mindroom.matrix.users import (
     login_agent_http_client,
 )
 from mindroom.matrix_identifiers import agent_username_localpart
+from mindroom.orchestration.runtime import is_permanent_startup_error
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from tests.conftest import TEST_ACCESS_TOKEN, TEST_PASSWORD
 from tests.matrix_state_helpers import save_matrix_state
@@ -416,6 +420,113 @@ class TestMatrixRegistration:
             mock_client.set_displayname.assert_called_once_with("Test User")
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("direct", [False, True], ids=["dispatch", "direct"])
+    @pytest.mark.parametrize(
+        ("file_homeserver", "registration_url"),
+        [
+            ("https://a.example", "https://b.example"),
+            (None, "https://b.example"),
+            (" ", "https://b.example"),
+            ("https://matrix.example.com", "HTTPS://MATRIX.EXAMPLE.COM:443"),
+            ("https://a.example/matrix-a", "https://a.example/matrix-b"),
+        ],
+        ids=["configured-server", "default-server", "blank-server", "placeholder", "different-path"],
+    )
+    async def test_registration_rejects_a_file_token_for_another_homeserver(
+        self,
+        direct: bool,
+        file_homeserver: str | None,
+        registration_url: str,
+        tmp_path: Path,
+    ) -> None:
+        """Neither dispatch nor direct token registration can send an env-file token to the wrong server."""
+        file_token = "fixture-file-token"  # noqa: S105
+        file_settings = f"MATRIX_HOMESERVER='{file_homeserver}'\n" if file_homeserver is not None else ""
+        (tmp_path / ".env").write_text(f"{file_settings}MATRIX_REGISTRATION_TOKEN={file_token}\n", encoding="utf-8")
+        runtime_paths = constants_mod.resolve_runtime_paths(
+            config_path=tmp_path / "config.yaml",
+            process_env={} if direct else {"MATRIX_HOMESERVER": registration_url},
+        )
+
+        with (
+            patch("mindroom.matrix.users.httpx.AsyncClient") as http_client,
+            patch.object(matrix_users, "matrix_client") as nio_client,
+        ):
+            if direct:
+                registration = matrix_users._register_user_with_token(
+                    homeserver=registration_url,
+                    user_id="@test_user:b.example",
+                    username="test_user",
+                    password=TEST_PASSWORD,
+                    display_name="Test User",
+                    registration_token=file_token,
+                    runtime_paths=runtime_paths,
+                )
+            else:
+                homeserver = constants_mod.runtime_matrix_homeserver(runtime_paths)
+                registration = _register_user(homeserver, "test_user", TEST_PASSWORD, "Test User", runtime_paths)
+            with pytest.raises(PermanentMatrixStartupError, match="different homeserver") as exc:
+                await registration
+
+        http_client.assert_not_called()
+        nio_client.assert_not_called()
+        message = str(exc.value)
+        assert file_token not in message
+        assert ".env MATRIX_REGISTRATION_TOKEN" in message
+        assert "Export MATRIX_REGISTRATION_TOKEN" in message
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("file_homeserver", "registration_url", "export_token"),
+        [
+            ("https://a.example/", " HTTPS://A.EXAMPLE:443 ", False),
+            ("http://a.example/matrix/", "http://a.example:80/matrix", False),
+            ("https://a.example", "https://b.example", True),
+        ],
+        ids=["equivalent-https", "equivalent-http", "process-token"],
+    )
+    async def test_registration_allows_the_bound_homeserver_or_an_exported_token(
+        self,
+        file_homeserver: str,
+        registration_url: str,
+        export_token: bool,
+        tmp_path: Path,
+    ) -> None:
+        """Equivalent URLs match a file token, and the process can explicitly supply its own token and server."""
+        file_token = "fixture-file-token"  # noqa: S105
+        process_token = "fixture-process-token"  # noqa: S105
+        (tmp_path / ".env").write_text(
+            f"MATRIX_HOMESERVER={file_homeserver}\nMATRIX_REGISTRATION_TOKEN={file_token}\n",
+            encoding="utf-8",
+        )
+        process_env = {"MATRIX_HOMESERVER": registration_url}
+        if export_token:
+            process_env["MATRIX_REGISTRATION_TOKEN"] = process_token
+        runtime_paths = constants_mod.resolve_runtime_paths(
+            config_path=tmp_path / "config.yaml",
+            process_env=process_env,
+        )
+        user_id = "@test_user:matrix.example"
+        captured_requests: list[tuple[str, dict[str, object]]] = []
+
+        with (
+            patch(
+                "mindroom.matrix.users.httpx.AsyncClient",
+                _recording_httpx_async_client(captured_requests, httpx.Response(200, json={"user_id": user_id})),
+            ),
+            patch.object(matrix_users, "_login_existing_user_or_raise_collision", return_value=user_id),
+        ):
+            homeserver = constants_mod.runtime_matrix_homeserver(runtime_paths)
+            assert await _register_user(homeserver, "test_user", TEST_PASSWORD, "Test User", runtime_paths) == user_id
+
+        [(url, payload)] = captured_requests
+        assert url == f"{registration_url.strip().rstrip('/')}/_matrix/client/v3/register"
+        assert payload["auth"] == {
+            "type": "m.login.registration_token",
+            "token": process_token if export_token else file_token,
+        }
+
+    @pytest.mark.asyncio
     async def test_register_user_falls_back_to_matrix_nio_token_flow_on_uiaa_challenge(
         self,
         tmp_path: Path,
@@ -483,6 +594,137 @@ class TestMatrixRegistration:
             )
             mock_client.login.assert_not_called()
             mock_client.set_displayname.assert_called_once_with("Test User")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("status", "body"),
+        [(307, "<html>Temporary Redirect</html>"), (308, "")],
+        ids=["html-307", "empty-308"],
+    )
+    async def test_file_registration_token_cannot_follow_a_cross_origin_uiaa_redirect(
+        self,
+        tmp_path: Path,
+        status: int,
+        body: str,
+    ) -> None:
+        """A cross-origin UIAA redirect stops registration permanently without replaying or exposing the token."""
+        register_path = "/_matrix/client/v3/register"
+        stage = "m.login.registration_token"
+        challenge = {"session": "uiaa-session", "flows": [{"stages": [stage]}], "params": {}}
+        query_marker = "private-query-value"
+        stages: list[str | None] = []
+        foreign_posts: list[str] = []
+
+        async def foreign(request: web.Request) -> web.Response:
+            foreign_posts.append(request.path)
+            return web.Response(status=400)
+
+        foreign_app = web.Application()
+        foreign_app.router.add_post(register_path, foreign)
+        async with TestServer(foreign_app) as other:
+
+            async def register(request: web.Request) -> web.Response:
+                auth = (await request.json())["auth"]
+                stages.append(auth.get("type"))
+                if auth.get("type") != stage:
+                    return web.json_response(challenge, status=401)
+                assert auth["token"] == TEST_ACCESS_TOKEN
+                location = other.make_url(register_path).with_query(marker=query_marker)
+                return web.Response(
+                    status=status,
+                    headers={"Location": str(location)},
+                    text=body,
+                    content_type="text/html",
+                )
+
+            app = web.Application()
+            app.router.add_post(register_path, register)
+            async with TestServer(app) as server:
+                homeserver = str(server.make_url(""))
+                (tmp_path / ".env").write_text(
+                    f"MATRIX_HOMESERVER={homeserver}\nMATRIX_REGISTRATION_TOKEN={TEST_ACCESS_TOKEN}\n",
+                    encoding="utf-8",
+                )
+                runtime_paths = constants_mod.resolve_runtime_paths(
+                    config_path=tmp_path / "config.yaml",
+                    process_env={},
+                )
+                with (
+                    patch(
+                        "mindroom.matrix.users.httpx.AsyncClient",
+                        _recording_httpx_async_client([], httpx.Response(401, json=challenge)),
+                    ),
+                    pytest.raises(
+                        PermanentMatrixStartupError,
+                        match=r"redirected outside its origin.*MATRIX_HOMESERVER.*canonical homeserver URL",
+                    ) as raised,
+                ):
+                    await _register_user(homeserver, "test_user", TEST_PASSWORD, "Test User", runtime_paths)
+
+        assert is_permanent_startup_error(raised.value)
+        assert TEST_ACCESS_TOKEN not in str(raised.value)
+        assert query_marker not in str(raised.value)
+        assert stages == [None, stage]
+        assert foreign_posts == []
+
+    @pytest.mark.asyncio
+    async def test_uiaa_registration_survives_a_refused_display_name_redirect(self, tmp_path: Path) -> None:
+        """A refused profile write must not discard the ID of an already registered account."""
+        stage = "m.login.registration_token"
+        session = "uiaa-session"
+        challenge = {"session": session, "flows": [{"stages": [stage]}], "params": {}}
+        registration_token = "fixture-registration-token"  # noqa: S105
+        user_id = "@test_user:example.org"
+        foreign_posts: list[str] = []
+
+        async def foreign(request: web.Request) -> web.Response:
+            foreign_posts.append(request.method)
+            return web.Response()
+
+        async def register(request: web.Request) -> web.Response:
+            auth = (await request.json())["auth"]
+            if "session" not in auth:
+                return web.json_response(challenge, status=401)
+            assert auth["session"] == session
+            if auth.get("type") == stage:
+                assert auth["token"] == registration_token
+                return web.json_response({**challenge, "completed": [stage]}, status=401)
+            assert auth["type"] == "m.login.dummy"
+            return web.json_response({"user_id": user_id, "device_id": "DEVICE", "access_token": TEST_ACCESS_TOKEN})
+
+        foreign_app = web.Application()
+        foreign_app.router.add_route("*", "/", foreign)
+        async with TestServer(foreign_app) as other:
+
+            async def display_name(request: web.Request) -> web.Response:
+                assert request.match_info["user_id"] == user_id
+                assert request.headers["Authorization"] == f"Bearer {TEST_ACCESS_TOKEN}"
+                return web.Response(status=307, headers={"Location": str(other.make_url("/"))})
+
+            app = web.Application()
+            app.router.add_post("/_matrix/client/v3/register", register)
+            app.router.add_put("/_matrix/client/v3/profile/{user_id}/displayname", display_name)
+            async with TestServer(app) as server:
+                homeserver = str(server.make_url(""))
+                runtime_paths = constants_mod.resolve_runtime_paths(
+                    config_path=tmp_path / "config.yaml",
+                    process_env={"MATRIX_HOMESERVER": homeserver, "MATRIX_REGISTRATION_TOKEN": registration_token},
+                )
+                with capture_logs() as logs:
+                    registered_id = await _register_user(
+                        homeserver,
+                        "test_user",
+                        TEST_PASSWORD,
+                        "Test User",
+                        runtime_paths,
+                    )
+
+        assert registered_id == user_id
+        assert foreign_posts == []
+        [warning] = [entry for entry in logs if entry["event"] == "matrix_user_display_name_sync_failed"]
+        assert warning["log_level"] == "warning"
+        assert warning["user_id"] == user_id
+        assert "redirected outside its origin" in warning["error"]
 
     @pytest.mark.asyncio
     async def test_register_user_rejects_invalid_direct_token_user_id(

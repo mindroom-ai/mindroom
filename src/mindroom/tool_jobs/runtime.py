@@ -585,6 +585,8 @@ class _JobWait:
 @dataclass
 class _Entry:
     job: BackgroundJob
+    # Only an allowed revocation check stamps an entry; pending and denied checks always retry.
+    revocation_epoch: object | None = None
     control: JobControl = field(init=False)
     task: asyncio.Task[None] | None = None
     changed: asyncio.Event = field(default_factory=asyncio.Event)
@@ -836,6 +838,8 @@ class ToolJobRuntime:
         # Jobs are keyed by their recipient, room, thread, and requester.
         self._by_conversation: dict[tuple[str, str | None, str | None, str | None], dict[str, _Entry]] = {}
         self._live: dict[str, _Entry] = {}
+        self._revocation_snapshot: tuple[object, ...] = ()
+        self._revocation_epoch = object()
         self._claimed: set[str] = set()
         self._follow_up_candidates: dict[ConversationKey, dict[str, _Entry]] = {}
         self._follow_up_revisions: dict[ConversationKey, int] = {}
@@ -1166,6 +1170,8 @@ class ToolJobRuntime:
                 job.adapter.update(snapshot.adapter)
             elif patch:
                 job.adapter.update(patch)
+            if adapter is not None or adapter_patch:
+                entry.revocation_epoch = None
             self._apply_published(entry, job)
             self.changed.set()
 
@@ -1992,15 +1998,34 @@ class ToolJobRuntime:
                 await self._request_cancel(entry)
             return await self._snapshot(entry)
 
-    async def cancel_revoked(self) -> None:
+    async def cancel_revoked(
+        self,
+        *,
+        grant_snapshot: Callable[[], tuple[object, ...]] | None = None,
+        cache_allowed: Callable[[BackgroundJob], bool] = lambda _job: True,
+    ) -> None:
         """Withdraw execution whose grant is proven revoked, retaining owned cleanup; a failed job retries next pass."""
         async with self._lock:
             self._ensure_open(accepting=True)
-            revoked = [
-                entry
-                for entry in self._live.values()
-                if entry.job.status not in TERMINAL_STATUSES and self._grant(entry.job) == "denied"
-            ]
+            if not self._live:
+                return
+            # Read the live authority after acquiring the lock, not before waiting for a concurrent job save.
+            snapshot = grant_snapshot() if grant_snapshot is not None else ()
+            if len(snapshot) != len(self._revocation_snapshot) or any(
+                a is not b for a, b in zip(snapshot, self._revocation_snapshot, strict=True)
+            ):
+                self._revocation_snapshot = snapshot
+                self._revocation_epoch = object()
+            epoch = self._revocation_epoch if snapshot else None
+            revoked = []
+            for entry in self._live.values():
+                if entry.job.status in TERMINAL_STATUSES or (epoch is not None and entry.revocation_epoch is epoch):
+                    continue
+                grant = self._grant(entry.job)
+                if grant == "denied":
+                    revoked.append(entry)
+                elif grant == "allowed" and epoch is not None and cache_allowed(entry.job):
+                    entry.revocation_epoch = epoch
             for entry in revoked:
                 # One failed job must not block the rest; it retries on the next pass.
                 try:

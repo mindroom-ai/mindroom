@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections import deque
 from dataclasses import dataclass
 from functools import cache
 from itertools import pairwise
@@ -83,6 +82,7 @@ from mindroom.config.resolution import (
     authored_tool_entries,
     automation_block_reason,
     configured_entity,
+    expand_tool_names,
     memory_backend,
     resolve_agent,
     resolve_scope,
@@ -1488,18 +1488,7 @@ class Config(BaseModel):
     @classmethod
     def expand_tool_names(cls, tool_names: list[str]) -> list[str]:
         """Expand tool presets and implied tools, deduping while preserving order."""
-        expanded: list[str] = []
-        seen: set[str] = set()
-        queue = deque(tool_names)
-        while queue:
-            tool_name = queue.popleft()
-            if tool_name in seen:
-                continue
-            seen.add(tool_name)
-            expanded.append(tool_name)
-            next_tools = [*TOOL_PRESETS.get(tool_name, ()), *cls.IMPLIED_TOOLS.get(tool_name, ())]
-            queue.extend(implied_tool for implied_tool in next_tools if implied_tool not in seen)
-        return expanded
+        return list(expand_tool_names(tool_names, cls.IMPLIED_TOOLS))
 
     @model_validator(mode="after")
     def validate_agent_automations(self) -> Config:
