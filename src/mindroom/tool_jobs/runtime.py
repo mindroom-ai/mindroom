@@ -1971,13 +1971,16 @@ class ToolJobRuntime:
                 await run_coroutine_until_complete(publish_batch())
             return tuple(errors)
 
-    async def request_cancel(self, job_id: str) -> None:
-        """Ask a live job to stop without waiting for it to settle, for a cancel its caller already authorized."""
+    async def request_cancel(self, job_id: str, *, adapter_patch: Mapping[str, Any] | None = None) -> None:
+        """Ask a live job to stop without waiting for it to settle, for a cancel its caller already authorized.
+
+        Save the adapter patch only with a new cancellation request, never over one already made.
+        """
         async with self._lock:
             self._ensure_open()
             entry = self._entries.get(job_id)
             if entry is not None and entry.job.status not in TERMINAL_STATUSES:
-                await self._request_cancel(entry)
+                await self._request_cancel(entry, adapter_patch=adapter_patch)
 
     async def cancel(self, job_id: str, *, owner: ToolExecutionIdentity, depth: int) -> BackgroundJob:
         """Ask a job its caller may see to stop, and return it as requested; the runtime drains it to its outcome."""
@@ -2021,12 +2024,17 @@ class ToolJobRuntime:
                 if entry.job.status == "awaiting_approval" and not self._closed and self._shutdown_task is None:
                     await self._request_cancel(entry)
 
-    async def _request_cancel(self, entry: _Entry) -> asyncio.Task[BackgroundJob]:
+    async def _request_cancel(
+        self,
+        entry: _Entry,
+        *,
+        adapter_patch: Mapping[str, Any] | None = None,
+    ) -> asyncio.Task[BackgroundJob]:
         """Durably request cancellation and return its one drain; the caller holds the runtime lock."""
 
         async def request() -> asyncio.Task[BackgroundJob]:
             if entry.job.status in _RUNNING_STATUSES:
-                await self._publish(entry, _updated(entry.job, status="cancel_requested"))
+                await self._publish(entry, _updated(entry.job, status="cancel_requested"), adapter_patch=adapter_patch)
                 entry.control.cancel()
                 if entry.task is not None:
                     entry.task.cancel()

@@ -41,7 +41,7 @@ from tests.tool_job_helpers import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Sequence
+    from collections.abc import Awaitable, Callable, Mapping, Sequence
     from pathlib import Path
 
     from mindroom.event_journal.tool_jobs import ToolJobSnapshotUpdate
@@ -222,11 +222,13 @@ async def test_returned_result_survives_cancel_admission_lock(tmp_path: Path, mo
         entry: runtime_module._Entry,
         job: runtime_module.BackgroundJob,
         payload: runtime_module.EncodedResultPayload | None = None,
+        *,
+        adapter_patch: Mapping[str, object] | None = None,
     ) -> None:
         if job.status == "cancel_requested":
             saving.set()
             await release.wait()
-        await publish(entry, job, payload)
+        await publish(entry, job, payload, adapter_patch=adapter_patch)
 
     stopping = None
     try:
