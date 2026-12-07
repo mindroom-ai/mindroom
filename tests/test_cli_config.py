@@ -4776,7 +4776,7 @@ class TestDoctor:
         assert result.exit_code == 0
         assert "✓" in result.output
         assert "✗" not in result.output
-        assert "7 passed" in result.output
+        assert "8 passed" in result.output
         assert "0 failed" in result.output
         assert "1 warning" in result.output  # memory LLM not configured
         assert "Providers:" in result.output
@@ -4823,8 +4823,7 @@ class TestDoctor:
         assert "Encryption store missing for agent_general" in result.output
         assert "does not start until" in result.output
         assert "agent_user" not in result.output
-        assert "1 warning" not in result.output  # memory warning plus this one
-        assert "2 warnings" in result.output
+        assert "3 warnings" in result.output  # memory, unstamped existing storage, and encryption store
 
     def test_doctor_reports_disabled_memory_backend(
         self,
@@ -4890,7 +4889,8 @@ class TestDoctor:
 
         result = _invoke_with_runtime(["doctor"], cfg, storage_path=storage)
         assert result.exit_code == 0
-        assert len(status_messages) == 8
+        assert len(status_messages) == 9
+        assert "Checking storage format" in status_messages[0]
         assert any("Matrix homeserver" in msg for msg in status_messages)
         assert any("pairing" in msg for msg in status_messages)
         assert any("memory config" in msg for msg in status_messages)
@@ -5102,17 +5102,23 @@ class TestDoctor:
         cfg.write_text(_VALID_CONFIG)
         (narrow_markup_dir / "a-file").write_text("")
         unwritable_storage = narrow_markup_dir / "a-file" / "storage"
-        with patch("mindroom.cli.doctor.get_runtime_credentials_manager", side_effect=OSError(f"Cannot open {text}")):
+        with patch(
+            "mindroom.cli.doctor.get_runtime_credentials_manager",
+            side_effect=OSError(f"Cannot open {text}"),
+        ) as credentials:
             unwritable = _invoke_with_runtime(["doctor"], cfg, storage_path=unwritable_storage).output.splitlines()
+            credentials.assert_not_called()
+            credential_error = _invoke_with_runtime(["doctor"], cfg, storage_path=storage).output.splitlines()
 
         assert f"Config directory: {narrow_markup_dir}" in missing
         assert f"✗ Config file not found: {cfg}" in missing
         assert f"✓ Storage writable: {storage}/" in missing
         assert f"✗ Config path is not a file: {cfg}" in directory
         assert f"✓ Config file: {cfg}" in unwritable
-        assert f"! Could not open the credential store (Cannot open {text})" in unwritable
-        assert any(line.startswith(f"✗ Storage not writable: {unwritable_storage} (") for line in unwritable), (
-            unwritable
+        assert f"! Could not open the credential store (Cannot open {text})" in credential_error
+        assert any(line.startswith("✗ MindRoom cannot start with this storage:") for line in unwritable)
+        assert any(
+            line.startswith(f"storage at {unwritable_storage} failed storage format validation:") for line in unwritable
         )
 
     def test_doctor_prints_the_homeserver_whole_on_one_line(

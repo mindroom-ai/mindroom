@@ -12,9 +12,9 @@ from typing import TYPE_CHECKING, Literal
 
 import typer
 
-from mindroom.cli.config import activate_cli_runtime
+from mindroom.cli.config import activate_cli_runtime, print_literal
 from mindroom.cli.config_reload import request_reload_status, wait_for_applied
-from mindroom.constants import exported_process_env
+from mindroom.constants import exported_process_env, find_config_path
 
 if TYPE_CHECKING:
     from mindroom.config.bundle import BundleInstallResult
@@ -46,20 +46,27 @@ def initialize_runtime_bundle(
     # keep that graph out of CLI help startup (see tests/test_import_graph.py).
     from mindroom.config.bundle import install_config_bundle  # noqa: PLC0415
     from mindroom.config.main import CONFIG_LOAD_USER_ERROR_TYPES, config_validation_summary  # noqa: PLC0415
+    from mindroom.storage_format import StorageFormatError, check_storage_format  # noqa: PLC0415
 
-    runtime = activate_cli_runtime(config_path, storage_path=storage_path)
     process_env = exported_process_env()
+    config = (
+        config_path.expanduser().resolve() if config_path is not None else find_config_path(process_env=process_env)
+    )
     if storage_path is not None:
-        process_env["MINDROOM_STORAGE_PATH"] = str(storage_path.expanduser().resolve())
+        process_env["MINDROOM_STORAGE_PATH"] = str(storage_path.expanduser().absolute())
     try:
         install_config_bundle(
             source,
-            runtime.config_dir,
-            config=Path(runtime.config_path.name),
+            config.parent,
+            config=Path(config.name),
             initialize_only=True,
             revision=revision,
             process_env=process_env,
+            storage_preflight=check_storage_format,
         )
+    except StorageFormatError as exc:
+        print_literal("[red]Error:[/red] ", exc)
+        raise typer.Exit(1) from None
     except (*CONFIG_LOAD_USER_ERROR_TYPES, ValueError) as exc:
         typer.echo(f"Bundle initialization failed: {config_validation_summary(exc)}", err=True)
         raise typer.Exit(2) from None

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import stat
+from contextlib import closing
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -18,7 +19,7 @@ from mindroom.path_confinement import open_directory_within_root, read_regular_f
 from mindroom.startup_errors import PermanentStartupError
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping, Sequence
+    from collections.abc import Generator, Mapping, Sequence
 
     from mindroom.constants import RuntimePaths
 
@@ -44,6 +45,7 @@ STORAGE_FORMAT_FILENAME = "storage_format.json"
 UPGRADE_GUIDE_URL = "https://docs.mindroom.chat/deployment/upgrades/#storage-format-and-upgrade-hops"
 
 _STAMP = Path("tracking") / STORAGE_FORMAT_FILENAME
+_PRIMARY_TRACKING_LOCKS = frozenset({"runtime.lock", "personal_agents.lock", "contacts.lock"})
 _OS_NOISE = frozenset(
     {
         "lost+found",
@@ -79,7 +81,6 @@ _PRIMARY_DIRS = (
     "attachments",
     "incoming_media",
     "budgets",
-    "avatars",
     "todo",
     "call_transcripts",
     "report_publishing",
@@ -190,22 +191,53 @@ def _dir_has_non_noise_entries(parent_fd: int, name: str, *, ignore: frozenset[s
         return bool(_non_noise_entries(directory) - ignore)
 
 
-def _state_indicators(root_fd: int, label: _Volume) -> Iterator[str]:
+def _state_indicators(root_fd: int, label: _Volume) -> Generator[str | OSError]:
     primary = label == "storage"
     for name in _PRIMARY_SENTINELS if primary else (_UPGRADE_SENTINEL,):
-        if _entry_mode(root_fd, name) is not None:
-            yield name
+        try:
+            if _entry_mode(root_fd, name) is not None:
+                yield name
+        except OSError as exc:
+            yield exc
     for name in _PRIMARY_DIRS if primary else _SESSION_DIRS:
-        if _dir_has_non_noise_entries(root_fd, name):
-            yield f"{name}/"
-    if primary and (mode := _entry_mode(root_fd, "agents")) is not None:
+        try:
+            if _dir_has_non_noise_entries(root_fd, name):
+                yield f"{name}/"
+        except OSError as exc:
+            yield exc
+    if primary:
+        yield from _agent_indicators(root_fd)
+
+
+def _agent_indicators(root_fd: int) -> Generator[str | OSError]:
+    try:
+        mode = _entry_mode(root_fd, "agents")
+        if mode is None:
+            return
         if not stat.S_ISDIR(mode):
             yield "agents/"
-        else:
-            with open_directory_within_root(root_fd, "agents") as agents:
-                for name in sorted(_non_noise_entries(agents)):
+            return
+        with open_directory_within_root(root_fd, "agents") as agents:
+            for name in sorted(_non_noise_entries(agents)):
+                try:
                     if _dir_has_non_noise_entries(agents, name, ignore=frozenset({"workspace"})):
                         yield f"agents/{name}"
+                except OSError as exc:
+                    yield exc
+    except OSError as exc:
+        yield exc
+
+
+def _find_state_indicator(root_fd: int, label: _Volume) -> str | None:
+    unreadable = None
+    with closing(_state_indicators(root_fd, label)) as indicators:
+        for match in indicators:
+            if isinstance(match, str):
+                return match
+            unreadable = unreadable or match
+    if unreadable is not None:
+        raise unreadable
+    return None
 
 
 def _invalid_json_constant(value: str) -> None:
@@ -240,12 +272,11 @@ def _inspect_directory(root: Path, label: _Volume) -> VolumeFormatStatus:
                 if (stamp := _read_stamp(tracking)) is not None:
                     version, release = stamp
                     return VolumeFormatStatus(label, root, root / _STAMP, _classify(version), version, release)
-                ignored = frozenset({"runtime.lock"}) if label == "storage" else frozenset()
+                ignored = _PRIMARY_TRACKING_LOCKS if label == "storage" else frozenset()
                 if _non_noise_entries(tracking) - ignored:
                     indicator = "tracking/"
-        # Visit every indicator even after a match: unreadable state must not look like a clean v0 volume.
-        for match in _state_indicators(directory, label):
-            indicator = indicator or match
+        if indicator is None:
+            indicator = _find_state_indicator(directory, label)
     if indicator is not None:
         return VolumeFormatStatus(label, root, root / _STAMP, _classify(0), 0, detail=indicator)
     return VolumeFormatStatus(label, root, root / _STAMP, "fresh")
@@ -298,7 +329,7 @@ def _format_failure(volume: VolumeFormatStatus) -> str:
         for step, hop in enumerate(hops, start=2):
             instructions.append(
                 f"  {step}. Start MindRoom v{hop.release} (stamps storage format v{hop.target_version}) "
-                "and wait for startup to finish cleanly.",
+                "and wait for startup to finish cleanly. Confirm the expected stamp on each volume before proceeding.",
             )
         if hops:
             instructions.append(f"  {len(hops) + 2}. Upgrade back to MindRoom v{__version__} and start normally.")
@@ -309,7 +340,7 @@ def _format_failure(volume: VolumeFormatStatus) -> str:
         release = f"MindRoom v{volume.mindroom_version}" if volume.mindroom_version else None
         writer = f" (written by {release})" if release else ""
         compatible = f"a release supporting storage format v{found}"
-        upgrade = f"{release} or newer (or {compatible})" if release else compatible
+        upgrade = f"{release} (or {compatible})" if release else compatible
         return (
             f"{where} has storage format v{found}{writer}. MindRoom v{__version__} only supports up to "
             f"v{CURRENT_STORAGE_FORMAT_VERSION}.\n"
@@ -363,11 +394,20 @@ def check_storage_format(
     runtime_paths: RuntimePaths,
     *,
     initialize_fresh: bool = False,
+    initialize_session_storage: bool = True,
 ) -> tuple[VolumeFormatStatus, ...]:
-    """Refuse incompatible volumes before optionally initializing fresh ones."""
+    """Refuse incompatible volumes before optionally initializing fresh ones.
+
+    Startup defers dedicated session storage initialization until the private-storage migration checks its mount.
+    """
     statuses = inspect_storage_format(runtime_paths)
     _check(statuses)
-    return tuple(_stamp(v, initial=True) if initialize_fresh and v.status == "fresh" else v for v in statuses)
+    if not initialize_fresh:
+        return statuses
+    return tuple(
+        _stamp(v, initial=True) if v.status == "fresh" and (v.label == "storage" or initialize_session_storage) else v
+        for v in statuses
+    )
 
 
 def finalize_storage_format(

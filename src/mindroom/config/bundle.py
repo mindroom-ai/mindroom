@@ -22,7 +22,9 @@ from mindroom.constants import exported_process_env, resolve_runtime_paths
 from mindroom.file_locks import advisory_file_lock
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
+
+    from mindroom.constants import RuntimePaths
 
 __all__ = [
     "BundleChange",
@@ -417,6 +419,7 @@ def install_config_bundle(
     expected_digest: str | None = None,
     revision: str | None = None,
     process_env: dict[str, str] | None = None,
+    storage_preflight: Callable[[RuntimePaths], object] | None = None,
 ) -> BundleInstallResult:
     """Stage, validate and publish a tree; keep the prior tree at TARGET.previous.
 
@@ -426,6 +429,7 @@ def install_config_bundle(
     Initialize-only preserves an existing directory when the revision is absent or matches.
     Force permits authored replacement, never invalid configuration.
     Source-only refuses a change outside the active and candidate YAML/include sources.
+    A startup storage preflight sees the staged environment at the eventual install path before native validation.
     """
     _validate_revision(revision)
     target = _validate_target(target, config, initialize_only=initialize_only, force=force)
@@ -439,10 +443,17 @@ def install_config_bundle(
             shutil.copytree(source, stage, dirs_exist_ok=True, symlinks=True)
             # Check again after copying so links cannot enter the validated tree.
             _tree_digest(stage)
-            runtime = resolve_runtime_paths(
-                config_path=stage / config,
-                process_env=exported_process_env() if process_env is None else process_env,
-            )
+            candidate_env = exported_process_env() if process_env is None else process_env
+            if storage_preflight is not None:
+                storage_preflight(
+                    resolve_runtime_paths(
+                        config_path=target / config,
+                        config_dir=(target / config).parent,
+                        process_env=candidate_env,
+                        env_file_source=(stage / config).parent / ".env",
+                    ),
+                )
+            runtime = resolve_runtime_paths(config_path=stage / config, process_env=candidate_env)
             loaded = load_config(runtime)
             digest = _tree_digest(stage)
             if expected_digest is not None and digest != expected_digest:

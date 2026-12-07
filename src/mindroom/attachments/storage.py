@@ -1234,7 +1234,8 @@ def _recover_attachment_record(
     attachment_id: str,
     raw_payload: dict[str, Any],
     incoming_media: Path,
-    blockers: list[str] | None,
+    *,
+    blockers: list[str] | None = None,
 ) -> dict[str, Any] | None:
     """Recover a moved copy before treating the old path as a legacy in-place source."""
 
@@ -1273,12 +1274,7 @@ def _recover_attachment_record(
     return updated if persist(updated) else None
 
 
-def load_attachment(  # noqa: PLR0911
-    storage_path: Path,
-    attachment_id: str,
-    *,
-    blockers: list[str] | None = None,
-) -> AttachmentRecord | None:
+def load_attachment(storage_path: Path, attachment_id: str) -> AttachmentRecord | None:  # noqa: PLR0911
     """Load attachment metadata by ID."""
     normalized_attachment_id = normalize_attachment_id(attachment_id)
     if normalized_attachment_id is None:
@@ -1289,9 +1285,7 @@ def load_attachment(  # noqa: PLR0911
 
     try:
         raw_payload = json.loads(record_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        if blockers is not None and isinstance(exc, OSError):
-            blockers.append(f"attachments: could not read {record_path}")
+    except (OSError, json.JSONDecodeError):
         logger.exception("Failed to parse attachment metadata", attachment_id=normalized_attachment_id)
         return None
 
@@ -1309,7 +1303,6 @@ def load_attachment(  # noqa: PLR0911
             normalized_attachment_id,
             raw_payload,
             incoming_media,
-            blockers,
         )
         if raw_payload is None:
             return None
@@ -1346,12 +1339,26 @@ def load_attachment(  # noqa: PLR0911
 def migrate_legacy_attachments(storage_path: Path, *, blockers: list[str] | None = None) -> None:
     """Repair relocated retained records and adopt legacy in-place records at startup."""
     incoming_media = _incoming_media_dir(storage_path.resolve())
-    migrate_legacy_attachment_records(
-        _attachments_dir(storage_path),
-        is_retained_path=partial(_is_retained_attachment_path, incoming_media=incoming_media),
-        load=partial(load_attachment, storage_path, blockers=blockers),
-        blockers=blockers,
-    )
+
+    def migrate(path: Path) -> bool:
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (RecursionError, ValueError):
+            return False  # Invalid legacy metadata is left alone.
+        if not isinstance(payload, dict) or payload.get("kind") not in {"audio", "file", "image", "video"}:
+            return False
+        local_path = payload.get("local_path")
+        if (
+            not isinstance(local_path, str)
+            or not local_path
+            or _is_retained_attachment_path(local_path, incoming_media=incoming_media)
+        ):
+            return False
+        return (
+            _recover_attachment_record(storage_path, path.stem, payload, incoming_media, blockers=blockers) is not None
+        )
+
+    migrate_legacy_attachment_records(_attachments_dir(storage_path), migrate=migrate, blockers=blockers)
 
 
 def resolve_attachments(storage_path: Path, attachment_ids: list[str]) -> list[AttachmentRecord]:

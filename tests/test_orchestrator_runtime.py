@@ -247,6 +247,7 @@ def _startup_config_loaded() -> AbstractContextManager[AsyncMock]:
 def _mock_runtime_orchestrator() -> MagicMock:
     """Create a lifecycle test double with the runtime readiness contract."""
     orchestrator = MagicMock()
+    orchestrator._bind_event_journal = AsyncMock()
     orchestrator._runtime_ready_event = asyncio.Event()
     orchestrator.wait_until_runtime_ready = orchestrator._runtime_ready_event.wait
     return orchestrator

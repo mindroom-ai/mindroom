@@ -244,12 +244,10 @@ def run(
     console.print(make_banner())
     from mindroom.matrix.provisioning_env import local_pairing_required  # noqa: PLC0415
 
-    runtime_paths = activate_cli_runtime(path=config_path, storage_path=storage_path)
-    _require_compatible_storage(runtime_paths)
     if bootstrap_config_bundle is not None:
         initialize_runtime_bundle(bootstrap_config_bundle, config_path, storage_path, bootstrap_config_bundle_revision)
-        runtime_paths = activate_cli_runtime(path=config_path, storage_path=storage_path)
-        _require_compatible_storage(runtime_paths)
+    runtime_paths = activate_cli_runtime(path=config_path, storage_path=storage_path)
+    _require_compatible_storage(runtime_paths)
     interactive = terminal_is_interactive()
     first_run = not ensure_writable_config_path(runtime_paths=runtime_paths) and (interactive or provider is not None)
     if first_run:

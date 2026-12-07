@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import errno
-import json
 import os
 from contextlib import contextmanager, suppress
 from pathlib import Path
@@ -109,20 +108,10 @@ def adopt_legacy_attachment(
     return adopted_payload
 
 
-def _needs_legacy_handling(path: Path, is_retained_path: Callable[[object], bool]) -> bool:
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except ValueError:
-        return True  # Leave malformed records to the normal loader's policy.
-    local_path = payload.get("local_path") if isinstance(payload, dict) else None
-    return not is_retained_path(local_path)
-
-
 def migrate_legacy_attachment_records(
     directory: Path,
     *,
-    is_retained_path: Callable[[object], bool],
-    load: Callable[[str], object | None],
+    migrate: Callable[[Path], bool],
     blockers: list[str] | None = None,
 ) -> None:
     """Only load records that may need relocation or legacy handling."""
@@ -139,7 +128,7 @@ def migrate_legacy_attachment_records(
                 try:
                     if not entry.is_file(follow_symlinks=False):
                         continue
-                    if _needs_legacy_handling(path, is_retained_path) and load(path.stem) is not None:
+                    if migrate(path):
                         migrated += 1
                 except Exception as exc:
                     pending.append(f"attachments: skipped {path}")

@@ -160,7 +160,7 @@ def _check_storage_format(runtime_paths: RuntimePaths) -> tuple[bool, int, int, 
         if volume.status == "fresh":
             summary = f"fresh (will initialize as v{target} on first run)"
         elif volume.status == "older_supported":
-            summary = f"v{volume.format_version} (will migrate and stamp to v{target} on the next `mindroom run`)"
+            summary = f"v{volume.format_version} (will be stamped to v{target} once startup migrations converge)"
         else:
             summary = f"v{volume.format_version} (current)"
         summaries.append(f"{label}: {summary}")

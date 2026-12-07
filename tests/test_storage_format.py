@@ -19,6 +19,7 @@ from mindroom import __version__, storage_format
 from mindroom.cli.main import app
 from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
+from mindroom.orchestration import storage_preparation
 from mindroom.orchestration.storage_preparation import prepare_configured_storage, prepare_runtime_storage
 from mindroom.orchestrator import main
 from mindroom.startup_errors import PermanentStartupError
@@ -135,6 +136,9 @@ def test_fresh_ignores_noise_workspaces_and_non_state(tmp_path: Path) -> None:
         "tracking/runtime.lock",
         "tracking/.gitkeep",
         "teams/.keep",
+        "avatars/operator.png",
+        "tracking/personal_agents.lock",
+        "tracking/contacts.lock",
         "agents/mind/workspace/task.md",
         "agents/mind/Thumbs.db",
         "agents/.DS_Store",
@@ -180,30 +184,26 @@ def test_primary_state_is_unstamped_v0(tmp_path: Path, indicator: str) -> None:
     assert not volume.stamp_path.exists()
 
 
-def test_linked_indicator_counts_as_state_but_permission_error_fails_closed(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Do not follow state links, and do not hide scan failures behind another state marker."""
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+def test_unreadable_indicator_is_corrupt_only_without_known_state(tmp_path: Path) -> None:
+    """An unreadable retired agent cannot hide a known v0 root or be treated as a fresh install."""
     paths = _paths(tmp_path / "data")
     paths.storage_root.mkdir()
-    (paths.storage_root / "attachments").symlink_to(tmp_path / "not-mounted")
+    link = paths.storage_root / "attachments"
+    link.symlink_to(tmp_path / "not-mounted")
     assert inspect_storage_format(paths)[0].status == "older_supported"
-    agents = paths.storage_root / "agents" / "mind"
-    agents.mkdir(parents=True)
-    inode = agents.stat().st_ino
-    listdir = os.listdir
-
-    def deny_agent_scan(directory: int) -> list[str]:
-        if isinstance(directory, int) and os.fstat(directory).st_ino == inode:
-            msg = "Permission denied reading agents/mind"
-            raise PermissionError(msg)
-        return listdir(directory)
-
-    monkeypatch.setattr(os, "listdir", deny_agent_scan)
-    with pytest.raises(StorageFormatError, match="Permission denied reading agents/mind"):
-        check_storage_format(paths, initialize_fresh=True)
-    assert not (paths.storage_root / _STAMP).exists()
+    link.unlink()
+    retired = paths.storage_root / "agents" / "retired"
+    retired.mkdir(parents=True)
+    retired.chmod(0)
+    try:
+        with pytest.raises(StorageFormatError, match="Permission denied"):
+            check_storage_format(paths, initialize_fresh=True)
+        assert not (paths.storage_root / _STAMP).exists()
+        _write(paths.storage_root / "matrix_state.yaml")
+        assert inspect_storage_format(paths)[0].status == "older_supported"
+    finally:
+        retired.chmod(0o700)
 
 
 @pytest.mark.parametrize(
@@ -470,7 +470,7 @@ def test_cli_run_refuses_storage_before_setup_or_pairing(tmp_path: Path) -> None
     [
         ("fresh", "fresh (will initialize as v1", 0),
         ("current", "v1 (current)", 0),
-        ("v0", "v0 (will migrate and stamp to v1", 0),
+        ("v0", "v0 (will be stamped to v1 once startup migrations converge", 0),
         ("too_old", "unstamped pre-v1 (v0)", 1),
         ("too_new", "has storage format v99", 1),
         ("corrupt", "failed storage format validation", 1),
@@ -508,3 +508,58 @@ def test_doctor_reports_format_and_does_not_touch_incompatible_storage(
     elif kind == "v0":
         assert "1 warning" in result.output
         assert not (root / _STAMP).exists()
+
+
+@pytest.mark.asyncio
+async def test_fresh_split_startup_stamps_session_after_the_private_mount_check(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Validate both roots first; do not create the dedicated root until private migration returns."""
+    paths = _paths(tmp_path / "data", tmp_path / "sessions")
+    primary_stamp = paths.storage_root / _STAMP
+    session_stamp = tmp_path / "sessions" / _STAMP
+    migrate = storage_preparation.migrate_private_storage
+
+    async def check_mount_before_migrating(runtime_paths: RuntimePaths) -> None:
+        assert primary_stamp.is_file()
+        assert not session_stamp.parent.parent.exists()
+        await migrate(runtime_paths)
+        assert not session_stamp.parent.parent.exists()
+
+    monkeypatch.setattr(storage_preparation, "migrate_private_storage", check_mount_before_migrating)
+    await prepare_runtime_storage(paths, before_conversion=lambda: session_stamp.read_text())
+    assert [v.status for v in inspect_storage_format(paths)] == ["current", "current"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy_access", [False, True])
+async def test_config_owned_avatars_and_doctor_locks_do_not_trip_the_raised_floor(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    legacy_access: bool,
+) -> None:
+    """An authored avatar or doctor-created roster lock is not evidence of a pre-v1 install."""
+    root = tmp_path / "data"
+    config = root / "config.yaml"
+    if legacy_access:
+        _write(
+            config,
+            b"memory:\n  backend: none\nmodels:\n  default:\n    provider: openai\n    id: test-model\n"
+            b"agents:\n  demo:\n    display_name: Demo\n"
+            b"authorization:\n  global_users: ['@reader:example.org']\n",
+        )
+    else:
+        _write(config, b"agents: {}\nmemory:\n  backend: none\n")
+        _write(root / "avatars" / "operator.png", b"config-owned avatar bytes")
+    _set_floor(monkeypatch)
+    monkeypatch.setattr(httpx, "get", Mock(return_value=httpx.Response(200, json={"versions": ["v1.11"]})))
+    for _ in range(2):
+        result = CliRunner().invoke(app, ["doctor", "--config", str(config), "--storage-path", str(root)])
+        assert result.exit_code == 0, result.output
+        assert "Storage format: fresh" in result.output
+    if legacy_access:
+        assert (root / "tracking" / "personal_agents.lock").is_file()
+    paths = resolve_runtime_paths(config_path=config, storage_path=root, process_env={})
+    await prepare_runtime_storage(paths)
+    assert inspect_storage_format(paths)[0].status == "current"

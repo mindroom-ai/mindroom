@@ -51,10 +51,14 @@ async def prepare_runtime_storage(
     Old worker mounts of whole state roots retire before conversation storage converts, so no old worker can swap a
     sessions directory as it converts. ``before_conversion`` runs right before the conversion, which can take minutes.
     """
-    await run_blocking_until_complete(partial(check_storage_format, runtime_paths, initialize_fresh=True))
+    statuses = await run_blocking_until_complete(
+        partial(check_storage_format, runtime_paths, initialize_fresh=True, initialize_session_storage=False),
+    )
     blockers: list[str] = []
     await migrate_private_storage(runtime_paths)
-    await migrate_state_root_records(runtime_paths)
+    if any(v.label == "session_storage" and v.status == "fresh" for v in statuses):
+        await run_blocking_until_complete(partial(check_storage_format, runtime_paths, initialize_fresh=True))
+    await migrate_state_root_records(runtime_paths, blockers=blockers)
     await migrate_subagent_sessions(runtime_paths, blockers=blockers)
     await migrate_tool_credential_defaults(runtime_paths, blockers=blockers)
     await migrate_knowledge_index_state(runtime_paths)

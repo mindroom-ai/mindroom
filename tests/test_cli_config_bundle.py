@@ -643,3 +643,66 @@ def test_a_config_that_fails_validation_is_reported_as_its_issues(
         "" if surface == "apply" else "The runtime rejected the candidate, and restoring the previous tree failed: "
     )
     assert receipt["detail"].startswith(f"{prefix}{_PROVIDER_ISSUE}"), receipt
+
+
+def test_run_bootstrap_preflights_the_candidate_storage_before_validation_or_publication(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Resolve the candidate .env against the install target before native validation can touch storage."""
+    source, target = tmp_path / "candidate", tmp_path / "installed" / "config"
+    state = target.parent / "too-new" / "tracking"
+    state.mkdir(parents=True)
+    stamp = state / "storage_format.json"
+    stamp.write_text('{"format_version":99}\n')
+    source.mkdir()
+    (source / ".env").write_text("MINDROOM_STORAGE_PATH=../too-new\n")
+    (source / "config.yaml").write_text("invalid: [")  # If native validation ran first, it would exit 2.
+    monkeypatch.delenv("MINDROOM_STORAGE_PATH", raising=False)
+    result = runner.invoke(
+        app,
+        ["run", "--config", str(target / "config.yaml"), "--bootstrap-config-bundle", str(source)],
+    )
+    assert result.exit_code == 1, result.output
+    assert "has storage format v99" in result.output
+    assert not target.exists()
+    assert list(state.iterdir()) == [stamp]
+
+
+def test_run_bootstrap_replaces_old_incompatible_storage_configuration(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Check the retained revision if there is no install; a replacement uses its own storage path."""
+    source, target = tmp_path / "candidate", tmp_path / "installed" / "config"
+    source.mkdir()
+    (source / "config.yaml").write_text("agents: {}\n")
+    (source / ".env").write_text("MINDROOM_STORAGE_PATH=../too-new\n")
+    install_config_bundle(source, target, revision="one", process_env={})
+    state = target.parent / "too-new" / "tracking"
+    state.mkdir(parents=True)
+    (state / "storage_format.json").write_text('{"format_version":99}\n')
+    (source / ".env").write_text("MINDROOM_STORAGE_PATH=../compatible\n")
+    monkeypatch.delenv("MINDROOM_STORAGE_PATH", raising=False)
+    started = []
+
+    async def start_runtime(*, runtime_paths: RuntimePaths, **_kwargs: object) -> None:
+        started.append(runtime_paths.storage_root)
+
+    monkeypatch.setattr("mindroom.orchestrator.main", start_runtime)
+    args = [
+        "run",
+        "--no-api",
+        "--config",
+        str(target / "config.yaml"),
+        "--bootstrap-config-bundle",
+        str(source),
+        "--bootstrap-config-bundle-revision",
+    ]
+    retained = runner.invoke(app, [*args, "one"])
+    assert retained.exit_code == 1, retained.output
+    assert "has storage format v99" in retained.output
+    revision = runner.invoke(app, [*args, "two"])
+    assert revision.exit_code == 0, revision.output
+    assert started == [target.parent / "compatible"]
+    assert json.loads((target / ".mindroom-bundle.json").read_text())["revision"] == "two"

@@ -35,7 +35,9 @@ from mindroom.memory._policy import team_scope, team_user_id
 from mindroom.memory.config import create_memory_instance
 from mindroom.memory.file_backend import FileMemoryBackend
 from mindroom.model_defaults import OPENAI_EMBEDDING_DIMENSIONS
+from mindroom.orchestration.storage_preparation import prepare_configured_storage
 from mindroom.orchestrator import main
+from mindroom.storage_format import finalize_storage_format
 from tests.conftest import bind_runtime_paths, runtime_paths_for
 
 if TYPE_CHECKING:
@@ -558,47 +560,41 @@ async def test_a_storage_error_writing_a_team_store_stops_the_start_and_the_next
 
 
 @pytest.mark.asyncio
-async def test_a_copy_a_member_store_refuses_to_delete_stays_and_the_merge_finishes(storage: Path) -> None:
-    """A store that reads but refuses writes keeps its now unread copies instead of stopping startup."""
-    with patch.object(Collection, "delete", _delete_refused_in("calculator")):
+async def test_a_copy_a_member_store_refuses_to_delete_withholds_the_receipt(storage: Path) -> None:
+    """A read-only Chroma store keeps its copies and the whole migration is retried."""
+    with patch.object(Collection, "delete", _delete_refused_in("general")):
         await _migrate(storage)
 
     assert _team_records(storage) == _expected_team_records()
-    assert set(_stored(storage / "agents" / "calculator" / "chroma")) == {
-        row["id"] for row in _RECORDED["calculator"][_COLLECTION]
+    assert set(_stored(storage / "agents" / "general" / "chroma")) == {
+        row["id"] for row in _RECORDED["general"][_COLLECTION]
     }
-    assert _receipt(storage).exists()
-
-
-@pytest.mark.asyncio
-async def test_a_start_stopped_after_a_refused_delete_keeps_the_same_extraction(storage: Path) -> None:
-    """A dropped extraction that stays keeps the kept one beside it, so a start stopped before the receipt keeps it."""
-    with (
-        patch.object(Collection, "delete", _delete_refused_in("general")),
-        patch.object(legacy_team_memory, "write_json_file_durable", side_effect=_StartStoppedError),
-        pytest.raises(_StartStoppedError),
-    ):
-        await _migrate(storage)
-
+    assert not _receipt(storage).exists()
     await _migrate(storage)
-
     _assert_merged(storage)
 
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
-async def test_a_file_copy_that_cannot_be_removed_stays_and_the_merge_finishes(storage: Path) -> None:
-    """A merged copy whose directory refuses the removal stays behind, never read again, instead of stopping startup."""
+async def test_a_file_copy_that_cannot_be_removed_withholds_receipt_and_stamp(storage: Path) -> None:
+    """A merged copy whose directory refuses removal must be retried before stamping."""
+    config = _config(storage, "mem0")
+    paths = runtime_paths_for(config)
     copy = storage / "agents" / "general" / "memory_files" / _TEAM
     copy.chmod(0o500)
     try:
-        await _migrate(storage)
+        blockers = await prepare_configured_storage(paths, config)
     finally:
         copy.chmod(0o700)
 
     assert (storage / "team_memory" / _TEAM / "MEMORY.md").read_text().count("[id=") == 3
     assert (copy / "MEMORY.md").exists()
-    assert _receipt(storage).exists()
+    assert not _receipt(storage).exists()
+    assert any("legacy_team_memory: filesystem error" in blocker for blocker in blockers)
+    assert finalize_storage_format(paths, blockers=blockers)[0].status == "older_supported"
+    assert not await prepare_configured_storage(paths, config)
+    _assert_merged(storage)
+    assert finalize_storage_format(paths)[0].status == "current"
 
 
 @pytest.mark.asyncio
@@ -921,3 +917,27 @@ async def test_a_tied_copy_main_s_edit_bug_rewrote_is_stored_once(tmp_path: Path
 
     merged = _team_records(tmp_path)
     assert [record["metadata"]["data"] for record in merged.values()] == ["Fact A, edited"]
+
+
+@pytest.mark.asyncio
+async def test_retryable_chroma_read_withholds_receipt_and_stamp(storage: Path) -> None:
+    """Do not merge from an incomplete view when one member's Chroma store is temporarily unreadable."""
+    config = _config(storage, "mem0")
+    paths = runtime_paths_for(config)
+    client = legacy_team_memory._chroma_client
+
+    def readonly(path: Path) -> object:
+        if path.parent.name == "calculator":
+            msg = "I/O error reading member Chroma store"
+            raise PermissionError(msg)
+        return client(path)
+
+    with patch.object(legacy_team_memory, "_chroma_client", side_effect=readonly):
+        blockers = await prepare_configured_storage(paths, config)
+    assert any("Chroma could not read" in blocker for blocker in blockers)
+    assert not _receipt(storage).exists()
+    assert not (storage / "team_memory" / "chroma").exists()
+    assert finalize_storage_format(paths, blockers=blockers)[0].status == "older_supported"
+    assert not await prepare_configured_storage(paths, config)
+    _assert_merged(storage)
+    assert finalize_storage_format(paths)[0].status == "current"

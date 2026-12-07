@@ -628,10 +628,12 @@ def resolve_runtime_paths(
     config_dir: Path | None = None,
     storage_path: Path | None = None,
     process_env: dict[str, str] | None = None,
+    env_file_source: Path | None = None,
 ) -> RuntimePaths:
     """Resolve the runtime config/env/storage paths for one execution context.
 
     An explicit ``config_dir`` anchors relative paths and ``.env`` independently of the resolved config file.
+    ``env_file_source`` reads a staged .env as if installed beside the target config.
     This is a pure resolver. It does not mutate `os.environ` or any module globals.
     """
     resolved_config_arg = Path(config_path).expanduser().resolve() if config_path is not None else None
@@ -639,7 +641,7 @@ def resolve_runtime_paths(
     resolved_config_path = resolved_config_arg or find_config_path(process_env=resolved_process_env)
     config_dir = config_dir.expanduser().resolve() if config_dir is not None else resolved_config_path.parent
     env_path = config_dir / ".env"
-    env_file_values = _runtime_env_file_values_for_path(env_path, resolved_process_env)
+    env_file_values = _runtime_env_file_values_for_path(env_file_source or env_path, resolved_process_env)
 
     configured_storage_root = resolved_process_env.get("MINDROOM_STORAGE_PATH", "").strip()
     configured_storage_path = _storage_volume_path(Path(configured_storage_root)) if configured_storage_root else None

@@ -1105,7 +1105,8 @@ class _MultiAgentOrchestrator:
                 update_runtime_state=not self.running,
             )
             self.agent_reply_memberships.invalidate(config, reason="initial_config")
-            await self._bind_event_journal()
+            if not self._journal_held:
+                await self._bind_event_journal()
             await self._tool_job_runtime.initialize()
         except BaseException:
             dispose_plugins(generation)
@@ -1592,7 +1593,7 @@ class _MultiAgentOrchestrator:
         finally:
             await self._script_runtime.reopen_script_calls()
 
-    async def _bind_event_journal(self) -> None:
+    async def _bind_event_journal(self, *, blockers: list[str] | None = None) -> None:
         """Refuse startup unless the configured database is this install's journal.
 
         Runs before any bot is created, so a store this install is not bound to
@@ -1614,7 +1615,7 @@ class _MultiAgentOrchestrator:
             msg = "Another MindRoom runtime is already using this event journal"
             raise PermanentStartupError(msg)
         self._journal_held = True
-        await import_all_legacy_ledger_files(store, storage_path=self.runtime_paths.storage_root)
+        await import_all_legacy_ledger_files(store, storage_path=self.runtime_paths.storage_root, blockers=blockers)
         # Every bot follows the paused replies of its principal from these on.
         await store.load_approval_signals()
         # Each paused turn ends as its approval does: the approval's end is the one place every paused turn ends.
@@ -2297,17 +2298,18 @@ async def _run_runtime(  # noqa: C901, PLR0915
             # Before the API serves and before the homeserver answers, so the dashboard has this one load meanwhile.
             startup_config = await load_startup_config(runtime_paths, api_enabled=api)
             post_blockers = await prepare_configured_storage(runtime_paths, startup_config)
-            await run_blocking_until_complete(
-                partial(finalize_storage_format, runtime_paths, blockers=(*pre_blockers, *post_blockers)),
-            )
 
-        logger.info("Starting orchestrator...")
-        orchestrator = _MultiAgentOrchestrator(
-            runtime_paths=runtime_paths,
-            config=startup_config,
-            api_enabled=api,
-            on_session_poisoned=request_poisoned_session_shutdown,
-        )
+            logger.info("Starting orchestrator...")
+            orchestrator = _MultiAgentOrchestrator(
+                runtime_paths=runtime_paths,
+                config=startup_config,
+                api_enabled=api,
+                on_session_poisoned=request_poisoned_session_shutdown,
+            )
+            # Hold the journal and finish its legacy imports before serving API requests or starting bots.
+            blockers = [*pre_blockers, *post_blockers]
+            await orchestrator._bind_event_journal(blockers=blockers)
+            await run_blocking_until_complete(partial(finalize_storage_format, runtime_paths, blockers=blockers))
         # Before the config watcher starts, so it covers every included file while startup waits.
         orchestrator.config_reload.record_load_sources(startup_config.source_files, loaded=True)
         config_reload = orchestrator.config_reload

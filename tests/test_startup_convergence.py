@@ -16,7 +16,7 @@ from unittest.mock import patch
 import pytest
 from structlog.testing import capture_logs
 
-from mindroom.attachments.storage import load_attachment, register_local_attachment
+from mindroom.attachments.storage import _recover_attachment_record, load_attachment, register_local_attachment
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.knowledge import KnowledgeBaseConfig, KnowledgeGitConfig
 from mindroom.config.knowledge_graph import KnowledgeGraphConfig
@@ -41,7 +41,7 @@ from mindroom.matrix.sync_continuity import migrate_legacy_sync_continuity_files
 from mindroom.mcp_gateway.store import GatewayOAuthStore, migrate_existing_gateway_oauth_store
 from mindroom.memory.auto_flush import migrate_legacy_auto_flush_state
 from mindroom.oauth.spotify import migrate_legacy_spotify_credentials
-from mindroom.orchestration.storage_preparation import prepare_runtime_storage
+from mindroom.orchestration.storage_preparation import prepare_configured_storage, prepare_runtime_storage
 from mindroom.orchestrator import _MultiAgentOrchestrator, main
 from mindroom.reactive_triggers.store import ReactiveTriggerStore, reactive_trigger_db_path
 from mindroom.session_storage.agent_storage import (
@@ -54,6 +54,7 @@ from mindroom.session_storage.schema import LOG_VERSION, TableNames, layout_vers
 from mindroom.session_storage.store import connect_by_name, open_prepared_conversation_store
 from mindroom.session_storage.types import ConversationSession
 from mindroom.slack.legacy_watch_migration import migrate_startup_slack_watches
+from mindroom.storage_format import finalize_storage_format
 from mindroom.tool_system.worker_routing import agent_state_root_path, worker_dir_name, worker_root_path
 from tests.conftest import seed_session
 
@@ -275,8 +276,7 @@ async def test_pre_config_preserves_fail_closed_replay_and_skips_linked_database
     assert gateway.read_text(encoding="utf-8") == "not a database"
 
 
-@pytest.mark.parametrize("pending", [False, True])
-async def test_post_config_migrations_run_before_the_runtime_is_created(tmp_path: Path, pending: bool) -> None:
+async def test_post_config_migrations_run_before_the_runtime_is_created(tmp_path: Path) -> None:
     """The post-config migrations finish even when their workers are disabled."""
     paths = _paths(tmp_path)
     root = paths.storage_root
@@ -292,8 +292,6 @@ async def test_post_config_migrations_run_before_the_runtime_is_created(tmp_path
         {"sessions": {"session": {"recheck_at": 1}}},
     )
     queue = _write(root / "memory_flush_state.json", {})
-    if pending:
-        _write(root / "mcp_gateway" / "oauth.sqlite3", "unreadable database")
     manager = get_runtime_credentials_manager(paths)
     for credentials in (manager, manager.for_primary_runtime_agent_scope("off_")):
         credentials.save_credentials("spotify", {"access_token": "legacy", "default_market": "GB"})
@@ -304,7 +302,7 @@ async def test_post_config_migrations_run_before_the_runtime_is_created(tmp_path
 
     def inspect_state(**_kwargs: object) -> None:
         assert not queue.exists()
-        assert (root / "tracking" / "storage_format.json").exists() is not pending
+        assert not (root / "tracking" / "storage_format.json").exists()  # Journal binding is still pending.
         assert json.loads(flush.read_bytes())["scopes"]["agents/off"]["session"]["seq"] is None
         assert "recheck_at" not in json.loads(graph.read_bytes())["sessions"]["session"]
         assert not list(root.rglob("*.db"))
@@ -738,9 +736,9 @@ async def test_startup_adopts_attachments_without_loading_current_records(tmp_pa
     outside = _write(tmp_path / "outside.json", legacy)
     (attachments / "linked.json").symlink_to(outside)
 
-    with patch("mindroom.attachments.storage.load_attachment", wraps=load_attachment) as load:
+    with patch("mindroom.attachments.storage._recover_attachment_record", wraps=_recover_attachment_record) as recover:
         await prepare_runtime_storage(paths)
-    assert {call.args[1] for call in load.call_args_list} == {"good", "bad", "broken"}
+    assert {call.args[1] for call in recover.call_args_list} == {"good", "bad"}
     retained = Path(json.loads(good.read_bytes())["local_path"])
     assert retained.parent == root / "incoming_media"
     assert retained.read_bytes() == source.read_bytes()
@@ -951,3 +949,97 @@ async def test_post_config_adopts_local_git_and_slack_without_starting_their_ser
         pytest.raises(ReachedRuntimeError),
     ):
         await main(log_level="INFO", runtime_paths=paths, api=False)
+
+
+@pytest.mark.parametrize("failure", [None, "bind", "read", "preparation"])
+async def test_runtime_finalizes_after_journal_binding_and_ledger_import(tmp_path: Path, failure: str | None) -> None:
+    """A clean import stamps before serving; refusal or retryable I/O leaves v0 for the next start."""
+    paths = _paths(tmp_path)
+    root = paths.storage_root
+    payload = {
+        "schema_version": 1,
+        "records": {
+            "$event": {
+                "anchor_event_id": "$event",
+                "source_event_ids": ["$event"],
+                "completed": True,
+                "timestamp": 1,
+            },
+        },
+    }
+    ledger = _write(root / "tracking" / "old_responded.json", payload)
+    malformed = _write(root / "tracking" / "malformed_responded.json", {})
+    malformed.write_text("{")
+    stamp = root / "tracking" / "storage_format.json"
+    if failure == "preparation":
+        _write(root / "mcp_gateway" / "oauth.sqlite3", "unreadable database")
+
+    class ReachedBotStartupError(Exception):
+        pass
+
+    async def start(runtime: _MultiAgentOrchestrator) -> None:
+        if failure == "read":
+            assert ledger.exists()
+        else:
+            assert ledger.with_suffix(".json.imported").is_file()
+            assert await runtime.event_journal_store().turn_records("old").read(turn_rows.is_answered, "$event")
+        assert malformed.exists()
+        assert stamp.exists() is (failure is None)
+        raise ReachedBotStartupError
+
+    with (
+        patch("mindroom.orchestrator.load_startup_config", return_value=Config()),
+        patch.object(_MultiAgentOrchestrator, "start", start),
+    ):
+        if failure == "bind":
+            with (
+                patch("mindroom.orchestrator.bind_event_journal", side_effect=RuntimeError("journal unavailable")),
+                pytest.raises(RuntimeError, match="journal unavailable"),
+            ):
+                await main(log_level="INFO", runtime_paths=paths, api=False)
+        elif failure == "read":
+            with (
+                patch("mindroom.event_journal.legacy_ledger._read_ledger", side_effect=PermissionError("denied")),
+                pytest.raises(ReachedBotStartupError),
+            ):
+                await main(log_level="INFO", runtime_paths=paths, api=False)
+        else:
+            with pytest.raises(ReachedBotStartupError):
+                await main(log_level="INFO", runtime_paths=paths, api=False)
+    assert stamp.exists() is (failure is None)
+
+
+@pytest.mark.parametrize("active_failure", [None, "cursor", "unreadable"])
+async def test_only_live_knowledge_graph_state_can_block_finalization(
+    tmp_path: Path,
+    active_failure: str | None,
+) -> None:
+    """A generation change leaves old history alone, but the live graph must be readable and converged."""
+    paths = _paths(tmp_path)
+    config = Config(agents={"off": AgentConfig(display_name="Off")})
+    directory = paths.storage_root / "knowledge_graph" / "ingestion"
+    old_name = graph_scope("off", config, paths, None).graph_name
+    marker = {"markers": {"conversation": [10, "old_run", RUN_DONE]}}
+    historical = _write(
+        directory / f"{old_name}.json",
+        {"sessions": {"history": marker, "metadata": {"recheck_at": 1}}},
+    )
+    config.knowledge_graph.generation += 1
+    active_name = graph_scope("off", config, paths, None).graph_name
+    assert active_name != old_name
+    if active_failure == "cursor":
+        _write(directory / f"{active_name}.json", {"sessions": {"history": marker}})
+    elif active_failure == "unreadable":
+        _write(directory / f"{active_name}.json", {}).write_text("{")
+    post = await prepare_configured_storage(paths, config)
+    [status] = finalize_storage_format(paths, blockers=post)
+    historical_sessions = json.loads(historical.read_bytes())["sessions"]
+    assert historical_sessions["history"] == marker
+    assert "recheck_at" not in historical_sessions["metadata"]
+    if active_failure is None:
+        assert not post
+        assert status.status == "current"
+    else:
+        assert len(post) == 1
+        assert active_name in post[0]
+        assert status.status == "older_supported"
