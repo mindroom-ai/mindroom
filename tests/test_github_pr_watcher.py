@@ -1012,6 +1012,44 @@ async def test_poller_does_not_report_ci_passing_during_rerun(
 
 
 @pytest.mark.asyncio
+async def test_poller_learns_check_suites_before_rerun_from_legacy_checkpoint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Refresh check suite history even if the first poll after upgrade sees unchanged runs."""
+    repo, tid = "ext/repo", "legacy-ci"
+    fake = _FakeGitHub()
+    fake.seed_open(repo, 20)
+    commit = f"/repos/{repo}/commits/sha1"
+    checks, suites = (f"{commit}/check-{kind}?per_page=100&page=1" for kind in ("runs", "suites"))
+    passing = _chk(1, "lint", "success", suite=10)
+    failed = _chk(2, "unit", "failure", suite=20)
+    fake.set_json(checks, {"check_runs": [passing, failed]}, etag='"failed"')
+    cfg, paths = _config(tmp_path)
+    store = ReactiveTriggerStore(paths)
+    async with _patch_github(monkeypatch, fake) as http:
+        with tool_runtime_context(_tool_ctx(cfg, paths)):
+            watch = await _watch(TriggersTools(), repo=repo, number=20, events=["ci"], trigger_id=tid)
+        assert watch["status"] == "ok", watch
+        seed = _cp(store, tid)
+        assert (seed.state["last_ci_overall"], seed.state["checks_etag"]) == ("failing", '"failed"')
+        seed.state.pop("seen_check_suite_ids")
+        store.upsert_github_pr_checkpoint(tid, seed)
+
+        poller = GitHubPRPoller(store=store, config_provider=lambda: cfg, runtime_paths=paths, client=http)
+        t0 = time.time() + 1_000
+        assert await poller.poll_due_once(now=t0) == 0
+        caught_up = _cp(store, tid)
+
+        fake.set_json(checks, {"check_runs": [passing]}, etag='"rerun"')
+        fake.set_json(suites, {"check_suites": [_suite(10, "completed", 1), _suite(20, "queued", 0)]})
+        enqueued = await poller.poll_due_once(now=t0 + 1_000)
+        assert enqueued == 0, [f.event.data["items"] for f in store.list_firings(trigger_id=tid)]
+        assert caught_up.state["seen_check_suite_ids"] == ["10", "20"]
+        assert _cp(store, tid).state["last_ci_overall"] == "pending"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("status", "count"), [("in_progress", 0), ("queued", 2)])
 async def test_watch_pr_seeds_ci_pending_during_rerun(
     tmp_path: Path,
@@ -1087,10 +1125,6 @@ async def test_poller_ci_check_runs_transitions_cancelled_truncation_and_sha_res
             "status"
         ] == "ok"
 
-    # Active checkpoints written before suite tracking lack the key on disk.
-    seed = _cp(store, "pr-ci")
-    seed.state.pop("seen_check_suite_ids")
-    store.upsert_github_pr_checkpoint("pr-ci", seed)
     poller = GitHubPRPoller(store=store, config_provider=lambda: cfg, runtime_paths=paths, client=http)
     t0 = time.time() + 1_000
     c_a = "/repos/ext/repo/commits/shaA/check-runs?per_page=100&page="

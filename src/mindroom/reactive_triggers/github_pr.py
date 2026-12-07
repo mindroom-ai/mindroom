@@ -732,12 +732,12 @@ async def _poll_check_runs(
     suite_gate_attempts = state.pop("ci_suite_gate_attempts", 0)
     # LEGACY_COMPAT: Prior PR checkpoints may lack seen_check_suite_ids.
     # Legacy format: Per-SHA CI state without check suite history.
-    # Last legacy release: v2026.12.259 at this base; new polls record observed suites.
-    # Handling: Read missing history as empty and learn suite IDs from check runs.
-    # Coverage: tests/test_github_pr_watcher.py::test_poller_ci_check_runs_transitions_cancelled_truncation_and_sha_reset.
+    # Last legacy release at this base: v2026.12.260; the replacement records observed suites.
+    # Handling: Bypass the cached ETag until a poll has recorded suite history, even if it is empty.
+    # Coverage: tests/test_github_pr_watcher.py::test_poller_learns_check_suites_before_rerun_from_legacy_checkpoint.
+    request_etag = _clean_str(state.get("checks_etag")) if "seen_check_suite_ids" in state else None
     seen_suite_ids = _load_seen_ids(state, "seen_check_suite_ids", seed_only=seed_only)
     runs: dict[str, Mapping[str, Any]] = {}
-    request_etag = None if seed_only else _clean_str(state.get("checks_etag"))
     single_page_etag: str | None = None
     page = 1
     truncated = False
