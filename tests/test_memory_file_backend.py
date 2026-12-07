@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import math
 import os
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -44,7 +45,7 @@ from mindroom.memory.functions import list_all_agent_memories as public_list_all
 from mindroom.memory.functions import search_agent_memories as public_search_agent_memories
 from mindroom.memory.functions import store_conversation_memory as public_store_conversation_memory
 from mindroom.memory.functions import update_agent_memory as public_update_agent_memory
-from mindroom.memory.shared import MemoryNotFoundError
+from mindroom.memory.shared import FILE_MEMORY_ENTRY_PATTERN, MemoryNotFoundError
 from mindroom.prompt_templates import render_prompt_template
 from mindroom.prompts import PROMPT_DEFAULTS
 from mindroom.timing import timing_scope
@@ -624,28 +625,77 @@ async def test_file_backend_lists_unstructured_daily_memory_lines(storage_path: 
     ]
 
 
+@pytest.mark.parametrize(
+    "line",
+    [
+        "- [id= raw id ]\t first   second \N{NO-BREAK SPACE}",
+        "- [id=foo] \t \n\n",
+        "- [id=foo]\n",
+        "- [id=foo]",
+        "- [id=foo]\n text \r next \n",
+        "- [id=foo] text \n next",
+        "  - [id=foo] indented  ",
+        "- [id=] empty id",
+        "- [id=foo] " + "x" * 7600 + "\t ",
+    ],
+)
+def test_file_memory_entry_pattern_preserves_legacy_captures(line: str) -> None:
+    legacy = re.compile(r"^- \[id=(?P<id>[^\]]+)\]\s*(?P<memory>.+?)\s*$")
+    # The backend strips its lines, but the team-memory migration does not.
+    for snippet in (line, line.strip()):
+        expected = legacy.match(snippet)
+        actual = FILE_MEMORY_ENTRY_PATTERN.match(snippet)
+        assert ((actual.regs, actual.groupdict()) if actual else None) == (
+            (expected.regs, expected.groupdict()) if expected else None
+        )
+
+
 @pytest.mark.asyncio
-async def test_file_backend_deduplicates_unstructured_lines_with_internal_whitespace(
+@pytest.mark.parametrize("limit", [2, 3, 100])
+async def test_file_backend_lists_in_one_off_loop_scan(
     storage_path: Path,
     config: Config,
+    monkeypatch: pytest.MonkeyPatch,
+    limit: int,
 ) -> None:
-
-    await add_agent_memory("Bas prefers repo-grounded answers.", "general", config)
-
     workspace = agent_workspace_root_path(storage_path, "general")
-    daily_file = workspace / "memory" / "2026-06-13.md"
-    daily_file.parent.mkdir(parents=True, exist_ok=True)
-    daily_file.write_text(
-        "Bas   prefers\trepo-grounded   answers.\nUnique raw note.\n",
+    daily = workspace / "memory"
+    daily.mkdir(parents=True)
+    (workspace / "MEMORY.md").write_text("Curated text\n  - [id=one] Same fact\n", encoding="utf-8")
+    (daily / "a.md").write_text(" SAME\tFACT \nFirst raw note\n\n# Heading\n", encoding="utf-8")
+    (daily / "b.md").write_text(
+        "first  RAW note\n- [id=two] Same fact\n- [id= ] ignored\n- [id=empty]  \nSecond raw note\n",
         encoding="utf-8",
     )
+    loop_thread = threading.get_ident()
+    reader = file_backend_module.read_scope_memory_files
+    normalize = file_backend_module._normalize_memory_text_for_dedup
+    reads: list[int] = []
+    dedup_threads: list[int] = []
 
-    results = await list_all_agent_memories("general", config)
+    def read(root: Path) -> list[file_backend_module._ScopeMemoryFile]:
+        reads.append(threading.get_ident())
+        return reader(root)
 
-    assert [result["memory"] for result in results] == [
-        "Bas prefers repo-grounded answers.",
-        "Unique raw note.",
-    ]
+    def normalize_off_loop(text: str) -> str:
+        dedup_threads.append(threading.get_ident())
+        return normalize(text)
+
+    monkeypatch.setattr(file_backend_module, "read_scope_memory_files", read)
+    monkeypatch.setattr(file_backend_module, "_normalize_memory_text_for_dedup", normalize_off_loop)
+
+    results = await list_all_agent_memories("general", config, limit=limit)
+
+    assert [(result["id"], result["memory"], result["metadata"]) for result in results] == [
+        ("one", "Same fact", {"source_file": "MEMORY.md", "line": 2}),
+        ("two", "Same fact", {"source_file": "memory/b.md", "line": 2}),
+        ("file:memory/a.md:2", "First raw note", {"source_file": "memory/a.md", "line": 2}),
+        ("file:memory/b.md:4", "- [id=empty]", {"source_file": "memory/b.md", "line": 4}),
+        ("file:memory/b.md:5", "Second raw note", {"source_file": "memory/b.md", "line": 5}),
+    ][:limit]
+    assert len(reads) == 1
+    assert reads[0] != loop_thread
+    assert dedup_threads == [reads[0]] * {2: 0, 3: 4, 100: 7}[limit]
 
 
 @pytest.mark.asyncio

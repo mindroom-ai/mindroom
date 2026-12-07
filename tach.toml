@@ -6814,6 +6814,7 @@ depends_on = [
     "mindroom.memory.prompting",
     "mindroom.memory.functions",
     "mindroom.memory.legacy_auto_flush",
+    "mindroom.memory.shared",
     "mindroom.providers.registry",
     "mindroom.agent_loop.helper",
     "mindroom.runtime_resolution",
@@ -6870,6 +6871,7 @@ visibility = [
 path = "mindroom.memory.shared"
 depends_on = []
 visibility = [
+    "mindroom.memory.auto_flush",
     "mindroom.memory.file_backend",
     "mindroom.memory._mem0_backend",
     "mindroom.memory._semantic_file_search",
