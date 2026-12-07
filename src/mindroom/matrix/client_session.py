@@ -262,11 +262,13 @@ class MindRoomAsyncClient(nio.AsyncClient):
                 timeout=hop_timeout,
                 allow_redirects=allow_redirects,
             )
-            if allow_redirects or not remaining_redirects or response.status not in _REDIRECT_STATUSES:
+            if allow_redirects or response.status not in _REDIRECT_STATUSES:
                 return response
-            target = _same_origin_redirect(response.url, response.headers.get("Location"))
+            target = (
+                _same_origin_redirect(response.url, response.headers.get("Location")) if remaining_redirects else None
+            )
             if target is None:
-                return response
+                return self._refuse_redirect(response, limit_exceeded=not remaining_redirects)
             if response.status == 303 and method not in {"GET", "HEAD", "POST"}:
                 return response  # Do not turn a Matrix PUT or DELETE into a GET.
             if response.status in _POST_REDIRECT_TO_GET_STATUSES and method == "POST":
@@ -281,6 +283,19 @@ class MindRoomAsyncClient(nio.AsyncClient):
             response.release()
             url = target
             remaining_redirects -= 1
+
+    def _refuse_redirect(self, response: aiohttp.ClientResponse, *, limit_exceeded: bool) -> aiohttp.ClientResponse:
+        """Keep the response for custom-header clients; fail permanently for strict registration."""
+        if not self.same_origin_redirects_only:
+            return response
+        response.release()
+        reason = (
+            "exceeded the redirect limit"
+            if limit_exceeded
+            else "redirected outside its origin or returned an invalid redirect"
+        )
+        msg = f"Matrix homeserver {reason}. Configure MATRIX_HOMESERVER with the canonical homeserver URL."
+        raise matrix_startup_error(msg, permanent=True)
 
     @logged_in_async
     async def room_get_state(self, room_id: str) -> nio.RoomGetStateResponse | nio.RoomGetStateError:

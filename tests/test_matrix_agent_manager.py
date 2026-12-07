@@ -40,6 +40,7 @@ from mindroom.matrix.users import (
     login_agent_http_client,
 )
 from mindroom.matrix_identifiers import agent_username_localpart
+from mindroom.orchestration.runtime import is_permanent_startup_error
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from tests.conftest import TEST_ACCESS_TOKEN, TEST_PASSWORD
 from tests.matrix_state_helpers import save_matrix_state
@@ -598,23 +599,28 @@ class TestMatrixRegistration:
             mock_client.set_displayname.assert_called_once_with("Test User")
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("status", [307, 308])
+    @pytest.mark.parametrize(
+        ("status", "body"),
+        [(307, "<html>Temporary Redirect</html>"), (308, "")],
+        ids=["html-307", "empty-308"],
+    )
     async def test_file_registration_token_cannot_follow_a_cross_origin_uiaa_redirect(
         self,
         tmp_path: Path,
         status: int,
+        body: str,
     ) -> None:
-        """A token-bearing UIAA POST reaches the bound homeserver but is not replayed at another origin."""
+        """A cross-origin UIAA redirect stops registration permanently without replaying or exposing the token."""
         register_path = "/_matrix/client/v3/register"
         stage = "m.login.registration_token"
         challenge = {"session": "uiaa-session", "flows": [{"stages": [stage]}], "params": {}}
-        error = {"errcode": "M_BAD_JSON", "error": "Registration redirected"}
+        query_marker = "private-query-value"
         stages: list[str | None] = []
         foreign_posts: list[str] = []
 
         async def foreign(request: web.Request) -> web.Response:
             foreign_posts.append(request.path)
-            return web.json_response(error, status=400)
+            return web.Response(status=400)
 
         foreign_app = web.Application()
         foreign_app.router.add_post(register_path, foreign)
@@ -626,7 +632,13 @@ class TestMatrixRegistration:
                 if auth.get("type") != stage:
                     return web.json_response(challenge, status=401)
                 assert auth["token"] == TEST_ACCESS_TOKEN
-                return web.json_response(error, status=status, headers={"Location": str(other.make_url(register_path))})
+                location = other.make_url(register_path).with_query(marker=query_marker)
+                return web.Response(
+                    status=status,
+                    headers={"Location": str(location)},
+                    text=body,
+                    content_type="text/html",
+                )
 
             app = web.Application()
             app.router.add_post(register_path, register)
@@ -645,10 +657,16 @@ class TestMatrixRegistration:
                         "mindroom.matrix.users.httpx.AsyncClient",
                         _recording_httpx_async_client([], httpx.Response(401, json=challenge)),
                     ),
-                    pytest.raises(ValueError, match="Registration redirected"),
+                    pytest.raises(
+                        PermanentMatrixStartupError,
+                        match=r"redirected outside its origin.*MATRIX_HOMESERVER.*canonical homeserver URL",
+                    ) as raised,
                 ):
                     await _register_user(homeserver, "test_user", TEST_PASSWORD, "Test User", runtime_paths)
 
+        assert is_permanent_startup_error(raised.value)
+        assert TEST_ACCESS_TOKEN not in str(raised.value)
+        assert query_marker not in str(raised.value)
         assert stages == [None, stage]
         assert foreign_posts == []
 
