@@ -37,8 +37,8 @@ from mindroom.usage.stats_storage import (
     UsageStorageDiagnostic,
     UsageStorageSource,
 )
-from tests.conftest import create_agno_2_sessions_db, persist_runs, persist_session, seed_session_metrics
 from tests.session_storage.agno_layout import recorded_owner
+from tests.support.sessions import create_agno_2_sessions_db, persist_runs, persist_session, seed_session_metrics
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping

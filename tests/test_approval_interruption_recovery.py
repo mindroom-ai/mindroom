@@ -20,9 +20,10 @@ from mindroom.reply_presentation import _RESTART_INTERRUPTED_RESPONSE_NOTE
 from mindroom.runtime_shutdown import ENTITY_REMOVED_SHUTDOWN
 from tests.approval_continuation_helpers import approval_continuation, resumed_approval
 from tests.bot_helpers import unique_room_send_responses
-from tests.conftest import initialize_approval_store_for_test, unwrap_extracted_collaborator
 from tests.reply_span_helpers import paused_for_approval
 from tests.response_runner_helpers import _bot
+from tests.support.approvals import initialize_approval_store_for_test
+from tests.support.turn_deps import unwrap_extracted_collaborator
 from tests.test_response_runner_focused import _admit_approval_source
 
 if TYPE_CHECKING:

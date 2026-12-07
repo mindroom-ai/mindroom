@@ -17,10 +17,10 @@ from mindroom.event_journal.models import DeliveryProjectionPendingError, EventK
 from mindroom.matrix.durable_ingestion import _consume_one_ingestion_batch
 from mindroom.matrix.state import MatrixState
 from tests.access_schema_support import refresh_memberships
-from tests.conftest import make_matrix_client_mock
 from tests.durable_sync_helpers import skip_crypto_maintenance
 from tests.journal_helpers import membership_position
 from tests.matrix_state_helpers import save_matrix_state
+from tests.runtime_fixture_helpers import make_matrix_client_mock
 from tests.test_bot_ready_hook import _router_with_call_manager
 
 if TYPE_CHECKING:

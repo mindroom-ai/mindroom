@@ -58,7 +58,8 @@ from mindroom.usage.stats import (
     UsageDailyBreakdownRow,
     UsageModelBreakdownRow,
 )
-from tests.conftest import persist_runs, test_runtime_paths
+from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.sessions import persist_runs
 
 CONTRACT_FIXTURE = Path(__file__).parent / "fixtures" / "provider_usage_contract.json"
 FIXED_NOW = datetime(2026, 11, 23, 20, 0, 0, tzinfo=UTC)

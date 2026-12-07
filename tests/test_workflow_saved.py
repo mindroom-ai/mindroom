@@ -35,8 +35,8 @@ from mindroom.workflow_runs.saved import (
     save_source,
     validate_workflow_name,
 )
-from tests.conftest import test_runtime_paths
 from tests.identity_helpers import entity_ids
+from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.workflow_helpers import (
     CallFailed,
     FakeWorkflowGateway,

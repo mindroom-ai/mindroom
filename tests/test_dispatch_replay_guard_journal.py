@@ -34,7 +34,7 @@ from mindroom.dispatch_replay_guard import has_newer_unresponded_in_thread, has_
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND, source_kind_from_content
 from mindroom.event_journal.models import EventKind, JournalEvent
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
-from tests.conftest import make_ingress_facts
+from tests.support.turn_inputs import make_ingress_facts
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Mapping

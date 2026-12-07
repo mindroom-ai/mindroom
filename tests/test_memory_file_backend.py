@@ -57,10 +57,10 @@ from mindroom.tool_system.worker_routing import (
     private_instance_scope_root_path,
     resolve_worker_key,
 )
-from tests.conftest import bind_runtime_paths, runtime_paths_for
 from tests.fakes.knowledge import install_recording_refresh_scheduler
 from tests.knowledge_test_support import collection_meta
 from tests.memory_test_support import MockTeamConfig
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence

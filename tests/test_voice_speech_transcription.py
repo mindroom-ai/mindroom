@@ -15,7 +15,7 @@ from mindroom.credentials import sync as credential_keys
 from mindroom.llm.usage import TokenCounts
 from mindroom.model_defaults import LOCAL_OPENAI_API_KEY_DEFAULT, OPENAI_BASE_URL_DEFAULT
 from mindroom.voice import handler as voice_handler
-from tests.conftest import test_runtime_paths
+from tests.runtime_fixture_helpers import test_runtime_paths
 
 if TYPE_CHECKING:
     from collections.abc import Callable

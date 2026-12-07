@@ -30,18 +30,17 @@ from mindroom.message_target import MessageTarget
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.turn_restrictions import UNRESTRICTED
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import (
-    make_conversation_reader_mock,
-    make_latest_thread_event_id_mock,
-    make_matrix_client_mock,
-    make_relation_lookup,
-    make_visible_message,
-    serve_conversation_reader,
-    test_runtime_paths,
-)
 from tests.contacts.test_admission import _contact as _contact_to_bob
 from tests.contacts.test_admission import _event, _validator
 from tests.identity_helpers import persist_entity_accounts
+from tests.runtime_fixture_helpers import (
+    make_conversation_reader_mock,
+    make_matrix_client_mock,
+    make_relation_lookup,
+    test_runtime_paths,
+)
+from tests.support.delivery import make_latest_thread_event_id_mock, serve_conversation_reader
+from tests.support.turn_mocks import make_visible_message
 from tests.test_generated_agents import BASE, CO_OWNER, OWNER, _load, _personal
 from tests.test_tool_hooks import _plugin
 

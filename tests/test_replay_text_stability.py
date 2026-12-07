@@ -35,7 +35,7 @@ from mindroom.event_journal import turn_rows
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.timestamp_formatting import format_timestamp_ms
 from mindroom.turn_record import TurnRecord
-from tests.conftest import make_pending_event
+from tests.support.turn_inputs import make_pending_event
 from tests.turn_dispatch_helpers import nothing_else_queued
 
 if TYPE_CHECKING:

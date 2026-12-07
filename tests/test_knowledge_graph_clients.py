@@ -24,8 +24,8 @@ from mindroom.knowledge_graph.clients import MindRoomEmbedder, MindRoomLLMClient
 from mindroom.knowledge_graph.usage import UsageTarget, usage_target
 from mindroom.llm.errors import ProviderError
 from mindroom.providers import registry as provider_registry
-from tests.conftest import install_model_providers
 from tests.fakes.scripted_model import Await, ScriptedModel, answer
+from tests.support.turn_mocks import install_model_providers
 
 if TYPE_CHECKING:
     from pathlib import Path

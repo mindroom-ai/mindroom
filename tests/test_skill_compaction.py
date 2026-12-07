@@ -49,8 +49,9 @@ from mindroom.skill_learning.validation import SkillEditError
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, build_requester_execution_identity
 from mindroom.usage.stats import collect_admin_usage
 from mindroom.usage.storage import SYSTEM_USAGE_ENTITY
-from tests.conftest import install_model_providers, seed_session_row
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, usage
+from tests.support.sessions import seed_session_row
+from tests.support.turn_mocks import install_model_providers
 
 if TYPE_CHECKING:
     from collections.abc import Callable

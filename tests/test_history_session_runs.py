@@ -25,8 +25,8 @@ from mindroom.session_storage.schema import quote_identifier
 from mindroom.session_storage.store import ConversationStore, LoggedRun
 from mindroom.session_storage.summary_rows import Fold
 from mindroom.session_storage.types import ConversationSession
-from tests.conftest import seed_session
 from tests.history_helpers import compact_runs, unreadable_conversations
+from tests.support.sessions import seed_session
 
 if TYPE_CHECKING:
     from pathlib import Path

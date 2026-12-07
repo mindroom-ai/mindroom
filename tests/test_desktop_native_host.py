@@ -85,7 +85,6 @@ from mindroom.file_locks import advisory_file_lock, file_lock_is_held
 from mindroom.matrix.device_identity import PinnedMatrixDevice
 from mindroom.matrix.olm_to_device import OlmToDeviceError
 from mindroom.shell.process import ManagedProcess
-from tests.conftest import SETTLE_TIMEOUT_SECONDS
 from tests.desktop_helpers import (
     FailingSource,
     FakeMatrixOwner,
@@ -97,6 +96,7 @@ from tests.desktop_helpers import (
 )
 from tests.desktop_helpers import empty_selected_root as empty_selected_root  # noqa: PLC0414
 from tests.desktop_helpers import login_environment as login_environment  # noqa: PLC0414
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.test_desktop_bridge import _wait_until_gone
 
 if TYPE_CHECKING:

@@ -21,8 +21,9 @@ from mindroom.matrix.thread_diagnostics import is_thread_history_degraded
 from mindroom.matrix.thread_fork_access import authorize_cross_room_fork_access
 from mindroom.matrix.thread_forks import CrossRoomForkDecision, CrossRoomForkHop, with_fork_prefix
 from mindroom.matrix.thread_history_result import thread_history_result
-from tests.conftest import bind_runtime_paths, make_visible_message, test_runtime_paths
 from tests.matrix_state_helpers import save_matrix_state
+from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
+from tests.support.turn_mocks import make_visible_message
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -1250,11 +1251,9 @@ async def test_stale_cached_parent_membership_denies_cross_room_prefix_and_provi
     from mindroom.agent_reply_membership import AgentReplyMembershipIndex  # noqa: PLC0415
     from mindroom.constants import THREAD_SUMMARY_CONTENT_KEY  # noqa: PLC0415
     from mindroom.thread_summary import automatic  # noqa: PLC0415
-    from tests.conftest import (  # noqa: PLC0415
-        fresh_thread_summary_baselines,
-        make_conversation_reader_mock,
-        serve_conversation_reader,
-    )
+    from tests.runtime_fixture_helpers import make_conversation_reader_mock  # noqa: PLC0415
+    from tests.support.delivery import serve_conversation_reader  # noqa: PLC0415
+    from tests.support.turn_inputs import fresh_thread_summary_baselines  # noqa: PLC0415
 
     fresh_thread_summary_baselines(monkeypatch)
 

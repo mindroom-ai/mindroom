@@ -39,9 +39,9 @@ from mindroom.llm.messages import Message, included_in_summary_input, is_continu
 from mindroom.llm.runs import AnyRunRecord, RunRecord, RunStatus, TeamRunRecord
 from mindroom.media_inputs import MediaInputs
 from mindroom.session_storage.types import ConversationSession
-from tests.conftest import seed_session
 from tests.llm.agno_dict_helpers import stored_run_record
 from tests.session_storage.goldens import LEGACY_AGNO3, loaded_sessions
+from tests.support.sessions import seed_session
 
 if TYPE_CHECKING:
     from pathlib import Path

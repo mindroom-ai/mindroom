@@ -32,24 +32,25 @@ from mindroom.reply_presentation import INTERRUPTED_RESPONSE_NOTE as _INTERRUPTE
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_sources import ResponseSources
 from tests.bot_helpers import make_test_agent_bot, unique_room_send_responses
-from tests.conftest import (
-    TEST_PASSWORD,
-    bind_runtime_paths,
-    install_model_providers,
-    install_runtime_journal_support,
-    make_matrix_client_mock,
-    patch_response_runner_module,
-    replace_delivery_gateway_deps,
-    replace_response_runner_deps,
-    request_envelope,
-    runtime_paths_for,
-    test_runtime_paths,
-    unwrap_extracted_collaborator,
-)
 from tests.fakes.scripted_model import ScriptedModel
 from tests.response_attempt_helpers import install_direct_response_admission
 from tests.response_runner_helpers import _noop_typing, stream_completion, streamed_answer
+from tests.runtime_fixture_helpers import (
+    bind_runtime_paths,
+    make_matrix_client_mock,
+    runtime_paths_for,
+    test_runtime_paths,
+)
 from tests.scripted_agent_helpers import stop_turn
+from tests.support.common import TEST_PASSWORD
+from tests.support.turn_deps import (
+    install_runtime_journal_support,
+    replace_delivery_gateway_deps,
+    replace_response_runner_deps,
+    unwrap_extracted_collaborator,
+)
+from tests.support.turn_inputs import request_envelope
+from tests.support.turn_mocks import install_model_providers, patch_response_runner_module
 
 if TYPE_CHECKING:
     from mindroom.bot import AgentBot

@@ -22,7 +22,7 @@ from mindroom.matrix_rtc.voice_agent import (
     _AuthorizedParticipantAudioInput,
     _drop_live_backlog_on_caller_speech,
 )
-from tests.conftest import SETTLE_TIMEOUT_SECONDS
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 
 if TYPE_CHECKING:
     from collections.abc import Callable

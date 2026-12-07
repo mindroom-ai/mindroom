@@ -62,18 +62,17 @@ from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
 from tests.approval_card_helpers import wait_for_pending_card
 from tests.approval_continuation_helpers import approval_continuation
-from tests.conftest import (
-    approval_manager_for_test,
-    bind_runtime_paths,
-    handle_card_response_for_test,
-    make_conversation_reader_mock,
-    make_matrix_client_mock,
-    make_relation_lookup,
-)
 from tests.egress_broker.conftest import account_store, allow_oauth_reuse, connect_account, worker_target
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.oauth_test_utils import corrupt_oauth_credential_payload
 from tests.reply_span_helpers import paused_for_approval
+from tests.runtime_fixture_helpers import (
+    bind_runtime_paths,
+    make_conversation_reader_mock,
+    make_matrix_client_mock,
+    make_relation_lookup,
+)
+from tests.support.approvals import approval_manager_for_test, handle_card_response_for_test
 from tests.tool_approval_helpers import gated_functions
 from tests.tool_job_helpers import (
     JOB_TEST_TIMEOUT,

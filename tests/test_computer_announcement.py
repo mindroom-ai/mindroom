@@ -32,8 +32,9 @@ from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.toolkits import adapt_toolkit
 from tests.agent_tool_helpers import detached_policy
 from tests.chat_ui_contract_fixture import make_chat_ui_context
-from tests.conftest import bind_runtime_paths, install_model_providers
 from tests.fakes.scripted_model import ScriptedModel
+from tests.runtime_fixture_helpers import bind_runtime_paths
+from tests.support.turn_mocks import install_model_providers
 from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:

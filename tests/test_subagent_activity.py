@@ -49,7 +49,6 @@ from mindroom.tool_jobs.runtime import register_background_runtime
 from mindroom.tool_system.events import ToolTraceEntry
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, serialize_tool_execution_identity
-from tests.conftest import make_turn_context
 from tests.delegation_helpers import (
     ScriptedAgents,
     _delegate_runtime_context,
@@ -60,6 +59,7 @@ from tests.delegation_helpers import (
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.identity_helpers import entity_ids
 from tests.subagent_activity_helpers import FrameRoom, make_snapshot
+from tests.support.turn_mocks import make_turn_context
 from tests.test_background_delegation import _identity as _background_identity
 from tests.test_background_delegation import _registered_reports
 from tests.test_delegation_direct_audit import _identity

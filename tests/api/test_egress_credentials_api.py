@@ -69,9 +69,9 @@ from tests.api.test_oauth_api import (
     _oauth_credential_context,
     _runtime_paths,
 )
-from tests.conftest import SETTLE_TIMEOUT_SECONDS
 from tests.oauth_test_utils import corrupt_oauth_credential_payload
 from tests.runtime_fakes import bind_test_embedded_runtime
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator

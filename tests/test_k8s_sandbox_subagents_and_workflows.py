@@ -109,7 +109,6 @@ from mindroom.workflow_runs.models import WorkflowRunState
 from mindroom.workflow_runs.peers import NodeRef, PeerUnreachableError, send
 from mindroom.workflow_runs.store import SupersededAttemptError
 from tests.access_schema_support import with_responder_access
-from tests.conftest import bind_runtime_paths
 from tests.delegation_helpers import (
     ScriptedAgents,
     _delegate_runtime_context,
@@ -117,6 +116,7 @@ from tests.delegation_helpers import (
     direct_failure_text,
 )
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
+from tests.runtime_fixture_helpers import bind_runtime_paths
 from tests.test_kubernetes_worker_backend import _backend, _named_backend, _named_spec
 from tests.test_kubernetes_worker_backend import _spec as _k8s_spec
 from tests.tool_job_helpers import tool_job_journal

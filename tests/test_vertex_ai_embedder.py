@@ -32,7 +32,7 @@ from mindroom.embeddings.factory import create_configured_embedder
 from mindroom.embeddings.health_state import capture_embedder_health_recorder, get_embedder_failure
 from mindroom.embeddings.signatures import effective_knowledge_embedder_signature
 from mindroom.embeddings.vertex_ai_embedder import VertexAIEmbedder
-from tests.conftest import bind_runtime_paths, test_runtime_paths
+from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
 
 if TYPE_CHECKING:
     from collections.abc import Iterator

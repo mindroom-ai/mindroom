@@ -20,7 +20,12 @@ from mindroom.room_tree import note as room_tree_note
 from mindroom.room_tree.note import _room_tree_note, with_room_tree
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import ToolRuntimeContext
-from tests.conftest import bind_runtime_paths, make_conversation_reader_mock, make_relation_lookup, test_runtime_paths
+from tests.runtime_fixture_helpers import (
+    bind_runtime_paths,
+    make_conversation_reader_mock,
+    make_relation_lookup,
+    test_runtime_paths,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine, Iterable

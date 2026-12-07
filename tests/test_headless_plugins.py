@@ -25,9 +25,9 @@ from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.plugin_imports import PluginValidationError
 from mindroom.tool_system.runtime_context import emit_custom_event
 from mindroom.workflow_runs.models import WorkflowRunState
-from tests.conftest import install_model_providers
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.minimal_agent_fixtures import ScriptedProvider, offered_tools
+from tests.support.turn_mocks import install_model_providers
 from tests.test_headless import _last_tool_result
 from tests.test_headless_mcp_minimal import _cli, _config, _forbidden
 from tests.test_plugins import _bump_mtime

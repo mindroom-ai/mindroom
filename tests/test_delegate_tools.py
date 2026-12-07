@@ -35,12 +35,6 @@ from tests.agent_tool_helpers import toolkit_offers
 from tests.authorization_helpers import (
     make_test_tool_runtime_context,
 )
-from tests.conftest import (
-    bind_runtime_paths,
-    make_conversation_reader_mock,
-    make_relation_lookup,
-    runtime_paths_for,
-)
 from tests.delegation_helpers import (
     _delegate_runtime_context,
     _runtime_paths,
@@ -49,6 +43,12 @@ from tests.delegation_helpers import (
 )
 from tests.fakes.knowledge import RecordingRefreshScheduler, published_index_lookup
 from tests.matrix_state_helpers import save_matrix_state
+from tests.runtime_fixture_helpers import (
+    bind_runtime_paths,
+    make_conversation_reader_mock,
+    make_relation_lookup,
+    runtime_paths_for,
+)
 from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:

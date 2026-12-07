@@ -30,7 +30,6 @@ from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.matrix.sync_continuity import SyncContinuityStore
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.tool_system.runtime_context import tool_runtime_context
-from tests.conftest import TEST_PASSWORD, make_matrix_client_mock
 from tests.contacts.test_tools import (
     BOB_ROOM,
     CAROL,
@@ -49,6 +48,8 @@ from tests.contacts.test_tools import (
     _stored,
     _terms,
 )
+from tests.runtime_fixture_helpers import make_matrix_client_mock
+from tests.support.common import TEST_PASSWORD
 from tests.test_generated_agents import CO_OWNER, OWNER, _load, _personal
 
 if TYPE_CHECKING:

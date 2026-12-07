@@ -38,7 +38,7 @@ from mindroom.model_defaults import OPENAI_EMBEDDING_DIMENSIONS
 from mindroom.orchestration.storage_preparation import prepare_configured_storage
 from mindroom.orchestrator import main
 from mindroom.storage_format import finalize_storage_format
-from tests.conftest import bind_runtime_paths, runtime_paths_for
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence

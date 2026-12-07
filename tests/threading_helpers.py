@@ -17,14 +17,14 @@ from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix.users import AgentMatrixUser
 from tests.access_schema_support import with_current_room_member_access
 from tests.bot_helpers import make_test_agent_bot
-from tests.conftest import (
-    TEST_PASSWORD,
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
     make_matrix_client_mock,
     runtime_paths_for,
     test_runtime_paths,
-    wrap_extracted_collaborators,
 )
+from tests.support.common import TEST_PASSWORD
+from tests.support.turn_deps import wrap_extracted_collaborators
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Sequence

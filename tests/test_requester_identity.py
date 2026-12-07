@@ -24,8 +24,8 @@ from mindroom.requester_identity import (
     is_persisted_managed_entity_id,
     resolve_human_requester_alias,
 )
-from tests.conftest import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 from tests.matrix_state_helpers import save_matrix_state
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 
 if TYPE_CHECKING:
     from collections.abc import Callable

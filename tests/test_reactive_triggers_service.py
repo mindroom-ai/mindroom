@@ -89,20 +89,19 @@ from mindroom.turn_restrictions import (
 )
 from tests.access_schema_support import joined_member_state_response
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import (
-    SETTLE_TIMEOUT_SECONDS,
-    bind_runtime_paths,
-    loop_runs_while_blocked,
-    make_matrix_client_mock,
-    make_relation_lookup,
-    orchestrator_runtime_paths,
-    runtime_paths_for,
-    test_runtime_paths,
-)
 from tests.contacts.test_admission import CONTACT_ROOM, _contact
 from tests.contacts.test_admission import _setup as _contact_setup
 from tests.identity_helpers import entity_ids
 from tests.matrix_state_helpers import save_matrix_state
+from tests.runtime_fixture_helpers import (
+    bind_runtime_paths,
+    make_matrix_client_mock,
+    make_relation_lookup,
+    runtime_paths_for,
+    test_runtime_paths,
+)
+from tests.support.common import SETTLE_TIMEOUT_SECONDS, loop_runs_while_blocked
+from tests.support.config_reload import orchestrator_runtime_paths
 from tests.test_generated_agents import CO_OWNER
 
 if TYPE_CHECKING:

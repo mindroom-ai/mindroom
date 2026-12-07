@@ -43,8 +43,9 @@ from mindroom.matrix.users import (
 from mindroom.matrix_identifiers import agent_username_localpart
 from mindroom.orchestration.runtime import is_permanent_startup_error
 from mindroom.orchestrator import _MultiAgentOrchestrator
-from tests.conftest import TEST_ACCESS_TOKEN, TEST_PASSWORD
 from tests.matrix_state_helpers import save_matrix_state
+from tests.runtime_fixture_helpers import TEST_ACCESS_TOKEN
+from tests.support.common import TEST_PASSWORD
 
 if TYPE_CHECKING:
     from pathlib import Path

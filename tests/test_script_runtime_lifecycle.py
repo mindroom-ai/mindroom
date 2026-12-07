@@ -92,14 +92,10 @@ from mindroom.workers.backend import WorkerBackendError
 from mindroom.workers.backends._lifecycle import WorkerLocks
 from mindroom.workers.models import ConfiguredWorkerBackend, WorkerHandle, WorkerSpec
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import (
-    SETTLE_TIMEOUT_SECONDS,
-    bound_worker_launch_config,
-    initialize_approval_store_for_test,
-    loop_runs_while_blocked,
-    make_conversation_reader_mock,
-    make_relation_lookup,
-)
+from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_relation_lookup
+from tests.support.approvals import initialize_approval_store_for_test
+from tests.support.common import SETTLE_TIMEOUT_SECONDS, loop_runs_while_blocked
+from tests.support.turn_inputs import bound_worker_launch_config
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator

@@ -47,13 +47,13 @@ from mindroom.tool_system.runtime_context import current_execution_identity, too
 from mindroom.tool_system.tool_function import ToolFunction, ToolGate
 from mindroom.tool_system.tool_schema import tool_parameters
 from mindroom.tool_system.toolkit_connections import RetainedToolkitCleanups
-from tests.conftest import (
+from tests.oauth_test_utils import publish_oauth_credentials
+from tests.support.plugins import (
     GENERATION_PROBE_TOOL,
     publish_test_plugins,
     register_test_tool,
     write_generation_probe_plugin,
 )
-from tests.oauth_test_utils import publish_oauth_credentials
 from tests.test_mcp_manager import _FakeClientSession, _patch_manager, _tool
 from tests.test_script_tool_broker import _routed_connection_calculator
 from tests.test_tool_hooks import _tool_runtime_context

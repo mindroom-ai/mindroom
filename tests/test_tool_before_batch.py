@@ -22,8 +22,9 @@ from mindroom.llm.messages import Message
 from mindroom.llm.runs import FailingTool, RunRecord, TeamRunRecord, ToolExecution
 from mindroom.llm.usage import RunMetrics
 from tests.agent_loop.helpers import add, context, echo, gated, run_loop, run_record, spec, toolkit
-from tests.conftest import bind_runtime_paths, publish_hook_plugin, test_runtime_paths
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
+from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
+from tests.support.plugins import publish_hook_plugin
 
 if TYPE_CHECKING:
     from collections.abc import Sequence

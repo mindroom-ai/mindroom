@@ -79,10 +79,10 @@ from mindroom.tool_system.tool_function import ToolOutcome
 from mindroom.tool_system.toolkits import adapt_toolkit
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, resolve_worker_target
 from tests.agent_loop.helpers import run_loop, spec
-from tests.conftest import loop_runs_while_blocked
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import persist_entity_accounts
 from tests.oauth_test_utils import corrupt_oauth_credential_payload, publish_oauth_credentials
+from tests.support.common import loop_runs_while_blocked
 from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:

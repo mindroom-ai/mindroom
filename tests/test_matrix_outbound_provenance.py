@@ -11,7 +11,7 @@ from mindroom.matrix.large_messages import prepare_large_message
 from mindroom.matrix.provenance import TurnOutput, stamped
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT, TurnSource
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, UNRESTRICTED, GitHubPRScope, TurnRestrictions
-from tests.conftest import make_matrix_client_mock
+from tests.runtime_fixture_helpers import make_matrix_client_mock
 
 _POLICY = TurnRestrictions(
     frozenset({AUTOMATION_WRITE_CAPABILITY}),

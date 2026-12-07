@@ -56,7 +56,7 @@ from mindroom.session_storage.types import ConversationSession
 from mindroom.slack.legacy_watch_migration import migrate_startup_slack_watches
 from mindroom.storage_format import finalize_storage_format
 from mindroom.tool_system.worker_routing import agent_state_root_path, worker_dir_name, worker_root_path
-from tests.conftest import seed_session
+from tests.support.sessions import seed_session
 
 if TYPE_CHECKING:
     import os

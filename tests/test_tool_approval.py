@@ -80,18 +80,17 @@ from mindroom.tools import approved_egress as _approved_egress  # noqa: F401 - r
 from mindroom.tools import config_manager as _config_manager  # noqa: F401 - registers the approval exemptions
 from tests.approval_card_helpers import card_is_terminal, card_view
 from tests.approval_continuation_helpers import approval_continuation
-from tests.conftest import (
-    FakeApprovalTransport,
-    approval_manager_for_test,
-    approval_transport_for_test,
-    bind_runtime_paths,
-    handle_card_response_for_test,
-    initialize_approval_store_for_test,
-    test_runtime_paths,
-)
 from tests.identity_helpers import persist_entity_accounts
 from tests.journal_membership_helpers import admit_room_membership
 from tests.reply_span_helpers import paused_for_approval
+from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
+from tests.support.approvals import (
+    FakeApprovalTransport,
+    approval_manager_for_test,
+    approval_transport_for_test,
+    handle_card_response_for_test,
+    initialize_approval_store_for_test,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Generator

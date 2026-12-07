@@ -27,8 +27,9 @@ from mindroom.tool_system.invocation import ToolCallContext
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.plugins import ConfigPlugins, config_plugins, prepare_plugins, publish_plugins
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
-from tests.conftest import publish_test_plugins, test_runtime_paths
 from tests.delegation_helpers import _delegate_runtime_context
+from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.plugins import publish_test_plugins
 from tests.tool_job_helpers import (
     ResolvingMembership,
     completed_delegation_job,

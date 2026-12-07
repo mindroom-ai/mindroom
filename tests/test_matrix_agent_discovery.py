@@ -18,13 +18,13 @@ from mindroom.matrix.room_membership import ensure_room_membership_synced
 from mindroom.message_target import MessageTarget
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import (
+from tests.identity_helpers import actual_entity_usernames, entity_ids
+from tests.runtime_fixture_helpers import (
     make_conversation_reader_mock,
     make_matrix_client_mock,
     make_relation_lookup,
     test_runtime_paths,
 )
-from tests.identity_helpers import actual_entity_usernames, entity_ids
 
 if TYPE_CHECKING:
     from pathlib import Path

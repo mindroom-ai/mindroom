@@ -32,7 +32,8 @@ from mindroom.tool_system.tool_function import ToolOutcome
 from mindroom.tool_system.toolkits import adapt_callable
 from tests.agent_loop.helpers import context as run_context
 from tests.agent_tool_helpers import detached_policy
-from tests.conftest import SETTLE_TIMEOUT_SECONDS, test_runtime_paths
+from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.test_agent_tool_calls import _catalog, _events, _toolkit
 from tests.test_matrix_rtc_call_tools import (
     _CALL_CONTEXT,

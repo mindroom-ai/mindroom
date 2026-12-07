@@ -47,9 +47,9 @@ from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.follow_ups import follow_up_event
 from mindroom.turn_record import TurnRecord
 from tests.access_schema_support import refresh_memberships
-from tests.conftest import unwrap_extracted_collaborator
 from tests.matrix_state_helpers import save_matrix_state
 from tests.response_runner_helpers import _bot, _plain_request, _target
+from tests.support.turn_deps import unwrap_extracted_collaborator
 from tests.test_turn_store import _redact_through, _store_with_storage
 
 if TYPE_CHECKING:

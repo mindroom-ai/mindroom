@@ -12,7 +12,8 @@ from mindroom.config.main import Config
 from mindroom.matrix import rooms as matrix_rooms
 from mindroom.matrix import users as matrix_users
 from mindroom.matrix.state import MatrixState
-from tests.conftest import bind_runtime_paths, orchestrator_runtime_paths, runtime_paths_for
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for
+from tests.support.config_reload import orchestrator_runtime_paths
 
 if TYPE_CHECKING:
     from pathlib import Path

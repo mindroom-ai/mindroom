@@ -23,12 +23,8 @@ from mindroom.room_settings import THREAD_MODE, on_thread_mode_change, refresh_r
 from tests.authorization_helpers import (
     make_test_command_handler_context,
 )
-from tests.conftest import (
-    bind_runtime_paths,
-    runtime_paths_for,
-    test_runtime_paths,
-)
 from tests.room_settings_helpers import RoomStateHomeserver, set_room_thread_mode_override
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 
 if TYPE_CHECKING:
     from pathlib import Path

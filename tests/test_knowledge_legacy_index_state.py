@@ -29,8 +29,8 @@ from mindroom.knowledge.registry import get_published_index, published_index_sto
 from mindroom.knowledge.vector_store import KnowledgeCollection, list_collection_names
 from mindroom.orchestration.storage_preparation import prepare_runtime_storage
 from mindroom.storage_format import finalize_storage_format
-from tests.conftest import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 from tests.knowledge_test_support import install_knowledge_embedder, row_paths
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence

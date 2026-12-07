@@ -107,7 +107,6 @@ from mindroom.turn_restrictions import (
 )
 from tests.approval_card_helpers import card_is_terminal, pending_card, resolve_card_event, terminal_edit
 from tests.approval_continuation_helpers import advance_continuation, approval_continuation, claim_continuation
-from tests.conftest import SETTLE_TIMEOUT_SECONDS, postgres_journal_schema_url
 from tests.journal_helpers import PlanRecorder, membership_position, record_room_history_recovery, sqlite_plan_database
 from tests.journal_membership_helpers import admit_room_membership
 from tests.reply_span_helpers import (
@@ -117,6 +116,8 @@ from tests.reply_span_helpers import (
     reply_span,
     seed_finished_reply,
 )
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.postgres import postgres_journal_schema_url
 
 if TYPE_CHECKING:
     from collections.abc import (

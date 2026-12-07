@@ -21,21 +21,20 @@ from mindroom.reply_presentation import Segment
 from mindroom.streaming import StreamCompletion
 from tests.access_schema_support import with_current_room_member_access
 from tests.bot_helpers import make_test_agent_bot, owned_matrix_login
-from tests.conftest import (
-    TEST_ACCESS_TOKEN,
-    TEST_PASSWORD,
-    bind_runtime_paths,
-    drain_coalescing,
-    install_model_providers,
-    install_runtime_journal_support,
-    make_matrix_client_mock,
-    patch_response_runner_module,
-    runtime_paths_for,
-)
 from tests.fakes.scripted_model import ScriptedModel, answer
 from tests.response_attempt_helpers import install_direct_response_admission
 from tests.response_runner_helpers import streamed_answer
 from tests.runtime_fakes import ready_runtime
+from tests.runtime_fixture_helpers import (
+    TEST_ACCESS_TOKEN,
+    bind_runtime_paths,
+    make_matrix_client_mock,
+    runtime_paths_for,
+)
+from tests.support.common import TEST_PASSWORD
+from tests.support.turn_deps import install_runtime_journal_support
+from tests.support.turn_inputs import drain_coalescing
+from tests.support.turn_mocks import install_model_providers, patch_response_runner_module
 from tests.threading_helpers import seed_thread_history
 
 if TYPE_CHECKING:

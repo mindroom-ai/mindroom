@@ -24,7 +24,7 @@ from mindroom.tool_system.tool_function import ToolFunction
 from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
 from mindroom.tool_system.worker_routing import resolve_worker_target
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import test_runtime_paths
+from tests.runtime_fixture_helpers import test_runtime_paths
 
 if TYPE_CHECKING:
     from pathlib import Path

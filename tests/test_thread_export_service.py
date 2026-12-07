@@ -20,7 +20,7 @@ from mindroom.thread_export.service import (
     export_threads_to_sources,
 )
 from mindroom.thread_export.storage import _ROOT_MARKER_FILENAME, _ROOT_MARKER_TEXT, prepare_export_root
-from tests.conftest import runtime_paths_for
+from tests.runtime_fixture_helpers import runtime_paths_for
 from tests.thread_export_helpers import (
     mark_thread_export_root,
     successful_group_result,

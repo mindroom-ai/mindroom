@@ -34,16 +34,15 @@ from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import (
+from tests.history_helpers import _plugin
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
     make_conversation_reader_mock,
     make_relation_lookup,
     runtime_paths_for,
-    seed_session,
-    seed_session_row,
     test_runtime_paths,
 )
-from tests.history_helpers import _plugin
+from tests.support.sessions import seed_session, seed_session_row
 
 if TYPE_CHECKING:
     from collections.abc import Callable

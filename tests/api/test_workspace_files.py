@@ -28,7 +28,7 @@ from mindroom.constants import resolve_runtime_paths
 from mindroom.workspace_files import operations, watch
 from tests.access_schema_support import joined_members_response
 from tests.api.test_plugin_room_agents import ALICE, BOB, CAROL, ROOM, _agents, _Room, _room, _turn_root
-from tests.conftest import test_runtime_paths
+from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.test_plugin_client_stream import _serving
 from tests.workspace_files.test_watch import broken_scan
 

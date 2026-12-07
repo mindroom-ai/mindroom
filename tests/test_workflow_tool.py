@@ -55,8 +55,8 @@ from mindroom.workflow_runs.models import WorkflowNode, WorkflowNodeState, Workf
 from mindroom.workflow_runs.start import reserve_workflow
 from tests.access_schema_support import with_responder_access
 from tests.agent_tool_helpers import toolkit_offers
-from tests.conftest import SETTLE_TIMEOUT_SECONDS
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.test_tool_hooks import _plugin
 from tests.tool_job_helpers import (
     job_actor,

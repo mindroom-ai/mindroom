@@ -25,9 +25,10 @@ from mindroom.matrix.state import MatrixState
 from mindroom.matrix.users import _register_user
 from mindroom.requester_identity import mindroom_user_id
 from mindroom.startup_errors import PermanentStartupError
-from tests.conftest import TEST_ACCESS_TOKEN, TEST_PASSWORD
 from tests.listener_helpers import record_probe_sockets
 from tests.matrix_state_helpers import save_matrix_state
+from tests.runtime_fixture_helpers import TEST_ACCESS_TOKEN
+from tests.support.common import TEST_PASSWORD
 
 if TYPE_CHECKING:
     from collections.abc import Callable

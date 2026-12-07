@@ -16,16 +16,11 @@ from mindroom.matrix.users import AgentMatrixUser
 from mindroom.turn_record import TurnRecord
 from tests.access_schema_support import with_current_room_member_access
 from tests.bot_helpers import make_test_agent_bot
-from tests.conftest import (
-    TEST_PASSWORD,
-    bind_runtime_paths,
-    drain_coalescing,
-    install_edit_regeneration_mock,
-    install_runtime_journal_support,
-    make_matrix_client_mock,
-    test_runtime_paths,
-)
 from tests.response_attempt_helpers import install_direct_response_admission
+from tests.runtime_fixture_helpers import bind_runtime_paths, make_matrix_client_mock, test_runtime_paths
+from tests.support.common import TEST_PASSWORD
+from tests.support.turn_deps import install_edit_regeneration_mock, install_runtime_journal_support
+from tests.support.turn_inputs import drain_coalescing
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable

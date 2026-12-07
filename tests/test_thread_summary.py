@@ -103,17 +103,13 @@ from mindroom.turn_policy import DispatchPlan, PreparedDispatch
 from mindroom.turn_record import SourceDisposition, TurnRecord
 from mindroom.turns.dispatch import TurnDispatchDeps, TurnDispatcher, _PreparedTextDispatch
 from mindroom.turns.facts import IngressFacts
-from tests.conftest import (
-    fresh_thread_summary_baselines,
-    install_model_providers,
-    make_conversation_reader_mock,
-    make_matrix_client_mock,
-    serve_conversation_reader,
-    summarized_lines,
-)
 from tests.fakes.scripted_model import Await, ScriptedModel, answer
 from tests.identity_helpers import persist_entity_accounts
 from tests.providers.golden_support import SentRequest, httpx2_transport
+from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_matrix_client_mock
+from tests.support.delivery import serve_conversation_reader, summarized_lines
+from tests.support.turn_inputs import fresh_thread_summary_baselines
+from tests.support.turn_mocks import install_model_providers
 from tests.test_conversation_hydration import encrypted
 from tests.test_thread_export_projected_history import PRINCIPAL as _PROJECTION_PRINCIPAL
 from tests.test_thread_export_projected_history import ROOM as _PROJECTION_ROOM

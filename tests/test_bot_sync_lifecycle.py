@@ -30,9 +30,9 @@ from mindroom.plugin_http import ClientUser, RoomMessenger
 from mindroom.response_admission import ResponseAdmissionRefusedError
 from mindroom.runtime_shutdown import ENTITY_REMOVED_SHUTDOWN, ORDERLY_SHUTDOWN, SYNC_RESTART_SHUTDOWN, ShutdownBudget
 from mindroom.turn_record import TurnRecord
-from tests.conftest import SETTLE_TIMEOUT_SECONDS
 from tests.journal_helpers import admit_dispatch_event
 from tests.runtime_fakes import ReadyRuntime
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.threading_helpers import (
     ThreadingBehaviorTestBase,
     _make_client_mock,

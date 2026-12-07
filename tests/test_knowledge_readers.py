@@ -36,8 +36,8 @@ from mindroom.knowledge.readers import (
     read_knowledge_file,
 )
 from mindroom.knowledge.vector_store import KnowledgeCollection
-from tests.conftest import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 from tests.knowledge_test_support import _FakeEmbedder, collection_meta
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 
 if TYPE_CHECKING:
     from collections.abc import Callable

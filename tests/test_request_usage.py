@@ -23,7 +23,7 @@ from mindroom.session_storage.legacy_agno3_schema import AgnoTableNames, agno_ru
 from mindroom.session_storage.schema import usage_upsert_sql
 from mindroom.session_storage.types import ConversationSession
 from mindroom.usage.stats import collect_admin_usage
-from tests.conftest import persist_runs, seed_session_row
+from tests.support.sessions import persist_runs, seed_session_row
 
 if TYPE_CHECKING:
     from pathlib import Path

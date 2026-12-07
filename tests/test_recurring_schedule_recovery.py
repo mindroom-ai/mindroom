@@ -28,8 +28,7 @@ from mindroom.scheduling import recurring_schedule
 from mindroom.scheduling import runtime as scheduling
 from mindroom.scheduling.recurring_schedule import prepare_recurring_delivery
 from mindroom.scheduling.tasks import CronSchedule, ScheduledWorkflow, scheduled_cron_timezone
-from tests.conftest import delivered_matrix_event, delivered_matrix_side_effect
-from tests.conftest import test_runtime_paths as runtime_paths
+from tests.runtime_fixture_helpers import test_runtime_paths as runtime_paths
 from tests.scheduling_helpers import (
     persist_schedule_writer,
     run_cron_task,
@@ -37,6 +36,7 @@ from tests.scheduling_helpers import (
     scheduling_bot,
     serve_task_state_events,
 )
+from tests.support.delivery import delivered_matrix_event, delivered_matrix_side_effect
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable

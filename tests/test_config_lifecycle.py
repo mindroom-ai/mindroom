@@ -25,13 +25,9 @@ from mindroom.orchestration.config_lifecycle import _ReplacementDrainState
 from mindroom.orchestration.runtime import create_logged_task
 from mindroom.response_admission import ResponseAdmissionGate
 from tests.api.conftest import request_for, save_config
-from tests.conftest import (
-    SETTLE_TIMEOUT_SECONDS,
-    bind_runtime_paths,
-    make_config_reload_lifecycle,
-    published_config_load,
-    test_runtime_paths,
-)
+from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.config_reload import make_config_reload_lifecycle, published_config_load
 
 if TYPE_CHECKING:
     from pathlib import Path

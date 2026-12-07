@@ -31,8 +31,8 @@ from mindroom.tool_system.plugins import config_plugins, prepare_plugins
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.toolkits import toolkit_function_names
 from tests.agent_tool_helpers import toolkit_offers
-from tests.conftest import publish_test_plugins
 from tests.oauth_test_utils import publish_oauth_credentials
+from tests.support.plugins import publish_test_plugins
 
 if TYPE_CHECKING:
     from pathlib import Path

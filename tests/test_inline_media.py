@@ -51,7 +51,7 @@ from mindroom.tool_system.runtime_context import (
 )
 from tests.access_schema_support import with_current_room_member_access
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import bind_runtime_paths, make_relation_lookup
+from tests.runtime_fixture_helpers import bind_runtime_paths, make_relation_lookup
 from tests.test_media_delivery import image_bytes
 
 if TYPE_CHECKING:

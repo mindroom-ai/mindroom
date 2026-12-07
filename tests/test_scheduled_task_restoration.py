@@ -13,13 +13,9 @@ from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.matrix.client_room_admin import RoomJoinOutcome
 from mindroom.matrix.users import AgentMatrixUser
 from tests.bot_helpers import make_test_agent_bot
-from tests.conftest import (
-    bind_runtime_paths,
-    install_runtime_journal_support,
-    make_matrix_client_mock,
-    orchestrator_runtime_paths,
-    runtime_paths_for,
-)
+from tests.runtime_fixture_helpers import bind_runtime_paths, make_matrix_client_mock, runtime_paths_for
+from tests.support.config_reload import orchestrator_runtime_paths
+from tests.support.turn_deps import install_runtime_journal_support
 
 if TYPE_CHECKING:
     from pathlib import Path
