@@ -44,9 +44,9 @@ __all__ = [
 
 _NAME = re.compile(r"[a-z][a-z0-9_-]{0,63}")
 _METADATA_ATTR = "__mindroom_command_metadata__"
-MAX_ALIASES = 16
-MAX_SYNTAX_LENGTH = 160
-MAX_DESCRIPTION_LENGTH = 300
+_MAX_ALIASES = 16
+_MAX_SYNTAX_LENGTH = 160
+_MAX_DESCRIPTION_LENGTH = 300
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,8 +93,8 @@ def _command_spellings(name: str, aliases: Sequence[str]) -> tuple[str, tuple[st
     if isinstance(aliases, str):
         msg = "Command aliases must be a sequence of names, not a string"
         raise TypeError(msg)
-    if len(aliases) > MAX_ALIASES:
-        msg = f"Command {name!r} may have at most {MAX_ALIASES} aliases"
+    if len(aliases) > _MAX_ALIASES:
+        msg = f"Command {name!r} may have at most {_MAX_ALIASES} aliases"
         raise PluginValidationError(msg)
     name, *alias_names = (spelling.lower() for spelling in (name, *aliases))
     for spelling in (name, *alias_names):
@@ -120,12 +120,12 @@ def command(
     """Declare an async chat command in a plugin's tools or hooks module."""
     name, alias_names = _command_spellings(name, aliases)
     # Python str lengths count Unicode code points, as required by the catalog.
-    if not description.strip() or len(description) > MAX_DESCRIPTION_LENGTH:
-        msg = f"Command description must be non-empty and at most {MAX_DESCRIPTION_LENGTH} characters"
+    if not description.strip() or len(description) > _MAX_DESCRIPTION_LENGTH:
+        msg = f"Command description must be non-empty and at most {_MAX_DESCRIPTION_LENGTH} characters"
         raise ValueError(msg)
     syntax = f"/{name}" if syntax is None else syntax
-    if not syntax.startswith("/") or len(syntax) > MAX_SYNTAX_LENGTH:
-        msg = f"Command syntax must start with '/' and be at most {MAX_SYNTAX_LENGTH} characters"
+    if not syntax.startswith("/") or len(syntax) > _MAX_SYNTAX_LENGTH:
+        msg = f"Command syntax must start with '/' and be at most {_MAX_SYNTAX_LENGTH} characters"
         raise ValueError(msg)
     metadata = CommandMetadata(
         name,

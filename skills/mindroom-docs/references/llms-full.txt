@@ -23028,6 +23028,27 @@ An agent whose code execution tools run in the primary process instead of a work
 Plugins can ship typed event hooks for message enrichment, response transformation, lifecycle observation, tool-call gating, reactions, schedules, and custom events.
 See [Hooks](https://docs.mindroom.chat/hooks/) for the `@hook` decorator, events, execution modes, timeouts and errors, the hook context and Matrix helpers, and testing.
 
+## Chat commands
+
+Use `@command` from `mindroom.plugin_api` in the plugin's tools or hooks module, and declare `"mindroom_plugin_api": "1.57"` in its manifest.
+
+```python
+from mindroom.plugin_api import CommandContext, command
+
+
+@command("greet", description="Send a greeting", syntax="/greet [name]", aliases=("hello",))
+async def greet(ctx: CommandContext) -> str:
+    return f"Hello, {ctx.args_text or 'there'}!"
+```
+
+Room users can run `/greet` or `!greet` and find it under `/help` or `/help greet`.
+Names and aliases are case-insensitive and cannot shadow another command or built-in, even if they differ only by hyphens or underscores.
+Return text to reply in the same conversation, or `None` to finish without sending a reply.
+Use `ctx.plugin_context` for this plugin's settings and state directory.
+Set `admin_only=True` to require a platform administrator and `allow_entity_for_human=True` to let an agent run the command on a person's behalf.
+A contact counterparty cannot invoke a plugin command as the room's local owner, and a turn carrying capability denials cannot invoke one at all.
+Set `side_effects=True` for a command that changes state so recovery does not repeat an interrupted invocation.
+
 ## Automations
 
 An automation is a check a plugin runs on each agent's cron schedule; when the check finds work, the agent answers a visible prompt, and code steps decide what happens after each answer.
