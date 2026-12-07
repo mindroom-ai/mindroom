@@ -6041,6 +6041,24 @@ def test_kubernetes_worker_lookup_reads_one_deployment_and_checks_ownership() ->
     assert apps_api.raw_list_count == prior_lists
 
 
+@pytest.mark.parametrize("label", ["mindroom.ai/tenant", "mindroom.ai/component"])
+def test_kubernetes_worker_lookup_rejects_deployment_outside_discovery_scope(label: str) -> None:
+    """A matching worker key is not enough when the Deployment would be excluded by the fleet selector."""
+    backend, apps_api, _core_api = _backend()
+    running = backend.ensure_worker(_spec(_TEST_SCOPED_WORKER_KEY_A), now=0.0)
+    deployment = apps_api.deployments[running.worker_id]
+    assert label in deployment.metadata.labels
+    deployment.metadata.labels[label] = "other"
+    assert backend.list_workers() == []
+    apps_api.read_names.clear()
+    prior_lists = apps_api.raw_list_count
+
+    assert backend.get_worker(running.worker_key) is None
+
+    assert apps_api.read_names == [running.worker_id]
+    assert apps_api.raw_list_count == prior_lists
+
+
 def test_kubernetes_backend_list_workers_is_scoped_to_backend_labels() -> None:
     """Worker discovery should stay confined to this backend's label set within a shared namespace."""
     backend, apps_api, _core_api = _backend()

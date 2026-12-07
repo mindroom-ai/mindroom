@@ -580,12 +580,13 @@ class _KubernetesWorkerBackend:
             )
 
     def get_worker(self, worker_key: str, *, now: float | None = None) -> WorkerHandle | None:
-        """Read one deployment and verify it belongs to the requested worker key."""
+        """Read one in-scope Deployment for the requested worker key."""
         timestamp = time.time() if now is None else now
         deployment = self._resources.read_deployment(self._worker_id(worker_key))
         if (
             deployment is None
             or (deployment.metadata.annotations or {}).get(resources.ANNOTATION_WORKER_KEY) != worker_key
+            or not self._resources.matches_discovery_labels(deployment)
         ):
             return None
         return self._handle_from_deployment(deployment, now=timestamp)

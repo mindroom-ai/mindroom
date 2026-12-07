@@ -118,6 +118,7 @@ def _manager_stub(**fields: object) -> SimpleNamespace:
             "begin_shutdown": AsyncMock(),
             "begin_startup_reconciliation": AsyncMock(),
             "end_startup_reconciliation": AsyncMock(),
+            "is_run_busy": lambda _run_id: False,
             **fields,
         },
     )
@@ -2657,6 +2658,72 @@ async def test_reconciliation_touches_live_worker_before_status_check(tmp_path: 
     await _reconcile_once(runtime)
 
     assert backend.actions == [f"touch:{run.worker_key}", "reconcile:run-1"]
+
+
+@pytest.mark.asyncio
+async def test_reconciliation_defers_in_flight_launch_but_cleans_abandoned_start(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A workflow cold start cannot delay follow-up maintenance or cleanup of an abandoned launch."""
+    paths = _runtime_paths(tmp_path)
+    store = ScriptRunStore(paths)
+    backend = _LaunchingBackend(runtime_paths=paths)
+    broker = ScriptToolBroker(store=store, runtime_resolver=_ApprovalSettlementResolver())
+    manager = ScriptRunManager(
+        store=store,
+        broker=broker,
+        worker_backend=backend,
+        worker_client=_LaunchingWorkerClient(),
+        gateway_url="http://primary.test/api/script-gateway",
+    )
+    runtime = _lifecycle(paths, manager=manager, pass_timeout_seconds=_LOADED_HOST_PASS_TIMEOUT_SECONDS)
+    runtime._publish_worker_lease(_Lease(backend))
+    after_reconcile = runtime.after_reconcile = AsyncMock()
+    abandoned = _run(paths, run_id=f"script-{'a' * 32}", state=ScriptRunState.STARTING)
+    assert abandoned.worker_key is not None
+    abandoned_key = script_worker_key_for_run(abandoned.worker_key, abandoned.run_id)
+    store.create_run(replace(abandoned, worker_key=abandoned_key, worker_id=None))
+    context = make_test_tool_runtime_context(
+        agent_name=abandoned.agent_name,
+        requester_id=abandoned.owner_user_id,
+        target=MessageTarget.resolve(abandoned.room_id, abandoned.thread_root_event_id, None),
+        config=_config(),
+        runtime_paths=paths,
+        client=SimpleNamespace(),
+        relations=make_relation_lookup(),
+        conversation_reader=make_conversation_reader_mock(),
+    )
+    in_cold_start = threading.Event()
+    release_start = threading.Event()
+    ensure_worker = backend.ensure_worker
+
+    def blocked_ensure_worker(spec: WorkerSpec) -> WorkerHandle:
+        in_cold_start.set()
+        assert release_start.wait(timeout=SETTLE_TIMEOUT_SECONDS)
+        return ensure_worker(spec)
+
+    monkeypatch.setattr(backend, "ensure_worker", blocked_ensure_worker)
+    launch = asyncio.create_task(manager.run(context, source="print('ok')\n", workflow_run_id="workflow-1"))
+    try:
+        assert await asyncio.to_thread(in_cold_start.wait, SETTLE_TIMEOUT_SECONDS)
+        [starting] = [run for run in store.list_runs(include_finished=False) if run.workflow_run_id == "workflow-1"]
+        assert starting.state is ScriptRunState.STARTING
+        assert starting.worker_id is None
+
+        with capture_logs() as logs:
+            await runtime._run_complete_pass()
+
+        assert "script_maintenance_pass_timeout" not in {entry["event"] for entry in logs}
+        after_reconcile.assert_awaited_once_with()
+        assert store.get_run(starting.run_id) == starting
+        assert store.get_run(abandoned.run_id).state is ScriptRunState.INTERRUPTED
+        assert backend.actions == [f"retire:{abandoned_key}"]
+    finally:
+        release_start.set()
+        launched = await launch
+        await runtime._release_current_worker_lease()
+    assert launched.state is ScriptRunState.RUNNING
 
 
 @pytest.mark.asyncio

@@ -922,6 +922,9 @@ class ScriptRuntimeLifecycle:
 
         async def reconcile_run(run: ScriptRunRecord) -> None:
             async with semaphore:
+                # A live launch owns the run lock through worker allocation. Abandoned starts have no lock holder.
+                if self.manager.is_run_busy(run.run_id):
+                    return
                 try:
                     await self.manager.reconcile_durable(run_id=run.run_id)
                 except ScriptRunNotFoundError:

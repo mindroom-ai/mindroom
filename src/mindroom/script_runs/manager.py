@@ -722,6 +722,11 @@ class ScriptRunManager:
         )
         return [run for run in runs if run.run_kind == "script"]
 
+    def is_run_busy(self, run_id: str) -> bool:
+        """Return whether an in-process operation currently holds the run lock."""
+        lock = self._run_locks.get(run_id)
+        return lock is not None and lock.locked()
+
     async def reconcile_durable(
         self,
         *,
