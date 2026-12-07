@@ -572,7 +572,7 @@ async def _register_user_with_token_via_nio(
     runtime_paths: RuntimePaths,
 ) -> str:
     """Fallback to matrix-nio's interactive registration for spec-strict homeservers."""
-    async with matrix_client(homeserver, user_id=user_id, runtime_paths=runtime_paths) as client:
+    async with matrix_client(homeserver, runtime_paths, user_id, same_origin_redirects_only=True) as client:
         response = await client.register_with_token(
             username=username,
             password=password,

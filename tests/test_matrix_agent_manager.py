@@ -17,6 +17,8 @@ import httpx
 import nio
 import pytest
 import yaml
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 from nio.durable import DurableSyncConfig
 
 from mindroom import constants as constants_mod
@@ -594,6 +596,61 @@ class TestMatrixRegistration:
             )
             mock_client.login.assert_not_called()
             mock_client.set_displayname.assert_called_once_with("Test User")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", [307, 308])
+    async def test_file_registration_token_cannot_follow_a_cross_origin_uiaa_redirect(
+        self,
+        tmp_path: Path,
+        status: int,
+    ) -> None:
+        """A token-bearing UIAA POST reaches the bound homeserver but is not replayed at another origin."""
+        register_path = "/_matrix/client/v3/register"
+        stage = "m.login.registration_token"
+        challenge = {"session": "uiaa-session", "flows": [{"stages": [stage]}], "params": {}}
+        error = {"errcode": "M_BAD_JSON", "error": "Registration redirected"}
+        stages: list[str | None] = []
+        foreign_posts: list[str] = []
+
+        async def foreign(request: web.Request) -> web.Response:
+            foreign_posts.append(request.path)
+            return web.json_response(error, status=400)
+
+        foreign_app = web.Application()
+        foreign_app.router.add_post(register_path, foreign)
+        async with TestServer(foreign_app) as other:
+
+            async def register(request: web.Request) -> web.Response:
+                auth = (await request.json())["auth"]
+                stages.append(auth.get("type"))
+                if auth.get("type") != stage:
+                    return web.json_response(challenge, status=401)
+                assert auth["token"] == TEST_ACCESS_TOKEN
+                return web.json_response(error, status=status, headers={"Location": str(other.make_url(register_path))})
+
+            app = web.Application()
+            app.router.add_post(register_path, register)
+            async with TestServer(app) as server:
+                homeserver = str(server.make_url(""))
+                (tmp_path / ".env").write_text(
+                    f"MATRIX_HOMESERVER={homeserver}\nMATRIX_REGISTRATION_TOKEN={TEST_ACCESS_TOKEN}\n",
+                    encoding="utf-8",
+                )
+                runtime_paths = constants_mod.resolve_runtime_paths(
+                    config_path=tmp_path / "config.yaml",
+                    process_env={},
+                )
+                with (
+                    patch(
+                        "mindroom.matrix.users.httpx.AsyncClient",
+                        _recording_httpx_async_client([], httpx.Response(401, json=challenge)),
+                    ),
+                    pytest.raises(ValueError, match="Registration redirected"),
+                ):
+                    await _register_user(homeserver, "test_user", TEST_PASSWORD, "Test User", runtime_paths)
+
+        assert stages == [None, stage]
+        assert foreign_posts == []
 
     @pytest.mark.asyncio
     async def test_register_user_rejects_invalid_direct_token_user_id(

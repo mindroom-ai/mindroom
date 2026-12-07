@@ -148,6 +148,7 @@ def _same_origin_redirect(url: URL, location: str | None) -> URL | None:
 class MindRoomAsyncClient(nio.AsyncClient):
     """Matrix client for MindRoom-specific encrypted event behavior."""
 
+    same_origin_redirects_only = False
     _process_shutdown_transport_fenced = False
     _transport_failure_logged = False
 
@@ -184,8 +185,8 @@ class MindRoomAsyncClient(nio.AsyncClient):
             await custom_headers.prepare()
         if self._process_shutdown_transport_fenced:
             raise _MatrixTransportShutdownError
-        # aiohttp keeps custom headers (including machine credentials) on cross-origin redirects.
-        allow_redirects = not custom_headers
+        # aiohttp can replay custom headers and request bodies on cross-origin redirects.
+        allow_redirects = not (custom_headers or self.same_origin_redirects_only)
         # nio retries connection errors while logging only "Timed out", so name the real cause here.
         bound = self.config.request_timeout
         no_total_timeout = timeout == 0 and not isinstance(timeout, bool) and bound > 0
@@ -422,7 +423,7 @@ def create_matrix_http_client(
     user_id: str,
     *,
     http_headers: Mapping[str, str] | None = None,
-) -> nio.AsyncClient:
+) -> MindRoomAsyncClient:
     """Create an HTTP-only client that cannot open the managed crypto store."""
     runtime_paths = require_runtime_paths_arg(runtime_paths)
     client = MindRoomAsyncClient(
@@ -441,9 +442,12 @@ async def matrix_client(
     homeserver: str,
     runtime_paths: RuntimePaths,
     user_id: str,
+    *,
+    same_origin_redirects_only: bool = False,
 ) -> AsyncGenerator[nio.AsyncClient]:
     """Open an HTTP-only Matrix client for one account and close it afterwards."""
     client = create_matrix_http_client(homeserver, runtime_paths, user_id)
+    client.same_origin_redirects_only = same_origin_redirects_only
     try:
         yield client
     finally:

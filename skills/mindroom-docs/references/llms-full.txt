@@ -2344,6 +2344,9 @@ MindRoom's own model clients, except `google`, `ollama`, and `synthetic`, verify
 Setting `SSL_CERT_FILE` or `SSL_CERT_DIR` in the process environment replaces that store, so the file or directory must hold the public CAs too, for example the system CA bundle with the private CA appended.
 An `SSL_CERT_DIR` must be a hashed directory, as `c_rehash` or `openssl rehash` creates.
 
+If the primary runtime uses an outbound proxy for media downloads, configure that proxy to refuse private and other non-public addresses.
+MindRoom checks each destination before passing its hostname to the proxy, but the proxy resolves it again when connecting.
+
 Azure, Bedrock, Codex, and Kimi examples are in their own sections below.
 Claude Fable 5.2 uses `claude-fable-5-2` on Anthropic and Vertex AI and `anthropic/claude-fable-5.2` on `provider: openrouter`.
 `bedrock_claude` calls Claude in Amazon Bedrock (the bedrock-mantle endpoint), which does not serve Fable 5.2, so it uses Fable 5.1 as `anthropic.claude-fable-5-1`.
