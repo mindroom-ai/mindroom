@@ -841,16 +841,19 @@ def test_document_redaction_withholds_decorated_plain_scalars(tail: str) -> None
 
 
 @pytest.mark.parametrize(
-    "tail",
+    ("prefix", "tail"),
     [
-        "&a first\nsecond, next: ok}",
-        '&a first, token: "before\nafter", next: ok}',
-        "!str\r\n# comment\r\nsecret}",
+        ("{password: ", "&a first\nsecond, next: ok}"),
+        ("{password: ", '&a first, token: "before\nafter", next: ok}'),
+        ("{password: ", "!str\r\n# comment\r\nsecret}"),
+        ("{password: ", "!str\nnext: ok}"),
+        ("{\npassword: ", "!!str\nsynthetic-value\n}"),
+        ("{\npassword: ", "!!str\r\n# comment\r\nsynthetic-value\r\n}"),
     ],
 )
-def test_document_redaction_withholds_ambiguous_decorated_flow_values(tail: str) -> None:
+def test_document_redaction_withholds_ambiguous_decorated_flow_values(prefix: str, tail: str) -> None:
     """Do not leak an unindented continuation or skip later sensitive keys in a flow mapping."""
-    assert redact_document_text(f"{{password: {tail}") == (f"{{password: {REDACTED}", True)
+    assert redact_document_text(prefix + tail) == (prefix + REDACTED, True)
 
 
 def test_document_redaction_treats_backslash_in_a_yaml_single_quoted_scalar_as_literal() -> None:
@@ -920,9 +923,9 @@ def test_document_redaction_stays_linear_over_many_anchor_like_values(unit: str,
     """YAML lookahead must not rescan the same suffix per assignment."""
     count = 256_000 // len(unit)
     with cpu_budget(0.5):
-        redacted = redact_document_text(f"{unit * count}\npassword=example")
+        redacted = redact_document_text(f"{unit * count}\nnext: ok\npassword=example")
 
-    assert redacted == (f"{masked_unit * count}\npassword={REDACTED}", False)
+    assert redacted == (f"{masked_unit * count}\nnext: ok\npassword={REDACTED}", False)
 
 
 @pytest.mark.parametrize(

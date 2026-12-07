@@ -89,7 +89,7 @@ _YAML_SINGLE_QUOTED_SCALAR = re.compile(rf"'[^'{_YAML_LINE_BREAKS}]*+'")
 _YAML_LINE_BREAK_PATTERN = re.compile(rf"[{_YAML_LINE_BREAKS}]")
 # Match only at line starts, keeping the indentation while skipping blank lines and comment lines.
 _YAML_CONTENT_LINE = re.compile(rf"(?<=[{_YAML_LINE_BREAKS}])[ \t]*+[^ \t#{_YAML_LINE_BREAKS}]")
-_YAML_BLOCK_SEQUENCE_ENTRY = re.compile(rf"-(?=[ \t{_YAML_LINE_BREAKS}]|\Z)")
+_YAML_SIBLING_KEY = re.compile(rf"[A-Za-z0-9_.-]++:(?=[ \t{_YAML_LINE_BREAKS}]|\Z)")
 # A quoted value runs to its closing quote on its line; a backslash escapes the next character, a line break included.
 _QUOTED_VALUE_PATTERNS = {
     quote: re.compile(rf"{quote}(?P<body>(?:[^{quote}\\\r\n]|\\(?:\r\n|[\s\S]))*+)(?P<close>{quote})?")
@@ -572,7 +572,7 @@ def _redact_secret_assignments(value: str, *, document: bool) -> tuple[str, bool
 
     def yaml_continues(line_break: int) -> bool:
         start = next_yaml_content_line(line_break + 1)
-        return value[start : start + 1] in {" ", "\t"} or _YAML_BLOCK_SEQUENCE_ENTRY.match(value, start) is not None
+        return start < len(value) and _YAML_SIBLING_KEY.match(value, start) is None
 
     def unquoted_value_end(value_start: int) -> int:
         return min(literal_terminator(value_start), next_assignment(value_start))
