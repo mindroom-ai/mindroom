@@ -887,6 +887,21 @@ def test_document_redaction_stays_linear_over_many_anchor_like_values(unit: str,
     assert redacted == (f"{masked_unit * count}\nnext: ok\npassword={REDACTED}", False)
 
 
+@pytest.mark.parametrize(
+    ("following", "incomplete"),
+    [("", False), ("`" * 120_000, False), ('"' + "k" * 120_000 + '": ok', True)],
+    ids=["eof", "long-fence", "long-quoted-key"],
+)
+def test_standalone_yaml_tags_in_one_comment_share_linear_lookahead(following: str, *, incomplete: bool) -> None:
+    """Repeated tags on one line must reuse the next line break and its boundary classification."""
+    count = 12_000
+    unit, masked = "password: !tag # ", f"password: {REDACTED} # "
+    expected = f"{masked}password: {REDACTED}" if incomplete else f"{masked * count}\n{following}"
+    with cpu_budget(0.5):
+        redacted = redact_document_text(f"{unit * count}\n{following}")
+    assert redacted == (expected, incomplete)
+
+
 def test_document_redaction_stays_linear_when_an_ambiguous_value_extends_to_eof() -> None:
     """A long unsupported decorated scalar stops the assignment scan at its first EOF mask."""
     text = "password: &" + "a" * 255_000 + " secret, token=secret"

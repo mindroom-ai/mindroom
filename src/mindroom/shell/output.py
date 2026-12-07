@@ -219,13 +219,17 @@ class ShellOutputBuffer:
         self.partial_head = False
 
 
+def _byte_count_report(buffer: ShellOutputBuffer, stream: str) -> str:
+    return f"[{stream}: {buffer.printed_bytes} bytes printed]"
+
+
 def _progress_lines(buffer: ShellOutputBuffer, *, stream: str, heading: str = "") -> tuple[str, bool]:
     """Return intact output or a byte count, with whether the count replaced the stream."""
     if not buffer.capped:
         raw = buffer.text().rstrip("\n")
         if len(heading) + len(raw) <= _MAX_PROGRESS_REPORT_CHARS:
             return (heading + raw if raw else ""), False
-    return f"[{stream}: {buffer.printed_bytes} bytes printed]", True
+    return _byte_count_report(buffer, stream), True
 
 
 class ShellOutputProgress:
@@ -261,7 +265,12 @@ class ShellOutputProgress:
             stderr_last = last_appends[1] > last_appends[0]
             heading = "" if stdout_count else "Stdout:\n"
             combined = f"{text}\n{errors}" if stderr_last else f"{errors}\n{heading}{text}"
-            text = combined if len(combined) <= _MAX_PROGRESS_REPORT_CHARS else errors if stderr_last else text
+            if len(combined) > _MAX_PROGRESS_REPORT_CHARS:
+                # A discarded stream could have printed the credential label for the other stream.
+                out_count = _byte_count_report(self._stdout_buf, "stdout")
+                err_count = _byte_count_report(self._stderr_buf, "stderr")
+                combined = f"{out_count}\n{err_count}" if stderr_last else f"{err_count}\n{out_count}"
+            text = combined
         if text and text != self._sent:
             self._sent = text
             self._report(text)

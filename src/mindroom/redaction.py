@@ -92,7 +92,7 @@ _YAML_ANCHOR = re.compile(r"&[A-Za-z0-9_.-]++")
 # In particular, '&' in a shorthand tag is part of the token, not a shell/query separator.
 _YAML_TAG = re.compile(r"!(?:[A-Za-z0-9_.-]*+!)?(?:[A-Za-z0-9_./:+?=$@~&;()*-]|%[0-9A-Fa-f]{2})++")
 _YAML_PROPERTY_GAP = re.compile(r"[ \t]*+")
-_YAML_TAG_LINE_END = re.compile(rf"(?:[ \t]++#[^{_YAML_LINE_BREAKS}]*+)?[ \t]*+[{_YAML_LINE_BREAKS}]")
+_YAML_LINE_BREAK = re.compile(rf"[{_YAML_LINE_BREAKS}]")
 # Search forward for content lines, retaining the indentation and skipping blank lines and comments.
 _YAML_CONTENT_LINE = re.compile(rf"(?<=[{_YAML_LINE_BREAKS}])[ \t]*+[^ \t#{_YAML_LINE_BREAKS}]")
 # Backticks are reserved YAML indicators; tildes could still be part of a plain scalar.
@@ -471,25 +471,52 @@ def _block_key_indent(value: str, key_start: int) -> int | None:
     return key_start - start
 
 
-def _ends_standalone_yaml_tag(
-    value: str,
-    position: int,
-    key_start: int,
-    *,
-    next_content: Callable[[int], int],
-) -> bool:
-    """Accept only boundaries YAML 1.2 cannot parse as a continuation of a standalone tag."""
-    line = next_content(position)
-    if line == len(value):
-        return True
-    match = _YAML_BLOCK_BOUNDARY.match(value, line)
-    if match is None:
-        return False
-    indent = len(match["indent"])
-    if match["col0"]:
-        return indent == 0
-    key_indent = _block_key_indent(value, key_start)
-    return key_indent is not None and match["indent"] == " " * indent and indent <= key_indent
+def _classify_yaml_tag_boundary(value: str, line: int) -> tuple[bool, int | None]:
+    """Return an unconditional boundary or the indentation of a possible sibling key."""
+    if match := _YAML_BLOCK_BOUNDARY.match(value, line):
+        indent = match["indent"]
+        if match["col0"]:
+            return not indent, None
+        if "\t" not in indent:
+            return False, len(indent)
+    return False, None
+
+
+def _yaml_tag_line_boundary(value: str) -> Callable[[int, int, int], bool]:
+    """Find definite standalone-tag boundaries without rescanning shared comment or content lines."""
+    next_line_break = _forward_match_start(_YAML_LINE_BREAK, value)
+    next_content = _forward_match_start(_YAML_CONTENT_LINE, value)
+    cached_line = -1
+    cached_boundary: tuple[bool, int | None] = False, None
+
+    def ends_tag(end: int, scalar: int, key_start: int) -> bool:
+        nonlocal cached_line, cached_boundary
+        if scalar == len(value):
+            return False
+        if value[scalar] in _YAML_LINE_BREAKS:
+            line_end: int | None = scalar + 1
+        elif scalar > end and value[scalar] == "#":
+            line_break = next_line_break(scalar)
+            line_end = line_break + 1 if line_break < len(value) else None
+        else:
+            line_end = None
+        if line_end is None:
+            return False
+        line = next_content(line_end)
+        if line == len(value):
+            return True
+        if line != cached_line:
+            cached_line = line
+            cached_boundary = _classify_yaml_tag_boundary(value, line)
+        col0_boundary, sibling_indent = cached_boundary
+        if col0_boundary:
+            return True
+        if sibling_indent is None:
+            return False
+        key_indent = _block_key_indent(value, key_start)
+        return key_indent is not None and sibling_indent <= key_indent
+
+    return ends_tag
 
 
 def _yaml_decorated_span(
@@ -498,7 +525,7 @@ def _yaml_decorated_span(
     key_start: int,
     *,
     quoted_key: bool,
-    next_content: Callable[[int], int],
+    ends_tag_line: Callable[[int, int, int], bool],
 ) -> tuple[int, int | None, int]:
     """Mask a decorated scalar with a known end, or withhold it through EOF rather than guessing."""
     unknown = (start, None, len(value))
@@ -531,10 +558,7 @@ def _yaml_decorated_span(
                 and value[scalar] in "]}"
                 and (scalar + 1 == len(value) or value[scalar + 1] in " \t,]}" + _YAML_LINE_BREAKS)
             )
-            or (
-                (line_end := _YAML_TAG_LINE_END.match(value, end))
-                and _ends_standalone_yaml_tag(value, line_end.end(), key_start, next_content=next_content)
-            )
+            or ends_tag_line(end, scalar, key_start)
         )
     ):
         return start, end, end
@@ -609,7 +633,7 @@ def _redact_secret_assignments(value: str, *, document: bool) -> tuple[str, bool
     incomplete = False
     literal_terminator = _forward_match_start(_ASSIGNMENT_VALUE_TERMINATOR_PATTERN, value)
     next_assignment = _forward_match_start(_NEXT_ASSIGNMENT_PATTERN, value)
-    next_content = _forward_match_start(_YAML_CONTENT_LINE, value) if document else None
+    ends_tag_line = _yaml_tag_line_boundary(value) if document else None
 
     def unquoted_value_end(value_start: int) -> int:
         return min(literal_terminator(value_start), next_assignment(value_start))
@@ -622,7 +646,7 @@ def _redact_secret_assignments(value: str, *, document: bool) -> tuple[str, bool
             continue
         key_quote, key_close = prefix_match.group("open", "close")
         if (
-            next_content is not None
+            ends_tag_line is not None
             and prefix_match.group("sep") == ":"
             and search_start < len(value)
             and (value[search_start - 1] in " \t" or key_close)
@@ -633,7 +657,7 @@ def _redact_secret_assignments(value: str, *, document: bool) -> tuple[str, bool
                 search_start,
                 prefix_match.start(),
                 quoted_key=bool(key_quote) and key_quote == key_close,
-                next_content=next_content,
+                ends_tag_line=ends_tag_line,
             )
             value_end = len(value) if end is None else end
         else:

@@ -1229,14 +1229,15 @@ async def test_a_running_commands_output_is_reported_whole(tmp_path: Path) -> No
 @pytest.mark.parametrize("size", ["small", "combined-oversized", "newest-oversized"])
 @pytest.mark.parametrize("stderr_last", [False, True], ids=["stdout-last", "stderr-last"])
 def test_progress_keeps_whole_streams_within_the_redaction_budget(size: str, *, stderr_last: bool) -> None:
-    """Keep both when they fit, else keep the newest inspectable stream and count an uninspectable one."""
+    """If the combined report will not fit, neither stream can be inspected safely in isolation."""
     budget = REDACTION_MAX_TEXT_INPUT_CHARS
     assert budget == _MAX_PROGRESS_REPORT_CHARS
     reports: list[str] = []
     stdout, stderr = (ShellOutputBuffer(max_bytes=budget * 2) for _ in range(2))
     out, err = "step 1/2", "warning: unused variable"
+    opaque_value = "opaque-example-passphrase"
     if size == "combined-oversized":
-        out, err = "progress\n" * 4_500 + "ready", "warning\n" * 4_400 + "warning"
+        out, err = "progress\n" * 4_000 + opaque_value, "warning\n" * 4_300 + "Password:"
     elif size == "newest-oversized":
         if stderr_last:
             err = "x" * budget  # The Stderr heading alone makes this too large.
@@ -1254,7 +1255,10 @@ def test_progress_keeps_whole_streams_within_the_redaction_budget(size: str, *, 
     [report] = reports
     assert len(report) <= budget
     if size == "combined-oversized":
-        assert report == (f"Stderr:\n{err}" if stderr_last else out)
+        stdout_count = f"[stdout: {len(out)} bytes printed]"
+        stderr_count = f"[stderr: {len(err)} bytes printed]"
+        assert report == (f"{stdout_count}\n{stderr_count}" if stderr_last else f"{stderr_count}\n{stdout_count}")
+        assert opaque_value not in shown_progress(report)
     elif size == "newest-oversized":
         assert report == (
             f"{out}\n[stderr: {len(err)} bytes printed]"
