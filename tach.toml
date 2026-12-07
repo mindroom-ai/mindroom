@@ -155,6 +155,7 @@ visibility = [
 path = "mindroom.private_storage.private_instance_identity_store"
 depends_on = [
     "mindroom.json_utils",
+    "mindroom.path_confinement",
     "mindroom.tool_system.worker_routing",
     "mindroom.durable_write",
     "mindroom.file_locks",
