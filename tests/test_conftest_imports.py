@@ -1,5 +1,6 @@
 """Pin the root test fixtures' import and isolation guarantees."""
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -17,6 +18,7 @@ def _run_python(source: str, *args: str) -> None:
     result = subprocess.run(
         [sys.executable, "-c", dedent(source), *args],
         cwd=_REPO_ROOT,
+        env={k: v for k, v in os.environ.items() if k not in {"PYTEST_ADDOPTS", "MINDROOM_TEST_SHARD"}},
         capture_output=True,
         text=True,
         check=False,
