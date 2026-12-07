@@ -3876,13 +3876,24 @@ async def test_proxy_shell_extra_env_passthrough_survives_sandbox_runner_rebuild
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("include_primary_bin", [False, True])
+@pytest.mark.parametrize(
+    ("configured_prepend", "expected_prepend"),
+    [
+        pytest.param("{worktree_bin}, /opt/worker/bin", "{worktree_bin}, /opt/worker/bin", id="unrelated"),
+        pytest.param("{primary_bin}, {worktree_bin}, /opt/worker/bin", "{worktree_bin}, /opt/worker/bin", id="mixed"),
+        pytest.param("/opt/worker/bin: {primary_bin}", "/opt/worker/bin: {primary_bin}", id="preserve-spaced-entry"),
+        pytest.param("{primary_bin}: {primary_bin}", "", id="strip-after-left-trim"),
+        pytest.param("{primary_bin} :{primary_bin}", "", id="strip-after-right-trim"),
+        pytest.param("{primary_bin}", "", id="explicit-empty"),
+    ],
+)
 async def test_proxy_shell_path_prepend_survives_sandbox_runner_rebuild(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    include_primary_bin: bool,
+    configured_prepend: str,
+    expected_prepend: str,
 ) -> None:
-    """Configured shell_path_prepend should survive proxy forwarding and runner rebuilds."""
+    """Forward only safe PATH prepends, without falling back to the runner's settings."""
     _configure_proxy_runtime(
         monkeypatch,
         proxy_url="http://sandbox-runner:8765",
@@ -3897,8 +3908,8 @@ async def test_proxy_shell_path_prepend_survives_sandbox_runner_rebuild(
     monkeypatch.setattr(sys, "prefix", str(primary_bin.parent))
     worktree_bin = tmp_path / "worktree" / ".venv" / "bin"
     worktree_bin.mkdir(parents=True)
-    prepends = [str(worktree_bin), "/opt/worker/bin"]
-    configured = [str(primary_bin), *prepends] if include_primary_bin else prepends
+    configured = configured_prepend.format(primary_bin=primary_bin, worktree_bin=worktree_bin)
+    expected = expected_prepend.format(primary_bin=primary_bin, worktree_bin=worktree_bin)
     config_path = tmp_path / "config.yaml"
     config_path.write_text(
         "models:\n  default:\n    provider: openai\n    id: gpt-6-astra\nagents: {}\nrouter:\n  model: default\n",
@@ -3912,16 +3923,22 @@ async def test_proxy_shell_path_prepend_survives_sandbox_runner_rebuild(
     credentials_manager = get_runtime_credentials_manager(runtime_paths)
     save_scoped_credentials(
         "shell",
-        {"shell_path_prepend": ", ".join(configured)},
+        {"shell_path_prepend": configured},
         credentials_manager=credentials_manager,
         worker_target=None,
     )
 
-    # The runner has its own storage, so saved settings can reach it only through the primary's lease.
+    # The primary's setting must win even when filtering leaves it empty.
     runner_runtime_paths = resolve_runtime_paths(
         config_path=config_path,
         storage_path=tmp_path / "runner-storage",
         process_env=dict(os.environ),
+    )
+    save_scoped_credentials(
+        "shell",
+        {"shell_path_prepend": "/opt/runner-fallback/bin"},
+        credentials_manager=get_runtime_credentials_manager(runner_runtime_paths),
+        worker_target=None,
     )
     runner_responder = _runner_routes_responder(runner_runtime_paths)
     captured_calls: list[tuple[str, dict[str, Any]]] = []
@@ -3947,6 +3964,8 @@ async def test_proxy_shell_path_prepend_survives_sandbox_runner_rebuild(
     )
 
     *path_entries, launcher_bin = result.split(os.pathsep)
+    assert str(primary_bin) not in path_entries
+    prepends = expected.replace(", ", os.pathsep).split(os.pathsep) if expected else []
     assert path_entries == [*prepends, "/usr/local/bin", "/usr/bin", "/bin"]
     assert Path(launcher_bin) == runner_runtime_paths.storage_root / "agent_cli_bin"
 
@@ -3954,7 +3973,7 @@ async def test_proxy_shell_path_prepend_survives_sandbox_runner_rebuild(
     (request,) = (payload for url, payload in captured_calls if url.endswith("/execute"))
     assert request["execution_env"]["PATH"] == "/usr/local/bin:/usr/bin:/bin"
     for settings in (lease["credential_overrides"], request["tool_init_overrides"]):
-        assert [part.strip() for part in settings["shell_path_prepend"].split(",")] == prepends
+        assert settings["shell_path_prepend"] == expected
 
 
 @pytest.mark.asyncio

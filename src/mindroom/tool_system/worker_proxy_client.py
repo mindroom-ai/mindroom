@@ -865,12 +865,25 @@ def strip_primary_shell_settings(tool_name: str, overrides: dict[str, object]) -
         return
     overrides.pop("local_sandbox", None)
     overrides.pop("local_sandbox_network", None)
-    if isinstance(configured := overrides.get("shell_path_prepend"), str):
-        entries = shell_path_prepend_entries(configured)
-        cleaned = scrub_active_service_venv_path_prepends(entries)
-        if cleaned != entries:
-            # Keep an empty override explicit so the runner does not fall back to another setting.
-            overrides["shell_path_prepend"] = ", ".join(cleaned)
+    if not isinstance(configured := overrides.get("shell_path_prepend"), str):
+        return
+
+    changed = False
+    cleaned: list[str] = []
+    for entry in shell_path_prepend_entries(configured):
+        current = entry
+        while current:
+            parts = tuple(part for part in current.split(os.pathsep) if part)
+            kept = scrub_active_service_venv_path_prepends(parts)
+            if kept == parts:
+                cleaned.append(current)
+                break
+            changed = True
+            # The runner trims each comma-delimited entry, which can expose another venv bin.
+            current = os.pathsep.join(kept).strip()
+    if changed:
+        # Keep an empty override explicit so the runner does not fall back to another setting.
+        overrides["shell_path_prepend"] = ", ".join(cleaned)
 
 
 def _collect_credential_overrides(
