@@ -20,7 +20,6 @@ from google.genai.errors import APIError
 from pydantic import ValidationError
 from pydantic.alias_generators import to_camel
 
-from mindroom.ai_policy import AIPolicyError
 from mindroom.constants import PROVIDER_ENV_KEYS
 from mindroom.credentials.environment import get_secret_from_env
 from mindroom.llm.errors import QUOTA_EXHAUSTED, InvalidRequest, ProviderError, ToolFreeRequestUnsupported
@@ -49,7 +48,6 @@ from mindroom.providers.gemini.wire import (
     without_tool_selection,
 )
 from mindroom.providers.google_adc import with_runtime_application_credentials
-from mindroom.providers.google_dispatch import guard_httpx_dispatch, with_aiohttp_dispatch_check
 from mindroom.providers.identity import model_identity
 from mindroom.providers.model_families import parse_gemini_version
 from mindroom.providers.prompt_cache_policy import configured_prompt_cache_policy
@@ -254,14 +252,13 @@ class GeminiProvider:
             # The request dicts use google-genai's field names; the SDK validates them into its types.
             call = {"model": self.identity.id, "contents": cast("Any", contents), "config": cast("Any", config or None)}
             await request.on_send(_sent_body(call))
-            guard_httpx_dispatch(client)
             chunks = await client.aio.models.generate_content_stream(**call)
             async with aclosing(cast("AsyncGenerator[GenerateContentResponse]", chunks)) as responses:
                 async for chunk in responses:
                     for event in timer.chunk(read_chunk(reply, chunk)):
                         yield event
-        except (AIPolicyError, ProviderError):
-            # Policy denials, media and chunk failures arrive normalized.
+        except ProviderError:
+            # Media and chunk failures arrive normalized.
             raise
         except Exception as error:
             failure = _provider_error(error, provider=provider)
@@ -420,7 +417,7 @@ class GeminiProvider:
 
     def _sdk_client(self) -> Client:
         if self._client is None:
-            self._client = genai.Client(**with_aiohttp_dispatch_check(self._client_params()))
+            self._client = genai.Client(**self._client_params())
         return self._client
 
     def _client_params(self) -> dict[str, Any]:

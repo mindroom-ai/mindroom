@@ -16,7 +16,6 @@ from copilot.tools import tool_result_to_external_tool_text_result_for_llm
 from mindroom.llm.errors import AuthenticationFailed, ProviderUnavailable
 from mindroom.llm.messages import stable_serialize
 from mindroom.llm.provider import TurnCompleted
-from mindroom.llm.request_context import check_model_dispatch
 from mindroom.llm.request_identity import plain_context_key, request_prefixes, v2_digest
 from mindroom.providers.assistant_turn import TurnTimer
 from mindroom.providers.extra_kwargs import settings_params
@@ -142,7 +141,6 @@ class GitHubCopilotProvider:
         if not _still_waiting(session):
             return False
         for call in pending.values():
-            check_model_dispatch()
             try:
                 response = await session.session.rpc.tools.handle_pending_tool_call(call)
             except JsonRpcError as error:

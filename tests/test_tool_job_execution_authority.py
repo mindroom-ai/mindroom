@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 from dataclasses import replace
 from pathlib import Path
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock
 
@@ -59,7 +58,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.hooks.context import ToolBeforeCallContext
     from mindroom.orchestration.tool_job_runtime import ToolJobRuntimeCoordinator
-    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+    from mindroom.tool_system.worker_routing import ExecutionChannel, ToolExecutionIdentity
 
 pytestmark = pytest.mark.usefixtures("enforce_turn_authorization")
 
@@ -216,77 +215,78 @@ async def test_execution_authorizers_are_scoped_to_runtime(tmp_path: Path) -> No
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("revoke_placement_only", [False, True], ids=["tool-grant", "worker-placement"])
-@pytest.mark.parametrize("authority", ["matrix", "api-first", "coordinator-first", "api-unavailable", "no-authorizer"])
-async def test_sandbox_child_rechecks_shell_grant_after_hooks_with_jobs_disabled(  # noqa: PLR0915 - exercise real tool hooks and both runtime scopes
+@pytest.mark.parametrize(
+    ("channel", "jobs_enabled", "revocation"),
+    [
+        pytest.param("matrix", False, "function", id="matrix-function"),
+        pytest.param("matrix", False, "authorizer", id="matrix-no-authorizer"),
+        pytest.param("openai_compat", False, "placement", id="api-worker-placement"),
+        pytest.param("openai_compat", True, "function", id="api-coordinator-function"),
+        pytest.param("openai_compat", False, "api-unavailable", id="api-config-unavailable"),
+        pytest.param("openai_compat", False, "authorizer", id="api-no-authorizer"),
+    ],
+)
+async def test_sandbox_child_rechecks_grant_before_body(  # noqa: PLR0915 - exercise real tool hooks and both runtime scopes
     tmp_path: Path,
     *,
-    revoke_placement_only: bool,
-    authority: str,
+    channel: ExecutionChannel,
+    jobs_enabled: bool,
+    revocation: str,
 ) -> None:
     """Revoking a retained worker proxy's grant during its before-call hook blocks entry into its body."""
     config = managed_team_config(tmp_path)
-    config.background_tool_jobs.enabled = False
+    config.background_tool_jobs.enabled = jobs_enabled
     worker = config.agents["worker"]
     worker.worker_scope = "user_agent"
     worker.tools = worker.worker_tools = ["shell"]
-    revoked = config.model_copy(deep=True)
-    revoked.agents["worker"].worker_tools = []
-    if not revoke_placement_only:
-        revoked.agents["worker"].tools = []
     live = config
+    api: Config | None = config
     coordinator = team_coordinator(tmp_path, config)
-    coordinator.config_provider = lambda: live if authority in {"matrix", "coordinator-first"} else config
+    coordinator.config_provider = lambda: live
     paths = coordinator.runtime_paths
-
-    def api_config() -> Config | None:
-        if authority == "coordinator-first":
-            return config
-        return None if authority == "api-unavailable" and live is revoked else live
 
     @hook(EVENT_TOOL_BEFORE_CALL)
     async def revoke(context: ToolBeforeCallContext) -> None:
-        nonlocal live
-        if context.arguments["args"] == "echo revoke":
-            live = revoked
-            if authority == "no-authorizer":
-                await coordinator.stop()
+        nonlocal live, api
+        if context.arguments["args"] != "echo revoke":
+            return
+        if revocation == "authorizer":
+            await coordinator.stop()
+        elif revocation == "api-unavailable":
+            api = None
+        elif revocation == "placement":
+            api = config.model_copy(deep=True)
+            api.agents["worker"].worker_tools = []
+        else:
+            live = config.model_copy(deep=True)
+            live.agents["worker"].tools = [
+                ToolConfigEntry(name="shell", overrides={"exclude_tools": ["run_shell_command"]}),
+            ]
 
-    plugin = SimpleNamespace(
-        name="revoke",
-        discovered_hooks=(revoke,),
-        discovered_automations=(),
-        plugin_order=0,
-        entry_config=PluginEntryConfig(path="./plugins/revoke"),
-    )
-    registry = HookRegistry.from_plugins([plugin])
+    hooks = HookRegistry.empty().with_callbacks((revoke,))
     owner = replace(completed_delegation_job().owner, agent_name="worker", transport_agent_name="lead")
-    context = _delegate_runtime_context(
-        config,
-        paths,
-        execution_identity=owner,
-        agent_name="worker",
-        hook_registry=registry,
-    )
-    if authority != "matrix":
-        owner = replace(owner, channel="openai_compat", room_id=None, thread_id=None, resolved_thread_id=None)
+    ctx = _delegate_runtime_context(config, paths, execution_identity=owner, agent_name="worker", hook_registry=hooks)
+    if channel == "openai_compat":
+        owner = replace(owner, channel=channel, room_id=None, thread_id=None, resolved_thread_id=None)
         assert owner.requester_id is not None
         scope = detached_authority_scope(
             DetachedRequesterContext(
                 requester_id=owner.requester_id,
                 runtime_paths=paths,
                 config=config,
-                config_provider=api_config,
+                config_provider=lambda: api,
                 agent_reply_memberships=coordinator.agent_reply_memberships,
                 budget_monitor=None,
-                hooks=context.hooks,
+                hooks=ctx.hooks,
             ),
             owner,
         )
     else:
-        scope = tool_runtime_context(replace(context, config_provider=lambda: live))
+        scope = tool_runtime_context(replace(ctx, config_provider=lambda: live, transport_agent_name="lead"))
     await coordinator.initialize()
     try:
+        if jobs_enabled:
+            register_background_runtime(paths, coordinator.runtime)
         build = create_agent(
             "worker",
             config,
@@ -299,8 +299,9 @@ async def test_sandbox_child_rechecks_shell_grant_after_hooks_with_jobs_disabled
             delegation_depth=1,
             worker_sandbox=WorkerSandboxConfig(),
         )
-        assert get_background_runtime(paths) is None
-        assert build.tool_jobs is None
+        assert get_background_runtime(paths) is (coordinator.runtime if jobs_enabled else None)
+        assert (build.tool_jobs is None) == (not jobs_enabled)
+        assert build.tool_jobs is None or build.tool_jobs.inline_only
         assert "job" not in build.spec.functions
         shell = build.spec.functions["run_shell_command"]
         assert "background_after" not in shell.parameters["properties"]
@@ -308,12 +309,16 @@ async def test_sandbox_child_rechecks_shell_grant_after_hooks_with_jobs_disabled
         shell = replace(shell, entrypoint=body)
         call = ToolCallContext(run_id="run", session_id=owner.session_id, user_id=owner.requester_id)
         middleware = agent_tool_middleware(build)
+        if channel == "matrix" and revocation == "authorizer":
+            unowned = await run_tool_call(shell, {"args": "echo ok"}, call, middleware=middleware)
+            assert isinstance(unowned.error, PermissionError)
+            assert "without an execution identity" in str(unowned.error)
         with scope:
             allowed = await run_tool_call(shell, {"args": "echo ok"}, call, middleware=middleware)
-            result = await run_tool_call(shell, {"args": "echo revoke"}, call, middleware=middleware)
-        assert allowed.succeeded, allowed.error
-        assert live is revoked
-        assert isinstance(result.error, PermissionError if authority == "no-authorizer" else JobAccessError)
+            assert allowed.succeeded, allowed.error
+            refused = await run_tool_call(shell, {"args": "echo revoke"}, call, middleware=middleware)
+        expected = PermissionError if revocation == "authorizer" else JobAccessError
+        assert isinstance(refused.error, expected)
         body.assert_awaited_once_with(args="echo ok")
     finally:
         await coordinator.stop()

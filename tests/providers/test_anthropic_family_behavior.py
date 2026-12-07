@@ -17,14 +17,11 @@ import google.auth.exceptions
 import httpx
 import httpx2
 import pytest
-from anthropic.lib.bedrock import _mantle
-from anthropic.lib.credentials._auth import TokenCache
 from google.oauth2.credentials import Credentials
 from pydantic import BaseModel
 from structlog.testing import capture_logs
 
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST, LoopHooks
-from mindroom.ai_policy import AIPolicyError
 from mindroom.budgets.pricing import model_prices, price_run_usage
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing
@@ -59,7 +56,7 @@ from mindroom.llm.provider import (
     UsageReported,
     complete,
 )
-from mindroom.llm.request_context import bind_model_dispatch_check, bind_request_headers
+from mindroom.llm.request_context import bind_request_headers
 from mindroom.llm.request_identity import is_v2_stamp, request_prefixes
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.loop_hooks import _prune_in_turn_tool_images_hook
@@ -1491,48 +1488,6 @@ async def test_claude_workspace_id_overrides_client_headers_for_cache_routing(
         assert wire.requests[-1].headers.get_list("anthropic-workspace-id") == ["ws-A"]
         base = route_provider("anthropic", tmp_path, wire)
         assert changed.message.meta.cache_routing == base.cache_route_key != provider.cache_route_key
-
-
-@pytest.mark.asyncio
-async def test_claude_oauth_rechecks_policy_after_token_acquisition(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A policy denial after OAuth is not a transport outage and does not send the prompt."""
-    revoked = False
-
-    async def token(_cache: TokenCache) -> str:
-        nonlocal revoked
-        revoked = True
-        return "test-token"
-
-    def check() -> None:
-        if revoked:
-            denial = AIPolicyError("chat", "models.claude", ["local"], frozenset(), None)
-            raise denial
-
-    monkeypatch.setattr(TokenCache, "async_get_token", token)
-    wire = Wire(sse_reply([{"type": "text", "text": "Hi."}]))
-    credentials = tmp_path / "credentials.json"
-    credentials.write_text("{}", encoding="utf-8")
-    credentials.chmod(0o600)
-    with isolated_provider_environment():
-        provider = route_provider(
-            "anthropic",
-            tmp_path,
-            wire,
-            api_key=None,
-            extra_kwargs={
-                "client_params": {
-                    "config": {"authentication": {"type": "user_oauth", "credentials_path": str(credentials)}},
-                },
-            },
-        )
-        with bind_model_dispatch_check(check), pytest.raises(AIPolicyError, match=r"models\.claude"):
-            await claude_turn(provider, ModelRequest(messages=_user()))
-
-    assert revoked
-    assert wire.requests == []
 
 
 @pytest.mark.asyncio
@@ -3261,67 +3216,6 @@ class _RefreshFailingCredentials(Credentials):
 
     def refresh(self, request: object) -> None:  # noqa: ARG002 - google-auth passes its transport
         raise self.error
-
-
-@pytest.mark.asyncio
-async def test_vertex_rechecks_policy_after_token_refresh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A policy reload while the SDK refreshes a Vertex token keeps the prompt off the wire."""
-    revoked = False
-
-    class RefreshingCredentials(Credentials):
-        def refresh(self, request: object) -> None:
-            nonlocal revoked
-            del request
-            revoked = True
-            self.token = "refreshed-test-token"  # noqa: S105 - synthetic SDK credential
-
-    def check() -> None:
-        if revoked:
-            denial = AIPolicyError("chat", "models.vertex", ["local"], frozenset(), None)
-            raise denial
-
-    monkeypatch.setattr(google.auth, "default", lambda scopes: (RefreshingCredentials(token=None), "adc-project"))  # noqa: ARG005
-    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path, process_env={})
-    wire = Wire(sse_reply([{"type": "text", "text": "Hi."}]))
-    with isolated_provider_environment():
-        built = build_provider(
-            ModelConfig(provider="vertexai_claude", id="claude-sonnet-5-5", extra_kwargs={"region": "us-east5"}),
-            paths,
-        )
-
-    with bind_model_dispatch_check(check), pytest.raises(AIPolicyError, match=r"models\.vertex"):
-        await claude_turn(replace(built, http_client=wire.client), ModelRequest(messages=_user()))
-
-    assert revoked
-    assert wire.requests == []
-
-
-@pytest.mark.asyncio
-async def test_bedrock_rechecks_policy_after_signing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A policy reload while the SDK awaits SigV4 signing keeps the prompt off the wire."""
-    revoked = False
-    sign = _mantle.get_auth_headers
-
-    def sign_and_revoke(**kwargs: Any) -> dict[str, str]:  # noqa: ANN401 - forward the SDK signer's keyword arguments
-        nonlocal revoked
-        headers = sign(**kwargs)
-        revoked = True
-        return headers
-
-    def check() -> None:
-        if revoked:
-            denial = AIPolicyError("chat", "models.bedrock", ["local"], frozenset(), None)
-            raise denial
-
-    monkeypatch.setattr(_mantle, "get_auth_headers", sign_and_revoke)
-    wire = Wire(sse_reply([{"type": "text", "text": "Hi."}]))
-    with isolated_provider_environment():
-        provider = route_provider("bedrock_claude", tmp_path, wire)
-        with bind_model_dispatch_check(check), pytest.raises(AIPolicyError, match=r"models\.bedrock"):
-            await claude_turn(provider, ModelRequest(messages=_user()))
-
-    assert revoked
-    assert wire.requests == []
 
 
 @pytest.mark.asyncio

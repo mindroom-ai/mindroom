@@ -14,11 +14,10 @@ import functools
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, cast, override
+from typing import TYPE_CHECKING, Any, cast
 
 import anthropic
 from anthropic import NOT_GIVEN, AsyncAnthropic, AsyncAnthropicVertex
-from anthropic.lib.bedrock import AsyncAnthropicBedrockMantle
 from anthropic.lib.streaming import (
     ParsedBetaContentBlockStopEvent,
     ParsedBetaMessageStopEvent,
@@ -37,7 +36,6 @@ from anthropic.types.beta import (
     BetaUsage,
 )
 
-from mindroom.ai_policy import AIPolicyError
 from mindroom.constants import PROVIDER_ENV_KEYS
 from mindroom.credentials.environment import get_secret_from_env
 from mindroom.llm.errors import ProviderError, WarmCacheUnavailableError
@@ -56,7 +54,7 @@ from mindroom.llm.provider import (
     hosted_tool_started,
     structured_output_tools,
 )
-from mindroom.llm.request_context import apply_request_headers, check_model_dispatch
+from mindroom.llm.request_context import apply_request_headers
 from mindroom.llm.request_identity import v2_digest, wire_context_key
 from mindroom.logging_config import get_logger
 from mindroom.model_defaults import ANTHROPIC_BASE_URL_DEFAULT
@@ -121,7 +119,7 @@ from mindroom.providers.extra_kwargs import sdk_request_body, settings_params
 from mindroom.providers.google_adc import load_ambient_google_credentials, with_runtime_application_credentials
 from mindroom.providers.identity import model_identity
 from mindroom.providers.model_families import has_claude_model_marker, parse_claude_model
-from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT, guard_model_http_client
+from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
 from mindroom.providers.names import provider_route
 from mindroom.providers.prompt_cache_policy import configured_prompt_cache_policy
 from mindroom.runtime_env_policy import AWS_ENV_BY_KEY, VERTEXAI_CLAUDE_ENV_BY_KEY
@@ -133,6 +131,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Collection, Sequence
 
     import httpx2
+    from anthropic.lib.bedrock import AsyncAnthropicBedrockMantle
     from anthropic.types import Message as AnthropicMessage
     from google.auth.credentials import Credentials as GoogleCredentials
     from pydantic import BaseModel
@@ -226,24 +225,6 @@ class _RequestBody:
     checkpoint_prefix: bool
     # The settings that change how messages render: native route, manual thinking, trailing user turn, earlier thinking.
     flags: tuple[object, ...]
-
-
-class _PolicyCheckedVertex(AsyncAnthropicVertex):
-    """Check after the SDK has authenticated the request, before it enters the HTTP transport."""
-
-    @override
-    async def _prepare_request(self, request: httpx2.Request) -> None:
-        await super()._prepare_request(request)
-        check_model_dispatch()
-
-
-class _PolicyCheckedBedrock(AsyncAnthropicBedrockMantle):
-    """Check after the SDK has signed the request, before it enters the HTTP transport."""
-
-    @override
-    async def _prepare_request(self, request: httpx2.Request) -> None:
-        await super()._prepare_request(request)
-        check_model_dispatch()
 
 
 @dataclass(slots=True)
@@ -728,12 +709,17 @@ class ClaudeProvider:
         kwargs.update(
             settings.client_params or {},
             default_headers=settings.authored_default_headers(self.route, legacy_version=self.keeps_legacy_api_version),
-            http_client=guard_model_http_client(self.http_client),
+            http_client=self.http_client,
             max_retries=0,
         )
         if self.route == "anthropic":
             return _with_key_header(kwargs)
-        client = self._vertex_client(kwargs) if self.route == "vertexai_claude" else _PolicyCheckedBedrock(**kwargs)
+        if self.route == "vertexai_claude":
+            client = self._vertex_client(kwargs)
+        else:
+            from anthropic.lib.bedrock import AsyncAnthropicBedrockMantle  # noqa: PLC0415 - optional aws_bedrock extra
+
+            client = AsyncAnthropicBedrockMantle(**kwargs)
         # SDK 2.7 also imports direct API environment headers on the platform clients.
         client._custom_headers = kwargs["default_headers"]
         return client
@@ -746,9 +732,9 @@ class ClaudeProvider:
         SDK's own lookup would.
         """
         if "credentials" in kwargs or "access_token" in kwargs:
-            return _PolicyCheckedVertex(**kwargs)
+            return AsyncAnthropicVertex(**kwargs)
         credentials, project_id = self.google_credentials.load()
-        client = _PolicyCheckedVertex(credentials=credentials, **kwargs)
+        client = AsyncAnthropicVertex(credentials=credentials, **kwargs)
         if client.project_id is None:
             client.project_id = project_id
         return client
@@ -790,8 +776,6 @@ def _provider_error(error: Exception, *, provider: str) -> ProviderError:
     whole body. The SDK finds a client's credentials only when it sends, so a client without any fails then, as the
     missing key it is.
     """
-    if isinstance(error, AIPolicyError):
-        raise error
     if isinstance(error, TypeError) and str(error).startswith(_NO_CREDENTIALS_ERROR):
         return missing_api_key_error(PROVIDER_ENV_KEYS["anthropic"], provider=provider)
     if (failure := provider_failure(error, provider=provider)) is not None:

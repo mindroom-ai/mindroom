@@ -6,7 +6,7 @@ import asyncio
 import json
 import os
 import threading
-from contextlib import nullcontext
+from contextlib import AsyncExitStack, nullcontext
 from dataclasses import asdict, replace
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock
@@ -61,7 +61,6 @@ from mindroom.response_turn import ResponseTurnContext
 from mindroom.run_storage import RunStorage
 from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_jobs.execution import agent_tool_middleware, offered_definitions, wait_mode
-from mindroom.tool_jobs.instances import get_background_runtime
 from mindroom.tool_jobs.resources import execution_resources
 from mindroom.tool_jobs.runtime import JobAccessError, register_background_runtime
 from mindroom.tool_system import sandbox_proxy as sandbox_proxy_module
@@ -1412,8 +1411,11 @@ async def test_user_scoped_sandbox_mounts_only_the_self_copy_workspace(
     monkeypatch.setitem(_K8S_ENV, "MINDROOM_KUBERNETES_WORKER_RUNTIME_CLASS_PRESERVES_INODES", str(preserves_inodes))
     monkeypatch.setattr(agent_nodes, "RECHECK_SECONDS", 0.05)
     monkeypatch.setattr(agent_nodes, "schedule_subagent_worker_retirement", lambda *_args: None)
-    with workflow_stack(tmp_path, extra_tools=("workflow",), require_approval=()) as stack:
+    async with AsyncExitStack() as cleanup:
+        stack = cleanup.enter_context(workflow_stack(tmp_path, extra_tools=("workflow",), require_approval=()))
         _enable_sandbox_on_stack(stack, user_scope=True)
+        await stack.open_jobs()  # All sandbox entry points need the stack's execution authorizer.
+        cleanup.push_async_callback(stack.close)
         cfg, paths = stack.context.config, stack.context.runtime_paths
         backend, apps, _ = _backend(
             runtime_paths=paths,
@@ -1447,12 +1449,10 @@ async def test_user_scoped_sandbox_mounts_only_the_self_copy_workspace(
             if not preserves_inodes:
                 assert "runtimeClassPreservesInodes=true" in direct_failure_text(result)
                 assert seen == apps.created_bodies == []
-                await stack.engine.close()
                 return
             assert isinstance(result, str)
             assert "child-ok" in result
         else:
-            await stack.open_jobs()
             await stack.start()
             if entry == "agent":
                 assert await stack.result("@0", "agent", {"prompt": "Run checks", "mount_dir": "repo"}) == "child-ok"
@@ -1467,10 +1467,6 @@ async def test_user_scoped_sandbox_mounts_only_the_self_copy_workspace(
         (body,) = apps.created_bodies
         mounts = body["spec"]["template"]["spec"]["containers"][0]["volumeMounts"]
         assert [m["subPath"] for m in mounts if m.get("subPath", "").startswith("agents/")] == seen
-        if entry == "delegate":
-            await stack.engine.close()
-        else:
-            await stack.close()
 
 
 @pytest.mark.asyncio
@@ -1962,8 +1958,6 @@ def _record_sandbox_proxy_requests(monkeypatch: pytest.MonkeyPatch) -> list[tupl
 
 async def _start_sandbox_child_job_coordinator(
     tmp_path: Path,
-    *,
-    jobs_enabled: bool = True,
 ) -> tuple[
     RuntimePaths,
     list[Config],
@@ -1973,7 +1967,7 @@ async def _start_sandbox_child_job_coordinator(
     ToolExecutionIdentity,
 ]:
     paths = _paths(tmp_path, _K8S_ENV)
-    cfg = _config(paths, background_tool_jobs=BackgroundToolJobsConfig(enabled=jobs_enabled))
+    cfg = _config(paths, background_tool_jobs=BackgroundToolJobsConfig(enabled=True))
     config_box = [cfg]
     coordinator = ToolJobRuntimeCoordinator(
         runtime_paths=paths,
@@ -1983,8 +1977,7 @@ async def _start_sandbox_child_job_coordinator(
         journal_provider=lambda: tool_job_journal(paths.storage_root),
     )
     await coordinator.initialize()
-    if jobs_enabled:
-        register_background_runtime(paths, coordinator.runtime)
+    register_background_runtime(paths, coordinator.runtime)
     caller_identity = replace(_identity("leader", session_id="parent-sess-1"), transport_agent_name="leader")
     child = prepare_child_turn(
         "leader",
@@ -2013,7 +2006,7 @@ async def _start_sandbox_child_job_coordinator(
 
 
 @pytest.mark.asyncio
-async def test_sandbox_subagent_tool_jobs_enforces_live_revocation_inline(
+async def test_sandbox_subagent_tool_jobs_enforces_live_revocation_inline(  # noqa: PLR0915 - reuse the same live sandbox across revocations
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2112,61 +2105,21 @@ async def test_sandbox_subagent_tool_jobs_enforces_live_revocation_inline(
                 )
                 assert still_ok.succeeded, still_ok.error
                 assert still_ok.value == "ran:read_file"
-                assert len(worker_requests) == 3
-    finally:
-        await coordinator.stop()
+                request_count = len(worker_requests)
+                assert request_count == 3
 
-
-@pytest.mark.asyncio
-async def test_sandbox_child_rechecks_dedicated_worker_grant_with_jobs_disabled(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The caller's dedicated-worker grant must still allow the running sandbox to use its shell."""
-    paths, config_box, coordinator, caller, child, owner = await _start_sandbox_child_job_coordinator(
-        tmp_path,
-        jobs_enabled=False,
-    )
-    config = config_box[0]
-    context = replace(
-        _delegate_runtime_context(config, paths, execution_identity=owner, agent_name=owner.agent_name),
-        transport_agent_name=owner.transport_agent_name,
-    )
-    assert context.execution_identity == owner
-    worker_requests = _record_sandbox_proxy_requests(monkeypatch)
-    try:
-        build = create_agent(
-            owner.agent_name,
-            config,
-            paths,
-            owner,
-            knowledge=None,
-            model=TurnModel("default", "default", None, False),
-            provider=ScriptedModel(answer("ok")),
-            plugins=config_plugins(config, paths),
-            delegation_depth=1,
-            worker_sandbox=child.worker_sandbox,
-        )
-        assert build.tool_jobs is None
-        assert get_background_runtime(paths) is None
-        shell = build.spec.functions["run_shell_command"]
-        call = ToolCallContext(run_id="run", call_id="call-1", session_id=owner.session_id, user_id=None)
-        middleware = agent_tool_middleware(build)
-        async with execution_resources(response=True), child_run_context(child, config=config, runtime_paths=paths):
-            with tool_runtime_context(context):
-                allowed = await run_tool_call(shell, {"args": "echo ok"}, call, middleware=middleware)
-                assert allowed.succeeded, allowed.error
-                revoked = config.model_copy(deep=True)
-                revoked.agents[caller.agent_name].dedicated_subagent_workers = False
-                config_box[0] = revoked
-                refused = await run_tool_call(
-                    shell,
-                    {"args": "echo revoked"},
-                    replace(call, call_id="call-2"),
-                    middleware=middleware,
+                # Revoke only the caller's grant to run this dedicated worker.
+                without_dedicated_worker = revoked_cfg.model_copy(deep=True)
+                without_dedicated_worker.agents[caller_identity.agent_name].dedicated_subagent_workers = False
+                config_box[0] = without_dedicated_worker
+                refused_read = await run_tool_call(
+                    child_build.spec.functions["read_file"],
+                    {"path": "notes.txt"},
+                    replace(call_ctx, call_id="call-4"),
+                    middleware=agent_tool_middleware(child_build),
                 )
-                assert isinstance(refused.error, JobAccessError)
-                assert len(worker_requests) == 1
+                assert isinstance(refused_read.error, JobAccessError)
+                assert len(worker_requests) == request_count
     finally:
         await coordinator.stop()
 

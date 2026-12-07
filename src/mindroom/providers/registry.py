@@ -7,7 +7,6 @@ limit, the media fallback prompt, and the request log, then through its fallback
 
 from __future__ import annotations
 
-from dataclasses import replace
 from functools import cache, partial
 from typing import TYPE_CHECKING, Any, cast, get_args
 
@@ -24,7 +23,6 @@ from mindroom.config.models import (
     unsupported_level_message,
 )
 from mindroom.llm.errors import AuthenticationFailed
-from mindroom.llm.request_context import bind_model_dispatch_check
 from mindroom.logging_config import get_logger
 from mindroom.providers.anthropic.settings import ACCEPTED_KEYS as CLAUDE_ACCEPTED_KEYS
 from mindroom.providers.anthropic.settings import ENDPOINT_VARIABLES as CLAUDE_ENDPOINT_VARIABLES
@@ -62,12 +60,11 @@ from mindroom.providers.synthetic_adapter import SyntheticSettings
 from mindroom.providers.synthetic_adapter import build_provider as build_synthetic_provider
 from mindroom.requester_identity import canonical_human_requester_id
 from mindroom.token_counting.families import counter_for_model
-from mindroom.tool_system.context_bound_streams import context_bound_async_stream
 from mindroom.tool_system.context_scope import current_budget_monitor, current_requester_id
 from mindroom.tool_system.runtime_context import live_runtime_config
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Mapping, Sequence
+    from collections.abc import AsyncIterator, Sequence
 
     from mindroom.ai_policy import AIPolicyError, AIPolicyScope
     from mindroom.budgets.monitor import BudgetMonitor
@@ -460,32 +457,16 @@ def _build_single_provider(
         storage_root=runtime_paths.storage_root,
     )
 
-    def check_live_policy() -> None:
+    def stream_in_scope(inner: ModelProvider, request: ModelRequest) -> AsyncIterator[StreamEvent]:
         live = live_runtime_config() or config
         with rebind_ai_policy_scope(bound_scope), refresh_active_ai_policy_scope(live):
             if denial := _model_denial(config, model_name, purpose, site="model_provider", live=live):
                 raise denial
-
-    def stream_in_scope(inner: ModelProvider, request: ModelRequest) -> AsyncIterator[StreamEvent]:
-        check_live_policy()
         return inner.stream(request)
 
-    def guarded_adapter_stream(inner: ModelProvider, request: ModelRequest) -> AsyncIterator[StreamEvent]:
-        check_live_policy()  # Pipeline media downloads and retry waits run before the adapter.
-
-        async def on_send(body: Mapping[str, Any]) -> None:
-            # The adapter may have awaited credential or request preparation, and the recorder can await too.
-            check_live_policy()
-            await request.on_send(body)
-            check_live_policy()
-
-        return context_bound_async_stream(
-            context_factory=partial(bind_model_dispatch_check, check_live_policy),
-            stream_factory=lambda: inner.stream(replace(request, on_send=on_send)),
-        )
-
+    # Refuse before preparing media, and recheck at each adapter dispatch after media downloads and retry waits.
     provider = wrap_provider(
-        WrappedProvider(adapter, guarded_adapter_stream),
+        WrappedProvider(adapter, stream_in_scope),
         idle_timeout_seconds=_stream_idle_timeout_seconds(model_config, runtime_paths),
         media_fallback_prompt=config.get_prompt("INLINE_MEDIA_FALLBACK_PROMPT"),
         request_log=request_log,

@@ -7,7 +7,6 @@ import os
 import re
 import shutil
 from contextlib import suppress
-from contextvars import copy_context
 from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING
@@ -16,9 +15,7 @@ from uuid import uuid4
 from copilot import CopilotClient, JsonRpcError, ModelPolicyState, RuntimeConnection
 from copilot.rpc import ModelsListRequest
 
-from mindroom.ai_policy import AIPolicyError
 from mindroom.llm.errors import AuthenticationFailed, InvalidRequest, ProviderError, ProviderUnavailable
-from mindroom.llm.request_context import check_model_dispatch
 from mindroom.logging_config import get_logger
 from mindroom.path_confinement import open_directory_within_root
 from mindroom.providers.github_copilot.options import isolated_options, verify_isolation
@@ -26,7 +23,7 @@ from mindroom.providers.github_copilot.tool_naming import tool_names
 from mindroom.providers.live_sessions import LiveProcess, SessionRegistry
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Sequence
     from pathlib import Path
 
     from copilot import CopilotSession, SessionEvent
@@ -265,8 +262,6 @@ async def _launch(
     options: _LaunchOptions,
     system: str | None = None,
     tools: Sequence[ToolSpec] = (),
-    *,
-    before_create: Callable[[], None] | None = None,
 ) -> LiveSession | None:
     runtime = live = None
     try:
@@ -288,14 +283,12 @@ async def _launch(
                 reasoning_effort=options.reasoning_effort,
                 on_event=runtime.queue.put_nowait,
             )
-            if before_create is not None:
-                before_create()
             session = await runtime.client.create_session(**isolated)
             runtime.session = session
             await verify_isolation(session, names, options.provider)
         if not runtime.disconnected:
             live = LiveSession(session, runtime.queue, names, options.provider, runtime)
-    except (AIPolicyError, ProviderError):
+    except ProviderError:
         raise
     except Exception as error:
         # Raw CLI diagnostics can include credentials, paths, or account details.
@@ -328,11 +321,9 @@ class _CopilotSessions(SessionRegistry[LiveSession]):
     ) -> LiveSession:
         """Start and verify a dedicated process using a new slot or the predecessor's slot."""
         options = _LaunchOptions(provider, storage_root, model, api_key, cli_path, reasoning_effort)
-        # Startup has an empty task context. Restore the request's scope only while checking its live policy.
-        before_create = partial(copy_context().run, check_model_dispatch)
         live = await self.open(
             provider,
-            partial(_launch, options, system, tools, before_create=before_create),
+            partial(_launch, options, system, tools),
             storage_root=storage_root,
             replaces=replaces,
         )

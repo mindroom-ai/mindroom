@@ -10,12 +10,10 @@ import httpx2
 from httpx2._client import _is_https_redirect
 from httpx2._utils import get_environment_proxies
 
-from mindroom.llm.request_context import check_model_dispatch
-
 if TYPE_CHECKING:
     from collections.abc import Awaitable
 
-__all__ = ["MODEL_HTTP_CLIENT", "aclose_model_http_client", "closing_model_connections", "guard_model_http_client"]
+__all__ = ["MODEL_HTTP_CLIENT", "aclose_model_http_client", "closing_model_connections"]
 
 # The connection limits and TCP keep-alive probes the Anthropic SDK gives the client it builds when none is passed
 # in; the probes keep long silent requests alive through NAT idle timeouts. macOS names TCP_KEEPIDLE TCP_KEEPALIVE.
@@ -82,7 +80,7 @@ class _ModelHttpClient(httpx2.AsyncClient):
 
     async def send(self, request: httpx2.Request, **kwargs: Any) -> httpx2.Response:  # noqa: ANN401
         """Send the request through the running event loop's pool."""
-        return await guard_model_http_client(_loop_client()).send(request, **kwargs)
+        return await _loop_client().send(request, **kwargs)
 
     async def aclose(self) -> None:
         """Keep the shared pools open when one model's SDK client closes."""
@@ -90,19 +88,6 @@ class _ModelHttpClient(httpx2.AsyncClient):
 
 # Requests go through the loops' pooled clients, so this one needs no transport or proxy settings of its own.
 MODEL_HTTP_CLIENT: httpx2.AsyncClient = _ModelHttpClient(transport=httpx2.AsyncBaseTransport(), trust_env=False)
-
-
-async def _check_dispatch(_request: httpx2.Request) -> None:
-    check_model_dispatch()
-
-
-def guard_model_http_client(client: httpx2.AsyncClient) -> httpx2.AsyncClient:
-    """Check just before each HTTP request, after any HTTPX auth flow has prepared it."""
-    if client is not MODEL_HTTP_CLIENT:
-        hooks = client.event_hooks["request"]
-        if _check_dispatch not in hooks:
-            hooks.append(_check_dispatch)
-    return client
 
 
 async def aclose_model_http_client() -> None:

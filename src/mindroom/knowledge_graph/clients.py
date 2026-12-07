@@ -178,8 +178,7 @@ class MindRoomEmbedder(EmbedderClient):
         """Embed one text, which Graphiti passes as a one-element list."""
         if isinstance(input_data, list) and input_data and isinstance(input_data[0], str):
             embedder = await self._configured_embedder()
-            vectors = await embedder.aembed([input_data[0]], purpose="query", before_dispatch=self._check_policy)
-            return vectors[0]
+            return (await embedder.aembed([input_data[0]], purpose="query"))[0]
         msg = "The knowledge graph embeds text only"
         raise TypeError(msg)
 
@@ -192,7 +191,7 @@ class MindRoomEmbedder(EmbedderClient):
         embedder = await self._configured_embedder()
         if self._batches and embedder.sends_batches:
             try:
-                embeddings = await embedder.aembed(input_data_list, purpose="query", before_dispatch=self._check_policy)
+                embeddings = await embedder.aembed(input_data_list, purpose="query")
             except EmbedderRequestError as exc:
                 # Some OpenAI-compatible servers accept an array but answer with one vector.
                 if not embedder_batch_cardinality_mismatch(exc):
@@ -206,8 +205,7 @@ class MindRoomEmbedder(EmbedderClient):
             async with slots:
                 if self._check_policy is not None:
                     self._check_policy()
-                vectors = await embedder.aembed([text], purpose="query", before_dispatch=self._check_policy)
-                return vectors[0]
+                return (await embedder.aembed([text], purpose="query"))[0]
 
         return list(await asyncio.gather(*(embed_one(text) for text in input_data_list)))
 

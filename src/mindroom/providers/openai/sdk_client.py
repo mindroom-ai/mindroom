@@ -9,10 +9,7 @@ import openai
 from openai._base_client import _merge_mappings
 from openai._utils._json import openapi_dumps
 
-from mindroom.llm.request_context import check_model_dispatch
-
 if TYPE_CHECKING:
-    import httpx2
     from openai._models import FinalRequestOptions
 
 __all__ = ["AsyncOpenAI"]
@@ -62,9 +59,3 @@ class AsyncOpenAI(openai.AsyncOpenAI):
         options.content = await asyncio.to_thread(_encoded_body, body)
         options.json_data = options.extra_json = None
         return options
-
-    @override
-    async def _prepare_request(self, request: httpx2.Request) -> None:
-        await super()._prepare_request(request)
-        # The SDK awaits JSON encoding after the adapter's on_send hook.
-        check_model_dispatch()

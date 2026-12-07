@@ -14,7 +14,7 @@ from mindroom.embeddings.signatures import ensure_sentence_transformers_dependen
 from mindroom.tool_system.dependencies import optional_dependency_environment
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Sequence
 
     import numpy as np
 
@@ -83,20 +83,12 @@ class _SentenceTransformersEmbedder:
             vectors.append([float(value) for value in embedding.tolist()])
         return vectors
 
-    async def aembed(
-        self,
-        texts: Sequence[str],
-        *,
-        purpose: EmbeddingPurpose,
-        before_dispatch: Callable[[], None] | None = None,
-    ) -> list[list[float]]:
+    async def aembed(self, texts: Sequence[str], *, purpose: EmbeddingPurpose) -> list[list[float]]:
         """Embed off the event loop on the local embedding thread, because local models compute in-process.
 
         Calls run one at a time anyway, so queueing them on their own thread keeps a burst from filling the event
         loop's shared default executor with threads waiting on the model.
         """
-        if before_dispatch is not None:
-            before_dispatch()
         return await asyncio.get_running_loop().run_in_executor(
             _LOCAL_EMBEDDING_THREAD,
             partial(self.embed, texts, purpose=purpose),

@@ -10,12 +10,8 @@ from functools import partial
 from typing import TYPE_CHECKING
 
 import pytest
-from copilot import CopilotClient
 
 from mindroom.agent_loop.tools import media_follow_up
-from mindroom.ai_policy import AIPolicyError, team_ai_policy_scope
-from mindroom.config.main import Config
-from mindroom.constants import resolve_runtime_paths
 from mindroom.error_handling import describe_reply_error
 from mindroom.llm.errors import (
     QUOTA_EXHAUSTED,
@@ -45,8 +41,6 @@ from mindroom.llm.usage import TokenCounts
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.media import media_fallback_stream
 from mindroom.providers.pipeline.wrapped import WrappedProvider
-from mindroom.providers.registry import build_model_provider
-from mindroom.tool_system.runtime_context import live_config_context
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.fakes.scripted_model import ScriptedModel, answer, tool_call
 from tests.providers.bare_adapter import completed, drain, drain_into, patch_turn_clock
@@ -55,8 +49,6 @@ from tests.providers.github_copilot.support import fake_cli
 
 if TYPE_CHECKING:
     from pathlib import Path
-
-    from copilot import GetAuthStatusResponse
 
     from mindroom.llm.provider import StreamEvent
 
@@ -87,50 +79,6 @@ def _user(text: str) -> Message:
 
 def _result(call_id: str, text: str, *, error: bool = False) -> Message:
     return Message(role="tool", content=text, tool_call_id=call_id, tool_name="lookup", tool_call_error=error)
-
-
-async def test_coordinator_denied_during_authentication_does_not_create_session(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    cli = fake_cli(tmp_path, {"text": ["Done."]})
-    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=cli.storage, process_env={})
-    config = Config.model_validate(
-        {
-            "models": {
-                "default": {
-                    "provider": "github_copilot",
-                    "id": MODEL_ID,
-                    "tags": ["local"],
-                    "extra_kwargs": {"cli_path": str(tmp_path / "copilot")},
-                },
-            },
-            "agents": {name: {"display_name": name, "allow_ai_tags": ["local"]} for name in ("writer", "checker")},
-        },
-    )
-    live = config
-    revoked = config.model_copy(deep=True)
-    revoked.agents["checker"].allow_ai_tags = []
-    get_auth_status = CopilotClient.get_auth_status
-
-    async def reload_during_auth(client: CopilotClient) -> GetAuthStatusResponse:
-        nonlocal live
-        auth = await get_auth_status(client)
-        live = revoked
-        return auth
-
-    monkeypatch.setattr(CopilotClient, "get_auth_status", reload_during_auth)
-    with team_ai_policy_scope(config, ("writer", "checker")):
-        provider = build_model_provider(config, paths)
-    request = ModelRequest(messages=[_SYSTEM, _user("Hi!")], tools=[_LOOKUP])
-    with live_config_context(lambda: live), pytest.raises(AIPolicyError, match=r"models\.default"):
-        async with asyncio.timeout(10):
-            await drain(provider, request)
-
-    assert live is revoked
-    assert cli.rpc("auth.getStatus")
-    assert cli.rpc("session.create") == []
-    assert cli.rpc("session.send") == []
 
 
 async def test_a_reply_streams_reasoning_and_text_once_and_preserves_inclusive_input_tokens(

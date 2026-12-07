@@ -312,9 +312,12 @@ def bind_inline_call_authority(tools: Mapping[str, JobTool]) -> ToolMiddleware:
     """Bind a sandboxed call for the pre-body grant check without applying job admission or arguments."""
 
     async def bind(call: ToolCall, call_next: ToolNext) -> object:
-        owner = current_execution_identity()
-        if owner is None or (tool := tools.get(call.function.name)) is None:
+        if (tool := tools.get(call.function.name)) is None:
             return await call_next(call.arguments)
+        owner = current_execution_identity()
+        if owner is None:
+            msg = "The sandbox tool grant cannot be revalidated without an execution identity"
+            raise PermissionError(msg)
         exact = JobCall(tool=tool, arguments=call.arguments, context=call.context, team=False)
         with authorized_tool_call(owner, exact):
             return await call_next(call.arguments)

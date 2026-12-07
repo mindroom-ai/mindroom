@@ -87,13 +87,7 @@ visibility = ["mindroom.embeddings.factory"]
 
 [[modules]]
 path = "mindroom.embeddings.vertex_ai_embedder"
-depends_on = [
-    "mindroom.ai_policy",
-    "mindroom.embeddings.errors",
-    "mindroom.llm",
-    "mindroom.providers.errors",
-    "mindroom.providers.google_dispatch",
-]
+depends_on = ["mindroom.embeddings.errors", "mindroom.providers.errors"]
 visibility = ["mindroom.embeddings.embedder_health", "mindroom.embeddings.factory"]
 
 [[modules]]
@@ -137,12 +131,9 @@ depends_on = ["mindroom.llm", "mindroom.providers.openai"]
 [[modules]]
 path = "mindroom.embeddings.openai_embedder"
 depends_on = [
-    "mindroom.ai_policy",
     "mindroom.embeddings.errors",
-    "mindroom.llm",
     "mindroom.model_defaults",
     "mindroom.providers.model_http_client",
-    "mindroom.providers.openai",
 ]
 
 [[modules]]
@@ -5442,7 +5433,6 @@ visibility = ["mindroom.providers.anthropic.messages"]
 [[modules]]
 path = "mindroom.providers.anthropic.messages"
 depends_on = [
-    "mindroom.ai_policy",
     "mindroom.providers.model_families",
     "mindroom.providers.prompt_cache_policy",
     "mindroom.constants",
@@ -9512,7 +9502,6 @@ visibility = [
     "mindroom.tool_jobs.execution_scope",
     "mindroom.providers.openai",
     "mindroom.providers.pipeline",
-    "mindroom.providers.registry",
     "mindroom.streaming",
     "mindroom.response_runner",
 ]
@@ -13669,7 +13658,6 @@ depends_on = [
     "mindroom.providers.openai",
     "mindroom.providers.pipeline",
     "mindroom.providers.synthetic_adapter",
-    "mindroom.tool_system.context_bound_streams",
     "mindroom.tool_system.context_scope",
     "mindroom.tool_system.runtime_context",
     "mindroom.budgets.monitor",
@@ -13687,7 +13675,7 @@ depends_on = ["mindroom.llm"]
 
 [[modules]]
 path = "mindroom.providers.errors"
-depends_on = ["mindroom.ai_policy", "mindroom.llm", "mindroom.failure_text"]
+depends_on = ["mindroom.llm", "mindroom.failure_text"]
 
 [[modules]]
 path = "mindroom.providers.media_files"
@@ -13696,7 +13684,6 @@ depends_on = ["mindroom.llm", "mindroom.logging_config"]
 [[modules]]
 path = "mindroom.providers.gemini"
 depends_on = [
-    "mindroom.ai_policy",
     "mindroom.providers.prompt_cache_policy",
     "mindroom.constants",
     "mindroom.credentials.environment",
@@ -13706,7 +13693,6 @@ depends_on = [
     "mindroom.providers.errors",
     "mindroom.providers.extra_kwargs",
     "mindroom.providers.google_adc",
-    "mindroom.providers.google_dispatch",
     "mindroom.providers.identity",
     "mindroom.providers.media_files",
     "mindroom.providers.tool_policy",
@@ -13833,7 +13819,6 @@ visibility = ["mindroom.providers.github_copilot.adapter"]
 [[modules]]
 path = "mindroom.providers.github_copilot.session"
 depends_on = [
-    "mindroom.ai_policy",
     "mindroom.llm",
     "mindroom.logging_config",
     "mindroom.path_confinement",
@@ -20449,11 +20434,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.providers.model_http_client"
-depends_on = ["mindroom.llm"]
-
-[[modules]]
-path = "mindroom.providers.google_dispatch"
-depends_on = ["mindroom.llm"]
+depends_on = []
 
 [[modules]]
 path = "mindroom.providers.prompt_cache_key"

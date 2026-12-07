@@ -15,21 +15,17 @@ request succeeds again.
 
 from __future__ import annotations
 
-from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from openai import OpenAI
+from openai import AsyncOpenAI, OpenAI
 
-from mindroom.ai_policy import AIPolicyError
 from mindroom.embeddings.errors import EMBEDDER_EMPTY_VECTOR_DETAIL, EmbedderRequestError, openai_embedder_error
-from mindroom.llm.request_context import bind_model_dispatch_check
 from mindroom.model_defaults import OPENAI_EMBEDDING_DIMENSIONS
 from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
-from mindroom.providers.openai.sdk_client import AsyncOpenAI
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Sequence
+    from collections.abc import Iterator, Sequence
 
     from openai.types.create_embedding_response import CreateEmbeddingResponse
 
@@ -157,31 +153,19 @@ class OpenAIEmbedder:
             vectors.extend(_validated_embeddings(response, len(batch), self.health_recorder))
         return vectors
 
-    async def aembed(
-        self,
-        texts: Sequence[str],
-        *,
-        purpose: EmbeddingPurpose,
-        before_dispatch: Callable[[], None] | None = None,
-    ) -> list[list[float]]:
+    async def aembed(self, texts: Sequence[str], *, purpose: EmbeddingPurpose) -> list[list[float]]:
         """Return one vector per text asynchronously; raise a classified error on failure.
 
         A failing batch fails the whole call instead of retrying per item:
         after a batch-wide auth failure every retry repeats the same rejected
         credential and obscures the root cause.
-        Keep the SDK's transient retries and recheck policy at each attempt.
         """
         vectors: list[list[float]] = []
         for batch in self._batches(texts):
-            if before_dispatch is not None:
-                before_dispatch()
             try:
-                with bind_model_dispatch_check(before_dispatch) if before_dispatch is not None else nullcontext():
-                    response = await self._async_sdk_client().embeddings.create(
-                        **self._request_parameters(batch, purpose=purpose),
-                    )
-            except AIPolicyError:
-                raise
+                response = await self._async_sdk_client().embeddings.create(
+                    **self._request_parameters(batch, purpose=purpose),
+                )
             except Exception as exc:
                 raise _classified_request_error(exc, self.health_recorder) from None
             vectors.extend(_validated_embeddings(response, len(batch), self.health_recorder))

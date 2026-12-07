@@ -10,21 +10,17 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
-from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from google import genai
 from google.genai.errors import APIError
 
-from mindroom.ai_policy import AIPolicyError
 from mindroom.embeddings.errors import EMBEDDER_EMPTY_VECTOR_DETAIL, EmbedderRequestError, embedder_request_error
-from mindroom.llm.request_context import bind_model_dispatch_check
 from mindroom.providers.errors import classify_provider_error, provider_failure, retry_after_seconds
-from mindroom.providers.google_dispatch import guard_httpx_dispatch, with_aiohttp_dispatch_check
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Sequence
 
     from google.genai.types import EmbedContentResponse
 
@@ -103,7 +99,7 @@ class VertexAIEmbedder:
             }
             if self.credentials is not None:
                 params["credentials"] = self.credentials
-            self.client = client = genai.Client(**with_aiohttp_dispatch_check(params))
+            self.client = client = genai.Client(**params)
             return client
 
     def _request(self, text: str, purpose: EmbeddingPurpose) -> dict[str, Any]:
@@ -135,24 +131,12 @@ class VertexAIEmbedder:
                 return self._vector(response)
         raise AssertionError  # pragma: no cover - the last attempt returns or raises
 
-    async def _aembed_one(
-        self,
-        text: str,
-        purpose: EmbeddingPurpose,
-        before_dispatch: Callable[[], None] | None,
-    ) -> list[float]:
+    async def _aembed_one(self, text: str, purpose: EmbeddingPurpose) -> list[float]:
         for attempt in range(1, _ATTEMPTS + 1):
             try:
                 # Without a project, building the client looks up Application Default Credentials, which blocks.
                 client = self.client if self.client is not None else await asyncio.to_thread(self._sdk_client)
-                if before_dispatch is not None:
-                    before_dispatch()
-                    if isinstance(client, genai.Client):
-                        guard_httpx_dispatch(client)
-                with bind_model_dispatch_check(before_dispatch) if before_dispatch is not None else nullcontext():
-                    response = await client.aio.models.embed_content(**self._request(text, purpose))
-            except AIPolicyError:
-                raise
+                response = await client.aio.models.embed_content(**self._request(text, purpose))
             except Exception as exc:
                 error = _request_error(exc)
                 if (delay := self._retry_delay(error, attempt)) is None:
@@ -173,12 +157,6 @@ class VertexAIEmbedder:
         """Return one vector per text; raise a classified error on failure."""
         return [self._embed_one(text, purpose) for text in texts]
 
-    async def aembed(
-        self,
-        texts: Sequence[str],
-        *,
-        purpose: EmbeddingPurpose,
-        before_dispatch: Callable[[], None] | None = None,
-    ) -> list[list[float]]:
+    async def aembed(self, texts: Sequence[str], *, purpose: EmbeddingPurpose) -> list[list[float]]:
         """Return one vector per text asynchronously; raise a classified error on failure."""
-        return [await self._aembed_one(text, purpose, before_dispatch) for text in texts]
+        return [await self._aembed_one(text, purpose) for text in texts]

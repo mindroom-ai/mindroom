@@ -15,8 +15,6 @@ from google.genai.errors import APIError
 from google.genai.types import FileState
 
 from mindroom.llm.errors import InvalidRequest
-from mindroom.llm.request_context import check_model_dispatch
-from mindroom.providers.google_dispatch import guard_upload_requests
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -57,8 +55,6 @@ async def uploaded_file_uri(client: Client, path: Path, mime_type: str, *, provi
             raise
         file = None
     if file is None:
-        await guard_upload_requests(client)
-        check_model_dispatch()
         try:
             file = await client.aio.files.upload(file=path, config={"name": name, "mime_type": mime_type})
         except APIError as error:

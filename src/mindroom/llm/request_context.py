@@ -1,4 +1,4 @@
-"""Logging attribution, request headers, and the live dispatch check bound to a model request.
+"""The context callers bind around model requests, the logging context and the request headers, and a JSON view of values.
 
 Request telemetry (``LLM usage`` lines, the opt-in request log) attributes each provider request to the agent,
 session, and correlation id bound here; the context travels with the task, so stages wrapped around the
@@ -22,9 +22,7 @@ __all__ = [
     "RequestAttribution",
     "apply_request_headers",
     "bind_llm_request_log_context",
-    "bind_model_dispatch_check",
     "bind_request_headers",
-    "check_model_dispatch",
     "current_llm_request_log_context",
     "has_bound_request_headers",
     "json_safe",
@@ -38,23 +36,6 @@ _REQUEST_HEADERS: ContextVar[Callable[[], Mapping[str, str]] | None] = ContextVa
     "mindroom_llm_request_headers",
     default=None,
 )
-_DISPATCH_CHECK: ContextVar[Callable[[], None] | None] = ContextVar("model_dispatch_check", default=None)
-
-
-@contextmanager
-def bind_model_dispatch_check(check: Callable[[], None]) -> Iterator[None]:
-    """Bind the retained route's live policy for sends made inside its adapter."""
-    token = _DISPATCH_CHECK.set(check)
-    try:
-        yield
-    finally:
-        _DISPATCH_CHECK.reset(token)
-
-
-def check_model_dispatch() -> None:
-    """Recheck the route immediately before sending request data after asynchronous preparation."""
-    if (check := _DISPATCH_CHECK.get()) is not None:
-        check()
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
