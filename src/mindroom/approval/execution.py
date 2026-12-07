@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from functools import partial
@@ -11,6 +12,10 @@ from uuid import uuid4
 
 from mindroom.agent_cli.approval import CliApprovalCall
 from mindroom.agent_cli.cli_approval_recovery import CliFollowUpTurn, continue_cli_approval
+from mindroom.agent_cli.events import stream_cli_events
+from mindroom.agent_cli.lifetime import cli_control_calls, response_cli_lifetime
+from mindroom.agent_cli.minimal_agent import minimal_attempt, minimal_context_documents
+from mindroom.agent_cli.session import reload_stop_text
 from mindroom.agent_loop.build import tool_owners_by_agent
 from mindroom.agents import create_agent
 from mindroom.ai import agent_run_metadata_content, run_delegated_child_response, stream_agent_response
@@ -26,6 +31,7 @@ from mindroom.approval.tool_owners import (
 )
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.cancellation import current_task_is_process_shutdown
+from mindroom.constants import CONTINUED_RUNS_METADATA_KEY, GOAL_START_INVOCATION_METADATA_KEY
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.delegation.execution import (
     answered_delegation_calls,
@@ -35,6 +41,7 @@ from mindroom.delegation.execution import (
 )
 from mindroom.delegation.state import DelegationExecutor
 from mindroom.error_handling import StructuredReplyError
+from mindroom.goal_mode import START_GOAL_TOOL_OFFER, is_goal_start
 from mindroom.helper_usage import helper_usage_context
 from mindroom.history.interrupted_replay import stored_turn_input
 from mindroom.history.run_checkpoint import recover_failed_run, wake_was_folded
@@ -45,7 +52,15 @@ from mindroom.llm.message_meta import EMPTY_META, MessageMeta
 from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.logging_config import get_logger
-from mindroom.owner_run_options import resolve_owner_run, restore_owner_run
+from mindroom.owner_run_options import (
+    OwnerRun,
+    OwnerRunOption,
+    can_offer_goal_start,
+    owner_run_invocation,
+    owner_run_metadata,
+    resolve_owner_run,
+    restore_owner_run,
+)
 from mindroom.providers.login_notices import FallbackLoginCapture
 from mindroom.reply_scope import current_reply_event_id, current_span, current_span_stopped
 from mindroom.response_turn import (
@@ -71,29 +86,29 @@ from mindroom.tool_jobs.consumption import finalize_consumption, set_consumption
 from mindroom.tool_jobs.execution_scope import owned_tool_execution
 from mindroom.tool_jobs.settings import background_tool_jobs_enabled
 from mindroom.tool_system.context_bound_streams import closing_async_stream
-from mindroom.tool_system.events import CollectedStreamPresentation, with_stored_calls
+from mindroom.tool_system.events import CollectedStreamPresentation, append_stream_text, with_stored_calls
 from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.tool_system.tool_function import EXPLICIT_CONFIRMATION_APPROVAL_TYPE
 from mindroom.turn_model import ModelScope, resolve_turn_model
 from mindroom.turn_origin import TurnIntent
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Sequence
+    from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+    from contextlib import AbstractAsyncContextManager
 
     from mindroom.agent_loop.build import AgentBuild
     from mindroom.agent_loop.model_loop import ContinueAfterTextHook
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.event_journal.approval_calls import ApprovalCall
     from mindroom.event_journal.approval_continuations import ApprovalContinuation
     from mindroom.history.turn_recorder import TurnRecorder
     from mindroom.hooks.types import EnrichmentItem
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
-    from mindroom.knowledge.search import AgentKnowledge
     from mindroom.knowledge.utils import KnowledgeAccessSupport
     from mindroom.llm.events import RunEvent
     from mindroom.llm.messages import Message
-    from mindroom.llm.runs import AnyRunRecord, ToolExecution
-    from mindroom.media_inputs import MediaInputs
-    from mindroom.owner_run_options import OwnerRun
+    from mindroom.llm.runs import AnyRunRecord, RunRequirement, ToolExecution
     from mindroom.reply_ai_run_progress import ReplyAiRunProgress
     from mindroom.run_storage import RunStorage
     from mindroom.streaming import ProgressPublisher
@@ -104,6 +119,105 @@ if TYPE_CHECKING:
 __all__ = ["AgentApprovalExecution", "continuation_model", "note_reply_model"]
 
 logger = get_logger(__name__)
+_GOAL_START = START_GOAL_TOOL_OFFER.toolkit.functions[0]
+
+
+def _is_goal_start_approval(continuation: ApprovalContinuation) -> bool:
+    """Whether this generation names a native goal proposal; not evidence of consent by itself."""
+    return (
+        continuation.entity_kind == "agent"
+        and continuation.cli_call is None
+        and any(
+            call.tool_name == _GOAL_START.name and call.toolkit_name == _GOAL_START.toolkit
+            for call in continuation.calls
+        )
+    )
+
+
+def _eligible_goal_invocation(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    continuation: ApprovalContinuation,
+    persisted: RunRecord,
+    *,
+    delegation_depth: int = 0,
+) -> str | None:
+    """Recheck the exact Matrix reply's recorded eligibility independently of what the card names."""
+    metadata = persisted.metadata or {}
+    invocation = owner_run_invocation(continuation.sources.delivery_id, metadata)
+    if (
+        persisted.parent_run_id is None
+        and metadata.get(GOAL_START_INVOCATION_METADATA_KEY) == invocation
+        and metadata.get("requester_id") == continuation.requester_id == continuation.execution_identity.requester_id
+        and can_offer_goal_start(
+            config,
+            runtime_paths,
+            owner_run=restore_owner_run(persisted),
+            delegation_depth=delegation_depth,
+            supports_native_tool_approval=continuation.entity_kind == "agent",
+            execution_identity=continuation.execution_identity,
+            origin=continuation.origin,
+            requester_id=continuation.requester_id,
+        )
+    ):
+        return invocation
+    return None
+
+
+def _approved_goal_start(
+    continuation: ApprovalContinuation,
+    persisted: RunRecord,
+    invocation: str | None,
+    approved_calls: tuple[ApprovalCall, ...],
+) -> tuple[OwnerRun, ApprovalCall] | None:
+    """Bind consent to the one exact, still-waiting native proposal in this run."""
+    if invocation is None or not _is_goal_start_approval(continuation) or len(continuation.calls) != 1:
+        return None
+    (call,) = continuation.calls
+    requirements = persisted.requirements
+    if (
+        call not in approved_calls
+        or call.human_approval_required is not True
+        or call.invoking_agent != continuation.entity_name
+        or len(requirements) != 1
+    ):
+        return None
+    (requirement,) = requirements
+    tool = requirement.tool_execution
+    if (
+        not requirement.needs_confirmation
+        or requirement.needs_external_execution
+        or tool.approval_type != EXPLICIT_CONFIRMATION_APPROVAL_TYPE
+        or tool.is_error is not None
+        or tool.tool_call_id != call.tool_call_id
+        or tool.tool_name != call.tool_name
+        or not call.binds_arguments(tool.tool_args)
+    ):
+        return None
+    arguments = tool.tool_args or {}
+    goal = arguments.get("goal")
+    if len(arguments) != 1 or not isinstance(goal, str) or not goal.strip():
+        return None
+    return OwnerRun(OwnerRunOption.GOAL, invocation, objective=goal.strip()), call
+
+
+def _stamp_goal_start(owner: OwnerRun, call: ApprovalCall, record: AnyRunRecord) -> None:
+    """Persist goal activation only with the successful native tool receipt."""
+    if (
+        record.parent_run_id is None
+        and not current_span_stopped()
+        and any(
+            tool.tool_call_id == call.tool_call_id
+            and tool.tool_name == call.tool_name
+            and tool.human_approved
+            and tool.is_error is False
+            and tool.stop_after_call
+            and tool.approval_type == EXPLICIT_CONFIRMATION_APPROVAL_TYPE
+            and call.binds_arguments(tool.tool_args)
+            for tool in record.tools or ()
+        )
+    ):
+        record.metadata = owner_run_metadata(record.metadata, owner)
 
 
 @dataclass(frozen=True)
@@ -141,11 +255,12 @@ async def _collect_agent_continuation(
                 saw_content_delta = saw_content_delta or bool(event.text)
                 await presentation.publish(progress)
             elif isinstance(event, ToolStarted):
-                presentation.start_tool(event.call)
+                presentation.start_tool(event.call, origin=event.origin)
                 await presentation.publish(progress)
             elif isinstance(event, ToolCompleted):
-                presentation.complete_tool(event.call)
-                completed_ids.add(event.call.tool_call_id)
+                presentation.complete_tool(event.call, origin=event.origin)
+                if event.origin is None:
+                    completed_ids.add(event.call.tool_call_id)
                 await presentation.publish(progress)
             elif isinstance(event, ToolProgress):
                 presentation.show_tool_progress(event.tool_call_id, event.text)
@@ -210,25 +325,22 @@ def continuation_model(config: Config, runtime_paths: RuntimePaths, continuation
     )
 
 
-async def _continue_persisted_agent(
+async def _continue_persisted_agent(  # noqa: C901, PLR0915 - settle the resumed run and its possible follow-up
     build: AgentBuild,
     continuation: ApprovalContinuation,
     persisted: RunRecord,
+    ctx: ResponseTurnContext,
     *,
     storage: RunStorage,
     paused_answer: PausedAnswer,
     config: Config,
     runtime_paths: RuntimePaths,
-    refresh_scheduler: KnowledgeRefreshScheduler | None,
-    knowledge: AgentKnowledge | None,
     tool_trace_collector: list[ToolTraceEntry],
     tool_context: ToolRuntimeContext,
     progress: ProgressPublisher | None,
-    model_name: str,
-    system_enrichment_items: tuple[EnrichmentItem, ...],
-    quiet: bool,
     subagent_cost: SubagentCost,
     continue_after_text: tuple[ContinueAfterTextHook, ...] = (),
+    proposal: tuple[OwnerRun, ApprovalCall] | None = None,
     live_ai_run: ReplyAiRunProgress | None = None,
     turn_recorder: TurnRecorder | None = None,
 ) -> CompletedApprovalRun | PausedAttempt:
@@ -236,6 +348,8 @@ async def _continue_persisted_agent(
 
     ``subagent_cost`` collects what the resumed turn's subagents cost, and its reply reports it.
     """
+    model_name = ctx.active_model_name
+    assert model_name is not None
     on_usage_updated = None
     if live_ai_run is not None:
 
@@ -251,6 +365,9 @@ async def _continue_persisted_agent(
 
         on_usage_updated = _note_resumed_usage
     login_fallback = FallbackLoginCapture()
+    minimal = ctx.agent_mode == "minimal"
+    if proposal is not None:
+        storage = replace(storage, before_persist=partial(_stamp_goal_start, *proposal))
     runner = ResumeRunner(
         build=build,
         config=config,
@@ -261,6 +378,22 @@ async def _continue_persisted_agent(
         steering=True,
         replay_stored_history=not continuation.history_replay_disabled,
         continue_after_text=continue_after_text,
+        checkpoints=bool(continue_after_text),
+        prepare_wire=partial(
+            minimal_attempt,
+            build,
+            storage=storage,
+            response_context=ctx,
+            context_documents=minimal_context_documents(
+                build,
+                enrichment=[*ctx.system_enrichment_items, *ctx.transient_enrichment_items],
+            ),
+            delegation_depth=0,
+            refresh_scheduler=ctx.refresh_scheduler,
+            run_child=run_delegated_child_response,
+        )
+        if minimal
+        else None,
         turn_recorder=turn_recorder,
         on_usage_updated=on_usage_updated,
         on_login_fallback=login_fallback.note,
@@ -275,7 +408,7 @@ async def _continue_persisted_agent(
         config=config,
         runtime_paths=runtime_paths,
         execution_identity=tool_context.execution_identity,
-        refresh_scheduler=refresh_scheduler,
+        refresh_scheduler=ctx.refresh_scheduler,
         approval_calls=driver_calls,
     )
     presentation = CollectedStreamPresentation(
@@ -287,12 +420,18 @@ async def _continue_persisted_agent(
         preview_limits=config.defaults.tool_trace_preview.to_limits(),
     )
     try:
-        collected = await _collect_agent_continuation(
-            events,
-            presentation,
-            run_id=continuation.run_id,
-            progress=progress,
-        )
+        async with response_cli_lifetime() if minimal else nullcontext() as lifetime:
+            if lifetime is not None:
+                lifetime.continuation_count = continuation.continuation_count
+            collected = await _collect_agent_continuation(
+                stream_cli_events(events) if minimal else events,
+                presentation,
+                run_id=continuation.run_id,
+                progress=progress,
+            )
+            controls = cli_control_calls(continuation.run_id) if minimal else ()
+    except ResponsePausedForApproval as error:
+        return replace(error.paused, response_text=presentation.final_text(), tool_trace=tuple(presentation.tool_trace))
     except Exception as error:
         # Collection drains the native driver, which has already saved the failed run and its approved tool results.
         if not current_task_is_process_shutdown() and storage.store is not None and is_recoverable_failure_error(error):
@@ -326,18 +465,23 @@ async def _continue_persisted_agent(
         raise pause_without_approval_error(response, entity_label="agent")
     # The usage of the turn's attempts before the paused run, which its record carries across the pause.
     spent = prior_usage_by_run(persisted.metadata)
+    owner = restore_owner_run(response)
+    goal_started = proposal is not None and owner == proposal[0]
+    stopped = reload_stop_text(controls)
+    text = append_stream_text(collected.terminal_content, stopped, separate=True)
     attempt = CompletedAttempt(
-        response_text=collected.terminal_content
-        or ("" if presentation.final_text() else "Tool approval continuation completed"),
+        response_text=text or ("" if presentation.final_text() else "Tool approval continuation completed"),
         # Text the run handed over whole is its answer too, which a quiet turn must not read as reporting nothing.
-        replayable_text=presentation.final_text() or collected.terminal_content,
-        has_visible_content=collected.has_visible_content,
+        replayable_text=append_stream_text(presentation.final_text(), text, separate=True),
+        has_visible_content=collected.has_visible_content or bool(stopped),
         run_id=response.run_id,
         attempt_run_id=response.run_id,
         usage=response.metrics,
         status=response.status,
         tool_executions=collected.tool_executions,
-        owner_run=restore_owner_run(response),
+        owner_run=owner,
+        goal_started=goal_started,
+        control_calls=controls,
         completed_tools=tuple(presentation.tool_trace),
         login_fallback=login_fallback.notice,
         build_run_metadata=partial(
@@ -370,17 +514,20 @@ async def _continue_persisted_agent(
     prompt = "" if prompt_folded else continuation.request_body
     runtime_event = persisted_input.prompt_runtime_event or response_input.prompt_runtime_event
     meta = MessageMeta(runtime_event=runtime_event) if prompt and runtime_event is not None else EMPTY_META
-    ctx = _continuation_turn_context(
-        continuation,
-        model_name=model_name,
-        metadata=response.metadata,
+    metadata = dict(response.metadata or {})
+    if goal_started:
+        # Link the consent row even on providers that reported no usage for it.
+        metadata[CONTINUED_RUNS_METADATA_KEY] = [*metadata.get(CONTINUED_RUNS_METADATA_KEY, ()), response.run_id]
+    ctx = replace(
+        ctx,
+        matrix_run_metadata=metadata,
+        prompt=prompt,
         prompt_meta=meta,
-        owner_run=attempt.owner_run,
+        owner_run=owner,
     )
     return await _stream_continuation_turn(
         ctx,
         presentation,
-        prompt=prompt,
         resume=TurnResume(
             attempt,
             continuation_count=continuation.continuation_count,
@@ -389,13 +536,8 @@ async def _continue_persisted_agent(
         ),
         config=config,
         runtime_paths=runtime_paths,
-        knowledge=knowledge,
-        refresh_scheduler=refresh_scheduler,
         tool_trace_collector=tool_trace_collector,
-        tool_context=tool_context,
         progress=progress,
-        system_enrichment_items=system_enrichment_items,
-        quiet=quiet,
         subagent_cost=subagent_cost,
         turn_recorder=turn_recorder,
     )
@@ -406,10 +548,8 @@ def _continuation_turn_context(
     *,
     model_name: str | None,
     metadata: dict[str, Any] | None,
-    prompt_meta: MessageMeta = EMPTY_META,
-    owner_run: OwnerRun | None = None,
 ) -> ResponseTurnContext:
-    """Identify the resumed standard turn by the original response's sources."""
+    """Identify the resumed turn by the original response's sources and mode."""
     return ResponseTurnContext(
         entity_label=continuation.entity_name,
         session_id=continuation.session_id,
@@ -420,11 +560,10 @@ def _continuation_turn_context(
         thread_id=continuation.thread_id,
         requester_id=continuation.requester_id,
         matrix_run_metadata=deepcopy(metadata),
-        owner_run=owner_run,
+        agent_mode="minimal" if (metadata or {}).get("agent_mode") == "minimal" else "standard",
         active_model_name=model_name,
         active_event_ids=frozenset(continuation.source_event_ids),
         scheduled_history_budget=continuation.scheduled_history_budget,
-        prompt_meta=prompt_meta,
     )
 
 
@@ -432,21 +571,12 @@ async def _stream_continuation_turn(
     ctx: ResponseTurnContext,
     presentation: CollectedStreamPresentation,
     *,
-    prompt: str,
     config: Config,
     runtime_paths: RuntimePaths,
-    knowledge: AgentKnowledge | None,
-    refresh_scheduler: KnowledgeRefreshScheduler | None,
     tool_trace_collector: list[ToolTraceEntry],
-    tool_context: ToolRuntimeContext,
     progress: ProgressPublisher | None,
     resume: TurnResume,
-    system_enrichment_items: tuple[EnrichmentItem, ...],
-    quiet: bool,
     subagent_cost: SubagentCost,
-    reusable_build: AgentBuild | None = None,
-    delegation_depth: int = 0,
-    media: MediaInputs | None = None,
     turn_recorder: TurnRecorder | None = None,
 ) -> CompletedApprovalRun | PausedAttempt:
     """Stream resumed work and any fresh attempts into the continued reply through the shared response driver.
@@ -454,7 +584,7 @@ async def _stream_continuation_turn(
     The reply shows tool calls when ``presentation`` does. A recovered CLI call runs without a model request, so its
     follow-up, the turn whose ``resume`` restores no attempt, reads the approval receipt in its first attempt's run; a
     resumed run already read it. A resumed run keeps its stored system prompt; each fresh attempt renders
-    ``system_enrichment_items`` into its own. A ``quiet`` turn may end without an answer, as its turn could. A fresh
+    the turn context into its own. A quiet turn may end without an answer, as its turn could. A fresh
     attempt the reply's user stops is stored as any reply's stopped run is, linked to the reply it continues.
     """
     if resume.attempt is None:
@@ -470,21 +600,7 @@ async def _stream_continuation_turn(
         note_reply_model(config, model_name)
 
     stream = stream_agent_response(
-        replace(
-            ctx,
-            prompt=prompt,
-            media=media,
-            system_enrichment_items=system_enrichment_items,
-            allow_no_report_response=quiet,
-            show_tool_calls=presentation.show_tool_calls,
-            execution_identity=tool_context.execution_identity,
-            refresh_scheduler=refresh_scheduler,
-            knowledge=knowledge,
-            tool_function_filter=tool_context.tool_function_filter,
-            delegation_depth=delegation_depth,
-            supports_native_tool_approval=True,
-            reusable_build=reusable_build,
-        ),
+        ctx,
         runtime_paths,
         config,
         sinks=TurnSinks(
@@ -498,7 +614,7 @@ async def _stream_continuation_turn(
             stopped_by_user=current_span_stopped,
             live_ai_run=(
                 span_handle.ai_run_progress
-                if delegation_depth == 0 and (span_handle := current_span()) is not None
+                if ctx.delegation_depth == 0 and (span_handle := current_span()) is not None
                 else None
             ),
         ),
@@ -519,7 +635,10 @@ async def _stream_continuation_turn(
             tool_trace=error.presentation.tool_trace,
         )
     # A quiet turn's empty attempt reports nothing, which completes the turn.
-    if not completed or (completed[-1].status is not RunStatus.completed and not (quiet and completed[-1].is_empty)):
+    if not completed or (
+        completed[-1].status is not RunStatus.completed
+        and not (ctx.allow_no_report_response and completed[-1].is_empty)
+    ):
         message = response_text or "Approval continuation did not complete"
         error_info = ai_run_error_from_metadata(run_metadata)
         if error_info is not None:
@@ -553,7 +672,7 @@ class AgentApprovalExecution:
             continuation.team_member_names,
         ),
     )
-    async def continue_run(
+    async def continue_run(  # noqa: PLR0915 - rebuild once, then dispatch either the CLI or native resume
         self,
         continuation: ApprovalContinuation,
         *,
@@ -563,6 +682,10 @@ class AgentApprovalExecution:
         progress: ProgressPublisher | None,
         system_enrichment_items: tuple[EnrichmentItem, ...],
         quiet: bool,
+        cli_approval_scope: AbstractAsyncContextManager[
+            Callable[[PausedAttempt], Awaitable[tuple[RunRequirement, ...]]]
+        ]
+        | None = None,
         turn_recorder: TurnRecorder | None = None,
     ) -> CompletedApprovalRun | PausedAttempt:
         """Apply exact decisions and continue the matching persisted paused run under ``tool_context``'s identity.
@@ -604,6 +727,26 @@ class AgentApprovalExecution:
             msg = f"Paused run {continuation.run_id!r} is no longer available"
             raise RuntimeError(msg)
         approved_calls = own_approved_calls(persisted, continuation.calls)
+        delegation_depth = cli_call.delegation_depth if cli_call is not None else 0
+        minimal = cli_call is not None or (
+            persisted.parent_run_id is None and (persisted.metadata or {}).get("agent_mode") == "minimal"
+        )
+        goal_start_invocation = _eligible_goal_invocation(
+            config,
+            self.runtime_paths,
+            continuation,
+            persisted,
+            delegation_depth=delegation_depth,
+        )
+        proposal = _approved_goal_start(continuation, persisted, goal_start_invocation, approved_calls)
+        if (
+            goal_start_invocation is not None
+            and _is_goal_start_approval(continuation)
+            and approved_calls
+            and proposal is None
+        ):
+            msg = "The approved goal no longer matches this reply's native proposal."
+            raise RuntimeError(msg)
         # Generated CLI functions have no configured toolkit to restore.
         # Their exact current binding is checked by continue_cli_approval
         # and authorize_prepared_tool_call after this agent is rebuilt.
@@ -623,7 +766,8 @@ class AgentApprovalExecution:
             runtime_paths=self.runtime_paths,
             tools=tool_context.plugins.tools,
             execution_identity=execution_identity,
-            delegation_depth=cli_call.delegation_depth if cli_call is not None else 0,
+            delegation_depth=delegation_depth,
+            runtime_toolkits=("goal",) if goal_start_invocation is not None else (),
         )
         # The build and the resumed run use one model, even if a room or thread override changes meanwhile.
         model = continuation_model(config, self.runtime_paths, continuation)
@@ -646,14 +790,13 @@ class AgentApprovalExecution:
             plugins=tool_context.plugins,
             refresh_scheduler=self.refresh_scheduler(),
             supports_native_tool_approval=True,
+            tool_function_filter=tool_context.tool_function_filter,
             required_tool_names=required_tool_names,
-            owner_tool_offers=owner_effects.owner_tool_offers,
-            agent_mode=(
-                "minimal"
-                if cli_call is not None or (persisted.metadata or {}).get("agent_mode") == "minimal"
-                else "standard"
-            ),
-            delegation_depth=cli_call.delegation_depth if cli_call is not None else 0,
+            owner_tool_offers=(START_GOAL_TOOL_OFFER,)
+            if goal_start_invocation is not None
+            else owner_effects.owner_tool_offers,
+            agent_mode="minimal" if minimal else "standard",
+            delegation_depth=delegation_depth,
             delegation_executor=DelegationExecutor(
                 run_child=run_delegated_child_response,
                 run_direct_child=run_delegated_child_response,
@@ -668,9 +811,11 @@ class AgentApprovalExecution:
             storage_factory=storage_factory,
         )
         storage = scope_run_storage(scope_context, telemetry=telemetry)
+        if proposal is not None and not is_goal_start(build.spec.model_functions.get(_GOAL_START.name)):
+            msg = "The native goal proposal is no longer offered."
+            raise RuntimeError(msg)
         # The resumed turn goes on from what its subagents had cost before the pause.
         subagent_cost = SubagentCost.from_metadata(persisted.metadata)
-        delegation_depth = cli_call.delegation_depth if cli_call is not None else 0
         span_handle = current_span()
         live_ai_run = span_handle.ai_run_progress if delegation_depth == 0 and span_handle is not None else None
         if live_ai_run is not None:
@@ -681,88 +826,98 @@ class AgentApprovalExecution:
                 subagent_cost=subagent_cost,
             )
         try:
-            with helper_usage_context(scope_context):
-                if cli_call is not None:
-                    expected_worker_target = tool_context.resolve_worker_target()
+            async with cli_approval_scope if minimal and cli_approval_scope is not None else nullcontext() as handler:
+                if handler is not None:
+                    tool_context = replace(tool_context, cli_approval_handler=handler)
+                ctx = replace(
+                    _continuation_turn_context(continuation, model_name=model.model_name, metadata=persisted.metadata),
+                    agent_mode=build.surface.mode,
+                    correlation_id=tool_context.correlation_id
+                    or continuation.correlation_id
+                    or continuation.approval_id,
+                    reply_to_event_id=tool_context.reply_to_event_id,
+                    execution_identity=tool_context.execution_identity,
+                    tool_function_filter=tool_context.tool_function_filter,
+                    show_tool_calls=continuation.show_tool_calls,
+                    supports_native_tool_approval=True,
+                    system_enrichment_items=system_enrichment_items,
+                    allow_no_report_response=quiet,
+                    refresh_scheduler=self.refresh_scheduler(),
+                    knowledge=knowledge,
+                    delegation_depth=delegation_depth,
+                    owner_run=restore_owner_run(persisted) if delegation_depth == 0 else None,
+                    goal_start_invocation=goal_start_invocation,
+                )
+                with helper_usage_context(scope_context):
+                    if cli_call is not None:
+                        expected_worker_target = tool_context.resolve_worker_target()
+                        with tool_runtime_context(tool_context), receiving_subagent_cost(subagent_cost):
+                            recovered = await continue_cli_approval(
+                                build,
+                                continuation,
+                                cli_call,
+                                persisted,
+                                storage,
+                                paused_answer=paused_answer,
+                                runtime_context=tool_context,
+                                tool_trace_collector=tool_trace_collector,
+                                run_child=run_delegated_child_response,
+                                turn=ctx,
+                                authorize=lambda binding: authorize_prepared_tool_call(
+                                    binding,
+                                    expected_worker_target=expected_worker_target,
+                                ),
+                                progress=progress,
+                            )
+                            if not isinstance(recovered, CliFollowUpTurn):
+                                return recovered
+                            return await _stream_continuation_turn(
+                                recovered.ctx,
+                                recovered.presentation,
+                                resume=TurnResume(
+                                    continuation_count=recovered.initial_continuation_count,
+                                    model_calls=persisted.model_calls_before_resume,
+                                    prior_usage={
+                                        **prior_usage_by_run(persisted.metadata),
+                                        **(
+                                            {persisted.run_id: persisted.metrics}
+                                            if persisted.metrics is not None and persisted.metrics.reported
+                                            else {}
+                                        ),
+                                    },
+                                ),
+                                config=config,
+                                runtime_paths=self.runtime_paths,
+                                tool_trace_collector=tool_trace_collector,
+                                progress=progress,
+                                subagent_cost=subagent_cost,
+                                turn_recorder=turn_recorder,
+                            )
+                    # The resume itself refuses decisions that do not cover the waiting calls exactly; this binds each
+                    # approval to the toolkit it was granted for before the agent's tools are reached.
+                    validate_approval_tool_owners(
+                        tool_owners_by_agent(build),
+                        approved_calls,
+                        pending_approval_requirements(persisted),
+                    )
                     with tool_runtime_context(tool_context), receiving_subagent_cost(subagent_cost):
-                        recovered = await continue_cli_approval(
+                        return await _continue_persisted_agent(
                             build,
                             continuation,
-                            cli_call,
                             persisted,
-                            storage,
+                            ctx,
+                            storage=storage,
                             paused_answer=paused_answer,
-                            runtime_context=tool_context,
-                            tool_trace_collector=tool_trace_collector,
-                            run_child=run_delegated_child_response,
-                            refresh_scheduler=self.refresh_scheduler(),
-                            authorize=lambda binding: authorize_prepared_tool_call(
-                                binding,
-                                expected_worker_target=expected_worker_target,
-                            ),
-                            progress=progress,
-                        )
-                        if not isinstance(recovered, CliFollowUpTurn):
-                            return recovered
-                        return await _stream_continuation_turn(
-                            recovered.ctx,
-                            recovered.presentation,
-                            prompt=recovered.prompt,
-                            reusable_build=recovered.reusable_build,
-                            resume=TurnResume(
-                                continuation_count=recovered.initial_continuation_count,
-                                model_calls=persisted.model_calls_before_resume,
-                                prior_usage={
-                                    **prior_usage_by_run(persisted.metadata),
-                                    **(
-                                        {persisted.run_id: persisted.metrics}
-                                        if persisted.metrics is not None and persisted.metrics.reported
-                                        else {}
-                                    ),
-                                },
-                            ),
-                            delegation_depth=recovered.delegation_depth,
-                            media=recovered.media,
                             config=config,
                             runtime_paths=self.runtime_paths,
-                            knowledge=knowledge,
-                            refresh_scheduler=self.refresh_scheduler(),
                             tool_trace_collector=tool_trace_collector,
                             tool_context=tool_context,
                             progress=progress,
-                            system_enrichment_items=system_enrichment_items,
-                            quiet=quiet,
                             subagent_cost=subagent_cost,
+                            live_ai_run=live_ai_run,
+                            continue_after_text=owner_effects.continue_after_text,
+                            proposal=proposal,
                             turn_recorder=turn_recorder,
                         )
-                # The resume itself refuses decisions that do not cover the waiting calls exactly; this binds each
-                # approval to the toolkit it was granted for before the agent's tools are reached.
-                validate_approval_tool_owners(
-                    tool_owners_by_agent(build),
-                    approved_calls,
-                    pending_approval_requirements(persisted),
-                )
-                with tool_runtime_context(tool_context), receiving_subagent_cost(subagent_cost):
-                    return await _continue_persisted_agent(
-                        build,
-                        continuation,
-                        persisted,
-                        storage=storage,
-                        paused_answer=paused_answer,
-                        config=config,
-                        runtime_paths=self.runtime_paths,
-                        refresh_scheduler=self.refresh_scheduler(),
-                        knowledge=knowledge,
-                        tool_trace_collector=tool_trace_collector,
-                        tool_context=tool_context,
-                        progress=progress,
-                        model_name=model.model_name,
-                        system_enrichment_items=system_enrichment_items,
-                        quiet=quiet,
-                        subagent_cost=subagent_cost,
-                        live_ai_run=live_ai_run,
-                        continue_after_text=owner_effects.continue_after_text,
-                        turn_recorder=turn_recorder,
-                    )
         finally:
             await finalize_consumption()

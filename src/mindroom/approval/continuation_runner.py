@@ -244,6 +244,25 @@ class _ApprovalPausePresentation:
     approval_pending: bool
 
 
+def _advanced_pause_outcome(
+    current: ApprovalContinuation,
+    presentation: _ApprovalPausePresentation,
+) -> FinalDeliveryOutcome:
+    return FinalDeliveryOutcome(
+        ending=AwaitingApproval(),
+        event_id=current.response_event_id,
+        is_visible_response=True,
+        final_visible_body=presentation.response_text,
+        delivery_kind="edited",
+        tool_trace=presentation.tool_trace,
+        extra_content={
+            STREAM_STATUS_KEY: STREAM_STATUS_APPROVAL_PENDING
+            if presentation.approval_pending
+            else STREAM_STATUS_PENDING,
+        },
+    )
+
+
 @dataclass(frozen=True)
 class _ShownPause:
     """Where a pause shows before its continuation exists."""
@@ -359,12 +378,19 @@ class ApprovalContinuationRunner:
         if requester_id is None:
             msg = "Approval continuation requires the original requester identity"
             raise RuntimeError(msg)
-        if paused.cli_call is not None:
-            current = await self.deps.approval_store.approval_continuation_for_source(
-                request.response_envelope.source_event_id,
-            )
+        current = await self.deps.approval_store.approval_continuation_for_source(
+            request.response_envelope.source_event_id,
+        )
+        if current is not None:
             if (
-                current is not None
+                current.state == "claimed"
+                and (handle := current_span()) is not None
+                and current.claim_span_id == handle.span_id
+            ):
+                presentation = await self._advance_pause(current, paused, target=target, in_place=False)
+                return _advanced_pause_outcome(current, presentation)
+            if (
+                paused.cli_call is not None
                 and current.state in {"waiting", "ready"}
                 and current.run_id == paused.run_id
                 and current.session_id == paused.session_id
@@ -877,46 +903,6 @@ class ApprovalContinuationRunner:
         identity: ResponseIdentity,
         recorder: TurnRecorder | None = None,
     ) -> tuple[FinalDeliveryOutcome, ApprovalContinuation]:
-        """Run and classify one claimed continuation for either lifecycle entry path."""
-        deliver = partial(
-            self._deliver_claimed_approval,
-            claimed,
-            request=request,
-            target=target,
-            identity=identity,
-            recorder=recorder,
-        )
-        if claimed.cli_call is None:
-            return await deliver()
-        progress = TurnProgress()
-        async with self._cli_approval_handler_scope(
-            request=request,
-            progress=progress,
-            history_scope=claimed.history_scope or self.deps.state_writer.history_scope(),
-            target=target,
-            execution_identity=self.deps.tool_runtime.build_execution_identity(
-                target=target,
-                user_id=claimed.requester_id,
-            ),
-            show_tool_calls=claimed.show_tool_calls,
-            settle_terminal=False,
-            budget_fallback_from=claimed.budget_fallback_from,
-            routing_metadata=claimed.routing_metadata,
-        ) as handler:
-            outcome, current = await deliver(cli_approval_handler=handler)
-            progress.ending = outcome.ending
-            return outcome, current
-
-    async def _deliver_claimed_approval(
-        self,
-        claimed: ApprovalContinuation,
-        *,
-        request: ResponseRequest,
-        target: MessageTarget,
-        identity: ResponseIdentity,
-        recorder: TurnRecorder | None,
-        cli_approval_handler: Callable[[PausedAttempt], Awaitable[tuple[RunRequirement, ...]]] | None = None,
-    ) -> tuple[FinalDeliveryOutcome, ApprovalContinuation]:
         """Deliver execution output against the latest native continuation generation."""
         tool_trace: list[ToolTraceEntry] = []
         provisional_ai_run: dict[str, Any] | None = None
@@ -954,7 +940,6 @@ class ApprovalContinuationRunner:
                 tool_trace_collector=tool_trace,
                 recorder=recorder,
                 progress=progress,
-                cli_approval_handler=cli_approval_handler,
             )
         current = await self.deps.approval_store.approval_continuation(claimed.approval_id) or claimed
         if isinstance(result, CompletedApprovalRun):
@@ -988,22 +973,7 @@ class ApprovalContinuationRunner:
             )
         presentation = await self._advance_pause(current, result, target=target)
         current = await self.deps.approval_store.approval_continuation(claimed.approval_id) or claimed
-        return (
-            FinalDeliveryOutcome(
-                ending=AwaitingApproval(),
-                event_id=claimed.response_event_id,
-                is_visible_response=True,
-                final_visible_body=presentation.response_text,
-                delivery_kind="edited",
-                tool_trace=presentation.tool_trace,
-                extra_content={
-                    STREAM_STATUS_KEY: (
-                        STREAM_STATUS_APPROVAL_PENDING if presentation.approval_pending else STREAM_STATUS_PENDING
-                    ),
-                },
-            ),
-            current,
-        )
+        return _advanced_pause_outcome(current, presentation), current
 
     @with_ai_policy_scope(
         lambda *, self, claimed, **_: entity_ai_policy_scope(
@@ -1395,7 +1365,6 @@ class ApprovalContinuationRunner:
         tool_trace_collector: list[ToolTraceEntry],
         recorder: TurnRecorder | None = None,
         progress: ProgressPublisher | None,
-        cli_approval_handler: Callable[[PausedAttempt], Awaitable[tuple[RunRequirement, ...]]] | None,
     ) -> CompletedApprovalRun | PausedAttempt:
         execution_identity = continuation.execution_identity
         (
@@ -1427,8 +1396,6 @@ class ApprovalContinuationRunner:
             tool_calls_shown=continuation.show_tool_calls and not request.quiet,
             _matrix_reply_available=request.contact is None and not request.quiet,
         )
-        if cli_approval_handler is not None:
-            tool_context = replace(tool_context, cli_approval_handler=cli_approval_handler)
         # The agent's or team's new runs get the hook's instructions and, after them, a silent schedule's quiet-delivery
         # guidance, as its turn did; a run that paused keeps the system prompt it stored.
         request = await self.deps.request_preparer.with_system_enrichment(
@@ -1494,6 +1461,17 @@ class ApprovalContinuationRunner:
                         progress=progress,
                         system_enrichment_items=system_enrichment_items,
                         quiet=request.quiet,
+                        cli_approval_scope=self._cli_approval_handler_scope(
+                            request=request,
+                            progress=TurnProgress(),
+                            history_scope=continuation.history_scope or self.deps.state_writer.history_scope(),
+                            target=target,
+                            execution_identity=execution_identity,
+                            show_tool_calls=continuation.show_tool_calls,
+                            settle_terminal=False,
+                            budget_fallback_from=continuation.budget_fallback_from,
+                            routing_metadata=continuation.routing_metadata,
+                        ),
                     )
         if (
             isinstance(result, CompletedApprovalRun)

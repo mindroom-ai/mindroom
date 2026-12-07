@@ -374,12 +374,12 @@ Every agent running inside a workflow automatically receives the run-scoped `wor
 send_peer_message(to, text)        send to an agent's name, "*" (all unfinished agents), or "script"
 read_peer_messages(wait_seconds=0) return {messages: [{from, text, sent_at}], note?}; waits for the first one
 list_peers()                       return id, name, status and label of every current agent and session in the run
-get_shared_state(key=None)         read one shared-state key or all keys
-set_shared_state(key, value)       write a JSON value under key (last write wins)
+get_shared_state(key=None)         read one key with its version, or all keys as {key: value}
+set_shared_state(key, value, expected_version=None)  write a JSON value, optionally requiring a version match
 ask_user(question, options=None)   ask the run's requester with the same question card as the script
 ```
 
-The script participates under the name `script` with `send(to, text)`, `inbox(wait_seconds=0)` (returns `{messages: [{from, text, sent_at}], note?}`), `state.get(key, default=None)` and `state.set(key, value)`.
+The script participates under the name `script` with `send(to, text)` and `inbox(wait_seconds=0)` (returns `{messages: [{from, text, sent_at}], note?}`).
 
 ```python
 from mindroom.workflow import agent, parallel
@@ -405,8 +405,8 @@ def main(args):
   When multiple agents share a name, each gets its own copy, and `"*"` reaches every unfinished agent other than the sender.
   Sending to a name whose agents have all finished fails with `'<name>' has finished and will not read this. Use spawn() to keep an agent you want to talk to.`
 - **Exactly once.** Every peer message, read cursor update, and shared-state operation runs in a single transaction keyed by its operation ID.
-  A provider retry of the same tool call returns the saved result without sending twice or advancing the cursor twice; a reused call ID in a continued turn or with different arguments is a new operation.
-  Script `send`, `inbox`, `state.get` and `state.set` calls are saved as run nodes and replayed on resume like other SDK calls.
+  A provider retry of the same tool call returns the saved result without repeating the operation; a reused call ID in a continued turn or with different arguments is a new operation.
+  Script peer calls replay their saved results on resume like other SDK calls.
 - **Reruns.** When an agent runs again as a new generation, unread outgoing messages from its earlier generation are withdrawn, and the new generation starts its read cursor at 0 so it sees what its predecessor saw.
 - **Waiting.** `read_peer_messages(wait_seconds)` and `inbox(wait_seconds)` wake on the first message and end when mail arrives or after `wait_seconds`.
   While waiting, the node releases its concurrency slot and shows `waiting` on `peer` (which does not mark the run as waiting for a person).
@@ -416,6 +416,19 @@ def main(args):
 - **Visibility.** Everything workflow agents say or send each other is visible to the room, so run workflows in a private room for private work.
   Graph frames and the finished run card carry message-count `edges` (`{"from", "to", "kind": "message", "count"}`) and bounded, redacted peer message previews (`messages`), plus bounded, redacted result `preview` text on completed `agent`, `turn` and `tool` nodes; `shared_state` never enters the workflow graph or run card.
   Peer tool calls and results appear in the room's Sub-agents feed like any tool call (redacted and capped), and `workflow_read(action="get", run_id=..., messages=True)` returns the full uncapped message history and shared state to the run's owner.
+
+### Updating a key that peers can also write
+
+In a script, `state.get(key, default=None)` returns the value or the default if absent.
+Use `state.get_versioned(key)` for `{found, value, version}` or `get_shared_state(key)` in a child agent for the same fields plus `key`.
+A missing key has `found: false`, `value: null`, and `version: 0`; a key that stores JSON `null` still has `found: true`.
+
+Both `state.set(key, value, expected_version=...)` and `set_shared_state` accept `0` to create only if absent or a positive integer to update only on a match.
+Pass the JSON value directly, not a `json.dumps` string.
+A successful write reports `{key, saved: true, version}` with the new version: `1` for a new key, or one higher for an update.
+On conflict, nothing is overwritten and you receive `{key, saved: false, conflict: true, version}`.
+Before retrying, read the key again with `state.get_versioned(key)` or `get_shared_state(key)` and recompute the update from the returned value and version.
+Omit `expected_version` for last-write-wins, in which case `state.set` still returns `None`.
 
 ## Runs Inside Runs
 
@@ -459,6 +472,18 @@ A script can start agents and runs through `tool()` as well.
   So does a subagent of a run's agent whose cost is not known, whatever the agent's other subagents cost.
 - An agent whose turn had ended before a restart is counted for the attempt that started it, not for the one that read its answer.
 - Each call that asked a model shows its own `usage` in `nodes`.
+
+`breakdown` covers the whole run, regardless of the `nodes` filter.
+
+- `by_phase` shows usage, call counts by state, and wall-clock timing; the end and duration stay `null` while any call or child run in the phase is active.
+- `by_model` groups usage by each workflow call's configured model name, including any `@effort` suffix;
+  `null` means the model was not recorded.
+  `nested` rolls up child runs' usage, and its `calls` counts child runs with usage rather than their individual calls.
+- `earlier attempts` holds usage from previous generations of rerun calls and from calls no longer shown.
+  In `by_phase`, it also includes child runs no longer shown or started by a previous generation of a rerun call.
+  Other child runs contribute usage and timing to their phase without adding to its call count.
+- Each grouping shows up to 20 buckets by cost and folds the rest into `other`, preserving the run-wide usage totals.
+  `top_nodes` shows up to five current calls with usage, highest cost first.
 
 ### Cost Limit
 

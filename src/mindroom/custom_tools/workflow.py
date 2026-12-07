@@ -7,7 +7,6 @@ import hashlib
 import json
 from collections import Counter
 from contextlib import closing, contextmanager
-from datetime import datetime
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import uuid4
@@ -47,7 +46,15 @@ from mindroom.tool_system.worker_routing import durable_conversation_scope
 from mindroom.tools.native_helpers import validate_action_params
 from mindroom.workers.models import ScriptResourceProfileName  # noqa: TC001 - the tool schema reads it at runtime.
 from mindroom.workflow_runs.answers import handle_workflow_answer
-from mindroom.workflow_runs.limits import WorkflowLimits, ceiling, limit_reached, run_usage, validate_max_cost_usd
+from mindroom.workflow_runs.limits import (
+    WorkflowLimits,
+    ceiling,
+    duration_seconds,
+    limit_reached,
+    run_usage,
+    run_usage_with_breakdown,
+    validate_max_cost_usd,
+)
 from mindroom.workflow_runs.models import (
     LIVE_NODE_STATES,
     TERMINAL_RUN_STATES,
@@ -109,8 +116,8 @@ Advanced workflow reference
 - agent and ask return parsed JSON with schema (JSON Schema dict); up to 5 turns to match, then AgentError kind "schema", or "indeterminate" if the agent used tools. schema excludes output_path, which saves the answer in the caller workspace.
   To persist validated JSON, get the value first, then call tool("filesystem.write_file", path=..., content=json.dumps(value, indent=2)). Avoid script-level open() for writes, which repeat on replay. Check for a "Wrote ..." confirmation: errors are returned as text. This requires the owner's filesystem toolkit (use shell() if unavailable), and the node request must fit within 1 MiB. Resume reuses the cached write receipt; rerun the node to recreate a manually deleted file.
 - foreach(items, fn) and parallel([fn1, fn2]) return in input order and wait for siblings before raising PartialFailure (.ok, .results, .errors, .items). max_concurrent caps parallelism; name labels the group; foreach item_label should return room-safe display text. parallel(fn1, fn2) also works; pass callables, not results. shell(cmd, timeout=3600, tail=2000, ...) returns .ok, .exit_code, .output (last 50 KiB); sandbox=True or mount_dir=... selects a sandbox; worker reuses a run-scoped pod; name labels the command; workdir=None uses the default starting directory (an override affects only that command). tool("kit.fn", **kwargs) calls an owner's tool.
-- Unsandboxed children have send_peer_message(to, text), read_peer_messages(wait_seconds=0), list_peers(), get_shared_state(key=None), set_shared_state(key, value), and ask_user(question, options=None). Name peers in the prompts; use "*" for unfinished agents or "script" for the parent. Mail to unstarted peers queues. Reads return unread {messages: [{from, text, sent_at}], note?}; waits free a lane until mail or timeout. Use bounded loops of short waits (10-30s). Example: ask be to propose via send_peer_message, fe to reply via send_peer_message after read_peer_messages, and be alone to call set_shared_state("contract", agreed_value).
-- Script equivalents: send(to, text), inbox(wait_seconds=0), state.get(key, default=None), state.set(key, value). Store raw JSON (not json.dumps); last write wins, so use one writer per key. get_shared_state(key) returns {key, found, value}, or the full dict with no key. state.get returns the value directly. ask_user(question, options=None) waits in the room (buttons or free text) without blocking other lanes. Headless runs cannot request input or tool approval.
+- Unsandboxed children have send_peer_message(to, text), read_peer_messages(wait_seconds=0), list_peers(), get_shared_state(key=None), set_shared_state(key, value, expected_version=None), and ask_user(question, options=None). Name peers in prompts; use "*" for unfinished agents or "script" for the parent. Mail to unstarted peers queues. Reads return unread {messages: [{from, text, sent_at}], note?}; waits free a lane until mail or timeout. Use bounded loops of short waits (10-30s).
+- In scripts, use send(to, text), inbox(wait_seconds=0), state.get(key, default=None) for the value, or state.get_versioned(key) for {found, value, version}, as in get_shared_state(key) (which also returns key; omit key for the full dict). Pass JSON values directly to state.set(key, value, expected_version=...). Omit expected_version for last-write-wins (state.set returns None), use 0 to create only if absent, or use the read version to update only on a match. On conflict the write returns {key, saved: false, conflict: true, version}; read again with state.get_versioned(key) or get_shared_state(key) before retrying. ask_user(question, options=None) waits without blocking other lanes. Headless runs cannot request input or tool approval.
 - phase(title) labels calls (also a context manager); log(text) appends a progress line. status(text) replaces live run progress; status(None) or status("") clears it. now() and random() are remembered across resumes (UTC datetime and float in [0, 1)). tool and shell accept cached=False to repeat external checks on resume.
 - Resume reuses results until a changed call (unchanged fan-out branches are retained). Only proven-unstarted effects auto-retry; indeterminate calls may have written. Inspect workflow_read(action="node") and verify effects before authorizing rerun=["n4"]. workflow_read(action="get") shows status, usage and logs. max_cost_usd stops new calls at the limit, lets active calls finish, and interrupts the run; resume with a higher cap. Top-level room starts normally return jobs; nested/headless calls wait for the report. Room approvals pause the waiting lane.
 - Pass mindroom_output_path="..." to workflow_read(action="node") to save the full node detail as JSON.
@@ -356,6 +363,7 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
         # What each call used, over every time it ran; a call that asked no model has none.
         summary = await asyncio.to_thread(store.usage_summary, run.run_id, attempt=run.attempt)
         used = summary.by_node
+        usage, breakdown = await asyncio.to_thread(run_usage_with_breakdown, store, run.run_id, summary, listed)
         status: dict[str, Any] = {
             "run_id": run.run_id,
             "title": run.title,
@@ -369,7 +377,8 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
             "runtime_seconds_left": run.runtime_seconds_left,
             "logs": [_clip(line, _LOG_LINE_CHARS) for line in logs],
             "counts": dict(Counter(node.state.value for node in calls)),
-            "usage": await asyncio.to_thread(run_usage, store, run.run_id, root_summary=summary),
+            "usage": usage,
+            "breakdown": breakdown,
             "waiting": [
                 {"id": f"n{node.seq}", "label": node.label, "waiting_on": node.waiting_on}
                 for node in calls
@@ -829,19 +838,6 @@ async def _workflow_job_outcome(engine: WorkflowEngine, run: WorkflowRun) -> Bac
     return BackgroundOutcome(status, text, encode_result_payload(ToolResultPayload(value=text)))
 
 
-def _duration_seconds(started_at: str | None, ended_at: str | None) -> float | None:
-    """Return elapsed wall-clock seconds from the stored timestamps, if both are usable."""
-    if started_at is None or ended_at is None:
-        return None
-    try:
-        start = datetime.fromisoformat(started_at)
-        end = datetime.fromisoformat(ended_at)
-        delta = (end - start).total_seconds()
-    except (TypeError, ValueError):
-        return None
-    return round(max(0.0, delta), 3)
-
-
 def _node_metadata(node: WorkflowNode) -> dict[str, object]:
     return {
         "id": f"n{node.seq}",
@@ -853,7 +849,7 @@ def _node_metadata(node: WorkflowNode) -> dict[str, object]:
         "cached": node.cached,
         "started_at": node.started_at,
         "ended_at": node.ended_at,
-        "duration_seconds": _duration_seconds(node.started_at, node.ended_at),
+        "duration_seconds": duration_seconds(node.started_at, node.ended_at),
     }
 
 

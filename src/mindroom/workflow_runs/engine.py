@@ -1139,6 +1139,10 @@ class WorkflowEngine:
         outer = self.store.get_run(str(child.parent_run_id))
         key = f"{child.parent_node_key}/{child.run_id}"
         existing = self.store.get_node(outer.run_id, key)
+        links = {"child_run_id": child.run_id}
+        parent = self.store.get_node(outer.run_id, child.parent_node_key) if child.parent_node_key is not None else None
+        if parent is not None:
+            links["parent_generation"] = str(parent.generation)
         group = WorkflowNode(
             run_id=outer.run_id,
             key=key,
@@ -1153,7 +1157,7 @@ class WorkflowEngine:
             attempt=outer.attempt,
             label=child.title or "workflow",
             started_at=utc_timestamp(),
-            links={"child_run_id": child.run_id},
+            links=links,
         )
         with suppress(SupersededAttemptError):
             await asyncio.to_thread(self.store.put_node, group, outer.epoch)

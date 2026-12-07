@@ -307,6 +307,7 @@ depends_on = [
     "mindroom.llm",
 ]
 visibility = [
+    "mindroom.approval.execution",
     "mindroom.agent_cli.turn",
     "mindroom.ai",
     "mindroom.agent_cli.cli_approval_recovery",
@@ -351,6 +352,7 @@ depends_on = [
     "mindroom.tool_jobs.resources",
 ]
 visibility = [
+    "mindroom.approval.execution",
     "mindroom.ai",
     "mindroom.agent_cli.cli_approval_recovery",
     "mindroom.agent_cli.cli_approval_waits",
@@ -436,6 +438,8 @@ expose = [
 path = "mindroom.agent_cli.session"
 depends_on = []
 visibility = [
+    "mindroom.approval.execution",
+    "mindroom.response_turn",
     "mindroom.agent_cli.minimal_agent",
     "mindroom.agent_cli.minimal_mode_preflight",
     "mindroom.delegation.targets",
@@ -453,6 +457,7 @@ visibility = [
 [[interfaces]]
 from = ["mindroom.agent_cli.session"]
 expose = [
+    "reload_stop_text",
     "ScopedAgentCliEndpoint",
     "headless_agent_cli_endpoint",
     "scoped_agent_cli_endpoint",
@@ -910,6 +915,8 @@ depends_on = ["mindroom.path_confinement", "mindroom.durable_write"]
 [[modules]]
 path = "mindroom.ai"
 depends_on = [
+    "mindroom.turn_continuation",
+    "mindroom.goal_mode",
     "mindroom.providers.login_notices",
     "mindroom.owner_run_options",
     "mindroom.ai_policy",
@@ -983,6 +990,7 @@ visibility = [
 [[modules]]
 path = "mindroom.response_turn"
 depends_on = [
+    "mindroom.agent_cli.session",
     "mindroom.owner_run_options",
     "mindroom.ai_run_metadata",
     "mindroom.ai_runtime",
@@ -1107,6 +1115,7 @@ visibility = [
 path = "mindroom.turn_continuation"
 depends_on = []
 visibility = [
+    "mindroom.ai",
     "mindroom.agent_cli.cli_approval_recovery",
     "mindroom.response_turn",
     "mindroom.delegation.execution",
@@ -1129,6 +1138,7 @@ visibility = [
 [[modules]]
 path = "mindroom.agents"
 depends_on = [
+    "mindroom.goal_mode",
     "mindroom.tool_system.owner_tools",
     "mindroom.ai_policy",
     "mindroom.delegation.lifecycle",
@@ -1659,6 +1669,13 @@ visibility = ["mindroom.orchestrator"]
 [[modules]]
 path = "mindroom.approval.execution"
 depends_on = [
+    "mindroom.agent_cli.session",
+    "mindroom.agent_cli.events",
+    "mindroom.agent_cli.lifetime",
+    "mindroom.agent_cli.minimal_agent",
+    "mindroom.constants",
+    "mindroom.goal_mode",
+    "mindroom.tool_system.tool_function",
     "mindroom.background_tasks",
     "mindroom.cancellation",
     "mindroom.logging_config",
@@ -1953,6 +1970,7 @@ depends_on = [
     "mindroom.tool_approval_grants",
 ]
 visibility = [
+    "mindroom.owner_run_options",
     "mindroom.delegation.workers",
     "mindroom.mcp_gateway.tools",
     "mindroom.agents",
@@ -3931,6 +3949,7 @@ expose = [
     "matches_detached_owner",
     "owned_run",
     "redact_json_text",
+    "sum_usage",
 ]
 
 [[modules]]
@@ -4101,6 +4120,7 @@ expose = [
 path = "mindroom.workflow_runs.limits"
 depends_on = [
     "mindroom.delegation.state",
+    "mindroom.workflow_runs.graph",
     "mindroom.workflow_runs.models",
     "mindroom.workflow_runs.store",
 ]
@@ -4111,9 +4131,11 @@ expose = [
     "WorkflowLimits",
     "budget_exceeded",
     "ceiling",
+    "duration_seconds",
     "fits_ceiling",
     "limit_reached",
     "run_usage",
+    "run_usage_with_breakdown",
     "usd",
     "validate_max_cost_usd",
 ]
@@ -6080,6 +6102,7 @@ expose = ["InboxResponses"]
 [[modules]]
 path = "mindroom.response_runner"
 depends_on = [
+    "mindroom.owner_run_options",
     "mindroom.matrix.provenance",
     "mindroom.teams.formation",
     "mindroom.ai_policy",
@@ -9933,6 +9956,8 @@ depends_on = [
 [[modules]]
 path = "mindroom.owner_run_options"
 depends_on = [
+    "mindroom.approval.tool_approval",
+    "mindroom.tool_jobs.control",
     "mindroom.agent_loop",
     "mindroom.constants",
     "mindroom.goal_mode",
@@ -9940,6 +9965,7 @@ depends_on = [
     "mindroom.hooks.types",
 ]
 visibility = [
+    "mindroom.response_runner",
     "mindroom.agent_cli.cli_approval_recovery",
     "mindroom.ai",
     "mindroom.approval.execution",
@@ -9952,7 +9978,7 @@ visibility = [
 [[modules]]
 path = "mindroom.goal_mode"
 depends_on = ["mindroom.tool_system.owner_tools", "mindroom.tool_system.tool_function", "mindroom.tool_system.tool_schema"]
-visibility = ["mindroom.owner_run_options"]
+visibility = ["mindroom.agents", "mindroom.agent_loop", "mindroom.ai", "mindroom.approval.execution", "mindroom.owner_run_options"]
 
 [[modules]]
 path = "mindroom.tool_system.owner_tools"
@@ -10940,6 +10966,8 @@ depends_on = [
 [[modules]]
 path = "mindroom.agent_loop"
 depends_on = [
+    "mindroom.goal_mode",
+    "mindroom.tool_system.tool_access",
     "mindroom.llm",
     "mindroom.tool_system.context_bound_streams",
     "mindroom.tool_system.invocation",
@@ -14696,6 +14724,7 @@ visibility = [
 path = "mindroom.tool_jobs.control"
 depends_on = []
 visibility = [
+    "mindroom.owner_run_options",
     "mindroom.agents",
     "mindroom.custom_tools.subagent_parent",
     "mindroom.custom_tools.workflow",
@@ -15129,6 +15158,7 @@ depends_on = [
     "mindroom.hooks.enrichment",
 ]
 visibility = [
+    "mindroom.approval.execution",
     "mindroom.ai",
     "mindroom.agent_cli.cli_approval_recovery",
 ]
@@ -15819,6 +15849,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.agent_cli.cli_approval_waits"
 depends_on = [
+    "mindroom.reply_scope",
     "mindroom.active_runs",
     "mindroom.agent_cli.events",
     "mindroom.agent_cli.lifetime",

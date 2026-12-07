@@ -62,6 +62,7 @@ __all__ = [
     "EXACT_MENTIONS_KEY",
     "EXECUTION_ENV_TOOL_NAMES",
     "FORK_CONTENT_KEY",
+    "GOAL_START_INVOCATION_METADATA_KEY",
     "HOOK_MESSAGE_RECEIVED_DEPTH_KEY",
     "HOOK_SOURCE_KEY",
     "HOOK_SOURCE_RUN_METADATA_KEY",
@@ -1447,6 +1448,8 @@ AUTOMATION_ORIGIN_RUN_METADATA_KEY = "automation_origin"
 # Run metadata key holding the intent of the message that started the run, such as a background job follow-up.
 TURN_INTENT_RUN_METADATA_KEY = "turn_intent"
 OWNER_RUN_METADATA_KEY = "mindroom_owner_run"
+# Exact delivery and revision on which the goal proposal was offered.
+GOAL_START_INVOCATION_METADATA_KEY = "goal_start_invocation"
 # Run metadata key holding the usage of the attempts the run's turn spent before it, summed, as run metrics are stored.
 PRIOR_USAGE_RUN_METADATA_KEY = "mindroom_prior_usage"
 # Run metadata key holding that usage by the run id of each attempt, so two runs' views of one turn merge by attempt.
