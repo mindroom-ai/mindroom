@@ -989,7 +989,7 @@ async def emit_custom_event(
     payload: dict[str, object],
 ) -> None:
     """Emit a namespaced custom hook event from tool code on the primary process."""
-    validate_event_name(event_name)
+    event_name = validate_event_name(event_name, allow_builtin=False)
     context = get_tool_runtime_context()
     if context is None:
         scope = _DETACHED_CUSTOM_EVENT_SCOPE.get()

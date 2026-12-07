@@ -232,8 +232,9 @@ def test_plugin_context_outside_a_plugin_route_names_its_misuse() -> None:
         plugin_context(request)
 
 
-def test_a_plugin_tool_reads_its_plugins_context_until_a_reload_disables_it(tmp_path: Path) -> None:
-    """A tool reads its captured plugin generation until the live config drops the plugin."""
+@pytest.mark.parametrize("reload_kind", ["config", "source"])
+def test_matrix_tool_plugin_context_keeps_captured_settings_until_revoked(tmp_path: Path, reload_kind: str) -> None:
+    """A Matrix tool reads its captured generation, but either kind of reload can revoke access."""
     plugin_root = _write_plugin(tmp_path, None, name="demo")
     runtime_paths = test_runtime_paths(tmp_path)
     config = _bound(runtime_paths, {"name": "demo", "settings": {"key": "value"}})
@@ -250,14 +251,13 @@ def test_a_plugin_tool_reads_its_plugins_context_until_a_reload_disables_it(tmp_
         conversation_reader=make_conversation_reader_mock(),
         config_provider=lambda: current[0],
     )
-    # A source reload can publish a new generation while the config object stays the same.
-    (plugin_root / "mindroom.plugin.json").write_text('{"name": "replacement"}', encoding="utf-8")
-    publish_test_plugins(config, runtime_paths)
+
+    if reload_kind == "config":
+        current[0] = _bound(runtime_paths, {"name": "demo", "settings": {"key": "new"}})
+        publish_test_plugins(current[0], runtime_paths)
 
     with tool_runtime_context(runtime):
         ctx = current_plugin_context("demo")
-        with pytest.raises(PluginInactiveError, match="Plugin 'replacement' is not active"):
-            current_plugin_context("replacement")
 
     assert (ctx.plugin_name, dict(ctx.settings), ctx.config, ctx.is_active()) == (
         "demo",
@@ -265,7 +265,17 @@ def test_a_plugin_tool_reads_its_plugins_context_until_a_reload_disables_it(tmp_
         config,
         True,
     )
-    current[0] = _bound(runtime_paths, {"name": "demo", "enabled": False})
+    if reload_kind == "source":
+        # A source reload changes what is loaded without changing the live config object.
+        (plugin_root / "mindroom.plugin.json").write_text('{"name": "replacement"}', encoding="utf-8")
+        publish_test_plugins(config, runtime_paths)
+        with (
+            tool_runtime_context(runtime),
+            pytest.raises(PluginInactiveError, match="Plugin 'replacement' is not active"),
+        ):
+            current_plugin_context("replacement")
+    else:
+        current[0] = _bound(runtime_paths, {"name": "demo", "enabled": False})
     assert not ctx.is_active()
     for member in ("settings", "config", "state_root"):
         with pytest.raises(PluginInactiveError, match="Plugin 'demo' is not active"):
@@ -279,12 +289,12 @@ def test_current_plugin_context_error_names_mapped_v1_requests() -> None:
         current_plugin_context("demo")
 
 
-def test_a_plugin_tool_reads_its_plugins_context_in_an_openai_compatible_request(tmp_path: Path) -> None:
-    """A tool call without a Matrix conversation, as for an OpenAI-compatible API request, reads its plugin's context."""
+def test_detached_plugin_tool_context_stays_pinned(tmp_path: Path) -> None:
+    """A detached invocation such as Headless is not revoked by unrelated plugin publications."""
     _write_plugin(tmp_path, None, name="demo")
     runtime_paths = test_runtime_paths(tmp_path)
     config = _bound(runtime_paths, {"name": "demo", "settings": {"key": "value"}})
-    publish_test_plugins(config, runtime_paths)
+    plugins = publish_test_plugins(config, runtime_paths)
     current: list[Config | None] = [config]
     authority = DetachedRequesterContext(
         requester_id="@alice:example.org",
@@ -293,9 +303,11 @@ def test_a_plugin_tool_reads_its_plugins_context_in_an_openai_compatible_request
         agent_reply_memberships=isolated_membership_index(),
         config_provider=lambda: current[0],
         budget_monitor=None,
+        plugins=plugins,
     )
 
     with detached_requester_context(authority):
+        publish_test_plugins(_bound(runtime_paths), runtime_paths)
         ctx = current_plugin_context("demo")
 
     assert (dict(ctx.settings), ctx.config, ctx.is_active()) == ({"key": "value"}, config, True)

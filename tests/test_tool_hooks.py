@@ -2324,6 +2324,31 @@ async def test_emit_custom_event_from_detached_tool_call_uses_captured_bindings(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("event_name", ["compaction:after", "judgment:completed"])
+async def test_detached_custom_event_cannot_dispatch_builtin_hooks(tmp_path: Path, event_name: str) -> None:
+    """A detached call must not send a custom context to a registered built-in observer."""
+    seen: list[str] = []
+
+    @hook(event_name)
+    async def observe(ctx: CustomEventContext) -> None:
+        seen.append(ctx.event_name)
+
+    async def publish() -> None:
+        await emit_custom_event("tool-policy", event_name, {})
+
+    registry = HookRegistry.from_plugins([_plugin("tool-policy", [observe])])
+    result = await run_tool_call(
+        _first_function(Toolkit(name="demo", tools=[publish])),
+        {},
+        ToolCallContext(run_id="run", session_id="session", user_id=None),
+        middleware=(detached_policy(registry, runtime_paths=test_runtime_paths(tmp_path)),),
+    )
+    assert not seen
+    assert isinstance(result.error, ValueError)
+    assert "reserved namespace" in str(result.error)
+
+
+@pytest.mark.asyncio
 async def test_emit_custom_event_preserves_message_received_depth_and_bound_room_state_accessors(
     tmp_path: Path,
 ) -> None:
