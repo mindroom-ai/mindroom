@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import errno
 import os
 from contextlib import ExitStack, suppress
@@ -15,7 +14,14 @@ from typing import TYPE_CHECKING, Literal
 from mindroom.ai_policy import AIPolicyError, with_agent_ai_policy_scope
 from mindroom.background_tasks import run_blocking_until_complete, run_coroutine_until_complete
 from mindroom.helper_usage import HelperUsageOwner, record_helper_usage
-from mindroom.llm.errors import ProviderError
+from mindroom.llm.errors import (
+    QUOTA_EXHAUSTED,
+    TLS_CERTIFICATE_ERROR,
+    AuthenticationFailed,
+    ProviderError,
+    ProviderUnavailable,
+    RateLimited,
+)
 from mindroom.logging_config import get_logger
 from mindroom.path_confinement import open_directory_within_root
 from mindroom.redaction import redact_sensitive_text
@@ -29,7 +35,7 @@ from mindroom.tool_system.skill_usage import load_skill_usage
 from mindroom.tool_system.skills import SKILL_FILENAME, workspace_entry_names
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Collection
     from pathlib import Path
 
     from mindroom.config.main import Config
@@ -56,6 +62,8 @@ class AutoCompactionOutcome:
     backup_path: Path | None = None
     summary: str = ""
     error: str | None = None
+    # A skill-specific planning failure only affects retries with this editor alias.
+    retry_model: str | None = None
 
 
 @dataclass(frozen=True)
@@ -127,6 +135,8 @@ def _prepare_auto_compaction(
     skills_root: Path,
     budget: int,
     now: datetime,
+    excluded_directories: Collection[str] = (),
+    retry_order: tuple[str, ...] = (),
 ) -> _PreparedSkill | None:
     standing: str | None = None
     with suppress(FileNotFoundError), open_directory_within_root(skills_root.parent, skills_root.name) as root_fd:
@@ -138,14 +148,16 @@ def _prepare_auto_compaction(
             return None
         usage = load_skill_usage(root_fd)
         cutoff = now - timedelta(days=14)
+        retry_rank = {directory: index for index, directory in enumerate(retry_order, 1)}
         recent = sorted(
-            (now - last_used, directory)
+            (retry_rank.get(directory, 0), now - last_used, directory)
             for directory in entries.names
-            if (record := usage.get(directory)) is not None
+            if directory not in excluded_directories
+            and (record := usage.get(directory)) is not None
             and (last_used := record.last_used_at) is not None
             and last_used >= cutoff
         )
-        for _, directory in recent:
+        for _, _, directory in recent:
             with suppress(OSError, ValueError), open_directory_within_root(root_fd, directory) as skill_fd:
                 markdown = read_skill_file_at(skill_fd, directory, SKILL_FILENAME, usage[directory])
                 if markdown is None or not markdown.learned:
@@ -155,16 +167,27 @@ def _prepare_auto_compaction(
                 if compact.within_learner_caps(before, skill_fd, tree):
                     continue
                 try:
-                    opaque, opaque_bytes = compact.preflight_skill(skill_fd, tree)
+                    opaque, opaque_bytes, text_sizes = compact.preflight_skill(skill_fd, tree, before.markdown_chars)
                 except SkillEditError as exc:
                     logger.info("Skipping automatic skill compaction", directory=directory, error=str(exc))
                     continue
                 if standing is None:
                     standing = compact.standing_context(config, skills_root.parent, agent_name, budget)
                 available = budget - len(standing)
-                evidence, truncated = compact.prepare_skill_evidence(skill_fd, tree, opaque, opaque_bytes, available)
+                evidence, truncated = compact.prepare_skill_evidence(
+                    skill_fd,
+                    text_sizes,
+                    opaque,
+                    opaque_bytes,
+                    available,
+                )
                 if truncated:
-                    logger.info("Automatic skill compaction evidence would be truncated", directory=directory)
+                    logger.info(
+                        "Automatic skill compaction evidence is incomplete",
+                        directory=directory,
+                        total_bytes=tree.total_bytes,
+                        budget=budget,
+                    )
                     continue
                 prompt = compact.compaction_prompt(markdown.name, standing, evidence)
                 dir_stat = os.fstat(skill_fd)
@@ -186,6 +209,8 @@ async def compact_recent_oversized_skill(
     timeout_seconds: float,
     now: datetime | None = None,
     on_applied: Callable[[AutoCompactionOutcome], None] | None = None,
+    excluded_directories: Collection[str] = (),
+    retry_order: tuple[str, ...] = (),
 ) -> AutoCompactionOutcome:
     """Prepare and rewrite at most one recently used skill without locking the library during inference."""
     outcome = AutoCompactionOutcome("none")
@@ -196,7 +221,16 @@ async def compact_recent_oversized_skill(
         budget = compact.evidence_budget(model.context_window)
         requested_at = now.astimezone(UTC) if now is not None else datetime.now(UTC)
         prepared = await run_blocking_until_complete(
-            partial(_prepare_auto_compaction, config, agent_name, skills_root, budget, requested_at),
+            partial(
+                _prepare_auto_compaction,
+                config,
+                agent_name,
+                skills_root,
+                budget,
+                requested_at,
+                excluded_directories,
+                retry_order,
+            ),
         )
         if prepared is None:
             return outcome
@@ -204,12 +238,8 @@ async def compact_recent_oversized_skill(
             outcome.status = "cancelled"
             return outcome
         outcome.name, outcome.directory, outcome.before = prepared.markdown.name, prepared.directory, prepared.before
-        answer = await asyncio.wait_for(
-            compact.request_compaction_plan(config, runtime_paths, model_name, prepared.prompt, identity=identity),
-            timeout=timeout_seconds,
-        )
-        await record_helper_usage(
-            answer.usage,
+        on_usage = partial(
+            record_helper_usage,
             owner=HelperUsageOwner(
                 storage_factory=partial(
                     create_session_storage,
@@ -223,12 +253,19 @@ async def compact_recent_oversized_skill(
             kind="skill_learning",
             requester_id=identity.requester_id if identity is not None else None,
         )
-        plan, files, outcome.after = compact.validate_compaction_plan(
-            answer.content,
+        plan, files, outcome.after = await compact.plan_compaction(
+            config,
+            runtime_paths,
+            model_name,
+            prepared.prompt,
             prepared.markdown.name,
             prepared.tree,
             prepared.opaque,
             prepared.opaque_bytes,
+            identity=identity,
+            timeout_seconds=timeout_seconds,
+            may_retry=can_apply,
+            on_usage=on_usage,
         )
         outcome.summary = redact_sensitive_text(plan.summary, max_length=500)
 
@@ -248,5 +285,17 @@ async def compact_recent_oversized_skill(
     except (AIPolicyError, ProviderError, OSError, ValueError, SQLiteError) as exc:
         # TimeoutError is an OSError; SkillEditError is a ValueError.
         outcome.status = "changed" if isinstance(exc, compact.SkillChangedError) else "error"
+        # Publication wraps the original OSError in a message pointing to the recovery backup.
+        storage_error = exc.__cause__ if isinstance(exc, SkillEditError) else exc
+        if (
+            isinstance(exc, AIPolicyError | AuthenticationFailed | ProviderUnavailable | RateLimited | SQLiteError)
+            or (isinstance(exc, ProviderError) and exc.code in {QUOTA_EXHAUSTED, TLS_CERTIFICATE_ERROR})
+            or (isinstance(storage_error, OSError) and storage_error.errno in {errno.ENOSPC, errno.EDQUOT, errno.EROFS})
+        ):
+            # Trying a different skill won't resolve a workspace, storage, or provider failure.
+            outcome.directory = None
+        elif outcome.directory is not None and outcome.after is None:
+            # A completed plan sets `after` before publication starts.
+            outcome.retry_model = model_name
         outcome.error = redact_sensitive_text(str(exc) or type(exc).__name__, max_length=500)
     return outcome

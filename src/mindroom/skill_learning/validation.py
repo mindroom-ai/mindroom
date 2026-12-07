@@ -23,6 +23,7 @@ __all__ = [
     "MAX_SKILL_FILE_CHARS",
     "PRUNE_GUIDANCE",
     "SkillEditError",
+    "find_literal_credential",
     "learner_owns",
     "mindroom_flags",
     "validate_installed_skill_update",
@@ -169,6 +170,11 @@ def validate_workspace_markdown(
         raise SkillEditError(msg)
 
 
+def find_literal_credential(content: str) -> re.Match[str] | None:
+    """Find a likely literal credential using the skill write guard's formats."""
+    return next(filter(None, (pattern.search(content) for pattern in _CREDENTIAL_PATTERNS)), None)
+
+
 def validate_skill_file_content(relative_path: str, content: str) -> None:
     """Refuse binary, oversized, or likely credential-bearing skill text."""
     if "\x00" in content:
@@ -177,7 +183,7 @@ def validate_skill_file_content(relative_path: str, content: str) -> None:
     if len(content.encode()) > MAX_WORKSPACE_SKILL_FILE_BYTES:
         msg = f"{relative_path} exceeds {MAX_WORKSPACE_SKILL_FILE_BYTES} bytes."
         raise SkillEditError(msg)
-    if match := next(filter(None, (pattern.search(content) for pattern in _CREDENTIAL_PATTERNS)), None):
+    if match := find_literal_credential(content):
         line = content.count("\n", 0, match.start()) + 1
         msg = (
             f"Line {line} of {relative_path} looks like a literal credential; replace it with a placeholder such as "

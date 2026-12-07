@@ -5527,7 +5527,9 @@ Review log lines carry `kind: skill_learning`, so you can filter logs for them.
 After a successful skill review, MindRoom can compact one oversized, unpinned learner-owned skill per workspace every 24 hours, independently of the review cooldown.
 Automatic backup timestamps preserve this limit across restarts.
 It considers skills actually used in the past 14 days, newest use first, and skips any skill whose evidence would be truncated.
+If a skill fails to compact, other eligible skills take priority; a failure specific to the plan only delays retries of that skill with the same editor model.
 Automatic compaction uses the review's editor model, logs its result without posting to chat, and keeps up to five text backups per skill under `skills/.backups/auto/`, separate from CLI backups.
+Automatic compaction allows up to 600 seconds for planning, or longer if `skill_learning.timeout_seconds` is higher.
 
 Use `mindroom skills compact` to review and shrink oversized learner-owned skills without editing pinned, human-owned, or installed skills.
 Start with one skill and inspect the proposed change:
@@ -5540,7 +5542,7 @@ The default is a dry run: it calls the model and reports proposed sizes without 
 Without `--skill`, the command considers every learner-owned skill in the selected agent's workspace; use `--force` to include skills already within their caps.
 For a private agent, pass `--requester` with the Matrix user ID that owns the workspace.
 Compaction uses `--model`, then `skill_learning.model`, then the agent's configured model, subject to the `memory` [AI policy](https://docs.mindroom.chat/configuration/#ai-policy-ai_policy).
-The model reads the skill and its text support files up to its evidence budget, along with the standing context index.
+The evidence budget for the skill, its text support files, and the standing context index scales with the model's context window up to 800,000 characters.
 If the preview warns that evidence was truncated, the model may have missed rules; see [the compaction flags](https://docs.mindroom.chat/cli/#skills-compact) before applying.
 
 To rewrite the skill, stop the instance or ensure nothing else is editing the workspace, then add `--apply`.
@@ -7951,7 +7953,7 @@ Helper work adds tokens without adding runs, including retries and rejected outp
 | `memory_auto_flush` | Background memory auto-flush extraction |
 | `memory_extraction` | Mem0 memory extraction from conversations, the `memory` tool, and voice-call transcripts, when its LLM provider reports tokens; a team's conversation memory is reported under `system:internal` |
 | `claude_agent` | Each Claude Code turn run by the `claude_agent` tool, for its main conversation's responses but not the subagents it starts or requests Claude Code makes for itself, such as compaction summaries and session titles; it appears in totals but not in request rows |
-| `skill_learning` | Automatic [skill reviews](https://docs.mindroom.chat/skills/) |
+| `skill_learning` | Automatic [skill reviews](https://docs.mindroom.chat/skills/#automatic-skill-learning) and [skill compaction](https://docs.mindroom.chat/skills/#compacting-learned-skills); CLI skill compaction, including dry runs, is reported under `system:internal` |
 | `knowledge_graph` | Fact extraction for the [knowledge graph](https://docs.mindroom.chat/knowledge-graph/) |
 | `listening` | Silent turns of a [listening agent](https://docs.mindroom.chat/configuration/agents/#listening), which no requester asked for |
 | `realtime_voice` | Speech-model tokens of a realtime voice call, one request per response |
@@ -20523,7 +20525,8 @@ Do not report or "fix" these; they are deliberate.
   Before-batch hooks also defer delivery when the read tool is offered to the model.
 - A skill review sends a bounded digest of scoped conversation evidence and an index of workspace-confined context files; it redacts credentials on a best-effort basis. Both model stages use the `memory` AI policy purpose; see [What a review sees](https://docs.mindroom.chat/skills/#what-a-review-sees).
   The check that refuses skill files holding a literal credential is a heuristic for common formats; a miss is not a vulnerability, because skills live in the agent's own workspace next to the conversation history that already held the value.
-- Operator skill compaction sends bounded workspace skill text (also best-effort redacted) and a standing context index under the same `memory` policy, and requires `--force` to apply a rewrite based on truncated evidence.
+- Skill compaction sends bounded workspace skill text (also best-effort redacted) and a standing context index under the same `memory` policy.
+  It withholds files that still match the skill write guard after redaction, and only an operator using `--force` can apply a rewrite based on incomplete evidence.
   Through no-follow descriptors, `--apply` backs up replaced or removed text files in `skills/.backups/<stamp>/<skill>/` and writes replacements atomically per file in place, preserving existing file modes and leaving hidden entries, opaque assets, and special entries untouched.
   Compaction refuses to classify more than 64 MiB of active files per skill.
 - Automatic skill learning trusts the `metadata.mindroom` frontmatter flags and the provenance and usage in `skills/.usage.json` inside the workspace, which worker code can change; that only lets it make the learner edit or archive skills worker code could already change itself.
