@@ -45,6 +45,7 @@ from mindroom.skill_learning.auto_compact import (
 from mindroom.skill_learning.compact import CompactedSkill, CompactedSupportFile, compact_skills
 from mindroom.skill_learning.library import MAX_LEARNED_SKILL_TOTAL_BYTES, MAX_LEARNED_SUPPORT_FILE_CHARS
 from mindroom.skill_learning.tools import SkillChange, manage_skill_in_chat
+from mindroom.skill_learning.validation import SkillEditError
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, build_requester_execution_identity
 from mindroom.usage.stats import collect_admin_usage
 from mindroom.usage.storage import SYSTEM_USAGE_ENTITY
@@ -869,6 +870,49 @@ async def _auto(
     )
 
 
+def test_repair_feedback_sizes_a_draft_that_is_too_large_to_echo() -> None:
+    """Size diagnostics include opaque assets and UTF-8 byte length even when the draft is omitted."""
+    draft = _plan(
+        "é" * 6_000,
+        {"notes.md": "a" * 8_001, "large.md": "界" * 75_000, **{f"other-{i}.md": "b" for i in range(8)}, "tiny.md": ""},
+    )
+    feedback = compaction._repair_feedback(
+        draft,
+        SkillEditError("Too many support files."),
+        opaque_count=2,
+        opaque_bytes=123,
+        headroom=200_000,
+    )
+
+    assert "6,000 SKILL.md characters (cap 12,000)" in feedback
+    assert f"245,132 total UTF-8 bytes (cap {MAX_LEARNED_SKILL_TOTAL_BYTES:,})" in feedback
+    assert "13 support files including preserved assets (cap 6)" in feedback
+    assert "\n- 'large.md': 75,000 characters\n- 'notes.md': 8,001 characters" in feedback
+    assert "tiny.md" not in feedback
+    assert "Rejected draft" not in feedback
+
+
+@pytest.mark.parametrize("credential_rejection", [False, True])
+def test_repair_feedback_only_names_safe_support_paths(credential_rejection: bool) -> None:
+    """Credential-like and binary paths stay hidden; a credential refusal hides every path."""
+    safe_path = "references/runbook.md"
+    unsafe_paths = ("glpat-" + "a1" * 12 + ".md", "password=synthetic-value.md", "binary\0.md")
+    draft = _plan(_markdown(body="A substantive rule.\n" * 30), dict.fromkeys((safe_path, *unsafe_paths), "A rule."))
+    detail = f"Line 1 of {safe_path} looks like a literal credential." if credential_rejection else "Draft too large."
+    feedback = compaction._repair_feedback(
+        draft,
+        SkillEditError(detail),
+        opaque_count=0,
+        opaque_bytes=0,
+        headroom=10_000,
+    )
+
+    assert (safe_path in feedback) is not credential_rejection
+    assert all(path not in feedback for path in unsafe_paths)
+    assert feedback.count("[redacted path]") == (4 if credential_rejection else 3)
+    assert "Rejected draft" not in feedback
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "first",
@@ -908,7 +952,7 @@ async def test_cli_repairs_a_validation_refusal(
     initial, repair = [request.messages[-1].get_content_string() for request in model.requests]
     assert repair.startswith(initial + "\n\nRepair")
     feedback = repair[len(initial) :]
-    assert f"{len(draft.skill_md)} SKILL.md characters" in feedback
+    assert f"{len(draft.skill_md):,} SKILL.md characters" in feedback
     assert (draft.model_dump_json() in feedback) is (first in {"overshoot", "invalid-path"})
     assert credential not in feedback
     expected = {
