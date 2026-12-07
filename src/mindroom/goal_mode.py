@@ -1,10 +1,16 @@
-"""The native completion tool and prompt text for a goal turn."""
+"""The native goal tools and prompt text for a goal turn."""
 
 from mindroom.tool_system.owner_tools import OwnerToolOffer
-from mindroom.tool_system.tool_function import AdaptedToolkit, ToolFunction
+from mindroom.tool_system.tool_function import AdaptedToolkit, ToolFunction, ToolGate, ToolOutcome
 from mindroom.tool_system.tool_schema import closed_parameters
 
-__all__ = ["GOAL_CONTINUATION_NOTICE_TEXT", "GOAL_INSTRUCTIONS", "GOAL_TOOL_OFFER"]
+__all__ = [
+    "GOAL_CONTINUATION_NOTICE_TEXT",
+    "GOAL_INSTRUCTIONS",
+    "GOAL_TOOL_OFFER",
+    "START_GOAL_TOOL_OFFER",
+    "is_goal_start",
+]
 
 _COMPLETE_GOAL_TOOL_NAME = "complete_goal"
 GOAL_INSTRUCTIONS = (
@@ -39,3 +45,44 @@ GOAL_TOOL_OFFER = OwnerToolOffer(
     ),
     minimal_wire_policy="always",
 )
+
+
+def _start_goal(goal: str) -> ToolOutcome:
+    """Propose goal mode, where you keep working until you call complete_goal. Requires user approval on a card."""
+    normalized = goal.strip() if isinstance(goal, str) else ""
+    if not normalized:
+        return ToolOutcome(content="Provide a non-blank goal.", is_error=True, stop_after_call=False)
+    return ToolOutcome(content="Goal mode approved and activated.", stop_after_call=True)
+
+
+START_GOAL_TOOL_OFFER = OwnerToolOffer(
+    toolkit=AdaptedToolkit(
+        name="goal",
+        functions=(
+            ToolFunction(
+                name="start_goal",
+                description=_start_goal.__doc__,
+                parameters=closed_parameters(
+                    _start_goal,
+                    {"type": "object", "properties": {"goal": {"type": "string", "minLength": 1, "pattern": r"\S"}}},
+                ),
+                entrypoint=_start_goal,
+                toolkit="goal",
+                direct_only=True,
+                gate=ToolGate.CONFIRM,
+                require_explicit_approval=True,
+                may_stop_run=True,
+                offer_background_after=False,
+                offer_output_path=False,
+                allow_output_files=False,
+            ),
+        ),
+        instructions=None,
+    ),
+    minimal_wire_policy="always",
+)
+
+
+def is_goal_start(function: ToolFunction | None) -> bool:
+    """Identify the owner's built-in offer, not a plugin with the same function name."""
+    return function is not None and function.entrypoint is _start_goal

@@ -35,7 +35,12 @@ from mindroom.approval.continuation_rules import (
     continuation_facts,
     next_step,
 )
-from mindroom.approval.execution import AgentApprovalExecution, continuation_model, note_reply_model
+from mindroom.approval.execution import (
+    AgentApprovalExecution,
+    continuation_model,
+    is_goal_start_approval,
+    note_reply_model,
+)
 from mindroom.approval.failure import (
     cancelled_failure,
     prepare_approval_failure,
@@ -886,7 +891,8 @@ class ApprovalContinuationRunner:
             identity=identity,
             recorder=recorder,
         )
-        if claimed.cli_call is None:
+        # A native approval can resume minimal Bash, which can publish a CLI approval in this same reply.
+        if claimed.entity_kind != "agent":
             return await deliver()
         progress = TurnProgress()
         async with self._cli_approval_handler_scope(
@@ -1877,6 +1883,11 @@ class ApprovalContinuationRunner:
         """End an interrupted continuation's cards and release it: its sources go back to replay unless a Stop ends the reply."""
         current = await self._prepare_failure(continuation, failure)
         if current is not None:
+            if current.claim_span_id is not None and is_goal_start_approval(current):
+                target = continuation_target(current)
+                request = self.approval_response_request(current, target=target)
+                if await self.locked.request_remains_authorized(request):
+                    await self._approval_execution.recover_goal_start(current)
             await self.deps.replies.release_approval(current.approval_id, current.generation)
 
     async def _prepare_failure(

@@ -104,7 +104,7 @@ if TYPE_CHECKING:
     from mindroom.tool_system.events import StreamInputChunk, ToolTraceEntry
     from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
-    from mindroom.turn_continuation import ModelSwitchContinuation
+    from mindroom.turn_continuation import AttemptContinuation
     from mindroom.usage.storage import IndependentUsageKind
     from mindroom.workers.models import WorkerSandboxConfig
 
@@ -335,7 +335,7 @@ class TurnContinuationRunState:
             active_current_timestamp_ms=None,
             active_current_prompt_is_structured=False,
             active_current_event_id=None,
-            active_model_name=active_model_name,
+            active_model_name=active_model_name or self.active_model_name,
         )
 
     def _after_wake_fold(self, *, prompt_folded: bool) -> TurnContinuationRunState:
@@ -450,6 +450,7 @@ class ResponseTurnContext:
     # A caller-owned agent build reused across sequential turns, as a voice call does.
     reusable_build: AgentBuild | None = None
     owner_run: OwnerRun | None = None
+    goal_start_invocation: str | None = None
 
     @property
     def outside_matrix(self) -> bool:
@@ -637,6 +638,7 @@ class CompletedAttempt:
     # The run's own calls, read from its record, and the control calls its hidden CLI calls made.
     tool_executions: tuple[ToolExecution, ...] = ()
     owner_run: OwnerRun | None = None
+    goal_started: bool = False
     control_calls: tuple[ReportedCall, ...] = ()
     completed_tools: tuple[ToolTraceEntry, ...] = ()
     # Builds the run metadata the reply publishes when the attempt ends the turn: its usage adds the turn's spent
@@ -1199,13 +1201,13 @@ class _CompletedAttemptFollowup:
 
     retry_empty: bool = False
     quiet_empty: bool = False
-    model_switch: ModelSwitchContinuation | None = None
+    continuation: AttemptContinuation | None = None
     limit_message: str | None = None
 
     @property
     def will_continue(self) -> bool:
         """Whether the turn still needs to make another attempt."""
-        return self.retry_empty or self.model_switch is not None
+        return self.retry_empty or self.continuation is not None
 
 
 def discard_empty_reply_messages(record: AnyRunRecord) -> None:
@@ -1222,6 +1224,7 @@ def completed_attempt_followup(
     is_empty: bool,
     tool_executions: Sequence[ToolExecution] = (),
     control_calls: Sequence[ReportedCall] = (),
+    goal_started: bool = False,
 ) -> _CompletedAttemptFollowup:
     """Use the same follow-up rules before persisting an attempt and when settling it."""
     budget = run.model_call_budget
@@ -1239,10 +1242,11 @@ def completed_attempt_followup(
         (*stopped_calls(tool_executions), *control_calls),
         original_prompt="" if run.record.prompt_folded else continuation.original_prompt,
         continuation_count=run.continuation_count,
+        goal_started=goal_started,
     )
     if decision.continuation is not None and budget is not None and budget.stop_if_exhausted(entity=ctx.entity_label):
         return _CompletedAttemptFollowup()
-    return _CompletedAttemptFollowup(model_switch=decision.continuation, limit_message=decision.limit_message)
+    return _CompletedAttemptFollowup(continuation=decision.continuation, limit_message=decision.limit_message)
 
 
 def _settle_completed_attempt(
@@ -1254,7 +1258,7 @@ def _settle_completed_attempt(
     """Settle one completed attempt into a record/deliver plan or a continuation."""
     if resolution.owner_run is not None:
         continuation = replace(continuation, owner_run=resolution.owner_run)
-        run.run_metadata = owner_run_metadata(run.run_metadata, resolution.owner_run)
+        run.run_metadata = owner_run_metadata(_interrupted_run_metadata(ctx, run), resolution.owner_run)
     settled = _CompletionSettle(
         keep_going=False,
         continuation=continuation,
@@ -1269,6 +1273,7 @@ def _settle_completed_attempt(
         is_empty=resolution.is_empty,
         tool_executions=resolution.tool_executions,
         control_calls=resolution.control_calls,
+        goal_started=resolution.goal_started,
     )
     if run.model_call_budget is not None and run.model_call_budget.stops_response:
         return settled
@@ -1285,11 +1290,14 @@ def _settle_completed_attempt(
             continuation=continuation,
             response_text=ai_runtime.EMPTY_RESPONSE_NOTICE,
         )
-    if (switch := followup.model_switch) is not None:
+    if (next_attempt := followup.continuation) is not None:
         _drop_spent_attempt(ctx, run, resolution)
         return _CompletionSettle(
             keep_going=True,
-            continuation=continuation.advance(continuation_prompt=switch.prompt, active_model_name=switch.model_name),
+            continuation=continuation.advance(
+                continuation_prompt=next_attempt.prompt,
+                active_model_name=next_attempt.model_name,
+            ),
         )
     if followup.limit_message is not None:
         if not resolution.has_visible_content:

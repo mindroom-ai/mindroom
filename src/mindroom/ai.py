@@ -52,6 +52,7 @@ from mindroom.execution_preparation import (
     transient_turn_messages,
 )
 from mindroom.failure_text import failure_text
+from mindroom.goal_mode import START_GOAL_TOOL_OFFER, is_goal_start
 from mindroom.history.interrupted_replay import TurnInput, stored_turn_input
 from mindroom.history.mid_turn_compaction import without_run_usage
 from mindroom.history.native import with_native_history
@@ -80,7 +81,12 @@ from mindroom.memory.entrypoint_snapshots import ConversationRef, entrypoint_sna
 from mindroom.memory.functions import MemoryPromptParts, build_memory_prompt_parts, conversation_entrypoint_preamble
 from mindroom.memory.prompting import strip_user_turn_time_prefix
 from mindroom.metadata_merge import deep_merge_metadata
-from mindroom.owner_run_options import NO_OWNER_EFFECTS, resolve_owner_run, restore_owner_run
+from mindroom.owner_run_options import (
+    GOAL_START_INVOCATION_METADATA_KEY,
+    NO_OWNER_EFFECTS,
+    resolve_owner_run,
+    restore_owner_run,
+)
 from mindroom.pre_model_preparation import build_agent_off_loop, prepare_prompt_branches
 from mindroom.providers import registry as provider_registry
 from mindroom.providers.login_notices import FallbackLoginCapture
@@ -1076,7 +1082,11 @@ async def _prepare_agent_and_prompt(
                 tool_names=ctx.tool_names,
                 worker_sandbox=ctx.worker_sandbox,
                 owns_run_tools=owns_scoped_replay,
-                owner_tool_offers=owner_effects.owner_tool_offers,
+                owner_tool_offers=(
+                    (START_GOAL_TOOL_OFFER,)
+                    if ctx.goal_start_invocation is not None and ctx.owner_run is None
+                    else owner_effects.owner_tool_offers
+                ),
                 delegation_executor=DelegationExecutor(
                     run_child=run_delegated_child_response,
                     run_direct_child=run_delegated_child_response,
@@ -1251,6 +1261,10 @@ async def _prepare_agent_run_context(
     model_name = continuation.active_model_name or ctx.active_model_name
     owner = continuation.owner_run if ctx.delegation_depth == 0 else None
     owner_effects = resolve_owner_run(owner)
+    reusable = ctx.reusable_build
+    proposal = ctx.goal_start_invocation is not None and owner is None
+    if reusable is not None and proposal != is_goal_start(reusable.spec.model_functions.get("start_goal")):
+        reusable = None
     ctx = replace(
         ctx,
         prompt=continuation.active_prompt,
@@ -1260,7 +1274,7 @@ async def _prepare_agent_run_context(
         current_timestamp_ms=continuation.active_current_timestamp_ms,
         current_prompt_is_structured=continuation.active_current_prompt_is_structured,
         active_model_name=model_name,
-        reusable_build=ctx.reusable_build
+        reusable_build=reusable
         if not owner_effects.owner_tool_offers and model_name == ctx.active_model_name
         else None,
         owner_run=owner,
@@ -1303,6 +1317,9 @@ async def _prepare_agent_run_context(
     )
     if ctx.agent_mode == "minimal":
         metadata = dict(metadata or {}) | {"agent_mode": "minimal"}
+    metadata.pop(GOAL_START_INVOCATION_METADATA_KEY, None)
+    if proposal and is_goal_start(build.spec.model_functions.get("start_goal")):
+        metadata[GOAL_START_INVOCATION_METADATA_KEY] = ctx.goal_start_invocation
 
     return _AgentRunContext(
         turn=ctx,

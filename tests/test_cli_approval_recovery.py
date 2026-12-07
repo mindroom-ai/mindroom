@@ -5,10 +5,12 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import re
 import time
 from dataclasses import replace
+from datetime import timedelta
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Literal
 from unittest.mock import AsyncMock, Mock
@@ -36,8 +38,9 @@ from mindroom.ai import stream_agent_response as ai_stream_agent_response
 from mindroom.ai_run_metadata import with_prior_usage
 from mindroom.approval import execution as approval_execution
 from mindroom.approval import tool_owners as approval_tools
+from mindroom.approval.auto_approve_windows import start_auto_approve
 from mindroom.approval.receipt_readers import approval_receipt_context
-from mindroom.approval.response import require_ordered_pause_presentation
+from mindroom.approval.response import plan_approval_calls, require_ordered_pause_presentation, timed_grant_operation
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.models import CompactionConfig, ModelConfig
@@ -46,7 +49,8 @@ from mindroom.delegation.cost import SubagentCost
 from mindroom.dispatch_source import ScheduledHistoryBudget
 from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, CallKey, approval_arguments_digest
 from mindroom.goal_mode import GOAL_CONTINUATION_NOTICE_TEXT, GOAL_INSTRUCTIONS
-from mindroom.history.storage import read_fold_basis, update_pruned_tool_outputs
+from mindroom.history.run_checkpoint import link_response_event, recover_interrupted_turn
+from mindroom.history.storage import read_fold_basis, remove_history_of_redacted_events, update_pruned_tool_outputs
 from mindroom.history.summary_message import compaction_summary_message, is_scope_summary, summary_follows
 from mindroom.history.types import HistoryScope
 from mindroom.hooks.types import EnrichmentItem
@@ -265,6 +269,186 @@ def _approval_execution(tmp_path: Path, runtime: ToolRuntimeContext, monkeypatch
         AsyncMock(return_value=SimpleNamespace(knowledge=knowledge)),
     )
     return execution
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("agent_cli_api")
+@pytest.mark.parametrize("mode", ["standard", "minimal"])
+@pytest.mark.parametrize("decision", ["approve", "deny", "restart"])
+async def test_native_goal_proposal_resume(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: Literal["standard", "minimal"],
+    decision: str,
+) -> None:
+    """Explicit approval changes the same reply's tool surface; denial still has a working native wire."""
+    runtime = _helper_runtime(tmp_path, cli_registry=TurnToolRegistry(), tools=["shell"])
+    config, paths, identity = runtime.config, runtime.runtime_paths, runtime.execution_identity
+    config.background_tool_jobs.enabled = False
+    objective = "Verify the deployment."
+    shell_calls: list[str] = []
+
+    async def shell(args: str, kill_after: int = 120, tail: int = 100) -> str:  # noqa: ARG001
+        shell_calls.append(args)
+        return "Scripted shell result."
+
+    install_scripted_shell(monkeypatch, shell)
+    bash = (
+        tool_call("bash", "shell", command="printf ready")
+        if mode == "minimal"
+        else tool_call(
+            "run_shell_command",
+            "shell",
+            args="printf ready",
+        )
+    )
+    steps = (
+        [calls(bash), answer("Done.")]
+        if decision == "deny"
+        else [
+            answer("Checking."),
+            calls(bash),
+            calls(tool_call("complete_goal", "receipt")),
+            answer("Done."),
+        ]
+    )
+    model = ScriptedModel([calls(tool_call("start_goal", "proposal", goal=f"  {objective}\n")), *steps])
+    install_model_providers(monkeypatch, {"default": model})
+    sources = ResponseSources(("$source",), ("$source",))
+    ctx = replace(
+        _turn_context(),
+        prompt="Investigate this.",
+        agent_mode=mode,
+        supports_native_tool_approval=True,
+        execution_identity=identity,
+        goal_start_invocation=sources.delivery_id,
+    )
+    with tool_runtime_context(runtime), pytest.raises(ResponsePausedForApproval) as raised:
+        await ai.ai_response(ctx, paths, config)
+    paused = raised.value.paused
+    assert paused.cli_call is None
+    assert "start_goal" in offered_tools(model.requests[0])
+    [tool] = paused.tools
+    start_auto_approve(
+        paths,
+        room_id=ctx.room_id,
+        thread_id=ctx.thread_id,
+        requester_id=runtime.requester_id,
+        duration=timedelta(minutes=5),
+    )
+    plan = await plan_approval_calls(
+        ((tool, "helper"),),
+        config=config,
+        runtime_paths=paths,
+        requester_id=runtime.requester_id,
+        toolkit_owners=paused.toolkit_owners,
+        room_id=ctx.room_id,
+        thread_id=ctx.thread_id,
+    )
+    [call] = plan.calls
+    assert plan.waiting_text
+    assert call.decision is None
+    assert call.human_approval_required is True
+    assert timed_grant_operation(config, tool, call, runtime_paths=paths) is None
+    continuation = approval_continuation(
+        entity_name="helper",
+        execution_identity=identity,
+        requester_id=runtime.requester_id,
+        room_id=ctx.room_id,
+        thread_id=ctx.thread_id,
+        session_id=paused.session_id,
+        run_id=paused.run_id,
+        request_body=ctx.prompt,
+        sources=sources,
+        calls=(call,),
+        state="claimed",
+        show_tool_calls=False,
+    )
+    execution = _approval_execution(tmp_path, runtime, monkeypatch, None)
+    store = create_session_storage("helper", config, paths, identity)
+    scope = HistoryScope(kind="agent", scope_id="helper")
+    recover = functools.partial(
+        recover_interrupted_turn,
+        store,
+        paused.session_id,
+        scope,
+        {"$source"},
+        natively=False,
+        owner_run_invocation=sources.delivery_id,
+    )
+    await execution.recover_goal_start(continuation)
+    assert recover().owner_run is None
+    decision_call = replace(call, decision=ApprovalDecision.DENIED if decision == "deny" else ApprovalDecision.APPROVED)
+    continuation = replace(continuation, calls=(decision_call,))
+    if decision == "approve":
+        wrong_toolkit = replace(decision_call, toolkit_name="shell")
+        with pytest.raises(RuntimeError, match="toolkit"):
+            await execution.continue_run(
+                replace(continuation, calls=(wrong_toolkit,)),
+                paused_answer=PausedAnswer(),
+                tool_context=runtime,
+                tool_trace_collector=[],
+                progress=None,
+                system_enrichment_items=(),
+                quiet=False,
+            )
+        assert len(model.requests) == 1
+    if decision == "restart":
+        tampered = replace(decision_call, arguments_digest="not-the-approved-goal")
+        await execution.recover_goal_start(replace(continuation, calls=(tampered,)))
+        assert recover().owner_run is None
+        await execution.recover_goal_start(continuation)
+        owner = recover().owner_run
+        assert owner is not None
+        assert owner.objective == objective
+        assert not owner.fulfilled
+        with tool_runtime_context(runtime):
+            await ai.ai_response(replace(ctx, run_id=None, owner_run=owner), paths, config)
+    else:
+        result = await execution.continue_run(
+            continuation,
+            paused_answer=PausedAnswer(),
+            tool_context=runtime,
+            tool_trace_collector=[],
+            progress=None,
+            system_enrichment_items=(),
+            quiet=False,
+        )
+        assert isinstance(result, CompletedApprovalRun)
+        assert result.response_text.endswith("Done.")
+    assert not model.turns
+    assert shell_calls == ["printf ready"]
+    after = model.requests[1:]
+    assert all(("complete_goal" in offered_tools(request)) is (decision != "deny") for request in after)
+    assert all((objective in system_text(request.messages)) is (decision != "deny") for request in after)
+    if mode == "minimal":
+        assert all(
+            "bash" in offered_tools(request) and "run_shell_command" not in offered_tools(request) for request in after
+        )
+    owner = recover().owner_run
+    if decision == "deny":
+        assert owner is None
+        row = store.get_run(paused.run_id)
+        assert row is not None
+        assert row.tools
+        assert row.tools[0].is_error
+        assert not row.tools[0].stop_after_call
+    else:
+        assert owner is not None
+        assert owner.fulfilled
+        assert owner.objective == objective
+        assert GOAL_CONTINUATION_NOTICE_TEXT in "\n".join(m.get_content_string() for m in after[1].messages)
+    if decision == "approve":
+        final_run = store.list_runs(paused.session_id)[-1]
+        link_response_event(store, paused.session_id, final_run.run_id, "$reply")
+        session = store.load_session(paused.session_id)
+        assert session is not None
+
+        async def redacted(ids: tuple[str, ...]) -> dict[str, None]:
+            return {"$reply": None} if "$reply" in ids else {}
+
+        assert await remove_history_of_redacted_events(store, session, redacted) == ["$reply"]
+        assert store.get_run(paused.run_id) is None
 
 
 @pytest.mark.asyncio

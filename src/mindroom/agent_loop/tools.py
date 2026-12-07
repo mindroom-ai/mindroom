@@ -9,6 +9,7 @@ import threading
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, cast
 
+from mindroom.goal_mode import is_goal_start
 from mindroom.llm.events import ToolProgress
 from mindroom.llm.messages import MEDIA_FOLLOW_UP_TEXT, Message
 from mindroom.llm.runs import FailingTool, ToolExecution
@@ -23,6 +24,7 @@ from mindroom.tool_system.invocation import (
     parse_tool_arguments,
 )
 from mindroom.tool_system.progress import shown_progress, tool_progress_reporter, track_tool_output_writes
+from mindroom.tool_system.tool_access import InvalidToolArgumentsError, validate_tool_arguments
 from mindroom.tool_system.tool_function import check_turn_restrictions, turn_restrictions_refusal
 from mindroom.turn_restrictions import TurnRestrictions
 
@@ -343,6 +345,15 @@ def plan_tool_batch(
             outcome = turn_restrictions_refusal(function, denial)
             calls.append(_refused(call_id, function.name, outcome.content, arguments, counts=True))
             continue
+        if is_goal_start(function):
+            try:
+                validate_tool_arguments(function, arguments or {})
+            except InvalidToolArgumentsError as exc:
+                calls.append(_refused(call_id, function.name, str(exc), arguments, counts=True))
+                continue
+            if len(tool_calls) != 1:
+                calls.append(_refused(call_id, function.name, "Call start_goal alone.", arguments, counts=True))
+                continue
         calls.append(
             PlannedCall(function=function, execution=function.planned_execution(call_id, arguments), index=index),
         )

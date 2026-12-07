@@ -191,10 +191,10 @@ async def test_recovery_does_not_apply_a_goal_receipt_to_a_newer_routed_revision
         session_id=target.session_id,
         event_ids={"$event"},
         natively=True,
-        owner_run=refreshed.owner_run,
+        owner_run_invocation=refreshed.owner_run_invocation,
     )
     assert recovery.attempts == [run.run_id]
-    assert not recovery.owner_run_fulfilled
+    assert recovery.owner_run is None
     assert refreshed.owner_run.invocation != request.owner_run.invocation
 
 

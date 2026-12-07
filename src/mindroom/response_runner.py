@@ -78,6 +78,7 @@ from mindroom.matrix.thread_forks import fork_parent_scopes
 from mindroom.message_target import MessageTarget
 from mindroom.mid_turn_judgment import create_mid_turn_gate
 from mindroom.orchestration.runtime import log_cancelled_response
+from mindroom.owner_run_options import can_offer_goal_start
 from mindroom.participation import ParticipationGate
 from mindroom.participation_judgment import create_participation_decider, live_participation_settings
 from mindroom.post_response_effects import ResponseOutcome
@@ -1406,6 +1407,18 @@ class ResponseRunner:
             knowledge=knowledge,
             include_interactive_questions=request.contact is None,
             supports_native_tool_approval=request.contact is None,
+            goal_start_invocation=request.owner_run_invocation
+            if can_offer_goal_start(
+                self.deps.runtime.config,
+                self.deps.runtime_paths,
+                owner_run=shared.owner_run,
+                delegation_depth=shared.delegation_depth,
+                supports_native_tool_approval=request.contact is None,
+                execution_identity=shared.execution_identity,
+                origin=request.response_envelope.origin,
+                requester_id=shared.requester_id,
+            )
+            else None,
             inline_tools=request.contact is not None,
             tool_names=tool_names,
         )
@@ -1478,10 +1491,10 @@ class ResponseRunner:
                 session_id=session_id,
                 event_ids={*request.sources.pending_event_ids, *request.sources.logical_source_event_ids},
                 natively=restarts <= _NATIVE_RECOVERY_LIMIT,
-                owner_run=request.owner_run,
+                owner_run_invocation=request.owner_run_invocation,
             )
-            if turn.owner_run_fulfilled:
-                request = replace(request, owner_run_fulfilled=True)
+            if turn.owner_run is not None:
+                request = replace(request, recovered_owner_run=turn.owner_run)
             if turn.prompt_folded and request.response_envelope.origin.intent is TurnIntent.JOB_FOLLOW_UP:
                 prompt = (
                     "[SYSTEM NOTICE - INTERRUPTED TURN RESUMED] Continue from the compacted history "

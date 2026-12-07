@@ -117,7 +117,7 @@ class CliApprovalWaits:
         current = await self.store.approval_continuation_for_source(source)
         if current is None:
             await publish(paused)
-        elif current.state == "claimed" and current.cli_call is not None:
+        elif current.state == "claimed":
             await self.advance(current, paused, target)
         else:
             msg = "CLI approval source already has another owner"
