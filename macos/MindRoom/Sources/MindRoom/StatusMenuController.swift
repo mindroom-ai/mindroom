@@ -3,23 +3,20 @@ import Combine
 
 @MainActor
 final class StatusMenuController: NSObject, NSMenuDelegate {
-    static let shared = StatusMenuController()
+    static let shared = StatusMenuController(runner: .shared)
 
     var showWindow: (AppSection?) -> Void = { AppWindowController.shared.show(section: $0) }
-    var showShellApproval: () -> Void = { DesktopApprovalWindowController.shared.showPending() }
 
     private let runner: MindRoomCommandRunner
-    private let desktop: DesktopControlStore
     private let chatApp: ChatAppStore
     private let menu = NSMenu()
     private var statusItem: NSStatusItem?
     private var statusRefreshTimer: Timer?
     private var subscriptions = Set<AnyCancellable>()
 
-    init(runner: MindRoomCommandRunner = .shared, desktop: DesktopControlStore = .shared, chatApp: ChatAppStore = .shared) {
+    init(runner: MindRoomCommandRunner, chatApp: ChatAppStore? = nil) {
         self.runner = runner
-        self.desktop = desktop
-        self.chatApp = chatApp
+        self.chatApp = chatApp ?? .shared
         super.init()
         menu.delegate = self
         menu.autoenablesItems = false
@@ -33,8 +30,8 @@ final class StatusMenuController: NSObject, NSMenuDelegate {
         item.button?.imagePosition = .imageOnly
         item.button?.setAccessibilityLabel("MindRoom")
         statusItem = item
-        runner.objectWillChange.merge(with: desktop.objectWillChange, chatApp.objectWillChange)
-            // Defer until the published value is assigned, including while menus/panels are open.
+        runner.objectWillChange.merge(with: chatApp.objectWillChange)
+            // Defer until the published value is assigned, including while the menu is open.
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.refresh() }
             .store(in: &subscriptions)
@@ -55,13 +52,7 @@ final class StatusMenuController: NSObject, NSMenuDelegate {
     }
 
     private func refresh() {
-        var toolTip = "Local agents: \(runner.serviceStatus.state.shortTitle)\nComputer access: \(desktop.connectionStatusLabel)"
-        if let shell = desktop.status.shellApprovalState.label { toolTip += "\n\(shell)" }
-        statusItem?.button?.toolTip = toolTip
-        // Keep a dismissed approval discoverable without reopening its popup on every status update.
-        let commandWaiting = desktop.status.shellApprovalState.isPending
-        statusItem?.button?.title = commandWaiting ? "Command waiting" : ""
-        statusItem?.button?.imagePosition = commandWaiting ? .imageLeading : .imageOnly
+        statusItem?.button?.toolTip = "Local agents: \(runner.serviceStatus.state.shortTitle)"
         menuNeedsUpdate(menu)
     }
 
@@ -100,31 +91,12 @@ final class StatusMenuController: NSObject, NSMenuDelegate {
             menu.addItem(actionItem("Refresh Local Agent Status", symbol: "arrow.clockwise", action: #selector(refreshStatus)))
         }
         menu.addItem(actionItem(
-            "Computer access: \(desktop.connectionStatusLabel)…",
-            symbol: "desktopcomputer", action: #selector(openComputerAccess)
+            "Computer Access…", symbol: AppSection.computerAccess.symbol, action: #selector(openComputerAccess)
         ))
-        let shellState = desktop.status.shellApprovalState
-        if shellState.isPending {
-            menu.addItem(disabledItem("Shell command waiting for approval"))
-            menu.addItem(actionItem("Review Command…", symbol: "terminal", action: #selector(reviewCommand)))
-        } else if shellState != .askEachTime, let label = shellState.label {
-            menu.addItem(disabledItem(label))
-        }
-        if desktop.canRevokeControl {
-            menu.addItem(actionItem("Revoke Computer Control", symbol: "hand.raised", action: #selector(revokeComputerControl)))
-        }
-        if desktop.status.isBridgeOnline, desktop.status.shell.hasRevocableWork {
-            menu.addItem(actionItem("Revoke Shell Access", symbol: "hand.raised", action: #selector(revokeShellAccess)))
-        }
-        if desktop.status.canStopBridge {
-            menu.addItem(actionItem("Stop Computer Access", symbol: "stop.circle", action: #selector(stopComputerAccess)))
-        }
         menu.addItem(.separator())
         menu.addItem(actionItem("Settings…", symbol: "gearshape", action: #selector(openSettings)))
         let quitItem = actionItem("Quit MindRoom", symbol: "power", action: #selector(quit))
-        quitItem.toolTip = desktop.status.canStopBridge
-            ? "Computer access stops; local agents keep running."
-            : "Local agents keep running after quitting."
+        quitItem.toolTip = "Local agents keep running after quitting."
         menu.addItem(quitItem)
     }
 
@@ -144,7 +116,6 @@ final class StatusMenuController: NSObject, NSMenuDelegate {
     @objc private func openWindow() { showWindow(nil) }
     @objc private func openLocalAgents() { showWindow(.localAgents) }
     @objc private func openComputerAccess() { showWindow(.computerAccess) }
-    @objc private func reviewCommand() { showShellApproval() }
     @objc private func openSettings() { showWindow(.settings) }
     @objc private func openChat() { runner.run(.openHostedChat) }
     @objc private func openChatApp() {
@@ -154,9 +125,6 @@ final class StatusMenuController: NSObject, NSMenuDelegate {
     }
     @objc private func openDashboard() { runner.run(.openDashboard) }
     @objc private func refreshStatus() { runner.refreshStatus() }
-    @objc private func revokeComputerControl() { desktop.revokeControl() }
-    @objc private func revokeShellAccess() { desktop.revokeShell() }
-    @objc private func stopComputerAccess() { desktop.stop() }
     @objc private func toggleLocalAgents() {
         guard !runner.serviceStatus.state.needsSetup, let action = runner.serviceStatus.state.primaryAction else { return }
         runner.run(action)

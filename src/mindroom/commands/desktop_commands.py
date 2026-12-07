@@ -222,6 +222,10 @@ def _setup_response(scope: DesktopCommandScope, *, explicit_agent: bool = False)
     if cloudflare_access:
         setup_parts.append("--cloudflare-access")
     setup_command = " ".join(setup_parts)
+    # LEGACY_COMPAT: v1 JSON setup for the MindRoom.app menu-bar importer.
+    # Last legacy release: the replacement handoff is unreleased; v2026.12.132 and v2026.12.216 still have the importer.
+    # Handling: emit the same setup descriptor and pairing code after the current instructions.
+    # Coverage: tests/test_desktop_pairing.py::test_setup_command_uses_public_homeserver_and_access_flag.
     descriptor = DesktopSetupDescriptor(
         homeserver=homeserver,
         user_id=scope.requester_id,
@@ -235,10 +239,10 @@ def _setup_response(scope: DesktopCommandScope, *, explicit_agent: bool = False)
     )
     return (
         "🔐 **Desktop pairing started**\n\n"
-        "In the MindRoom macOS app, open Computer access > Connect and import this setup data. "
-        "Review the controller, requester, and agent, then select Save and Connect:\n\n"
-        f"```json\n{json.dumps(descriptor.to_content(), indent=2)}\n```\n\n"
-        "For terminal setup, run this command on your computer. It logs in if needed, claims the pairing, and saves setup for both the terminal and app:\n\n"
+        "To pair in MindRoom Chat for macOS, choose **Give Mac Access** in the agent's room "
+        "and follow the prompts instead.\n\n"
+        "For terminal setup, run this command on your computer. "
+        "It logs in if needed, claims the pairing, and saves the terminal setup:\n\n"
         f"```bash\n{setup_command}\n```\n\n"
         + (
             f"Then return here and run `/desktop confirm {scope.agent_name} <code> <verification>` "
@@ -246,7 +250,11 @@ def _setup_response(scope: DesktopCommandScope, *, explicit_agent: bool = False)
             if explicit_agent
             else "Then return here and run the exact `!desktop confirm ...` command it prints.\n\n"
         )
-        + "Current Desktop target remains unchanged until confirmation."
+        + "Current Desktop target remains unchanged until confirmation.\n\n"
+        "**Legacy setup for the MindRoom menu bar app**\n\n"
+        "If you still use the older MindRoom.app, paste this JSON into **Computer access > Connect** "
+        "and follow the app's prompts. MindRoom Chat does not need this JSON.\n\n"
+        f"```json\n{json.dumps(descriptor.to_content(), indent=2)}\n```"
     )
 
 
@@ -312,14 +320,15 @@ def _confirm_response(scope: DesktopCommandScope, token: str, verification: str)
     complete_desktop_pairing(scope.runtime_paths, token=token)
     return (
         f"✅ Desktop paired for you and agent `{scope.agent_name}`.\n\n"
-        "If you connected in the macOS app, select I've Confirmed in Chat. "
-        "Choose and save apps in MindRoom > Computer access > Apps, complete Permissions, then select Start Observe Only or run "
-        "`mindroom desktop run`. Both use the same saved setup. Stop one before starting the other.\n\n"
-        "To override app access for one terminal run, use:\n\n"
+        "To pair in MindRoom Chat for macOS instead, stop any running Desktop bridge "
+        "and choose **Give Mac Access** in the agent's room.\n\n"
+        "For a first terminal run with no saved access, use this command to allow an app for this run:\n\n"
         f"```bash\n{run_command}\n```\n\n"
         "Replace `APPLICATION_ID` with one exact local application ID and repeat `--allow-app` as needed. "
         "Add `--allow-control` for a short local control lease; otherwise the bridge is observe-only. "
-        "If setup used `--config` or `--storage-path`, add the same option to this command."
+        "If setup used `--config` or `--storage-path`, add the same option to this command.\n\n"
+        "If you pasted the legacy JSON into an older MindRoom.app, return there and click **I've Confirmed in Chat**. "
+        "Do not run the old app's bridge and `mindroom desktop run` at the same time."
     )
 
 
