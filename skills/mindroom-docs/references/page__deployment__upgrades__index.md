@@ -57,17 +57,20 @@ docker run --rm -d --name mindroom-bridge -p 8765:8765 \
   --env-file .env ghcr.io/mindroom-ai/mindroom:v2026.12.300
 ```
 
+Follow `docker logs -f mindroom-bridge` to verify that startup and any background conversions finish cleanly before running `docker stop mindroom-bridge`.
+
 For Compose, run `docker compose stop mindroom`, change the service's `image` to `ghcr.io/mindroom-ai/mindroom:v2026.12.300` without changing its volumes or `env_file`, then run `docker compose up -d mindroom`.
 
-**Kubernetes / Helm:** Upgrade the existing `mindroom-runtime` release with your chart and values, pinning `image.tag` and clearing any pinned `image.digest`:
+**Kubernetes / Helm:** Upgrade the existing `mindroom-runtime` release using the chart from the bridge release (or a compatible chart) with your existing values, pinning `image.tag` and clearing any pinned `image.digest`:
 
 ```bash
 helm upgrade mindroom-runtime ./cluster/k8s/runtime --namespace mindroom -f runtime-values.yaml \
   --set-string image.tag=v2026.12.300 --set-string image.digest= --wait --timeout 10m
 ```
 
-After each bridge starts cleanly, confirm the expected `format_version` in `tracking/storage_format.json` on every volume.
-Stop or replace the bridge before starting the next hop or upgrading to the target release.
+For each hop, wait for startup and any release-specific background conversions noted [above](#automatic-startup-migrations-and-upgrade-hops) (such as `knowledge_refresh` for vector-store conversion) to finish cleanly.
+Confirm the expected `format_version` in `tracking/storage_format.json` on every volume before stopping or replacing the bridge.
+Only then proceed to the next hop or upgrade to the target release.
 
 ## Upgrading to the top-level `judgments` registry
 

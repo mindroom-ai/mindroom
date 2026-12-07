@@ -93,7 +93,11 @@ def test_bridge_config_and_two_hop_floor(tmp_path: Path, monkeypatch: pytest.Mon
         assert line.startswith(f"{step}. Start MindRoom v{hop.release} with your usual config and environment")
         assert f"uvx mindroom=={hop.release} run ..." in line
         assert f"container image tag v{hop.release}" in line
-        assert f"tracking/storage_format.json is at v{hop.target_version} on each volume" in line
+        assert (
+            "wait for startup and any background conversions noted in the upgrade guide to finish cleanly, "
+            f"confirm tracking/storage_format.json is at v{hop.target_version} on each volume, "
+            "then stop it before proceeding."
+        ) in line
         assert "`" not in line
     assert upgrade.startswith("4. Upgrade back")
     assert not (paths.storage_root / _STAMP).exists()

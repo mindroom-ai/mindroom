@@ -332,8 +332,9 @@ def _format_failure(volume: VolumeFormatStatus) -> str:
             instructions.append(
                 f"  {step}. Start MindRoom v{hop.release} with your usual config and environment "
                 f"(for example: uvx mindroom=={hop.release} run ... or container image tag v{hop.release}), "
-                f"wait for startup to finish cleanly, then stop it and confirm tracking/{STORAGE_FORMAT_FILENAME} "
-                f"is at v{hop.target_version} on each volume before proceeding.",
+                "wait for startup and any background conversions noted in the upgrade guide to finish cleanly, "
+                f"confirm tracking/{STORAGE_FORMAT_FILENAME} is at v{hop.target_version} on each volume, "
+                "then stop it before proceeding.",
             )
         if hops:
             instructions.append(f"  {len(hops) + 2}. Upgrade back to MindRoom v{__version__} and start normally.")
