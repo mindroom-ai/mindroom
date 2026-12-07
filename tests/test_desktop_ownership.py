@@ -12,7 +12,6 @@ import httpx
 import pytest
 import pytest_asyncio
 from aiohttp import ClientConnectionError
-from aioresponses import aioresponses
 
 from mindroom.api import desktop_ownership
 from mindroom.api.app_state import ensure_app_state
@@ -37,6 +36,8 @@ from tests.runtime_fakes import bind_test_embedded_runtime
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
     from pathlib import Path
+
+    from aioresponses import aioresponses
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -146,9 +147,10 @@ async def test_owned_agents_accepts_unbound_openid(
     ownership_client: httpx.AsyncClient,
     user_id: str,
     owned: list[dict[str, str]],
+    aioresponse_factory: type[aioresponses],
 ) -> None:
     """Return exact Matrix identities and config names, even when the localpart differs."""
-    with aioresponses() as upstream:
+    with aioresponse_factory() as upstream:
         upstream.get(_USERINFO_URL, payload={"sub": user_id})
         response = await ownership_client.get(_OWNED_AGENTS, headers={_OPENID_HEADER: _TOKEN, "Origin": _ORIGIN})
     assert response.status_code == 200
@@ -187,6 +189,7 @@ async def test_owned_agents_retries_until_runtime_is_ready(
     requester: str,
     *,
     closed: bool,
+    aioresponse_factory: type[aioresponses],
 ) -> None:
     """Synced bots and an old snapshot cannot signal success during startup or reload."""
     config = require_api_state(app).snapshot.runtime_config
@@ -201,7 +204,7 @@ async def test_owned_agents_retries_until_runtime_is_ready(
         config_reload_status=lambda: status,
     )
 
-    with aioresponses() as upstream:
+    with aioresponse_factory() as upstream:
         upstream.get(_USERINFO_URL, payload={"sub": requester})
         response = await ownership_client.get(_OWNED_AGENTS, headers={_OPENID_HEADER: _TOKEN})
     assert response.status_code == 503
@@ -269,6 +272,7 @@ async def test_owned_agents_honors_live_revocation_after_failed_reload(
     ownership_client: httpx.AsyncClient,
     *,
     missing: bool,
+    aioresponse_factory: type[aioresponses],
 ) -> None:
     """An eligible bot with stale ownership must not advertise pairing after the roster revokes it."""
     snapshot = require_api_state(app).snapshot
@@ -285,7 +289,7 @@ async def test_owned_agents_honors_live_revocation_after_failed_reload(
     else:
         _write_personal_agent_roster(paths, _ownership_roster(co_owners=()))
 
-    with aioresponses() as upstream:
+    with aioresponse_factory() as upstream:
         upstream.get(_USERINFO_URL, payload={"sub": _CO_OWNER})
         response = await ownership_client.get(_OWNED_AGENTS, headers={_OPENID_HEADER: _TOKEN})
     assert response.status_code == 200
@@ -293,14 +297,17 @@ async def test_owned_agents_honors_live_revocation_after_failed_reload(
 
 
 @pytest.mark.asyncio
-async def test_owned_agents_waits_for_applied_ownership(ownership_client: httpx.AsyncClient) -> None:
+async def test_owned_agents_waits_for_applied_ownership(
+    ownership_client: httpx.AsyncClient,
+    aioresponse_factory: type[aioresponses],
+) -> None:
     """Discovery stays retryable until the ready bot applies newly committed ownership."""
     snapshot = require_api_state(app).snapshot
     assert snapshot.runtime_config is not None
     bot = _live_bot(_ownership_config(snapshot.runtime_paths, co_owners=()))
     bind_test_embedded_runtime(app, agent_bot={"research": bot}.get)
 
-    with aioresponses() as upstream:
+    with aioresponse_factory() as upstream:
         upstream.get(_USERINFO_URL, payload={"sub": _CO_OWNER}, repeat=True)
         headers = {_OPENID_HEADER: _TOKEN}
         assert (await ownership_client.get(_OWNED_AGENTS, headers=headers)).status_code == 503
@@ -327,6 +334,7 @@ async def test_owned_agents_retries_unready_owned_agents(
     ownership_client: httpx.AsyncClient,
     field: str | None,
     value: bool | None,
+    aioresponse_factory: type[aioresponses],
 ) -> None:
     """A transiently unavailable eligible agent must not turn into a cacheable omission."""
     config = require_api_state(app).snapshot.runtime_config
@@ -338,7 +346,7 @@ async def test_owned_agents_retries_unready_owned_agents(
         bots["research"] = bot
     bind_test_embedded_runtime(app, agent_bot=bots.get)
 
-    with aioresponses() as upstream:
+    with aioresponse_factory() as upstream:
         upstream.get(_USERINFO_URL, payload={"sub": _CO_OWNER})
         response = await ownership_client.get(_OWNED_AGENTS, headers={_OPENID_HEADER: _TOKEN})
     assert response.status_code == 503
@@ -348,6 +356,7 @@ async def test_owned_agents_retries_unready_owned_agents(
 @pytest.mark.asyncio
 async def test_owned_agents_omits_unowned_ineligible_and_permanently_disabled_agents(
     ownership_client: httpx.AsyncClient,
+    aioresponse_factory: type[aioresponses],
 ) -> None:
     """Missing bots only matter if they can become pairing targets for this requester."""
     snapshot = require_api_state(app).snapshot
@@ -361,7 +370,7 @@ async def test_owned_agents_omits_unowned_ineligible_and_permanently_disabled_ag
     bot.running = False
     bind_test_embedded_runtime(app, agent_bot={"research": bot}.get, agent_is_disabled={"research"}.__contains__)
 
-    with aioresponses() as upstream:
+    with aioresponse_factory() as upstream:
         upstream.get(_USERINFO_URL, payload={"sub": _CO_OWNER})
         response = await ownership_client.get(_OWNED_AGENTS, headers={_OPENID_HEADER: _TOKEN})
     assert response.status_code == 200
@@ -376,6 +385,7 @@ async def test_owned_agents_retries_disabled_agent_with_committed_edit(
     user_id: str,
     *,
     fleet_wide: bool,
+    aioresponse_factory: type[aioresponses],
 ) -> None:
     """An agent edit or fleet-wide restart retries startup, but only owners need to wait."""
     config = require_api_state(app).snapshot.runtime_config
@@ -390,7 +400,7 @@ async def test_owned_agents_retries_disabled_agent_with_committed_edit(
     bot.running = False
     bind_test_embedded_runtime(app, agent_bot={"research": bot}.get, agent_is_disabled={"research"}.__contains__)
 
-    with aioresponses() as upstream:
+    with aioresponse_factory() as upstream:
         upstream.get(_USERINFO_URL, payload={"sub": user_id}, repeat=True)
         headers = {_OPENID_HEADER: _TOKEN}
         response = await ownership_client.get(_OWNED_AGENTS, headers=headers)
@@ -421,9 +431,13 @@ async def test_owned_agents_cors_preflight(ownership_client: httpx.AsyncClient) 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("header", [None, "", " "])
-async def test_owned_agents_requires_a_token(ownership_client: httpx.AsyncClient, header: str | None) -> None:
+async def test_owned_agents_requires_a_token(
+    ownership_client: httpx.AsyncClient,
+    header: str | None,
+    aioresponse_factory: type[aioresponses],
+) -> None:
     """Missing and blank tokens fail before contacting the homeserver."""
-    with aioresponses() as upstream:
+    with aioresponse_factory() as upstream:
         headers = {} if header is None else {_OPENID_HEADER: header}
         response = await ownership_client.get(_OWNED_AGENTS, headers=headers)
         assert not upstream.requests
@@ -451,9 +465,10 @@ async def test_owned_agents_auth_errors(
     status: int,
     body: str,
     expected: int,
+    aioresponse_factory: type[aioresponses],
 ) -> None:
     """Separate invalid tokens, managed accounts, and verifier errors."""
-    with aioresponses() as upstream:
+    with aioresponse_factory() as upstream:
         upstream.get(_USERINFO_URL, status=status, body=body)
         response = await ownership_client.get(_OWNED_AGENTS, headers={_OPENID_HEADER: _TOKEN})
     assert response.status_code == expected
@@ -467,9 +482,10 @@ async def test_owned_agents_homeserver_unreachable(
     ownership_client: httpx.AsyncClient,
     caplog: pytest.LogCaptureFixture,
     error: type[Exception],
+    aioresponse_factory: type[aioresponses],
 ) -> None:
     """Transport failures do not reveal the query string from the upstream exception."""
-    with aioresponses() as upstream:
+    with aioresponse_factory() as upstream:
         upstream.get(_USERINFO_URL, exception=error(_USERINFO_URL))
         response = await ownership_client.get(_OWNED_AGENTS, headers={_OPENID_HEADER: _TOKEN})
     assert response.status_code == 503

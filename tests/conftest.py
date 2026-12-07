@@ -1,4 +1,8 @@
-"""Test configuration and fixtures for MindRoom tests."""
+"""Test configuration and fixtures for MindRoom tests.
+
+Keep runtime imports out of this module's initialization. Autouse fixtures inspect already loaded modules (or
+known lazy callers), and teardown checks again for state owners that the test first loaded after setup.
+"""
 
 import asyncio
 import fcntl
@@ -21,16 +25,13 @@ from collections.abc import (
     Iterator,
     MutableMapping,
 )
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, NoReturn
 from unittest.mock import AsyncMock, MagicMock, patch
-from urllib.parse import urlsplit
 
-import aiohttp
-import aioresponses.core as aioresponses_core
 import httpcore
 import httpcore2
 import httpx
@@ -38,89 +39,22 @@ import httpx2
 import pytest
 import pytest_asyncio
 import structlog
-from aioresponses import aioresponses
-from openai import AsyncOpenAI, OpenAI
 from structlog.testing import ReturnLoggerFactory
 from structlog.typing import BindableLogger, Context, Processor, WrappedLogger
 
-import mindroom.agent_cli.shell_access as agent_cli_shell_access_module
-import mindroom.api.sandbox_exec as sandbox_exec_module
-import mindroom.api.worker_services as worker_services_module
-import mindroom.approval.manager as approval_manager_module
-import mindroom.bot  # noqa: F401
-import mindroom.cli.config as cli_config_module
-import mindroom.cli.desktop as cli_desktop_module
-import mindroom.cli.service as cli_service_module
-import mindroom.custom_tools.todo as todo_tool_module
-import mindroom.knowledge.refresh_scheduler as knowledge_refresh_scheduler_module
-import mindroom.live_frames.subagents as subagent_frames_module
-import mindroom.managed_avatars as managed_avatars_module
-import mindroom.streaming as streaming_module
-import mindroom.tls_trust as tls_trust_module
-import mindroom.tool_jobs.instances as tool_jobs_instances
-import mindroom.tools.shell as shell_tool_module
-from mindroom import logging_config
-from mindroom.authorization import _ReplyAuthorizationDecision
-from mindroom.embeddings.openai_embedder import OpenAIEmbedder
-from mindroom.history.types import (
-    HistoryScope,
-)
-from mindroom.matrix.large_messages import _oversized_nonterminal_streaming_edit_next_allowed_at
-from mindroom.mcp import toolkit as mcp_toolkit_module
-from mindroom.model_defaults import OLLAMA_HOST_DEFAULT
-from mindroom.providers.pipeline import connectivity as connectivity_pipeline
-from mindroom.providers.pipeline import media as media_pipeline
-from mindroom.providers.pipeline import webp as webp_pipeline
-from mindroom.session_storage.agent_storage import create_state_storage
-from mindroom.thread_summary.schedule import _ThreadSummaryBaselines
-from mindroom.token_counting.families import load_o200k
-from mindroom.tool_system import plugin_imports
-from mindroom.tool_system import plugins as plugins_module
-from mindroom.tool_system import registry as tool_registry_module
-from mindroom.tools.shell import shell_refuses_commands as _real_shell_refuses_commands
-from mindroom.turn_policy import TurnPolicy
-from mindroom.turn_store import _CLAIM_REGISTRIES
-from mindroom.voice import visible_voice_echo
-from mindroom.workers import runtime as workers_runtime_module
-from mindroom.workers.backends import static_runner as static_runner_module
-from mindroom.workers.compatibility import worker_health_payload
-from tests import test_helpers
-from tests.runtime_fixture_helpers import (
-    _TEST_RUNTIME_PATHS_BY_CONFIG_ID,
-)
-from tests.support import plugins as plugin_support
-from tests.support import postgres, turn_inputs
-
 if TYPE_CHECKING:
     from _pytest.capture import CaptureResult
+    from aioresponses import aioresponses
+    from openai import AsyncOpenAI, OpenAI
+    from rich.console import Console
     from xdist.workermanage import WorkerController
 
+    from mindroom.embeddings.openai_embedder import OpenAIEmbedder
     from mindroom.event_journal.store import EventJournalStore
-    from mindroom.session_storage.store import (
-        ConversationStore,
-    )
+    from mindroom.session_storage.store import ConversationStore
+    from mindroom.thread_summary.schedule import _ThreadSummaryBaselines
     from tests.team_turn_helpers import ProbeToolkit
 
-
-# aioresponses 0.7.9 predates aiohttp 3.14: its fake responses lack the `stream_writer` aiohttp 3.14.4 requires, and
-# their body stream has no parser for the flow control a body over 128 KiB starts. This mirrors the fix proposed
-# upstream; remove it once a release includes https://github.com/pnuckowski/aioresponses/pull/292.
-class _AioresponsesClientResponse(aiohttp.ClientResponse):
-    def __init__(self, *args: object, **kwargs: object) -> None:
-        kwargs.setdefault("stream_writer", SimpleNamespace(output_size=0))
-        super().__init__(*args, **kwargs)
-
-
-def _aioresponses_stream_reader(loop: asyncio.AbstractEventLoop | None = None) -> aiohttp.StreamReader:
-    reader = _AIORESPONSES_STREAM_READER(loop)
-    reader._protocol._parser = MagicMock()
-    reader._protocol._parser.feed_data.return_value = ([], False, b"")
-    return reader
-
-
-_AIORESPONSES_STREAM_READER = aioresponses_core.stream_reader_factory
-aioresponses_core.ClientResponse = _AioresponsesClientResponse
-aioresponses_core.stream_reader_factory = _aioresponses_stream_reader
 
 _STRUCTLOG_CONFIGURE = structlog.configure
 
@@ -161,17 +95,22 @@ _configure_quiet_structlog()
 @pytest.hookimpl(optionalhook=True)
 def pytest_configure_node(node: "WorkerController") -> None:
     """Give xdist workers a Postgres server owned by the controller."""
+    from tests.support import postgres  # noqa: PLC0415
+
     postgres.configure_postgres_worker(node)
 
 
 def pytest_sessionfinish(session: pytest.Session) -> None:
     """Release the shared Postgres server once every xdist worker has finished."""
-    postgres.finish_postgres_session(session)
+    if (postgres := sys.modules.get("tests.support.postgres")) is not None:
+        postgres.finish_postgres_session(session)
 
 
 @pytest.fixture(scope="session")
 def postgres_journal_url(worker_id: str, testrun_uid: str) -> Iterator[str]:
     """Start or reuse one glibc Postgres server for event-journal parity tests."""
+    from tests.support import postgres  # noqa: PLC0415
+
     yield from postgres.postgres_journal_server(worker_id, testrun_uid)
 
 
@@ -199,6 +138,8 @@ async def journal_database(
         def connect() -> EventJournalStore:
             return EventJournalStore.open_sqlite(database_path)
     else:
+        from tests.support import postgres  # noqa: PLC0415
+
         scoped_url = postgres.postgres_journal_schema_url(request.getfixturevalue("postgres_journal_url"))
 
         def connect() -> EventJournalStore:
@@ -230,19 +171,24 @@ def journal_store(journal_database: Callable[[], "EventJournalStore"]) -> "Event
 
 
 @pytest.fixture
-def thread_summary_baselines(monkeypatch: pytest.MonkeyPatch) -> _ThreadSummaryBaselines:
+def thread_summary_baselines(monkeypatch: pytest.MonkeyPatch) -> "_ThreadSummaryBaselines":
     """Give the test its own process-wide thread-summary baselines and locks."""
+    from tests.support import turn_inputs  # noqa: PLC0415
+
     return turn_inputs.fresh_thread_summary_baselines(monkeypatch)
 
 
-_CLI_CONSOLES = (
-    cli_config_module.console,
-    cli_config_module._err_console,
-    cli_desktop_module._console,
-    cli_desktop_module._error_console,
-    cli_service_module._console,
-    cli_service_module._err_console,
-)
+def _cli_consoles() -> tuple["Console", ...]:
+    from mindroom.cli import config, desktop, service  # noqa: PLC0415
+
+    return (
+        config.console,
+        config._err_console,
+        desktop._console,
+        desktop._error_console,
+        service._console,
+        service._err_console,
+    )
 
 
 @pytest.fixture
@@ -254,7 +200,7 @@ def wide_cli_consoles(monkeypatch: pytest.MonkeyPatch) -> None:
     exported when pytest starts, and with `FORCE_COLOR` set the root conftest's dumb terminal makes Rich use 80 columns.
     Rich takes a pinned width and height before either.
     """
-    for console in _CLI_CONSOLES:
+    for console in _cli_consoles():
         monkeypatch.setattr(console, "_width", 1000)
         monkeypatch.setattr(console, "_height", 25)
 
@@ -267,7 +213,7 @@ def narrow_markup_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """
     directory = tmp_path / "[work]" / "[" / "x]" / ("a-folder-name-that-pushes-the-path-past-eighty-columns-" * 2)
     directory.mkdir(parents=True)
-    for console in _CLI_CONSOLES:
+    for console in _cli_consoles():
         monkeypatch.setattr(console, "_width", 80)
     return directory
 
@@ -275,6 +221,8 @@ def narrow_markup_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 @pytest.fixture
 def restored_builtin_tools() -> Iterator[None]:
     """Restore the built-in tools the test registers or replaces when it ends."""
+    from tests.support import plugins as plugin_support  # noqa: PLC0415
+
     with plugin_support.preserved_builtin_tools():
         yield
 
@@ -285,42 +233,43 @@ def _restore_published_plugins() -> Iterator[None]:
 
     The probe modules a test's plugins read go too.
     """
-    published = plugins_module._PUBLISHED
-    module_cache = dict(plugin_imports.MODULE_IMPORT_CACHE)
-    manifest_cache = dict(plugin_imports.PLUGIN_CACHE)
-    root_packages = dict(plugins_module._ROOT_PACKAGES)
-    modules = {
-        name: module
-        for name, module in sys.modules.items()
-        if name.startswith(tool_registry_module.PLUGIN_MODULE_PREFIX)
-    }
+    plugins = sys.modules.get("mindroom.tool_system.plugins")
+    plugin_imports = sys.modules.get("mindroom.tool_system.plugin_imports")
+    registry = sys.modules.get("mindroom.tool_system.registry")
+    published = plugins._PUBLISHED if plugins is not None else None
+    root_packages = dict(plugins._ROOT_PACKAGES) if plugins is not None else {}
+    module_cache = dict(plugin_imports.MODULE_IMPORT_CACHE) if plugin_imports is not None else {}
+    manifest_cache = dict(plugin_imports.PLUGIN_CACHE) if plugin_imports is not None else {}
+    modules = (
+        {name: module for name, module in sys.modules.copy().items() if name.startswith(registry.PLUGIN_MODULE_PREFIX)}
+        if registry is not None
+        else {}
+    )
     imported = set(sys.modules)
     yield
-    # The modules the test's package plugins loaded under their package names go too.
-    test_packages = tuple(set(plugins_module._ROOT_PACKAGES) - set(root_packages))
-    for name in set(plugins_module._modules_named(test_packages)) - imported:
-        del sys.modules[name]
-    plugins_module._PUBLISHED = published
-    plugins_module._PROCESS_STATE.clear()
-    plugin_imports.MODULE_IMPORT_CACHE.clear()
-    plugin_imports.MODULE_IMPORT_CACHE.update(module_cache)
-    plugin_imports.PLUGIN_CACHE.clear()
-    plugin_imports.PLUGIN_CACHE.update(manifest_cache)
-    plugins_module._ROOT_PACKAGES.clear()
-    plugins_module._ROOT_PACKAGES.update(root_packages)
-    for name in [
-        name
-        for name in sys.modules
-        if name.startswith(
-            (
-                tool_registry_module.PLUGIN_MODULE_PREFIX,
-                tool_registry_module.CANDIDATE_PLUGIN_MODULE_PREFIX,
-                plugin_support._TEST_PROBE_PREFIX,
-            ),
-        )
-    ]:
-        if name not in modules:
+    if (plugins := sys.modules.get("mindroom.tool_system.plugins")) is not None:
+        # The modules the test's package plugins loaded under their package names go too.
+        test_packages = tuple(set(plugins._ROOT_PACKAGES) - root_packages.keys())
+        for name in set(plugins._modules_named(test_packages)) - imported:
             del sys.modules[name]
+        plugins._PUBLISHED = published if published is not None else plugins.PluginGeneration()
+        plugins._PROCESS_STATE.clear()
+        plugins._ROOT_PACKAGES.clear()
+        plugins._ROOT_PACKAGES.update(root_packages)
+    if (plugin_imports := sys.modules.get("mindroom.tool_system.plugin_imports")) is not None:
+        plugin_imports.MODULE_IMPORT_CACHE.clear()
+        plugin_imports.MODULE_IMPORT_CACHE.update(module_cache)
+        plugin_imports.PLUGIN_CACHE.clear()
+        plugin_imports.PLUGIN_CACHE.update(manifest_cache)
+    prefixes: tuple[str, ...] = ()
+    if (registry := sys.modules.get("mindroom.tool_system.registry")) is not None:
+        prefixes = (registry.PLUGIN_MODULE_PREFIX, registry.CANDIDATE_PLUGIN_MODULE_PREFIX)
+    if (plugin_support := sys.modules.get("tests.support.plugins")) is not None:
+        prefixes += (plugin_support._TEST_PROBE_PREFIX,)
+    if prefixes:
+        for name in tuple(sys.modules):
+            if name.startswith(prefixes) and name not in modules:
+                del sys.modules[name]
     sys.modules.update(modules)
 
 
@@ -353,19 +302,56 @@ def build_private_template_dir(tmp_path: Path) -> Callable[..., Path]:
 @pytest.fixture
 def test_ca_pem() -> str:
     """Return a valid test CA certificate in PEM format."""
+    from tests import test_helpers  # noqa: PLC0415
+
     return test_helpers.make_test_ca_pem()
 
 
+_AIORESPONSES_PATCHED = False
+
+
+@pytest.fixture
+def aioresponse_factory() -> type["aioresponses"]:
+    """Create an aiohttp mock with a narrower lifetime than the whole test, when needed."""
+    import aiohttp  # noqa: PLC0415
+    import aioresponses.core as aioresponses_core  # noqa: PLC0415
+    from aioresponses import aioresponses  # noqa: PLC0415
+
+    global _AIORESPONSES_PATCHED
+    if not _AIORESPONSES_PATCHED:
+        # aioresponses 0.7.9 predates aiohttp 3.14: its fake responses lack the required stream_writer, and
+        # their body stream has no parser for the flow control a body over 128 KiB starts. Remove this once
+        # a release includes https://github.com/pnuckowski/aioresponses/pull/292.
+        class _AioresponsesClientResponse(aiohttp.ClientResponse):
+            def __init__(self, *args: object, **kwargs: object) -> None:
+                kwargs.setdefault("stream_writer", SimpleNamespace(output_size=0))
+                super().__init__(*args, **kwargs)
+
+        original_stream_reader = aioresponses_core.stream_reader_factory
+
+        def _aioresponses_stream_reader(loop: asyncio.AbstractEventLoop | None = None) -> aiohttp.StreamReader:
+            reader = original_stream_reader(loop)
+            reader._protocol._parser = MagicMock()
+            reader._protocol._parser.feed_data.return_value = ([], False, b"")
+            return reader
+
+        aioresponses_core.ClientResponse = _AioresponsesClientResponse
+        aioresponses_core.stream_reader_factory = _aioresponses_stream_reader
+        _AIORESPONSES_PATCHED = True
+    return aioresponses
+
+
 @pytest_asyncio.fixture
-async def aioresponse() -> AsyncGenerator[aioresponses]:
-    """Async fixture for mocking HTTP responses in tests."""
-    # Based on https://github.com/matrix-nio/matrix-nio/blob/main/tests/conftest_async.py
-    with aioresponses() as m:
-        yield m
+async def aioresponse(aioresponse_factory: type["aioresponses"]) -> AsyncGenerator["aioresponses"]:
+    """Mock aiohttp responses for the whole test."""
+    with aioresponse_factory() as mock:
+        yield mock
 
 
 def _flush_queued_stderr_records() -> None:
     """Write the records `setup_logging` still holds for stderr, whose writer thread would add them later."""
+    if sys.modules.get("mindroom.logging_config") is None:
+        return
     for handler in logging.getLogger().handlers:
         # The log file's handler is left alone, so a test can stall it while reading stderr.
         if handler.name == "console":
@@ -412,9 +398,11 @@ def _isolate_structlog_configuration(
     request: pytest.FixtureRequest,
 ) -> Generator[None]:
     """Silence incidental logs and prevent global logging configuration leaks."""
+    structlog_config = structlog.get_config()
     _configure_quiet_structlog()
     # A headless run turns on library logging for the whole process, which would hide every later test's logs.
-    monkeypatch.setattr(logging_config, "_library_logging", False)
+    if (logging_config := sys.modules.get("mindroom.logging_config")) is not None:
+        logging_config._library_logging = False
     if request.node.path.name != "test_logging_config.py":
         monkeypatch.setattr(structlog, "configure", _configure_uncached_structlog)
     # `setup_logging` also sets the root level and handlers; a DEBUG root makes every later test on this worker
@@ -428,7 +416,9 @@ def _isolate_structlog_configuration(
             handler.close()
     root_logger.handlers[:] = root_handlers
     root_logger.setLevel(root_level)
-    _configure_quiet_structlog()
+    _STRUCTLOG_CONFIGURE(**structlog_config)
+    if (logging_config := sys.modules.get("mindroom.logging_config")) is not None:
+        logging_config._library_logging = False
 
 
 @pytest.fixture(autouse=True)
@@ -473,7 +463,7 @@ def _pin_matrix_homeserver(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
-def _homeserver_without_live_frames(monkeypatch: pytest.MonkeyPatch) -> None:
+def _homeserver_without_live_frames(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
     """Keep streams and sub-agent frames from asking a homeserver whether it relays live frames.
 
     A test that needs frames opts in.
@@ -482,53 +472,100 @@ def _homeserver_without_live_frames(monkeypatch: pytest.MonkeyPatch) -> None:
     async def no_live_frames(_homeserver_url: str) -> bool:
         return False
 
-    monkeypatch.setattr(streaming_module, "homeserver_relays_live_frames", no_live_frames)
-    monkeypatch.setattr(subagent_frames_module, "homeserver_relays_live_frames", no_live_frames)
+    for name in ("mindroom.streaming", "mindroom.live_frames.subagents"):
+        if (module := sys.modules.get(name)) is not None:
+            monkeypatch.setattr(module, "homeserver_relays_live_frames", no_live_frames)
     # The refused check above turns sub-agent frames off for a minute; each test starts with them on.
-    monkeypatch.setattr(subagent_frames_module, "_RELAY_OFF_UNTIL", {})
+    if (subagents := sys.modules.get("mindroom.live_frames.subagents")) is not None:
+        subagents._RELAY_OFF_UNTIL.clear()
+    yield
+    if (subagents := sys.modules.get("mindroom.live_frames.subagents")) is not None:
+        subagents._RELAY_OFF_UNTIL.clear()
 
 
 @pytest.fixture(autouse=True)
-def _shell_runs_without_worker(monkeypatch: pytest.MonkeyPatch) -> None:
+def _shell_runs_without_worker(request: pytest.FixtureRequest) -> Generator[None]:
     """Let shells in the test process run commands, and minimal mode use them, as `allow_shell_without_worker` does.
 
     A test of the refusal requests `real_shell_refusal`.
     """
-    for module in (shell_tool_module, agent_cli_shell_access_module):
-        monkeypatch.setattr(module, "shell_refuses_commands", lambda *_args, **_kwargs: False)
+    shell = sys.modules.get("mindroom.tools.shell")
+    if shell is None or "real_shell_refusal" in request.fixturenames:
+        yield
+        return
+
+    def allow_shell(*_args: object, **_kwargs: object) -> bool:
+        return False
+
+    with pytest.MonkeyPatch.context() as patcher:
+        patcher.setattr(shell, "shell_refuses_commands", allow_shell)
+        if (shell_access := sys.modules.get("mindroom.agent_cli.shell_access")) is not None:
+            patcher.setattr(shell_access, "shell_refuses_commands", allow_shell)
+        yield
+    # shell_access can bind the fake with a `from ... import` while the patch is active.
+    if (
+        shell_access := sys.modules.get("mindroom.agent_cli.shell_access")
+    ) is not None and shell_access.shell_refuses_commands is allow_shell:
+        shell_access.shell_refuses_commands = shell.shell_refuses_commands
 
 
 @pytest.fixture
-def real_shell_refusal(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Put the real `shell_refuses_commands` back where `_shell_runs_without_worker` replaced it."""
-    for module in (shell_tool_module, agent_cli_shell_access_module):
-        monkeypatch.setattr(module, "shell_refuses_commands", _real_shell_refuses_commands)
+def real_shell_refusal() -> None:
+    """Keep the real shell refusal check, including for modules first imported during the test."""
+
+
+@contextmanager
+def _isolate_loaded_module_state(
+    monkeypatch: pytest.MonkeyPatch,
+    module_name: str,
+    attribute: str,
+    initial: Callable[[], object],
+) -> Iterator[None]:
+    """Restore an existing module's state or reset a module that was first imported during the test."""
+    module = sys.modules.get(module_name)
+    if module is not None:
+        monkeypatch.setattr(module, attribute, initial())
+    yield
+    if (current := sys.modules.get(module_name)) is not None and current is not module:
+        setattr(current, attribute, initial())
 
 
 @pytest.fixture(autouse=True)
-def _reset_livekit_service_discovery(monkeypatch: pytest.MonkeyPatch) -> None:
+def _reset_livekit_service_discovery(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
     """Keep a LiveKit service URL one test discovered from answering a later test's discovery."""
-    monkeypatch.setattr("mindroom.matrix_rtc.focus._discovered_service_urls", {})
-
-
-@pytest.fixture(autouse=True, scope="session")
-def _isolate_worker_service_ports() -> Generator[None]:
-    """Give xdist workers disjoint service ports in their shared network namespace."""
-    worker = re.fullmatch(r"gw(\d+)", os.environ.get("PYTEST_XDIST_WORKER", ""))
-    worker_count = os.environ.get("PYTEST_XDIST_WORKER_COUNT")
-    with pytest.MonkeyPatch.context() as patcher:
-        if worker is not None and worker_count is not None:
-            full = worker_services_module._SERVICE_PORTS
-            # Stride so each worker also gets ports below 13000 for the narrowed-range test.
-            ports = range(full.start + int(worker[1]), full.stop, int(worker_count))
-            patcher.setattr(worker_services_module, "_SERVICE_PORTS", ports)
+    with _isolate_loaded_module_state(monkeypatch, "mindroom.matrix_rtc.focus", "_discovered_service_urls", dict):
         yield
 
 
-@pytest.fixture(autouse=True, scope="session")
+_WORKER_PORTS_ISOLATED = False
+
+
+@pytest.fixture(autouse=True)
+def _isolate_worker_service_ports() -> None:
+    """Give xdist workers disjoint service ports in their shared network namespace."""
+    global _WORKER_PORTS_ISOLATED
+    if _WORKER_PORTS_ISOLATED or (module := sys.modules.get("mindroom.api.worker_services")) is None:
+        return
+    worker = re.fullmatch(r"gw(\d+)", os.environ.get("PYTEST_XDIST_WORKER", ""))
+    worker_count = os.environ.get("PYTEST_XDIST_WORKER_COUNT")
+    if worker is not None and worker_count is not None:
+        full = module._SERVICE_PORTS
+        # Stride so each worker also gets ports below 13000 for the narrowed-range test.
+        # Tests that monkeypatch this range restore the worker's stride, not the full range.
+        module._SERVICE_PORTS = range(full.start + int(worker[1]), full.stop, int(worker_count))
+    _WORKER_PORTS_ISOLATED = True
+
+
+_O200K_LOADED = False
+
+
+@pytest.fixture(autouse=True)
 def _loaded_o200k() -> None:
     """Load the token encoder once, so no test's estimates depend on how far its background load has come."""
-    load_o200k()
+    global _O200K_LOADED
+    if not _O200K_LOADED and (module := sys.modules.get("mindroom.token_counting.families")) is not None:
+        module.load_o200k()
+        _O200K_LOADED = True
 
 
 @pytest.fixture(autouse=True)
@@ -541,10 +578,15 @@ def _withdraw_embedded_runtime_from_the_shared_api_app() -> Generator[None]:
 
 
 @pytest.fixture(autouse=True)
-def _clear_shared_tls_context() -> None:
+def _clear_shared_tls_context() -> Generator[None]:
     """Build the shared TLS context anew in each test, so a test that patches CA loading sees its patch."""
-    tls_trust_module._shared_context.cache_clear()
-    tls_trust_module._cached_httpx_context.cache_clear()
+    if (tls_trust := sys.modules.get("mindroom.tls_trust")) is not None:
+        tls_trust._shared_context.cache_clear()
+        tls_trust._cached_httpx_context.cache_clear()
+    yield
+    if (tls_trust := sys.modules.get("mindroom.tls_trust")) is not None:
+        tls_trust._shared_context.cache_clear()
+        tls_trust._cached_httpx_context.cache_clear()
 
 
 @pytest.fixture
@@ -555,15 +597,22 @@ def default_httpx_ca(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
-def _reset_active_mcp_server_manager(monkeypatch: pytest.MonkeyPatch) -> None:
+def _reset_active_mcp_server_manager(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
     """Keep an orchestrator's process-wide MCP manager from leaking into later tests."""
-    monkeypatch.setattr(mcp_toolkit_module, "_ACTIVE_MCP_SERVER_MANAGER", None)
+    with _isolate_loaded_module_state(monkeypatch, "mindroom.mcp.toolkit", "_ACTIVE_MCP_SERVER_MANAGER", lambda: None):
+        yield
 
 
 @pytest.fixture(autouse=True)
-def _reset_runtime_refresh_scheduler(monkeypatch: pytest.MonkeyPatch) -> None:
+def _reset_runtime_refresh_scheduler(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
     """Keep a test's process-wide knowledge refresh scheduler, bound to its event loop, from leaking into later tests."""
-    monkeypatch.setattr(knowledge_refresh_scheduler_module, "_runtime_scheduler", None)
+    with _isolate_loaded_module_state(
+        monkeypatch,
+        "mindroom.knowledge.refresh_scheduler",
+        "_runtime_scheduler",
+        lambda: None,
+    ):
+        yield
 
 
 @pytest.fixture(autouse=True)
@@ -586,8 +635,10 @@ def _restore_gc_thresholds() -> Generator[None]:
 def _reopen_primary_worker_manager() -> Generator[None]:
     """Reopen the process-wide primary worker manager after a test runs a real shutdown."""
     yield
-    if not workers_runtime_module._PRIMARY_WORKER_MANAGER_ACCEPTING_BUILDS:
-        workers_runtime_module.reset_primary_worker_manager()
+    if (runtime := sys.modules.get("mindroom.workers.runtime")) is not None and not (
+        runtime._PRIMARY_WORKER_MANAGER_ACCEPTING_BUILDS
+    ):
+        runtime.reset_primary_worker_manager()
 
 
 @pytest.fixture(autouse=True)
@@ -631,12 +682,15 @@ def _never_download_stock_avatars(monkeypatch: pytest.MonkeyPatch) -> None:
     async def offline(url: str) -> bytes:
         _refuse_connection(httpx.Request("GET", url))
 
-    monkeypatch.setattr(managed_avatars_module, "_download_stock_avatar", offline)
+    if (avatars := sys.modules.get("mindroom.managed_avatars")) is not None:
+        monkeypatch.setattr(avatars, "_download_stock_avatar", offline)
 
 
 @pytest.fixture
 def current_static_runner(monkeypatch: pytest.MonkeyPatch) -> None:
     """Answer the static sandbox runner's health probe as a runner of this release, for tests that fake no runner."""
+    from mindroom.workers.backends import static_runner  # noqa: PLC0415
+    from mindroom.workers.compatibility import worker_health_payload  # noqa: PLC0415
 
     def current(runner_root: str) -> httpx.Response:
         return httpx.Response(
@@ -645,16 +699,17 @@ def current_static_runner(monkeypatch: pytest.MonkeyPatch) -> None:
             request=httpx.Request("GET", f"{runner_root}/healthz"),
         )
 
-    monkeypatch.setattr(static_runner_module, "_read_runner_health", current)
+    monkeypatch.setattr(static_runner, "_read_runner_health", current)
 
 
-# Captured before any test patches them, so the offline clients below still start from the production ones.
-_PRODUCTION_EMBEDDER_CLIENT = OpenAIEmbedder._sdk_client
-_PRODUCTION_EMBEDDER_ACLIENT = OpenAIEmbedder._async_sdk_client
+# Captured on the first patch, so the offline clients still start from the production ones.
+_PRODUCTION_EMBEDDER_CLIENT: Callable[["OpenAIEmbedder"], "OpenAI"] | None = None
+_PRODUCTION_EMBEDDER_ACLIENT: Callable[["OpenAIEmbedder"], "AsyncOpenAI"] | None = None
 
 
-def _offline_sync_client(embedder: OpenAIEmbedder) -> OpenAI:
+def _offline_sync_client(embedder: "OpenAIEmbedder") -> "OpenAI":
     if embedder.client is None:
+        assert _PRODUCTION_EMBEDDER_CLIENT is not None
         # Without retries, because the SDK would back off for seconds before reporting the refusal.
         embedder.client = _PRODUCTION_EMBEDDER_CLIENT(embedder).with_options(
             http_client=httpx2.Client(transport=httpx2.MockTransport(_refuse_model_connection)),
@@ -663,8 +718,9 @@ def _offline_sync_client(embedder: OpenAIEmbedder) -> OpenAI:
     return embedder.client
 
 
-def _offline_async_client(embedder: OpenAIEmbedder) -> AsyncOpenAI:
+def _offline_async_client(embedder: "OpenAIEmbedder") -> "AsyncOpenAI":
     if embedder.async_client is None:
+        assert _PRODUCTION_EMBEDDER_ACLIENT is not None
         embedder.async_client = _PRODUCTION_EMBEDDER_ACLIENT(embedder).with_options(
             http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(_refuse_model_connection)),
             max_retries=0,
@@ -691,11 +747,26 @@ def _offline_openai_embedders(request: pytest.FixtureRequest, monkeypatch: pytes
     """
     if "real_embedder_clients" in request.fixturenames:
         return
+    if not any(
+        name in sys.modules
+        for name in (
+            "mindroom.embeddings.openai_embedder",
+            "mindroom.embeddings.factory",
+            "mindroom.embeddings.embedder_health",
+        )
+    ):
+        return
+    from mindroom.embeddings.openai_embedder import OpenAIEmbedder  # noqa: PLC0415
+
+    global _PRODUCTION_EMBEDDER_CLIENT, _PRODUCTION_EMBEDDER_ACLIENT
+    if _PRODUCTION_EMBEDDER_CLIENT is None:
+        _PRODUCTION_EMBEDDER_CLIENT = OpenAIEmbedder._sdk_client
+        _PRODUCTION_EMBEDDER_ACLIENT = OpenAIEmbedder._async_sdk_client
     monkeypatch.setattr(OpenAIEmbedder, "_sdk_client", _offline_sync_client)
     monkeypatch.setattr(OpenAIEmbedder, "_async_sdk_client", _offline_async_client)
 
 
-_OLLAMA_DEFAULT_PORT = urlsplit(OLLAMA_HOST_DEFAULT).port
+_OLLAMA_DEFAULT_PORT = 11434  # Kept in sync with OLLAMA_HOST_DEFAULT by test_conftest_imports.py.
 
 
 def _dial_leaves_the_test(host: str, port: int) -> bool:
@@ -928,27 +999,31 @@ def _worker_tmpdir_link_root() -> Generator[Path]:
 
 
 @pytest.fixture(autouse=True)
-def _isolate_worker_tmpdir_links(monkeypatch: pytest.MonkeyPatch, _worker_tmpdir_link_root: Path) -> None:
+def _isolate_worker_tmpdir_links(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
     """Keep the worker TMPDIR links that tool subprocess envs create out of the machine's shared /tmp."""
-    monkeypatch.setattr(sandbox_exec_module, "_TMPDIR_LINK_ROOT", _worker_tmpdir_link_root)
+    if (sandbox_exec := sys.modules.get("mindroom.api.sandbox_exec")) is not None:
+        monkeypatch.setattr(sandbox_exec, "_TMPDIR_LINK_ROOT", request.getfixturevalue("_worker_tmpdir_link_root"))
 
 
 @pytest.fixture(autouse=True)
 def _reset_runtime_paths() -> Generator[None]:
     """Restore process env and bound test runtime mappings after each test."""
     original_env = os.environ.copy()
-    original_bound_configs = dict(_TEST_RUNTIME_PATHS_BY_CONFIG_ID)
+    helpers = sys.modules.get("tests.runtime_fixture_helpers")
+    original_bound_configs = dict(helpers._TEST_RUNTIME_PATHS_BY_CONFIG_ID) if helpers is not None else {}
     yield
     os.environ.clear()
     os.environ.update(original_env)
-    _TEST_RUNTIME_PATHS_BY_CONFIG_ID.clear()
-    _TEST_RUNTIME_PATHS_BY_CONFIG_ID.update(original_bound_configs)
+    if (helpers := sys.modules.get("tests.runtime_fixture_helpers")) is not None:
+        helpers._TEST_RUNTIME_PATHS_BY_CONFIG_ID.clear()
+        helpers._TEST_RUNTIME_PATHS_BY_CONFIG_ID.update(original_bound_configs)
 
 
 @pytest.fixture(autouse=True)
-def _isolate_tool_job_registrations(monkeypatch: pytest.MonkeyPatch) -> None:
+def _isolate_tool_job_registrations(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
     """Separate each test's pinned instances; tests still own shutdown of live resources."""
-    monkeypatch.setattr(tool_jobs_instances, "_instances", {})
+    with _isolate_loaded_module_state(monkeypatch, "mindroom.tool_jobs.instances", "_instances", dict):
+        yield
 
 
 @pytest.fixture
@@ -962,38 +1037,47 @@ def _isolate_connectivity_probes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> Generator[None]:
     """Keep provider connectivity probes online and isolated per test unless a test opts into the real probe."""
-    connectivity_pipeline._homeserver_probes.clear()
-    if "real_connectivity_probe" not in request.fixturenames:
 
-        async def _always_online(_url: str, _verify: object, _timeout_seconds: float) -> bool:
-            return True
+    async def _always_online(_url: str, _verify: object, _timeout_seconds: float) -> bool:
+        return True
 
-        monkeypatch.setattr(connectivity_pipeline, "_http_probe_homeserver", _always_online)
+    if (connectivity := sys.modules.get("mindroom.providers.pipeline.connectivity")) is not None:
+        connectivity._homeserver_probes.clear()
+        if "real_connectivity_probe" not in request.fixturenames:
+            monkeypatch.setattr(connectivity, "_http_probe_homeserver", _always_online)
     yield
-    connectivity_pipeline._homeserver_probes.clear()
+    if (connectivity := sys.modules.get("mindroom.providers.pipeline.connectivity")) is not None:
+        connectivity._homeserver_probes.clear()
 
 
 @pytest.fixture(autouse=True)
-def _reset_model_media_capabilities(monkeypatch: pytest.MonkeyPatch) -> None:
+def _reset_model_media_capabilities(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
     """Keep process-local learned media support isolated per test."""
-    monkeypatch.setattr(media_pipeline, "_LEARNED_UNSUPPORTED", {})
-    monkeypatch.setattr(webp_pipeline, "LEARNED_WEBP_UNSUPPORTED", set())
+    with (
+        _isolate_loaded_module_state(monkeypatch, "mindroom.providers.pipeline.media", "_LEARNED_UNSUPPORTED", dict),
+        _isolate_loaded_module_state(monkeypatch, "mindroom.providers.pipeline.webp", "LEARNED_WEBP_UNSUPPORTED", set),
+    ):
+        yield
 
 
 @pytest.fixture(autouse=True)
 def _reset_oversized_nonterminal_streaming_edit_rate_limit() -> Generator[None]:
     """Keep the process-global oversized streaming-edit cadence isolated per test, even when one fails."""
-    _oversized_nonterminal_streaming_edit_next_allowed_at.clear()
+    if (module := sys.modules.get("mindroom.matrix.large_messages")) is not None:
+        module._oversized_nonterminal_streaming_edit_next_allowed_at.clear()
     yield
-    _oversized_nonterminal_streaming_edit_next_allowed_at.clear()
+    if (module := sys.modules.get("mindroom.matrix.large_messages")) is not None:
+        module._oversized_nonterminal_streaming_edit_next_allowed_at.clear()
 
 
 @pytest.fixture(autouse=True)
 def _reset_turn_claims() -> Generator[None]:
     """Give every test an empty claim registry: it is process-global, shared by every turn store of an agent."""
-    _CLAIM_REGISTRIES.clear()
+    if (module := sys.modules.get("mindroom.turn_store")) is not None:
+        module._CLAIM_REGISTRIES.clear()
     yield
-    _CLAIM_REGISTRIES.clear()
+    if (module := sys.modules.get("mindroom.turn_store")) is not None:
+        module._CLAIM_REGISTRIES.clear()
 
 
 @pytest.fixture(autouse=True)
@@ -1009,31 +1093,52 @@ def _reset_approval_manager_runtime() -> Generator[None]:
     message callback nothing is watching, which surfaces as an unrelated test
     hanging until its timeout rather than as a failure here.
     """
-    approval_manager_module._MANAGER = None
+    if (module := sys.modules.get("mindroom.approval.manager")) is not None:
+        module._MANAGER = None
     yield
-    approval_manager_module._MANAGER = None
+    if (module := sys.modules.get("mindroom.approval.manager")) is not None:
+        module._MANAGER = None
 
 
 @pytest.fixture(autouse=True)
 def _reset_voice_transcript_locks() -> Generator[None]:
     """Keep the per-voice-message transcript locks, and their loop bindings, per test."""
-    visible_voice_echo._posting.clear()
+    if (module := sys.modules.get("mindroom.voice.visible_voice_echo")) is not None:
+        module._posting.clear()
     yield
-    visible_voice_echo._posting.clear()
+    if (module := sys.modules.get("mindroom.voice.visible_voice_echo")) is not None:
+        module._posting.clear()
+
+
+def _load_authorization_for_lazy_callers() -> None:
+    """Load the targets of already-loaded callers before any of them can bind a patched check."""
+    if "mindroom.tool_system.runtime_context" in sys.modules:
+        import mindroom.authorization  # noqa: PLC0415
+    if "mindroom.approval.plugin_decisions" in sys.modules:
+        import mindroom.approval.inbound  # noqa: PLC0415
+    if "mindroom.tool_system.plugin_room_access" in sys.modules:
+        import mindroom.custom_tools.attachment_helpers  # noqa: PLC0415
+    if "mindroom.tools.todo" in sys.modules:
+        import mindroom.custom_tools.todo  # noqa: F401, PLC0415
 
 
 @pytest.fixture(autouse=True)
-def bypass_authorization(request: pytest.FixtureRequest) -> Generator[None]:
-    """Bypass authorization checks in tests by default.
+def bypass_authorization(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
+    """Let ordinary tests use arbitrary requesters; tests of authorization opt into the real checks."""
+    if "test_authorization" in request.node.parent.name or "enforce_turn_authorization" in request.fixturenames:
+        yield
+        return
 
-    This allows test users like @user:example.com to interact with agents
-    without needing to be in the authorized_users list.
+    _load_authorization_for_lazy_callers()
+    authorization = sys.modules.get("mindroom.authorization")
+    if authorization is None:
+        yield
+        return
 
-    Tests in test_authorization.py are excluded since they test authorization itself.
-    """
+    from mindroom.authorization import _ReplyAuthorizationDecision  # noqa: PLC0415
 
-    # These defaults never need call tracking. Plain stubs avoid creating six
-    # MagicMocks (and their reference cycles) for every test in the suite.
+    original_sender = authorization.is_sender_allowed_for_responder
+
     def allow_reply(*_args: object, **_kwargs: object) -> _ReplyAuthorizationDecision:
         return _ReplyAuthorizationDecision.ALLOWED
 
@@ -1043,48 +1148,41 @@ def bypass_authorization(request: pytest.FixtureRequest) -> Generator[None]:
     async def allow_target_room(*_args: object, **_kwargs: object) -> bool:
         return True
 
-    # Don't bypass authorization for tests that are specifically testing it
-    if "test_authorization" in request.node.parent.name:
+    imported = set(sys.modules)
+    # Track the reply patch via pytest so tests can override it with the same monkeypatch fixture without
+    # undoing their override to the stub after this fixture ends.
+    monkeypatch.setattr(authorization, "_responder_reply_authorization", allow_reply)
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(authorization, "is_sender_allowed_for_responder", allow_sender))
+        if (policy := sys.modules.get("mindroom.turn_policy")) is not None:
+            stack.enter_context(patch.object(policy.TurnPolicy, "can_reply_to_sender_in_room", allow_sender))
+        if (attachments := sys.modules.get("mindroom.custom_tools.attachment_helpers")) is not None:
+            stack.enter_context(patch.object(attachments, "_requester_joined_status", allow_target_room))
+        for name in (
+            "mindroom.approval.inbound",
+            "mindroom.custom_tools.attachment_helpers",
+            "mindroom.delegation.lifecycle",
+            "mindroom.custom_tools.todo",
+        ):
+            if (consumer := sys.modules.get(name)) is not None:
+                stack.enter_context(patch.object(consumer, "is_sender_allowed_for_responder", allow_sender))
         yield
-    else:
-        with ExitStack() as stack:
-            if "enforce_turn_authorization" not in request.fixturenames:
-                stack.enter_context(
-                    patch(
-                        "mindroom.authorization._responder_reply_authorization",
-                        new=allow_reply,
-                    ),
-                )
-                stack.enter_context(patch("mindroom.authorization.is_sender_allowed_for_responder", new=allow_sender))
-                stack.enter_context(
-                    patch(
-                        "mindroom.turn_policy.TurnPolicy.can_reply_to_sender_in_room",
-                        new=allow_sender,
-                    ),
-                )
-                stack.enter_context(
-                    patch("mindroom.approval.inbound.is_sender_allowed_for_responder", new=allow_sender),
-                )
-                stack.enter_context(
-                    patch(
-                        "mindroom.custom_tools.attachment_helpers.is_sender_allowed_for_responder",
-                        new=allow_sender,
-                    ),
-                )
-                stack.enter_context(
-                    patch(
-                        "mindroom.custom_tools.attachment_helpers._requester_joined_status",
-                        new=allow_target_room,
-                    ),
-                )
-                stack.enter_context(
-                    patch("mindroom.delegation.lifecycle.is_sender_allowed_for_responder", new=allow_sender),
-                )
-                # The module is imported at collection, so it binds the real check before this bypass starts.
-                stack.enter_context(
-                    patch.object(todo_tool_module, "is_sender_allowed_for_responder", new=allow_sender),
-                )
-            yield
+    _restore_late_sender_bindings(imported, allow_sender, original_sender)
+
+
+def _restore_late_sender_bindings(
+    imported: set[str],
+    fake: Callable[..., bool],
+    original: Callable[..., bool],
+) -> None:
+    """Repair direct imports of the stub, including in consumers the bypass does not otherwise patch."""
+    for name in set(sys.modules) - imported:
+        if (
+            name.startswith("mindroom.")
+            and (consumer := sys.modules.get(name)) is not None
+            and vars(consumer).get("is_sender_allowed_for_responder") is fake
+        ):
+            consumer.is_sender_allowed_for_responder = original
 
 
 @pytest.fixture
@@ -1098,6 +1196,8 @@ def commands_aimed_at_bot_under_test(monkeypatch: pytest.MonkeyPatch) -> None:
 
     Whom a command is aimed at is `TurnPolicy.aims_command_at_me`'s own test; these tests are about what running one does.
     """
+    from mindroom.turn_policy import TurnPolicy  # noqa: PLC0415
+
     monkeypatch.setattr(TurnPolicy, "aims_command_at_me", AsyncMock(return_value=True))
 
 
@@ -1113,12 +1213,18 @@ def squad_probe() -> Iterator[type["ProbeToolkit"]]:
 @pytest.fixture
 def store(tmp_path: Path) -> "ConversationStore":
     """Open the conversation database ``code`` under ``tmp_path`` as production opens one, with every table."""
+    from mindroom.history.types import HistoryScope  # noqa: PLC0415
+    from mindroom.session_storage.agent_storage import create_state_storage  # noqa: PLC0415
+
     return create_state_storage("code", tmp_path, HistoryScope(kind="agent", scope_id="code"))
 
 
 @pytest.fixture
 def team_store(tmp_path: Path) -> "ConversationStore":
     """Open team ``crew``'s conversation database, named ``code`` as ``store``'s is, so tests query the same tables."""
+    from mindroom.history.types import HistoryScope  # noqa: PLC0415
+    from mindroom.session_storage.agent_storage import create_state_storage  # noqa: PLC0415
+
     return create_state_storage("code", tmp_path / "team", HistoryScope(kind="team", scope_id="crew"))
 
 

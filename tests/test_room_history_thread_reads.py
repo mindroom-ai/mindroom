@@ -12,7 +12,6 @@ from urllib.parse import parse_qs, unquote, urlsplit
 import nio
 import pytest
 from aiohttp import ClientConnectionError
-from aioresponses import aioresponses
 
 from mindroom.constants import CALL_CONTENT_KEY, CONVERSATION_CONTENT_KEY, ROOM_THREAD_MODE_EVENT_TYPE, ROUTE_EVENT_TYPE
 from mindroom.matrix import room_thread_reads as reads
@@ -21,6 +20,8 @@ from mindroom.matrix.room_thread_reads import enumerate_room_thread_root_ids
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+
+    from aioresponses import aioresponses
 
 
 pytestmark = pytest.mark.asyncio
@@ -209,7 +210,10 @@ async def test_standalone_classification_uses_relations_redactions_and_trusted_n
 
 
 @pytest.mark.parametrize("buffered", [False, True])
-async def test_encrypted_standalone_reads_use_nio_transport_without_nio_replacing_wire_events(buffered: bool) -> None:
+async def test_encrypted_standalone_reads_use_nio_transport_without_nio_replacing_wire_events(
+    buffered: bool,
+    aioresponse_factory: type[aioresponses],
+) -> None:
     """Classify local plaintext and encrypted edits, while returning only the original wire envelope."""
     edit = _encrypted("edit", 6)
     unsigned = {"m.relations": {"m.replace": {"latest_event": edit}}}
@@ -234,7 +238,7 @@ async def test_encrypted_standalone_reads_use_nio_transport_without_nio_replacin
         client.access_token = "test-token"  # noqa: S105
         client.user_id = _AGENT
         with (
-            aioresponses() as http,
+            aioresponse_factory() as http,
             patch.object(client, "olm", new=Mock()),
             patch.object(client, "decrypt_event", side_effect=decrypt),
             patch.object(client, "_handle_messages_response", side_effect=AssertionError("decrypted at transport")),
