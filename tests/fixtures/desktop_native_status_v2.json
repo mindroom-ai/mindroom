@@ -1,0 +1,539 @@
+{
+  "protocol_version": 2,
+  "scenarios": {
+    "multiple_accounts": {
+      "accounts": {
+        "141e4fbe88864bddacb81fb45e64bb32c7efdb7626d582c4a64c165d164ac5cd": {
+          "account_key": "141e4fbe88864bddacb81fb45e64bb32c7efdb7626d582c4a64c165d164ac5cd",
+          "apps": [],
+          "authority": {
+            "control_available": false,
+            "control_scope": "saved_apps",
+            "controllers": {
+              "[\"@controller:example.org\", \"DEVICE\", \"key\"]": {
+                "control_available": false,
+                "control_scope": "saved_apps",
+                "lease_expires_at_ms": null,
+                "lease_remaining_seconds": 0.0
+              }
+            },
+            "lease_expires_at_ms": null,
+            "lease_remaining_seconds": 0.0
+          },
+          "bridge": {
+            "active_action": null,
+            "last_error": null,
+            "state": "observe_only"
+          },
+          "browser": {
+            "allow_loopback": false,
+            "allow_private_networks": false,
+            "cdp_url": null,
+            "configured": false,
+            "executable_path": null,
+            "extension": "disabled",
+            "last_error": null,
+            "mode": "extension",
+            "profile_dir": null,
+            "reconnect_token_configured": false,
+            "runtime": "available",
+            "stable_targeting": true
+          },
+          "config": {
+            "allowed_agent_names": [
+              "assistant"
+            ],
+            "allowed_app_ids": [],
+            "allowed_requester_ids": [
+              "@person:example.org"
+            ],
+            "controller_device_id": "DEVICE",
+            "controller_user_id": "@controller:example.org",
+            "controllers": [
+              {
+                "allowed_agent_names": [
+                  "assistant"
+                ],
+                "allowed_requester_ids": [
+                  "@person:example.org"
+                ],
+                "controller_key": "[\"@controller:example.org\", \"DEVICE\", \"key\"]",
+                "device_id": "DEVICE",
+                "ed25519": "key",
+                "pairing_id": "fixture-pairing",
+                "user_id": "@controller:example.org"
+              }
+            ],
+            "enabled": true,
+            "file_roots": [],
+            "revision": 1,
+            "shell_enabled": true,
+            "state": "ready"
+          },
+          "pairing": {
+            "controller_fingerprint": "key",
+            "device_id": "LOCAL",
+            "homeserver": "https://example.org",
+            "session_state": "ready",
+            "state": "unpaired",
+            "user_id": "@desktop:example.org"
+          },
+          "shell": {
+            "active_request_id": null,
+            "auto_approve_remaining_seconds": 0,
+            "auto_approve_until_revoked": false,
+            "controllers": {
+              "[\"@controller:example.org\", \"DEVICE\", \"key\"]": {
+                "auto_approve_remaining_seconds": 0,
+                "auto_approve_until_revoked": false
+              }
+            },
+            "enabled": true,
+            "handles": [],
+            "pending": null,
+            "ready": true
+          }
+        },
+        "258e5f3b24afbf373e37458afdf44296d643f885db05a4713ed14f7f2b549907": {
+          "account_key": "258e5f3b24afbf373e37458afdf44296d643f885db05a4713ed14f7f2b549907",
+          "apps": [
+            {
+              "id": "com.example.Editor",
+              "installed": null,
+              "name": "com.example.Editor",
+              "running": null
+            }
+          ],
+          "authority": {
+            "control_available": false,
+            "control_scope": "saved_apps",
+            "controllers": {
+              "[\"@controller:example.org\", \"DEVICE\", \"key\"]": {
+                "control_available": false,
+                "control_scope": "saved_apps",
+                "lease_expires_at_ms": null,
+                "lease_remaining_seconds": 0
+              }
+            },
+            "lease_expires_at_ms": null,
+            "lease_remaining_seconds": 0
+          },
+          "bridge": {
+            "active_action": null,
+            "last_error": null,
+            "state": "stopped"
+          },
+          "browser": {
+            "allow_loopback": false,
+            "allow_private_networks": false,
+            "cdp_url": null,
+            "configured": false,
+            "executable_path": null,
+            "extension": "disabled",
+            "last_error": null,
+            "mode": "extension",
+            "profile_dir": null,
+            "reconnect_token_configured": false,
+            "runtime": "available",
+            "stable_targeting": true
+          },
+          "config": {
+            "allowed_agent_names": [
+              "assistant"
+            ],
+            "allowed_app_ids": [
+              "com.example.Editor"
+            ],
+            "allowed_requester_ids": [
+              "@person:example.org"
+            ],
+            "controller_device_id": "DEVICE",
+            "controller_user_id": "@controller:example.org",
+            "controllers": [
+              {
+                "allowed_agent_names": [
+                  "assistant"
+                ],
+                "allowed_requester_ids": [
+                  "@person:example.org"
+                ],
+                "controller_key": "[\"@controller:example.org\", \"DEVICE\", \"key\"]",
+                "device_id": "DEVICE",
+                "ed25519": "key",
+                "pairing_id": null,
+                "user_id": "@controller:example.org"
+              }
+            ],
+            "enabled": false,
+            "file_roots": [],
+            "revision": 1,
+            "shell_enabled": false,
+            "state": "ready"
+          },
+          "pairing": {
+            "controller_fingerprint": "key",
+            "device_id": null,
+            "homeserver": null,
+            "session_state": "missing",
+            "state": "unpaired",
+            "user_id": null
+          },
+          "shell": {
+            "active_request_id": null,
+            "auto_approve_remaining_seconds": 0,
+            "auto_approve_until_revoked": false,
+            "controllers": {
+              "[\"@controller:example.org\", \"DEVICE\", \"key\"]": {
+                "auto_approve_remaining_seconds": 0,
+                "auto_approve_until_revoked": false
+              }
+            },
+            "enabled": false,
+            "handles": [],
+            "pending": null,
+            "ready": false
+          }
+        }
+      },
+      "device": {
+        "extension_installation": {
+          "browsers": [],
+          "bundled_version": "1.2.3",
+          "extension_dir": "/fixture-home/Library/Application Support/MindRoom/browser-extension",
+          "extension_error": {
+            "code": "extension_missing",
+            "message": "The unpacked extension is not installed."
+          },
+          "extension_id": "jihdpbhkelcipolllkdcioljjlipmjfo",
+          "id_matches": false,
+          "installed_extension_id": null,
+          "installed_version": null,
+          "update_available": false
+        },
+        "extension_peer": {
+          "attached_tab_count": 0,
+          "browser_name": null,
+          "bundled_extension_version": "1.2.3",
+          "connected_browsers": [],
+          "extension_version": null,
+          "outdated": false,
+          "paused": false,
+          "state": "waiting"
+        },
+        "helper": {
+          "state": "running",
+          "version": "1.2.3"
+        },
+        "permissions": {
+          "accessibility": {
+            "can_request": true,
+            "recovery": null,
+            "state": "granted"
+          },
+          "gui_permissions_ready": false,
+          "screen_recording": {
+            "can_request": true,
+            "recovery": "Grant Screen Recording in System Settings > Privacy & Security.",
+            "state": "missing"
+          }
+        }
+      }
+    },
+    "pending_shell_approval": {
+      "accounts": {
+        "141e4fbe88864bddacb81fb45e64bb32c7efdb7626d582c4a64c165d164ac5cd": {
+          "account_key": "141e4fbe88864bddacb81fb45e64bb32c7efdb7626d582c4a64c165d164ac5cd",
+          "apps": [],
+          "authority": {
+            "control_available": false,
+            "control_scope": "saved_apps",
+            "controllers": {
+              "[\"@controller:example.org\", \"DEVICE\", \"key\"]": {
+                "control_available": false,
+                "control_scope": "saved_apps",
+                "lease_expires_at_ms": null,
+                "lease_remaining_seconds": 0.0
+              }
+            },
+            "lease_expires_at_ms": null,
+            "lease_remaining_seconds": 0.0
+          },
+          "bridge": {
+            "active_action": null,
+            "last_error": null,
+            "state": "observe_only"
+          },
+          "browser": {
+            "allow_loopback": false,
+            "allow_private_networks": false,
+            "cdp_url": null,
+            "configured": false,
+            "executable_path": null,
+            "extension": "disabled",
+            "last_error": null,
+            "mode": "extension",
+            "profile_dir": null,
+            "reconnect_token_configured": false,
+            "runtime": "available",
+            "stable_targeting": true
+          },
+          "config": {
+            "allowed_agent_names": [
+              "assistant"
+            ],
+            "allowed_app_ids": [],
+            "allowed_requester_ids": [
+              "@person:example.org"
+            ],
+            "controller_device_id": "DEVICE",
+            "controller_user_id": "@controller:example.org",
+            "controllers": [
+              {
+                "allowed_agent_names": [
+                  "assistant"
+                ],
+                "allowed_requester_ids": [
+                  "@person:example.org"
+                ],
+                "controller_key": "[\"@controller:example.org\", \"DEVICE\", \"key\"]",
+                "device_id": "DEVICE",
+                "ed25519": "key",
+                "pairing_id": "fixture-pairing",
+                "user_id": "@controller:example.org"
+              }
+            ],
+            "enabled": true,
+            "file_roots": [],
+            "revision": 1,
+            "shell_enabled": true,
+            "state": "ready"
+          },
+          "pairing": {
+            "controller_fingerprint": "key",
+            "device_id": "LOCAL",
+            "homeserver": "https://example.org",
+            "session_state": "ready",
+            "state": "unpaired",
+            "user_id": "@desktop:example.org"
+          },
+          "shell": {
+            "active_request_id": null,
+            "auto_approve_remaining_seconds": 0,
+            "auto_approve_until_revoked": false,
+            "controllers": {
+              "[\"@controller:example.org\", \"DEVICE\", \"key\"]": {
+                "auto_approve_remaining_seconds": 0,
+                "auto_approve_until_revoked": false
+              }
+            },
+            "enabled": true,
+            "handles": [],
+            "pending": {
+              "account_key": "141e4fbe88864bddacb81fb45e64bb32c7efdb7626d582c4a64c165d164ac5cd",
+              "agent_name": "assistant",
+              "approval_id": "approval:00000000000040008000000000000001",
+              "command": "pwd",
+              "controller_key": "[\"@controller:example.org\", \"DEVICE\", \"key\"]",
+              "cwd": "/fixture-home/work",
+              "expires_at_ms": 1060000,
+              "homeserver": "https://example.org",
+              "request_id": "fixture-request",
+              "requester_id": "@person:example.org",
+              "user_id": "@desktop:example.org"
+            },
+            "ready": true
+          }
+        },
+        "258e5f3b24afbf373e37458afdf44296d643f885db05a4713ed14f7f2b549907": {
+          "account_key": "258e5f3b24afbf373e37458afdf44296d643f885db05a4713ed14f7f2b549907",
+          "apps": [
+            {
+              "id": "com.example.Editor",
+              "installed": null,
+              "name": "com.example.Editor",
+              "running": null
+            }
+          ],
+          "authority": {
+            "control_available": false,
+            "control_scope": "saved_apps",
+            "controllers": {
+              "[\"@controller:example.org\", \"DEVICE\", \"key\"]": {
+                "control_available": false,
+                "control_scope": "saved_apps",
+                "lease_expires_at_ms": null,
+                "lease_remaining_seconds": 0
+              }
+            },
+            "lease_expires_at_ms": null,
+            "lease_remaining_seconds": 0
+          },
+          "bridge": {
+            "active_action": null,
+            "last_error": null,
+            "state": "stopped"
+          },
+          "browser": {
+            "allow_loopback": false,
+            "allow_private_networks": false,
+            "cdp_url": null,
+            "configured": false,
+            "executable_path": null,
+            "extension": "disabled",
+            "last_error": null,
+            "mode": "extension",
+            "profile_dir": null,
+            "reconnect_token_configured": false,
+            "runtime": "available",
+            "stable_targeting": true
+          },
+          "config": {
+            "allowed_agent_names": [
+              "assistant"
+            ],
+            "allowed_app_ids": [
+              "com.example.Editor"
+            ],
+            "allowed_requester_ids": [
+              "@person:example.org"
+            ],
+            "controller_device_id": "DEVICE",
+            "controller_user_id": "@controller:example.org",
+            "controllers": [
+              {
+                "allowed_agent_names": [
+                  "assistant"
+                ],
+                "allowed_requester_ids": [
+                  "@person:example.org"
+                ],
+                "controller_key": "[\"@controller:example.org\", \"DEVICE\", \"key\"]",
+                "device_id": "DEVICE",
+                "ed25519": "key",
+                "pairing_id": null,
+                "user_id": "@controller:example.org"
+              }
+            ],
+            "enabled": false,
+            "file_roots": [],
+            "revision": 1,
+            "shell_enabled": false,
+            "state": "ready"
+          },
+          "pairing": {
+            "controller_fingerprint": "key",
+            "device_id": null,
+            "homeserver": null,
+            "session_state": "missing",
+            "state": "unpaired",
+            "user_id": null
+          },
+          "shell": {
+            "active_request_id": null,
+            "auto_approve_remaining_seconds": 0,
+            "auto_approve_until_revoked": false,
+            "controllers": {
+              "[\"@controller:example.org\", \"DEVICE\", \"key\"]": {
+                "auto_approve_remaining_seconds": 0,
+                "auto_approve_until_revoked": false
+              }
+            },
+            "enabled": false,
+            "handles": [],
+            "pending": null,
+            "ready": false
+          }
+        }
+      },
+      "device": {
+        "extension_installation": {
+          "browsers": [],
+          "bundled_version": "1.2.3",
+          "extension_dir": "/fixture-home/Library/Application Support/MindRoom/browser-extension",
+          "extension_error": {
+            "code": "extension_missing",
+            "message": "The unpacked extension is not installed."
+          },
+          "extension_id": "jihdpbhkelcipolllkdcioljjlipmjfo",
+          "id_matches": false,
+          "installed_extension_id": null,
+          "installed_version": null,
+          "update_available": false
+        },
+        "extension_peer": {
+          "attached_tab_count": 0,
+          "browser_name": null,
+          "bundled_extension_version": "1.2.3",
+          "connected_browsers": [],
+          "extension_version": null,
+          "outdated": false,
+          "paused": false,
+          "state": "waiting"
+        },
+        "helper": {
+          "state": "running",
+          "version": "1.2.3"
+        },
+        "permissions": {
+          "accessibility": {
+            "can_request": true,
+            "recovery": null,
+            "state": "granted"
+          },
+          "gui_permissions_ready": false,
+          "screen_recording": {
+            "can_request": true,
+            "recovery": "Grant Screen Recording in System Settings > Privacy & Security.",
+            "state": "missing"
+          }
+        }
+      }
+    },
+    "zero_accounts": {
+      "accounts": {},
+      "device": {
+        "extension_installation": {
+          "browsers": [],
+          "bundled_version": "1.2.3",
+          "extension_dir": "/fixture-home/Library/Application Support/MindRoom/browser-extension",
+          "extension_error": {
+            "code": "extension_missing",
+            "message": "The unpacked extension is not installed."
+          },
+          "extension_id": "jihdpbhkelcipolllkdcioljjlipmjfo",
+          "id_matches": false,
+          "installed_extension_id": null,
+          "installed_version": null,
+          "update_available": false
+        },
+        "extension_peer": {
+          "attached_tab_count": 0,
+          "browser_name": null,
+          "bundled_extension_version": "1.2.3",
+          "connected_browsers": [],
+          "extension_version": null,
+          "outdated": false,
+          "paused": false,
+          "state": "waiting"
+        },
+        "helper": {
+          "state": "running",
+          "version": "1.2.3"
+        },
+        "permissions": {
+          "accessibility": {
+            "can_request": true,
+            "recovery": null,
+            "state": "granted"
+          },
+          "gui_permissions_ready": false,
+          "screen_recording": {
+            "can_request": true,
+            "recovery": "Grant Screen Recording in System Settings > Privacy & Security.",
+            "state": "missing"
+          }
+        }
+      }
+    }
+  }
+}

@@ -54,9 +54,12 @@ MIN_JPEG_QUALITY = 20
 MAX_JPEG_QUALITY = 95
 type NativeBrowserMode = Literal["extension", "profile", "cdp"]
 _NATIVE_BROWSER_MODES = frozenset({"extension", "profile", "cdp"})
-_BROWSER_REQUIRED_KEYS = frozenset({"enabled", "executable_path", "user_data_dir", "timeout_seconds"})
-_BROWSER_OPTIONAL_KEYS = frozenset({"mode", "cdp_url", "profile_dir", "allow_private_networks", "allow_loopback"})
-_BROWSER_ALLOWED_KEYS = _BROWSER_REQUIRED_KEYS | _BROWSER_OPTIONAL_KEYS
+_BROWSER_EDIT_KEYS = frozenset(
+    {"enabled", "executable_path", "mode", "cdp_url", "profile_dir", "allow_private_networks", "allow_loopback"},
+)
+_BROWSER_REQUIRED_KEYS = frozenset({"enabled", "executable_path", "timeout_seconds"})
+# LEGACY_COMPAT: Accept the old, unused user_data_dir on disk and on wire edits, but never use or re-save it.
+_LEGACY_BROWSER_KEYS = frozenset({"user_data_dir"})
 _CDP_SCHEMES = frozenset({"http", "https", "ws", "wss"})
 _LOCAL_CDP_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 # Folder reads confine through POSIX descriptors; shell commands need process groups and the login account.
@@ -121,7 +124,6 @@ class NativeBrowserConfig:
 
     enabled: bool = False
     executable_path: Path | None = None
-    user_data_dir: Path | None = None
     timeout_seconds: int = 90
     mode: NativeBrowserMode = "extension"
     cdp_url: str | None = None
@@ -198,13 +200,14 @@ class NativeDesktopConfig:
         allowed_agent_names: tuple[str, ...] | None = None,
     ) -> None:
         """Accept either multi-controller entries or single-controller fields."""
-        resolved_controllers = _resolve_controllers(
-            controllers=controllers,
-            controller=controller,
-            allowed_requester_ids=allowed_requester_ids,
-            allowed_agent_names=allowed_agent_names,
-            enabled=enabled,
-        )
+        if controller is not None:
+            if controllers is not None:
+                raise NativeConfigError("invalid_request", "Provide either controllers or a single controller.")
+            controllers = (NativeControllerEntry(controller, allowed_requester_ids or (), allowed_agent_names or ()),)
+        elif allowed_requester_ids is not None or allowed_agent_names is not None:
+            raise NativeConfigError("invalid_request", "Native desktop controller must be set with allowlists.")
+        controllers = () if controllers is None else tuple(controllers)
+        _validate_controllers(controllers, enabled=enabled)
         object.__setattr__(self, "revision", revision)
         object.__setattr__(self, "enabled", enabled)
         object.__setattr__(self, "allowed_app_ids", _allowed_app_ids(allowed_app_ids))
@@ -212,7 +215,7 @@ class NativeDesktopConfig:
         object.__setattr__(self, "browser", browser)
         object.__setattr__(self, "files", NativeFilesConfig() if files is None else files)
         object.__setattr__(self, "shell", NativeShellConfig() if shell is None else shell)
-        object.__setattr__(self, "controllers", resolved_controllers)
+        object.__setattr__(self, "controllers", controllers)
 
     @property
     def controller(self) -> PinnedMatrixDevice:
@@ -220,6 +223,16 @@ class NativeDesktopConfig:
         if not self.controllers:
             raise NativeConfigError("configuration_missing", "Native desktop configuration has no paired controllers.")
         return self.controllers[0].controller
+
+    @property
+    def controller_user_id(self) -> str | None:
+        """Primary controller user ID, if paired."""
+        return self.controller.user_id if self.controllers else None
+
+    @property
+    def controller_device_id(self) -> str | None:
+        """Primary controller device ID, if paired."""
+        return self.controller.device_id if self.controllers else None
 
     @property
     def allowed_requester_ids(self) -> tuple[str, ...]:
@@ -275,7 +288,11 @@ class NativeDesktopConfig:
             ),
         )
         browser = _browser_from_payload(payload.get("browser"), validate_browser_paths=validate_browser_paths)
-        files, shell = _local_access_from_payload(payload)
+        files, shell = (
+            _local_access_from_fields(payload["files"], payload["shell"])
+            if "files" in payload
+            else (NativeFilesConfig(), NativeShellConfig())
+        )
         return cls(
             revision=revision,
             enabled=enabled,
@@ -291,19 +308,21 @@ class NativeDesktopConfig:
         """Validate an app-only edit without revalidating unrelated browser paths."""
         return replace(self, allowed_app_ids=_list_as_tuple(raw, "allowed application"))
 
-    def with_local_access(self, files_raw: object, shell_raw: object) -> NativeDesktopConfig:
-        """Validate a folder and shell edit without revalidating unrelated settings."""
-        payload = self.to_payload()
-        payload["files"] = files_raw
-        payload["shell"] = shell_raw
-        updated = self.from_payload(payload, validate_browser_paths=False)
-        return updated.with_canonical_new_roots(self.files.roots)
+    def with_browser_config(self, raw: object) -> NativeDesktopConfig:
+        """Edit the browser section, validating only new or changed filesystem paths."""
+        fields = _mapping(raw, "browser")
+        if "enabled" not in fields or not fields.keys() <= _BROWSER_EDIT_KEYS | _LEGACY_BROWSER_KEYS:
+            raise NativeConfigError("invalid_request", "Native desktop browser has unsupported fields.")
+        browser = _browser_from_fields(fields, self.browser)
+        _validate_new_browser_paths(browser, self.browser)
+        return replace(self, browser=browser)
 
-    def with_canonical_new_roots(self, saved_roots: tuple[Path, ...]) -> NativeDesktopConfig:
-        """Canonicalize newly selected roots; saved roots may have disappeared since they were chosen."""
+    def with_local_access(self, files_raw: object, shell_raw: object) -> NativeDesktopConfig:
+        """Edit folders and shell access; previously selected folders may have disappeared."""
+        files, shell = _local_access_from_fields(files_raw, shell_raw)
         roots: list[Path] = []
-        for root in self.files.roots:
-            if root in saved_roots:
+        for root in files.roots:
+            if root in self.files.roots:
                 roots.append(root)
                 continue
             try:
@@ -315,7 +334,7 @@ class NativeDesktopConfig:
             roots.append(canonical)
         if len(set(roots)) != len(roots):
             raise NativeConfigError("invalid_request", "Native desktop roots must be unique canonical paths.")
-        return replace(self, files=NativeFilesConfig(tuple(roots)))
+        return replace(self, files=NativeFilesConfig(tuple(roots)), shell=shell)
 
     def with_upserted_controller(self, entry: NativeControllerEntry) -> NativeDesktopConfig:
         """Update an existing matching controller or append a new one; reject key changes for the same device."""
@@ -339,11 +358,9 @@ class NativeDesktopConfig:
             updated.append(entry)
         return replace(self, controllers=tuple(updated))
 
-    def with_removed_controller(self, controller_key: str) -> NativeDesktopConfig:
-        """Remove one controller matching ``controller_journal_key``; clear local access after the last controller."""
-        if not isinstance(controller_key, str) or not controller_key.strip():
-            raise NativeConfigError("invalid_request", "Native desktop controller key must be non-empty text.")
-        remaining = tuple(entry for entry in self.controllers if _controller_key(entry.controller) != controller_key)
+    def with_removed_controller(self, controller: PinnedMatrixDevice) -> NativeDesktopConfig:
+        """Remove a pinned controller; clear local access after the last controller."""
+        remaining = tuple(entry for entry in self.controllers if entry.controller != controller)
         if len(remaining) == len(self.controllers):
             raise NativeConfigError("invalid_request", "Native desktop controller was not found.")
         if remaining:
@@ -405,15 +422,12 @@ def new_pairing_id() -> str:
 def merge_single_controller_update(
     existing: NativeDesktopConfig | None,
     entry: NativeControllerEntry,
-    *,
-    promote_to_primary: bool = False,
 ) -> tuple[tuple[NativeControllerEntry, ...], bool]:
     """Apply a legacy single-controller update and return ``(controllers, preserve_local_access)``.
 
     With ``<= 1`` saved controllers, replace directly and carry over local access only for the same
-    ``user_id``. With ``> 1`` saved controllers, replace a matching ``user_id`` (optionally promoted
-    to primary) while preserving unrelated controllers and local access, or refuse a brand-new
-    ``user_id``.
+    ``user_id``. With ``> 1`` saved controllers, replace a matching ``user_id`` while preserving
+    unrelated controllers and local access, or refuse a brand-new ``user_id``.
     """
     if existing is None or len(existing.controllers) <= 1:
         same_user = bool(
@@ -424,9 +438,6 @@ def merge_single_controller_update(
         return (entry,), same_user
     if not any(saved.controller.user_id == entry.controller.user_id for saved in existing.controllers):
         raise NativeConfigError("invalid_request", _MULTI_CONTROLLER_LEGACY_ERROR)
-    if promote_to_primary:
-        others = tuple(saved for saved in existing.controllers if saved.controller.user_id != entry.controller.user_id)
-        return (entry, *others), True
     updated: list[NativeControllerEntry] = []
     inserted = False
     for saved in existing.controllers:
@@ -543,11 +554,6 @@ def save_native_config(
         return saved
 
 
-def _controller_key(controller: PinnedMatrixDevice) -> str:
-    """Return the canonical key matching ``command_journal.controller_journal_key``."""
-    return json.dumps([controller.user_id, controller.device_id, controller.ed25519])
-
-
 def _controller_payload(controller: PinnedMatrixDevice) -> dict[str, str]:
     return {
         "user_id": controller.user_id,
@@ -588,51 +594,11 @@ def _controllers_from_payload(raw: object) -> tuple[NativeControllerEntry, ...]:
     return tuple(NativeControllerEntry.from_payload(item) for item in raw)
 
 
-def _resolve_controllers(
-    *,
-    controllers: tuple[NativeControllerEntry, ...] | None,
-    controller: PinnedMatrixDevice | None,
-    allowed_requester_ids: tuple[str, ...] | None,
-    allowed_agent_names: tuple[str, ...] | None,
-    enabled: bool,
-) -> tuple[NativeControllerEntry, ...]:
-    resolved = () if controllers is None else tuple(controllers)
-    if controller is not None or allowed_requester_ids is not None or allowed_agent_names is not None:
-        if not resolved:
-            if controller is None:
-                raise NativeConfigError(
-                    "invalid_request",
-                    "Native desktop controller must be set when controller allowlists are provided.",
-                )
-            resolved = (
-                NativeControllerEntry(
-                    controller=controller,
-                    allowed_requester_ids=() if allowed_requester_ids is None else allowed_requester_ids,
-                    allowed_agent_names=() if allowed_agent_names is None else allowed_agent_names,
-                ),
-            )
-        else:
-            primary = resolved[0]
-            resolved = (
-                NativeControllerEntry(
-                    controller=primary.controller if controller is None else controller,
-                    allowed_requester_ids=(
-                        primary.allowed_requester_ids if allowed_requester_ids is None else allowed_requester_ids
-                    ),
-                    allowed_agent_names=(
-                        primary.allowed_agent_names if allowed_agent_names is None else allowed_agent_names
-                    ),
-                ),
-                *resolved[1:],
-            )
-    return _validate_controllers(resolved, enabled=enabled)
-
-
 def _validate_controllers(
     controllers: tuple[NativeControllerEntry, ...],
     *,
     enabled: bool,
-) -> tuple[NativeControllerEntry, ...]:
+) -> None:
     if len(controllers) > _MAX_CONTROLLERS:
         raise NativeConfigError(
             "invalid_request",
@@ -658,7 +624,6 @@ def _validate_controllers(
                 "Native desktop controllers must not have conflicting keys for the same device.",
             )
         seen_devices[device_key] = entry.controller.ed25519
-    return controllers
 
 
 def _mapping(raw: object, label: str) -> dict[str, object]:
@@ -733,11 +698,9 @@ def _optional_absolute_path(raw: object, label: str) -> Path | None:
     return value
 
 
-def _local_access_from_payload(payload: dict[str, object]) -> tuple[NativeFilesConfig, NativeShellConfig]:
-    if "files" not in payload:
-        return NativeFilesConfig(), NativeShellConfig()
-    files_raw = _mapping(payload["files"], "files")
-    shell_raw = _mapping(payload["shell"], "shell")
+def _local_access_from_fields(files: object, shell: object) -> tuple[NativeFilesConfig, NativeShellConfig]:
+    files_raw = _mapping(files, "files")
+    shell_raw = _mapping(shell, "shell")
     if set(files_raw) != {"roots"} or set(shell_raw) != {"enabled"}:
         raise NativeConfigError("invalid_request", "Native desktop local access has unsupported fields.")
     roots_raw = files_raw["roots"]
@@ -798,58 +761,70 @@ def validate_local_cdp_url(raw: object) -> str:
 
 def _browser_from_payload(raw: object, *, validate_browser_paths: bool) -> NativeBrowserConfig:
     browser_raw = _mapping(raw, "browser")
-    keys = set(browser_raw)
-    if not keys >= _BROWSER_REQUIRED_KEYS or not keys <= _BROWSER_ALLOWED_KEYS:
+    if (
+        not _BROWSER_REQUIRED_KEYS
+        <= browser_raw.keys()
+        <= _BROWSER_REQUIRED_KEYS | _BROWSER_EDIT_KEYS | _LEGACY_BROWSER_KEYS
+    ):
         raise NativeConfigError("invalid_request", "Native desktop browser has unsupported fields.")
-    browser_enabled = browser_raw.get("enabled")
-    if not isinstance(browser_enabled, bool):
+    defaults = NativeBrowserConfig()
+    browser = _browser_from_fields(browser_raw, defaults)
+    if validate_browser_paths:
+        _validate_new_browser_paths(browser, defaults)
+    return browser
+
+
+def _browser_from_fields(fields: dict[str, object], previous: NativeBrowserConfig) -> NativeBrowserConfig:
+    enabled = fields.get("enabled")
+    if not isinstance(enabled, bool):
         raise NativeConfigError("invalid_request", "Native desktop browser enabled must be a boolean.")
-    raw_mode = browser_raw.get("mode", "extension")
-    if not isinstance(raw_mode, str) or raw_mode not in _NATIVE_BROWSER_MODES:
-        raise NativeConfigError(
-            "invalid_request",
-            "Native desktop browser mode must be extension, profile, or cdp.",
-        )
-    raw_cdp_url = browser_raw.get("cdp_url")
-    cdp_url = None if raw_cdp_url is None else validate_local_cdp_url(raw_cdp_url)
-    profile_dir = _optional_absolute_path(browser_raw.get("profile_dir"), "browser profile_dir")
+    mode = fields.get("mode", previous.mode)
+    if not isinstance(mode, str) or mode not in _NATIVE_BROWSER_MODES:
+        raise NativeConfigError("invalid_request", "Native desktop browser mode must be extension, profile, or cdp.")
+    same_mode = mode == previous.mode
+    cdp_url = fields.get("cdp_url", previous.cdp_url if same_mode else None)
+    profile_dir = (
+        _optional_absolute_path(fields["profile_dir"], "browser profile_dir")
+        if "profile_dir" in fields
+        else previous.profile_dir
+        if same_mode
+        else None
+    )
     if profile_dir is not None and (".." in profile_dir.parts or "\x00" in str(profile_dir)):
         raise NativeConfigError("invalid_request", "Native desktop browser profile_dir must be a clean absolute path.")
-    browser = NativeBrowserConfig(
-        enabled=browser_enabled,
-        executable_path=_optional_absolute_path(browser_raw.get("executable_path"), "browser executable_path"),
-        user_data_dir=_optional_absolute_path(browser_raw.get("user_data_dir"), "browser user_data_dir"),
+    return NativeBrowserConfig(
+        enabled=enabled,
+        executable_path=(
+            _optional_absolute_path(fields["executable_path"], "browser executable_path")
+            if "executable_path" in fields
+            else previous.executable_path
+        ),
         timeout_seconds=_integer(
-            browser_raw.get("timeout_seconds"),
+            fields.get("timeout_seconds", previous.timeout_seconds),
             "browser timeout_seconds",
             minimum=1,
             maximum=120,
         ),
-        mode=cast("NativeBrowserMode", raw_mode),
-        cdp_url=cdp_url,
+        mode=cast("NativeBrowserMode", mode),
+        cdp_url=None if cdp_url is None else validate_local_cdp_url(cdp_url),
         profile_dir=profile_dir,
-        allow_private_networks=cast("bool", browser_raw.get("allow_private_networks", False)),
-        allow_loopback=cast("bool", browser_raw.get("allow_loopback", False)),
+        allow_private_networks=cast("bool", fields.get("allow_private_networks", previous.allow_private_networks)),
+        allow_loopback=cast("bool", fields.get("allow_loopback", previous.allow_loopback)),
     )
-    if validate_browser_paths and browser.executable_path is not None and not browser.executable_path.is_file():
+
+
+def _validate_new_browser_paths(browser: NativeBrowserConfig, previous: NativeBrowserConfig) -> None:
+    executable, profile = browser.executable_path, browser.profile_dir
+    if executable is not None and executable != previous.executable_path and not executable.is_file():
         raise NativeConfigError("invalid_request", "Native desktop browser executable_path must be a file.")
-    if validate_browser_paths and browser.user_data_dir is not None and not browser.user_data_dir.is_dir():
-        raise NativeConfigError("invalid_request", "Native desktop browser user_data_dir must be a directory.")
-    if (
-        validate_browser_paths
-        and browser.profile_dir is not None
-        and browser.profile_dir.exists()
-        and not browser.profile_dir.is_dir()
-    ):
+    if profile is not None and profile != previous.profile_dir and profile.exists() and not profile.is_dir():
         raise NativeConfigError("invalid_request", "Native desktop browser profile_dir must be a directory.")
-    return browser
 
 
 def _browser_to_payload(browser: NativeBrowserConfig) -> dict[str, object]:
     payload: dict[str, object] = {
         "enabled": browser.enabled,
         "executable_path": str(browser.executable_path) if browser.executable_path else None,
-        "user_data_dir": str(browser.user_data_dir) if browser.user_data_dir else None,
         "timeout_seconds": browser.timeout_seconds,
     }
     if browser.mode != "extension":

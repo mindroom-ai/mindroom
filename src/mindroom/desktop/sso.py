@@ -11,6 +11,8 @@ from urllib.parse import parse_qs, quote, urlencode, urlsplit
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from socket import socket
+    from threading import Event
 
 
 _SUCCESS_BODY = b"""<!doctype html>
@@ -45,6 +47,12 @@ class _SsoCallbackServer(HTTPServer):
         self.login_token = None
         self.callback_error = None
         super().__init__(("127.0.0.1", 0), _SsoCallbackHandler)
+
+    def get_request(self) -> tuple[socket, tuple[str, int]]:
+        """Do not let an idle loopback connection block the callback loop indefinitely."""
+        connection, address = super().get_request()
+        connection.settimeout(self.timeout)
+        return connection, address
 
 
 class _SsoCallbackHandler(BaseHTTPRequestHandler):
@@ -102,6 +110,7 @@ def receive_sso_login_token(
     announce: Callable[[str], None],
     idp_id: str | None = None,
     browser_opener: Callable[[str], bool] | None = None,
+    stop: Event | None = None,
 ) -> str:
     """Run one loopback callback and return the short-lived Matrix login token."""
     callback_path = f"/_mindroom/matrix-sso/{secrets.token_urlsafe(32)}"
@@ -125,8 +134,12 @@ def receive_sso_login_token(
         else:
             announce(f"Waiting for Matrix SSO. Press Ctrl-C to cancel.\nOpen this URL in a browser:\n{login_url}")
 
-        while server.login_token is None and server.callback_error is None:
+        while server.login_token is None and server.callback_error is None and not (stop and stop.is_set()):
             server.handle_request()
+
+        if stop is not None and stop.is_set():
+            msg = "Matrix SSO login was cancelled."
+            raise DesktopSsoError(msg)
 
         if server.callback_error is not None:
             raise DesktopSsoError(server.callback_error)

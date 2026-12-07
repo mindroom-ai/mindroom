@@ -483,10 +483,15 @@ def test_desktop_setup_asks_for_access_while_only_a_browser_is_saved(
         tmp_path / "desktop_bridge" / "matrix_session.json",
         DesktopMatrixSession("https://matrix.example.org", "@alice:example.org", "DESKTOP", "saved-token"),
     )
-    saved = replace(
-        _run_config(roots=(), shell_enabled=shell_enabled),
-        revision=0,
+    base = _run_config(roots=(), shell_enabled=shell_enabled)
+    entry = replace(
+        base.controllers[0],
         controller=PinnedMatrixDevice("@computer:example.org", "CLOUD", "cloud-fingerprint"),
+    )
+    saved = replace(
+        base,
+        revision=0,
+        controllers=(entry,),
         browser=NativeBrowserConfig(enabled=True),
     )
     save_native_config(native_config_path(tmp_path), saved, expected_revision=0)
@@ -691,7 +696,6 @@ def test_browser_profile_paths_need_extension_mode_and_must_exist(
         desktop_cli._validate_browser_options(
             enabled=enabled,
             executable_path=tmp_path / executable,
-            user_data_dir=None,
         )
 
     assert exc_info.value.exit_code == 2
@@ -1085,20 +1089,18 @@ def test_desktop_run_prints_its_errors_whole_on_one_line(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """A failed bridge and missing browser profile paths print their error and path whole on one line."""
+    """A failed bridge and missing browser executable print their error and path whole on one line."""
     text = str(narrow_markup_dir)
     _stub_run_command(monkeypatch, narrow_markup_dir)
     monkeypatch.setattr(desktop_cli, "_run_bridge", AsyncMock(side_effect=ValueError(f"Cannot read {text}")))
 
     failed = runner.invoke(desktop_app, _RUN_ARGS).stderr.splitlines()
-    for executable, profile in ((narrow_markup_dir / "browser", None), (None, narrow_markup_dir / "profile")):
-        with pytest.raises(typer.Exit):
-            desktop_cli._validate_browser_options(enabled=True, executable_path=executable, user_data_dir=profile)
+    with pytest.raises(typer.Exit):
+        desktop_cli._validate_browser_options(enabled=True, executable_path=narrow_markup_dir / "browser")
 
     assert f"Desktop bridge failed: Cannot read {text}" in failed
     errors = capsys.readouterr().err.splitlines()
     assert f"Error: Browser executable does not exist: {narrow_markup_dir / 'browser'}" in errors
-    assert f"Error: Browser user-data directory does not exist: {narrow_markup_dir / 'profile'}" in errors
 
 
 @pytest.mark.usefixtures("narrow_runtime")

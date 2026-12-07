@@ -120,11 +120,12 @@ class DesktopShellRequest:
     max_runtime_seconds: float | None = None
 
 
-@dataclass(frozen=True)
-class _PendingApproval:
-    approval_id: str
+@dataclass(slots=True)
+class _InFlightRequest:
     request: DesktopShellRequest
     deadline: float
+    phase: Literal["waiting_to_settle", "awaiting_approval", "running"] = "waiting_to_settle"
+    approval_id: str | None = None
 
 
 def _check_stream_offset(stream: SpoolStream, offset: int, *, label: str) -> None:
@@ -253,14 +254,8 @@ class DesktopShell:
         self._clock = clock
         self._monotonic_clock = monotonic_clock
         self._leases: dict[str, float] = {}
-        self._pending: _PendingApproval | None = None
-        self._admitted_request: DesktopShellRequest | None = None
-        # True from the moment a request needs a decision, including while it is held back behind agent input.
-        self._awaiting_decision = False
+        self._in_flight: _InFlightRequest | None = None
         self._decision: asyncio.Future[str] | None = None
-        self._active_controller_key: str | None = None
-        self._active_request_id: str | None = None
-        self._active_owner: tuple[str, str, str] | None = None
         self._cancel_event = asyncio.Event()
         self._finished = asyncio.Event()
         self._finished.set()
@@ -269,7 +264,6 @@ class DesktopShell:
         self._registry = ProcessRegistry()
         self._handles: dict[str, _ShellHandle] = {}
         self._directory: str | None = None
-        self._busy = False
         self._closed = False
 
     def _validate_request(self, request: DesktopShellRequest) -> float:
@@ -330,37 +324,41 @@ class DesktopShell:
         ``caller``, given as (requester_id, agent_name), hides ``active_request_id`` unless the
         active command belongs to that exact caller; omit it for the local, unrestricted view.
         """
-        pending = self._pending
+        in_flight = self._in_flight
         effective_lease = (
             self._effective_lease(controller_key)
             if controller_key is not None
             else max(self._leases.values(), default=0.0)
         )
         remaining, until_revoked = self._lease_summary(effective_lease)
-        if caller is None:
-            owns_active = True
-        elif controller_key is not None:
-            owns_active = self._active_owner == (controller_key, caller[0], caller[1])
-        else:
-            owns_active = self._active_owner is not None and self._active_owner[1:] == caller
-        return {
-            "pending": (
-                {
-                    "approval_id": pending.approval_id,
-                    "controller_key": pending.request.controller_key,
-                    "request_id": pending.request.request_id,
-                    "requester_id": pending.request.requester_id,
-                    "agent_name": pending.request.agent_name,
-                    "command": pending.request.command,
-                    "cwd": pending.request.cwd,
-                    "expires_at_ms": pending.request.expires_at_ms,
+        pending: dict[str, object] | None = None
+        active_request_id = None
+        if in_flight is not None:
+            request = in_flight.request
+            if in_flight.approval_id is not None:
+                pending = {
+                    "approval_id": in_flight.approval_id,
+                    "controller_key": request.controller_key,
+                    "request_id": request.request_id,
+                    "requester_id": request.requester_id,
+                    "agent_name": request.agent_name,
+                    "command": request.command,
+                    "cwd": request.cwd,
+                    "expires_at_ms": request.expires_at_ms,
                 }
-                if pending
-                else None
-            ),
+            if in_flight.phase == "running" and (
+                caller is None
+                or (
+                    caller == (request.requester_id, request.agent_name)
+                    and controller_key in {None, request.controller_key}
+                )
+            ):
+                active_request_id = request.request_id
+        return {
+            "pending": pending,
             "auto_approve_remaining_seconds": remaining,
             "auto_approve_until_revoked": until_revoked,
-            "active_request_id": self._active_request_id if owns_active else None,
+            "active_request_id": active_request_id,
             "handles": self.handles(controller_key=controller_key),
         }
 
@@ -401,9 +399,16 @@ class DesktopShell:
         auto_approve_until_revoked: bool = False,
     ) -> None:
         """Settle only the exact helper-issued approval ID from the local UI."""
-        pending = self._pending
+        in_flight = self._in_flight
         decision = self._decision
-        if self._closed or pending is None or decision is None or decision.done() or pending.approval_id != approval_id:
+        if (
+            self._closed
+            or in_flight is None
+            or in_flight.approval_id is None
+            or in_flight.approval_id != approval_id
+            or decision is None
+            or decision.done()
+        ):
             message = "No matching pending shell command."
             raise DesktopShellError(message)
         if not isinstance(approved, bool) or not isinstance(auto_approve_until_revoked, bool):
@@ -417,15 +422,15 @@ class DesktopShell:
         ):
             message = "Auto-approval must be 0 or 60 to 3600 seconds, or until revoked."
             raise DesktopShellError(message)
-        if self._monotonic_clock() >= pending.deadline:
+        if self._monotonic_clock() >= in_flight.deadline:
             message = "Shell approval expired."
             raise DesktopShellError(message)
         if approved and (auto_approve_until_revoked or auto_approve_seconds):
             lease_until = math.inf if auto_approve_until_revoked else self._monotonic_clock() + auto_approve_seconds
-            self._leases[pending.request.controller_key] = lease_until
+            self._leases[in_flight.request.controller_key] = lease_until
         decision.set_result("approved" if approved else "denied")
         # The reply to this decision already shows the request as settled, so no approval surface keeps it live.
-        self._pending = None
+        in_flight.approval_id = None
 
     def grant(
         self,
@@ -462,9 +467,9 @@ class DesktopShell:
         """Admit synthetic input through the same gate this shell uses for approvals."""
         return self._approval_interlock.agent_input()
 
-    async def _await_approval(self, request: DesktopShellRequest, deadline: float) -> str:
+    async def _await_approval(self, in_flight: _InFlightRequest) -> str:
         # The interlock may be shared, but cancellation and decisions belong only to this shell.
-        self._awaiting_decision = True
+        deadline = in_flight.deadline
         try:
             async with self._approval_interlock.approval():
                 if self._cancel_event.is_set():
@@ -472,23 +477,22 @@ class DesktopShell:
                 if self._monotonic_clock() >= deadline:
                     message = "Shell approval expired."
                     raise DesktopShellError(message)
-                approval_id = f"approval:{uuid.uuid4().hex}"
-                self._pending = _PendingApproval(approval_id=approval_id, request=request, deadline=deadline)
+                in_flight.phase = "awaiting_approval"
+                in_flight.approval_id = f"approval:{uuid.uuid4().hex}"
                 self._decision = asyncio.get_running_loop().create_future()
                 return await asyncio.wait_for(self._decision, max(0, deadline - self._monotonic_clock()))
         except TimeoutError as exc:
             message = "Shell approval expired."
             raise DesktopShellError(message) from exc
         finally:
-            self._awaiting_decision = False
-            self._pending = None
+            in_flight.approval_id = None
             self._decision = None
 
-    def _admit(self, request: DesktopShellRequest) -> float:
+    def _admit(self, request: DesktopShellRequest) -> _InFlightRequest:
         if self._closed:
             message = "Local shell is closed."
             raise DesktopShellError(message)
-        if self._busy:
+        if self._in_flight is not None:
             message = "Another local shell command is still awaiting approval or its first result."
             raise DesktopShellError(message)
         deadline = self._validate_request(request)
@@ -498,12 +502,10 @@ class DesktopShell:
             raise DesktopShellError(message)
         self._check_handle_capacity()
         self._used_ids.add(used_key)
-        self._admitted_request = request
-        self._active_controller_key = request.controller_key
-        self._busy = True
+        in_flight = self._in_flight = _InFlightRequest(request, deadline)
         self._finished.clear()
         self._cancel_event.clear()
-        return deadline
+        return in_flight
 
     def _oldest_finished_handle(self) -> str | None:
         self._sync_all_handles()
@@ -527,10 +529,11 @@ class DesktopShell:
 
     async def execute(self, request: DesktopShellRequest) -> DesktopShellResult:
         """Admit one request, await local approval if needed, then run it until it completes or becomes a handle."""
-        deadline = self._admit(request)
+        in_flight = self._admit(request)
+        deadline = in_flight.deadline
         try:
             if self._monotonic_clock() >= self._effective_lease(request.controller_key):
-                outcome = await self._await_approval(request, deadline)
+                outcome = await self._await_approval(in_flight)
                 if outcome == "denied":
                     message = "Shell command denied locally."
                     raise DesktopShellError(message)
@@ -552,19 +555,12 @@ class DesktopShell:
             if not is_directory:
                 raise DesktopShellError(message)
             self._reserve_handle_capacity()
-            self._active_request_id = request.request_id
-            self._active_owner = (request.controller_key, request.requester_id, request.agent_name)
+            in_flight.phase = "running"
             # Reply before the remote caller stops waiting; a longer command continues as a handle.
             remaining = deadline - self._monotonic_clock() - _INLINE_WAIT_SAFETY_SECONDS
             return await self._run(request, max(0.0, min(request.timeout_seconds, remaining)))
         finally:
-            self._pending = None
-            self._admitted_request = None
-            self._decision = None
-            self._active_controller_key = None
-            self._active_request_id = None
-            self._active_owner = None
-            self._busy = False
+            self._in_flight = None
             self._finished.set()
 
     async def _run(self, request: DesktopShellRequest, inline_wait: float) -> DesktopShellResult:
@@ -700,12 +696,13 @@ class DesktopShell:
         self._cancel_event.set()
         if self._decision is not None and not self._decision.done():
             self._decision.set_result("cancelled")
-        self._pending = None
+        if self._in_flight is not None:
+            self._in_flight.approval_id = None
 
     def cancel_disallowed_pending(self, allowed: Callable[[DesktopShellRequest], bool]) -> None:
         """Withdraw any now-disallowed approval, including one held behind agent input."""
-        admitted = self._admitted_request
-        if self._awaiting_decision and admitted is not None and not allowed(admitted):
+        in_flight = self._in_flight
+        if in_flight is not None and in_flight.phase != "running" and not allowed(in_flight.request):
             self._cancel_current_request()
 
     def cancel_request(
@@ -725,26 +722,12 @@ class DesktopShell:
                 and (controller_key is None or req_controller == controller_key)
             )
 
-        admitted = self._admitted_request
-        if (
-            self._awaiting_decision
-            and admitted is not None
-            and _matches(admitted.request_id, admitted.requester_id, admitted.agent_name, admitted.controller_key)
-        ):
-            self._cancel_current_request()
-            return "cancelled"
-        if (
-            self._active_request_id is not None
-            and self._active_owner is not None
-            and _matches(
-                self._active_request_id,
-                self._active_owner[1],
-                self._active_owner[2],
-                self._active_owner[0],
-            )
-        ):
-            self._cancel_event.set()
-            return "killed"
+        in_flight = self._in_flight
+        if in_flight is not None:
+            request = in_flight.request
+            if _matches(request.request_id, request.requester_id, request.agent_name, request.controller_key):
+                self._cancel_current_request()
+                return "killed" if in_flight.phase == "running" else "cancelled"
         self._sync_all_handles()
         for handle, entry in self._handles.items():
             if _matches(entry.request_id, entry.requester_id, entry.agent_name, entry.controller_key):
@@ -841,7 +824,7 @@ class DesktopShell:
             message = "Shell controller key must be non-empty text."
             raise DesktopShellError(message)
         self._leases.pop(controller_key, None)
-        if self._busy and self._active_controller_key == controller_key:
+        if self._in_flight is not None and self._in_flight.request.controller_key == controller_key:
             self._cancel_current_request()
         for handle in [h for h, entry in self._handles.items() if entry.controller_key == controller_key]:
             self._discard(handle)

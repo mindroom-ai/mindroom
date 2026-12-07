@@ -836,8 +836,7 @@ def desktop_run(
     browser_user_data_dir: Path | None = typer.Option(  # noqa: B008
         None,
         "--browser-user-data-dir",
-        help="Existing browser user-data root containing the profile where the extension is installed.",
-        rich_help_panel="Browser extension",
+        hidden=True,
     ),
     browser_timeout_seconds: int | None = typer.Option(
         None,
@@ -893,6 +892,8 @@ def desktop_run(
     from mindroom.logging_config import setup_logging  # noqa: PLC0415
     from mindroom.matrix.olm_to_device import OlmToDeviceError  # noqa: PLC0415
 
+    if browser_user_data_dir is not None:
+        _error_console.print("[yellow]Warning:[/yellow] --browser-user-data-dir is deprecated and ignored.")
     runtime_paths = _activate_desktop_runtime(config_path, storage_path=storage_path)
     setup_logging(level=log_level.upper(), runtime_paths=runtime_paths)
     try:
@@ -906,14 +907,12 @@ def desktop_run(
             jpeg_quality=jpeg_quality,
             browser_extension=browser_extension,
             browser_executable=browser_executable,
-            browser_user_data_dir=browser_user_data_dir,
             browser_timeout_seconds=browser_timeout_seconds,
         )
         _require_saved_shell_for_auto_approval(config, shell_auto_approve_minutes)
         _validate_browser_options(
             enabled=config.browser.enabled,
             executable_path=config.browser.executable_path if config.browser.enabled else browser_executable,
-            user_data_dir=config.browser.user_data_dir if config.browser.enabled else browser_user_data_dir,
         )
         session = load_desktop_session(desktop_session_path(runtime_paths))
         http_headers = desktop_http_headers(
@@ -962,7 +961,6 @@ def _resolve_run_config(
     jpeg_quality: int | None,
     browser_extension: bool | None,
     browser_executable: Path | None,
-    browser_user_data_dir: Path | None,
     browser_timeout_seconds: int | None,
 ) -> NativeDesktopConfig:
     """Resolve one run without combining a new controller with saved authority."""
@@ -970,6 +968,7 @@ def _resolve_run_config(
         NativeBrowserConfig,
         NativeCaptureConfig,
         NativeConfigError,
+        NativeControllerEntry,
         NativeDesktopConfig,
         load_native_config,
         native_config_path,
@@ -1000,9 +999,7 @@ def _resolve_run_config(
             config = NativeDesktopConfig(
                 revision=0,
                 enabled=True,
-                controller=controller,
-                allowed_requester_ids=tuple(allow_requester),
-                allowed_agent_names=tuple(allow_agent),
+                controllers=(NativeControllerEntry(controller, tuple(allow_requester), tuple(allow_agent)),),
                 allowed_app_ids=tuple(allow_app),
                 capture=NativeCaptureConfig(),
                 browser=NativeBrowserConfig(),
@@ -1040,9 +1037,6 @@ def _resolve_run_config(
             executable_path=browser_executable.expanduser().resolve()
             if browser_executable is not None
             else config.browser.executable_path,
-            user_data_dir=browser_user_data_dir.expanduser().resolve()
-            if browser_user_data_dir is not None
-            else config.browser.user_data_dir,
             timeout_seconds=browser_timeout_seconds
             if browser_timeout_seconds is not None
             else config.browser.timeout_seconds,
@@ -1054,7 +1048,7 @@ def _resolve_run_config(
             "`mindroom desktop access`, or pass --allow-app APPLICATION_ID for this run."
         )
         raise NativeConfigError("configuration_missing", msg)
-    return NativeDesktopConfig.from_payload(config.to_payload(), validate_browser_paths=False)
+    return config
 
 
 def _require_saved_shell_for_auto_approval(config: NativeDesktopConfig, minutes: int | None) -> None:
@@ -1068,23 +1062,15 @@ def _validate_browser_options(
     *,
     enabled: bool,
     executable_path: Path | None,
-    user_data_dir: Path | None,
 ) -> None:
-    """Reject browser-extension options that cannot describe a usable local profile."""
-    if not enabled and (executable_path is not None or user_data_dir is not None):
+    """Reject a browser executable override that cannot be used."""
+    if not enabled and executable_path is not None:
         _error_console.print(
-            "[red]Error:[/red] --browser-executable and --browser-user-data-dir require --browser-extension.",
+            "[red]Error:[/red] --browser-executable requires --browser-extension.",
         )
         raise typer.Exit(2)
     if executable_path is not None and not executable_path.expanduser().is_file():
         print_literal("[red]Error:[/red] Browser executable does not exist: ", executable_path, console=_error_console)
-        raise typer.Exit(2)
-    if user_data_dir is not None and not user_data_dir.expanduser().is_dir():
-        print_literal(
-            "[red]Error:[/red] Browser user-data directory does not exist: ",
-            user_data_dir,
-            console=_error_console,
-        )
         raise typer.Exit(2)
 
 
@@ -1236,11 +1222,13 @@ def desktop_install_browser_extension(
         _print_plain("Registered Native Messaging manifests:")
         for item in result.manifests:
             print_literal(f"  - {item.browser_name}: ", item.manifest_path, console=_console)
-    else:
+    if not result.inspection["browsers"]:
         _print_plain(
-            "No installed Chromium-family browser profile directories were detected. "
-            "Pass --all-browsers to pre-register manifests.",
+            "No installed Chromium-family browsers were detected. Pass --all-browsers to pre-register manifests.",
         )
+    for browser in result.inspection["browsers"]:
+        if error := browser["error"]:
+            print_literal(f"{browser['browser_name']}: ", error["message"], console=_error_console)
     _print_plain(f"Chrome Web Store: {MINDROOM_CHROME_WEB_STORE_URL}")
     _print_plain(
         "Next step: install MindRoom Browser Control from the Chrome Web Store above, or use 'Load unpacked' "

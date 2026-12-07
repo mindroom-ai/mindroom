@@ -13,21 +13,19 @@ from uuid import UUID
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-NATIVE_PROTOCOL_VERSION = 1
+NATIVE_PROTOCOL_VERSION = 2
 MAX_NATIVE_INPUT_BYTES = 65_536
 _MAX_NATIVE_OUTPUT_BYTES = 262_144
 _NATIVE_ACTIONS = frozenset(
     {
         "status",
         "dashboard_configuration",
-        "configure",
         "upsert_controller",
         "remove_controller",
         "set_allowed_apps",
         "set_browser_config",
         "set_local_access",
         "finish_setup",
-        "import_setup",
         "login",
         "pair",
         "start",

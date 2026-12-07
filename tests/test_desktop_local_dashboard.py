@@ -20,7 +20,12 @@ import pytest
 from mindroom.constants import resolve_runtime_paths
 from mindroom.desktop import local_dashboard
 from mindroom.desktop.native_host import _NativeDesktopHost, _serve_native_stream
-from mindroom.desktop.native_protocol import NativeProtocolError, NativeRequest, parse_native_request
+from mindroom.desktop.native_protocol import (
+    NATIVE_PROTOCOL_VERSION,
+    NativeProtocolError,
+    NativeRequest,
+    parse_native_request,
+)
 from mindroom.services.config import ServiceStatus
 from mindroom.services.launchd import manager as launchd_manager
 
@@ -173,7 +178,12 @@ async def test_dashboard_supports_no_key_and_ipv6(tmp_path: Path) -> None:
 
 def test_dashboard_request_is_only_a_native_protocol_action() -> None:
     """The desktop device's private parent pipe accepts the dashboard action."""
-    raw = {"v": 1, "request_id": str(uuid4()), "action": "dashboard_configuration", "parameters": {}}
+    raw = {
+        "v": NATIVE_PROTOCOL_VERSION,
+        "request_id": str(uuid4()),
+        "action": "dashboard_configuration",
+        "parameters": {},
+    }
     assert parse_native_request(json.dumps(raw).encode()).action == "dashboard_configuration"
 
 
@@ -222,7 +232,7 @@ def test_dashboard_configuration_bypasses_saturated_regular_stdio_lane() -> None
             self.release = asyncio.Event()
 
         def hello(self) -> dict[str, object]:
-            return {"v": 1, "type": "hello"}
+            return {"v": NATIVE_PROTOCOL_VERSION, "type": "hello"}
 
         def status(self) -> dict[str, object]:
             return {}
@@ -247,7 +257,14 @@ def test_dashboard_configuration_bypasses_saturated_regular_stdio_lane() -> None
     dashboard_request = NativeRequest(str(uuid4()), "dashboard_configuration", {})
     requests.append(dashboard_request)
     records = b"".join(
-        json.dumps({"v": 1, "request_id": request.request_id, "action": request.action, "parameters": {}}).encode()
+        json.dumps(
+            {
+                "v": NATIVE_PROTOCOL_VERSION,
+                "request_id": request.request_id,
+                "action": request.action,
+                "parameters": {},
+            },
+        ).encode()
         + b"\n"
         for request in requests
     )
