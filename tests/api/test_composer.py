@@ -48,8 +48,9 @@ if TYPE_CHECKING:
     from pathlib import Path
     from unittest.mock import Mock
 
+    from mindroom.config.models import ModelConfig
     from mindroom.constants import RuntimePaths
-    from mindroom.llm.provider import ModelRequest, StopReason, StreamEvent
+    from mindroom.llm.provider import ModelProvider, ModelRequest, StopReason, StreamEvent
 
 _PREFIX = "/api/composer/v1"
 _ORIGIN = "https://chat.example.org"
@@ -273,6 +274,7 @@ async def test_rewrite_sends_bounded_tagged_draft_and_returns_only_replacement(
             runtime_paths=api.paths,
         ),
         budget_monitor=None,
+        fallback_models=[],
     )
     [model_request] = api.provider.requests
     assert not model_request.tools
@@ -416,10 +418,11 @@ async def test_personal_codex_uses_only_the_canonical_requesters_login(api: _Api
         authorization={"aliases": {_ALICE: [alias]}},
     )
     assert (await api.request("GET", alias)).json()["enabled"] is False
+    api.build.side_effect = registry.build_model_provider
     missing = await api.request("POST", alias)
     assert missing.status_code == 503
     assert "Connect your Codex account" in missing.json()["detail"]
-    api.build.assert_not_called()
+    api.build.side_effect = None  # Don't send the draft to Codex once the test login is present.
     home = user_codex_home(api.paths.storage_root, _ALICE)
     write_codex_auth(
         home,
@@ -478,3 +481,95 @@ async def test_rewrite_usage_counts_toward_requesters_budget(api: _Api) -> None:
         model_prices(config),
     )
     assert snapshot.spend_usd == {_ALICE: pytest.approx(0.001)}
+
+
+_PERSONAL_CODEX = {"provider": "codex", "id": "gpt-6.2-sol", "extra_kwargs": {"auth_scope": "user"}, "tags": ["local"]}
+
+
+@pytest.mark.parametrize("allowed", ["yes", "policy-blocked", "budget-blocked"])
+async def test_signed_out_codex_fails_over_only_to_an_eligible_model(api: _Api, allowed: str) -> None:
+    """The real Codex pipeline handles local login failure without sending a network request."""
+    backup = _PRIMARY | {"id": "backup"}
+    options = {}
+    if allowed == "policy-blocked":
+        backup["tags"] = ["private"]
+        options["ai_policy"] = {"default": ["local"]}
+    if allowed == "budget-blocked":
+        backup["pricing"] = {"input": 1, "output": 1}
+        options["budgets"] = {"monthly_limit_usd": 0, "fallback_model": "budget"}
+    config = api.publish(
+        models={
+            "default": _PERSONAL_CODEX | {"fallbacks": ["backup"]},
+            "backup": backup,
+            "budget": _PRIMARY,
+        },
+        **options,
+    )
+    if allowed == "budget-blocked":
+        bind_test_embedded_runtime(
+            main.app,
+            budget_monitor=BudgetMonitor(runtime_paths=api.paths, config_provider=lambda: config),
+        )
+    api.build.side_effect = registry.build_model_provider
+    status = (await api.request("GET")).json()
+    assert status["enabled"] is (allowed == "yes")
+    assert status["model"] == ("backup" if allowed == "yes" else None)
+    result = await api.request("POST")
+    assert api.build.call_args.kwargs["model_name"] == "default"
+    if allowed == "yes":
+        assert result.status_code == 200
+        assert result.json()["model"] == "backup"
+    else:
+        assert result.status_code == 503
+        assert "Connect your Codex account" in result.json()["detail"]
+
+
+@pytest.mark.parametrize(
+    "incompatible",
+    [
+        {"provider": "groq", "id": "groq/compound"},
+        {"provider": "openrouter", "id": "openai/gpt-5:online"},
+        {"provider": "openrouter", "id": "openai/gpt-5:online", "api": "responses"},
+        {"provider": "openrouter", "id": "openai/gpt-5", "extra_kwargs": {"models": ["openai/gpt-5:online"]}},
+        {
+            "provider": "google",
+            "id": "gemini-3-pro-preview",
+            "extra_kwargs": {"generation_config": {"http_options": {"extra_body": {"tools": [{"googleSearch": {}}]}}}},
+        },
+    ],
+)
+async def test_models_with_unavoidable_tools_are_neither_advertised_nor_built(
+    api: _Api,
+    incompatible: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Skip known-incompatible models at the front or middle of the original fallback chain."""
+    api.publish(models={"default": incompatible})
+    status = (await api.request("GET")).json()
+    assert (status["enabled"], status["model"]) == (False, None)
+    assert (await api.request("POST")).status_code == 503
+    api.build.assert_not_called()
+
+    api.publish(
+        models={
+            "default": incompatible | {"fallbacks": ["signin", "unsafe", "safe"]},
+            "signin": _PERSONAL_CODEX,
+            "unsafe": incompatible,
+            "safe": _PRIMARY,
+        },
+    )
+    build_adapter = registry._build_adapter
+
+    def only_build_eligible(model: ModelConfig, *args: object, **kwargs: object) -> ModelProvider:
+        assert model.id != incompatible["id"]
+        return build_adapter(model, *args, **kwargs)
+
+    monkeypatch.setattr(registry, "_build_adapter", only_build_eligible)
+    api.build.side_effect = registry.build_model_provider
+    status = (await api.request("GET")).json()
+    assert (status["enabled"], status["model"]) == (True, "safe")
+    result = await api.request("POST")
+    assert result.status_code == 200
+    assert result.json()["model"] == "safe"
+    assert api.build.call_args.kwargs["model_name"] == "signin"
+    assert api.build.call_args.kwargs["fallback_models"] == ["safe"]

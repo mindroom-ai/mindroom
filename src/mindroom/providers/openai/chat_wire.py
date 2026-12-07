@@ -60,6 +60,7 @@ __all__ = [
     "chat_request_kwargs",
     "chat_stop_reason",
     "chat_turn_error",
+    "configured_chat_native_tool_kind",
     "deepseek_request_thinks",
     "function_definition",
     "native_tool_kind",
@@ -470,25 +471,26 @@ def _add_tools(
         params["parallel_tool_calls"] = settings.parallel_tool_calls
 
 
-def _add_route_params(
-    params: dict[str, Any],
-    *,
-    model_id: str,
-    settings: ChatSettings,
-    wire: ChatWire,
-    tool_choice: ToolChoice | None,
-) -> None:
-    """Apply authored request parameters, then the route's own rules on top of them."""
+def _authored_body(params: dict[str, Any], settings: ChatSettings, route: str) -> None:
     params.update(settings.request_params or {})
-    if wire.route == "openrouter" and settings.models:
+    if route == "openrouter" and settings.models:
         params["extra_body"] = {**(params.get("extra_body") or {}), "models": settings.models}
+
+
+def configured_chat_native_tool_kind(model_id: str, settings: ChatSettings, *, route: str) -> str | None:
+    """Detect hosted tools from authored Chat settings without building an adapter or sending a request."""
+    params = {key: value for key, value in settings.request_fields().items() if value is not None}
+    _authored_body(params, settings, route)
+    return native_tool_kind(params, model_id)
+
+
+def _add_route_params(params: dict[str, Any], settings: ChatSettings, wire: ChatWire) -> None:
+    """Apply authored request parameters, then the route's own rules on top of them."""
+    _authored_body(params, settings, wire.route)
     if wire.route == "deepseek":
         _deepseek_thinking(params, settings)
     if wire.route == "kimi" and settings.prompt_cache_key:
         params.setdefault("prompt_cache_key", settings.prompt_cache_key)
-    if disables_tools(tool_choice) and (native := native_tool_kind(params, model_id)) is not None:
-        msg = f"Participation decisions cannot disable native {native}"
-        raise ValueError(msg)
 
 
 @cache
@@ -555,7 +557,10 @@ def chat_request_kwargs(
     )
     if output_tool:
         params["tool_choice"] = {"type": "function", "function": {"name": STRUCTURED_OUTPUT_TOOL}}
-    _add_route_params(params, model_id=model_id, settings=settings, wire=wire, tool_choice=tool_choice)
+    _add_route_params(params, settings, wire)
+    if disables_tools(tool_choice) and (native := native_tool_kind(params, model_id)) is not None:
+        msg = f"Participation decisions cannot disable native {native}"
+        raise ValueError(msg)
     wrap_gemini_tool_results = wraps_openrouter_gemini_tool_results(wire, params, model_id)
     params = {
         "model": model_id,

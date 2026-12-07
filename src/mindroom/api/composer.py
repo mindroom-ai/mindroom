@@ -22,14 +22,16 @@ from mindroom.api.composer_access import authorize_composer_user
 from mindroom.api.config_lifecycle import bind_current_request_snapshot
 from mindroom.budgets.monitor import budget_model
 from mindroom.budgets.pricing import model_prices, price_run_usage
+from mindroom.config.models import fallback_references
 from mindroom.helper_usage import record_system_usage
+from mindroom.llm.errors import PROVIDER_LOGIN_REQUIRED, ProviderError
 from mindroom.llm.provider import RequestOverrides
 from mindroom.logging_config import get_logger
 from mindroom.plugin_http import ClientUser, require_client_user
 from mindroom.providers.credentials import api_key_env_reference, missing_model_api_key_provider
 from mindroom.providers.openai.codex_auth import is_user_scoped_codex_model
 from mindroom.providers.openai.codex_login import CODEX_LOGINS
-from mindroom.providers.registry import build_model_provider, configured_model
+from mindroom.providers.registry import build_model_provider, configured_model, supports_tool_free_requests
 from mindroom.requester_identity import canonical_human_requester_id
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
 
@@ -55,6 +57,8 @@ _WINDOW_SECONDS = 60.0
 _REWRITE_TIMEOUT_SECONDS = 60.0
 _UNAVAILABLE = "Composer editing is not available on this MindRoom."
 _BUDGETS_UNAVAILABLE = "Composer editing is unavailable while spending caps cannot be checked."
+_POLICY_BLOCKED = "Composer editing is blocked by AI policy."
+_NO_TOOL_FREE_MODEL = "No configured composer model can rewrite without tools."
 _CODEX_SIGN_IN = "Connect your Codex account to use composer editing."
 _REWRITE_OVERRIDES = RequestOverrides(plain_text=True)
 
@@ -163,14 +167,37 @@ class _Editor:
         if self.config.budgets is not None and self.monitor is None:
             return None
         preferred = self.config.defaults.composer_edit_model or "default"
-        return budget_model(
-            self.config,
-            self.paths,
-            self.monitor,
-            self.requester_id,
-            preferred,
-            log_fallback=log_fallback,
-        )
+        return self._budget_model(preferred, log_fallback=log_fallback)
+
+    def allows_model(self, model_name: str) -> bool:
+        return is_model_allowed(self.config.ai_policy, self.config.models, model_name, purpose="chat")
+
+    def tool_free_models(self, primary: str) -> Iterator[str]:
+        """Keep the configured order even when the primary itself cannot honor the tool-free request."""
+        for name in (primary, *fallback_references(self.config.models, primary)):
+            if not self.allows_model(name) or self._budget_model(name) != name:
+                continue
+            try:
+                if supports_tool_free_requests(self.config.models[name], self.paths):
+                    yield name
+            except (TypeError, ValueError) as error:
+                logger.warning("composer_model_compatibility_check_failed", model=name, error_type=type(error).__name__)
+
+    def rewrite_models(self) -> tuple[str, ...]:
+        """Choose an admissible chain, or return a client-facing explanation before building a provider."""
+        primary = self.select_model(log_fallback=True)
+        if primary is None:
+            raise HTTPException(503, _BUDGETS_UNAVAILABLE)
+        if primary not in self.config.models:
+            raise HTTPException(503, _UNAVAILABLE)
+        if not self.allows_model(primary):
+            raise HTTPException(403, _POLICY_BLOCKED)
+        if not (models := tuple(self.tool_free_models(primary))):
+            raise HTTPException(503, _NO_TOOL_FREE_MODEL)
+        return models
+
+    def _budget_model(self, name: str, *, log_fallback: bool = False) -> str:
+        return budget_model(self.config, self.paths, self.monitor, self.requester_id, name, log_fallback=log_fallback)
 
     async def record_usage(self, usage: HelperUsage, started_at: datetime) -> None:
         await record_system_usage(usage, runtime_paths=self.paths, kind="composer_edit", requester_id=self.requester_id)
@@ -202,13 +229,6 @@ async def _authorize(request: Request, user: ClientUser, room_id: str | None) ->
 
 async def _locally_ready(editor: _Editor, model_name: str) -> bool:
     config, paths = editor.config, editor.paths
-    if model_name not in config.models or not is_model_allowed(
-        config.ai_policy,
-        config.models,
-        model_name,
-        purpose="chat",
-    ):
-        return False
     # Provider construction can install optional SDKs. Inspect local credentials instead, without probing the provider.
     try:
         model = configured_model(config, paths, model_name)
@@ -248,8 +268,11 @@ async def composer_status(
     """Return model availability and request limits to an authorized client."""
     editor = await _authorize(request, user, room_id)
     model_name = editor.select_model()
-    ready = model_name is not None and await _locally_ready(editor, model_name)
-    return ComposerStatus(enabled=ready, model=model_name if ready else None)
+    if model_name is not None and model_name in editor.config.models and editor.allows_model(model_name):
+        for candidate in editor.tool_free_models(model_name):
+            if await _locally_ready(editor, candidate):
+                return ComposerStatus(enabled=True, model=candidate)
+    return ComposerStatus(enabled=False, model=None)
 
 
 @router.post("/rewrite")
@@ -264,13 +287,7 @@ async def rewrite_composer_text(
     if state.composer_limiter is None:
         state.composer_limiter = ComposerLimiter()
     with state.composer_limiter.slot(editor.requester_id):
-        model_name = editor.select_model(log_fallback=True)
-        if model_name is None:
-            raise HTTPException(503, _BUDGETS_UNAVAILABLE)
-        if (model := editor.config.models.get(model_name)) is None:
-            raise HTTPException(503, _UNAVAILABLE)
-        if is_user_scoped_codex_model(model) and not await _codex_signed_in(editor):
-            raise HTTPException(503, _CODEX_SIGN_IN)
+        model_name, *fallbacks = editor.rewrite_models()
         try:
             provider = build_model_provider(
                 editor.config,
@@ -283,6 +300,7 @@ async def rewrite_composer_text(
                     runtime_paths=editor.paths,
                 ),
                 budget_monitor=editor.monitor,
+                fallback_models=fallbacks,
             )
             started_at = datetime.now(UTC)
             async with asyncio.timeout(_REWRITE_TIMEOUT_SECONDS):
@@ -294,8 +312,10 @@ async def rewrite_composer_text(
                     overrides=_REWRITE_OVERRIDES,
                 )
         except AIPolicyError:
-            raise HTTPException(403, "Composer editing is blocked by AI policy.") from None
+            raise HTTPException(403, _POLICY_BLOCKED) from None
         except Exception as error:
+            if isinstance(error, ProviderError) and error.code == PROVIDER_LOGIN_REQUIRED:
+                raise HTTPException(503, _CODEX_SIGN_IN) from None
             logger.warning("composer_rewrite_failed", model=model_name, error_type=type(error).__name__)
             raise HTTPException(502, "Could not rewrite the draft.") from None
         await editor.record_usage(result.usage, started_at)
@@ -304,4 +324,4 @@ async def rewrite_composer_text(
         text = result.content
         if not isinstance(text, str) or not text.strip():
             raise HTTPException(502, "Model returned an empty rewrite")
-    return ComposerRewriteResponse(text=text, model=model_name)
+    return ComposerRewriteResponse(text=text, model=result.fallback_model or model_name)

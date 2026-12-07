@@ -16679,6 +16679,7 @@ depends_on = [
     "mindroom.api.config_lifecycle",
     "mindroom.budgets.monitor",
     "mindroom.budgets.pricing",
+    "mindroom.config.models",
     "mindroom.helper_usage",
     "mindroom.llm",
     "mindroom.logging_config",

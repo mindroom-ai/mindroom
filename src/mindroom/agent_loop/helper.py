@@ -44,6 +44,7 @@ class HelperResult[T: BaseModel]:
     content: T | str
     usage: HelperUsage
     stop_reason: StopReason | None = None
+    fallback_model: str | None = None
 
 
 async def complete_prompt[T: BaseModel](
@@ -102,7 +103,12 @@ async def complete_prompt[T: BaseModel](
         requests=requests,
         provider_calls=tuple(provider_calls),
     )
-    return HelperResult(content=text if parsed is None else parsed, usage=usage, stop_reason=turn.stop_reason)
+    return HelperResult(
+        content=text if parsed is None else parsed,
+        usage=usage,
+        stop_reason=turn.stop_reason,
+        fallback_model=reply.meta.fallback_model,
+    )
 
 
 __all__ = ["HelperResult", "complete_prompt"]
