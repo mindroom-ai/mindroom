@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import ssl as ssl_module
 from contextlib import asynccontextmanager, contextmanager
@@ -27,14 +28,16 @@ from mindroom.failure_text import failure_text
 from mindroom.logging_config import get_logger
 from mindroom.matrix.encrypted_event_metadata import encryption_visible_metadata
 from mindroom.matrix.history_visibility import is_valid_history_state
+from mindroom.matrix.http_protocol import HTTP_HELLO_REQUEST_TYPE, HTTP_REQUEST_TYPE
 from mindroom.startup_errors import PermanentStartupError
 from mindroom.tls_trust import verifying_ssl_context
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Iterator, Mapping
+    from collections.abc import AsyncGenerator, Callable, Iterator, Mapping
     from pathlib import Path
 
     from nio.client.async_client import AsyncDataT
+    from nio.client.base_client import _SyncItem
 
 
 logger = get_logger(__name__)
@@ -150,6 +153,35 @@ class MindRoomAsyncClient(nio.AsyncClient):
 
     _process_shutdown_transport_fenced = False
     _transport_failure_logged = False
+    on_matrix_http_event: Callable[[nio.AuthenticatedToDeviceEvent], asyncio.Task[None] | None] | None = None
+
+    def _iter_to_device(self, response: nio.SyncResponse | nio.SlidingSyncResponse) -> Iterator[_SyncItem]:
+        # In pinned nio, durable sync consumes this iterator inside its synchronous
+        # crypto transaction. Never yield a clear RPC to the record freezer (even
+        # for malformed or unauthenticated RPCs); raw sync retains only the Olm
+        # ciphertext for encrypted events. Dispatch best-effort after the commit.
+        durable = self._durable_session
+        for item in super()._iter_to_device(response):
+            event = item.event
+            if (
+                durable is None
+                or not isinstance(event, nio.UnknownToDeviceEvent)
+                or event.type not in {HTTP_HELLO_REQUEST_TYPE, HTTP_REQUEST_TYPE}
+            ):
+                yield item
+            elif self.on_matrix_http_event is not None and isinstance(event, nio.AuthenticatedToDeviceEvent):
+                asyncio.get_running_loop().call_soon(self._deliver_matrix_http_event, event)
+
+    def _deliver_matrix_http_event(self, event: nio.AuthenticatedToDeviceEvent) -> None:
+        durable = self._durable_session
+        # A failed commit poisons the session before the loop can run this callback.
+        if (
+            durable is not None
+            and not durable.poisoned
+            and not durable.closing
+            and self.on_matrix_http_event is not None
+        ):
+            self.on_matrix_http_event(event)
 
     @property
     def config(self) -> nio.AsyncClientConfig:

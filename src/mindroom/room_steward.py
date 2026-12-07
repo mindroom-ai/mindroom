@@ -10,6 +10,8 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from mindroom.constants import ROUTER_AGENT_NAME
+from mindroom.matrix_identifiers import has_agent_username
+from mindroom.matrix_openid import is_eligible_local_matrix_user
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
@@ -17,8 +19,9 @@ if TYPE_CHECKING:
     import nio
 
     from mindroom.bot import AgentBot
+    from mindroom.constants import RuntimePaths
 
-__all__ = ["joined_bot", "membership_observers", "room_poster", "room_steward"]
+__all__ = ["http_room_steward", "joined_bot", "membership_observers", "room_poster", "room_steward"]
 
 
 def _pick_steward(candidates: Iterable[tuple[str, float]]) -> str | None:
@@ -46,7 +49,20 @@ def room_steward(bots: Mapping[str, AgentBot], room_id: str) -> AgentBot | None:
     Every entity counts, the owner account too, and each bot's power is the one its own cache of the room gives it,
     which is above every power level for a creator of a room whose version gives creators unlimited power.
     """
-    joined = list(_joined(bots, room_id))
+    return _steward(_joined(bots, room_id))
+
+
+def http_room_steward(bots: Mapping[str, AgentBot], room_id: str, runtime_paths: RuntimePaths) -> AgentBot | None:
+    """Apply the same power election only to joined bots Chat can probe for Matrix HTTP."""
+    return _steward(
+        (user_id, bot, room)
+        for user_id, bot, room in _joined(bots, room_id)
+        if has_agent_username(user_id) and is_eligible_local_matrix_user(user_id, runtime_paths)
+    )
+
+
+def _steward(candidates: Iterable[tuple[str, AgentBot, nio.MatrixRoom]]) -> AgentBot | None:
+    joined = list(candidates)
     steward_id = _pick_steward((user_id, room.power_levels.get_user_level(user_id)) for user_id, _bot, room in joined)
     return next((bot for user_id, bot, _room in joined if user_id == steward_id), None)
 

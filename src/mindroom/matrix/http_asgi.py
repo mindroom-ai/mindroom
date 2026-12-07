@@ -91,7 +91,8 @@ async def invoke_client_api_asgi(  # noqa: C901 - ASGI framing and body limits a
             if len(response_body) + size > max_response_bytes:
                 raise HttpProtocolError("body_too_large")
             if not reserve_response_bytes(size):
-                raise HttpProtocolError("overloaded")
+                # The route already ran; a mutation may have committed before sending its response.
+                raise HttpProtocolError("internal_error")
             response_body.extend(chunk)
         if not message.get("more_body", False):
             finished.set()

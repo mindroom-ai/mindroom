@@ -46,7 +46,6 @@ from mindroom.matrix.olm_to_device import (
     ToDeviceDroppedError,
     authenticated_sender_matches,
     pinned_authenticated_sender,
-    register_admitted_to_device_callback,
     send_encrypted_to_device,
 )
 from mindroom.matrix_openid import is_eligible_local_matrix_user
@@ -57,9 +56,8 @@ if TYPE_CHECKING:
     from starlette.types import ASGIApp
 
     from mindroom.constants import RuntimePaths
-    from mindroom.matrix.olm_to_device import ToDeviceCallbackWrapper
 
-__all__ = ["MatrixHttpTarget", "register_matrix_http_receiver"]
+__all__ = ["MatrixHttpReceiver", "MatrixHttpTarget"]
 
 logger = get_logger(__name__)
 _BODY_BUDGET = 32 * 1024 * 1024
@@ -152,14 +150,76 @@ class MatrixHttpTarget:
                 task.cancel()
             if pending:
                 await asyncio.gather(*pending, return_exceptions=True)
-            self.hello_admission.active.clear()
-            self.request_admission.active.clear()
 
 
-@dataclass(frozen=True)
-class _Receiver:
+@dataclass(frozen=True, kw_only=True)
+class MatrixHttpReceiver:
+    """One bot's volatile ingress to the deployment-wide HTTP target."""
+
     client: nio.AsyncClient
+    runtime_paths: RuntimePaths
     answers_in_room: Callable[[str], bool]
+    target_getter: Callable[[], MatrixHttpTarget | None]
+    start_task: Callable[[Coroutine[object, object, None]], asyncio.Task[None]]
+
+    def receive(self, event: nio.AuthenticatedToDeviceEvent) -> asyncio.Task[None] | None:  # noqa: C901 - trust checks precede scheduling
+        """Admit an authenticated local event and schedule it on this bot's task owner."""
+        if (
+            not isinstance(event, nio.AuthenticatedToDeviceEvent)
+            or event.type not in {HTTP_REQUEST_TYPE, HTTP_HELLO_REQUEST_TYPE}
+            or not is_eligible_local_matrix_user(event.sender, self.runtime_paths)
+        ):
+            return None
+        if (target := self.target_getter()) is None or target.closing:
+            return None
+        pin = pinned_authenticated_sender(self.client, event, PinnedMatrixDevice)
+        raw = event.source.get("content")
+        request_id = request_id_from_content(raw)
+        if pin is None or request_id is None:
+            return None
+        hello = None
+        if event.type == HTTP_HELLO_REQUEST_TYPE and (hello := self._hello_for_admission(raw)) is None:
+            return None
+        admission = target.hello_admission if hello is not None else target.request_admission
+        key = (pin.user_id, pin.device_id, request_id)
+        if (reason := admission.reserve(key, pin)) is not None:
+            if hello is None and reason != "duplicate_in_flight":
+                code = (
+                    "overloaded" if reason in {"rate_limited_global", "rate_limited_user_inflight"} else "rate_limited"
+                )
+                self._notice(event, pin, target, key, code)
+            return None
+
+        slot = admission.active[key]
+        received = (slot[0] - admission.window_seconds, now_ms())
+
+        async def respond(pin: PinnedMatrixDevice) -> None:
+            if target.closing:
+                return
+            self._check_sender(event, pin)
+            if hello is not None:
+                await self._hello(event, pin, target, hello)
+            else:
+                await self._request(event, pin, target, key, received)
+
+        task = self.start_task(
+            admission.run_admitted(
+                key,
+                respond,
+                on_drop=lambda _reason, _received: None,
+                on_error=lambda exc, _: logger.debug("matrix_http_delivery_failed", error_type=type(exc).__name__),
+            ),
+        )
+        target._tasks.add(task)
+
+        def finished(done: asyncio.Task[None]) -> None:
+            # Also release if cancelled before run_admitted entered, without touching a reused key.
+            if admission.active.get(key) is slot:
+                del admission.active[key]
+            target._tasks.discard(done)
+
+        task.add_done_callback(finished)
+        return task
 
     def _check_sender(self, event: nio.AuthenticatedToDeviceEvent, pin: PinnedMatrixDevice) -> None:
         if not authenticated_sender_matches(self.client, event, pin):
@@ -168,7 +228,7 @@ class _Receiver:
     def _answers_hello(self, request: HttpHelloRequest) -> bool:
         return request.scope == "agent" or self.answers_in_room(request.room_id)
 
-    def hello_for_admission(self, raw: object) -> HttpHelloRequest | None:
+    def _hello_for_admission(self, raw: object) -> HttpHelloRequest | None:
         try:
             request = HttpHelloRequest.from_content(raw)
         except HttpProtocolError:
@@ -176,7 +236,7 @@ class _Receiver:
         # All bots receive the same discovery ID. Only the elected bot may reserve it.
         return request if self._answers_hello(request) else None
 
-    async def hello(
+    async def _hello(
         self,
         event: nio.AuthenticatedToDeviceEvent,
         pin: PinnedMatrixDevice,
@@ -221,7 +281,7 @@ class _Receiver:
             content=response.to_content(),
         )
 
-    async def request(
+    async def _request(
         self,
         event: nio.AuthenticatedToDeviceEvent,
         pin: PinnedMatrixDevice,
@@ -242,7 +302,7 @@ class _Receiver:
             response = _error(target, key, "timeout")
         except HttpProtocolError as exc:
             if exc.code == "overloaded":
-                self.notice(event, pin, target, key, exc.code)
+                self._notice(event, pin, target, key, exc.code)
                 return
             response = _error(target, key, exc.code)
         except ToDeviceDroppedError:
@@ -250,7 +310,7 @@ class _Receiver:
         except Exception as exc:
             logger.warning("matrix_http_dispatch_failed", error_type=type(exc).__name__)
             response = _error(target, key, "internal_error")
-        await self.reply(event, pin, response)
+        await self._reply(event, pin, response)
 
     async def _dispatch(
         self,
@@ -273,7 +333,8 @@ class _Receiver:
             reserved += size
             return True
 
-        if not reserve(request.body_mxc.size if request.body_mxc is not None else len(body)):
+        # The bounded download assembles ciphertext, then decodes into a separate plaintext buffer.
+        if not reserve(2 * request.body_mxc.size if request.body_mxc is not None else len(body)):
             raise HttpProtocolError("overloaded")
         try:
             when = deadline.when()
@@ -286,6 +347,8 @@ class _Receiver:
                     max_bytes=limit,
                     timeout_seconds=min(_MXC_TIMEOUT_SECONDS, when - loop.time()),
                 )
+                target._release_bytes(request.body_mxc.size)
+                reserved -= request.body_mxc.size
             self._check_sender(event, pin)
             if target.closing:
                 raise HttpProtocolError("unavailable")
@@ -301,7 +364,8 @@ class _Receiver:
                 ),
                 timeout_seconds=when - loop.time(),
                 max_response_bytes=max(MAX_INLINE_BODY_BYTES, limit),
-                reserve_response_bytes=reserve,
+                # The ASGI collector briefly holds two copies, as does encrypted upload.
+                reserve_response_bytes=lambda size: reserve(2 * size),
             )
             self._check_sender(event, pin)
             response = HttpMatrixResponse(
@@ -338,7 +402,7 @@ class _Receiver:
             raise HttpProtocolError("body_too_large")
         return response
 
-    async def reply(
+    async def _reply(
         self,
         event: nio.AuthenticatedToDeviceEvent,
         pin: PinnedMatrixDevice,
@@ -347,7 +411,7 @@ class _Receiver:
         self._check_sender(event, pin)
         await send_encrypted_to_device(self.client, pin, event_type=HTTP_RESPONSE_TYPE, content=response.to_content())
 
-    def notice(
+    def _notice(
         self,
         event: nio.AuthenticatedToDeviceEvent,
         pin: PinnedMatrixDevice,
@@ -357,7 +421,7 @@ class _Receiver:
     ) -> None:
         async def send() -> None:
             async with asyncio.timeout(5):
-                await self.reply(event, pin, _error(target, key, code, retry_after_ms=2000))
+                await self._reply(event, pin, _error(target, key, code, retry_after_ms=2000))
 
         target.send_notice(key, send)
 
@@ -372,86 +436,3 @@ def _error(target: MatrixHttpTarget, key: _Key, code: str, *, retry_after_ms: in
 
 def _media_limit(advertised: int | None) -> int:
     return MAX_MXC_BODY_BYTES if advertised is None else min(MAX_MXC_BODY_BYTES, advertised)
-
-
-def register_matrix_http_receiver(  # noqa: C901 - admission and its queued callback share their closure
-    *,
-    client: nio.AsyncClient,
-    runtime_paths: RuntimePaths,
-    answers_in_room: Callable[[str], bool],
-    target_getter: Callable[[], MatrixHttpTarget | None],
-    callback_wrapper: ToDeviceCallbackWrapper,
-) -> None:
-    """Admit authenticated local callers before the bot's wrapper schedules work."""
-    receiver = _Receiver(client, answers_in_room)
-    queued: dict[int, tuple[MatrixHttpTarget, HttpHelloRequest | None, _Key, asyncio.TimerHandle, int]] = {}
-
-    def admit(event: nio.AuthenticatedToDeviceEvent) -> bool:
-        if (
-            not isinstance(event, nio.AuthenticatedToDeviceEvent)
-            or event.type not in {HTTP_REQUEST_TYPE, HTTP_HELLO_REQUEST_TYPE}
-            or not is_eligible_local_matrix_user(event.sender, runtime_paths)
-        ):
-            return False
-        if (target := target_getter()) is None or target.closing:
-            return False
-        pin = pinned_authenticated_sender(client, event, PinnedMatrixDevice)
-        raw = event.source.get("content")
-        request_id = request_id_from_content(raw)
-        if pin is None or request_id is None:
-            return False
-        hello = None
-        if event.type == HTTP_HELLO_REQUEST_TYPE and (hello := receiver.hello_for_admission(raw)) is None:
-            return False
-        admission = target.hello_admission if hello is not None else target.request_admission
-        key = (pin.user_id, pin.device_id, request_id)
-        if (reason := admission.reserve(key, pin)) is not None:
-            if hello is None and reason != "duplicate_in_flight":
-                code = (
-                    "overloaded" if reason in {"rate_limited_global", "rate_limited_user_inflight"} else "rate_limited"
-                )
-                receiver.notice(event, pin, target, key, code)
-            return False
-
-        def forget() -> None:
-            # The owner can cancel a queued callback before it enters on_event.
-            if queued.pop(id(event), None) is not None:
-                admission.active.pop(key, None)
-
-        expiry = asyncio.get_running_loop().call_later(admission.window_seconds, forget)
-        queued[id(event)] = (target, hello, key, expiry, now_ms())
-        return True
-
-    async def on_event(event: nio.AuthenticatedToDeviceEvent) -> None:
-        entry = queued.pop(id(event), None)
-        if entry is None:
-            return
-        target, hello, key, expiry, wall_received = entry
-        admission = target.hello_admission if hello is not None else target.request_admission
-        expiry.cancel()
-        if target.closing:
-            admission.active.pop(key, None)
-            return
-        task = asyncio.current_task()
-        assert task is not None
-        target._tasks.add(task)
-
-        async def respond(pin: PinnedMatrixDevice) -> None:
-            receiver._check_sender(event, pin)
-            if hello is not None:
-                await receiver.hello(event, pin, target, hello)
-            else:
-                received = admission.active[key][0] - admission.window_seconds
-                await receiver.request(event, pin, target, key, (received, wall_received))
-
-        try:
-            await admission.run_admitted(
-                key,
-                respond,
-                on_drop=lambda _reason, _received: None,
-                on_error=lambda exc, _: logger.debug("matrix_http_delivery_failed", error_type=type(exc).__name__),
-            )
-        finally:
-            target._tasks.discard(task)
-
-    register_admitted_to_device_callback(client, admit=admit, on_event=on_event, callback_wrapper=callback_wrapper)

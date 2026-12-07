@@ -286,6 +286,31 @@ async def _await_until(condition: Callable[[], bool]) -> None:
             await asyncio.sleep(0)
 
 
+_HEALTH_REQUEST = b"GET /api/health HTTP/1.1\r\nHost: localhost\r\n\r\n"
+
+
+@asynccontextmanager
+async def _idle_http_connection(
+    host: str,
+    port: int,
+) -> AsyncIterator[tuple[asyncio.StreamReader, asyncio.StreamWriter]]:
+    reader, writer = await asyncio.open_connection(host, port)
+    try:
+        writer.write(_HEALTH_REQUEST)
+        await writer.drain()
+        async with asyncio.timeout(2):
+            headers = await reader.readuntil(b"\r\n\r\n")
+            assert headers.startswith(b"HTTP/1.1 200")
+            length = re.search(rb"content-length: (\d+)", headers.lower())
+            assert length is not None
+            await reader.readexactly(int(length[1]))
+        yield reader, writer
+    finally:
+        writer.close()
+        with suppress(ConnectionError):
+            await writer.wait_closed()
+
+
 def _logged_errors(logs: Sequence[Mapping[str, Any]]) -> list[tuple[str, str | None, bool]]:
     """Return each error-level log as its event, its task name, and whether it carries a traceback."""
     return [
@@ -1060,7 +1085,7 @@ class TestAgentBot(AgentBotTestBase):
 
     @pytest.mark.asyncio
     async def test_matrix_http_drain_leaves_time_for_fastapi_lifespan_shutdown(self, tmp_path: Path) -> None:
-        """A full Matrix grace period must not starve Uvicorn's own shutdown or unbind runtime state early."""
+        """Fence even an accepted HTTP keep-alive while Matrix drains, then run lifespan with state still bound."""
         runtime = _serving_runtime(self._runtime_paths(tmp_path))
         shutdown = asyncio.Event()
         events: list[str] = []
@@ -1100,12 +1125,18 @@ class TestAgentBot(AgentBotTestBase):
                 address = get_api_server_address()
                 assert target is not None
                 assert address is not None
-                target.send_notice(("@alice:example.org", "DEVICE", "pending"), stuck_matrix_work)
-                shutdown.set()
-                await _await_until(lambda: runtime.matrix_http_target is None)
-                assert events == []
-                with pytest.raises(ConnectionRefusedError):
-                    await asyncio.open_connection(address.host, address.port)
+                async with _idle_http_connection(address.host, address.port) as (reader, writer):
+                    target.send_notice(("@alice:example.org", "DEVICE", "pending"), stuck_matrix_work)
+                    shutdown.set()
+                    await _await_until(lambda: runtime.matrix_http_target is None)
+                    with pytest.raises(ConnectionRefusedError):
+                        await asyncio.open_connection(address.host, address.port)
+                    # Send the next request over the already accepted keep-alive.
+                    with suppress(ConnectionError):
+                        writer.write(_HEALTH_REQUEST)
+                        await writer.drain()
+                        assert await asyncio.wait_for(reader.read(1), timeout=1) == b""
+                    assert events == []
                 await monitor
                 await api_task
             finally:

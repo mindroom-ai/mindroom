@@ -156,13 +156,13 @@ from .orchestration.tool_job_runtime import ToolJobRuntimeCoordinator
 from .orchestration.turn_recovery import TurnJournalRecovery
 from .orchestration.workflow_runtime import WorkflowRuntimeLifecycle, build_workflow_runtime
 from .reactive_triggers.service import ReactiveTriggerService
-from .room_steward import membership_observers, room_poster, room_steward
+from .room_steward import http_room_steward, membership_observers, room_poster, room_steward
 from .steward_duties import reconcile_held_room_states, runs_room_hooks
 from .thread_export.workspace_sync import WorkspaceThreadExportDeps, WorkspaceThreadExportRunner
 
 if TYPE_CHECKING:
     import socket
-    from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
+    from collections.abc import Awaitable, Callable, Coroutine, Iterable, Iterator, Mapping
     from pathlib import Path
     from types import FrameType
 
@@ -188,7 +188,7 @@ logger = get_logger(__name__)
 
 
 _MATRIX_HTTP_DRAIN_SECONDS = 5.0
-# The Matrix drain precedes Uvicorn's connection and lifespan shutdown.
+# Leave time for lifespan shutdown after the concurrent HTTP drains.
 _EMBEDDED_API_SHUTDOWN_GRACE_SECONDS = _MATRIX_HTTP_DRAIN_SECONDS + 5.0
 _EVENT_JOURNAL_CHECK_SECONDS = 30.0
 _FIRST_SYNC_POLL_SECONDS = 0.05
@@ -239,7 +239,7 @@ def _raise_embedded_api_server_exit(
 class _SignalAwareUvicornServer(uvicorn.Server):
     """Uvicorn server that sets the shared shutdown event on a signal and stops whenever that event is set."""
 
-    on_stopping: Callable[[], Awaitable[None]] | None = None
+    on_stopping: Callable[[], Coroutine[object, object, None]] | None = None
 
     def __init__(
         self,
@@ -267,14 +267,13 @@ class _SignalAwareUvicornServer(uvicorn.Server):
             await self._on_started(bound_host, bound_port)
         logger.info("embedded_api_server_started", host=bound_host, port=bound_port)
 
-    async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
-        """Drain in-process client requests before Uvicorn closes shared lifespan resources."""
-        if self.on_stopping is not None:
-            # Stop accepting direct connections while Matrix handlers finish using the app.
-            for listener in self.servers:
-                listener.close()
-            await self.on_stopping()
-        await super().shutdown(sockets=sockets)
+    async def _wait_tasks_to_complete(self) -> None:
+        # Uvicorn has already fenced the listeners and accepted connections.
+        # Wait for both carriers here, before it shuts down the shared app lifespan.
+        async with asyncio.TaskGroup() as drains:
+            if self.on_stopping is not None:
+                drains.create_task(self.on_stopping())
+            await super()._wait_tasks_to_complete()
 
     def handle_exit(self, sig: int, frame: FrameType | None) -> None:
         """Surface a signal as the runtime's shutdown request; a SIGINT during shutdown forces exit, as in Uvicorn."""
@@ -1160,6 +1159,10 @@ class _MultiAgentOrchestrator:
     def room_steward(self, room_id: str) -> AgentBot | None:
         """Return the bot that does one room's shared invisible work now."""
         return room_steward(self.agent_bots, room_id)
+
+    def http_room_steward(self, room_id: str) -> AgentBot | None:
+        """Return the room's Matrix HTTP discovery peer, independently of the room's other duties."""
+        return http_room_steward(self.agent_bots, room_id, self.runtime_paths)
 
     def room_poster(self, room_id: str, sender: tuple[str | None, str] | None = None) -> AgentBot | None:
         """Return the bot that posts in one room where no agent answers, for a retry only its first sender."""

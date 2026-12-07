@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock
@@ -10,17 +11,16 @@ import nio
 import pytest
 
 from mindroom.matrix.http_protocol import HTTP_REQUEST_TYPE, HTTP_RESPONSE_TYPE, MAX_MXC_BODY_BYTES
-from mindroom.matrix.http_receiver import register_matrix_http_receiver
+from mindroom.matrix.http_receiver import MatrixHttpReceiver
 from tests.access_schema_support import joined_members_response
 from tests.matrix.http_wire_fixtures import HELLO_RESPONSE, MXC_BODY, POST_REQUEST
 from tests.test_model_catalog_receiver import known_devices
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Callable
 
     from mindroom.constants import RuntimePaths
     from mindroom.matrix.http_receiver import MatrixHttpTarget
-    from mindroom.matrix.olm_to_device import ToDeviceCallbackWrapper
 
 
 ROOM_ID = "!room1:example.org"
@@ -35,9 +35,26 @@ class ReceiverBot:
     """A bot with its own crypto and callbacks, sharing the deployment target."""
 
     client: AsyncMock
-    callback: Callable[[nio.AuthenticatedToDeviceEvent], Awaitable[None]]
+    callback: Callable[[nio.AuthenticatedToDeviceEvent], asyncio.Task[None] | None]
     sender: str
     steward: bool = True
+
+    def schedule(
+        self,
+        raw: dict[str, object],
+        kind: str = HTTP_REQUEST_TYPE,
+        *,
+        sender: str | None = None,
+    ) -> asyncio.Task[None] | None:
+        """Offer an Olm-authenticated event before running any scheduled handlers."""
+        sender = sender or self.sender
+        event = nio.AuthenticatedToDeviceEvent(
+            source={"content": raw},
+            sender=sender,
+            type=kind,
+            authenticated_sender=nio.AuthenticatedDevice(sender, "DEVICE", "DEVICE", "DEVICE"),
+        )
+        return self.callback(event)
 
     async def receive(
         self,
@@ -46,15 +63,9 @@ class ReceiverBot:
         *,
         sender: str | None = None,
     ) -> None:
-        """Deliver an Olm-authenticated event from the test sender."""
-        sender = sender or self.sender
-        event = nio.AuthenticatedToDeviceEvent(
-            source={"content": raw},
-            sender=sender,
-            type=kind,
-            authenticated_sender=nio.AuthenticatedDevice(sender, "DEVICE", "DEVICE", "DEVICE"),
-        )
-        await self.callback(event)
+        """Deliver an Olm-authenticated event and wait for any admitted handler."""
+        if (task := self.schedule(raw, kind, sender=sender)) is not None:
+            await task
 
     def reply(self, kind: str = HTTP_RESPONSE_TYPE) -> dict:
         """Return the latest encrypted reply and check that it targets the pinned device."""
@@ -71,7 +82,6 @@ def make_bot(
     *,
     user: str = USER_ID,
     bot_id: str = BOT_ID,
-    wrap: ToDeviceCallbackWrapper = lambda callback: callback,
 ) -> ReceiverBot:
     """Register a real receiver on a fake Matrix client."""
     client = AsyncMock(spec=nio.AsyncClient, user_id=bot_id)
@@ -86,15 +96,13 @@ def make_bot(
     client.rooms = {ROOM_ID: nio.MatrixRoom(ROOM_ID, bot_id)}
     client.joined_members.return_value = joined_members_response(ROOM_ID, user, bot_id)
     client.content_repository_config.return_value = nio.ContentRepositoryConfigResponse(upload_size=MAX_MXC_BODY_BYTES)
-    register_matrix_http_receiver(
+    callback = MatrixHttpReceiver(
         client=client,
         runtime_paths=paths,
         answers_in_room=lambda room_id: room_id == ROOM_ID and bot.steward,
         target_getter=lambda: target,
-        callback_wrapper=wrap,
-    )
-    callback, event_type = client.add_to_device_callback.call_args.args
-    assert event_type is nio.AuthenticatedToDeviceEvent
+        start_task=asyncio.create_task,
+    ).receive
     bot = ReceiverBot(client, callback, user)
     return bot
 

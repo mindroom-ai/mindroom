@@ -7521,6 +7521,7 @@ depends_on = [
     "mindroom.failure_text",
     "mindroom.matrix.encrypted_event_metadata",
     "mindroom.matrix.history_visibility",
+    "mindroom.matrix.http_protocol",
     "mindroom.tls_trust",
     "mindroom.logging_config",
     "mindroom.startup_errors",
@@ -8464,7 +8465,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.room_steward"
-depends_on = ["mindroom.constants"]
+depends_on = ["mindroom.constants", "mindroom.matrix_identifiers", "mindroom.matrix_openid"]
 
 [[modules]]
 path = "mindroom.matrix.thread_membership"

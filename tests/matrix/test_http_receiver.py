@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import asyncio
-from functools import partial
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock
 
@@ -28,25 +27,9 @@ from tests.matrix.http_receiver_support import (
 from tests.matrix.http_wire_fixtures import HELLO_AGENT, HELLO_RESPONSE, HELLO_ROOM, POST_REQUEST
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
-
     from mindroom.constants import RuntimePaths
-    from mindroom.matrix.olm_to_device import ToDeviceCallbackWrapper
 
 pytestmark = pytest.mark.asyncio
-
-
-@pytest.fixture
-def queued_callbacks() -> tuple[ToDeviceCallbackWrapper, list[Callable[[], Awaitable[None]]]]:
-    pending: list[Callable[[], Awaitable[None]]] = []
-
-    def hold(callback: Callable[[nio.AuthenticatedToDeviceEvent], Awaitable[None]]) -> Callable[..., Awaitable[None]]:
-        async def schedule(event: nio.AuthenticatedToDeviceEvent) -> None:
-            pending.append(partial(callback, event))
-
-        return schedule
-
-    return hold, pending
 
 
 async def test_p2_p3_only_room_steward_or_addressed_joined_agent_answers_hello(paths: RuntimePaths) -> None:
@@ -68,19 +51,17 @@ async def test_p2_p3_only_room_steward_or_addressed_joined_agent_answers_hello(p
 
 async def test_room_hello_fanout_does_not_let_non_steward_reserve_the_shared_id(
     paths: RuntimePaths,
-    queued_callbacks: tuple[ToDeviceCallbackWrapper, list[Callable[[], Awaitable[None]]]],
 ) -> None:
-    hold, pending = queued_callbacks
     target = MatrixHttpTarget(unexpected_asgi, EPOCH)
-    other = make_bot(target, paths, bot_id="@mindroom_other:example.org", wrap=hold)
-    steward = make_bot(target, paths, wrap=hold)
+    other = make_bot(target, paths, bot_id="@mindroom_other:example.org")
+    steward = make_bot(target, paths)
     other.steward = False
 
     # The same sender and request ID reach the non-steward before the steward.
-    await other.receive(HELLO_ROOM, HTTP_HELLO_REQUEST_TYPE)
-    await steward.receive(HELLO_ROOM, HTTP_HELLO_REQUEST_TYPE)
-    assert len(pending) == 1
-    await pending.pop()()
+    assert other.schedule(HELLO_ROOM, HTTP_HELLO_REQUEST_TYPE) is None
+    pending = steward.schedule(HELLO_ROOM, HTTP_HELLO_REQUEST_TYPE)
+    assert pending is not None
+    await pending
     other.client.joined_members.assert_not_awaited()
     other.client.encrypted_to_device.assert_not_awaited()
     assert steward.reply(HTTP_HELLO_RESPONSE_TYPE) == HELLO_RESPONSE
@@ -168,7 +149,7 @@ async def test_n14_backend_does_not_treat_plaintext_or_roster_claims_as_a_device
     source = {"sender": USER_ID, "type": HTTP_HELLO_REQUEST_TYPE, "content": HELLO_ROOM}
     plain = nio.ToDeviceEvent.parse_event(source)
     assert isinstance(plain, nio.UnknownToDeviceEvent)
-    await bot.callback(plain)  # type: ignore[arg-type]  # Force delivery even though NIO filters the event class.
+    assert bot.callback(plain) is None  # Even if forced past the client's class filter.
     await bot.receive(HELLO_AGENT, HTTP_HELLO_REQUEST_TYPE, sender="@mindroom_code:other.org")
     custom = "@custom:example.org"
     bot.client.joined_members.return_value = joined_members_response(ROOM_ID, BOT_ID, custom)
@@ -185,17 +166,16 @@ async def test_n14_backend_does_not_treat_plaintext_or_roster_claims_as_a_device
 async def test_n7_expiry_is_checked_at_admission_and_after_queueing(
     paths: RuntimePaths,
     monkeypatch: pytest.MonkeyPatch,
-    queued_callbacks: tuple[ToDeviceCallbackWrapper, list[Callable[[], Awaitable[None]]]],
     expires_ms: int,
     delay: int,
     code: str,
 ) -> None:
-    hold, pending = queued_callbacks
     download = AsyncMock()
     monkeypatch.setattr(http_receiver, "download_encrypted_http_body", download)
-    bot = make_bot(MatrixHttpTarget(unexpected_asgi, EPOCH), paths, wrap=hold)
-    await bot.receive(mxc_request(expires_at_ms=expires_ms))
+    bot = make_bot(MatrixHttpTarget(unexpected_asgi, EPOCH), paths)
+    pending = bot.schedule(mxc_request(expires_at_ms=expires_ms))
+    assert pending is not None
     monkeypatch.setattr(http_receiver, "now_ms", lambda: NOW + delay)
-    await pending.pop()()
+    await pending
     assert bot.reply()["error"]["code"] == code
     download.assert_not_awaited()

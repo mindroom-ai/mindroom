@@ -136,6 +136,10 @@ class OrchestratorRuntime(SupportsRunningState, Protocol):
         """Return the bot that does one room's shared invisible work now."""
         ...
 
+    def http_room_steward(self, room_id: str) -> AgentBot | None:
+        """Return the room's Matrix HTTP discovery peer."""
+        ...
+
     def room_poster(self, room_id: str, sender: tuple[str | None, str] | None = None) -> AgentBot | None:
         """Return the bot that posts in one room where no agent answers, for a retry only its first sender."""
         ...

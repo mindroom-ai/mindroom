@@ -38,7 +38,7 @@ from mindroom.matrix.health import (
     mark_matrix_sync_loop_started,
     mark_matrix_sync_success,
 )
-from mindroom.matrix.http_receiver import register_matrix_http_receiver
+from mindroom.matrix.http_receiver import MatrixHttpReceiver
 from mindroom.matrix.invited_rooms_store import read_invited_rooms
 from mindroom.matrix.personal_rooms import PersonalRoomService
 from mindroom.matrix.presence import build_agent_status_message, set_presence_status
@@ -148,6 +148,7 @@ if TYPE_CHECKING:
     from mindroom.event_journal.models import AdmissionFacts, IngestionRecordAdmission
     from mindroom.event_journal.store import PrincipalStore
     from mindroom.hooks.registry import HookRegistry, HookRegistryLifetime
+    from mindroom.matrix.client_session import MindRoomAsyncClient
     from mindroom.matrix.identity import MatrixID
     from mindroom.matrix.media import MatrixMediaEvent
     from mindroom.room_settings import RoomSetting
@@ -1865,7 +1866,7 @@ class AgentBot:
         elif not self._calls_full_reconcile_pending:
             self._call_rooms_reconcile_pending.add(room_id)
 
-    async def _open_owned_matrix_client(self) -> nio.AsyncClient:
+    async def _open_owned_matrix_client(self) -> MindRoomAsyncClient:
         """Acquire and retain the bot's exclusive ingestion/client ownership."""
         opened = await login_agent_owned_session(
             constants.runtime_matrix_homeserver(runtime_paths=self.runtime_paths),
@@ -1937,8 +1938,6 @@ class AgentBot:
             await self._turn_store.warm()
             # This bot instance now owns its replies; spans of earlier instances can no longer write.
             await self._take_over_replies()
-            client = self.client
-            assert client is not None
 
             # Persist correctness-critical source events; keep ID-less auxiliary inputs best-effort.
             client.add_event_callback(
@@ -1988,13 +1987,13 @@ class AgentBot:
                 answers_in_room=answers_in_room,
                 callback_wrapper=callback_wrapper,
             )
-            register_matrix_http_receiver(
+            client.on_matrix_http_event = MatrixHttpReceiver(
                 client=client,
                 runtime_paths=self.runtime_paths,
-                answers_in_room=lambda room_id: self.orchestrator.room_steward(room_id) is self,
+                answers_in_room=lambda room_id: self.orchestrator.http_room_steward(room_id) is self,
                 target_getter=lambda: self.orchestrator.matrix_http_target,
-                callback_wrapper=callback_wrapper,
-            )
+                start_task=partial(create_background_task, owner=self._runtime_view),
+            ).receive
             register_provider_usage_receiver(
                 client=client,
                 runtime_paths=self.runtime_paths,

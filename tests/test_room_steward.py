@@ -200,3 +200,27 @@ def test_every_bot_gets_the_same_answer(tmp_path: Path) -> None:
     for asking in bots.values():
         assert asking.orchestrator.room_steward(ROOM) is bots["code"]
         assert asking.orchestrator.room_poster(ROOM) is bots["code"]
+
+
+def test_http_steward_is_highest_power_discoverable_bot(tmp_path: Path) -> None:
+    """Neither the custom room creator nor a foreign bot can make Chat's room probe go unanswered."""
+    runtime_paths = orchestrator_runtime_paths(tmp_path)
+    config = validate_config_with_runtime(
+        {"models": {"default": {"provider": "openai", "id": "test-model"}}},
+        runtime_paths,
+    )
+    orchestrator = _MultiAgentOrchestrator(runtime_paths=runtime_paths, config=config)
+    custom = "@custom:localhost"
+    bots = {
+        "custom": _bot(custom, room_version="12", creator=custom),
+        "foreign": _bot(HELPER, 100),
+        "code": _bot("@mindroom_code:localhost", 50),
+        "helper": _bot("@mindroom_helper:localhost", 0),
+    }
+    install_bots(orchestrator, bots)
+    assert orchestrator.room_steward(ROOM) is bots["custom"]
+    assert orchestrator.http_room_steward(ROOM) is bots["code"]
+    cast("SimpleNamespace", bots["code"]).running = False
+    assert orchestrator.http_room_steward(ROOM) is bots["helper"]
+    cast("SimpleNamespace", bots["helper"]).running = False
+    assert orchestrator.http_room_steward(ROOM) is None
