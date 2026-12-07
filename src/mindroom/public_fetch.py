@@ -23,6 +23,7 @@ __all__ = [
     "PublicFetchResult",
     "fetch_public_url",
     "fetch_public_url_sync",
+    "fetch_public_url_with_tls_context",
     "run_fetch_sync",
 ]
 
@@ -144,7 +145,6 @@ async def fetch_public_url(
     max_bytes: int,
     use_env_proxy: bool = False,
     user_agent: str | None = None,
-    ssl_context_factory: Callable[[], ssl.SSLContext] | None = None,
 ) -> PublicFetchResult:
     """Fetch a public HTTP(S) URL with GET, following up to ten redirects, within one 30-second deadline.
 
@@ -155,9 +155,26 @@ async def fetch_public_url(
     With `use_env_proxy`, a hop goes through the proxy that `HTTP_PROXY`, `HTTPS_PROXY`, or `ALL_PROXY` names, unless
     `NO_PROXY` excludes it; that proxy resolves the hostname again itself, so it must refuse private addresses too.
     `user_agent` replaces HTTPX's `User-Agent` header on every hop.
-    `ssl_context_factory`, when given, supplies the verifying TLS context for the destination and any HTTPS proxy.
     Every failure raises `PublicFetchError`.
     """
+    return await fetch_public_url_with_tls_context(
+        url,
+        max_bytes=max_bytes,
+        ssl_context_factory=None,
+        use_env_proxy=use_env_proxy,
+        user_agent=user_agent,
+    )
+
+
+async def fetch_public_url_with_tls_context(
+    url: str,
+    *,
+    max_bytes: int,
+    ssl_context_factory: Callable[[], ssl.SSLContext] | None,
+    use_env_proxy: bool = False,
+    user_agent: str | None = None,
+) -> PublicFetchResult:
+    """Apply the public-fetch rules with optional custom TLS trust for the destination and any HTTPS proxy."""
     try:
         ssl_context = ssl_context_factory() if ssl_context_factory is not None else None
         return await _fetch(url, max_bytes, use_env_proxy, user_agent, ssl_context)
