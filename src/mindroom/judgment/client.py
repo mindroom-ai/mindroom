@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import math
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
 from time import monotonic, time
@@ -14,7 +14,7 @@ from uuid import uuid4
 
 import httpx
 
-from mindroom.http_pool import LoopHttpClient, stateless_http_client
+from mindroom.http_pool import runtime_http_pool, stateless_http_client
 from mindroom.json_utils import DuplicateJSONKeyError, object_with_unique_keys
 from mindroom.judgment._provider_calls import current_provider_call_sink
 from mindroom.judgment.answers import (
@@ -40,7 +40,6 @@ __all__ = [
     "JudgmentWire",
     "WireAnswer",
     "WireChoice",
-    "aclose_judgment_connections",
     "exact_keys",
     "probability",
     "token_usage",
@@ -48,12 +47,7 @@ __all__ = [
 
 _MAX_RESPONSE_BYTES = 64 * 1024
 # Evaluators are rebuilt for individual judgments; the runtime loop owns their connections.
-_judgment_http = LoopHttpClient(partial(stateless_http_client, timeout=None, trust_env=False))
-
-
-async def aclose_judgment_connections() -> None:
-    """Close the runtime loop's pooled judgment connections."""
-    await _judgment_http.aclose()
+_judgment_http_client = partial(stateless_http_client, timeout=None, trust_env=False)
 
 
 class InvalidJudgmentResponseError(ValueError):
@@ -257,7 +251,7 @@ class JudgmentClient:
         decode: Callable[[object], JudgmentResponse[T]],
     ) -> JudgmentResponse[T]:
         async with (
-            nullcontext(_judgment_http.get())
+            runtime_http_pool.client(_judgment_http_client)
             if self._transport is None
             else httpx.AsyncClient(transport=self._transport, trust_env=False)
         ) as client:

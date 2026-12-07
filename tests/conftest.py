@@ -3954,6 +3954,7 @@ def _withdraw_embedded_runtime_from_the_shared_api_app() -> Generator[None]:
 def _clear_shared_tls_context() -> None:
     """Build the shared TLS context anew in each test, so a test that patches CA loading sees its patch."""
     tls_trust_module._shared_context.cache_clear()
+    tls_trust_module.certifi_ssl_context.cache_clear()
 
 
 @pytest.fixture(autouse=True)

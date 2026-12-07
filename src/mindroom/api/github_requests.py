@@ -14,7 +14,7 @@ import json
 import math
 import re
 import weakref
-from contextlib import asynccontextmanager, nullcontext
+from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any, Literal, NoReturn, override
 from urllib.parse import unquote
 
@@ -30,7 +30,7 @@ from mindroom.api import config_lifecycle
 from mindroom.api.client_sessions import presented_session
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.credentials.manager import CredentialsUnreadableError, credential_layers
-from mindroom.http_pool import LoopHttpClient, stateless_http_client
+from mindroom.http_pool import LoopHttpPool, stateless_http_client
 from mindroom.logging_config import get_logger
 from mindroom.oauth.credential_lifecycle import (
     load_oauth_credentials_status,
@@ -41,6 +41,7 @@ from mindroom.oauth.providers import OAuthProviderError
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Coroutine
+    from contextlib import AbstractAsyncContextManager
 
     from fastapi import FastAPI, Response
 
@@ -80,12 +81,10 @@ class _UnechoedValidationRoute(APIRoute):
 
 
 @asynccontextmanager
-async def _github_lifespan(_app: FastAPI) -> AsyncIterator[dict[str, LoopHttpClient]]:
-    pool = LoopHttpClient(lambda: _github_client())
-    try:
+async def _github_lifespan(_app: FastAPI) -> AsyncIterator[dict[str, LoopHttpPool]]:
+    pool = LoopHttpPool()
+    async with pool.connections():
         yield {"github_http_pool": pool}
-    finally:
-        await pool.aclose()
 
 
 router = APIRouter(prefix="/api/github", route_class=_UnechoedValidationRoute, lifespan=_github_lifespan)
@@ -166,10 +165,10 @@ def _github_client() -> httpx.AsyncClient:
     return stateless_http_client(timeout=_TIMEOUT_SECONDS)
 
 
-def _request_client(request: Request) -> nullcontext[httpx.AsyncClient] | httpx.AsyncClient:
+def _request_client(request: Request) -> AbstractAsyncContextManager[httpx.AsyncClient]:
     pool = request.scope.get("state", {}).get("github_http_pool")
     # Without ASGI lifespan there is no owner for a pool, so borrow a client for this request only.
-    return nullcontext(pool.get()) if isinstance(pool, LoopHttpClient) else _github_client()
+    return pool.client(_github_client) if isinstance(pool, LoopHttpPool) else _github_client()
 
 
 def _error(status_code: int, error: str) -> JSONResponse:

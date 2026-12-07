@@ -18,7 +18,7 @@ from mindroom import github_client as ghc
 from mindroom.config.triggers import GitHubEventSourceConfig
 from mindroom.credentials.manager import CredentialsUnreadableError
 from mindroom.external_triggers.policy import is_source_subscriber_allowed
-from mindroom.http_pool import LoopHttpClient, stateless_http_client
+from mindroom.http_pool import LoopHttpPool, stateless_http_client
 from mindroom.logging_config import get_logger
 from mindroom.oauth.providers import OAuthProviderError
 from mindroom.reactive_triggers import models as rm
@@ -26,6 +26,7 @@ from mindroom.redaction import redact_sensitive_text
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+    from contextlib import AbstractAsyncContextManager
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -322,13 +323,13 @@ class GitHubPRPoller:
         self._runtime_paths = runtime_paths
         self._on_enqueued = on_enqueued
         self._client = client
-        self._http_pool = LoopHttpClient(_new_http_client)
+        self._http_pool = LoopHttpPool()
         self._semaphore = asyncio.Semaphore(max(1, max_concurrency))
         self._bucket_paused_until: dict[object, float] = {}
 
-    async def aclose(self) -> None:
-        """Close owned connections after polling stops; an injected client belongs to its caller."""
-        await self._http_pool.aclose()
+    def connections(self) -> AbstractAsyncContextManager[None]:
+        """Reuse owned connections for the polling loop's lifetime, never closing an injected client."""
+        return self._http_pool.connections()
 
     async def poll_due_once(self, *, now: float | None = None) -> int:
         """Poll all due (scheduled or webhook-nudged) github_pr triggers once and return enqueued count."""
@@ -345,11 +346,13 @@ class GitHubPRPoller:
         )
         if not due_watches:
             return 0
-        http_client = self._client if self._client is not None else self._http_pool.get()
-        coros = (
-            self._poll_rule(rule, checkpoint, config, http_client, current_time) for rule, checkpoint in due_watches
-        )
-        outcomes = await asyncio.gather(*coros, return_exceptions=True)
+        async with (
+            self._http_pool.client(_new_http_client) if self._client is None else nullcontext(self._client)
+        ) as http_client:
+            coros = (
+                self._poll_rule(rule, checkpoint, config, http_client, current_time) for rule, checkpoint in due_watches
+            )
+            outcomes = await asyncio.gather(*coros, return_exceptions=True)
         for (rule, _), outcome in zip(due_watches, outcomes, strict=True):
             if isinstance(outcome, Exception):
                 logger.warning("Unexpected github_pr poll error", trigger_id=rule.trigger_id, error=str(outcome))

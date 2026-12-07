@@ -12,6 +12,7 @@ import pytest
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from mindroom.http_error_detail import validation_error_detail
+from mindroom.http_pool import runtime_http_pool
 from mindroom.script_runs.wire import (
     SCRIPT_PROTOCOL_VERSION,
     SandboxScriptCancelResponse,
@@ -23,7 +24,7 @@ from mindroom.script_runs.wire import (
     WorkerScriptCancel,
     WorkerScriptStatus,
 )
-from mindroom.script_runs.worker_client import ScriptWorkerClient, aclose_script_worker_connections
+from mindroom.script_runs.worker_client import ScriptWorkerClient
 from mindroom.workers.models import WorkerHandle, worker_api_endpoint
 
 if TYPE_CHECKING:
@@ -178,13 +179,11 @@ async def test_default_worker_calls_reuse_tls_and_transport_but_not_cookies(monk
 
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", respond)
     client = ScriptWorkerClient()
-    try:
+    async with runtime_http_pool.connections():
         for _ in range(2):
             assert (await client.status(_handle(), run_id=_RUN_ID)).state == "running"
-        assert transports[0] is transports[1]
-        assert load_context.call_count == 1
-    finally:
-        await aclose_script_worker_connections()
+    assert transports[0] is transports[1]
+    assert load_context.call_count == 1
 
 
 @pytest.mark.asyncio

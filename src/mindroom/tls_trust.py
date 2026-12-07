@@ -11,7 +11,7 @@ import certifi
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-__all__ = ["verifying_ssl_context"]
+__all__ = ["certifi_ssl_context", "verifying_ssl_context"]
 
 
 def verifying_ssl_context(env: Mapping[str, str], *, shared: bool = True) -> ssl.SSLContext:
@@ -25,6 +25,12 @@ def verifying_ssl_context(env: Mapping[str, str], *, shared: bool = True) -> ssl
     """
     operator_trust = any(name in env for name in ("SSL_CERT_FILE", "SSL_CERT_DIR"))
     return (_shared_context if shared else _new_context)(operator_trust=operator_trust)
+
+
+@functools.cache
+def certifi_ssl_context() -> ssl.SSLContext:
+    """Return a shared verifying context that trusts only certifi, ignoring operator overrides."""
+    return ssl.create_default_context(cafile=certifi.where())
 
 
 def _new_context(*, operator_trust: bool) -> ssl.SSLContext:

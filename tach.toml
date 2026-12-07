@@ -5945,8 +5945,7 @@ visibility = ["mindroom.orchestrator"]
 [[modules]]
 path = "mindroom.orchestrator"
 depends_on = [
-    "mindroom.judgment.client",
-    "mindroom.script_runs.worker_client",
+    "mindroom.http_pool",
     "mindroom.storage_format",
     "mindroom.event_journal.legacy_ledger",
     "mindroom.memory.auto_flush",
@@ -20176,8 +20175,7 @@ depends_on = ["mindroom.constants"]
 [[modules]]
 path = "mindroom.headless"
 depends_on = [
-    "mindroom.judgment.client",
-    "mindroom.script_runs.worker_client",
+    "mindroom.http_pool",
     "mindroom._headless_approvals",
     "mindroom._headless_config",
     "mindroom._headless_gateway",

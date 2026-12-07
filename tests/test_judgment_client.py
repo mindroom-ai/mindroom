@@ -6,14 +6,18 @@ import asyncio
 import gzip
 import hashlib
 import json
+import ssl
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
+from unittest.mock import Mock
 
+import certifi
 import httpx
 import pytest
 
 import mindroom.judgment.client as client_module
 import mindroom.judgment.execution as execution_module
+from mindroom.http_pool import runtime_http_pool
 from mindroom.judgment.client import (
     _MAX_RESPONSE_BYTES,
     InvalidJudgmentResponseError,
@@ -21,7 +25,6 @@ from mindroom.judgment.client import (
     JudgmentWire,
     _accept_probability,
     _parse_json,
-    aclose_judgment_connections,
 )
 from mindroom.judgment.execution import JudgmentCapacity
 from mindroom.judgment.openai_decisions import OPENAI_DECISIONS
@@ -40,6 +43,7 @@ from mindroom.participation import PARTICIPATION_QUESTION
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
+    from pathlib import Path
 
     from mindroom.judgment.answers import JudgmentResponse
     from mindroom.judgment.client import WireAnswer
@@ -113,14 +117,35 @@ async def test_default_judgments_share_connections_not_their_deadlines(monkeypat
         return httpx.Response(200, content=_response_body())
 
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", respond)
-    try:
+    async with runtime_http_pool.connections():
         for seconds in (1.5, 2.5):
             client = JudgmentClient(api_key="test", wire=SYSTEM_ONE, timeout_seconds=seconds)
             assert (await client.judge(_request(), owner="turn", allow_network=True)).failure is None
         assert seen[0][0] is seen[1][0]
-        assert [timeout for _, timeout in seen] == [1.5, 2.5]
-    finally:
-        await aclose_judgment_connections()
+    assert [timeout for _, timeout in seen] == [1.5, 2.5]
+
+
+async def test_judgments_ignore_the_matrix_ca_override(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Judgment connections use certifi, not the CA file or proxies configured for other services."""
+    roots = ssl.create_default_context(cafile=certifi.where()).get_ca_certs(binary_form=True)
+    ca_file = tmp_path / "matrix-ca.pem"
+    ca_file.write_text(ssl.DER_cert_to_PEM_cert(roots[0]))
+    monkeypatch.setenv("SSL_CERT_FILE", str(ca_file))
+    monkeypatch.setenv("SSL_CERT_DIR", str(tmp_path))
+    create_client = Mock(wraps=httpx.AsyncClient)
+    monkeypatch.setattr(httpx, "AsyncClient", create_client)
+
+    async def respond(_transport: httpx.AsyncHTTPTransport, _request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=_response_body())
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", respond)
+    async with runtime_http_pool.connections():
+        client = JudgmentClient(api_key="synthetic", wire=SYSTEM_ONE)
+        assert (await client.judge(_request(), owner="turn", allow_network=True)).failure is None
+
+    options = create_client.call_args.kwargs
+    assert options["trust_env"] is False
+    assert set(options["verify"].get_ca_certs(binary_form=True)) == set(roots)
 
 
 @pytest.mark.parametrize("probability", [0.0, 0.8, 1.0, True, -0.1, 1.1, "0.9", None, float("nan"), float("inf")])

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import partial
 from typing import Literal
@@ -12,7 +11,7 @@ import httpx
 from pydantic import BaseModel, ValidationError
 
 from mindroom.http_error_detail import error_detail_from_response, validation_error_detail
-from mindroom.http_pool import LoopHttpClient, stateless_http_client
+from mindroom.http_pool import runtime_http_pool, stateless_http_client
 from mindroom.script_runs.wire import (
     SCRIPT_PROTOCOL_VERSION,
     SandboxScriptCancelResponse,
@@ -32,14 +31,9 @@ _TOKEN_HEADER = "x-mindroom-sandbox-token"  # noqa: S105
 _REQUEST_TIMEOUT_SECONDS = 15.0
 _WORKER_TOO_OLD = "This worker image is too old to run workflows. Update it."
 
-__all__ = ["ScriptWorkerClient", "aclose_script_worker_connections"]
+__all__ = ["ScriptWorkerClient"]
 
-_worker_http = LoopHttpClient(partial(stateless_http_client, timeout=_REQUEST_TIMEOUT_SECONDS))
-
-
-async def aclose_script_worker_connections() -> None:
-    """Close the runtime loop's pooled script worker connections."""
-    await _worker_http.aclose()
+_worker_http_client = partial(stateless_http_client, timeout=_REQUEST_TIMEOUT_SECONDS)
 
 
 @dataclass(slots=True)
@@ -139,7 +133,7 @@ class ScriptWorkerClient:
             raise ScriptWorkerError(message)
         try:
             async with (
-                nullcontext(_worker_http.get())
+                runtime_http_pool.client(_worker_http_client)
                 if self.transport is None
                 else httpx.AsyncClient(timeout=_REQUEST_TIMEOUT_SECONDS, transport=self.transport)
             ) as client:

@@ -591,11 +591,23 @@ async def test_service_reuses_the_pr_client_until_stop(tmp_path: Path, monkeypat
         memberships=AgentReplyMembershipIndex(),
         store=store,
     )
+    polls: asyncio.Queue[int] = asyncio.Queue()
+    poll = service._poll_github_prs_once
+
+    async def record_poll() -> int:
+        count = await poll()
+        polls.put_nowait(count)
+        return count
+
+    monkeypatch.setattr(service, "_poll_github_prs_once", record_poll)
     try:
         fake.calls.clear()
-        for _ in range(2):
-            store.nudge_github_pr_checkpoints(["pr-pool"], now=time.time() - 1)
-            assert await service._poll_github_prs_once() == 0
+        store.nudge_github_pr_checkpoints(["pr-pool"], now=time.time() - 1)
+        service.start()
+        assert await asyncio.wait_for(polls.get(), timeout=5) == 0
+        store.nudge_github_pr_checkpoints(["pr-pool"], now=time.time() - 1)
+        service.notify_work()
+        assert await asyncio.wait_for(polls.get(), timeout=5) == 0
         factory.assert_called_once_with()
         assert [etag for path, etag, _ in fake.calls if path == "/repos/org/owned/pulls/5"] == ['"ep"', '"ep"']
         assert not http.is_closed

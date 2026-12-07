@@ -336,12 +336,6 @@ class ReactiveTriggerService:
         if tasks_to_await:
             await asyncio.gather(*tasks_to_await, return_exceptions=True)
         await self._loop.stop()
-        if (poll_task := self._github_pr_poll_task) is not None:
-            self._github_pr_poll_task = None
-            poll_task.cancel()
-            await asyncio.gather(poll_task, return_exceptions=True)
-        if self._github_pr_poller is not None:
-            await self._github_pr_poller.aclose()
         await self.stop_script_checks()
         self._restored_rooms.clear()
         self._refetch_waits.clear()
@@ -538,12 +532,16 @@ class ReactiveTriggerService:
 
     async def _run(self) -> None:
         """Poll trigger sources, drain due firings and health notices on wakeup, and prune hourly."""
-        self._running_loop = asyncio.get_running_loop()
         next_poll_at = 0.0
         next_github_pr_poll_at = 0.0
         next_script_check_poll_at = 0.0
         next_prune_at = time.monotonic() + _PRUNE_INTERVAL_SECONDS
-        try:
+        async with contextlib.AsyncExitStack() as stack:
+            if self._github_pr_poller is not None:
+                await stack.enter_async_context(self._github_pr_poller.connections())
+            # Drain any in-flight poll before the stack closes its client.
+            stack.push_async_callback(self._finish_poll_loop)
+            self._running_loop = asyncio.get_running_loop()
             await self._run_guarded(
                 self._reconcile_idle_webhook_github_pr_watches,
                 "Reactive trigger github_pr startup reconcile failed",
@@ -590,8 +588,13 @@ class ReactiveTriggerService:
                 with contextlib.suppress(TimeoutError):
                     async with asyncio.timeout(wait_seconds):
                         await self._wake_event.wait()
-        finally:
-            self._running_loop = None
+
+    async def _finish_poll_loop(self) -> None:
+        self._running_loop = None
+        if (poll_task := self._github_pr_poll_task) is not None:
+            self._github_pr_poll_task = None
+            poll_task.cancel()
+            await asyncio.gather(poll_task, return_exceptions=True)
 
     async def _prune_old_firings(self) -> int:
         """Prune finished firing ledger rows older than retention."""
