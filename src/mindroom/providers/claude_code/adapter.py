@@ -185,7 +185,7 @@ class ClaudeCodeProvider:
                 session = await self._rebuild(request, session)
             rests = False
             try:
-                async for event in read_step(session, self.identity, timer):
+                async for event in read_step(session, self.identity, timer, log_payloads=request.log_payloads):
                     answer = session.answer
                     # A process parked on tool calls waits for their results. An idle one waits for the next message
                     # of its conversation, which a request that could call no tool, such as a summary, never gets.

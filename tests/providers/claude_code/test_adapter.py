@@ -1550,6 +1550,61 @@ async def test_a_call_to_a_tool_mindroom_did_not_offer_is_left_to_claude_code(
     assert completed[0].message.tool_calls in (None, [])
 
 
+@pytest.mark.parametrize("request_path", ["initial", "continuation", "rebuild"])
+@pytest.mark.parametrize("log_payloads", [None, True, False], ids=["omitted", "enabled", "disabled"])
+async def test_unoffered_tool_warning_uses_the_current_requests_payload_policy(
+    tmp_path: Path,
+    request_path: str,
+    log_payloads: bool | None,
+) -> None:
+    """Decoded model tool names are payloads; each request decides whether its warning may log them."""
+    name = "unknown-output-canary-8372"
+    steps = [
+        {"tools": [{"id": "toolu_x", "raw_name": name, "input": {}, "unknown": True}]},
+        {"text": "Saw {toolu_x}"},
+    ]
+    if request_path == "initial":
+        cli = fake_cli(tmp_path, {"turns": [steps]})
+    elif request_path == "continuation":
+        cli = fake_cli(tmp_path, {"turns": [[{"tools": [call("toolu_a", "a")]}, *steps]]})
+    else:
+        cli = fake_cli(
+            tmp_path,
+            {"turns": [[{"tools": [call("toolu_a", "a")]}, {"text": "never"}]]},
+            {"turns": [steps]},
+        )
+    provider = cli.provider()
+    messages = [user("Look up the markers.")]
+    if request_path != "initial":
+        # Use the opposite policy on the parked request to catch policy cached on a live session.
+        first = await complete(
+            provider,
+            ModelRequest(messages=messages, tools=[LOOKUP], log_payloads=log_payloads is False),
+        )
+        assert [made["id"] for made in first.message.tool_calls or ()] == ["toolu_a"]
+        messages += [first.message, result("toolu_a", "LILAC-HERON")]
+    request = ModelRequest(messages=messages, tools=[LOOKUP], portable_replay=request_path == "rebuild")
+    if log_payloads is not None:
+        request = replace(request, log_payloads=log_payloads)
+    with capture_logs() as logs:
+        events = await asyncio.wait_for(drain(provider, request), 10)
+
+    warnings = [entry for entry in logs if entry["event"] == "claude_code_unoffered_tool_called"]
+    assert len(warnings) == 1
+    assert warnings[0]["log_level"] == "warning"
+    if log_payloads is False:
+        assert "tool" not in warnings[0]
+        assert name not in str(logs)
+    else:
+        assert warnings[0]["tool"] == name
+    # Logging policy neither offers the unknown tool nor changes the model's resulting answer.
+    assert not any(isinstance(event, ToolCallReady) for event in events)
+    turn = completed_turn(events)
+    assert turn.message.content == f"Saw <tool_use_error>Error: No such tool available: {name}</tool_use_error>"
+    assert turn.message.tool_calls in (None, [])
+    assert len(cli.events("spawn")) == (2 if request_path == "rebuild" else 1)
+
+
 async def test_a_mixed_batch_continues_the_parked_process_after_an_unoffered_call_refusal(tmp_path: Path) -> None:
     """A refusal queued for an unoffered call before a parked offered call does not break continuation."""
     turn = [

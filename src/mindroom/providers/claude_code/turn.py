@@ -96,6 +96,7 @@ class _Step:
     unoffered_message: str | None = None
     has_ledger_output: bool = False
     saw_thinking: bool = False
+    log_payloads: bool = True
 
     def _reported(self) -> list[ModelEvent]:
         partial = add_usage(self.usage, None if self.current is None else _metrics(self.current))
@@ -216,7 +217,7 @@ class _Step:
             self.raw_stop_reason = self.ended
 
     def _keep_call(self, block: ToolUseBlock, session: LiveSession) -> bool:
-        if (call := _tool_call(block, session)) is None:
+        if (call := _tool_call(block, session, log_payloads=self.log_payloads)) is None:
             return False
         self.calls.append(call)
         return True
@@ -259,14 +260,14 @@ class _Step:
         return events
 
 
-def _tool_call(block: ToolUseBlock, session: LiveSession) -> dict[str, Any] | None:
+def _tool_call(block: ToolUseBlock, session: LiveSession, *, log_payloads: bool = True) -> dict[str, Any] | None:
     """Return the call of a MindRoom tool the model wrote, which the process then waits on; None for any other."""
     short = block.name.removeprefix(TOOL_PREFIX)
     name = session.bridge.names.get(short) if block.name.startswith(TOOL_PREFIX) else None
     if name is None:
         # The process has only MindRoom's tools, so Claude Code answers this call with an error the model can correct.
         session.bridge.ignore(block.id)
-        logger.warning("claude_code_unoffered_tool_called", tool=block.name)
+        logger.warning("claude_code_unoffered_tool_called", **({"tool": block.name} if log_payloads else {}))
         return None
     if not session.bridge.made(block.id, short, block.input):
         msg = f"Claude wrote the tool call {block.id} twice."
@@ -331,12 +332,19 @@ def _only_mindrooms_tools(init: dict[str, Any], session: LiveSession) -> bool:
     ]
 
 
-async def read_step(session: LiveSession, identity: ModelIdentity, timer: TurnTimer) -> AsyncIterator[ModelEvent]:
+async def read_step(
+    session: LiveSession,
+    identity: ModelIdentity,
+    timer: TurnTimer,
+    *,
+    log_payloads: bool = True,
+) -> AsyncIterator[ModelEvent]:
     """Yield the events of the next model step of ``session``; the finished turn is the last one.
 
     ``session.answer`` holds the step's answer if the process can be reused, otherwise None.
+    ``log_payloads`` is the current request's policy, never a property of the reusable session.
     """
-    step = _Step()
+    step = _Step(log_payloads=log_payloads)
     while step.stop_reason is None:
         message = await session.process.messages.get()
         if isinstance(message, Exception):
