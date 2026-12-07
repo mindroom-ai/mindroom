@@ -1153,7 +1153,7 @@ async def _prepare_agent_and_prompt(
         runtime_model, build = await build_agent_off_loop(_build_agent, agent_name=agent_name)
         _mark_pipeline_timing(pipeline_timing, "agent_build_ready")
 
-    cli_context: Mapping[str, ContextDocument] = {}
+    system_ctx = ctx
     if build.surface.mode == "minimal":
         minimal = minimal_turn(
             build,
@@ -1169,13 +1169,13 @@ async def _prepare_agent_and_prompt(
             minimal.context_documents,
         )
     else:
-        system_messages = _turn_system_messages(
-            build,
-            replace(ctx, system_enrichment_items=(*ctx.system_enrichment_items, *owner_effects.enrichment)),
-            prompt_parts.session_preamble,
-        )
-        transient_turn_context = render_transient_context(
-            (prompt_parts.transient_turn_context, render_enrichment_block(list(ctx.transient_enrichment_items))),
+        system_ctx = replace(ctx, system_enrichment_items=(*ctx.system_enrichment_items, *owner_effects.enrichment))
+        system_messages, transient_turn_context, cli_context = (
+            _turn_system_messages(build, system_ctx, prompt_parts.session_preamble),
+            render_transient_context(
+                (prompt_parts.transient_turn_context, render_enrichment_block(list(ctx.transient_enrichment_items))),
+            ),
+            {},
         )
     prepared_execution = await prepare_agent_execution_context(
         ctx,
@@ -1200,7 +1200,7 @@ async def _prepare_agent_and_prompt(
     system_messages = await _system_messages_after_compaction(
         system_messages,
         build,
-        ctx,
+        system_ctx,
         config,
         runtime_paths,
         scope_context,
