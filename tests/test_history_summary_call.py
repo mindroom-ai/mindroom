@@ -586,6 +586,9 @@ def test_build_summary_input_normal_run_omits_non_summary_metadata() -> None:
         CONTINUED_RUNS_METADATA_KEY: ["earlier-attempt-id"],
         "mindroom_received_delegations": ["not-for-summary"],
         "mindroom_direct_child_runs": {"child": {"execution_identity": {}, "storage_bindings": {}}},
+        "workflow_peer_ack_seqs": [1, 2],
+        "workflow_peer_continued": True,
+        "workflow_peer_continued_answer": "Internal copy of the final answer",
         "model_params": {"temperature": 0.2},
         PRIOR_USAGE_RUN_METADATA_KEY: {"input_tokens": 100, "output_tokens": 5},
     }
@@ -603,6 +606,8 @@ def test_build_summary_input_normal_run_omits_non_summary_metadata() -> None:
     assert run.metadata == metadata
     assert "mindroom_received_delegations" not in summary_input
     assert "mindroom_direct_child_runs" not in summary_input
+    assert "workflow_peer_" not in summary_input
+    assert "Internal copy of the final answer" not in summary_input
     assert "storage_bindings" not in summary_input
     assert "model_params" not in summary_input
     assert PRIOR_USAGE_RUN_METADATA_KEY not in summary_input

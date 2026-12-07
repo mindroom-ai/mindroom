@@ -226,6 +226,8 @@ A turn that may not start, for example because the model name is unknown or the 
 If `name="reviewer"` is a configured agent but `agent_name` is omitted, the run logs `name="reviewer" only labels or addresses the node; it does not select an agent. Use agent_name="reviewer" to run that agent.`
 Stopping one agent from the Sub-agents panel fails only that call with kind `cancelled`; the run goes on.
 An agent that had started a tool call ends `indeterminate` instead, however its turn ended: it failed, it ran out of its `timeout`, or it was stopped, alone or with its run.
+On an indeterminate agent call, `exc.cause == "timeout"` explains that the turn ran out of time; `exc.cause` is otherwise `None`.
+`exc.kind` still governs replay safety: `indeterminate` means check for side effects before retrying, regardless of `exc.cause`.
 No resume runs it again without `rerun`.
 A turn whose record shows that it started no tool call keeps its kind and runs again on resume.
 A Stop while background jobs are off cannot read an agent's turn, so an agent that was given a job ends `indeterminate` then too.
@@ -368,7 +370,7 @@ Every agent running inside a workflow automatically receives the run-scoped `wor
 
 ```text
 send_peer_message(to, text)        send to an agent's name, "*" (all unfinished agents), or "script"
-read_peer_messages(wait_seconds=0) return {messages: [{from, text, sent_at}], note?}; waits for the first one
+read_peer_messages(wait_seconds=0) return unread {messages: [{from, text, sent_at}], note?}; wait if wait_seconds > 0
 list_peers()                       return id, name, status and label of every current agent and session in the run
 get_shared_state(key=None)         read one key with its version, or all keys as {key: value}
 set_shared_state(key, value, expected_version=None)  write a JSON value, optionally requiring a version match
@@ -383,13 +385,13 @@ from mindroom.workflow import agent, parallel
 def main(args):
     fe, be = parallel([
         lambda: agent(
-            "Build the frontend. Message 'backend' to agree on the API contract, "
-            "wait with read_peer_messages(wait_seconds=600) for their reply, then implement.",
+            "Message 'backend' to agree on the API contract. If their reply hasn't arrived, "
+            "wait with read_peer_messages(wait_seconds=20). Then build the frontend.",
             name="frontend",
         ),
         lambda: agent(
-            "Build the backend. Wait for 'frontend' with read_peer_messages(wait_seconds=600), "
-            "agree on the API contract, then implement.",
+            "Agree on the API contract with 'frontend'. If you haven't received their proposal, "
+            "wait with read_peer_messages(wait_seconds=20). Then build the backend.",
             name="backend",
         ),
     ])
@@ -400,9 +402,14 @@ def main(args):
   A message sent to a name that no agent holds yet is held (`held: true`) and delivered when an agent with that name starts, so parallel start order does not matter.
   When multiple agents share a name, each gets its own copy, and `"*"` reaches every unfinished agent other than the sender.
   Sending to a name whose agents have all finished fails with `'<name>' has finished and will not read this. Use spawn() to keep an agent you want to talk to.`
-- **Exactly once.** Every peer message, read cursor update, and shared-state operation runs in a single transaction keyed by its operation ID.
+- **Delivery.** Running agents that can read peer mail without approval receive unread messages before their next model step without polling.
+  Messages are delivered in order and acknowledged when the model answers. Mail that does not fit in the request stays unread.
+  Mail that arrives during a final reply can prompt one extra step if it fits and the agent has requests left.
+  `read_peer_messages()` only returns mail the agent has not already received; use `wait_seconds` when it needs to wait for new mail.
+  Between `spawn()` turns, waiting mail is added to the next `session.send()` prompt and marked read before the model answers, without the next-step delivery checks.
+- **Exactly once.** Peer sends, explicit inbox reads, and shared-state operations run in transactions keyed by their operation IDs.
   A provider retry of the same tool call returns the saved result without repeating the operation; a reused call ID in a continued turn or with different arguments is a new operation.
-  Script peer calls replay their saved results on resume like other SDK calls.
+  Script `send`, `inbox`, `state.get` and `state.set` calls are saved as run nodes and replayed on resume like other SDK calls.
 - **Reruns.** When an agent runs again as a new generation, unread outgoing messages from its earlier generation are withdrawn, and the new generation starts its read cursor at 0 so it sees what its predecessor saw.
 - **Waiting.** `read_peer_messages(wait_seconds)` and `inbox(wait_seconds)` wake on the first message and end when mail arrives or after `wait_seconds`.
   While waiting, the node releases its concurrency slot and shows `waiting` on `peer` (which does not mark the run as waiting for a person).

@@ -2,12 +2,14 @@ from mindroom.workflow import agent, parallel, phase, state
 
 def backend(feature):
     return agent(f"Build the API for: {feature}\nBefore you write code, agree on the JSON contract with the agent named "
-                 "'frontend': send_peer_message('frontend', ...), then read_peer_messages(wait_seconds=600) for its reply. "
+                 "'frontend': send_peer_message('frontend', ...). If its reply hasn't arrived, wait with "
+                 "read_peer_messages(wait_seconds=20). "
                  "Save the agreed contract with set_shared_state('contract', ...).", name="backend")
 
 def frontend(feature):
     return agent(f"Build the UI for: {feature}\nThe agent named 'backend' will propose a JSON contract: "
-                 "read_peer_messages(wait_seconds=600), push back where it does not fit the UI, then build against it.",
+                 "use read_peer_messages(wait_seconds=20) if it hasn't arrived, push back where it does not fit "
+                 "the UI, then build against it.",
                  name="frontend")
 
 def main(args):

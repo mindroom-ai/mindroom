@@ -35,6 +35,7 @@ if TYPE_CHECKING:
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity
 
 __all__ = [
+    "agent_rooms_preserved",
     "authorize_prepared_tool_call",
     "check_prepared_catalog_authority",
     "require_original_toolkit",
@@ -371,6 +372,12 @@ def _call_approval_authority(
         config.tool_approval.model_dump(exclude={"rules"}),
         *((name, effective_tool_approval_policy(config, name, agent_name=catalog.agent_name)) for name in names),
     )
+
+
+def agent_rooms_preserved(original: Config, current: Config, agent_name: str) -> bool:
+    """Check that the agent still exists and has not lost any of its original rooms."""
+    old_agent, current_agent = original.agents.get(agent_name), current.agents.get(agent_name)
+    return old_agent is not None and current_agent is not None and set(old_agent.rooms) <= set(current_agent.rooms)
 
 
 def _active_room_not_removed(old_rooms: list[str], new_rooms: list[str], context: ToolRuntimeContext) -> bool:

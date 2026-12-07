@@ -7,12 +7,14 @@ import hashlib
 import json
 from collections import Counter
 from contextlib import closing, contextmanager
+from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import uuid4
 
 from mindroom.config.main import Config  # noqa: TC001  # resolved by tool contract introspection
 from mindroom.constants import RuntimePaths  # noqa: TC001  # resolved by tool contract introspection
+from mindroom.custom_tools._model_catalog import format_model_catalog
 from mindroom.delegation.lifecycle import running_child_id, running_child_run
 from mindroom.delegation.state import child_execution_identity
 from mindroom.matrix.event_types import WORKFLOW_ANSWER_EVENT_TYPE
@@ -89,6 +91,7 @@ if TYPE_CHECKING:
 
     from mindroom.tool_jobs.runtime import BackgroundJob, ToolJobRuntime
     from mindroom.tool_system.runtime_context import ToolExecutionContext
+    from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.workflow_runs.engine import WorkflowEngine
     from mindroom.workflow_runs.models import WorkflowNode
 
@@ -107,7 +110,7 @@ Run durable Python. `start` with one of `source`, `path`, or saved `name` (optio
         return spawn("editor", system_prompt="Edit the report").ask(str([notes, checks]))
 
 agent(task, *, agent_name=None, title=None, name=None, model=None, system_prompt=None, schema=None, minimal=False, output_path=None, ...): fresh copy by default; title only labels, name addresses peers. shell(cmd) -> .ok, .exit_code, .output. tool("kit.fn", **kwargs) calls tools. status(text) updates live run progress. Return text or JSON; MindRoom calls main(args). Resume replays Python and reuses saved calls: write via shell/tool/agent; check indeterminate effects before rerun.
-Call workflow_read(action="help") only for advanced features (peers, shared state, schemas, saved workflows) or the model/agent catalog.
+Call workflow_read(action="help") for advanced features (peers, shared state, schemas), saved workflows, and available agents and models.
 """
 _WORKFLOW_SDK_GUIDE = """\
 Advanced workflow reference
@@ -121,7 +124,7 @@ Advanced workflow reference
 - phase(title) labels calls (also a context manager); log(text) appends a progress line. status(text) replaces live run progress; status(None) or status("") clears it. now() and random() are remembered across resumes (UTC datetime and float in [0, 1)). tool and shell accept cached=False to repeat external checks on resume.
 - Resume reuses results until a changed call (unchanged fan-out branches are retained). Only proven-unstarted effects auto-retry; indeterminate calls may have written. Inspect workflow_read(action="node") and verify effects before authorizing rerun=["n4"]. workflow_read(action="get") shows status, usage and logs. max_cost_usd stops new calls at the limit, lets active calls finish, and interrupts the run; resume with a higher cap. Top-level room starts normally return jobs; nested/headless calls wait for the report. Room approvals pause the waiting lane.
 - Pass mindroom_output_path="..." to workflow_read(action="node") to save the full node detail as JSON.
-- Save by run_id and name (1-64 chars, [a-z0-9][a-z0-9_-]{0,63}); document with module docstring and ARGS mapping. Start a saved name, or use run(name, args=None) within a script. Use short 3-6 word titles. Model names below allow name@level where supported.
+- Save by run_id and name (1-64 chars, [a-z0-9][a-z0-9_-]{0,63}); document with module docstring and ARGS mapping. Start a saved name, or use run(name, args=None) within a script. Use short 3-6 word titles. For model=, use a listed name or name@level, not the ID in parentheses.
 """
 _OWN_RUN = "A call of a run cannot cancel that run or one it is inside. Return from main() or raise to end the script."
 _AT_MOST_ONE_SOURCE = "Give at most one of source or path."
@@ -225,6 +228,22 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
         self._authoring_context = (runtime_config, agent_name, current_room_id, runtime_paths)
         super().__init__(name="workflow")
 
+    def offered_function(self, function: ToolFunction) -> ToolFunction:
+        """List model choices in the source parameter, outside Claude Code's tool description limit."""
+        config = self._authoring_context[0]
+        if function.name != _WORKFLOW_WRITE or config is None or not config.models:
+            return function
+        properties = function.parameters["properties"]
+        source = properties["source"]
+        description = (
+            "For agent(..., model=...), use a configured name or name@level, not the ID in parentheses.\n"
+            f"{format_model_catalog(config.models)}"
+        )
+        if previous := source.get("description"):
+            description = f"{previous}\n{description}"
+        properties = {**properties, "source": {**source, "description": description}}
+        return replace(function, parameters={**function.parameters, "properties": properties})
+
     @tool(offer_background_after=False, offer_output_path=True)
     async def workflow_read(
         self,
@@ -324,10 +343,7 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
                 context.execution_identity.room_id,
                 context.runtime_paths,
             )
-        models = sorted((config.models if config is not None else {}).items())
-        levels = [f"{name}@{model.reasoning.levels[-1]}" for name, model in models if model.reasoning]
-        effort = f" (add an effort as in {levels[0]})" if levels else ""
-        model_names = ", ".join(name for name, _ in models) or "none configured"
+        models = format_model_catalog(config.models if config is not None else {}, prefix="Models")
         agents = config.agents if config is not None else {}
         others = list(agents[agent_name].delegate_to) if agent_name in agents else []
         if paths is not None:
@@ -338,7 +354,7 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
             ]
         saved = await _saved(context) if context is not None else []
         return (
-            f"{_WORKFLOW_SDK_GUIDE}\nModels: {model_names}{effort}."
+            f"{_WORKFLOW_SDK_GUIDE}\n{models or 'Models: none configured.'}"
             f"\nAgents you can run with agent_name=: {', '.join(others) or 'none beyond your own'}."
             f"\nSaved workflows: {json.dumps(saved, ensure_ascii=False)}"
         )

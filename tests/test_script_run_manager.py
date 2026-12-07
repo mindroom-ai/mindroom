@@ -789,19 +789,34 @@ async def test_local_launch_puts_mindroom_agent_first_on_the_script_path(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An unsafe-local script finds the `mindroom-agent` installed beside MindRoom's interpreter."""
+    """An unsafe-local script finds `mindroom-agent` without inheriting the service virtualenv."""
+    service_venv = tmp_path / "service-venv"
+    service_bin = service_venv / "bin"
+    service_bin.mkdir(parents=True)
+    monkeypatch.setattr(sys, "prefix", str(service_venv))
+    monkeypatch.setattr(sys, "base_prefix", str(tmp_path / "base-python"))
+    monkeypatch.setattr(sys, "executable", str(service_bin / "python"))
+    monkeypatch.setenv("VIRTUAL_ENV", str(service_venv))
+    monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", str(service_venv))
+    monkeypatch.setenv("UV_ACTIVE", "1")
+    monkeypatch.setenv("PATH", os.pathsep.join((str(service_bin), os.defpath)))
     manager, _backend, _client = _manager(tmp_path, mode="local")
-    launched_paths: list[str] = []
+    launched_envs: list[dict[str, str]] = []
 
     async def launch_local(*args: object, **kwargs: object) -> ShellRunResult:
-        launched_paths.append(cast("dict[str, str]", kwargs["env"])["PATH"])
+        launched_envs.append(cast("dict[str, str]", kwargs["env"]))
         return await _started(*args, **kwargs)
 
     _fake_local_supervisor(monkeypatch, launch=launch_local)
+    context = _context(tmp_path, mode="local")
 
-    await manager.run(_context(tmp_path, mode="local"), source="print('ok')\n")
+    await manager.run(context, source="print('ok')\n")
 
-    assert [path.split(os.pathsep)[0] for path in launched_paths] == [str(Path(sys.executable).parent)]
+    (env,) = launched_envs
+    assert {name: env[name] for name in ("VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT", "UV_ACTIVE") if name in env} == {}
+    launcher_bin = context.runtime_paths.storage_root / "agent_cli_bin"
+    assert env["PATH"] == os.pathsep.join((str(launcher_bin), os.defpath))
+    assert os.access(launcher_bin / "mindroom-agent", os.X_OK)
 
 
 @pytest.mark.asyncio

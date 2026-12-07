@@ -28,7 +28,7 @@ from tests.tool_job_helpers import JobApprovalCards
 from tests.workflow_helpers import NodeFailed, WorkflowStack, tool_args, workflow_stack
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Mapping
     from pathlib import Path
 
     from mindroom.workflow_runs.models import NodeReceipt
@@ -481,12 +481,12 @@ async def test_queued_call_retrying_owner_readiness_does_not_start_on_stopping_r
     # Hold cancel briefly after _stop_agents pops _places and marks _stopping, then restore owner readiness.
     original_cancel = stack.jobs.request_cancel
 
-    async def slow_cancel(job_id: str) -> object:
+    async def slow_cancel(job_id: str, *, adapter_patch: Mapping[str, object] | None = None) -> None:
         nonlocal ready
         ready = True
         await asyncio.sleep(0.08)
         holder_gate.set()
-        return await original_cancel(job_id)
+        await original_cancel(job_id, adapter_patch=adapter_patch)
 
     monkeypatch.setattr(stack.jobs, "request_cancel", slow_cancel)
     await stack.engine.cancel(stack.run_id, reason="Stopped.")

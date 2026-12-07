@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Literal
 from urllib.parse import urlsplit
 
 from mindroom.constants import runtime_env_path, secret_path_env_names
-from mindroom.runtime_env_policy import SESSION_STORAGE_PATH_ENV
+from mindroom.runtime_env_policy import SESSION_STORAGE_PATH_ENV, shell_path_prepend_entries
 from mindroom.shell import _bwrap, _seatbelt
 from mindroom.shell.environment import (
     SANDBOX_CA_FILE_ENV,
@@ -22,7 +22,6 @@ from mindroom.shell.environment import (
     sandbox_broker_environment,
     sandbox_command_environment,
     sandbox_home_environment,
-    shell_path_prepend_entries,
 )
 
 if TYPE_CHECKING:

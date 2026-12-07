@@ -163,6 +163,9 @@ __all__ = [
     "VOICE_TRANSCRIPT_KEY",
     "WAKE_MENTIONED_KEY",
     "WORKER_RUNTIME_PATH_ENV_NAMES",
+    "WORKFLOW_PEER_ACK_SEQS",
+    "WORKFLOW_PEER_CONTINUED",
+    "WORKFLOW_PEER_CONTINUED_ANSWER",
     "WORKSPACE_ENV_OVERLAY_TRANSIENT_NAMES",
     "WORKSPACE_HOME_CONTRACT_ENV_NAMES",
     "EnvValueSource",
@@ -1087,7 +1090,8 @@ def _sandbox_shell_execution_runtime_env_values(
             process_env=process_env,
         ),
     )
-    return cast("Mapping[str, str]", MappingProxyType(merged_env))
+    cleaned_env = runtime_env_policy.scrub_active_service_venv_env(merged_env, process_env=process_env)
+    return cast("Mapping[str, str]", MappingProxyType(cleaned_env))
 
 
 # Keep the retired "python" name for compatibility with sandbox execution requests.
@@ -1443,6 +1447,9 @@ SUBAGENT_COST_RUN_METADATA_KEY = "mindroom_subagent_cost_usd"
 SUBAGENT_RECEIPTS_RUN_METADATA_KEY = "mindroom_subagent_receipts"
 RECEIVED_DELEGATIONS_KEY = "mindroom_received_delegations"
 DIRECT_CHILD_RUNS_KEY = "mindroom_direct_child_runs"
+WORKFLOW_PEER_ACK_SEQS = "workflow_peer_ack_seqs"
+WORKFLOW_PEER_CONTINUED = "workflow_peer_continued"
+WORKFLOW_PEER_CONTINUED_ANSWER = "workflow_peer_continued_answer"
 # The id a turn's carried cost is kept under when it was stored as one sum, without the ids above.
 LEGACY_COST_ID = "legacy"
 ABSENT_MENTIONED_ENTITIES_ENRICHMENT_KEY = "absent_mentioned_entities"

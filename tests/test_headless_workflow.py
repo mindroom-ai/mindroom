@@ -32,6 +32,8 @@ from mindroom.headless import (
     run_workflow,
     validate_config,
 )
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.types import EVENT_TOOL_RESULT_TRANSFORM
 from mindroom.llm.request_context import current_llm_request_log_context
 from mindroom.providers import model_http_client
 from mindroom.runtime_resolution import resolve_agent_storage
@@ -51,11 +53,13 @@ from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_
 from mindroom.workflow_runs.engine import WorkflowEngine
 from mindroom.workflow_runs.limits import WorkflowLimits
 from mindroom.workflow_runs.models import TERMINAL_RUN_STATES, WorkflowRunState, new_workflow_run_id
+from mindroom.workflow_runs.peers import NodeRef, peek_unread
 from mindroom.workflow_runs.start import reserve_workflow
 from mindroom.workflow_runs.store import WorkflowRunStore, WorkflowRunStoreError
 from tests.budget_helpers import budget_monitor_with_spend
-from tests.conftest import install_model_providers
+from tests.conftest import install_model_providers, publish_hook_plugin
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
+from tests.listener_helpers import record_listener_sockets
 from tests.providers.golden_support import Wire
 from tests.test_headless import _header_config, _last_tool_result, _Reply, _run_headers, _wire_reply
 from tests.test_headless_mcp_minimal import (  # noqa: F401
@@ -68,6 +72,7 @@ from tests.test_headless_mcp_minimal import (  # noqa: F401
 )
 
 if TYPE_CHECKING:
+    import socket
     from collections.abc import AsyncIterator, Callable
     from pathlib import Path
 
@@ -75,12 +80,32 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.hooks.context import ToolResultTransformContext
     from mindroom.tool_system.plugins import ConfigPlugins
     from mindroom.tool_system.runtime_context import DetachedRequesterContext
     from mindroom.workflow_runs.engine import ResumeAccess
     from mindroom.workflow_runs.models import WorkflowRun
 
 pytestmark = pytest.mark.skipif(not background_script_supervision_supported(), reason="Requires process supervision.")
+
+
+_REVIEWER_SOURCE = """
+from mindroom.workflow import agent, send
+
+def main(args):
+    send("reviewer", "Review the appendix")
+    return agent("Review the draft", name="reviewer", minimal=args["minimal"])
+"""
+
+
+def _unread_reviewer_mail(storage: Path, result: WorkflowRun) -> list[str]:
+    (node,) = [node for node in result.nodes if node.name == "reviewer"]
+    reader = NodeRef(node.key, node.generation, "reviewer")
+    with (
+        closing(WorkflowRunStore(storage / "control_state" / "workflow_runs" / "workflow_runs.sqlite3")) as store,
+        peek_unread(store, result.run_id, reader, ("reviewer", "*")) as unread,
+    ):
+        return [mail["text"] for _, mail in unread]
 
 
 @pytest.fixture(autouse=True)
@@ -410,8 +435,9 @@ def main(args):
         if "send mail" in prompt:
             return "mail sent" if last["role"] == "tool" else ("send_peer_message", {"to": "script", "text": "hello"})
         if last["role"] == "tool":
-            assert "A note from the script" in last["content"]
+            assert json.loads(last["content"]) == {"messages": []}
             return "mail read"
+        assert "A note from the script" in last["content"]
         return ("read_peer_messages", {})
 
     wire = _provider(monkeypatch, respond)
@@ -439,6 +465,155 @@ def main(args):
     assert result.usage.input_tokens > 0
     assert result.usage.output_tokens > 0
     assert result.usage.cost_unknown
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("minimal", "withheld"),
+    [(False, True), (True, False), (True, True)],
+    ids=["standard-withheld", "minimal-offered", "minimal-withheld"],
+)
+async def test_headless_peer_delivery_follows_the_offered_read_surface(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    minimal: bool,
+    withheld: bool,
+) -> None:
+    """A CLI-only peer tool can permit delivery; headless approval policy can withhold it in either mode."""
+    config = _config("workflow", "shell")
+    config["models"] = _header_config("chat")["models"]
+    if withheld:
+        config["tool_approval"] = {"rules": [{"match": "read_peer_messages", "action": "require_approval"}]}
+
+    def respond(request: httpx2.Request) -> _Reply:
+        body = json.loads(request.content)
+        tools = {tool["function"]["name"] for tool in body["tools"]}
+        assert "read_peer_messages" not in tools
+        if minimal:
+            assert "bash" in tools
+        assert ("Review the appendix" in json.dumps(body["messages"])) is not withheld
+        return "done"
+
+    wire = _provider(monkeypatch, respond)
+    async with wire.client:
+        result = await run_workflow(
+            config,
+            agent="coder",
+            storage=tmp_path,
+            source=_REVIEWER_SOURCE,
+            args={"minimal": minimal},
+            max_wall_seconds=15,
+        )
+    assert (result.state, result.result) == (WorkflowRunState.COMPLETED, "done"), result.error
+    assert len(wire.requests) == 1
+    assert _unread_reviewer_mail(tmp_path, result) == (["Review the appendix"] if withheld else [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hook_source", ["pinned", "build", "reload", "plugin-reload"])
+async def test_headless_peer_delivery_defers_to_result_hooks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    hook_source: str,
+) -> None:
+    """Detached delivery honors a pinned or assembled hook, and a reload without pinned hooks."""
+
+    @hook(EVENT_TOOL_RESULT_TRANSFORM)
+    async def transform(_ctx: ToolResultTransformContext) -> None:
+        pass
+
+    requester_context = headless._requester_context
+    live: Config | None = None
+    reloads = hook_source in {"reload", "plugin-reload"}
+
+    @asynccontextmanager
+    async def reloadable_context(
+        config: Config,
+        runtime_paths: RuntimePaths,
+        identity: ToolExecutionIdentity,
+        *,
+        plugins: ConfigPlugins,
+    ) -> AsyncIterator[DetachedRequesterContext]:
+        nonlocal live
+        live = config
+        if hook_source == "plugin-reload":
+            publish_hook_plugin(config, runtime_paths, "inbox-policy", [])
+        async with requester_context(config, runtime_paths, identity, plugins=plugins) as context:
+            yield replace(context, hooks=None, config_provider=lambda: live)
+
+    async def reload() -> None:
+        nonlocal live
+        context = get_detached_requester_context()
+        assert live is not None
+        assert context is not None
+        assert context.hooks is None
+        if hook_source == "reload":
+            live = live.model_copy(update={"plugins": []})
+        publish_hook_plugin(live, context.runtime_paths, "inbox-policy", [transform])
+
+    if hook_source != "pinned":
+        monkeypatch.setattr(headless, "_requester_context", reloadable_context)
+    turns = [[Await(reload), *answer("")], answer("done")] if reloads else [answer("done")]
+    model = ScriptedModel(turns)
+    install_model_providers(monkeypatch, {"default": model})
+    result = await run_workflow(
+        _config("workflow", "shell"),
+        agent="coder",
+        storage=tmp_path,
+        source=_REVIEWER_SOURCE,
+        args={"minimal": False},
+        hooks=[] if reloads else [transform],
+    )
+    assert (result.state, result.result) == (WorkflowRunState.COMPLETED, "done"), result.error
+    assert len(model.requests) == (2 if reloads else 1)
+    assert all("Review the appendix" not in message.get_content_string() for message in model.requests[-1].messages)
+    assert _unread_reviewer_mail(tmp_path, result) == ["Review the appendix"]
+
+
+@pytest.mark.asyncio
+async def test_minimal_peer_delivery_rechecks_prepared_catalog_after_reload(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stale detached CLI catalog cannot deliver mail again on an empty-response retry."""
+    requester_context = headless._requester_context
+    live: Config | None = None
+
+    @asynccontextmanager
+    async def reloadable_context(
+        config: Config,
+        runtime_paths: RuntimePaths,
+        identity: ToolExecutionIdentity,
+        *,
+        plugins: ConfigPlugins,
+    ) -> AsyncIterator[DetachedRequesterContext]:
+        nonlocal live
+        live = config
+        async with requester_context(config, runtime_paths, identity, plugins=plugins) as context:
+            yield replace(context, config_provider=lambda: live)
+
+    async def reload() -> None:
+        # A detached prepared catalog is scoped to the original snapshot, even if approval policy did not change.
+        nonlocal live
+        assert live is not None
+        live = live.model_copy()
+
+    monkeypatch.setattr(headless, "_requester_context", reloadable_context)
+    model = ScriptedModel([[Await(reload), *answer("")], answer("done")])
+    install_model_providers(monkeypatch, {"default": model})
+    result = await run_workflow(
+        _config("workflow", "shell"),
+        agent="coder",
+        storage=tmp_path,
+        source=_REVIEWER_SOURCE,
+        args={"minimal": True},
+    )
+    assert (result.state, result.result) == (WorkflowRunState.COMPLETED, "done"), result.error
+    first, retry = model.requests
+    assert any(message.meta.runtime_event == "workflow_peer" for message in first.messages)
+    assert not any(message.meta.runtime_event == "workflow_peer" for message in retry.messages)
+    assert _unread_reviewer_mail(tmp_path, result) == ["Review the appendix"]
 
 
 @pytest.mark.asyncio
@@ -555,13 +730,22 @@ async def _wait_for_process_exit(pid: int) -> None:
             await asyncio.sleep(0.03)
 
 
-async def _closed_socket_and_dead_process(info: dict[str, Any]) -> None:
+def _active_workflow_listener_count() -> int:
+    return sum(task.get_name() == "headless_workflow_gateway" for task in asyncio.all_tasks())
+
+
+async def _assert_workflow_teardown(
+    info: dict[str, Any],
+    sockets: list[tuple[socket.socket, int]],
+    *,
+    remaining_listeners: int = 0,
+) -> None:
+    port = urlsplit(info["url"]).port
+    assert port is not None
+    [sock] = [sock for sock, bound_port in sockets if bound_port == port]
+    assert sock.fileno() == -1
+    assert _active_workflow_listener_count() == remaining_listeners
     await _wait_for_process_exit(info["pid"])
-    url = urlsplit(info["url"])
-    assert url.hostname is not None
-    assert url.port is not None
-    with pytest.raises(ConnectionRefusedError):
-        await asyncio.open_connection(url.hostname, url.port)
 
 
 async def _assert_isolated_capabilities(
@@ -591,6 +775,7 @@ async def test_shared_storage_isolates_jobs_headers_workdirs_and_mcp(
     mcp_script: Path,  # noqa: F811 - imported fixture
 ) -> None:
     """Both roots keep live jobs while a foreign bearer is rejected and one root is independently cancelled."""
+    created = record_listener_sockets(monkeypatch)
     storage = tmp_path / "storage"
     left, right = tmp_path / "left", tmp_path / "right"
     for workdir in (left, right):
@@ -655,12 +840,13 @@ def main(args):
         left_run.cancel()
         with pytest.raises(asyncio.CancelledError):
             await left_run
-        await _closed_socket_and_dead_process(li)
+        await _assert_workflow_teardown(li, created, remaining_listeners=1)  # The right workflow is still serving.
         await _wait_for_process_exit(int((left / "shell.pid").read_text()))
         assert _assert_stopped(storage, li["attempt"]) is WorkflowRunState.CANCELLED
         assert not right_run.done()
         (right / "release").touch()
         result = await right_run
+    assert _active_workflow_listener_count() == 0
     assert (result.state, result.error) == (WorkflowRunState.COMPLETED, None), result
     assert isinstance(result.result, list)
     assert "right:script" in str(result.result[0])
@@ -831,8 +1017,13 @@ async def test_bad_workflow_arguments(tmp_path: Path, options: dict[str, Any], m
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("termination", ["silent", "deadline", "caller"])
-async def test_workflow_process_and_socket_are_settled(tmp_path: Path, termination: str) -> None:
+async def test_workflow_process_and_socket_are_settled(
+    tmp_path: Path,
+    termination: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A shim exit without /finish, a deadline, and caller cancellation all settle the owned attempt."""
+    created = record_listener_sockets(monkeypatch)
     storage, marker = tmp_path / "storage", tmp_path / "ready.json"
     source = (
         _READY_SOURCE
@@ -870,7 +1061,7 @@ def main(args):
             assert result.state is expected
             assert ("max_wall_seconds" if termination == "deadline" else "without") in (result.error or "")
     info = json.loads(marker.read_text())
-    await _closed_socket_and_dead_process(info)
+    await _assert_workflow_teardown(info, created)
     assert _assert_stopped(storage, info["attempt"]) is expected
 
 
@@ -1139,7 +1330,9 @@ asyncio.run(run_workflow(json.loads(config), agent="coder", storage=Path(storage
             assert recovered.attempt == live.attempt
     assert not list((directory / "locks").glob("*.lock"))
     info = json.loads(ready.read_text())
-    await _closed_socket_and_dead_process(info)
+    # The OS closes the caller's sockets on exit; only the worker needs a separate check.
+    assert caller.returncode is not None
+    await _wait_for_process_exit(info["pid"])
     assert _assert_stopped(storage, info["attempt"]) is recovered.state
 
 
@@ -1291,6 +1484,7 @@ async def test_cancelling_a_send_drains_its_workflow_and_keeps_the_session_usabl
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Cancellation drains both the script process and its waiting model node before another send starts."""
+    created = record_listener_sockets(monkeypatch)
     marker = tmp_path / "ready.json"
     node_started = asyncio.Event()
 
@@ -1318,7 +1512,7 @@ async def test_cancelling_a_send_drains_its_workflow_and_keeps_the_session_usabl
             with pytest.raises(asyncio.CancelledError):
                 await send
         info = json.loads(marker.read_text())
-        await _closed_socket_and_dead_process(info)
+        await _assert_workflow_teardown(info, created)
         assert _assert_stopped(tmp_path, info["attempt"]) is WorkflowRunState.CANCELLED
         assert not list((tmp_path / "control_state" / "workflow_runs" / "locks").iterdir())
         assert (await session.send("Continue")).text == "Still here"
