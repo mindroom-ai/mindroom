@@ -6,15 +6,7 @@ import time
 from typing import TYPE_CHECKING
 
 from mindroom.external_triggers.store import ExternalTriggerRecord, ExternalTriggerStore, ExternalTriggerStoreError
-from mindroom.reactive_triggers.models import (
-    ExternalEventSourceSpec,
-    GitHubPRCheckpoint,
-    GitHubPRSourceSpec,
-    ReactiveTriggerRecord,
-    RoomCursor,
-    RoomMessageSourceSpec,
-    ThreadTagSourceSpec,
-)
+from mindroom.reactive_triggers.models import ExternalEventSourceSpec, ReactiveTriggerRecord
 from mindroom.reactive_triggers.store import ReactiveTriggerLimitError, ReactiveTriggerStore
 from mindroom.requester_identity import equivalent_requester_ids
 from mindroom.thread_tags import get_thread_tags
@@ -27,6 +19,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.event_sources import EventSourceRegistry
+    from mindroom.reactive_triggers.models import ThreadTagSourceSpec
 
 __all__ = [
     "EXPIRED_TRIGGER_REENABLE_ERROR",
@@ -37,7 +30,6 @@ __all__ = [
     "get_trigger_record",
     "is_trigger_owner",
     "read_thread_tag_present",
-    "refresh_reactive_state_on_reenable",
     "set_trigger_enabled_sync",
 ]
 
@@ -106,32 +98,6 @@ async def read_thread_tag_present(client: nio.AsyncClient, source: ThreadTagSour
     return tag_state is not None and source.tag.lower() in {tag.lower() for tag in tag_state.tags}
 
 
-def refresh_reactive_state_on_reenable(
-    reactive_store: ReactiveTriggerStore,
-    record: ReactiveTriggerRecord,
-    *,
-    now: float,
-    refreshed_tag_present: bool | None,
-) -> None:
-    """Refresh cursor or checkpoint before re-enabling a disabled reactive trigger."""
-    if isinstance(record.source, RoomMessageSourceSpec):
-        reactive_store.advance_room_cursor(
-            record.trigger_id,
-            RoomCursor(created_ts=int(now * 1000), logical_event_id=""),
-            expected_rule_uid=record.rule_uid,
-        )
-    elif isinstance(record.source, ThreadTagSourceSpec) and refreshed_tag_present is not None:
-        reactive_store.update_thread_checkpoint_and_enqueue(
-            record.trigger_id,
-            tag_present=refreshed_tag_present,
-            state_event_id=None,
-            expected_rule_uid=record.rule_uid,
-        )
-    elif isinstance(record.source, GitHubPRSourceSpec):
-        refreshed = GitHubPRCheckpoint(next_poll_at=now, updated_at=now)
-        reactive_store.upsert_github_pr_checkpoint(record.trigger_id, refreshed, expected_rule_uid=record.rule_uid)
-
-
 def _not_found(trigger_id: str) -> ExternalTriggerStoreError:
     return ExternalTriggerStoreError(f"external trigger not found: {trigger_id}")
 
@@ -177,13 +143,6 @@ def set_trigger_enabled_sync(
     now = time.time()
     if enabled and record.expires_at is not None and now >= record.expires_at:
         raise ReactiveTriggerLimitError(EXPIRED_TRIGGER_REENABLE_ERROR)
-    if enabled and not record.enabled:
-        refresh_reactive_state_on_reenable(
-            reactive_store,
-            record,
-            now=now,
-            refreshed_tag_present=refreshed_tag_present,
-        )
     pol = config.triggers
     caps = {
         "max_per_owner": pol.max_reactive_triggers_per_owner,
@@ -195,6 +154,8 @@ def set_trigger_enabled_sync(
         enabled,
         expected_rule_uid=record.rule_uid,
         authorize=authorize_reactive,
+        refresh_state_on_reenable=True,
+        refreshed_tag_present=refreshed_tag_present,
         **caps,
     )
     if updated is None:

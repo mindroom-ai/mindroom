@@ -833,6 +833,39 @@ def test_editing_active_triggers_over_lowered_owner_quota(tmp_path: Path) -> Non
     assert enabled.enabled
 
 
+@pytest.mark.parametrize("operation", ["set_enabled", "update_trigger"])
+def test_reenable_rolls_back_if_checkpoint_refresh_fails(tmp_path: Path, operation: str) -> None:
+    """Failing to save the refreshed checkpoint also rolls back activation."""
+    store = ReactiveTriggerStore(_runtime_paths(tmp_path))
+    checkpoint = ThreadCheckpoint(tag_present=False, state_event_id="$old", updated_at=1000.0)
+    paused = _make_record(
+        source=ThreadTagSourceSpec(room_id=_ROOM_A, thread_id="$thread"),
+        enabled=False,
+        disabled_reason="manual",
+    )
+    store.create_trigger(paused, initial_checkpoint=checkpoint)
+    with closing(sqlite3.connect(store.db_path)) as conn, conn:
+        conn.execute(
+            "CREATE TRIGGER reject_checkpoint BEFORE INSERT ON thread_checkpoints "
+            "BEGIN SELECT RAISE(ABORT, 'checkpoint write rejected'); END",
+        )
+
+    if operation == "set_enabled":
+        with pytest.raises(sqlite3.IntegrityError, match="checkpoint write rejected"):
+            store.set_enabled(paused.trigger_id, True, refresh_state_on_reenable=True, refreshed_tag_present=True)
+    else:
+        active = paused.model_copy(update={"enabled": True, "disabled_reason": None})
+        with pytest.raises(sqlite3.IntegrityError, match="checkpoint write rejected"):
+            store.update_trigger(
+                active,
+                update_enabled=True,
+                refresh_state_on_reenable=True,
+                refreshed_tag_present=True,
+            )
+    assert store.get_trigger(paused.trigger_id) == paused
+    assert store.get_thread_checkpoint(paused.trigger_id) == checkpoint
+
+
 def test_prune_old_firings_removes_only_old_safe_retired_triggers(tmp_path: Path) -> None:
     """TTL pruning preserves manual and active rules, recent retirements, and in-flight firings."""
     store = ReactiveTriggerStore(_runtime_paths(tmp_path))
@@ -929,6 +962,37 @@ def test_prune_old_firings_only_protects_outstanding_notices(tmp_path: Path, not
         assert store.get_trigger(watch.trigger_id) is not None
         (outstanding,) = store.list_due_health_notices(now=2000.0)
         assert outstanding.id == notice.id
+
+
+def test_prune_old_firings_discards_expired_notices_but_keeps_closed_pr_notices(tmp_path: Path) -> None:
+    """Outstanding notices only protect old retired rules that have not expired."""
+    store = ReactiveTriggerStore(_runtime_paths(tmp_path))
+    source = GitHubPRSourceSpec(repo="org/repo", number=1)
+    cp = GitHubPRCheckpoint(updated_at=1100.0)
+    for trigger_id, expiry in (("expired", 1200.0), ("closed", None)):
+        watch = store.create_trigger(_make_record(trigger_id=trigger_id, source=source, expires_at=expiry))
+        assert store.record_github_pr_error(
+            trigger_id,
+            cp,
+            error_code="unavailable",
+            error_message=None,
+            expected_rule_uid=watch.rule_uid,
+        )
+    store.update_github_pr_checkpoint_and_enqueue(
+        "closed",
+        cp.model_copy(update={"pr_state": "closed"}),
+        disable_reason="pr_closed",
+    )
+    expired_notice, closed_notice = store.list_due_health_notices(now=2000.0)
+    assert expired_notice.trigger_id == "expired"
+    assert expired_notice.failure_sent_at is None
+    assert closed_notice.trigger_id == "closed"
+    assert closed_notice.recovered_at == 1100.0
+
+    assert store.prune_old_firings(retention_seconds=500.0, now=2000.0) == 0
+    assert store.get_trigger("expired") is None
+    assert store.get_trigger("closed") is not None
+    assert store.list_due_health_notices(now=2000.0) == [closed_notice]
 
 
 def test_prune_old_firings_does_not_retire_future_expiry_with_negative_retention(tmp_path: Path) -> None:

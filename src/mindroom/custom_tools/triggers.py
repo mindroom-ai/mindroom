@@ -67,7 +67,6 @@ from mindroom.reactive_triggers.management import (
     get_trigger_record,
     is_trigger_owner,
     read_thread_tag_present,
-    refresh_reactive_state_on_reenable,
     set_trigger_enabled_sync,
 )
 from mindroom.reactive_triggers.matching import (
@@ -1848,19 +1847,14 @@ class TriggersTools(Toolkit):
 
         def _persist() -> ReactiveTriggerRecord:
             reactive_store = ReactiveTriggerStore(context.runtime_paths)
-            if not isinstance(existing.source, ScriptCheckSourceSpec) and reenabling:
-                refresh_reactive_state_on_reenable(
-                    reactive_store,
-                    existing,
-                    now=now,
-                    refreshed_tag_present=refreshed_tag_present,
-                )
             pol = context.config.triggers
             updated = reactive_store.update_trigger(
                 validated,
                 expected_rule_uid=existing.rule_uid,
                 authorize=(partial(call.authorize, reactive_lookup=True) if call.scoped else None),
                 update_enabled=args["enabled"] is not None,
+                refresh_state_on_reenable=True,
+                refreshed_tag_present=refreshed_tag_present,
                 max_per_owner=pol.max_reactive_triggers_per_owner,
                 max_github_pr_per_owner=pol.max_github_pr_watches_per_owner,
                 max_script_check_per_owner=pol.max_script_checks_per_owner,

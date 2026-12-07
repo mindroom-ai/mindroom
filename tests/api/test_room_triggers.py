@@ -661,19 +661,21 @@ def test_reenable_refreshes_cursor_and_tag_checkpoint_wakes_drain_and_bounds_tag
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Re-enabling disabled reactive triggers refreshes cursor/checkpoint, wakes drain, and times out to 503."""
+    """Only a successful re-enable refreshes cursor/checkpoint and wakes drain; tag reads can time out."""
     tag_event = {
         "type": THREAD_TAGS_EVENT_TYPE,
         "state_key": '["$thread_root","resolved"]',
         "content": {"set_by": ALICE, "set_at": "2026-11-24T12:00:00Z"},
     }
-    h = _Harness(tmp_path, room_state_events={ROOM_A: [tag_event]})
+    h = _Harness(tmp_path, room_state_events={ROOM_A: [tag_event]}, max_reactive_triggers_per_owner=1)
+    old_cursor = RoomCursor(created_ts=1_000, logical_event_id="$stale")
+    old_checkpoint = ThreadCheckpoint(tag_present=False, state_event_id="$old", updated_at=100.0)
     h.add_reactive(
         "tr_msg",
         RoomMessageSourceSpec(room_id=ROOM_A),
         enabled=False,
         disabled_reason="manual",
-        initial_cursor=RoomCursor(created_ts=1_000, logical_event_id="$stale"),
+        initial_cursor=old_cursor,
     )
     h.add_reactive(
         "tr_tag",
@@ -681,8 +683,17 @@ def test_reenable_refreshes_cursor_and_tag_checkpoint_wakes_drain_and_bounds_tag
         enabled=False,
         disabled_reason="once_consumed",
         once=True,
-        initial_checkpoint=ThreadCheckpoint(tag_present=False, state_event_id="$old", updated_at=100.0),
+        initial_checkpoint=old_checkpoint,
     )
+    h.add_reactive("tr_active", RoomMessageSourceSpec(room_id=ROOM_A))
+    for trigger_id in ("tr_msg", "tr_tag"):
+        rejected = h.req("PATCH", ROOM_A, ALICE, trigger_id, {"enabled": True})
+        assert rejected.status_code == 409
+        assert rejected.json()["detail"] == f"Owner {ALICE} reached reactive trigger limit (1)"
+    assert h.reactive_store.get_room_cursor("tr_msg") == old_cursor
+    assert h.reactive_store.get_thread_checkpoint("tr_tag") == old_checkpoint
+    h.wake_reactive.assert_not_called()
+    assert h.req("DELETE", ROOM_A, ALICE, "tr_active").status_code == 204
 
     before_ms = int(time.time() * 1000)
     msg_resp = h.req("PATCH", ROOM_A, ALICE, "tr_msg", {"enabled": True})
@@ -692,6 +703,7 @@ def test_reenable_refreshes_cursor_and_tag_checkpoint_wakes_drain_and_bounds_tag
     assert cursor.created_ts >= before_ms
     assert cursor.logical_event_id == ""
     assert h.wake_reactive.call_count == 1
+    assert h.req("PATCH", ROOM_A, ALICE, "tr_msg", {"enabled": False}).status_code == 200
 
     tag_resp = h.req("PATCH", ROOM_A, ALICE, "tr_tag", {"enabled": True})
     assert (tag_resp.status_code, tag_resp.json()["enabled"], tag_resp.json()["disabled_reason"]) == (200, True, None)
@@ -715,7 +727,14 @@ def test_reenable_refreshes_cursor_and_tag_checkpoint_wakes_drain_and_bounds_tag
 def test_github_pr_trigger_projects_with_pr_closed_reopen_on_fire_and_reenable_reseeds(tmp_path: Path) -> None:
     """Room triggers API surfaces github_pr rows cleanly and re-enabling resets seeded=False on the checkpoint."""
     h = _Harness(tmp_path)
-    h.add_reactive(
+    checkpoint = GitHubPRCheckpoint(
+        head_sha="deadbeef",
+        seeded=True,
+        next_poll_at=9_999_999_999.0,
+        consecutive_errors=3,
+        updated_at=1_764_000_100.0,
+    )
+    watch = h.add_reactive(
         "tr_pr_42",
         GitHubPRSourceSpec(repo="matrix-org/synapse", number=42),
         description="Watch PR matrix-org/synapse#42",
@@ -723,17 +742,21 @@ def test_github_pr_trigger_projects_with_pr_closed_reopen_on_fire_and_reenable_r
         draft_only=True,
         thread_id="$thread_root",
         reopen_on_fire=True,
-        enabled=False,
-        disabled_reason="pr_closed",
-        initial_github_pr_checkpoint=GitHubPRCheckpoint(
-            head_sha="deadbeef",
-            pr_state="closed",
-            seeded=True,
-            next_poll_at=9_999_999_999.0,
-            consecutive_errors=3,
-            updated_at=1_764_000_100.0,
-        ),
+        initial_github_pr_checkpoint=checkpoint,
     )
+    assert h.reactive_store.record_github_pr_error(
+        watch.trigger_id,
+        checkpoint,
+        error_code="unavailable",
+        error_message=None,
+        expected_rule_uid=watch.rule_uid,
+    )
+    h.reactive_store.update_github_pr_checkpoint_and_enqueue(
+        watch.trigger_id,
+        checkpoint.model_copy(update={"pr_state": "closed"}),
+        disable_reason="pr_closed",
+    )
+    assert len(h.reactive_store.list_due_health_notices()) == 1
 
     resp = h.req("GET", ROOM_A, ALICE)
     assert resp.status_code == 200
@@ -757,21 +780,38 @@ def test_github_pr_trigger_projects_with_pr_closed_reopen_on_fire_and_reenable_r
     assert cp.seeded is False
     assert cp.consecutive_errors == 0
     assert cp.next_poll_at <= time.time() + 1.0
+    assert h.reactive_store.list_due_health_notices() == []
     assert h.wake_reactive.call_count == 1
 
 
-def test_reenabling_github_pr_trigger_over_quota_returns_409(tmp_path: Path) -> None:
-    """PATCH enabling a paused github_pr watch returns 409 when max_github_pr_watches_per_owner is reached."""
-    h = _Harness(tmp_path, max_github_pr_watches_per_owner=1)
-    h.add_reactive("tr_pr_paused", GitHubPRSourceSpec(repo="matrix-org/synapse", number=1), enabled=False)
+@pytest.mark.parametrize(
+    ("owner_cap", "pr_cap", "limit"),
+    [(1, 5, "reactive trigger limit"), (5, 1, "GitHub PR watch limit")],
+    ids=["owner", "github_pr"],
+)
+def test_reenabling_github_pr_trigger_over_quota_returns_409(
+    tmp_path: Path,
+    owner_cap: int,
+    pr_cap: int,
+    limit: str,
+) -> None:
+    """A quota-rejected PATCH leaves both the disabled PR watch and its seeded checkpoint unchanged."""
+    h = _Harness(tmp_path, max_reactive_triggers_per_owner=owner_cap, max_github_pr_watches_per_owner=pr_cap)
+    checkpoint = GitHubPRCheckpoint(head_sha="deadbeef", seeded=True, next_poll_at=2000.0, updated_at=1000.0)
+    paused = h.add_reactive(
+        "tr_pr_paused",
+        GitHubPRSourceSpec(repo="matrix-org/synapse", number=1),
+        enabled=False,
+        disabled_reason="manual",
+        initial_github_pr_checkpoint=checkpoint,
+    )
     h.add_reactive("tr_pr_active", GitHubPRSourceSpec(repo="matrix-org/synapse", number=2), enabled=True)
 
     resp = h.req("PATCH", ROOM_A, ALICE, "tr_pr_paused", {"enabled": True})
     assert resp.status_code == 409
-    assert "GitHub PR watch limit" in resp.json()["detail"]
-    paused = h.reactive_store.get_trigger("tr_pr_paused")
-    assert paused is not None
-    assert paused.enabled is False
+    assert limit in resp.json()["detail"]
+    assert h.reactive_store.get_trigger("tr_pr_paused") == paused
+    assert h.reactive_store._get_github_pr_checkpoint("tr_pr_paused") == checkpoint
 
 
 @pytest.mark.parametrize("reason", ["manual", "once_consumed", "pr_closed"])
