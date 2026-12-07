@@ -6,7 +6,7 @@ import asyncio
 import secrets
 import time
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from fastapi import APIRouter, FastAPI, HTTPException, Request, WebSocket
 from pydantic import BaseModel, ConfigDict
@@ -21,10 +21,13 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 __all__ = [
+    "AUTHENTICATED_USER_SCOPE_KEY",
     "SESSION_PROTOCOL",
+    "AuthenticatedMatrixUser",
     "ClientSession",
     "ClientSessionStore",
     "allowed_client_origin",
+    "authenticated_client_user_id",
     "client_session_store",
     "exchange_openid_token",
     "has_any_session_subprotocol",
@@ -46,7 +49,19 @@ _BEARER_PREFIX = "bearer "
 SESSION_PROTOCOL = "mindroom-session"
 _SESSION_TOKEN_PREFIX = f"{SESSION_PROTOCOL}."
 
+AUTHENTICATED_USER_SCOPE_KEY = "mindroom.authenticated_user"
+
 router = APIRouter(prefix="/api/client-sessions")
+
+
+@dataclass(frozen=True, slots=True)
+class AuthenticatedMatrixUser:
+    """Internal identity supplied by authenticated Matrix Olm ingress, never by HTTP headers."""
+
+    user_id: str
+    device_id: str
+    curve25519_key: str
+    transport: Literal["matrix_olm"] = "matrix_olm"
 
 
 @dataclass(frozen=True)
@@ -126,6 +141,12 @@ def client_session_store(app: FastAPI) -> ClientSessionStore:
     if state.client_sessions is None:
         state.client_sessions = ClientSessionStore()
     return state.client_sessions
+
+
+def authenticated_client_user_id(request: Request) -> str:
+    """Resolve the internal Olm identity, or require a live direct HTTP session."""
+    internal = request.scope.get(AUTHENTICATED_USER_SCOPE_KEY)
+    return internal.user_id if isinstance(internal, AuthenticatedMatrixUser) else presented_session(request).user_id
 
 
 def presented_session(request: Request) -> ClientSession:

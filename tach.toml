@@ -2869,12 +2869,13 @@ depends_on = []
 [[modules]]
 path = "mindroom.api.request_body_limit"
 depends_on = []
-visibility = ["mindroom.api.main", "mindroom.api.plugin_origins"]
+visibility = ["mindroom.api.client_api", "mindroom.api.main", "mindroom.api.plugin_origins"]
 
 [[modules]]
 path = "mindroom.http_validation"
 depends_on = []
 visibility = [
+    "mindroom.api.client_api",
     "mindroom.api.main",
     "mindroom.api.sandbox_runner_app",
     "mindroom.tool_system.plugins",
@@ -3352,12 +3353,26 @@ from = ["mindroom.api.workflow_gateway"]
 expose = ["bind_workflow_engine", "router"]
 
 [[modules]]
+path = "mindroom.api.client_api"
+depends_on = [
+    "mindroom.api.agent_profiles",
+    "mindroom.api.agent_terminals",
+    "mindroom.api.app_state",
+    "mindroom.api.composer",
+    "mindroom.api.dictation",
+    "mindroom.api.plugin_routes",
+    "mindroom.api.request_body_limit",
+    "mindroom.api.room_triggers",
+    "mindroom.api.workspace_files",
+    "mindroom.call_transcripts",
+    "mindroom.http_validation",
+    "mindroom.voice_calls",
+]
+
+[[modules]]
 path = "mindroom.api.main"
 depends_on = [
-    "mindroom.voice_calls",
-    "mindroom.api.agent_profiles",
-    "mindroom.api.room_triggers",
-    "mindroom.api.agent_terminals",
+    "mindroom.api.client_api",
     "mindroom.api.app_state",
     "mindroom.api.auth_user",
     "mindroom.config.commit",
@@ -3365,7 +3380,6 @@ depends_on = [
     "mindroom.api.agent_cli",
     "mindroom.api.config_reload",
     "mindroom.api.response_activity",
-    "mindroom.api.composer",
     "mindroom.api.client_sessions",
     "mindroom.api.computers",
     "mindroom.api.mcp_gateway",
@@ -3409,8 +3423,6 @@ depends_on = [
     "mindroom.api.usage_export",
     "mindroom.http_validation",
     "mindroom.api.workers",
-    "mindroom.api.workspace_files",
-    "mindroom.call_transcripts",
     "mindroom.constants",
     "mindroom.matrix.decrypt_failure",
     "mindroom.orchestration.runtime",
@@ -3486,7 +3498,7 @@ depends_on = [
     "mindroom.plugin_http",
     "mindroom.room_agent_access",
 ]
-visibility = ["mindroom.api.main"]
+visibility = ["mindroom.api.client_api"]
 
 [[modules]]
 path = "mindroom.api.agent_streams"
@@ -14215,7 +14227,7 @@ depends_on = [
     "mindroom.tool_system.plugin_imports",
     "mindroom.tool_system.plugins",
 ]
-visibility = ["mindroom.api.main", "mindroom.api.plugin_origins", "mindroom.plugin_http", "mindroom.plugin_testing"]
+visibility = ["mindroom.api.client_api", "mindroom.api.main", "mindroom.api.plugin_origins", "mindroom.plugin_http", "mindroom.plugin_testing"]
 
 [[modules]]
 path = "mindroom.api.plugin_origins"
@@ -16969,7 +16981,7 @@ depends_on = [
     "mindroom.requester_identity",
     "mindroom.tool_system.worker_routing",
 ]
-visibility = ["mindroom.api.main"]
+visibility = ["mindroom.api.client_api"]
 
 [[modules]]
 path = "mindroom.api.composer_access"

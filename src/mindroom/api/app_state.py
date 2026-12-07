@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import secrets
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -42,7 +43,14 @@ if TYPE_CHECKING:
     from mindroom.workers.backend import WorkerBackend
     from mindroom.workflow_runs.engine import WorkflowEngine
 
-__all__ = ["EmbeddedRuntime", "ExternalTriggerRuntime", "app_state", "ensure_app_state", "notify_reactive_event_loop"]
+__all__ = [
+    "EmbeddedRuntime",
+    "ExternalTriggerRuntime",
+    "app_state",
+    "ensure_app_state",
+    "notify_reactive_event_loop",
+    "share_app_state",
+]
 
 logger = get_logger(__name__)
 
@@ -99,6 +107,7 @@ class ExternalTriggerRuntime:
 class _MindroomAppState:
     """Single typed namespace for FastAPI ``app.state`` attributes used across the API."""
 
+    boot_epoch: str = field(default_factory=lambda: f"ep_{secrets.token_hex(16)}")
     api_state: ApiState | None = None
     # The auth clients of the runtime the app last authenticated a request for.
     api_auth_state: ApiAuthState | None = None
@@ -148,6 +157,13 @@ def ensure_app_state(api_app: FastAPI) -> _MindroomAppState:
         return existing
     state = _MindroomAppState()
     api_app.state.mindroom_app_state = state
+    return state
+
+
+def share_app_state(source: FastAPI, target: FastAPI) -> _MindroomAppState:
+    """Use the same live state for both views of the API."""
+    state = ensure_app_state(source)
+    target.state.mindroom_app_state = state
     return state
 
 
