@@ -40,8 +40,14 @@ _MACOS_DESKTOP_DEPENDENCIES = [
     "pyobjc-framework-cocoa",
 ]
 
-_SETUP_MISSING = "Complete setup in the MindRoom app or run the `mindroom desktop setup` command from your agent chat."
-_SETUP_DISABLED = "Desktop access is disabled in the saved setup. Enable it in the MindRoom app before starting."
+_SETUP_MISSING = (
+    "For GUI setup, open Computer access in MindRoom Chat. For CLI setup, run the `mindroom desktop setup` "
+    "command shown in your agent chat."
+)
+_SETUP_DISABLED = (
+    "Desktop access is disabled in the saved configuration. Rerun `mindroom desktop setup` for CLI use, "
+    "or use Computer access in MindRoom Chat for GUI setup."
+)
 _SHELL_WARNING = (
     "Warning: shell commands run as your user account with its full access, including files outside the "
     "selected folders, the network, and anything your login shell profile exports. Selected folders and the "
@@ -468,7 +474,7 @@ def desktop_setup(
     allow_app: list[str] | None = typer.Option(  # noqa: B008
         None,
         "--allow-app",
-        help="Save allowed app IDs, or choose apps later in the macOS app.",
+        help="Save allowed app IDs for CLI runs. Use Computer access in MindRoom Chat for GUI setup.",
         rich_help_panel="Access",
     ),
     user_id: str | None = _USER_ID_OPTION,
@@ -478,7 +484,7 @@ def desktop_setup(
     config_path: Path | None = _CONFIG_PATH_OPTION,
     storage_path: Path | None = _STORAGE_PATH_OPTION,
 ) -> None:
-    """Pair and save the connection shared with the macOS app."""
+    """Pair and save the desktop connection for CLI use."""
     from mindroom.constants import runtime_matrix_homeserver  # noqa: PLC0415
     from mindroom.desktop.native_config import (  # noqa: PLC0415
         NativeConfigError,
@@ -566,7 +572,7 @@ def desktop_setup(
         _console.print(
             "In MindRoom Chat, open Computer access to choose what to share. For CLI-only setup, use "
             "`mindroom desktop run --allow-app APPLICATION_ID` for one run, or save folder or shell access with "
-            "`mindroom desktop access` before running `mindroom desktop run`.",
+            "`mindroom desktop access --allow-folder PATH` or `mindroom desktop access --shell` before `mindroom desktop run`.",
         )
     _console.print("After confirming in chat, start access in MindRoom Chat or run `mindroom desktop run`.")
 
@@ -678,7 +684,7 @@ def desktop_access(
     config_path: Path | None = _CONFIG_PATH_OPTION,
     storage_path: Path | None = _STORAGE_PATH_OPTION,
 ) -> None:
-    """Save the read-only folders and shell access shared with the macOS app.
+    """Show or save read-only folders and shell access for the CLI bridge.
 
     Options you leave out keep their saved values.
     """
@@ -1047,7 +1053,7 @@ def _resolve_run_config(
         msg = (
             "Choose and save apps, folders, or shell access in MindRoom Chat > Computer access, use "
             "`mindroom desktop run --allow-app APPLICATION_ID` for one run, or save folder or shell access with "
-            "`mindroom desktop access` before running `mindroom desktop run`."
+            "`mindroom desktop access --allow-folder PATH` or `mindroom desktop access --shell` before `mindroom desktop run`."
         )
         raise NativeConfigError("configuration_missing", msg)
     return config
