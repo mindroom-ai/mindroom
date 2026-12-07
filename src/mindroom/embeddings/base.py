@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Literal, Protocol
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
 __all__ = ["Embedder", "EmbeddingPurpose"]
 
@@ -30,6 +30,12 @@ class Embedder(Protocol):
         """Return one vector per text."""
         ...
 
-    async def aembed(self, texts: Sequence[str], *, purpose: EmbeddingPurpose) -> list[list[float]]:
-        """Return one vector per text without blocking the event loop."""
+    async def aembed(
+        self,
+        texts: Sequence[str],
+        *,
+        purpose: EmbeddingPurpose,
+        before_dispatch: Callable[[], None] | None = None,
+    ) -> list[list[float]]:
+        """Embed asynchronously, checking policy before handing each request to the client."""
         ...

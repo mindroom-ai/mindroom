@@ -2264,7 +2264,7 @@ def _create_sandbox_agent(
         tool_count=sum(entry.toolkit is not None for entry in tool_assembly.entries),
     )
     # Sandboxed children omit JobTools, so their calls stay inline while retaining per-call authorization checks.
-    tools = assembled_job_tools(tool_assembly.job_sources(), authority_snapshot(config, agent_name))
+    tools = assembled_job_tools(tool_assembly.job_sources(), authority_snapshot(config, agent_name), sandboxed=True)
     tool_jobs = (
         JobActor(name=agent_name, team=False, depth=delegation_depth, tools=tools, inline_only=True)
         if background_tool_jobs_enabled(config, runtime_paths)

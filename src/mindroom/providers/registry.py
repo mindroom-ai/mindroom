@@ -456,12 +456,6 @@ def _build_single_provider(
         debug=config.debug,
         storage_root=runtime_paths.storage_root,
     )
-    provider = wrap_provider(
-        adapter,
-        idle_timeout_seconds=_stream_idle_timeout_seconds(model_config, runtime_paths),
-        media_fallback_prompt=config.get_prompt("INLINE_MEDIA_FALLBACK_PROMPT"),
-        request_log=request_log,
-    )
 
     def stream_in_scope(inner: ModelProvider, request: ModelRequest) -> AsyncIterator[StreamEvent]:
         live = live_runtime_config() or config
@@ -470,6 +464,13 @@ def _build_single_provider(
                 raise denial
         return inner.stream(request)
 
+    # Refuse before preparing media, and recheck at each adapter dispatch after media downloads and retry waits.
+    provider = wrap_provider(
+        WrappedProvider(adapter, stream_in_scope),
+        idle_timeout_seconds=_stream_idle_timeout_seconds(model_config, runtime_paths),
+        media_fallback_prompt=config.get_prompt("INLINE_MEDIA_FALLBACK_PROMPT"),
+        request_log=request_log,
+    )
     return WrappedProvider(provider, stream_in_scope)
 
 

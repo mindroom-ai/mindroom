@@ -87,7 +87,7 @@ visibility = ["mindroom.embeddings.factory"]
 
 [[modules]]
 path = "mindroom.embeddings.vertex_ai_embedder"
-depends_on = ["mindroom.embeddings.errors", "mindroom.providers.errors"]
+depends_on = ["mindroom.ai_policy", "mindroom.embeddings.errors", "mindroom.providers.errors"]
 visibility = ["mindroom.embeddings.embedder_health", "mindroom.embeddings.factory"]
 
 [[modules]]
@@ -11070,6 +11070,7 @@ depends_on = ["mindroom.origins", "mindroom.providers.key_checks", "mindroom.pro
 [[modules]]
 path = "mindroom.providers.pipeline"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.background_tasks",
     "mindroom.bounded_bytes",
     "mindroom.constants",
@@ -15388,6 +15389,7 @@ path = "mindroom.tool_jobs.authorization"
 depends_on = [
     "mindroom.tool_system.construction",
     "mindroom.tool_system.filters",
+    "mindroom.tool_system.placement",
     "mindroom.config.knowledge_graph",
     "mindroom.config.models",
     "mindroom.desktop.credentials",

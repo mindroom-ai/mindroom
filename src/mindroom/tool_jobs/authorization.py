@@ -11,6 +11,7 @@ from mindroom.desktop.credentials import has_ready_self_service_desktop
 from mindroom.tool_system.agent_tools import resolve_agent_tools, turn_keeps_room_tools
 from mindroom.tool_system.construction import tool_config_signature
 from mindroom.tool_system.filters import tool_name_allowed
+from mindroom.tool_system.placement import tool_placement
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -83,6 +84,7 @@ def locally_allowed(
     depth: int,
     authority: dict[str, Any],
     runtime_paths: RuntimePaths | None = None,
+    require_worker: bool = False,
 ) -> bool:
     """Check current authored ownership and filters without remote availability probes.
 
@@ -124,7 +126,10 @@ def locally_allowed(
         and has_ready_self_service_desktop(config, runtime_paths, owner.agent_name, owner.requester_id)
     ):
         entry = EffectiveToolConfig(name="desktop", tool_config_overrides={}, authored_name="desktop")
-    if entry is None:
+    if entry is None or (
+        require_worker
+        and (runtime_paths is None or not agent_tools.runs_in_worker(entry.name, tool_placement(runtime_paths, tools)))
+    ):
         return False
     # Graph edits are actions of the knowledge_graph tool that only an agent allowed to edit its graph gets.
     is_graph_read = (

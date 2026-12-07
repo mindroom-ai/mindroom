@@ -4,21 +4,26 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from google.genai.errors import APIError
 from graphiti_core.prompts.models import Message as GraphitiMessage
 from pydantic import BaseModel
 
+from mindroom.ai_policy import AIPolicyError
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.constants import resolve_runtime_paths
+from mindroom.embeddings import vertex_ai_embedder
 from mindroom.embeddings.errors import EmbedderRequestError
 from mindroom.embeddings.health_state import capture_embedder_health_recorder
 from mindroom.embeddings.openai_embedder import OpenAIEmbedder
+from mindroom.embeddings.vertex_ai_embedder import VertexAIEmbedder
 from mindroom.knowledge_graph import clients
 from mindroom.knowledge_graph.async_support import UnusableExtractionError
 from mindroom.knowledge_graph.clients import MindRoomEmbedder, MindRoomLLMClient, UnusedCrossEncoder
@@ -29,6 +34,7 @@ from tests.conftest import install_model_providers
 from tests.fakes.scripted_model import Await, ScriptedModel, answer
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
 
@@ -186,8 +192,15 @@ async def test_unusable_extraction_crosses_back_to_the_caller(tmp_path: Path, mo
 class _Embedder:
     sends_batches = False
 
-    async def aembed(self, texts: list[str], *, purpose: str) -> list[list[float]]:
+    async def aembed(
+        self,
+        texts: list[str],
+        *,
+        purpose: str,
+        before_dispatch: Callable[[], None] | None,
+    ) -> list[list[float]]:
         assert purpose == "query"
+        assert before_dispatch is None
         return [[float(len(text)), 1.0] for text in texts]
 
 
@@ -288,9 +301,16 @@ async def test_embedder_bounds_concurrent_requests_without_batch_support() -> No
     class _Counting:
         sends_batches = False
 
-        async def aembed(self, texts: list[str], *, purpose: str) -> list[list[float]]:
+        async def aembed(
+            self,
+            texts: list[str],
+            *,
+            purpose: str,
+            before_dispatch: Callable[[], None] | None,
+        ) -> list[list[float]]:
             nonlocal active, peak
             del purpose
+            assert before_dispatch is None
             active += 1
             peak = max(peak, active)
             await asyncio.sleep(0)
@@ -311,8 +331,9 @@ async def test_queued_embeddings_recheck_policy_before_sending(sends_batches: bo
     release = asyncio.Event()
     sent: list[str] = []
 
-    async def embed(texts: list[str], *, purpose: str) -> list[list[float]]:
+    async def embed(texts: list[str], *, purpose: str, before_dispatch: Callable[[], None]) -> list[list[float]]:
         assert purpose == "query"
+        before_dispatch()
         if len(texts) > 1:
             msg = "Wrong number of vectors"
             raise EmbedderRequestError(msg, kind="cardinality")
@@ -335,6 +356,70 @@ async def test_queued_embeddings_recheck_policy_before_sending(sends_batches: bo
     with pytest.raises(PermissionError, match="grant revoked"):
         await asyncio.wait_for(batch, timeout=5)
     assert sent == texts[:capacity]
+
+
+@pytest.mark.asyncio
+async def test_vertex_graph_embedding_rechecks_policy_after_client_initialization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No episode text reaches an SDK client initialized after a policy reload."""
+    loop = asyncio.get_running_loop()
+    initializing = asyncio.Event()
+    ready = threading.Event()
+    send = AsyncMock(return_value=SimpleNamespace(embeddings=[SimpleNamespace(values=[1.0])]))
+
+    def sdk_client(_self: VertexAIEmbedder) -> SimpleNamespace:
+        loop.call_soon_threadsafe(initializing.set)
+        assert ready.wait(timeout=5)
+        return SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(embed_content=send)))
+
+    def check_policy() -> None:
+        if ready.is_set():
+            denial = AIPolicyError("embedding", "memory.embedder", ["local"], frozenset(), None)
+            raise denial
+
+    monkeypatch.setattr(VertexAIEmbedder, "_sdk_client", sdk_client)
+    vertex = VertexAIEmbedder(model="gemini-embedding-2", health_recorder=capture_embedder_health_recorder())
+    graph_embedder = MindRoomEmbedder(vertex, check_policy=check_policy)
+    task = asyncio.create_task(graph_embedder.create(["episode text"]))
+    try:
+        await asyncio.wait_for(initializing.wait(), timeout=5)
+    finally:
+        ready.set()
+    with pytest.raises(AIPolicyError, match=r"memory\.embedder"):
+        await asyncio.wait_for(task, timeout=5)
+    send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_vertex_graph_embedding_rechecks_policy_before_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A retry is a new dispatch, not part of the already-authorized first send."""
+    revoked = False
+
+    async def unavailable(**_kwargs: object) -> None:
+        raise APIError(503, {"message": "Unavailable"})
+
+    async def backoff(_delay: float) -> None:
+        nonlocal revoked
+        await asyncio.sleep(0)
+        revoked = True
+
+    def check_policy() -> None:
+        if revoked:
+            denial = AIPolicyError("embedding", "memory.embedder", ["local"], frozenset(), None)
+            raise denial
+
+    monkeypatch.setattr(vertex_ai_embedder, "asyncio", SimpleNamespace(sleep=backoff))
+    send = AsyncMock(side_effect=unavailable)
+    vertex = VertexAIEmbedder(
+        model="gemini-embedding-2",
+        health_recorder=capture_embedder_health_recorder(),
+        client=MagicMock(aio=SimpleNamespace(models=SimpleNamespace(embed_content=send))),
+    )
+    graph_embedder = MindRoomEmbedder(vertex, check_policy=check_policy)
+    with pytest.raises(AIPolicyError, match=r"memory\.embedder"):
+        await graph_embedder.create_batch(["episode text"])
+    send.assert_awaited_once()
 
 
 @pytest.mark.asyncio

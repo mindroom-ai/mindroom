@@ -16,11 +16,12 @@ from typing import TYPE_CHECKING, Any
 from google import genai
 from google.genai.errors import APIError
 
+from mindroom.ai_policy import AIPolicyError
 from mindroom.embeddings.errors import EMBEDDER_EMPTY_VECTOR_DETAIL, EmbedderRequestError, embedder_request_error
 from mindroom.providers.errors import classify_provider_error, provider_failure, retry_after_seconds
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
     from google.genai.types import EmbedContentResponse
 
@@ -131,12 +132,21 @@ class VertexAIEmbedder:
                 return self._vector(response)
         raise AssertionError  # pragma: no cover - the last attempt returns or raises
 
-    async def _aembed_one(self, text: str, purpose: EmbeddingPurpose) -> list[float]:
+    async def _aembed_one(
+        self,
+        text: str,
+        purpose: EmbeddingPurpose,
+        before_dispatch: Callable[[], None] | None,
+    ) -> list[float]:
         for attempt in range(1, _ATTEMPTS + 1):
             try:
                 # Without a project, building the client looks up Application Default Credentials, which blocks.
                 client = self.client if self.client is not None else await asyncio.to_thread(self._sdk_client)
+                if before_dispatch is not None:
+                    before_dispatch()
                 response = await client.aio.models.embed_content(**self._request(text, purpose))
+            except AIPolicyError:
+                raise
             except Exception as exc:
                 error = _request_error(exc)
                 if (delay := self._retry_delay(error, attempt)) is None:
@@ -157,6 +167,12 @@ class VertexAIEmbedder:
         """Return one vector per text; raise a classified error on failure."""
         return [self._embed_one(text, purpose) for text in texts]
 
-    async def aembed(self, texts: Sequence[str], *, purpose: EmbeddingPurpose) -> list[list[float]]:
+    async def aembed(
+        self,
+        texts: Sequence[str],
+        *,
+        purpose: EmbeddingPurpose,
+        before_dispatch: Callable[[], None] | None = None,
+    ) -> list[list[float]]:
         """Return one vector per text asynchronously; raise a classified error on failure."""
-        return [await self._aembed_one(text, purpose) for text in texts]
+        return [await self._aembed_one(text, purpose, before_dispatch) for text in texts]

@@ -25,7 +25,7 @@ from mindroom.model_defaults import OPENAI_EMBEDDING_DIMENSIONS
 from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Sequence
+    from collections.abc import Callable, Iterator, Sequence
 
     from openai.types.create_embedding_response import CreateEmbeddingResponse
 
@@ -153,7 +153,13 @@ class OpenAIEmbedder:
             vectors.extend(_validated_embeddings(response, len(batch), self.health_recorder))
         return vectors
 
-    async def aembed(self, texts: Sequence[str], *, purpose: EmbeddingPurpose) -> list[list[float]]:
+    async def aembed(
+        self,
+        texts: Sequence[str],
+        *,
+        purpose: EmbeddingPurpose,
+        before_dispatch: Callable[[], None] | None = None,
+    ) -> list[list[float]]:
         """Return one vector per text asynchronously; raise a classified error on failure.
 
         A failing batch fails the whole call instead of retrying per item:
@@ -162,6 +168,8 @@ class OpenAIEmbedder:
         """
         vectors: list[list[float]] = []
         for batch in self._batches(texts):
+            if before_dispatch is not None:
+                before_dispatch()
             try:
                 response = await self._async_sdk_client().embeddings.create(
                     **self._request_parameters(batch, purpose=purpose),

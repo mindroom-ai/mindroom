@@ -38,7 +38,7 @@ from mindroom.knowledge_graph.store import EpisodeInput, GraphitiStore, _EntityR
 from mindroom.knowledge_graph.usage import UsageTarget, current_usage_target
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Callable
 
     from falkordb.query_result import QueryResult
     from graphiti_core.driver.driver import GraphDriver
@@ -58,8 +58,16 @@ class _HashEmbedder:
 
     sends_batches = False
 
-    async def aembed(self, texts: list[str], *, purpose: str) -> list[list[float]]:
+    async def aembed(
+        self,
+        texts: list[str],
+        *,
+        purpose: str,
+        before_dispatch: Callable[[], None] | None = None,
+    ) -> list[list[float]]:
         del purpose
+        if before_dispatch is not None:
+            before_dispatch()
         vectors = []
         for text in texts:
             vector = [0.0] * 32

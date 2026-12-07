@@ -211,7 +211,12 @@ async def test_execution_authorizers_are_scoped_to_runtime(tmp_path: Path) -> No
 
 
 @pytest.mark.asyncio
-async def test_sandbox_child_rechecks_shell_grant_after_hooks_with_jobs_disabled(tmp_path: Path) -> None:
+@pytest.mark.parametrize("revoke_placement_only", [False, True], ids=["tool-grant", "worker-placement"])
+async def test_sandbox_child_rechecks_shell_grant_after_hooks_with_jobs_disabled(
+    tmp_path: Path,
+    *,
+    revoke_placement_only: bool,
+) -> None:
     """Revoking a retained worker proxy's grant during its before-call hook blocks entry into its body."""
     config = managed_team_config(tmp_path)
     config.background_tool_jobs.enabled = False
@@ -219,7 +224,9 @@ async def test_sandbox_child_rechecks_shell_grant_after_hooks_with_jobs_disabled
     worker.worker_scope = "user_agent"
     worker.tools = worker.worker_tools = ["shell"]
     revoked = config.model_copy(deep=True)
-    revoked.agents["worker"].tools = revoked.agents["worker"].worker_tools = []
+    revoked.agents["worker"].worker_tools = []
+    if not revoke_placement_only:
+        revoked.agents["worker"].tools = []
     live = config
     coordinator = team_coordinator(tmp_path, config)
     coordinator.config_provider = lambda: live

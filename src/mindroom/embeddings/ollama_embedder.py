@@ -15,7 +15,7 @@ from mindroom.providers.ollama.errors import provider_error
 from mindroom.providers.ollama.settings import ollama_client_options
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
     from ollama import EmbedResponse
 
@@ -70,11 +70,19 @@ class OllamaEmbedder:
             vectors.append(_vector(response))
         return vectors
 
-    async def aembed(self, texts: Sequence[str], *, purpose: EmbeddingPurpose) -> list[list[float]]:
+    async def aembed(
+        self,
+        texts: Sequence[str],
+        *,
+        purpose: EmbeddingPurpose,
+        before_dispatch: Callable[[], None] | None = None,
+    ) -> list[list[float]]:
         """Return one vector per text asynchronously; raise a classified error on failure."""
         del purpose
         vectors: list[list[float]] = []
         for text in texts:
+            if before_dispatch is not None:
+                before_dispatch()
             try:
                 response = await self._async_client().embed(model=self.model, input=text)
             except Exception as exc:

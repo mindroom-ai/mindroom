@@ -504,6 +504,7 @@ class ToolJobRuntimeCoordinator:
             depth=len(edges),
             authority=dict(tool.authority),
             runtime_paths=self.runtime_paths,
+            require_worker=tool.sandboxed,
         )
         if not check_local(tools=live_plugins.tools):
             diagnostic = (

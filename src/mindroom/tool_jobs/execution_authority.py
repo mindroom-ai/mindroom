@@ -41,11 +41,13 @@ class JobTool:
     whether it stops the model step; the function the loop calls and a job runs is the call's own, which can differ,
     as the CLI shell window's does. ``toolkit`` is the concrete toolkit built for the actor, and ``authority`` the
     actor's execution scope and file access with the toolkit's construction, as they were when the actor was built.
+    A sandboxed child's toolkit must also remain worker-routed.
     """
 
     function: ToolFunction
     toolkit: Toolkit
     authority: Mapping[str, Any]
+    sandboxed: bool = False
 
     @property
     def toolkit_name(self) -> str:

@@ -111,6 +111,8 @@ class _JobCallError(Exception):
 def assembled_job_tools(
     sources: Iterable[tuple[Toolkit, ToolFunction]],
     snapshot: Mapping[str, Any],
+    *,
+    sandboxed: bool = False,
 ) -> dict[str, JobTool]:
     """Describe each function a MindRoom-assembled toolkit offers the actor, by name.
 
@@ -119,7 +121,12 @@ def assembled_job_tools(
     those toolkits are not among them. ``snapshot`` is the actor's execution scope and file access, empty for a team.
     """
     return {
-        function.name: JobTool(function=function, toolkit=toolkit, authority=toolkit_authority(snapshot, toolkit))
+        function.name: JobTool(
+            function=function,
+            toolkit=toolkit,
+            authority=toolkit_authority(snapshot, toolkit),
+            sandboxed=sandboxed,
+        )
         for toolkit, function in sources
     }
 
@@ -720,6 +727,7 @@ __all__ = [
     "agent_tool_middleware",
     "approval_can_run_as_job",
     "assembled_job_tools",
+    "bind_inline_call_authority",
     "job_definitions_hook",
     "offered_definitions",
     "wait_mode",
