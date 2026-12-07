@@ -7,8 +7,9 @@ import hashlib
 import random
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from contextlib import AsyncExitStack
+from contextlib import nullcontext
 from datetime import UTC, datetime
+from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, NoReturn
 from urllib.parse import quote
 
@@ -18,6 +19,7 @@ from mindroom import github_client as ghc
 from mindroom.config.triggers import GitHubEventSourceConfig
 from mindroom.credentials.manager import CredentialsUnreadableError
 from mindroom.external_triggers.policy import is_source_subscriber_allowed
+from mindroom.http_pool import LoopHttpPool, stateless_http_client
 from mindroom.logging_config import get_logger
 from mindroom.oauth.providers import OAuthProviderError
 from mindroom.reactive_triggers import models as rm
@@ -25,6 +27,7 @@ from mindroom.redaction import redact_sensitive_text
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+    from contextlib import AbstractAsyncContextManager
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -68,6 +71,7 @@ _MAX_SEEDED_FAILED_CHECKS = 10
 _MAX_SEEDED_URL_LEN = 2048
 _MAX_BACKOFF_SECONDS = 3600.0
 _API_ERRORS = (httpx.HTTPError, TimeoutError, ghc.GitHubClientError)
+_github_pr_http_client = partial(stateless_http_client, timeout=20.0)
 
 type _JsonDict = dict[str, Any]
 type _FetchFn = Callable[[str, str | None], Awaitable[ghc.GitHubGetResult]]
@@ -241,8 +245,7 @@ async def seed_github_pr_watch(
         token, auth_mode = await ghc.resolve_owner_github_token(owner_user_id, config, runtime_paths)
     except (CredentialsUnreadableError, OAuthProviderError) as exc:
         _fail(f"Unable to resolve GitHub credentials for PR watch: {exc}", exc)
-    async with AsyncExitStack() as stack:
-        http_client = await _resolve_http_client(stack, client)
+    async with nullcontext(client) if client is not None else _github_pr_http_client() as http_client:
 
         async def _fetch(path: str, etag: str | None) -> ghc.GitHubGetResult:
             response = await ghc.github_get_json(path, token=token, etag=etag, client=http_client)
@@ -322,8 +325,13 @@ class GitHubPRPoller:
         self._runtime_paths = runtime_paths
         self._on_enqueued = on_enqueued
         self._client = client
+        self._http_pool = LoopHttpPool()
         self._semaphore = asyncio.Semaphore(max(1, max_concurrency))
         self._bucket_paused_until: dict[object, float] = {}
+
+    def connections(self) -> AbstractAsyncContextManager[None]:
+        """Reuse owned connections for the polling loop's lifetime, never closing an injected client."""
+        return self._http_pool.connections()
 
     async def poll_due_once(self, *, now: float | None = None) -> int:
         """Poll all due (scheduled or webhook-nudged) github_pr triggers once and return enqueued count."""
@@ -340,8 +348,9 @@ class GitHubPRPoller:
         )
         if not due_watches:
             return 0
-        async with AsyncExitStack() as stack:
-            http_client = await _resolve_http_client(stack, self._client)
+        async with (
+            self._http_pool.client(_github_pr_http_client) if self._client is None else nullcontext(self._client)
+        ) as http_client:
             coros = (
                 self._poll_rule(rule, checkpoint, config, http_client, current_time) for rule, checkpoint in due_watches
             )
@@ -899,12 +908,6 @@ def _build_event(
             "summary": "\n".join(summaries)[:2000] if summaries else None,
         },
     )
-
-
-async def _resolve_http_client(stack: AsyncExitStack, client: httpx.AsyncClient | None) -> httpx.AsyncClient:
-    if client is not None:
-        return client
-    return await stack.enter_async_context(httpx.AsyncClient(timeout=20.0, follow_redirects=False))
 
 
 def _fail(msg: str, cause: Exception | None = None) -> NoReturn:

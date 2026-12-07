@@ -3954,6 +3954,14 @@ def _withdraw_embedded_runtime_from_the_shared_api_app() -> Generator[None]:
 def _clear_shared_tls_context() -> None:
     """Build the shared TLS context anew in each test, so a test that patches CA loading sees its patch."""
     tls_trust_module._shared_context.cache_clear()
+    tls_trust_module._cached_httpx_context.cache_clear()
+
+
+@pytest.fixture
+def default_httpx_ca(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise the default HTTPX pool even on hosts that export a custom CA store."""
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    monkeypatch.delenv("SSL_CERT_DIR", raising=False)
 
 
 @pytest.fixture(autouse=True)

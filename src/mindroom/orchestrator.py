@@ -6,7 +6,7 @@ import asyncio
 import signal
 import time
 from collections.abc import Awaitable, Callable
-from contextlib import AbstractAsyncContextManager, ExitStack, contextmanager, suppress
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, ExitStack, contextmanager, suppress
 from contextvars import Context
 from dataclasses import dataclass, field
 from functools import partial
@@ -35,6 +35,7 @@ from mindroom.background_tasks import (
     SupervisedLoop,
     create_background_task,
     run_blocking_until_complete,
+    run_coroutine_until_complete,
     wait_for_background_tasks,
 )
 from mindroom.budgets.monitor import BudgetMonitor
@@ -57,6 +58,7 @@ from mindroom.hooks.context import ConfigReloadedContext, HookBindings, service_
 from mindroom.hooks.execution import emit, service_bot_ready_emission
 from mindroom.hooks.registry import HookRegistry, HookRegistryLifetime, HookRegistryState
 from mindroom.hooks.types import EVENT_CONFIG_RELOADED
+from mindroom.http_pool import runtime_http_pool
 from mindroom.integrations import bind_integrations, unbind_integrations
 from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler, runtime_refresh_scheduler
 from mindroom.knowledge.status import reconcile_knowledge_mode_transition_states
@@ -2256,8 +2258,7 @@ async def _run_runtime(  # noqa: C901, PLR0915
     shutdown_wait_task: asyncio.Task[bool] | None = None
     api_task: asyncio.Task[None] | None = None
     stall_detector: EventLoopStallDetector | None = None
-    # Holds the binding of the applied config as the one source dedicated workers launch from.
-    worker_launch_binding = ExitStack()
+    runtime_lifetime = AsyncExitStack()
 
     def request_poisoned_session_shutdown(agent_name: str) -> None:
         nonlocal poisoned_session_agent
@@ -2267,6 +2268,7 @@ async def _run_runtime(  # noqa: C901, PLR0915
             shutdown_requested.set()
 
     try:
+        await runtime_lifetime.enter_async_context(runtime_http_pool.connections())
         # Drop any stale worker manager before startup work builds the active runtime.
         reset_primary_worker_manager()
 
@@ -2322,7 +2324,7 @@ async def _run_runtime(  # noqa: C901, PLR0915
         # Bound before the API and the bots start, and kept until the worker manager has shut down; a reload that
         # is still applying, or failed partway, never reaches a worker launch. Until startup records its config as
         # applied, workers launch from the config it loaded, which no older config precedes.
-        worker_launch_binding.enter_context(
+        runtime_lifetime.enter_context(
             bind_worker_launch_config_source(lambda: config_reload.fully_applied_config or startup_config),
         )
         set_runtime_starting()
@@ -2395,7 +2397,7 @@ async def _run_runtime(  # noqa: C901, PLR0915
                 shutdown_was_requested=shutdown_was_requested,
             )
         finally:
-            worker_launch_binding.close()
+            await run_coroutine_until_complete(runtime_lifetime.aclose())
     if journal_lost.is_set():
         # Exiting with a failure lets a supervisor that restarts only on failure bring the runtime back.
         msg = "MindRoom stopped because it lost its event journal's lock session or one of its database connections"

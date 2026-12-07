@@ -50,6 +50,7 @@ from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.provenance import stamped
 from mindroom.matrix.state import MatrixState
 from mindroom.message_target import MessageTarget
+from mindroom.reactive_triggers import github_pr
 from mindroom.reactive_triggers.dispatch import check_reactive_source_access
 from mindroom.reactive_triggers.external_sources import fan_out_external_event, verify_and_normalize_github_webhook
 from mindroom.reactive_triggers.github_pr import GitHubPRPoller
@@ -570,6 +571,54 @@ async def test_watch_pr_delivery_mode_validation_limits_and_unreadable_pat(  # n
         err = await _watch(tool, repo="org/owned", number=1, trigger_id="pr-unreadable")
         assert (err["status"], "Unable to resolve GitHub credentials" in err["message"]) == ("error", True)
     assert fake.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("default_httpx_ca")
+async def test_service_reuses_the_pr_client_until_stop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An ETag poll after another nudge uses the same client; stopping the service releases it."""
+    fake = _FakeGitHub()
+    fake.seed_open("org/owned", 5)
+    get = ghc.github_get_json
+    http = _patch_github(monkeypatch, fake)
+    cfg, paths = _config(tmp_path, event_sources={"gh": _gh_source(["org/owned"])})
+    store = ReactiveTriggerStore(paths)
+    with tool_runtime_context(_tool_ctx(cfg, paths)):
+        assert (await _watch(TriggersTools(), repo="org/owned", number=5, trigger_id="pr-pool"))["status"] == "ok"
+
+    monkeypatch.setattr(ghc, "github_get_json", get)
+    factory = MagicMock(return_value=http)
+    monkeypatch.setattr(github_pr, "_github_pr_http_client", factory)
+    service = ReactiveTriggerService(
+        runtime_paths=paths,
+        config_provider=lambda: cfg,
+        bots=dict,
+        memberships=AgentReplyMembershipIndex(),
+        store=store,
+    )
+    polls: asyncio.Queue[int] = asyncio.Queue()
+    poll = service._poll_github_prs_once
+
+    async def record_poll() -> int:
+        count = await poll()
+        polls.put_nowait(count)
+        return count
+
+    monkeypatch.setattr(service, "_poll_github_prs_once", record_poll)
+    try:
+        fake.calls.clear()
+        store.nudge_github_pr_checkpoints(["pr-pool"], now=time.time() - 1)
+        service.start()
+        assert await asyncio.wait_for(polls.get(), timeout=5) == 0
+        store.nudge_github_pr_checkpoints(["pr-pool"], now=time.time() - 1)
+        service.notify_work()
+        assert await asyncio.wait_for(polls.get(), timeout=5) == 0
+        factory.assert_called_once_with()
+        assert [etag for path, etag, _ in fake.calls if path == "/repos/org/owned/pulls/5"] == ['"ep"', '"ep"']
+        assert not http.is_closed
+    finally:
+        await service.stop()
+    assert http.is_closed
 
 
 @pytest.mark.asyncio
