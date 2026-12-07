@@ -79,12 +79,13 @@ class _ProxyRoutingTransport(httpx.AsyncBaseTransport):
     """Use the model clients' httpx2 proxy matcher, while keeping both routes guarded."""
 
     def __init__(self, direct: httpx.AsyncBaseTransport, ssl_context: ssl.SSLContext | None) -> None:
-        from httpx2._utils import URLPattern, get_environment_proxies  # noqa: PLC0415 - Proxy routing is opt-in.
+        # Keep httpx2 out of the built-in tool and sandbox runner import graphs.
+        from httpx2 import _utils as httpx2_utils  # noqa: PLC0415
 
         self._direct = direct
         mounts = {
-            URLPattern(pattern): None if proxy is None else _ProxyTransport(proxy, ssl_context)
-            for pattern, proxy in get_environment_proxies().items()
+            httpx2_utils.URLPattern(pattern): None if proxy is None else _ProxyTransport(proxy, ssl_context)
+            for pattern, proxy in httpx2_utils.get_environment_proxies().items()
         }
         self._mounts = dict(sorted(mounts.items()))
 

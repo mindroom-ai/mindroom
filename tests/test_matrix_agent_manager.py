@@ -448,14 +448,12 @@ class TestMatrixRegistration:
             process_env={} if direct else {"MATRIX_HOMESERVER": registration_url},
         )
 
-        register_token = matrix_users._register_user_with_token
         with (
-            patch.object(matrix_users, "_register_user_with_token", wraps=register_token) as register,
             patch("mindroom.matrix.users.httpx.AsyncClient") as http_client,
             patch.object(matrix_users, "matrix_client") as nio_client,
         ):
             if direct:
-                registration = register(
+                registration = matrix_users._register_user_with_token(
                     homeserver=registration_url,
                     user_id="@test_user:b.example",
                     username="test_user",
@@ -470,8 +468,6 @@ class TestMatrixRegistration:
             with pytest.raises(PermanentMatrixStartupError, match="different homeserver") as exc:
                 await registration
 
-        if not direct:
-            register.assert_not_called()
         http_client.assert_not_called()
         nio_client.assert_not_called()
         message = str(exc.value)

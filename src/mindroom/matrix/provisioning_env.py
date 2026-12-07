@@ -73,6 +73,10 @@ def _normalized_homeserver(url: str) -> tuple[str, str, int, str, str, str] | No
     )
 
 
+# The unconfigured self-hosted CLI starter URL does not bind a token to a real homeserver.
+_PLACEHOLDER_HOMESERVER = _normalized_homeserver("https://matrix.example.com")
+
+
 def ensure_registration_token_destination(runtime_paths: RuntimePaths, homeserver: str) -> None:
     """Refuse to send a file-sourced token to a homeserver other than the file's intended destination."""
     resolved = runtime_paths.plain_env_value_with_source(("MATRIX_REGISTRATION_TOKEN",))
@@ -85,8 +89,7 @@ def ensure_registration_token_destination(runtime_paths: RuntimePaths, homeserve
     file_destination = _normalized_homeserver(file_url)
     if (
         file_destination is not None
-        # The unconfigured self-hosted CLI starter URL does not bind a token to a real homeserver.
-        and file_destination != _normalized_homeserver("https://matrix.example.com")
+        and file_destination != _PLACEHOLDER_HOMESERVER
         and file_destination == _normalized_homeserver(homeserver)
     ):
         return

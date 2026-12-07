@@ -460,9 +460,8 @@ async def test_refused_media_destinations_fall_back_without_sending_to_the_targe
     if url.startswith("//"):
         logged_url = None
     assert unavailable["url"] == logged_url
-    assert not any(
-        secret in json.dumps(logs, default=str) for secret in ("fixture-pass", "fixture-sig", "fixture-fragment")
-    )
+    recorded = json.dumps(logs, default=str)
+    assert not any(secret in recorded for secret in ("fixture-pass", "fixture-sig", "fixture-fragment"))
 
 
 @pytest.mark.asyncio

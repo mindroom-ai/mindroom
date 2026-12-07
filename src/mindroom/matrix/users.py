@@ -763,7 +763,6 @@ async def _register_user(
             runtime_paths=runtime_paths,
         )
     if registration_token:
-        provisioning_env.ensure_registration_token_destination(runtime_paths, homeserver)
         return await _register_user_with_token(
             homeserver=homeserver,
             user_id=user_id,
