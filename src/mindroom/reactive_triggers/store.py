@@ -65,11 +65,11 @@ _RETIRED_TRIGGER = """(
     OR (enabled = 1 AND expires_at IS NOT NULL AND expires_at <= ?)
 )"""
 _RETIRED_AT = "CASE WHEN enabled = 1 THEN expires_at ELSE updated_at END"
-# Deleting a trigger cascades to its firings and notices; leave unfinished work intact.
+# Deleting a trigger cascades to its firings and notices; preserve retained history and outstanding notices.
 _SAFE_TO_PRUNE_TRIGGER = """
-    NOT EXISTS (SELECT 1 FROM trigger_firings WHERE trigger_id = reactive_triggers.trigger_id
-                AND status IN ('pending', 'claimed'))
-    AND NOT EXISTS (SELECT 1 FROM trigger_health_notices WHERE trigger_id = reactive_triggers.trigger_id)
+    NOT EXISTS (SELECT 1 FROM trigger_firings WHERE trigger_id = reactive_triggers.trigger_id)
+    AND NOT EXISTS (SELECT 1 FROM trigger_health_notices WHERE trigger_id = reactive_triggers.trigger_id
+                    AND (failure_sent_at IS NULL OR recovered_at IS NOT NULL))
 """
 type _PrDue = tuple[ReactiveTriggerRecord, GitHubPRCheckpoint | None]
 type _ScriptCheckDue = tuple[ReactiveTriggerRecord, ScriptCheckCheckpoint]
@@ -298,18 +298,6 @@ class ReactiveTriggerStore:
                 _upsert_github_pr_checkpoint(conn, record.trigger_id, initial_github_pr_checkpoint)
             if initial_script_check_checkpoint is not None:
                 _upsert_script_check_checkpoint(conn, record.trigger_id, initial_script_check_checkpoint)
-            if max_per_owner is not None:
-                conn.execute(
-                    "DELETE FROM reactive_triggers WHERE trigger_id IN ("  # noqa: S608
-                    f"""
-                        SELECT trigger_id FROM reactive_triggers
-                        WHERE owner_user_id = ? AND trigger_id != ? AND {_RETIRED_TRIGGER}
-                        ORDER BY {_RETIRED_AT} DESC, updated_at DESC, trigger_id DESC
-                        LIMIT -1 OFFSET ?
-                    ) AND {_SAFE_TO_PRUNE_TRIGGER}
-                    """,
-                    (owner, record.trigger_id, now, max_per_owner),
-                )
         return record
 
     def get_trigger(self, trigger_id: str) -> ReactiveTriggerRecord | None:
@@ -1667,7 +1655,7 @@ class ReactiveTriggerStore:
             conn.execute(
                 f"DELETE FROM reactive_triggers WHERE {_RETIRED_TRIGGER} AND {_RETIRED_AT} < ? "  # noqa: S608
                 f"AND {_SAFE_TO_PRUNE_TRIGGER}",
-                (cutoff, cutoff),
+                (current_time, cutoff),
             )
             return cursor.rowcount
 

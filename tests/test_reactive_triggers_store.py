@@ -833,9 +833,8 @@ def test_editing_active_triggers_over_lowered_owner_quota(tmp_path: Path) -> Non
     assert enabled.enabled
 
 
-@pytest.fixture
-def retired_store(tmp_path: Path) -> ReactiveTriggerStore:
-    """Seed retired rows with distinct ages and all three reasons to defer auto-deletion."""
+def test_prune_old_firings_removes_only_old_safe_retired_triggers(tmp_path: Path) -> None:
+    """TTL pruning preserves manual and active rules, recent retirements, and in-flight firings."""
     store = ReactiveTriggerStore(_runtime_paths(tmp_path))
     for trigger_id, reason, updated_at in (
         ("spent", "once_consumed", 1100.0),
@@ -850,15 +849,59 @@ def retired_store(tmp_path: Path) -> ReactiveTriggerStore:
     store.create_trigger(_make_record(trigger_id="active"))
     store.create_trigger(_make_record(trigger_id="pending", expires_at=1200.0))
     store.create_trigger(_make_record(trigger_id="claimed", once=True))
-    for trigger_id in ("pending", "claimed", "recent"):
+    for trigger_id in ("pending", "claimed"):
         assert store.enqueue_firing(trigger_id, "$event", _make_event())
     (claimed,) = store.list_firings(trigger_id="claimed")
     assert store.claim_firing(claimed.id, now=1100.0) == "claimed"
-    (recent,) = store.list_firings(trigger_id="recent")
-    assert store.mark_skipped(recent.id, "disabled", now=1600.0)
 
+    assert store.prune_old_firings(retention_seconds=500.0, now=2000.0) == 0
+    remaining = {r.trigger_id for r in store.list_triggers()}
+    assert remaining == {"active", "claimed", "expiry_boundary", "manual", "pending", "recent"}
+
+
+@pytest.fixture
+def store_with_retained_history(tmp_path: Path) -> ReactiveTriggerStore:
+    """Retire a one-shot at claim time, then finish delivery later."""
+    store = ReactiveTriggerStore(_runtime_paths(tmp_path))
+    store.create_trigger(_make_record(trigger_id="spent", once=True))
+    assert store.enqueue_firing("spent", "$event", _make_event())
+    (firing,) = store.list_firings(trigger_id="spent")
+    assert store.claim_firing(firing.id, now=1100.0) == "claimed"
+    assert store.mark_delivered(firing.id, "$delivered", now=1600.0)
+    return store
+
+
+def test_creating_trigger_preserves_retired_rules_and_firing_history(
+    store_with_retained_history: ReactiveTriggerStore,
+) -> None:
+    """The active cap does not limit the number of persisted retired rules."""
+    store = store_with_retained_history
+    store.create_trigger(_make_record(trigger_id="expired_older", expires_at=1200.0))
+    store.create_trigger(_make_record(trigger_id="expired_newer", expires_at=1300.0))
+    store.create_trigger(_make_record(trigger_id="new", created_at=1700.0), max_per_owner=1)
+
+    assert {r.trigger_id for r in store.list_triggers()} == {"spent", "expired_older", "expired_newer", "new"}
+    assert [f.matrix_event_id for f in store.list_firings(trigger_id="spent")] == ["$delivered"]
+
+
+def test_prune_old_firings_waits_for_retained_history(store_with_retained_history: ReactiveTriggerStore) -> None:
+    """Keep the old trigger until its newer firing ages out, then prune both."""
+    store = store_with_retained_history
+    assert store.prune_old_firings(retention_seconds=500.0, now=2000.0) == 0
+    assert store.get_trigger("spent") is not None
+    assert [f.matrix_event_id for f in store.list_firings(trigger_id="spent")] == ["$delivered"]
+
+    assert store.prune_old_firings(retention_seconds=500.0, now=2200.0) == 1
+    assert store.get_trigger("spent") is None
+    assert store.list_firings(trigger_id="spent") == []
+
+
+@pytest.mark.parametrize("notice_state", ["unsent_failure", "unsent_recovery", "dormant"])
+def test_prune_old_firings_only_protects_outstanding_notices(tmp_path: Path, notice_state: str) -> None:
+    """Keep old retired rules with undelivered notices, not acknowledged ones awaiting recovery."""
+    store = ReactiveTriggerStore(_runtime_paths(tmp_path))
     source = GitHubPRSourceSpec(repo="org/repo", number=1)
-    watch = store.create_trigger(_make_record(trigger_id="notice", source=source))
+    watch = store.create_trigger(_make_record(trigger_id="notice", source=source, once=True))
     cp = GitHubPRCheckpoint(updated_at=1100.0)
     assert store.record_github_pr_error(
         watch.trigger_id,
@@ -867,41 +910,33 @@ def retired_store(tmp_path: Path) -> ReactiveTriggerStore:
         error_message=None,
         expected_rule_uid=watch.rule_uid,
     )
-    store.update_github_pr_checkpoint_and_enqueue(watch.trigger_id, cp, disable_reason="pr_closed")
-    return store
+    (notice,) = store.list_due_health_notices(now=1100.0)
+    if notice_state != "unsent_failure":
+        assert store.mark_health_notice_failure_sent(notice.id, now=1100.0)
+    if notice_state == "unsent_recovery":
+        store.update_github_pr_checkpoint_and_enqueue(watch.trigger_id, cp)
+
+    event = _make_event(source_type="github_pr", source_id="org/repo", kind="github_pr.opened")
+    assert store.enqueue_firing(watch.trigger_id, event.event_id, event)
+    (firing,) = store.list_firings(trigger_id=watch.trigger_id)
+    assert store.claim_firing(firing.id, now=1200.0) == "claimed"
+    assert store.mark_delivered(firing.id, "$delivered", now=1200.0)
+
+    assert store.prune_old_firings(retention_seconds=500.0, now=2000.0) == 1
+    if notice_state == "dormant":
+        assert store.get_trigger(watch.trigger_id) is None
+    else:
+        assert store.get_trigger(watch.trigger_id) is not None
+        (outstanding,) = store.list_due_health_notices(now=2000.0)
+        assert outstanding.id == notice.id
 
 
-def test_prune_old_firings_removes_only_old_safe_retired_triggers(retired_store: ReactiveTriggerStore) -> None:
-    """TTL pruning preserves manual and active rules, recent retirements, and unfinished work."""
-    assert retired_store.prune_old_firings(retention_seconds=500.0, now=2000.0) == 0
-    assert {r.trigger_id for r in retired_store.list_triggers()} == {
-        "active",
-        "claimed",
-        "expiry_boundary",
-        "manual",
-        "notice",
-        "pending",
-        "recent",
-    }
-
-
-def test_create_trigger_prunes_owner_retired_overflow(retired_store: ReactiveTriggerStore) -> None:
-    """Keep the newest retired rows by retirement time, and protect the new rule, other owners, and unfinished work."""
-    retired_store.create_trigger(_make_record(trigger_id="other_owner", owner_user_id=_OTHER_OWNER, expires_at=1100.0))
-    new = _make_record(trigger_id="new_rule", expires_at=1250.0, created_at=1700.0, updated_at=1700.0)
-    retired_store.create_trigger(new, max_per_owner=2)
-    assert {r.trigger_id for r in retired_store.list_triggers()} == {
-        "active",
-        "claimed",
-        "expiry_boundary",
-        "manual",
-        "new_rule",
-        "notice",
-        "other_owner",
-        "pending",
-        "recent",
-    }
-    assert [f.status for f in retired_store.list_firings(trigger_id="recent")] == ["skipped"]
+def test_prune_old_firings_does_not_retire_future_expiry_with_negative_retention(tmp_path: Path) -> None:
+    """A cutoff after now does not make a future expiry eligible for retirement."""
+    store = ReactiveTriggerStore(_runtime_paths(tmp_path))
+    rule = store.create_trigger(_make_record(expires_at=1100.0))
+    store.prune_old_firings(retention_seconds=-200.0, now=1000.0)
+    assert store.get_trigger(rule.trigger_id) == rule
 
 
 def test_prune_old_firings_only_deletes_old_finished_rows(tmp_path: Path) -> None:

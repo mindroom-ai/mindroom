@@ -341,8 +341,9 @@ If the selected alias is removed, including `default` for a rule that inherits i
 - **`cooldown_seconds`**: minimum elapsed time since `last_fired_at` before the next claim succeeds.
 - **`expires_in_hours`**: sets an absolute Unix expiry timestamp after which the rule stops matching and firing.
 - Disabled and expired rules do not count toward the active trigger cap, but making them active again requires a free slot.
-- Consumed one-shot rules, closed PR watches, and expired rules are pruned automatically; manually disabled rules are kept.
 - Finished firing records older than 30 days are pruned periodically.
+- Consumed one-shot rules, closed PR watches, and expired rules are eligible for periodic pruning after 30 days of retirement, once their firing history has aged out.
+- Manually disabled rules are kept.
 
 ## Shared External Event Sources
 
