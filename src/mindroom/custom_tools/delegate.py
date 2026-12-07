@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 from mindroom.agent_cli.minimal_mode_preflight import minimal_subagent_candidates
 from mindroom.agent_descriptions import describe_agent
+from mindroom.custom_tools._model_catalog import format_model_catalog
 from mindroom.delegation.cost import receive_subagent_cost
 from mindroom.delegation.direct import run_direct_child_turn
 from mindroom.delegation.lifecycle import authorize_delegation, prepare_child_turn
@@ -48,7 +49,6 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.config.main import Config
-    from mindroom.config.models import ModelConfig
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.state import DelegationChild, DelegationExecutor, SubagentPersona
     from mindroom.delegation.steering import SteeringChannel
@@ -59,15 +59,6 @@ if TYPE_CHECKING:
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 __all__ = ["DelegateTools"]
-
-
-def _model_choice(name: str, model: ModelConfig) -> str:
-    """Format one model name, compactly listing reasoning levels with `*` on the default."""
-    if not model.reasoning:
-        return name
-    default = model.reasoning.default
-    levels = "|".join(f"*{level}" if level == default else level for level in model.reasoning.levels)
-    return f"{name}[{levels}]"
 
 
 class DelegateTools(Toolkit, ManagedJobToolkit):
@@ -145,8 +136,9 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         }
         description = self._build_run_subagent_description()
         properties = {name: value for name, value in function.parameters["properties"].items() if name not in hidden}
-        model = properties["model"]
-        properties["model"] = {**model, "description": f"{model['description']} {self._model_catalog()}"}
+        if catalog := self._model_catalog():
+            model = properties["model"]
+            properties["model"] = {**model, "description": f"{model['description']} {catalog}"}
         if "minimal" in properties:
             if self._minimal_targets:
                 targets = (
@@ -205,11 +197,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
 
     def _model_catalog(self) -> str:
         """List configured model choices in the parameter schema, outside the tool description limit."""
-        header = "Available models"
-        if any(model.reasoning for model in self._config.models.values()):
-            header += " (append @<level> for reasoning effort; * = default)"
-        models = ", ".join(_model_choice(name, model) for name, model in sorted(self._config.models.items()))
-        return f"{header}: {models}."
+        return format_model_catalog(self._config.models)
 
     def _build_run_subagent_description(self) -> str:
         """Build the model-facing function description with this caller's allowlist."""
