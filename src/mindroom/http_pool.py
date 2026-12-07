@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 
 import httpx
 
-from mindroom.tls_trust import certifi_ssl_context, verifying_ssl_context
+from mindroom.tls_trust import httpx_ssl_context
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
@@ -23,8 +23,7 @@ __all__ = ["LoopHttpPool", "runtime_http_pool", "stateless_http_client"]
 def stateless_http_client(*, timeout: float | None, trust_env: bool = True) -> httpx.AsyncClient:
     """Share connections but never replay a response cookie on a different caller's request."""
     return httpx.AsyncClient(
-        # Match HTTPX's certifi-only trust when environment configuration is disabled.
-        verify=verifying_ssl_context(os.environ, shared=True) if trust_env else certifi_ssl_context(),
+        verify=httpx_ssl_context(os.environ if trust_env else {}),
         timeout=timeout,
         trust_env=trust_env,
         follow_redirects=False,

@@ -1,4 +1,4 @@
-"""TLS trust for outbound connections whose client trusts only Python's default certificate store."""
+"""Shared TLS contexts for outbound clients with different trust policies."""
 
 from __future__ import annotations
 
@@ -11,11 +11,11 @@ import certifi
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-__all__ = ["certifi_ssl_context", "verifying_ssl_context"]
+__all__ = ["httpx_ssl_context", "verifying_ssl_context"]
 
 
 def verifying_ssl_context(env: Mapping[str, str], *, shared: bool = True) -> ssl.SSLContext:
-    """Trust the system store plus certifi's roots, which HTTPS through httpx already uses.
+    """Trust Python's default certificate store plus certifi's roots.
 
     Some Python builds (for example uv-managed CPython on NixOS) look for CA files the host does not have,
     so the system store alone can be empty and every certificate check fails.
@@ -27,10 +27,19 @@ def verifying_ssl_context(env: Mapping[str, str], *, shared: bool = True) -> ssl
     return (_shared_context if shared else _new_context)(operator_trust=operator_trust)
 
 
-@functools.cache
-def certifi_ssl_context() -> ssl.SSLContext:
-    """Return a shared verifying context that trusts only certifi, ignoring operator overrides."""
-    return ssl.create_default_context(cafile=certifi.where())
+def httpx_ssl_context(env: Mapping[str, str]) -> ssl.SSLContext:
+    """Match HTTPX's CA policy; pass an empty mapping when environment trust is disabled."""
+    cafile = env.get("SSL_CERT_FILE") or None
+    capath = None if cafile else env.get("SSL_CERT_DIR") or None
+    return _httpx_context(cafile=cafile, capath=capath)
+
+
+@functools.lru_cache(maxsize=8)
+def _httpx_context(*, cafile: str | None, capath: str | None) -> ssl.SSLContext:
+    # httpcore sets ALPN on the supplied context, so never share this with other TLS clients.
+    if cafile is None and capath is None:
+        cafile = certifi.where()
+    return ssl.create_default_context(cafile=cafile, capath=capath)
 
 
 def _new_context(*, operator_trust: bool) -> ssl.SSLContext:
