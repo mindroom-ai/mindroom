@@ -106,7 +106,7 @@ class _PostExecLoader:
         self.callbacks: list[Callable[[ModuleType], None]] = []
 
     def __getattr__(self, name: str) -> Any:  # noqa: ANN401 - preserve the wrapped loader's optional API.
-        return getattr(self._loader, name)
+        return getattr(object.__getattribute__(self, "_loader"), name)
 
     def create_module(self, spec: "ModuleSpec") -> "ModuleType | None":
         return self._loader.create_module(spec)
@@ -710,30 +710,31 @@ def current_static_runner(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(static_runner, "_read_runner_health", current)
 
 
-# Captured on the first patch, so the offline clients still start from the production ones.
-_PRODUCTION_EMBEDDER_CLIENT: Callable[["OpenAIEmbedder"], "OpenAI"] | None = None
-_PRODUCTION_EMBEDDER_ACLIENT: Callable[["OpenAIEmbedder"], "AsyncOpenAI"] | None = None
+def _offline_sync_client(original: Callable[["OpenAIEmbedder"], "OpenAI"]) -> Callable[["OpenAIEmbedder"], "OpenAI"]:
+    def offline(embedder: "OpenAIEmbedder") -> "OpenAI":
+        if embedder.client is None:
+            # Without retries, because the SDK would back off for seconds before reporting the refusal.
+            embedder.client = original(embedder).with_options(
+                http_client=httpx2.Client(transport=httpx2.MockTransport(_refuse_model_connection)),
+                max_retries=0,
+            )
+        return embedder.client
+
+    return offline
 
 
-def _offline_sync_client(embedder: "OpenAIEmbedder") -> "OpenAI":
-    if embedder.client is None:
-        assert _PRODUCTION_EMBEDDER_CLIENT is not None
-        # Without retries, because the SDK would back off for seconds before reporting the refusal.
-        embedder.client = _PRODUCTION_EMBEDDER_CLIENT(embedder).with_options(
-            http_client=httpx2.Client(transport=httpx2.MockTransport(_refuse_model_connection)),
-            max_retries=0,
-        )
-    return embedder.client
+def _offline_async_client(
+    original: Callable[["OpenAIEmbedder"], "AsyncOpenAI"],
+) -> Callable[["OpenAIEmbedder"], "AsyncOpenAI"]:
+    def offline(embedder: "OpenAIEmbedder") -> "AsyncOpenAI":
+        if embedder.async_client is None:
+            embedder.async_client = original(embedder).with_options(
+                http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(_refuse_model_connection)),
+                max_retries=0,
+            )
+        return embedder.async_client
 
-
-def _offline_async_client(embedder: "OpenAIEmbedder") -> "AsyncOpenAI":
-    if embedder.async_client is None:
-        assert _PRODUCTION_EMBEDDER_ACLIENT is not None
-        embedder.async_client = _PRODUCTION_EMBEDDER_ACLIENT(embedder).with_options(
-            http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(_refuse_model_connection)),
-            max_retries=0,
-        )
-    return embedder.async_client
+    return offline
 
 
 @pytest.fixture
@@ -741,42 +742,34 @@ def real_embedder_clients() -> None:
     """Keep the OpenAI embedder SDK clients on their real transport, for tests that serve embeddings locally."""
 
 
-def _patch_test_default[T](
+_TEST_DEFAULT_ORIGINAL = "_mindroom_test_default_original"
+
+
+def _patch_test_default[T: Callable[..., object]](
     patcher: pytest.MonkeyPatch,
     owner: object,
     attribute: str,
-    original: T | None,
-    default: T | None,
-) -> T | None:
-    """Save the original once, and restore it for an opt-out even underneath an outer test's patch."""
-    if default is None:
-        if original is not None and getattr(owner, attribute) is not original:
-            patcher.setattr(owner, attribute, original)
-        return original
-    if original is None:
-        original = getattr(owner, attribute)
-    patcher.setattr(owner, attribute, default)
-    return original
+    build_default: Callable[[T], T],
+    *,
+    use_real: bool,
+) -> None:
+    """Unwrap only our own defaults so opt-outs keep reloaded functions and other patches."""
+    current = getattr(owner, attribute)
+    if use_real:
+        if hasattr(current, _TEST_DEFAULT_ORIGINAL):
+            patcher.setattr(owner, attribute, getattr(current, _TEST_DEFAULT_ORIGINAL))
+        return
+    original = getattr(current, _TEST_DEFAULT_ORIGINAL, current)
+    stub = build_default(original)
+    setattr(stub, _TEST_DEFAULT_ORIGINAL, original)
+    patcher.setattr(owner, attribute, stub)
 
 
 def _patch_offline_openai_embedders(module: "ModuleType", patcher: pytest.MonkeyPatch, *, use_real: bool) -> None:
     """Build the real SDK clients on a transport that refuses requests without making a dial."""
     embedder_class = module.OpenAIEmbedder
-    global _PRODUCTION_EMBEDDER_CLIENT, _PRODUCTION_EMBEDDER_ACLIENT
-    _PRODUCTION_EMBEDDER_CLIENT = _patch_test_default(
-        patcher,
-        embedder_class,
-        "_sdk_client",
-        _PRODUCTION_EMBEDDER_CLIENT,
-        None if use_real else _offline_sync_client,
-    )
-    _PRODUCTION_EMBEDDER_ACLIENT = _patch_test_default(
-        patcher,
-        embedder_class,
-        "_async_sdk_client",
-        _PRODUCTION_EMBEDDER_ACLIENT,
-        None if use_real else _offline_async_client,
-    )
+    _patch_test_default(patcher, embedder_class, "_sdk_client", _offline_sync_client, use_real=use_real)
+    _patch_test_default(patcher, embedder_class, "_async_sdk_client", _offline_async_client, use_real=use_real)
 
 
 _OLLAMA_DEFAULT_PORT = 11434  # Kept in sync with OLLAMA_HOST_DEFAULT by test_conftest_imports.py.
@@ -1063,13 +1056,6 @@ def pytest_runtest_protocol(item: pytest.Item) -> Generator[None, "Result[bool]"
                 patcher.undo()
 
 
-_REAL_SHELL_REFUSES: Callable[..., bool] | None = None
-_REAL_HTTP_PROBE_HOMESERVER: Callable[..., Awaitable[bool]] | None = None
-_REAL_RESPONDER_REPLY_AUTH: Callable[..., "_ReplyAuthorizationDecision"] | None = None
-_REAL_CAN_REPLY_TO_SENDER: Callable[..., bool] | None = None
-_REAL_REQUESTER_JOINED_STATUS: Callable[..., Awaitable[bool | None]] | None = None
-
-
 def _watch_test_defaults(
     watch: _ImportWatch,
     subscriptions: ExitStack,
@@ -1086,31 +1072,35 @@ def _watch_test_defaults(
         module._RELAY_OFF_UNTIL.clear()
         patcher.setattr(module, "homeserver_relays_live_frames", no_live_frames)
 
-    def allow_shell(*_args: object, **_kwargs: object) -> bool:
-        return False
+    def build_allow_shell(_original: object) -> Callable[..., bool]:
+        def allow_shell(*_args: object, **_kwargs: object) -> bool:
+            return False
+
+        return allow_shell
 
     def patch_shell(module: "ModuleType") -> None:
-        global _REAL_SHELL_REFUSES
-        _REAL_SHELL_REFUSES = _patch_test_default(
+        _patch_test_default(
             patcher,
             module,
             "shell_refuses_commands",
-            _REAL_SHELL_REFUSES,
-            None if "real_shell_refusal" in fixturenames else allow_shell,
+            build_allow_shell,
+            use_real="real_shell_refusal" in fixturenames,
         )
 
-    async def always_online(_url: str, _verify: object, _timeout_seconds: float) -> bool:
-        return True
+    def build_always_online(_original: object) -> Callable[..., Awaitable[bool]]:
+        async def always_online(_url: str, _verify: object, _timeout_seconds: float) -> bool:
+            return True
+
+        return always_online
 
     def patch_connectivity(module: "ModuleType") -> None:
         module._homeserver_probes.clear()
-        global _REAL_HTTP_PROBE_HOMESERVER
-        _REAL_HTTP_PROBE_HOMESERVER = _patch_test_default(
+        _patch_test_default(
             patcher,
             module,
             "_http_probe_homeserver",
-            _REAL_HTTP_PROBE_HOMESERVER,
-            None if "real_connectivity_probe" in fixturenames else always_online,
+            build_always_online,
+            use_real="real_connectivity_probe" in fixturenames,
         )
 
     patch_when_loaded(
@@ -1142,44 +1132,38 @@ def _watch_authorization_defaults(
     use_real: bool,
 ) -> None:
     def patch_reply_authorization(module: "ModuleType") -> None:
-        def allow_reply(*_args: object, **_kwargs: object) -> "_ReplyAuthorizationDecision":
-            return module._ReplyAuthorizationDecision.ALLOWED
+        def build_allow_reply(_original: object) -> Callable[..., "_ReplyAuthorizationDecision"]:
+            def allow_reply(*_args: object, **_kwargs: object) -> "_ReplyAuthorizationDecision":
+                return module._ReplyAuthorizationDecision.ALLOWED
+
+            return allow_reply
 
         # Patch the decision, not the public check that other modules may bind on import.
-        global _REAL_RESPONDER_REPLY_AUTH
-        _REAL_RESPONDER_REPLY_AUTH = _patch_test_default(
-            patcher,
-            module,
-            "_responder_reply_authorization",
-            _REAL_RESPONDER_REPLY_AUTH,
-            None if use_real else allow_reply,
-        )
+        _patch_test_default(patcher, module, "_responder_reply_authorization", build_allow_reply, use_real=use_real)
 
-    def allow_sender(*_args: object, **_kwargs: object) -> bool:
-        return True
+    def build_allow_sender(_original: object) -> Callable[..., bool]:
+        def allow_sender(*_args: object, **_kwargs: object) -> bool:
+            return True
 
-    async def allow_target_room(*_args: object, **_kwargs: object) -> bool:
-        return True
+        return allow_sender
+
+    def build_allow_target_room(_original: object) -> Callable[..., Awaitable[bool]]:
+        async def allow_target_room(*_args: object, **_kwargs: object) -> bool:
+            return True
+
+        return allow_target_room
 
     def patch_turn_policy(module: "ModuleType") -> None:
-        global _REAL_CAN_REPLY_TO_SENDER
-        _REAL_CAN_REPLY_TO_SENDER = _patch_test_default(
+        _patch_test_default(
             patcher,
             module.TurnPolicy,
             "can_reply_to_sender_in_room",
-            _REAL_CAN_REPLY_TO_SENDER,
-            None if use_real else allow_sender,
+            build_allow_sender,
+            use_real=use_real,
         )
 
     def patch_attachment_access(module: "ModuleType") -> None:
-        global _REAL_REQUESTER_JOINED_STATUS
-        _REAL_REQUESTER_JOINED_STATUS = _patch_test_default(
-            patcher,
-            module,
-            "_requester_joined_status",
-            _REAL_REQUESTER_JOINED_STATUS,
-            None if use_real else allow_target_room,
-        )
+        _patch_test_default(patcher, module, "_requester_joined_status", build_allow_target_room, use_real=use_real)
 
     patch_when_loaded("mindroom.authorization", patch_reply_authorization)
     patch_when_loaded("mindroom.turn_policy", patch_turn_policy)

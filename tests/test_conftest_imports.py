@@ -59,6 +59,13 @@ def test_network_guard_uses_the_default_ollama_port() -> None:
     assert urlsplit(OLLAMA_HOST_DEFAULT).port == conftest._OLLAMA_DEFAULT_PORT
 
 
+def test_uninitialized_post_exec_loader_does_not_recurse() -> None:
+    """Inspection during copying or reconstruction sees a missing attribute until the loader is initialized."""
+    loader = object.__new__(conftest._PostExecLoader)
+    with pytest.raises(AttributeError, match="_loader"):
+        loader.get_source("example")
+
+
 _RUN_PYTEST = dedent("""
     import sys
     from pathlib import Path
@@ -428,10 +435,24 @@ def test_interrupted_test_does_not_leave_fake_shell_refusal(tmp_path: Path) -> N
 
 
 def test_nested_pytest_opt_outs_restore_production_checks(tmp_path: Path) -> None:
-    """Inner opt-outs get production callables without changing the outer test's defaults."""
-    (tmp_path / "test_real_checks.py").write_text(
+    """Opt-outs honor reloads, even inside a test with its own active defaults."""
+    real_checks = tmp_path / "test_real_checks.py"
+    real_checks.write_text(
         dedent("""
+            from importlib import reload
+
             import pytest
+            from mindroom.providers.pipeline import connectivity
+
+            def test_default_probe():
+                assert connectivity._http_probe_homeserver.__module__ != connectivity.__name__
+
+            @pytest.mark.usefixtures("real_connectivity_probe")
+            def test_reloaded_probe_stays_real():
+                before = connectivity._http_probe_homeserver
+                reload(connectivity)
+                assert connectivity._http_probe_homeserver is not before
+                assert connectivity._http_probe_homeserver.__module__ == connectivity.__name__
 
             @pytest.mark.usefixtures(
                 "real_shell_refusal", "enforce_turn_authorization", "real_embedder_clients", "real_connectivity_probe",
@@ -442,6 +463,7 @@ def test_nested_pytest_opt_outs_restore_production_checks(tmp_path: Path) -> Non
         """),
         encoding="utf-8",
     )
+    _run_python(_CHILD_PYTEST, str(real_checks), "-k", "test_default_probe or test_reloaded_probe_stays_real")
     test_file = tmp_path / "test_nested.py"
     test_file.write_text(
         dedent("""
