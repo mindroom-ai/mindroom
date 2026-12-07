@@ -26,7 +26,9 @@ __all__ = [
     "PeerUnreachableError",
     "all_messages",
     "all_state",
+    "drain_unread",
     "get_state",
+    "has_unread",
     "is_sandboxed_workflow_request",
     "list_peers",
     "message_edges",
@@ -111,24 +113,52 @@ def _self_keys(conn: sqlite3.Connection, run_id: str, ref: NodeRef) -> set[str]:
     return keys
 
 
-def _unread_rows(conn: sqlite3.Connection, run_id: str, reader: NodeRef, names: Collection[str]) -> list[sqlite3.Row]:
-    cur_q = "SELECT seq FROM workflow_cursors WHERE run_id = ? AND reader_key = ? AND reader_generation = ?"
-    row = conn.execute(cur_q, (run_id, reader.key, reader.generation)).fetchone()
-    cursor, self_keys, name_set = (0 if row is None else int(row["seq"])), _self_keys(conn, run_id, reader), set(names)
-    target = reader.session_key or reader.key
-    msg_q = (
-        "SELECT seq, sender_key, sender_name, recipient_name, recipient_keys_json, text, created_at "
-        "FROM workflow_messages WHERE run_id = ? AND seq > ? AND withdrawn = 0 ORDER BY seq ASC"
+def _unread_query(
+    conn: sqlite3.Connection,
+    run_id: str,
+    reader: NodeRef,
+    names: Collection[str],
+    *,
+    peek: bool = False,
+) -> sqlite3.Cursor:
+    cols = "1" if peek else "seq, sender_name, text, created_at"
+    tail = "LIMIT 1" if peek else "ORDER BY seq"
+    q = (
+        f"SELECT {cols} FROM workflow_messages "  # noqa: S608 - fixed columns and suffix.
+        "WHERE run_id = ? AND withdrawn = 0 AND seq > COALESCE(("
+        "  SELECT seq FROM workflow_cursors WHERE run_id = ? AND reader_key = ? AND reader_generation = ?"
+        "), 0) AND recipient_name IN (SELECT value FROM json_each(?)) "
+        "AND sender_key NOT IN (SELECT value FROM json_each(?)) "
+        "AND (recipient_name != '*' OR recipient_keys_json IS NULL "
+        "  OR ? IN (SELECT value FROM json_each(recipient_keys_json))) "
+        f"{tail}"
     )
-    return [
-        r
-        for r in conn.execute(msg_q, (run_id, cursor)).fetchall()
-        if r["recipient_name"] in name_set
-        and r["sender_key"] not in self_keys
-        and (
-            r["recipient_name"] != "*" or not r["recipient_keys_json"] or target in json.loads(r["recipient_keys_json"])
-        )
-    ]
+    return conn.execute(
+        q,
+        (
+            run_id,
+            run_id,
+            reader.key,
+            reader.generation,
+            json.dumps(list(names)),
+            json.dumps(list(_self_keys(conn, run_id, reader))),
+            reader.session_key or reader.key,
+        ),
+    )
+
+
+def has_unread(store: WorkflowRunStore, run_id: str, reader: NodeRef, names: Collection[str]) -> bool:
+    """Check for mail without reading payloads or acknowledging delivery."""
+    with store.read_connection() as conn:
+        return _unread_query(conn, run_id, reader, names, peek=True).fetchone() is not None
+
+
+def drain_unread(store: WorkflowRunStore, run_id: str, reader: NodeRef, names: Collection[str]) -> list[dict[str, str]]:
+    """Deliver unread mail outside a tool call, through the same cursor as an explicit read."""
+    if not has_unread(store, run_id, reader, names):
+        return []
+    with store.write_transaction() as conn:
+        return _read_unread(conn, run_id, reader, names)
 
 
 def _all_state_rows(conn: sqlite3.Connection, run_id: str) -> dict[str, object]:
@@ -177,6 +207,26 @@ def send(store: WorkflowRunStore, run_id: str, *, op_id: str, sender: NodeRef, t
     return cast("dict[str, object]", _once(store, run_id, op_id, _effect, changed=run_id))
 
 
+def _read_unread(
+    conn: sqlite3.Connection,
+    run_id: str,
+    reader: NodeRef,
+    names: Collection[str],
+) -> list[dict[str, str]]:
+    matched = _unread_query(conn, run_id, reader, names).fetchall()
+    if matched:
+        q = (
+            "INSERT INTO workflow_cursors VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(run_id, reader_key, reader_generation) DO UPDATE SET seq = excluded.seq"
+        )
+        conn.execute(q, (run_id, reader.key, reader.generation, int(matched[-1]["seq"])))
+        conn.executemany(
+            "UPDATE workflow_messages SET was_read = 1 WHERE run_id = ? AND seq = ?",
+            [(run_id, int(r["seq"])) for r in matched],
+        )
+    return [{"from": r["sender_name"], "text": r["text"], "sent_at": r["created_at"]} for r in matched]
+
+
 def read_call(
     store: WorkflowRunStore,
     run_id: str,
@@ -190,20 +240,9 @@ def read_call(
     """Read unread messages for *reader* in one transaction keyed by *op_id*, or None if empty and `not record_empty`."""
 
     def _effect(conn: sqlite3.Connection) -> object:
-        matched = _unread_rows(conn, run_id, reader, names)
-        if not matched and not record_empty:
+        msgs = _read_unread(conn, run_id, reader, names)
+        if not msgs and not record_empty:
             return _SKIP
-        if matched:
-            q = (
-                "INSERT INTO workflow_cursors VALUES (?, ?, ?, ?) "
-                "ON CONFLICT(run_id, reader_key, reader_generation) DO UPDATE SET seq = excluded.seq"
-            )
-            conn.execute(q, (run_id, reader.key, reader.generation, int(matched[-1]["seq"])))
-            conn.executemany(
-                "UPDATE workflow_messages SET was_read = 1 WHERE run_id = ? AND seq = ?",
-                [(run_id, int(r["seq"])) for r in matched],
-            )
-        msgs = [{"from": r["sender_name"], "text": r["text"], "sent_at": r["created_at"]} for r in matched]
         return {"messages": msgs, **({"note": empty_note} if not msgs and empty_note else {})}
 
     saved = _once(store, run_id, op_id, _effect)

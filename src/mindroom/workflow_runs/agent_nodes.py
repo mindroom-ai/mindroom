@@ -63,6 +63,7 @@ from mindroom.workflow_runs.models import (
     WorkflowNode,
     WorkflowNodeState,
 )
+from mindroom.workflow_runs.peer_delivery import peer_continuation_answer
 from mindroom.workflow_runs.replay import (
     NO_AGENTS,
     OWNER_NOT_READY,
@@ -757,7 +758,11 @@ async def _job_outcome(
     stopped = reload_stopped_child_result(child, record) if record is not None else None
     if job.status == "completed" and not stopped:
         # A turn that completed without a record to read its answer from did what nobody can say.
-        outcome = ("indeterminate", _NO_ANSWER) if record is None else ("completed", record.handover_content or "")
+        outcome = (
+            ("indeterminate", _NO_ANSWER)
+            if record is None
+            else ("completed", peer_continuation_answer(record, structured="schema" in node.request))
+        )
         return outcome, usage
     # An unread run may have written; a call still waiting for approval has not started.
     made = any(

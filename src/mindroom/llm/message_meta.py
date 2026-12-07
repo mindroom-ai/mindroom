@@ -66,7 +66,7 @@ def _decode_model_stamp(raw: object) -> ModelProvenance | InvalidStamp:
     return InvalidStamp(raw)
 
 
-type _RuntimeEvent = Literal["notice", "handoff", "wake", "continuation"]
+type _RuntimeEvent = Literal["notice", "handoff", "wake", "continuation", "workflow_peer"]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -113,7 +113,7 @@ class MessageMeta:
             compaction_summary = None
         raw_event = pd.get("mindroom_runtime_event")
         runtime_event = None
-        if raw_event in ("notice", "handoff", "wake", "continuation"):
+        if raw_event in ("notice", "handoff", "wake", "continuation", "workflow_peer"):
             del pd["mindroom_runtime_event"]
             runtime_event = cast("_RuntimeEvent", raw_event)
         native: dict[str, Any] | InvalidStamp | None | Unset = UNSET

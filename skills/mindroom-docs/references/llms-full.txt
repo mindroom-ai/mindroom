@@ -11128,7 +11128,7 @@ Every agent running inside a workflow automatically receives the run-scoped `wor
 
 ```text
 send_peer_message(to, text)        send to an agent's name, "*" (all unfinished agents), or "script"
-read_peer_messages(wait_seconds=0) return {messages: [{from, text, sent_at}], note?}; waits for the first one
+read_peer_messages(wait_seconds=0) return unread {messages: [{from, text, sent_at}], note?}; wait if wait_seconds > 0
 list_peers()                       return id, name, status and label of every current agent and session in the run
 get_shared_state(key=None)         read one shared-state key or all keys
 set_shared_state(key, value)       write a JSON value under key (last write wins)
@@ -11143,13 +11143,13 @@ from mindroom.workflow import agent, parallel
 def main(args):
     fe, be = parallel([
         lambda: agent(
-            "Build the frontend. Message 'backend' to agree on the API contract, "
-            "wait with read_peer_messages(wait_seconds=600) for their reply, then implement.",
+            "Message 'backend' to agree on the API contract. If their reply hasn't arrived, "
+            "wait with read_peer_messages(wait_seconds=20). Then build the frontend.",
             name="frontend",
         ),
         lambda: agent(
-            "Build the backend. Wait for 'frontend' with read_peer_messages(wait_seconds=600), "
-            "agree on the API contract, then implement.",
+            "Agree on the API contract with 'frontend'. If you haven't received their proposal, "
+            "wait with read_peer_messages(wait_seconds=20). Then build the backend.",
             name="backend",
         ),
     ])
@@ -11160,7 +11160,10 @@ def main(args):
   A message sent to a name that no agent holds yet is held (`held: true`) and delivered when an agent with that name starts, so parallel start order does not matter.
   When multiple agents share a name, each gets its own copy, and `"*"` reaches every unfinished agent other than the sender.
   Sending to a name whose agents have all finished fails with `'<name>' has finished and will not read this. Use spawn() to keep an agent you want to talk to.`
-- **Exactly once.** Every peer message, read cursor update, and shared-state operation runs in a single transaction keyed by its operation ID.
+- **Delivery.** Running agents with the peer toolkit receive unread messages before their next model step without polling.
+  Mail that arrives during a final reply can prompt one extra step if the agent has requests left.
+  `read_peer_messages()` only returns mail the agent has not already received; use `wait_seconds` when it needs to wait for new mail.
+- **Exactly once.** Peer tool calls and script operations are keyed by their operation IDs.
   A provider retry of the same tool call returns the saved result without sending twice or advancing the cursor twice; a reused call ID in a continued turn or with different arguments is a new operation.
   Script `send`, `inbox`, `state.get` and `state.set` calls are saved as run nodes and replayed on resume like other SDK calls.
 - **Reruns.** When an agent runs again as a new generation, unread outgoing messages from its earlier generation are withdrawn, and the new generation starts its read cursor at 0 so it sees what its predecessor saw.

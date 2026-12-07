@@ -22,8 +22,10 @@ from mindroom.api.listener import serve_listener
 from mindroom.approval import manager as approval_manager
 from mindroom.approval.tool_owners import required_approval_tool_names
 from mindroom.config.approval import ToolApprovalConfig
+from mindroom.config.models import CompactionConfig, ModelConfig
 from mindroom.custom_tools.workflow import WorkflowTools
 from mindroom.custom_tools.workflow_peers import WorkflowPeerTools
+from mindroom.delegation.background import delegation_child
 from mindroom.delegation.lifecycle import (
     _CHILD_RUN,
     ChildRunObservation,
@@ -31,8 +33,11 @@ from mindroom.delegation.lifecycle import (
     prepare_child_turn,
     start_child_turn,
 )
+from mindroom.delegation.recovery import read_child_run
 from mindroom.delegation.state import DelegationChild, child_execution_identity
 from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, BackgroundApprovalDecision
+from mindroom.history.conversation_text import utterances
+from mindroom.history.summary_message import is_compaction_summary
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import TurnCompleted
 from mindroom.orchestration import tool_job_runtime as coordinator_module
@@ -60,8 +65,9 @@ from mindroom.workflow_runs.peers import (
     peer_op_id,
 )
 from mindroom.workflow_runs.store import WorkflowRunNotFoundError, WorkflowRunStore, WorkflowRunStoreError
-from tests.conftest import SETTLE_TIMEOUT_SECONDS, bound_worker_launch_config
+from tests.conftest import SETTLE_TIMEOUT_SECONDS, bound_worker_launch_config, install_model_providers
 from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call
+from tests.fakes.summary_model import summary_model
 from tests.test_workflow_local_integration import LocalWorkflowStack
 from tests.tool_job_helpers import JobApprovalCards, toolkit_job_tools
 from tests.workflow_helpers import NodeFailed, WorkflowStack, set_run, workflow_stack
@@ -142,6 +148,15 @@ def _user_texts(request: ModelRequest) -> list[str]:
     return [_unwrap_prompt(str(message.content)) for message in request.messages if message.role == "user"]
 
 
+def _delivered_mail(request: ModelRequest) -> list[str]:
+    return [
+        mail["text"]
+        for message in request.messages
+        if message.meta.runtime_event == "workflow_peer"
+        for mail in json.loads(message.get_content_string().split("\n", 1)[1])
+    ]
+
+
 def _tool_outputs(request: ModelRequest) -> list[dict[str, Any]]:
     return [json.loads(m.content) for m in request.messages if m.role == "tool" and isinstance(m.content, str)]
 
@@ -168,39 +183,172 @@ def _route_agents(stack: WorkflowStack, handler: Callable[[ModelRequest], list[S
 @pytest.mark.asyncio
 async def test_message_to_a_name_nobody_has_yet_is_held_and_delivered_when_it_starts(stack: WorkflowStack) -> None:
     """A message to a name with no agent yet is held and delivered once that agent starts."""
-    hold = asyncio.Event()
-    _route_agents(stack, lambda req: [Await(hold.wait), *answer("b done" if _user_texts(req)[0] == "be" else "f done")])
-    await stack.submit("/0:p0@0", "agent", {"prompt": "be", "name": "backend"}, meta={"name": "backend"})
-    backend = _ref(stack, "/0:p0@0")
+    assert await stack.result("@0", "send", {"to": "frontend", "text": "contract v1"}) == {
+        "delivered": 0,
+        "held": True,
+    }
+    model = stack.child_script(answer("frontend done"))
 
-    sent = await interactions_module.peer_send(
-        stack.engine,
-        stack.run_id,
-        op_id="op-1",
-        sender=backend,
-        to="frontend",
-        text="contract v1",
+    assert await stack.result("@1", "agent", {"prompt": "Build UI", "name": "frontend"}, {"name": "frontend"}) == (
+        "frontend done"
     )
-    assert sent == {"delivered": 0, "held": True}
 
-    await stack.submit("/0:p1@0", "agent", {"prompt": "fe", "name": "frontend"}, meta={"name": "frontend"})
-    frontend = _ref(stack, "/0:p1@0")
-    got = peers.read_call(stack.store, stack.run_id, op_id="op-2", reader=frontend, names=("frontend", "*"))
-    assert got is not None
-    messages = got["messages"]
-    assert [m["text"] for m in messages] == ["contract v1"]
-    assert messages[0]["from"] == "backend"
-    assert "sent_at" in messages[0]
+    (request,) = model.requests
+    assert sum("script" in text and "contract v1" in text for text in _user_texts(request)) == 1
 
-    hold.set()
-    assert (
-        await stack.result("/0:p0@0", "agent", {"prompt": "be", "name": "backend"}, meta={"name": "backend"})
-        == "b done"
+
+@pytest.mark.asyncio
+async def test_peer_mail_joins_the_request_after_tool_results_and_advances_the_tool_cursor(
+    stack: WorkflowStack,
+) -> None:
+    """Use the same mailbox for automatic delivery and an explicit read on the following step."""
+    generating, resume = asyncio.Event(), asyncio.Event()
+
+    async def hold() -> None:
+        generating.set()
+        await resume.wait()
+
+    model = stack.child_script(
+        [Await(hold), *calls(tool_call("get_shared_state", "check"))],
+        calls(tool_call("read_peer_messages", "read")),
+        answer("finished"),
     )
-    assert (
-        await stack.result("/0:p1@0", "agent", {"prompt": "fe", "name": "frontend"}, meta={"name": "frontend"})
-        == "f done"
+    args, meta = {"prompt": "Build UI", "name": "frontend"}, {"name": "frontend"}
+    await stack.submit("@0", "agent", args, meta)
+    try:
+        await asyncio.wait_for(generating.wait(), SETTLE_TIMEOUT_SECONDS)
+        assert await stack.result("@1", "send", {"to": "frontend", "text": "New contract"}) == {
+            "delivered": 1,
+            "held": False,
+        }
+    finally:
+        resume.set()
+    assert await stack.result("@0", "agent", args, meta) == "finished"
+
+    first, next_step, last = model.requests
+    assert not any("New contract" in text for text in _user_texts(first))
+    tool_result, delivered = next_step.messages[-2:]
+    assert tool_result.tool_name == "get_shared_state"
+    assert (delivered.role, "New contract" in str(delivered.content)) == ("user", True)
+    assert sum(message.id == delivered.id for message in last.messages) == 1
+    assert _tool_outputs(last) == [{}, {"messages": []}]
+    sender = _ref(stack, "@1")
+    assert peers.withdraw_unread(stack.store, stack.run_id, sender.key, sender.generation) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("request_limited", [False, True])
+async def test_mail_during_final_text_continues_once_with_the_latest_structured_answer(
+    stack: WorkflowStack,
+    request_limited: bool,
+) -> None:
+    """Use one peer continuation at most, do not consume unsent mail, and validate the latest JSON reply."""
+    if request_limited:
+        stack.context.config.agents["watcher"].max_model_calls_per_turn = 1
+    generating: asyncio.Queue[asyncio.Event] = asyncio.Queue()
+
+    async def hold() -> None:
+        resume = asyncio.Event()
+        generating.put_nowait(resume)
+        await resume.wait()
+
+    def held_answer(text: str) -> list[ScriptStep]:
+        first, *rest = answer(text)
+        return [first, Await(hold), *rest]
+
+    model = stack.child_script(held_answer('{"color": "blue"}'), held_answer('{"color": "green"}'))
+    args = {"prompt": "Pick a color", "name": "designer", "schema": {"type": "object", "required": ["color"]}}
+    meta = {"name": "designer"}
+    await stack.submit("@0", "agent", args, meta)
+    updates = ["Use green"] if request_limited else ["Use green", "Use red"]
+    for i, text in enumerate(updates, 1):
+        resume = await asyncio.wait_for(generating.get(), SETTLE_TIMEOUT_SECONDS)
+        try:
+            await stack.result(f"@{i}", "send", {"to": "designer", "text": text})
+        finally:
+            resume.set()
+
+    assert await stack.result("@0", "agent", args, meta) == {"color": "blue" if request_limited else "green"}
+    assert len(model.requests) == len(updates)
+    assert not any("Use green" in text for text in _user_texts(model.requests[0]))
+    if not request_limited:
+        assert any("Use green" in text for text in _user_texts(model.requests[1]))
+    reader = _ref(stack, "@0")
+    pending = peers.read_call(stack.store, stack.run_id, op_id="check-pending", reader=reader, names=("designer", "*"))
+    assert pending is not None
+    assert [m["text"] for m in pending["messages"]] == updates[-1:]
+
+
+@pytest.mark.asyncio
+async def test_empty_provider_reply_retries_with_delivered_mail_and_persists_its_provenance(
+    stack: WorkflowStack,
+) -> None:
+    """The retry does not replay an empty attempt or re-read the inbox, but still sees its delivered mail."""
+    await stack.result("@0", "send", {"to": "designer", "text": "Use green"})
+    model = stack.child_script(answer(""), calls(tool_call("read_peer_messages", "read")), answer("Green it is"))
+    assert await stack.result("@1", "agent", {"prompt": "Pick a color", "name": "designer"}, {"name": "designer"}) == (
+        "Green it is"
     )
+
+    assert len(model.requests) == 3
+    deliveries = [
+        [m for m in request.messages if m.role == "user" and "Use green" in m.get_content_string()]
+        for request in model.requests
+    ]
+    assert all(len(batch) == 1 for batch in deliveries)
+    assert deliveries[0][0].id == deliveries[1][0].id == deliveries[2][0].id
+    assert _tool_outputs(model.requests[-1]) == [{"messages": []}]
+
+    node = stack.store.get_node(stack.run_id, "@1")
+    assert node is not None
+    job = stack.jobs.retained_job(node.links["job_id"])
+    assert job is not None
+    record = await read_child_run(delegation_child(job), stack.context.config, stack.context.runtime_paths)
+    assert record is not None
+    assert [(u.kind, u.unredacted) for u in utterances(record) if "Use green" in u.unredacted] == []
+    (mail,) = [u for u in utterances(record, agent_work=True) if "Use green" in u.unredacted]
+    assert (mail.kind, mail.message.id) == ("runtime", deliveries[0][0].id)
+
+
+@pytest.mark.asyncio
+async def test_peer_mail_survives_compaction_until_a_request_has_seen_it(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fold earlier deliveries into a summary but keep the new mail verbatim in the next request."""
+    config = stack.context.config
+    config.models["default"] = ModelConfig(provider="openai", id="child-model", context_window=4_000)
+    config.models["summary"] = ModelConfig(provider="openai", id="summary-model", context_window=16_000)
+    config.defaults.compaction = CompactionConfig(model="summary", reserve_tokens=0)
+    summary = summary_model("Report summary", default=None)
+    install_model_providers(monkeypatch, {"summary": summary})
+
+    await stack.result("@0", "send", {"to": "reviewer", "text": "Earlier criteria"})
+    generating, resume = asyncio.Event(), asyncio.Event()
+
+    async def hold() -> None:
+        generating.set()
+        await resume.wait()
+
+    delta, *rest = answer("Report entry. " * 1_250)
+    model = stack.child_script([delta, Await(hold), *rest], answer("Review complete"))
+    args, meta = {"prompt": "Review", "name": "reviewer"}, {"name": "reviewer"}
+    await stack.submit("@1", "agent", args, meta)
+    try:
+        await asyncio.wait_for(generating.wait(), SETTLE_TIMEOUT_SECONDS)
+        await stack.result("@2", "send", {"to": "reviewer", "text": "Check the appendix"})
+    finally:
+        resume.set()
+    assert (await stack.result("@1", "agent", args, meta)).endswith("Review complete")
+
+    first, compacted = model.requests
+    assert _delivered_mail(first) == ["Earlier criteria"]
+    assert any(is_compaction_summary(message) for message in compacted.messages)
+    assert _delivered_mail(compacted) == ["Check the appendix"]
+    (fold,) = summary.requests
+    transcript = "\n".join(message.get_content_string() for message in fold.messages)
+    assert "Earlier criteria" in transcript
+    assert "Check the appendix" not in transcript
 
 
 @pytest.mark.asyncio
@@ -420,8 +568,9 @@ async def test_rerun_agent_sees_the_messages_its_predecessor_read_and_its_old_un
         answer("a done"),
     )
     assert await stack.result("@1", "agent", {"prompt": "a", "name": "a"}, meta={"name": "a"}) == "a done"
+    assert any("briefing" in text for text in _user_texts(m1.requests[0]))
     gen1_reads = [o for o in _tool_outputs(m1.requests[-1]) if "messages" in o]
-    assert [[m["text"] for m in o["messages"]] for o in gen1_reads] == [["briefing"]]
+    assert [[m["text"] for m in o["messages"]] for o in gen1_reads] == [[]]
 
     # Resume and explicitly rerun "a" (n2): its old unread message to "b" must be withdrawn,
     # and gen 2 of "a" must see "briefing" again.
@@ -433,8 +582,9 @@ async def test_rerun_agent_sees_the_messages_its_predecessor_read_and_its_old_un
     )
     await stack.submit("@0", "send", {"to": "a", "text": "briefing"})
     assert await stack.result("@1", "agent", {"prompt": "a", "name": "a"}, meta={"name": "a"}) == "a done"
+    assert any("briefing" in text for text in _user_texts(m2.requests[0]))
     gen2_reads = [o for o in _tool_outputs(m2.requests[-1]) if "messages" in o]
-    assert [[m["text"] for m in o["messages"]] for o in gen2_reads] == [["briefing"]]
+    assert [[m["text"] for m in o["messages"]] for o in gen2_reads] == [[]]
 
     # Now "b" starts and reads: it must NOT see "stale from gen1"!
     b_model = stack.child_script(
@@ -518,26 +668,29 @@ async def test_message_to_a_finished_agent_is_refused_with_the_hint(stack: Workf
 
 @pytest.mark.asyncio
 async def test_session_gets_queued_messages_in_front_of_its_next_turn(stack: WorkflowStack) -> None:
-    """Messages sent to a session between turns are prepended to its next ask prompt."""
-    model = stack.child_script(answer("turn 1 done"), answer("turn 2 done"))
-    await stack.result("@0", "session", {"name": "dev"}, meta={"name": "dev"})
-    assert (
-        await stack.result("@1", "turn", {"session": "@0", "turn": 1, "message": "Step one"}, meta={"name": "dev"})
-        == "turn 1 done"
+    """The first request reads the new session inbox; a follow-up shares the cursor seeded between turns."""
+    model = stack.child_script(
+        answer("turn 1 done"),
+        calls(tool_call("read_peer_messages", "check")),
+        answer("turn 2 done"),
     )
-    # Between turn 1 and turn 2, send two messages to the session (must NOT be rejected as finished!).
-    res = await stack.result("@2", "send", {"to": "dev", "text": "Watch out for edge case"})
-    assert res == {"delivered": 1, "held": False}
-    await stack.result("@3", "send", {"to": "dev", "text": "Also add tests"})
+    meta = {"name": "dev"}
+    await stack.result("@0", "session", {"name": "dev"}, meta)
+    await stack.result("@1", "send", {"to": "*", "text": "Initial context"})
+    assert await stack.result("@2", "turn", {"session": "@0", "turn": 1, "message": "Step one"}, meta) == "turn 1 done"
+    assert sum("Initial context" in text for text in _user_texts(model.requests[0])) == 1
 
-    assert (
-        await stack.result("@4", "turn", {"session": "@0", "turn": 2, "message": "Step two"}, meta={"name": "dev"})
-        == "turn 2 done"
-    )
-    second_turn_prompt = _user_texts(model.requests[-1])[-1]
-    assert second_turn_prompt.startswith(
+    res = await stack.result("@3", "send", {"to": "dev", "text": "Watch out for edge case"})
+    assert res == {"delivered": 1, "held": False}
+    await stack.result("@4", "send", {"to": "dev", "text": "Also add tests"})
+    assert await stack.result("@5", "turn", {"session": "@0", "turn": 2, "message": "Step two"}, meta) == "turn 2 done"
+
+    second_turn = _user_texts(model.requests[1])
+    assert second_turn[-1].startswith(
         "Messages received since your last turn:\nscript: Watch out for edge case\nscript: Also add tests\n\nStep two",
     )
+    assert sum("Watch out for edge case" in text for text in second_turn) == 1
+    assert _tool_outputs(model.requests[-1])[-1] == {"messages": []}
 
 
 @pytest.mark.asyncio
@@ -660,17 +813,26 @@ async def test_message_edges_carry_counts_and_the_full_history_is_owner_checked(
     views = stack.show()
     payload_text = "contract api_key=sk-inventedinventedinvented1234 " + "p" * 240
     secret_state = {"token": "SUPER-SECRET-STATE-VALUE"}
-    hold = asyncio.Event()
+    started, hold = asyncio.Event(), asyncio.Event()
+
+    async def wait_for_mail() -> None:
+        started.set()
+        await hold.wait()
 
     def _handle(req: ModelRequest) -> list[ScriptStep]:
         if _user_texts(req)[0] == "fe":
-            return [Await(hold.wait), *answer("fe done")]
+            if not _delivered_mail(req):
+                return [Await(wait_for_mail), *answer("fe started")]
+            return answer("fe done")
         if not _tool_outputs(req):
-            return calls(
-                tool_call("send_peer_message", "s1", to="frontend", text=payload_text),
-                tool_call("send_peer_message", "s2", to="frontend", text="second message"),
-                tool_call("set_shared_state", "st1", key="contract", value=secret_state),
-            )
+            return [
+                Await(started.wait),
+                *calls(
+                    tool_call("send_peer_message", "s1", to="frontend", text=payload_text),
+                    tool_call("send_peer_message", "s2", to="frontend", text="second message"),
+                    tool_call("set_shared_state", "st1", key="contract", value=secret_state),
+                ),
+            ]
         return answer("be done")
 
     _route_agents(stack, _handle)
@@ -683,7 +845,7 @@ async def test_message_edges_carry_counts_and_the_full_history_is_owner_checked(
     hold.set()
     assert (
         await stack.result("/0:p1@0", "agent", {"prompt": "fe", "name": "frontend"}, meta={"name": "frontend"})
-        == "fe done"
+        == "fe started\n\nfe done"
     )
     await stack.finish_attempt(result="all done")
     await views.show(stack.run_id)
@@ -1225,23 +1387,14 @@ agents:
 
 @pytest.mark.asyncio
 async def test_resume_edited_send_resolves_reachability_against_current_attempt(stack: WorkflowStack) -> None:
-    """Fresh Astra Major 2: on resume, send resolves reachability and '*' against current attempt's nodes only."""
-    seen: list[list[str]] = []
-
-    def _handle(req: ModelRequest) -> list[ScriptStep]:
-        outs = _tool_outputs(req)
-        if not outs:
-            return calls(tool_call("read_peer_messages", "r1", wait_seconds=0))
-        seen.append([m["text"] for m in outs[0]["messages"]])
-        return answer("reviewed")
-
-    _route_agents(stack, _handle)
+    """On resume, a send resolves reachability and broadcasts against the current attempt's nodes only."""
+    model = stack.child_script(answer("reviewed"), answer("reviewed"))
     assert await stack.result("@0", "send", {"to": "reviewer", "text": "draft 1"}) == {"delivered": 0, "held": True}
     assert (
         await stack.result("@1", "agent", {"prompt": "review", "name": "reviewer"}, meta={"name": "reviewer"})
         == "reviewed"
     )
-    assert seen == [["draft 1"]]
+    assert _delivered_mail(model.requests[0]) == ["draft 1"]
 
     # Resume as attempt 2 with an edited send BEFORE the reviewer node is reached in attempt 2.
     await stack.finish_attempt(result="done-1")
@@ -1254,7 +1407,7 @@ async def test_resume_edited_send_resolves_reachability_against_current_attempt(
         await stack.result("@1", "agent", {"prompt": "review", "name": "reviewer"}, meta={"name": "reviewer"})
         == "reviewed"
     )
-    assert seen[-1] == ["draft 1", "draft 2"]
+    assert _delivered_mail(model.requests[1]) == ["draft 1", "draft 2"]
 
     # After the current attempt's reviewer finishes, sending to it still fails with PeerUnreachableError.
     with pytest.raises(NodeFailed, match=r"'reviewer' has finished and will not read this\. Use spawn\(\)"):
@@ -1262,45 +1415,19 @@ async def test_resume_edited_send_resolves_reachability_against_current_attempt(
 
 
 @pytest.mark.asyncio
-async def test_session_turn_rerun_re_reads_explicitly_read_mail_from_predecessor_cursor(stack: WorkflowStack) -> None:
-    """Fresh Astra Major 3: rerunning a session turn starts its cursor from its predecessor turn's ending cursor."""
-    explicit_reads: list[list[str]] = []
-    turn2_prompts: list[str] = []
-
-    def _handle(req: ModelRequest) -> list[ScriptStep]:
-        prompt = _user_texts(req)[-1]
-        last_user = max(i for i, m in enumerate(req.messages) if m.role == "user")
-        outs = [
-            json.loads(m.content)
-            for m in req.messages[last_user + 1 :]
-            if m.role == "tool" and isinstance(m.content, str)
-        ]
-        if "turn-1" in prompt:
-            if not outs:
-                return calls(tool_call("read_peer_messages", "r-t1", wait_seconds=0))
-            explicit_reads.append([m["text"] for m in outs[-1]["messages"]])
-            return answer("t1-ok")
-        if "turn-2" in prompt:
-            if not outs:
-                turn2_prompts.append(prompt)
-                return calls(tool_call("read_peer_messages", "r-t2", wait_seconds=0))
-            explicit_reads.append([m["text"] for m in outs[-1]["messages"]])
-            return answer("t2-ok")
-        return answer("ok")
-
-    _route_agents(stack, _handle)
+async def test_rerunning_first_session_turn_delivers_its_mail_again(stack: WorkflowStack) -> None:
+    """A follow-up inherits the cursor of the previous turn, but a rerun of turn 1 starts fresh."""
+    model = stack.child_script(answer("t1-ok"), answer("t2-ok"), answer("t1-ok"))
     await stack.result("@0", "session", {"name": "coder"}, meta={"name": "coder"})
     await stack.result("@1", "send", {"to": "coder", "text": "draft 1"})
     assert await stack.result("@2", "turn", {"session": "@0", "turn": 1, "message": "turn-1"}) == "t1-ok"
-    assert explicit_reads == [["draft 1"]]
+    assert _delivered_mail(model.requests[0]) == ["draft 1"]
 
     await stack.result("@3", "send", {"to": "coder", "text": "draft 2"})
     assert await stack.result("@4", "turn", {"session": "@0", "turn": 2, "message": "turn-2"}) == "t2-ok"
-    assert "draft 2" in turn2_prompts[-1]
-    assert "draft 1" not in turn2_prompts[-1]
-    assert explicit_reads == [["draft 1"], []]
+    assert _user_texts(model.requests[1])[-1] == "Messages received since your last turn:\nscript: draft 2\n\nturn-2"
 
-    # Finish and rerun ONLY turn 1: generation 2 starts from cursor 0 and re-reads "draft 1" explicitly.
+    # The new generation re-reads "draft 1" from cursor 0.
     turn1 = stack.store.get_node(stack.run_id, "@2")
     assert turn1 is not None
     await stack.finish_attempt(result="done-1")
@@ -1309,7 +1436,7 @@ async def test_session_turn_rerun_re_reads_explicitly_read_mail_from_predecessor
     await stack.result("@0", "session", {"name": "coder"}, meta={"name": "coder"})
     await stack.result("@1", "send", {"to": "coder", "text": "draft 1"})
     assert await stack.result("@2", "turn", {"session": "@0", "turn": 1, "message": "turn-1"}) == "t1-ok"
-    assert "draft 1" in explicit_reads[-1]
+    assert "draft 1" in _delivered_mail(model.requests[-1])
 
 
 @pytest.mark.asyncio
@@ -1320,6 +1447,12 @@ async def test_workflow_peers_authorized_under_live_tool_job_runtime(stack: Work
     stack.jobs.authorize_execution = stack.coordinator._authorize_execution
 
     raw_outputs: dict[str, list[str]] = {"backend": [], "frontend": []}
+    frontend_key = "/0:p1@0"
+
+    async def frontend_waiting() -> None:
+        await stack.until(
+            lambda: (n := stack.store.get_node(stack.run_id, frontend_key)) is not None and n.waiting_on == "peer",
+        )
 
     def _handle(req: ModelRequest) -> list[ScriptStep]:
         prompt = _user_texts(req)[0]
@@ -1332,7 +1465,10 @@ async def test_workflow_peers_authorized_under_live_tool_job_runtime(stack: Work
                     tool_call("set_shared_state", "st1", key="contract", value={"v": 1}),
                 )
             if len(tool_msgs) == 2:
-                return calls(tool_call("send_peer_message", "s1", to="frontend", text="hello-fe"))
+                return [
+                    Await(frontend_waiting),
+                    *calls(tool_call("send_peer_message", "s1", to="frontend", text="hello-fe")),
+                ]
             raw_outputs["backend"] = list(tool_msgs)
             return answer("backend-done")
         if len(tool_msgs) == 0:

@@ -22,7 +22,6 @@ from mindroom.api.workflow_gateway import bind_workflow_engine
 from mindroom.api.workflow_gateway import router as workflow_router
 from mindroom.approval.tool_approval import ToolApprovalDecision
 from mindroom.background_tasks import run_coroutine_until_complete
-from mindroom.custom_tools.workflow_peers import workflow_peer_engine_scope
 from mindroom.delegation.lifecycle import bind_child_run, running_child_run
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.file_locks import wait_for_exclusive_lock
@@ -44,6 +43,7 @@ from mindroom.tool_system.runtime_context import (
 from mindroom.workflow_runs.agent_nodes import AgentRuntime
 from mindroom.workflow_runs.engine import WorkflowEngine
 from mindroom.workflow_runs.models import TERMINAL_RUN_STATES, WorkflowRunState
+from mindroom.workflow_runs.peer_delivery import workflow_peer_engine_scope
 from mindroom.workflow_runs.start import reserve_workflow, workflow_limits
 from mindroom.workflow_runs.store import (
     SupersededAttemptError,

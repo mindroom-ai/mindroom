@@ -1720,6 +1720,7 @@ visibility = ["mindroom.ai", "mindroom.approval.execution", "mindroom.delegation
 [[modules]]
 path = "mindroom.loop_hooks"
 depends_on = [
+    "mindroom.workflow_runs.peer_delivery",
     "mindroom.ai_policy",
     "mindroom.agent_loop",
     "mindroom.ai_runtime",
@@ -4011,6 +4012,7 @@ expose = ["AUTO_RESUME_REASONS", "NO_ACCESS", "recover_runs"]
 [[modules]]
 path = "mindroom.workflow_runs.agent_nodes"
 depends_on = [
+    "mindroom.workflow_runs.peer_delivery",
     "mindroom.ai_policy",
     "mindroom.ai",
     "mindroom.ai_run_metadata",
@@ -4064,6 +4066,33 @@ expose = [
 ]
 
 [[modules]]
+path = "mindroom.workflow_runs.peer_delivery"
+depends_on = [
+    "mindroom.agent_loop",
+    "mindroom.background_tasks",
+    "mindroom.delegation.lifecycle",
+    "mindroom.llm",
+    "mindroom.tool_system.context_scope",
+    "mindroom.workflow_runs.peers",
+]
+visibility = [
+    "mindroom._headless_workflow",
+    "mindroom.custom_tools.workflow_peers",
+    "mindroom.loop_hooks",
+    "mindroom.workflow_runs.agent_nodes",
+]
+
+[[interfaces]]
+from = ["mindroom.workflow_runs.peer_delivery"]
+expose = [
+    "continue_for_peer_mail",
+    "deliver_peer_mail",
+    "peer_continuation_answer",
+    "workflow_peer_engine",
+    "workflow_peer_engine_scope",
+]
+
+[[modules]]
 path = "mindroom.workflow_runs.peers"
 depends_on = [
     "mindroom.workflow_runs.models",
@@ -4080,7 +4109,9 @@ expose = [
     "PeerUnreachableError",
     "all_messages",
     "all_state",
+    "drain_unread",
     "get_state",
+    "has_unread",
     "is_sandboxed_workflow_request",
     "list_peers",
     "message_edges",
@@ -4341,6 +4372,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.custom_tools.workflow_peers"
 depends_on = [
+    "mindroom.workflow_runs.peer_delivery",
     "mindroom.delegation.lifecycle",
     "mindroom.delegation.state",
     "mindroom.tool_system.authoring",
@@ -4352,7 +4384,7 @@ depends_on = [
 
 [[interfaces]]
 from = ["mindroom.custom_tools.workflow_peers"]
-expose = ["WorkflowPeerTools", "workflow_peer_engine_scope"]
+expose = ["WorkflowPeerTools"]
 
 [[modules]]
 path = "mindroom.api.schedules"
@@ -9256,6 +9288,7 @@ depends_on = [
 path = "mindroom.tool_system.context_scope"
 depends_on = []
 visibility = [
+    "mindroom.workflow_runs.peer_delivery",
     "mindroom.agent_loop",
     "mindroom.approval.plugin_decisions",
     "mindroom.providers.registry",
@@ -13736,6 +13769,7 @@ depends_on = [
     "mindroom.tool_system.context_scope",
 ]
 visibility = [
+    "mindroom.workflow_runs.peer_delivery",
     "mindroom.custom_tools.matrix_message",
     "mindroom.agents",
     "mindroom.custom_tools.subagent_parent",
@@ -20502,7 +20536,6 @@ depends_on = [
     "mindroom.api.workflow_gateway",
     "mindroom.approval.tool_approval",
     "mindroom.background_tasks",
-    "mindroom.custom_tools.workflow_peers",
     "mindroom.delegation.lifecycle",
     "mindroom.event_journal",
     "mindroom.file_locks",
@@ -20520,6 +20553,7 @@ depends_on = [
     "mindroom.workflow_runs.agent_nodes",
     "mindroom.workflow_runs.engine",
     "mindroom.workflow_runs.models",
+    "mindroom.workflow_runs.peer_delivery",
     "mindroom.workflow_runs.start",
     "mindroom.workflow_runs.store",
 ]

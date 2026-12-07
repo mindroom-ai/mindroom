@@ -246,8 +246,9 @@ def main(args):
         if "send mail" in prompt:
             return "mail sent" if last["role"] == "tool" else ("send_peer_message", {"to": "script", "text": "hello"})
         if last["role"] == "tool":
-            assert "A note from the script" in last["content"]
+            assert json.loads(last["content"]) == {"messages": []}
             return "mail read"
+        assert "A note from the script" in last["content"]
         return ("read_peer_messages", {})
 
     wire = _provider(monkeypatch, respond)

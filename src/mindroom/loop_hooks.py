@@ -56,6 +56,7 @@ from mindroom.tool_jobs.notices import clear_turn_start_job_notes, job_notice_ho
 from mindroom.tool_system.runtime_context import live_runtime_config
 from mindroom.tool_system.tool_hooks import resolve_tool_batch_hooks
 from mindroom.usage.storage import carry_request_usage
+from mindroom.workflow_runs.peer_delivery import continue_for_peer_mail, deliver_peer_mail
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -173,8 +174,8 @@ def agent_loop_hooks(
         job_notices_for=jobs.name if jobs is not None and jobs.depth == 0 and not jobs.inline_only else None,
         queued_notices=queued_notices,
         steering=steering,
-        before_compaction=(child_steering_before_request_hook(),),
-        continue_after_text=(child_steering_continue_hook(),),
+        before_compaction=(child_steering_before_request_hook(), deliver_peer_mail),
+        continue_after_text=(child_steering_continue_hook(), continue_for_peer_mail),
     )
     # First, so a delegated child's usage shows before a compaction the request may wait for.
     hooks = replace(hooks, before_request=(child_usage_hook(turn.config), *hooks.before_request))
@@ -264,11 +265,11 @@ def _loop_hooks(
     compaction's sizing see the definitions the request sends; the participation gate decides next, so a reply that
     stays silent never compacts or requests; the bound approval receipt then joins the messages of a run that reads
     it, before its first request as a reader; in-turn tool-image pruning next batch-prunes older seen tool images
-    unless the route enforces strict thinking prefixes or a fallback already answered in this turn. Any parent
-    steering joins the request before mid-turn compaction sizes it, so unread updates count toward the budget but
-    are kept verbatim. The checkpoint then
-    saves the run as that request finds it, and again before each tool batch runs. Queued-message notices
-    follow every tool batch and a resume's entry when ``queued_notices`` is on. A ``steering`` run can end at such a
+    unless the route enforces strict thinking prefixes or a fallback already answered in this turn. Parent
+    steering and workflow peer mail join before mid-turn compaction sizes the request, so unread updates count
+    toward the budget but are kept verbatim. The checkpoint then saves the run as that request finds it, and again
+    before each tool batch runs. Queued-message notices follow every tool batch and a resume's entry when
+    ``queued_notices`` is on. A ``steering`` run can end at such a
     batch or before a model request commits; the run hears of the ended jobs of
     ``job_notices_for`` after each batch.
     """
