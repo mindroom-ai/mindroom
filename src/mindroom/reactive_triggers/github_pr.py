@@ -70,8 +70,7 @@ _MAX_PAGES = 3
 _MAX_SEEDED_FAILED_CHECKS = 10
 _MAX_SEEDED_URL_LEN = 2048
 _MAX_BACKOFF_SECONDS = 3600.0
-_SUITE_GATE_RETRY_SECONDS = 15.0
-_MAX_SUITE_GATE_ATTEMPTS = 9  # 15 seconds * 2**8 reaches the backoff cap.
+_MAX_SUITE_GATE_ATTEMPTS = 8  # 30 seconds (schema minimum) * 2**7 reaches the backoff cap.
 _API_ERRORS = (httpx.HTTPError, TimeoutError, ghc.GitHubClientError)
 _github_pr_http_client = partial(stateless_http_client, timeout=20.0)
 
@@ -271,7 +270,13 @@ async def seed_github_pr_watch(
         head_sha=head_sha,
         pr_state=pr_state,
         seeded=True,
-        next_poll_at=_next_poll_at(source_spec, state, now, float(poll_interval_seconds)),
+        next_poll_at=_next_poll_at(
+            source_spec,
+            state,
+            now,
+            float(poll_interval_seconds),
+            min_poll=float(config.triggers.min_github_pr_poll_interval_seconds),
+        ),
         state=state,
         updated_at=now,
     )
@@ -314,6 +319,7 @@ def _next_poll_at(
     now: float,
     poll_delay: float,
     *,
+    min_poll: float,
     slowdown: float = 1.0,
 ) -> float | None:
     state.pop("ci_suite_gate_poll_at", None)
@@ -323,7 +329,7 @@ def _next_poll_at(
     attempts = state.get("ci_suite_gate_attempts", 0)
     if not attempts:
         return None
-    poll_at = now + min(_MAX_BACKOFF_SECONDS, _SUITE_GATE_RETRY_SECONDS * slowdown * (2 ** (attempts - 1)))
+    poll_at = now + min(_MAX_BACKOFF_SECONDS, min_poll * slowdown * (2 ** (attempts - 1)))
     state["ci_suite_gate_poll_at"] = poll_at
     return poll_at
 
@@ -492,7 +498,7 @@ class GitHubPRPoller:
             head_sha=head_sha,
             pr_state=pr_state,
             seeded=True,
-            next_poll_at=_next_poll_at(source_spec, next_state, now, delay, slowdown=slowdown),
+            next_poll_at=_next_poll_at(source_spec, next_state, now, delay, min_poll=min_poll, slowdown=slowdown),
             state=next_state,
             updated_at=now,
         )

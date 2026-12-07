@@ -1072,12 +1072,13 @@ async def test_poller_learns_check_suites_before_rerun_from_legacy_checkpoint(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("status", "count"), [("in_progress", 0), ("queued", 2)])
+@pytest.mark.parametrize(("status", "count", "min_poll"), [("in_progress", 0, 300), ("queued", 2, 30)])
 async def test_watch_pr_seeds_ci_pending_during_rerun(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     status: str,
     count: int,
+    min_poll: int,
 ) -> None:
     """A check_run-only CI webhook watch follows up after seeding until the suites settle."""
     repo, tid = "ext/repo", "seed-rerun"
@@ -1088,7 +1089,7 @@ async def test_watch_pr_seeds_ci_pending_during_rerun(
     fake.set_json(checks, {"check_runs": [_chk(1, "lint", "success", suite=10)]}, etag='"unchanged"')
     fake.set_json(suites, {"check_suites": [_suite(20, status, count)]})
     src = _gh_source([repo], allowed_events=["pull_request", "check_run"])
-    cfg, paths = _config(tmp_path, event_sources={"gh": src}, github_pr_polling_enabled=False)
+    cfg, paths = _config(tmp_path, event_sources={"gh": src}, github_pr_polling_enabled=False, min_poll=min_poll)
     store = ReactiveTriggerStore(paths)
     async with _patch_github(monkeypatch, fake) as http:
         with tool_runtime_context(_tool_ctx(cfg, paths)):
@@ -1097,17 +1098,19 @@ async def test_watch_pr_seeds_ci_pending_during_rerun(
         assert watch["ci"]["status"] == "pending"
         seed = _cp(store, tid)
         assert seed.state["last_ci_overall"] == "pending"
-        assert seed.next_poll_at is not None
-        assert seed.state["ci_suite_gate_poll_at"] == seed.next_poll_at
-        delay = seed.next_poll_at - seed.updated_at
-        assert 0 < delay <= 60
+        assert seed.next_poll_at == seed.state["ci_suite_gate_poll_at"] == seed.updated_at + min_poll
 
         poller = GitHubPRPoller(store=store, config_provider=lambda: cfg, runtime_paths=paths, client=http)
-        due = seed.next_poll_at
+        due = seed.updated_at + 1
+        fake.calls.clear()
+        assert await poller.poll_due_once(now=due) == 0
+        assert fake.calls == []
+        assert _deliver_gh(src, cfg, paths, store, "check_run", repo, "d1", due, action="completed")[2]
+        assert _cp(store, tid).next_poll_at == due
 
         async def _concurrent_nudge(path: str) -> None:
             if path == suites:
-                _, _, nudged = _deliver_gh(src, cfg, paths, store, "check_run", repo, "d1", due + 1, action="completed")
+                _, _, nudged = _deliver_gh(src, cfg, paths, store, "check_run", repo, "d2", due + 1, action="completed")
                 assert nudged
 
         fake.on_request = _concurrent_nudge
@@ -1116,7 +1119,8 @@ async def test_watch_pr_seeds_ci_pending_during_rerun(
         assert _cp(store, tid).next_poll_at == due
         fake.on_request = None
 
-        for _ in range(12):
+        delay = float(min_poll)
+        for _ in range(8):
             assert await poller.poll_due_once(now=due) == 0
             next_due = _cp(store, tid).next_poll_at
             assert next_due is not None
@@ -1158,7 +1162,7 @@ async def test_poller_remembers_active_suites(tmp_path: Path, monkeypatch: pytes
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("remaining", "delay"), [("100", 15), ("99", 30)], ids=["normal-quota", "low-quota"])
+@pytest.mark.parametrize(("remaining", "delay"), [("100", 60), ("99", 120)], ids=["normal-quota", "low-quota"])
 async def test_webhook_poll_retries_when_suite_finishes_before_runs_refresh(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1190,6 +1194,7 @@ async def test_webhook_poll_retries_when_suite_finishes_before_runs_refresh(
         assert gated.next_poll_at == gated.state["ci_suite_gate_poll_at"] == now + delay
 
         fake.set_json(checks, {"check_runs": [_chk(2, "unit", "failure", suite=10)]}, etag='"failing"')
+        assert await poller.poll_due_once(now=now + delay - 1) == 0
         assert await poller.poll_due_once(now=now + delay) == 1
         assert [item["type"] for item in store.list_firings(trigger_id=tid)[0].event.data["items"]] == ["ci_failure"]
         settled = _cp(store, tid)
@@ -1703,7 +1708,7 @@ async def test_service_reconciles_webhook_watches_only_on_start(  # noqa: PLR091
         assert (seed.seeded, seed.next_poll_at) == (True, None)
         assert isinstance(rule.source, GitHubPRSourceSpec)
         future_poll = seed.updated_at + 3_600
-        gate_state = {"ci_suite_gate_attempts": 9, "ci_suite_gate_poll_at": future_poll}
+        gate_state = {"ci_suite_gate_attempts": 8, "ci_suite_gate_poll_at": future_poll}
         gated = seed.model_copy(update={"next_poll_at": future_poll, "state": seed.state | gate_state})
         untouched = {
             "rate-limit-no-marker": ({}, seed.model_copy(update={"next_poll_at": future_poll})),
