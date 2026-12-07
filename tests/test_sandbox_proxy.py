@@ -3929,8 +3929,9 @@ async def test_proxy_shell_path_prepend_survives_sandbox_runner_rebuild(
         ],
     )
 
-    assert result.startswith("/opt/custom/bin:/opt/worker/bin:")
-    assert result.endswith("/usr/local/bin:/usr/bin:/bin")
+    *path_entries, launcher_bin = result.split(os.pathsep)
+    assert path_entries == ["/opt/custom/bin", "/opt/worker/bin", "/usr/local/bin", "/usr/bin", "/bin"]
+    assert Path(launcher_bin) == runner_runtime_paths.storage_root / "agent_cli_bin"
 
 
 def test_dedicated_worker_runtime_config_resolves_include_tags(tmp_path: Path) -> None:
