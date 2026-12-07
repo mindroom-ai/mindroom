@@ -21,7 +21,12 @@ from mindroom.constants import tracking_dir
 from mindroom.durable_write import write_json_file_durable
 from mindroom.logging_config import get_logger
 from mindroom.matrix.personal_room_store import PersonalRoomRecord, personal_room_digest
-from mindroom.path_confinement import open_directory_within_root, read_regular_file_within_root, write_file_within_root
+from mindroom.path_confinement import (
+    OS_NOISE_ENTRY_NAMES,
+    open_directory_within_root,
+    read_regular_file_within_root,
+    write_file_within_root,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -91,7 +96,9 @@ def _directories(directory: Path, pending: list[str]) -> Iterator[Path]:
 
 def _children(directory: Path, pending: list[str]) -> list[Path]:
     try:
-        return sorted(directory.iterdir()) if directory.is_dir(follow_symlinks=False) else []
+        if not directory.is_dir(follow_symlinks=False):
+            return []
+        return sorted(child for child in directory.iterdir() if child.name not in OS_NOISE_ENTRY_NAMES)
     except FileNotFoundError:
         return []
     except OSError as error:
