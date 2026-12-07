@@ -3781,6 +3781,56 @@ async def test_local_stop_fences_app_read_waiting_for_pin(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stop", [True, False], ids=["stop", "revoke"])
+async def test_local_stop_discards_fresh_inventory_from_an_in_flight_provider(
+    transport: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    stop: bool,
+) -> None:
+    """Fence a collection already in flight, not a recorded inventory waiting for delivery."""
+    provider = FakeProvider()
+    bridge = _granting_bridge(provider, [NOW_SECONDS])
+    entered, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    saved = DesktopApp(APP_ID, "Fresh Editor Name", True)
+
+    def collect_after_fence() -> list[DesktopApp]:
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(5)
+        return [saved, DesktopApp(OTHER_APP_ID, "Unsaved Terminal", True)]
+
+    monkeypatch.setattr(provider, "list_apps", collect_after_fence)
+    try:
+        bridge.grant_local_control(computer=True)
+        await bridge.on_to_device_event(_event(_command("list_apps")))
+        async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+            group.create_task(bridge._execute_pending(shell_starts=False))
+            try:
+                await entered.wait()
+                if stop:
+                    bridge.fence()
+                else:
+                    bridge.revoke_local_control()
+            finally:
+                release.set()
+
+        if stop:
+            await bridge.stop()
+            response = _response(transport)
+            assert not response.ok
+            assert response.error == "Desktop access stopped before a new observation could be taken."
+            assert "apps" not in response.result
+        else:
+            await bridge._deliver_pending()
+            response = _response(transport)
+            assert response.ok
+            assert response.result["apps"] == [saved.to_result()]
+    finally:
+        bridge.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", [True, False], ids=["stop", "revoke"])
 async def test_local_stop_drains_posted_click_without_follow_up(
     transport: AsyncMock,
     monkeypatch: pytest.MonkeyPatch,

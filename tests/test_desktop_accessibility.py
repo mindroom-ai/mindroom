@@ -1059,6 +1059,32 @@ async def test_all_apps_backend_lists_and_admits_every_running_app_but_mindroom(
         await asyncio.to_thread(backend.prepare_capture, PRIMARY_SCREEN_APP_ID, state.state_id)
 
 
+@pytest.mark.parametrize("stop_at_entry", [True, False], ids=["before-enumeration", "during-enumeration"])
+def test_mac_app_inventory_checks_live_scope_before_reading_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    stop_at_entry: bool,
+) -> None:
+    """Stop bars the inventory from starting or reading app metadata after NSWorkspace returns."""
+    backend, _, workspace = _fake_mac_backend()
+    stopped = stop_at_entry
+    enumerated = False
+
+    def enumerate_apps() -> list[FakeRunningApplication]:
+        nonlocal stopped, enumerated
+        enumerated = stopped = True
+        return workspace.applications
+
+    monkeypatch.setattr(workspace, "runningApplications", enumerate_apps)
+    monkeypatch.setattr(workspace.applications[0], "localizedName", lambda: pytest.fail("Read name after Stop"))
+    with desktop_app_scope(lambda: "stopped" if stopped else "saved_apps"), pytest.raises(AccessibilityError) as exc:
+        backend.list_apps()
+
+    assert exc.value.refusal is not None
+    assert exc.value.refusal.reason == "desktop_stopped"
+    assert enumerated is not stop_at_entry
+
+
 def test_screenshot_only_backend_reaches_the_primary_screen_only_in_computer_scope() -> None:
     """Portable pixel mode gains the primary screen, and no semantic app, from computer scope."""
     backend = _ScreenshotOnlyAccessibilityBackend(frozenset({"com.example.Editor"}), lambda: (1920, 1080))
@@ -1070,6 +1096,8 @@ def test_screenshot_only_backend_reaches_the_primary_screen_only_in_computer_sco
         assert backend.get_app_state(PRIMARY_SCREEN_APP_ID).app_id == PRIMARY_SCREEN_APP_ID
         with pytest.raises(AccessibilityError, match="only on macOS"):
             backend.get_app_state("com.example.Terminal")
+    with desktop_app_scope(lambda: "stopped"), pytest.raises(AccessibilityError, match="Desktop access stopped"):
+        backend.list_apps()
 
 
 def test_screenshot_only_backend_requires_explicit_primary_screen_allowlist() -> None:

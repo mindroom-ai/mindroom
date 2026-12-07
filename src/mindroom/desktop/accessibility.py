@@ -565,14 +565,17 @@ def desktop_app_scope(
         _app_scope.reset(token)
 
 
-def _live_app_scope() -> DesktopAppScope:
-    """Read live scope at the point of use, defaulting to saved apps outside a bridge command."""
+def _require_observation_scope() -> DesktopAppScope:
+    """Read live scope before collecting app data, defaulting to saved apps outside a command."""
     scope = _app_scope.get()
-    return scope.query_scope() if scope is not None else "saved_apps"
+    live_scope = scope.query_scope() if scope is not None else "saved_apps"
+    if live_scope == "stopped":
+        raise AccessibilityError(AppAccessRefusal("desktop_stopped", os_safety.OBSERVATION_STOPPED_ERROR))
+    return live_scope
 
 
 def _computer_scope_active() -> bool:
-    return _live_app_scope() == "computer"
+    return _require_observation_scope() == "computer"
 
 
 def app_access_refusal(
@@ -889,13 +892,15 @@ class _MacAccessibilityBackend:
 
     def list_apps(self) -> list[DesktopApp]:
         """List configured bundle identifiers, revealing other running apps only with ``all_apps``."""
-        applications = [app for app in self._workspace.runningApplications() if app.bundleIdentifier() is not None]
+        _require_observation_scope()
+        running_apps = self._workspace.runningApplications()
+        all_apps = _computer_scope_active()
+        applications = [app for app in running_apps if app.bundleIdentifier() is not None]
         running = {
             str(app.bundleIdentifier()): str(app.localizedName() or app.bundleIdentifier()) for app in applications
         }
         apps: list[DesktopApp] = []
         listed = set(self._allowed_app_ids)
-        all_apps = _computer_scope_active()
         if all_apps:
             # Only apps with a Dock presence; background agents and XPC services stay reachable by bundle id.
             listed.update(str(app.bundleIdentifier()) for app in applications if app.activationPolicy() == 0)
@@ -3712,9 +3717,7 @@ class _ScreenshotOnlyAccessibilityBackend:
 
 
 def _require_allowed_app(app_id: str, allowed_app_ids: frozenset[str]) -> None:
-    scope = _live_app_scope()
-    if scope == "stopped":
-        raise AccessibilityError(AppAccessRefusal("desktop_stopped", os_safety.OBSERVATION_STOPPED_ERROR))
+    scope = _require_observation_scope()
     if refusal := app_access_refusal(
         app_id,
         allowed_app_ids=allowed_app_ids,
