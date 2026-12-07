@@ -88,7 +88,7 @@ triggers:
 | `max_body_bytes` | int | `262144` | 1024 to 262144 | Cap on any direct trigger's body limit. |
 | `max_triggers_per_owner` | int | `20` | 1 to 1000 | Direct trigger records one owner may hold, including unused, unexpired callbacks. |
 | `callback_ttl_seconds` | int | `86400` (24 hours) | 60 to 2592000 | Lifetime of a newly minted callback, in seconds. |
-| `max_reactive_triggers_per_owner` | int | `50` | 1 to 1000 | Reactive trigger rules one owner may hold. |
+| `max_reactive_triggers_per_owner` | int | `50` | 1 to 1000 | Maximum active (enabled, unexpired) reactive triggers per owner. |
 | `max_fires_per_hour` | int | `60` | 1 to 600 | Cap on the per-rule `max_fires_per_hour` rate limit for reactive triggers. |
 | `admin_users` | list of Matrix IDs | `[]` | | Trigger-only administrators. |
 | `event_sources` | mapping | `{}` | Keys matching `^[A-Za-z0-9_-]{1,64}$` | Named [shared external event sources](#shared-external-event-sources) served at `POST /api/event-sources/{source_id}`. |
@@ -336,6 +336,8 @@ If the selected alias is removed, including `default` for a rule that inherits i
 - **`max_fires_per_hour`**: counts `claimed` and `delivered` firings over the trailing hour; capped by `triggers.max_fires_per_hour`.
 - **`cooldown_seconds`**: minimum elapsed time since `last_fired_at` before the next claim succeeds.
 - **`expires_in_hours`**: sets an absolute Unix expiry timestamp after which the rule stops matching and firing.
+- Disabled and expired rules do not count toward the active trigger cap, but making them active again requires a free slot.
+- Consumed one-shot rules, closed PR watches, and expired rules are pruned automatically; manually disabled rules are kept.
 - Finished firing records older than 30 days are pruned periodically.
 
 ## Shared External Event Sources

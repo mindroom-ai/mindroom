@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock
 
 import nio
+import pytest
 from fastapi.testclient import TestClient
 
 from mindroom.api import room_reads, room_triggers
@@ -56,10 +57,10 @@ from tests.test_plugin_routes import _api_state, _signed_in
 if TYPE_CHECKING:
     from pathlib import Path
 
-    import pytest
     from httpx import Response
 
     from mindroom.constants import RuntimePaths
+    from mindroom.reactive_triggers.models import DisabledReason
 
 ROOM_A, ROOM_B, ROOM_C, UNREACHABLE = "!room-a:localhost", "!room-b:localhost", "!room-c:localhost", "!no-bot:localhost"
 CLIENT_TRIGGERS = "/api/client/triggers"
@@ -772,17 +773,19 @@ def test_reenabling_github_pr_trigger_over_quota_returns_409(tmp_path: Path) -> 
     assert paused is not None
     assert paused.enabled is False
 
-    h2 = _Harness(tmp_path / "owner_cap", max_reactive_triggers_per_owner=1, max_github_pr_watches_per_owner=5)
-    h2.add_reactive(
-        "tr_pr_closed",
-        GitHubPRSourceSpec(repo="matrix-org/synapse", number=1),
-        enabled=False,
-        disabled_reason="pr_closed",
-    )
-    h2.add_reactive("tr_room_active", RoomMessageSourceSpec(room_id=ROOM_A), enabled=True)
-    resp2 = h2.req("PATCH", ROOM_A, ALICE, "tr_pr_closed", {"enabled": True})
-    assert resp2.status_code == 409
-    assert "reactive trigger limit" in resp2.json()["detail"]
+
+@pytest.mark.parametrize("reason", ["manual", "once_consumed", "pr_closed"])
+def test_reenabling_trigger_over_owner_quota_returns_409(tmp_path: Path, reason: DisabledReason) -> None:
+    """PATCH re-enabling an inactive rule must not exceed the active owner quota."""
+    h = _Harness(tmp_path, max_reactive_triggers_per_owner=1)
+    source = RoomMessageSourceSpec(room_id=ROOM_A)
+    paused = h.add_reactive("tr_paused", source, enabled=False, disabled_reason=reason)
+    h.add_reactive("tr_active", source)
+
+    resp = h.req("PATCH", ROOM_A, ALICE, "tr_paused", {"enabled": True})
+    assert resp.status_code == 409
+    assert resp.json()["detail"] == f"Owner {ALICE} reached reactive trigger limit (1)"
+    assert h.reactive_store.get_trigger("tr_paused") == paused
 
 
 def test_script_check_trigger_summary_owner_health_and_cross_room_redaction(tmp_path: Path) -> None:

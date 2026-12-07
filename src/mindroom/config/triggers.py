@@ -469,7 +469,7 @@ class TriggersConfig(BaseModel):
         default=50,
         ge=1,
         le=1000,
-        description="Maximum reactive trigger records one owner may create",
+        description="Maximum active (enabled, unexpired) reactive triggers per owner; terminal and expired rules are pruned automatically",
     )
     max_fires_per_hour: int = Field(
         default=60,

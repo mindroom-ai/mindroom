@@ -76,6 +76,8 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
     from pathlib import Path
 
+    from mindroom.reactive_triggers.models import DisabledReason
+
 pytestmark = pytest.mark.usefixtures("enforce_turn_authorization")
 
 _PUBLIC_KEY = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
@@ -581,6 +583,41 @@ async def test_trigger_tool_sqlite_work_does_not_block_loop(tmp_path: Path, monk
         assert result["status"] == "ok", result
     assert updated["trigger"]["description"] == "Edited"
     assert history["firings"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["manual", "once_consumed", "pr_closed", pytest.param(None, id="expired")])
+async def test_watch_thread_quota_counts_only_active_triggers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reason: DisabledReason | None,
+) -> None:
+    """Inactive watches leave room for a new watch but cannot be re-enabled over quota."""
+    _record_rooms(tmp_path)
+    monkeypatch.setattr("mindroom.reactive_triggers.management.get_thread_tags", AsyncMock(return_value=None))
+    tool = TriggersTools()
+    store = ReactiveTriggerStore(_runtime_paths(tmp_path))
+    room = "!lobby:example.org"
+    store.create_trigger(
+        ReactiveTriggerRecord(
+            trigger_id="old-watch",
+            owner_user_id="@owner:example.org",
+            source=RoomMessageSourceSpec(room_id=room),
+            target=TriggerTargetSpec(room_id=room, agent="watcher", prompt="Watch"),
+            enabled=reason is None,
+            disabled_reason=reason,
+            expires_at=time.time() - 1 if reason is None else None,
+            created_at=1000.0,
+            updated_at=1000.0,
+        ),
+    )
+    with tool_runtime_context(_context(tmp_path, config=_config(max_reactive_triggers_per_owner=1))):
+        created = _payload(await tool.triggers_write(action="watch_thread", prompt="Watch"))
+        assert created["status"] == "ok", created
+        if reason is not None:
+            res = _payload(await tool.triggers_write(action="set_enabled", trigger_id="old-watch", enabled=True))
+            assert res["status"] == "error"
+            assert res["message"] == "Owner @owner:example.org reached reactive trigger limit (1)"
 
 
 @pytest.mark.asyncio

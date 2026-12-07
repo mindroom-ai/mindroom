@@ -64,6 +64,8 @@ from mindroom.sqlite_utils import ensure_delete_journal
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from mindroom.reactive_triggers.models import DisabledReason
+
 _OWNER = "@alice:example.org"
 _OTHER_OWNER = "@bob:example.org"
 _ROOM_A = "!roomA:example.org"
@@ -93,6 +95,7 @@ def _make_record(
     triage: TriageSpec | None = None,
     target: TriggerTargetSpec | None = None,
     enabled: bool = True,
+    disabled_reason: DisabledReason | None = None,
     once: bool = False,
     max_fires_per_hour: int = 10,
     cooldown_seconds: int = 0,
@@ -108,6 +111,7 @@ def _make_record(
         triage=triage,
         target=target or TriggerTargetSpec(agent="watcher", room_id=_ROOM_A, prompt="Check this event"),
         enabled=enabled,
+        disabled_reason=disabled_reason,
         once=once,
         max_fires_per_hour=max_fires_per_hour,
         cooldown_seconds=cooldown_seconds,
@@ -781,6 +785,123 @@ def test_thread_key_bindings_and_ttl(tmp_path: Path) -> None:
     # Update binding refreshes timestamp and root
     store.save_thread_key_binding("tk_rule", "pr-4198", "$root2", now=2000.0)
     assert store.get_thread_key_binding("tk_rule", "pr-4198", ttl_seconds=600.0, now=2100.0) == "$root2"
+
+
+@pytest.mark.parametrize("reason", ["manual", "once_consumed", "pr_closed", pytest.param(None, id="expired")])
+def test_inactive_triggers_do_not_consume_owner_quota(tmp_path: Path, reason: DisabledReason | None) -> None:
+    """An inactive rule neither uses a slot nor needs one to be created."""
+    store = ReactiveTriggerStore(_runtime_paths(tmp_path))
+    expiry = 1100.0 if reason is None else None
+    inactive = _make_record(enabled=reason is None, disabled_reason=reason, expires_at=expiry)
+    store.create_trigger(inactive, max_per_owner=1)
+    active = _make_record(created_at=1100.0)
+    assert store.create_trigger(active, max_per_owner=1) == active
+    new_inactive = _make_record(enabled=reason is None, disabled_reason=reason, expires_at=expiry, created_at=1100.0)
+    assert store.create_trigger(new_inactive, max_per_owner=1) == new_inactive
+    assert store.get_trigger(new_inactive.trigger_id) == new_inactive
+
+
+@pytest.mark.parametrize("reason", ["manual", "once_consumed", "pr_closed", pytest.param(None, id="expired")])
+def test_reactivating_trigger_checks_active_owner_quota(tmp_path: Path, reason: DisabledReason | None) -> None:
+    """Re-enabling or extending expiry cannot add an active rule over the cap."""
+    store = ReactiveTriggerStore(_runtime_paths(tmp_path))
+    expiry = 1100.0 if reason is None else None
+    inactive = _make_record(enabled=reason is None, disabled_reason=reason, expires_at=expiry)
+    store.create_trigger(inactive)
+    store.create_trigger(_make_record())
+
+    if reason is not None:
+        with pytest.raises(ReactiveTriggerLimitError, match="reactive trigger limit"):
+            store.set_enabled(inactive.trigger_id, True, max_per_owner=1)
+    renewed = inactive.model_copy(
+        update={"enabled": True, "disabled_reason": None, "expires_at": None, "updated_at": 1100.0},
+    )
+    with pytest.raises(ReactiveTriggerLimitError, match="reactive trigger limit"):
+        store.update_trigger(renewed, update_enabled=reason is not None, max_per_owner=1)
+    assert store.get_trigger(inactive.trigger_id) == inactive
+
+
+def test_editing_active_triggers_over_lowered_owner_quota(tmp_path: Path) -> None:
+    """Edits and idempotent enabling do not take another slot."""
+    store = ReactiveTriggerStore(_runtime_paths(tmp_path))
+    active = store.create_trigger(_make_record(), max_per_owner=2)
+    store.create_trigger(_make_record(), max_per_owner=2)
+    edit = active.model_copy(update={"description": "Edited watch"})
+    assert store.update_trigger(edit, max_per_owner=1) == edit
+    enabled = store.set_enabled(active.trigger_id, True, max_per_owner=1)
+    assert enabled is not None
+    assert enabled.enabled
+
+
+@pytest.fixture
+def retired_store(tmp_path: Path) -> ReactiveTriggerStore:
+    """Seed retired rows with distinct ages and all three reasons to defer auto-deletion."""
+    store = ReactiveTriggerStore(_runtime_paths(tmp_path))
+    for trigger_id, reason, updated_at in (
+        ("spent", "once_consumed", 1100.0),
+        ("closed", "pr_closed", 1200.0),
+        ("manual", "manual", 1100.0),
+        ("recent", "once_consumed", 1600.0),
+    ):
+        record = _make_record(trigger_id=trigger_id, enabled=False, disabled_reason=reason, updated_at=updated_at)
+        store.create_trigger(record)
+    store.create_trigger(_make_record(trigger_id="expired", expires_at=1300.0, updated_at=1700.0))
+    store.create_trigger(_make_record(trigger_id="expiry_boundary", expires_at=1500.0))
+    store.create_trigger(_make_record(trigger_id="active"))
+    store.create_trigger(_make_record(trigger_id="pending", expires_at=1200.0))
+    store.create_trigger(_make_record(trigger_id="claimed", once=True))
+    for trigger_id in ("pending", "claimed", "recent"):
+        assert store.enqueue_firing(trigger_id, "$event", _make_event())
+    (claimed,) = store.list_firings(trigger_id="claimed")
+    assert store.claim_firing(claimed.id, now=1100.0) == "claimed"
+    (recent,) = store.list_firings(trigger_id="recent")
+    assert store.mark_skipped(recent.id, "disabled", now=1600.0)
+
+    source = GitHubPRSourceSpec(repo="org/repo", number=1)
+    watch = store.create_trigger(_make_record(trigger_id="notice", source=source))
+    cp = GitHubPRCheckpoint(updated_at=1100.0)
+    assert store.record_github_pr_error(
+        watch.trigger_id,
+        cp,
+        error_code="unavailable",
+        error_message=None,
+        expected_rule_uid=watch.rule_uid,
+    )
+    store.update_github_pr_checkpoint_and_enqueue(watch.trigger_id, cp, disable_reason="pr_closed")
+    return store
+
+
+def test_prune_old_firings_removes_only_old_safe_retired_triggers(retired_store: ReactiveTriggerStore) -> None:
+    """TTL pruning preserves manual and active rules, recent retirements, and unfinished work."""
+    assert retired_store.prune_old_firings(retention_seconds=500.0, now=2000.0) == 0
+    assert {r.trigger_id for r in retired_store.list_triggers()} == {
+        "active",
+        "claimed",
+        "expiry_boundary",
+        "manual",
+        "notice",
+        "pending",
+        "recent",
+    }
+
+
+def test_create_trigger_prunes_owner_retired_overflow(retired_store: ReactiveTriggerStore) -> None:
+    """Keep the newest retired rows by retirement time, and protect the new rule, other owners, and unfinished work."""
+    retired_store.create_trigger(_make_record(trigger_id="other_owner", owner_user_id=_OTHER_OWNER, expires_at=1100.0))
+    new = _make_record(trigger_id="new_rule", expires_at=1250.0, created_at=1700.0, updated_at=1700.0)
+    retired_store.create_trigger(new, max_per_owner=2)
+    assert {r.trigger_id for r in retired_store.list_triggers()} == {
+        "active",
+        "claimed",
+        "expiry_boundary",
+        "manual",
+        "new_rule",
+        "notice",
+        "other_owner",
+        "pending",
+        "recent",
+    }
+    assert [f.status for f in retired_store.list_firings(trigger_id="recent")] == ["skipped"]
 
 
 def test_prune_old_firings_only_deletes_old_finished_rows(tmp_path: Path) -> None:
