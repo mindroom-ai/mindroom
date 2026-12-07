@@ -199,7 +199,7 @@ async def test_public_history_does_not_walk_members_until_a_pre_change_event(vis
     ctx.client.room_get_event.side_effect = lambda *_: nio.RoomGetEventResponse.from_dict(_member(_USER, 30))
     ctx.client.room_messages.return_value = nio.RoomMessagesResponse(
         ctx.room_id,
-        [nio.Event.parse_event(_raw_event(origin_server_ts=ts, event_id=f"$t-{ts}")) for ts in (22, 15)],
+        [nio.Event.parse_event(_raw_event(origin_server_ts=ts, event_id=f"$t-{ts}")) for ts in (22, 20, 15)],
         "",
         None,
     )
@@ -207,30 +207,12 @@ async def test_public_history_does_not_walk_members_until_a_pre_change_event(vis
     with tool_runtime_context(ctx):
         first = json.loads(await tool.matrix_message("read", thread_id="room"))
         ctx.client.room_get_event.assert_not_awaited()
-        assert [event["event_id"] for event in first["messages"]] == ["$t-15", "$t-22"]
+        assert [event["event_id"] for event in first["messages"]] == ["$t-15", "$t-20", "$t-22"]
         if visibility is not None:
             state[0]["origin_server_ts"] = 20
             second = json.loads(await tool.matrix_message("read", thread_id="room"))
             assert [event["event_id"] for event in second["messages"]] == ["$t-22"]
             ctx.client.room_get_event.assert_awaited_once_with(ctx.room_id, "$join-30")
-
-
-@pytest.mark.parametrize("visibility", ["shared", "world_readable"])
-async def test_get_event_at_relaxation_timestamp_requires_joined_history(visibility: str) -> None:
-    """Equal timestamps cannot establish that a point read came after a policy change."""
-    ctx = _make_context()
-    ctx.client.room_get_state.return_value = nio.RoomGetStateResponse(
-        [_visibility(visibility, ts=20), _member(_USER, 30)],
-        ctx.room_id,
-    )
-    api = MatrixApiTools()
-    with tool_runtime_context(ctx):
-        for timestamp, expected in [(20, False), (21, True)]:
-            ctx.client.room_get_event.return_value = nio.RoomGetEventResponse.from_dict(
-                _raw_event(event_id=f"$at-{timestamp}", origin_server_ts=timestamp),
-            )
-            result = json.loads(await api.matrix_api_read("get_event", event_id=f"$at-{timestamp}"))
-            assert result["found"] is expected
 
 
 async def test_alias_and_unattended_tool_reads_use_different_audiences() -> None:

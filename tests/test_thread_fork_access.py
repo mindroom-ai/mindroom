@@ -23,7 +23,7 @@ from mindroom.matrix.thread_fork_access import authorize_cross_room_fork_access
 from mindroom.matrix.thread_forks import CrossRoomForkDecision, CrossRoomForkHop, with_fork_prefix
 from mindroom.matrix.thread_history_result import thread_history_result
 from tests.conftest import bind_runtime_paths, make_visible_message, test_runtime_paths
-from tests.matrix_state_helpers import room_state_from_room, save_matrix_state
+from tests.matrix_state_helpers import make_room_get_state_mock, room_state_from_room, save_matrix_state
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -77,23 +77,15 @@ def _room(
     joined: tuple[str, ...] = (_AGENT, _ALICE),
     invited: tuple[str, ...] = (),
     encrypted: bool = False,
-    history_visibility: str = "shared",
     members_synced: bool = True,
-    invited_member_count: int | None = None,
 ) -> nio.MatrixRoom:
     room = nio.MatrixRoom(room_id, _AGENT)
     room.encrypted = encrypted
-    room.history_visibility = history_visibility
     room.members_synced = members_synced
     for user_id in joined:
         room.add_member(user_id, user_id, None)
     for user_id in invited:
         room.add_member(user_id, user_id, None, invited=True)
-    if invited_member_count is not None:
-        room.summary = nio.RoomSummary(
-            invited_member_count=invited_member_count,
-            joined_member_count=len(joined),
-        )
     return room
 
 
@@ -104,13 +96,7 @@ def _client(rooms: dict[str, nio.MatrixRoom], *, user_id: str = _AGENT) -> Async
     client.olm = MagicMock()
     client.joined_members = AsyncMock(return_value=nio.JoinedMembersError("forbidden"))
 
-    async def _room_state(room_id: str) -> nio.RoomGetStateResponse | nio.RoomGetStateError:
-        if room_id not in rooms:
-            return nio.RoomGetStateError("forbidden")
-        return room_state_from_room(rooms[room_id])
-
-    client.room_get_state = AsyncMock(side_effect=_room_state)
-    client.room_get_state_event = AsyncMock(return_value=nio.RoomGetStateEventError("forbidden"))
+    client.room_get_state = make_room_get_state_mock(client)
     return client
 
 
@@ -168,15 +154,29 @@ def _member_state_event(
     return event
 
 
+def _initial_state_events() -> list[dict[str, object]]:
+    return [
+        {
+            "type": "m.room.create",
+            "state_key": "",
+            "sender": _ALICE,
+            "event_id": "$create",
+            "origin_server_ts": 0,
+            "content": {"creator": _ALICE},
+        },
+        *(
+            {**_member_state_event(user_id, membership="join", origin_server_ts=0), "event_id": f"$join-{index}"}
+            for index, user_id in enumerate((_AGENT, _ALICE))
+        ),
+    ]
+
+
 @pytest.mark.asyncio
 async def test_cross_room_fork_denies_a_dropped_parent_history_policy(tmp_path: Path) -> None:
     """A parent snapshot with an invalid policy cannot be mistaken for default shared history."""
     config, paths = _setup(tmp_path)
     client = _client({_SOURCE: _room(_SOURCE), _TARGET: _room(_TARGET)})
-    members = [
-        {**_member_state_event(user_id, membership="join", origin_server_ts=0), "event_id": f"$join-{index}"}
-        for index, user_id in enumerate((_AGENT, _ALICE))
-    ]
+    events = _initial_state_events()
     policy = {
         "type": "m.room.history_visibility",
         "state_key": "",
@@ -184,11 +184,11 @@ async def test_cross_room_fork_denies_a_dropped_parent_history_policy(tmp_path: 
         "event_id": "$policy",
         "content": {"history_visibility": "joined"},
     }
-    response = _RoomStateResponse.from_dict([*members, policy], _SOURCE)
-    assert isinstance(response, nio.RoomGetStateResponse)
+    response = _RoomStateResponse.from_dict([*events, policy], _SOURCE)
+    assert isinstance(response, _RoomStateResponse)
     assert response.has_invalid_history_state
-    assert response.events == members
-    client.room_get_state = AsyncMock(return_value=response)
+    assert response.events == events
+    _serve_room_state(client, _SOURCE, response)
     auth = await authorize_cross_room_fork_access(
         client=client,
         config=config,
@@ -216,7 +216,6 @@ async def test_nonblocking_always_defers_without_matrix_calls(tmp_path: Path) ->
             hop=_hop(),
             requester_id=requester_id,
             nonblocking=True,
-            target_room=target,
         )
         assert auth.decision is CrossRoomForkDecision.DEFERRED
         assert auth.allow_segment is None
@@ -253,7 +252,6 @@ async def test_authorized_encryption_and_audience_subset_allowed(
         hop=_hop(sender=_ALICE_BRIDGE),
         requester_id=_ALICE_BRIDGE,
         nonblocking=False,
-        target_room=target,
     )
     assert auth.decision is CrossRoomForkDecision.ALLOWED
 
@@ -483,27 +481,22 @@ async def test_fork_root_author_checks_and_original_sender_trust(tmp_path: Path)
 
 
 @pytest.mark.asyncio
-async def test_audience_boundary_denies_joined_outsider_invited_outsider_and_world_readable(tmp_path: Path) -> None:
-    """Target room with any outsider human (joined or invited) or world_readable history fails closed."""
+@pytest.mark.parametrize("invited", [False, True], ids=["joined", "invited"])
+async def test_audience_boundary_denies_outsider(tmp_path: Path, *, invited: bool) -> None:
+    """A joined or invited outsider is part of the target audience."""
     config, paths = _setup(tmp_path)
-    source = _room(_SOURCE, joined=(_AGENT, _ALICE))
-
-    for target in (
-        _room(_TARGET, joined=(_AGENT, _ALICE, _BOB)),
-        _room(_TARGET, joined=(_AGENT, _ALICE), invited=(_BOB,)),
-        _room(_TARGET, joined=(_AGENT, _ALICE), history_visibility="world_readable"),
-    ):
-        client = _client({_SOURCE: source, _TARGET: target})
-        assert (
-            await authorize_cross_room_fork_access(
-                client=client,
-                config=config,
-                runtime_paths=paths,
-                hop=_hop(),
-                requester_id=_ALICE,
-                nonblocking=False,
-            )
-        ).decision is CrossRoomForkDecision.DENIED
+    target = _room(_TARGET)
+    target.add_member(_BOB, None, None, invited=invited)
+    client = _client({_SOURCE: _room(_SOURCE), _TARGET: target})
+    auth = await authorize_cross_room_fork_access(
+        client=client,
+        config=config,
+        runtime_paths=paths,
+        hop=_hop(),
+        requester_id=_ALICE,
+        nonblocking=False,
+    )
+    assert auth.decision is CrossRoomForkDecision.DENIED
 
 
 @pytest.mark.asyncio
@@ -516,10 +509,10 @@ async def test_synced_destination_cache_cannot_omit_a_server_member(
 ) -> None:
     """Even a fully synced target or output may be missing a more recent join or invite."""
     config, paths = _setup(tmp_path)
-    server_rooms = {key: _room(key) for key in (_SOURCE, _TARGET, _OUTPUT)}
-    server_rooms[room_id].add_member(_BOB, None, None, invited=invited)
-    client = _client(server_rooms)
-    client.rooms = {key: _room(key) for key in server_rooms}
+    client = _client({key: _room(key) for key in (_SOURCE, _TARGET, _OUTPUT)})
+    server_room = _room(room_id)
+    server_room.add_member(_BOB, None, None, invited=invited)
+    _serve_room_state(client, room_id, room_state_from_room(server_room))
 
     auth = await authorize_cross_room_fork_access(
         client=client,
@@ -555,12 +548,12 @@ async def test_authoritative_encryption_with_stale_cache(
 ) -> None:
     """The parent uses the stricter view, and a destination known to the sender must agree with the server."""
     config, paths = _setup(tmp_path)
-    client = _client(
-        {_SOURCE: _room(_SOURCE, encrypted=server_parent), _TARGET: _room(_TARGET, encrypted=server_target)},
-    )
-    client.rooms = {_SOURCE: _room(_SOURCE, encrypted=cached_parent)}
+    cache = {_SOURCE: _room(_SOURCE, encrypted=cached_parent)}
     if cached_target is not None:
-        client.rooms[_TARGET] = _room(_TARGET, encrypted=cached_target)
+        cache[_TARGET] = _room(_TARGET, encrypted=cached_target)
+    client = _client(cache)
+    _serve_room_state(client, _SOURCE, room_state_from_room(_room(_SOURCE, encrypted=server_parent)))
+    _serve_room_state(client, _TARGET, room_state_from_room(_room(_TARGET, encrypted=server_target)))
     client.olm = None  # The ordinary sender still refuses encrypted sends without local E2EE support.
     auth = await authorize_cross_room_fork_access(
         client=client,
@@ -614,23 +607,25 @@ async def test_destination_requires_valid_authoritative_state(tmp_path: Path, fa
     """A synced cache cannot substitute for unknown, unsafe, or invalid destination state."""
     config, paths = _setup(tmp_path, sync_mode="sliding")
     client = _client({_SOURCE: _room(_SOURCE), _TARGET: _room(_TARGET)})
-    member = {**_member_state_event(_ALICE, membership="join", origin_server_ts=0), "event_id": "$member"}
+    events = _initial_state_events()
     policy = {
         "type": "m.room.history_visibility",
         "state_key": "",
         "sender": _ALICE,
         "event_id": "$policy",
         "origin_server_ts": 0,
-        "content": {"history_visibility": "world_readable"},
+        "content": {"history_visibility": "shared"},
     }
     match failure:
         case "world_readable":
-            response = nio.RoomGetStateResponse([member, policy], _TARGET)
+            policy["content"] = {"history_visibility": "world_readable"}
+            response = nio.RoomGetStateResponse([*events, policy], _TARGET)
         case "malformed_member":
-            response = nio.RoomGetStateResponse([member, {**member, "state_key": _BOB, "content": []}], _TARGET)
+            events[-1]["origin_server_ts"] = True
+            response = nio.RoomGetStateResponse(events, _TARGET)
         case "dropped_policy":
             del policy["origin_server_ts"]
-            response = _RoomStateResponse.from_dict([member, policy], _TARGET)
+            response = _RoomStateResponse.from_dict([*events, policy], _TARGET)
         case "error":
             response = nio.RoomGetStateError("forbidden")
         case _:
@@ -708,108 +703,6 @@ async def test_invalid_parent_encryption_is_not_treated_as_clear(tmp_path: Path,
         nonblocking=False,
     )
     assert auth.decision is CrossRoomForkDecision.DENIED
-
-
-@pytest.mark.asyncio
-async def test_output_room_checked_independently_from_fork_target_room(tmp_path: Path) -> None:
-    """When output_room_id differs from hop.target_room_id, encryption, visibility, and audience check output_room_id."""
-    config, paths = _setup(tmp_path)
-    output_room_id = "!output-c:localhost"
-    source = _room(_SOURCE, joined=(_AGENT, _ALICE), encrypted=True)
-    target_b = _room(_TARGET, joined=(_AGENT, _ALICE), encrypted=True)
-
-    # Unencrypted output room C -> DENIED even though target B is encrypted.
-    client_unenc = _client(
-        {
-            _SOURCE: source,
-            _TARGET: target_b,
-            output_room_id: _room(output_room_id, joined=(_AGENT, _ALICE), encrypted=False),
-        },
-    )
-    assert (
-        await authorize_cross_room_fork_access(
-            client=client_unenc,
-            config=config,
-            runtime_paths=paths,
-            hop=_hop(),
-            requester_id=_ALICE,
-            nonblocking=False,
-            target_room=target_b,
-            output_room_id=output_room_id,
-            output_room=client_unenc.rooms[output_room_id],
-        )
-    ).decision is CrossRoomForkDecision.DENIED
-
-    # Output room C has an outsider -> DENIED even though target B only has Alice.
-    client_outsider = _client(
-        {
-            _SOURCE: source,
-            _TARGET: target_b,
-            output_room_id: _room(output_room_id, joined=(_AGENT, _ALICE, _BOB), encrypted=True),
-        },
-    )
-    assert (
-        await authorize_cross_room_fork_access(
-            client=client_outsider,
-            config=config,
-            runtime_paths=paths,
-            hop=_hop(),
-            requester_id=_ALICE,
-            nonblocking=False,
-            target_room=target_b,
-            output_room_id=output_room_id,
-            output_room=client_outsider.rooms[output_room_id],
-        )
-    ).decision is CrossRoomForkDecision.DENIED
-
-    # Output room C is world_readable -> DENIED.
-    client_world = _client(
-        {
-            _SOURCE: source,
-            _TARGET: target_b,
-            output_room_id: _room(
-                output_room_id,
-                joined=(_AGENT, _ALICE),
-                encrypted=True,
-                history_visibility="world_readable",
-            ),
-        },
-    )
-    assert (
-        await authorize_cross_room_fork_access(
-            client=client_world,
-            config=config,
-            runtime_paths=paths,
-            hop=_hop(),
-            requester_id=_ALICE,
-            nonblocking=False,
-            target_room=target_b,
-            output_room_id=output_room_id,
-            output_room=client_world.rooms[output_room_id],
-        )
-    ).decision is CrossRoomForkDecision.DENIED
-
-    # Output room C is encrypted, private, and subset audience -> ALLOWED.
-    client_ok = _client(
-        {
-            _SOURCE: source,
-            _TARGET: target_b,
-            output_room_id: _room(output_room_id, joined=(_AGENT, _ALICE), encrypted=True),
-        },
-    )
-    assert (
-        await authorize_cross_room_fork_access(
-            client=client_ok,
-            config=config,
-            runtime_paths=paths,
-            hop=_hop(),
-            requester_id=_ALICE,
-            nonblocking=False,
-            target_room=target_b,
-            output_room_id=output_room_id,
-            output_room=client_ok.rooms[output_room_id],
-        )
-    ).decision is CrossRoomForkDecision.ALLOWED
 
 
 @pytest.mark.asyncio
@@ -987,9 +880,9 @@ async def test_parent_segment_validates_every_original_and_edit_timestamp(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("history_available", [True, False])
 async def test_equivalent_parent_member_can_prove_an_earlier_join(tmp_path: Path, *, history_available: bool) -> None:
-    """An alias's current join can predate its profile update, but an unreadable walk does not prove it."""
+    """One shared alias-group walk can prove an earlier join; an unreadable walk cannot."""
     config, paths = _setup(tmp_path)
-    client = _client({_SOURCE: _room(_SOURCE), _TARGET: _room(_TARGET)})
+    client = _client({_SOURCE: _room(_SOURCE), _TARGET: _room(_TARGET, joined=(_AGENT, _ALICE, _ALICE_BRIDGE))})
     _serve_explicit_parent_history(
         client,
         _member_state_event(_ALICE, membership="join", origin_server_ts=2000),

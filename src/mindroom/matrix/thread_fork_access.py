@@ -24,7 +24,7 @@ from mindroom.requester_identity import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Iterable, Sequence
+    from collections.abc import Iterable, Sequence
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -35,7 +35,6 @@ __all__ = ["authorize_cross_room_fork_access"]
 _SAFE_OUTPUT_HISTORY_VISIBILITIES = frozenset({"shared", "invited", "joined"})
 _DENIED = CrossRoomForkAuthorization(CrossRoomForkDecision.DENIED)
 _DEFERRED = CrossRoomForkAuthorization(CrossRoomForkDecision.DEFERRED)
-_ALLOWED = CrossRoomForkAuthorization(CrossRoomForkDecision.ALLOWED)
 
 
 def _fork_root_author(
@@ -61,20 +60,6 @@ def _involves_contact_room(runtime_paths: RuntimePaths, hop: CrossRoomForkHop, o
         )
     except (OSError, ValueError):
         return True
-
-
-def _audience_joined_to_parent(
-    user_ids: Iterable[str],
-    parent_joined: Collection[str],
-    config: Config,
-    runtime_paths: RuntimePaths,
-) -> bool:
-    """Return whether every non-persisted-managed member in ``user_ids`` is currently joined to ``parent_joined``."""
-    return all(
-        any(candidate in parent_joined for candidate in equivalent_requester_ids(user_id, config, runtime_paths))
-        for user_id in user_ids
-        if not is_persisted_managed_entity_id(user_id, config, runtime_paths)
-    )
 
 
 @dataclass(frozen=True)
@@ -122,7 +107,7 @@ async def _allow_parent_segment_for_audience(
     *,
     parent_room_id: str,
     parent_state: RoomHistoryState,
-    audience_parent_id_groups: tuple[frozenset[str], ...],
+    audience_parent_id_groups: set[frozenset[str]],
 ) -> CrossRoomForkDecision:
     """Require each audience member's join to predate every original message and edit."""
     if not segment:
@@ -141,18 +126,16 @@ async def _allow_parent_segment_for_audience(
             timestamps.append(edited_timestamp)
     earliest_timestamp = min(timestamps)
 
-    member_access: dict[str, bool] = {}
+    # Config disallows shared aliases and alias chains, so distinct groups never repeat a membership walk.
     for parent_ids in audience_parent_id_groups:
         for member_id in sorted(parent_ids):
-            if member_id not in member_access:
-                try:
-                    room_history = await parent_state.history_for(client, parent_room_id, member_id)
-                except Exception:
-                    return CrossRoomForkDecision.DENIED
-                since = room_history.since("joined") if room_history is not None else None
-                # A same-millisecond join does not prove it came before the original or edit.
-                member_access[member_id] = since is not None and since < earliest_timestamp
-            if member_access[member_id]:
+            try:
+                room_history = await parent_state.history_for(client, parent_room_id, member_id)
+            except Exception:
+                return CrossRoomForkDecision.DENIED
+            since = room_history.since("joined") if room_history is not None else None
+            # A same-millisecond join does not prove it came before the original or edit.
+            if since is not None and since < earliest_timestamp:
                 break
         else:
             return CrossRoomForkDecision.DENIED
@@ -182,68 +165,32 @@ async def _collect_authorized_destination_audience(
     parent_room_id: str,
     parent_state: _ForkRoomState,
     destination_room_ids: Iterable[str],
-) -> set[str] | None:
+) -> set[frozenset[str]] | None:
     """Validate encryption, visibility, and audience for every destination room."""
-    audience: set[str] = set()
+    parent_joined = parent_state.history.joined_members.keys()
+    audience: set[frozenset[str]] = set()
     for room_id in destination_room_ids:
         destination = await _read_fork_room_state(client, room_id)
         if (
             destination is None
             or client.user_id not in destination.history.joined_members
-            or (destination.history.visibility_event is None and not destination.history.has_initial_visibility)
+            or not destination.history.has_visibility_policy
             or destination.history.visibility not in _SAFE_OUTPUT_HISTORY_VISIBILITIES
         ):
             return None
-        if not _audience_joined_to_parent(
-            destination.members,
-            parent_state.history.joined_members,
-            config,
-            runtime_paths,
-        ):
-            return None
+        for user_id in destination.members:
+            if not is_persisted_managed_entity_id(user_id, config, runtime_paths):
+                parent_ids = frozenset(parent_joined & equivalent_requester_ids(user_id, config, runtime_paths))
+                if not parent_ids:
+                    return None
+                audience.add(parent_ids)
         parent_room = cached_room(client, parent_room_id)
         if parent_state.encrypted or (parent_room is not None and parent_room.encrypted):
             # Delivery still trusts the nio cache when populated; a stale clear entry is unsafe.
             dest_room = cached_room(client, room_id)
             if not destination.encrypted or (dest_room is not None and not dest_room.encrypted):
                 return None
-        audience.update(
-            user_id
-            for user_id in destination.members
-            if not is_persisted_managed_entity_id(user_id, config, runtime_paths)
-        )
     return audience
-
-
-def _authorize_parent_history_visibility(
-    client: nio.AsyncClient,
-    config: Config,
-    runtime_paths: RuntimePaths,
-    *,
-    parent_room_id: str,
-    parent_state: RoomHistoryState,
-    audience_members: set[str],
-) -> CrossRoomForkAuthorization:
-    """Verify parent room history visibility, attaching a post-cut membership check when needed."""
-    if parent_state.has_initial_visibility:
-        return _ALLOWED
-
-    audience_parent_id_groups = tuple(
-        dict.fromkeys(
-            frozenset(parent_state.joined_members.keys() & equivalent_requester_ids(user_id, config, runtime_paths))
-            for user_id in audience_members
-        ),
-    )
-    return CrossRoomForkAuthorization(
-        CrossRoomForkDecision.ALLOWED,
-        allow_segment=partial(
-            _allow_parent_segment_for_audience,
-            client,
-            parent_room_id=parent_room_id,
-            parent_state=parent_state,
-            audience_parent_id_groups=audience_parent_id_groups,
-        ),
-    )
 
 
 async def authorize_cross_room_fork_access(
@@ -254,16 +201,9 @@ async def authorize_cross_room_fork_access(
     hop: CrossRoomForkHop,
     requester_id: str | None,
     nonblocking: bool,
-    target_room: nio.MatrixRoom | None = None,
     output_room_id: str | None = None,
-    output_room: nio.MatrixRoom | None = None,
 ) -> CrossRoomForkAuthorization:
-    """Authorize one cross-room parent segment and return any required post-cut visibility check.
-
-    The provided room objects are accepted for caller compatibility. Authorization reads server state,
-    and only nio's own cache can indicate how the sender would deliver a reply.
-    """
-    del target_room, output_room
+    """Authorize one cross-room parent segment and return any required post-cut visibility check."""
     if nonblocking:
         return _DEFERRED
     effective_output_room_id = hop.target_room_id if output_room_id is None else output_room_id
@@ -278,15 +218,14 @@ async def authorize_cross_room_fork_access(
         return _DENIED
 
     parent_state = await _read_fork_room_state(client, hop.parent_room_id)
-    if parent_state is None:
+    if parent_state is None or client.user_id not in parent_state.history.joined_members:
         return _DENIED
-    parent_joined = parent_state.history.joined_members
-    if client.user_id not in parent_joined or not _audience_joined_to_parent(
-        required_humans,
-        parent_joined,
-        config,
-        runtime_paths,
-    ):
+    parent_joined = parent_state.history.joined_members.keys()
+    required_groups = {
+        frozenset(parent_joined & equivalent_requester_ids(user_id, config, runtime_paths))
+        for user_id in required_humans
+    }
+    if frozenset() in required_groups:
         return _DENIED
 
     destination_audience = await _collect_authorized_destination_audience(
@@ -301,12 +240,13 @@ async def authorize_cross_room_fork_access(
     )
     if destination_audience is None:
         return _DENIED
-
-    return _authorize_parent_history_visibility(
-        client,
-        config,
-        runtime_paths,
-        parent_room_id=hop.parent_room_id,
-        parent_state=parent_state.history,
-        audience_members=set(required_humans) | destination_audience,
-    )
+    allow_segment = None
+    if not parent_state.history.has_initial_visibility:
+        allow_segment = partial(
+            _allow_parent_segment_for_audience,
+            client,
+            parent_room_id=hop.parent_room_id,
+            parent_state=parent_state.history,
+            audience_parent_id_groups=required_groups | destination_audience,
+        )
+    return CrossRoomForkAuthorization(CrossRoomForkDecision.ALLOWED, allow_segment=allow_segment)

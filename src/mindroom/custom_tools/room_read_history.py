@@ -119,7 +119,6 @@ class RoomReadHistoryWindow:
     _context: ToolRuntimeContext
     _room_id: str
     _state: RoomHistoryState | None
-    _visibility_ts: int | None
     _for_requester: bool = field(default=False, kw_only=True)
     _cutoffs: tuple[int | None, int | None] | None = None
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -131,8 +130,7 @@ class RoomReadHistoryWindow:
     @property
     def policy_loaded(self) -> bool:
         """Whether room state establishes an explicit policy or the default shared policy."""
-        state = self._state
-        return state is not None and (state.visibility_event is not None or state.has_initial_visibility)
+        return self._state is not None and self._state.has_visibility_policy
 
     @property
     def is_unrestricted(self) -> bool:
@@ -151,7 +149,8 @@ class RoomReadHistoryWindow:
         if self._state is None or not is_valid_history_timestamp(timestamp):
             return False
         visibility = self._state.visibility
-        if self._visibility_ts is not None and timestamp <= self._visibility_ts:
+        policy = self._state.visibility_event
+        if policy is not None and timestamp <= policy["origin_server_ts"]:
             visibility = "joined"  # A tie does not prove the event came after a relaxation.
         if visibility in _FULL_HISTORY:
             # This also preserves reads by owners who are only invited to their shared-history contact room.
@@ -507,17 +506,12 @@ async def read_room_history_window(
         else:
             response = await context.client.room_get_state(room_id)
             if not isinstance(response, nio.RoomGetStateResponse):
-                return RoomReadHistoryWindow(context, room_id, None, None)
+                return RoomReadHistoryWindow(context, room_id, None)
             state = RoomHistoryState.from_response(response)
-        timestamp = None
-        if state.visibility_event is not None:
-            timestamp = state.visibility_event.get("origin_server_ts")
-            if not is_valid_history_timestamp(timestamp):
-                return RoomReadHistoryWindow(context, room_id, None, None)
     except Exception:
         logger.warning("Failed to resolve room read history window", room_id=room_id, exc_info=True)
-        return RoomReadHistoryWindow(context, room_id, None, None)
-    return RoomReadHistoryWindow(context, room_id, state, timestamp, _for_requester=for_requester)
+        return RoomReadHistoryWindow(context, room_id, None)
+    return RoomReadHistoryWindow(context, room_id, state, _for_requester=for_requester)
 
 
 async def read_history_scoped_state_content(

@@ -138,7 +138,7 @@ from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer,
 from tests.history_helpers import seed_pending_idle_compaction
 from tests.journal_membership_helpers import admit_room_membership
 from tests.judgment_helpers import install_judgment_post
-from tests.matrix_state_helpers import room_state_from_room
+from tests.matrix_state_helpers import make_room_get_state_mock
 from tests.response_attempt_helpers import install_direct_response_admission
 from tests.response_runner_helpers import (
     attempt_in_place,
@@ -566,24 +566,9 @@ class TestAgentBot(AgentBotTestBase):
             target_room.add_member("@outsider:localhost", "Outsider", None)
         bot.client.rooms = {source_room_id: source_room, "!test:localhost": target_room}
         bot.client.room_get_state_event = AsyncMock(
-            side_effect=lambda room_id, event_type, state_key="": (
-                nio.RoomGetStateEventResponse(
-                    {"history_visibility": bot.client.rooms[room_id].history_visibility},
-                    event_type,
-                    state_key,
-                    room_id,
-                )
-                if event_type == "m.room.history_visibility" and room_id in bot.client.rooms
-                else nio.RoomGetStateEventError("not found", status_code="M_NOT_FOUND")
-            ),
+            return_value=nio.RoomGetStateEventError("not found", status_code="M_NOT_FOUND"),
         )
-        bot.client.room_get_state = AsyncMock(
-            side_effect=lambda room_id: (
-                room_state_from_room(bot.client.rooms[room_id])
-                if room_id in bot.client.rooms
-                else nio.RoomGetStateError("forbidden")
-            ),
-        )
+        bot.client.room_get_state = make_room_get_state_mock(bot.client)
 
         await seed_thread_history(
             bot,

@@ -207,6 +207,11 @@ class RoomHistoryState:
         return self.create_event is not None and self.visibility_event is None
 
     @property
+    def has_visibility_policy(self) -> bool:
+        """Whether state establishes an explicit policy or the default shared policy."""
+        return self.visibility_event is not None or self.has_initial_visibility
+
+    @property
     def has_predecessor(self) -> bool:
         """Whether a homeserver may expand searches into an earlier room version."""
         content = self.create_event.get("content") if self.create_event is not None else None
