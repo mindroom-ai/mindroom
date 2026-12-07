@@ -32,6 +32,7 @@ from mindroom.headless import (
     run_workflow,
     validate_config,
 )
+from mindroom.llm.request_context import current_llm_request_log_context
 from mindroom.providers import model_http_client
 from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.script_runs.broker import ScriptToolBroker
@@ -76,6 +77,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.plugins import ConfigPlugins
     from mindroom.tool_system.runtime_context import DetachedRequesterContext
+    from mindroom.workflow_runs.engine import ResumeAccess
     from mindroom.workflow_runs.models import WorkflowRun
 
 pytestmark = pytest.mark.skipif(not background_script_supervision_supported(), reason="Requires process supervision.")
@@ -241,6 +243,46 @@ async def test_detached_workflow_agent_uses_owner_budget(
     assert (result.state, result.result) == (WorkflowRunState.COMPLETED, "child answer"), result.error
     [request] = wire.requests
     assert json.loads(request.content)["model"] == "budget-fallback"
+
+
+@pytest.mark.asyncio
+async def test_detached_workflow_agent_inherits_owner_correlation_and_tool_filter(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The node's model request keeps its workflow owner's correlation and restricted tool surface."""
+    correlation_id = "workflow-correlation"
+    correlations: list[object] = []
+    authorize = _Owner.authorize
+
+    def filtered_owner(owner: _Owner, run: WorkflowRun) -> ResumeAccess:
+        context = authorize(owner, run)
+        assert isinstance(context, DetachedToolRuntime)
+        # Supply a live filter after admission: a filtered turn cannot start a workflow.
+        return replace(
+            context,
+            correlation_id=correlation_id,
+            tool_function_filter=lambda function: function.name != "calculate",
+        )
+
+    async def capture_correlation() -> None:
+        correlations.append(current_llm_request_log_context().get("correlation_id"))
+
+    monkeypatch.setattr(_Owner, "authorize", filtered_owner)
+    model = ScriptedModel([[Await(capture_correlation), *answer("child answer")]])
+    install_model_providers(monkeypatch, {"default": model})
+    result = await run_workflow(
+        _config("workflow", "file", "calculator"),
+        agent="coder",
+        storage=tmp_path,
+        source='from mindroom.workflow import agent\ndef main(args): return agent("Answer")',
+        max_wall_seconds=10,
+    )
+    assert (result.state, result.result) == (WorkflowRunState.COMPLETED, "child answer"), result.error
+    [request] = model.requests
+    names = {tool.name for tool in request.tools}
+    assert (correlations, "calculate" in names) == ([correlation_id], False)
+    assert "read_file" in names
 
 
 @pytest.mark.asyncio
