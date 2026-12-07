@@ -3,25 +3,29 @@
 ``team_response_stream`` is the team envelope the response runner drives through the turn driver; it consumes one
 ``run_team`` event stream into a ``TeamStreamPresentation``, which a reply delivered whole collects. The reply shows
 its trace through its chunks, keeps the configured member order, and adds each failed member run's reason when the
-team run ends, as a resumed reply does. ``run_prepared_team`` runs an OpenAI-compatible API team turn under the same
-leader hooks and storage.
+team run ends, as a resumed reply does. ``detached_team_events`` runs a roomless team turn under the same
+leader hooks and storage, yielding raw events rather than a reply document.
 """
 
 from __future__ import annotations
 
 import asyncio
-from contextlib import aclosing
+from contextlib import aclosing, contextmanager
 from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from mindroom.agent_loop.model_loop import ModelCallBudget
-from mindroom.agent_run_context import append_knowledge_availability_enrichment
+from mindroom.agent_run_context import (
+    append_knowledge_availability_enrichment,
+    prepend_knowledge_availability_notice,
+)
 from mindroom.ai_policy import team_ai_policy_scope, with_ai_policy_scope
 from mindroom.ai_run_metadata import build_prepared_history_metadata_content, model_payload, with_prior_usage
 from mindroom.ai_runtime import reply_ended_for_follow_up
-from mindroom.background_tasks import run_coroutine_until_complete
+from mindroom.background_tasks import run_blocking_until_complete, run_coroutine_until_complete
+from mindroom.budgets.pricing import model_prices, run_cost_usd
 from mindroom.config.resolution import entity_timezone
 from mindroom.error_handling import describe_reply_error, log_reply_error, model_error_labels
 from mindroom.execution_preparation import (
@@ -30,6 +34,7 @@ from mindroom.execution_preparation import (
     render_prepared_messages_text,
     transient_turn_messages,
 )
+from mindroom.helper_usage import helper_usage_context
 from mindroom.history.interrupted_replay import TurnInput
 from mindroom.history.mid_turn_compaction import without_run_usage
 from mindroom.history.native import with_native_history
@@ -51,6 +56,7 @@ from mindroom.logging_config import get_logger
 from mindroom.loop_hooks import HookTurn, leader_loop_hooks, offered_tool_output_version
 from mindroom.media_inputs import MediaInputs
 from mindroom.metadata_merge import deep_merge_metadata
+from mindroom.model_usage import context_input_tokens_from_counts
 from mindroom.owner_run_options import resolve_owner_run, restore_owner_run
 from mindroom.response_turn import (
     AttemptResolved,
@@ -64,6 +70,7 @@ from mindroom.response_turn import (
     build_llm_request_log_context,
     build_matrix_run_metadata,
     completed_attempt_followup,
+    detached_turn_context,
     discard_empty_reply_messages,
     is_empty_reply,
     pause_without_approval_error,
@@ -81,6 +88,7 @@ from mindroom.teams.members import (
     ResolvedExactTeamMembers,
     build_team_spec,
     materialized_team_label,
+    resolve_exact_team_members,
     resolve_team_members,
 )
 from mindroom.teams.presentation import (
@@ -89,15 +97,17 @@ from mindroom.teams.presentation import (
     format_team_header,
 )
 from mindroom.teams.resume import TeamResume, continued_team_pause, drive_team_delegations, settle_quiet_team_answer
-from mindroom.teams.runtime import leader_tool_specs, team_usage
+from mindroom.teams.runtime import leader_tool_specs, team_usage, team_usage_runs
+from mindroom.teams.spec import TeamMode
 from mindroom.tool_jobs.notices import turn_start_job_context_messages
 from mindroom.tool_jobs.settings import background_tool_jobs_enabled
 from mindroom.tool_system.context_bound_streams import closing_async_stream, context_bound_async_stream
 from mindroom.tool_system.events import FailedReply, StructuredStreamChunk
-from mindroom.turn_model import ModelScope, TurnModel, resolve_turn_model
+from mindroom.tool_system.runtime_context import detached_tool_scope
+from mindroom.turn_model import ModelScope, TurnModel, resolve_team_turn_models, resolve_turn_model
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping, Sequence
+    from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator, Mapping, Sequence
 
     from mindroom.agent_loop.model_loop import ContinueAfterTextHook
     from mindroom.config.main import Config
@@ -106,6 +116,7 @@ if TYPE_CHECKING:
     from mindroom.history.session_context import ScopeSessionContext
     from mindroom.history.turn_recorder import TurnRecorder
     from mindroom.history.types import CompactionLifecycle, PreparedHistoryState, ScopeSummary
+    from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.knowledge.utils import KnowledgeAvailabilityDetail
     from mindroom.llm.provider import ModelSelected
     from mindroom.llm.runs import AnyRunRecord
@@ -117,9 +128,9 @@ if TYPE_CHECKING:
     from mindroom.runtime_protocols import OrchestratorRuntime
     from mindroom.teams.members import BuiltTeam
     from mindroom.teams.runtime import TeamRunEvent, TeamUsageHook
-    from mindroom.teams.spec import TeamMode
     from mindroom.timing import DispatchPipelineTiming
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+    from mindroom.turn_model import TeamTurnModelSelection, TurnBudget
 
 
 logger = get_logger(__name__)
@@ -303,52 +314,209 @@ def _leader_run(
     )
 
 
-@with_ai_policy_scope(lambda *, config, built, **_: built.ai_policy_scope(config))
-def run_prepared_team(
-    built: BuiltTeam,
-    prepared: PreparedTeamExecution,
-    *,
+# ---------------------------------------------------------------------------
+# Roomless team turns
+# ---------------------------------------------------------------------------
+
+
+def _build_detached_team(
+    team_name: str,
     config: Config,
     runtime_paths: RuntimePaths,
+    execution_identity: ToolExecutionIdentity,
     scope_context: ScopeSessionContext,
-    user_id: str | None,
-) -> AsyncIterator[TeamRunEvent]:
-    """Run one prepared turn of a configured team outside Matrix, with the leader hooks and storage a Matrix turn has.
+    unavailable_bases: dict[str, KnowledgeAvailabilityDetail],
+    refresh_scheduler: KnowledgeRefreshScheduler | None,
+    *,
+    models: TeamTurnModelSelection,
+) -> BuiltTeam:
+    """Build one configured team, whose members build on their first delegation.
 
-    The run and its usage are stored in the team scope, a scope without a stored session getting its first one.
+    Raises when the configured team's members are not supported.
     """
-    storage = scope_run_storage(scope_context)
-    leader = _leader_run(
-        built,
-        prepared,
+    team_config = config.teams[team_name]
+    config.assert_team_agents_supported(team_config.agents, team_name=team_name)
+
+    team_members = resolve_exact_team_members(
+        team_config.agents,
         config=config,
         runtime_paths=runtime_paths,
-        storage=storage,
-        compaction_lifecycle=None,
-        turn_recorder=None,
-        wait_for_connectivity=False,
+        execution_identity=execution_identity,
+        outside_matrix=True,
+        unavailable_bases=unavailable_bases,
+        refresh_scheduler=refresh_scheduler,
+        active_model_names=models.member_model_names,
     )
-    scope = ShellBackgroundScope()
+    return build_team_spec(
+        members=team_members,
+        mode=TeamMode(team_config.mode),
+        config=config,
+        runtime_paths=runtime_paths,
+        scope_context=scope_context,
+        execution_identity=execution_identity,
+        model_name=models.team_model_name,
+        configured_team_name=team_name,
+        timezone=entity_timezone(config, team_name),
+        outside_matrix=True,
+    )
 
-    async def events() -> AsyncIterator[TeamRunEvent]:
-        try:
-            stream = context_bound_async_stream(
-                context_factory=lambda: bind_shell_background_scope(scope),
-                stream_factory=lambda: leader.start(
-                    prepared.run_input(),
-                    run_id=str(uuid4()),
-                    user_id=user_id,
-                    metadata=prepared.run_metadata,
-                    records=None,
-                ),
+
+async def detached_team_events(
+    team_name: str,
+    prompt: str,
+    session_id: str,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    *,
+    execution_identity: ToolExecutionIdentity,
+    thread_history: Sequence[ResolvedVisibleMessage] | None = None,
+    refresh_scheduler: KnowledgeRefreshScheduler | None = None,
+    budget: TurnBudget | None = None,
+) -> AsyncGenerator[TeamRunEvent]:
+    """Prepare and stream one configured team's raw events outside Matrix; the caller serializes the session."""
+    team_models = resolve_team_turn_models(
+        config,
+        runtime_paths,
+        ModelScope(entity=team_name),
+        config.teams[team_name].agents,
+        budget,
+    )
+    unavailable_bases: dict[str, KnowledgeAvailabilityDetail] = {}
+    with detached_tool_scope(execution_identity):
+        # Like the Matrix turn driver, finish the off-loop load even if cancelled before releasing the session.
+        scope_context = await run_blocking_until_complete(
+            partial(
+                load_bound_scope_session,
+                member_names=[],
+                session_id=session_id,
+                runtime_paths=runtime_paths,
+                config=config,
+                execution_identity=execution_identity,
+                team_name=team_name,
+            ),
+        )
+        built = await run_blocking_until_complete(
+            partial(
+                _build_detached_team,
+                team_name,
+                config,
+                runtime_paths,
+                execution_identity,
+                scope_context,
+                unavailable_bases,
+                refresh_scheduler,
+                models=team_models,
+            ),
+        )
+        ctx = detached_turn_context(team_name, session_id=None, execution_identity=execution_identity)
+        prepared = await prepare_materialized_team_execution(
+            ctx,
+            scope_context=scope_context,
+            built=built,
+            message=prepend_knowledge_availability_notice(prompt, unavailable_bases),
+            thread_history=thread_history,
+            config=config,
+            runtime_paths=runtime_paths,
+            runtime_model=resolve_turn_model(
+                config,
+                runtime_paths,
+                ModelScope(entity=team_name, explicit=team_models.team_model_name),
+                None,
+            ),
+            response_sender_id=None,
+            current_sender_id=None,
+        )
+    prompt_text = prepared.prompt_text
+    request_context = build_llm_request_log_context(
+        RequestAttribution(
+            agent_id=f"team/{team_name}",
+            session_id=session_id,
+            room_id=None,
+            thread_id=None,
+            reply_to_event_id=None,
+            requester_id=ctx.requester_id,
+            correlation_id=ctx.correlation_id,
+        ),
+        prompt=prompt_text,
+        model_prompt=None,
+        full_prompt=prompt_text,
+        metadata=prepared.run_metadata,
+    )
+    shell_scope = ShellBackgroundScope()
+
+    @contextmanager
+    def run_context() -> Iterator[None]:
+        with (
+            detached_tool_scope(execution_identity),
+            helper_usage_context(scope_context),
+            built.ai_policy_scope(config),
+            bind_llm_request_log_context(**request_context),
+            bind_shell_background_scope(shell_scope),
+        ):
+            yield
+
+    def start() -> AsyncIterator[TeamRunEvent]:
+        leader = _leader_run(
+            built,
+            prepared,
+            config=config,
+            runtime_paths=runtime_paths,
+            storage=scope_run_storage(scope_context),
+            compaction_lifecycle=None,
+            turn_recorder=None,
+        )
+        return leader.start(
+            prepared.run_input(),
+            run_id=str(uuid4()),
+            user_id=ctx.requester_id,
+            metadata=prepared.run_metadata,
+            records=None,
+        )
+
+    events = context_bound_async_stream(context_factory=run_context, stream_factory=start)
+    try:
+        async with closing_async_stream(events):
+            async for event in events:
+                yield event
+    finally:
+        with run_context():
+            await run_coroutine_until_complete(shell_scope.close())
+
+
+def detached_team_token_counts(record: TeamRunRecord) -> tuple[int, int]:
+    """Return total input (including cached tokens) and output across the leader and member runs."""
+    input_tokens = output_tokens = 0
+    for run, metrics in team_usage_runs(record):
+        tokens = metrics.tokens
+        input_tokens += (
+            context_input_tokens_from_counts(
+                input_tokens=tokens.input_tokens,
+                cache_read_tokens=tokens.cache_read_tokens,
+                cache_write_tokens=tokens.cache_write_tokens,
+                provider=run.model_provider,
+                configured_provider=None,
+                model_id=run.model,
             )
-            async with closing_async_stream(stream):
-                async for event in stream:
-                    yield event
-        finally:
-            await run_coroutine_until_complete(scope.close())
+            or 0
+        )
+        output_tokens += tokens.output_tokens
+    return input_tokens, output_tokens
 
-    return context_bound_async_stream(context_factory=partial(built.ai_policy_scope, config), stream_factory=events)
+
+def detached_team_cost_usd(record: TeamRunRecord | None, config: Config) -> float | None:
+    """Return what a team completion's runs cost, priced as a team reply's run metadata prices them.
+
+    The record a team run hands over holds all its usage, so only a run that handed none over has an unknown cost.
+    """
+    if record is None:
+        return None
+    cost = run_cost_usd(
+        team_usage(record),
+        model_provider=record.model_provider,
+        model_id=record.model,
+        prices=model_prices(config),
+    )
+    return 0.0 if cost is None else cost
 
 
 # ---------------------------------------------------------------------------
@@ -987,7 +1155,9 @@ __all__ = [
     "PreparedTeamExecution",
     "TeamStreamChunk",
     "TeamTurnSpec",
+    "detached_team_cost_usd",
+    "detached_team_events",
+    "detached_team_token_counts",
     "prepare_materialized_team_execution",
-    "run_prepared_team",
     "team_response_stream",
 ]

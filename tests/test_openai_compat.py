@@ -9,7 +9,7 @@ import json
 import re
 import tempfile
 from concurrent.futures import CancelledError as FutureCancelledError
-from contextlib import contextmanager, suppress
+from contextlib import aclosing, contextmanager, suppress
 from contextvars import Context
 from dataclasses import dataclass, replace
 from functools import partial
@@ -104,6 +104,7 @@ from mindroom.memory.functions import MemoryPromptParts
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.response_turn import CompletedAttempt, detached_turn_context
 from mindroom.routing_judgment import ResponderSelection
+from mindroom.teams import envelope as team_envelope
 from mindroom.teams.envelope import PreparedTeamExecution
 from mindroom.teams.runtime import MemberEvent, run_team
 from mindroom.teams.spec import TeamMode, TeamSpec
@@ -2832,8 +2833,8 @@ def test_a_team_completion_without_a_run_record_has_an_unknown_cost(test_config:
     """A team run that failed before handing over its record leaves stored usage no completion can price."""
     record = TeamRunRecord(run_id="team-run", team_id="test-team", status=RunStatus.completed)
 
-    assert openai_compat._team_cost_usd(None, test_config) is None
-    assert openai_compat._team_cost_usd(record, test_config) == 0.0
+    assert team_envelope.detached_team_cost_usd(None, test_config) is None
+    assert team_envelope.detached_team_cost_usd(record, test_config) == 0.0
 
 
 @pytest.mark.asyncio
@@ -3478,7 +3479,7 @@ def _scripted_team(
     team_id: str = "test-team",
     member_toolkits: tuple[AdaptedToolkit, ...] = (),
 ) -> BuiltTeam:
-    """Return what ``_build_team`` builds: a leader on a scripted provider and ``(id, name, model)`` members.
+    """Return what ``_build_detached_team`` builds: a leader on a scripted provider and ``(id, name, model)`` members.
 
     ``team_id`` is the stored ``team_id`` of the team's runs, which a configured team's scope replays by; every
     member offers ``member_toolkits``.
@@ -3547,10 +3548,11 @@ def _post_team_completion_capturing_run_user(
     headers: dict[str, str] | None = None,
 ) -> RunContext:
     """Post one team completion carrying a spoofed body ``user`` and return the run context the team ran under."""
+    built = _scripted_team(answer("Team answer", chunk=99))
     with (
-        patch("mindroom.api.openai_compat._build_team", return_value=_scripted_team(answer("Team answer", chunk=99))),
+        patch("mindroom.teams.envelope._build_detached_team", return_value=built),
         patch(
-            "mindroom.api.openai_compat._prepare_openai_team_execution",
+            "mindroom.teams.envelope.prepare_materialized_team_execution",
             new=AsyncMock(return_value=_PREPARED_TEAM_TURN),
         ),
         _recorded_team_runs() as runs,
@@ -3649,9 +3651,9 @@ def test_team_run_records_helper_usage_in_its_conversation(team_app_client: Test
         yield _finished("Team answer")
 
     with (
-        patch("mindroom.api.openai_compat._build_team", return_value=_scripted_team()),
+        patch("mindroom.teams.envelope._build_detached_team", return_value=_scripted_team()),
         patch(
-            "mindroom.api.openai_compat._prepare_openai_team_execution",
+            "mindroom.teams.envelope.prepare_materialized_team_execution",
             new=AsyncMock(return_value=_PREPARED_TEAM_TURN),
         ),
         patch("mindroom.teams.leader.run_team", new=run),
@@ -3759,7 +3761,7 @@ class TestTeamCompletion:
             team_name="super_team",
         )
 
-        built = openai_compat._build_team(
+        built = team_envelope._build_detached_team(
             "super_team",
             config,
             runtime_paths,
@@ -3785,7 +3787,7 @@ class TestTeamCompletion:
             )
 
     @pytest.mark.asyncio
-    async def test_prepare_openai_team_execution_uses_non_matrix_team_preparation_defaults(
+    async def test_detached_team_events_use_non_matrix_team_preparation_defaults(
         self,
         team_config: Config,
         tmp_path: Path,
@@ -3802,27 +3804,27 @@ class TestTeamCompletion:
             thread_id=None,
             resolved_thread_id=None,
         )
-        built = _scripted_team(members=[("general", "GeneralAgent", ScriptedModel([]))])
+        built = _scripted_team(answer("Built it"), members=[("general", "GeneralAgent", ScriptedModel([]))])
 
-        with patch(
-            "mindroom.api.openai_compat.prepare_materialized_team_execution",
-            new_callable=AsyncMock,
-        ) as mock_prepare:
-            mock_prepare.return_value = _prepared_team_execution_context(final_prompt="Build it")
-
-            prepared = await openai_compat._prepare_openai_team_execution(
-                scope_context=None,
-                team_name="super_team",
-                built=built,
-                prompt="Build it",
-                config=team_config,
-                runtime_paths=runtime_paths,
+        with (
+            patch("mindroom.teams.envelope._build_detached_team", return_value=built),
+            patch(
+                "mindroom.teams.envelope.prepare_materialized_team_execution",
+                new=AsyncMock(return_value=_prepared_team_execution_context(final_prompt="Build it")),
+            ) as mock_prepare,
+        ):
+            events = team_envelope.detached_team_events(
+                "super_team",
+                "Build it",
+                "session-openai-team",
+                team_config,
+                runtime_paths,
                 thread_history=[],
-                team_model_name="default",
                 execution_identity=execution_identity,
             )
+            async with aclosing(events):
+                assert isinstance(await anext(events), TextDelta)
 
-        assert prepared is mock_prepare.return_value
         assert mock_prepare.await_count == 1
         preparation_kwargs = mock_prepare.await_args.kwargs
         preparation_ctx = mock_prepare.await_args.args[0]
@@ -3865,9 +3867,9 @@ class TestTeamCompletion:
         team = _scripted_team(answer("Team consensus result"))
 
         with (
-            patch("mindroom.api.openai_compat._build_team", return_value=team),
+            patch("mindroom.teams.envelope._build_detached_team", return_value=team),
             patch(
-                "mindroom.api.openai_compat.prepare_materialized_team_execution",
+                "mindroom.teams.envelope.prepare_materialized_team_execution",
                 new_callable=AsyncMock,
             ) as mock_prepare,
             _recorded_team_runs() as runs,
@@ -3922,9 +3924,9 @@ class TestTeamCompletion:
         )
 
         with (
-            patch("mindroom.api.openai_compat._build_team", return_value=team),
+            patch("mindroom.teams.envelope._build_detached_team", return_value=team),
             patch(
-                "mindroom.api.openai_compat.prepare_materialized_team_execution",
+                "mindroom.teams.envelope.prepare_materialized_team_execution",
                 new=AsyncMock(return_value=_PREPARED_TEAM_TURN),
             ),
         ):
@@ -3964,9 +3966,9 @@ class TestTeamCompletion:
         )
 
         with (
-            patch("mindroom.api.openai_compat._build_team", return_value=team),
+            patch("mindroom.teams.envelope._build_detached_team", return_value=team),
             patch(
-                "mindroom.api.openai_compat.prepare_materialized_team_execution",
+                "mindroom.teams.envelope.prepare_materialized_team_execution",
                 new=AsyncMock(return_value=_PREPARED_TEAM_TURN),
             ),
         ):
@@ -3995,9 +3997,9 @@ class TestTeamCompletion:
         )
 
         with (
-            patch("mindroom.api.openai_compat._build_team", return_value=team),
+            patch("mindroom.teams.envelope._build_detached_team", return_value=team),
             patch(
-                "mindroom.api.openai_compat.prepare_materialized_team_execution",
+                "mindroom.teams.envelope.prepare_materialized_team_execution",
                 new_callable=AsyncMock,
             ) as mock_prepare,
         ):
@@ -4059,10 +4061,10 @@ class TestTeamCompletion:
 
         bind_test_embedded_runtime(team_app_client.app, knowledge_refresh_scheduler=app_refresh_scheduler)
         with (
-            patch("mindroom.api.openai_compat.resolve_exact_team_members", side_effect=fake_materialize),
-            patch("mindroom.api.openai_compat.build_team_spec", return_value=built),
+            patch("mindroom.teams.envelope.resolve_exact_team_members", side_effect=fake_materialize),
+            patch("mindroom.teams.envelope.build_team_spec", return_value=built),
             patch(
-                "mindroom.api.openai_compat.prepare_materialized_team_execution",
+                "mindroom.teams.envelope.prepare_materialized_team_execution",
                 new_callable=AsyncMock,
             ) as mock_prepare,
         ):
@@ -4138,26 +4140,23 @@ class TestTeamCompletion:
 
         completion = openai_compat._stream_team_completion if stream else openai_compat._non_stream_team_completion
         with (
-            patch("mindroom.api.openai_compat._build_team", return_value=_scripted_team()),
+            patch("mindroom.teams.envelope._build_detached_team", return_value=_scripted_team()),
             patch(
-                "mindroom.api.openai_compat.prepare_materialized_team_execution",
+                "mindroom.teams.envelope.prepare_materialized_team_execution",
                 new=AsyncMock(side_effect=mock_prepare_team_execution),
             ),
             patch("mindroom.teams.leader.run_team", new=run),
         ):
-            response = await completion(
+            events = team_envelope.detached_team_events(
                 "super_team",
-                "team/super_team",
                 "Build it",
                 "session-123",
                 team_config,
                 runtime_paths,
-                None,
-                _team_models("super_team", team_config, runtime_paths),
                 execution_identity=execution_identity,
-                refresh_scheduler=None,
-                cost=openai_compat._CompletionCost(),
             )
+            cost = openai_compat._CompletionCost()
+            response = await completion("super_team", "team/super_team", events, team_config, cost)
             if isinstance(response, StreamingResponse):
                 body_chunks = [
                     chunk.decode("utf-8") if isinstance(chunk, bytes) else chunk
@@ -4189,9 +4188,9 @@ class TestTeamCompletion:
         team = _scripted_team(answer("Hello world!", chunk=6))
 
         with (
-            patch("mindroom.api.openai_compat._build_team", return_value=team),
+            patch("mindroom.teams.envelope._build_detached_team", return_value=team),
             patch(
-                "mindroom.api.openai_compat.prepare_materialized_team_execution",
+                "mindroom.teams.envelope.prepare_materialized_team_execution",
                 new_callable=AsyncMock,
             ) as mock_prepare,
             _recorded_team_runs() as runs,
@@ -4251,7 +4250,7 @@ class TestTeamCompletion:
             yield _finished("Hello world!")
 
         with (
-            patch("mindroom.api.openai_compat._build_team", return_value=_scripted_team()),
+            patch("mindroom.teams.envelope._build_detached_team", return_value=_scripted_team()),
             patch("mindroom.teams.leader.run_team", new=run),
         ):
             response = team_app_client.post(
@@ -4268,11 +4267,13 @@ class TestTeamCompletion:
         assert all(session_id is not None for session_id in observed_session_ids)
 
     @pytest.mark.asyncio
-    async def test_team_streaming_close_from_other_task_keeps_execution_identity(
+    @pytest.mark.parametrize("disconnect_at", ["headers", "body"])
+    async def test_team_streaming_disconnect_closes_under_identity_before_releasing_lock(
         self,
         team_config: Config,
+        disconnect_at: str,
     ) -> None:
-        """Closing the team SSE body from another task should still clean up inside the execution identity."""
+        """A client leaving before headers or during the body closes the preflighted run under its session lock."""
         runtime_paths = _runtime_paths()
         execution_identity = build_tool_execution_identity(
             channel="openai_compat",
@@ -4285,6 +4286,13 @@ class TestTeamCompletion:
             resolved_thread_id=None,
         )
         observed_final_identities: list[ToolExecutionIdentity | None] = []
+        completion_lock = openai_compat._openai_completion_lock(
+            runtime_paths=runtime_paths,
+            agent_name="team/super_team",
+            session_id="session-123",
+        )
+        await completion_lock.acquire()
+        cost = openai_compat._CompletionCost()
 
         async def run(*_args: object, **_kwargs: object) -> AsyncIterator[object]:
             try:
@@ -4292,37 +4300,60 @@ class TestTeamCompletion:
                 yield TextDelta("Hello")
                 await asyncio.Future()
             finally:
+                assert completion_lock.locked()
                 observed_final_identities.append(current_execution_identity())
 
         with (
-            patch("mindroom.api.openai_compat._build_team", return_value=_scripted_team()),
+            patch("mindroom.teams.envelope._build_detached_team", return_value=_scripted_team()),
             patch(
-                "mindroom.api.openai_compat._prepare_openai_team_execution",
+                "mindroom.teams.envelope.prepare_materialized_team_execution",
                 new=AsyncMock(return_value=_PREPARED_TEAM_TURN),
             ),
             patch("mindroom.teams.leader.run_team", new=run),
         ):
-            response = await openai_compat._stream_team_completion(
+            events = team_envelope.detached_team_events(
                 "super_team",
-                "team/super_team",
                 "Build it",
                 "session-123",
                 team_config,
                 runtime_paths,
-                None,
-                _team_models("super_team", team_config, runtime_paths),
                 execution_identity=execution_identity,
-                refresh_scheduler=None,
-                cost=openai_compat._CompletionCost(),
+            )
+            response = await openai_compat._stream_team_completion(
+                "super_team",
+                "team/super_team",
+                events,
+                team_config,
+                cost,
             )
 
         assert isinstance(response, OpenAIStreamingResponse)
-        # The response closes the team stream too, for a body that never started.
-        assert response.close_stream is not None
-        body_iterator = response.body_iterator
-        await asyncio.create_task(anext(body_iterator), context=Context())
-        await asyncio.create_task(body_iterator.aclose(), context=Context())
+        response = openai_compat._attach_openai_completion_lock_release(
+            response,
+            completion_lock,
+            MagicMock(spec=BudgetMonitor),
+            None,
+            cost,
+        )
+        sent_body = asyncio.Event()
+
+        async def receive() -> dict[str, str]:
+            await sent_body.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message: dict[str, object]) -> None:
+            if disconnect_at == "headers":
+                msg = "client closed"
+                raise OSError(msg)
+            if message["type"] == "http.response.body":
+                sent_body.set()
+
+        scope = {"type": "http", "asgi": {"spec_version": "2.4" if disconnect_at == "headers" else "2.0"}}
+        with suppress(ClientDisconnect, OSError):
+            await asyncio.create_task(response(scope, receive, send), context=Context())
+
         assert observed_final_identities == [execution_identity]
+        assert not completion_lock.locked()
 
     def test_team_streaming_builds_team_inside_execution_identity(self, team_app_client: TestClient) -> None:
         """Streamed team requests must establish execution identity before member agents are built."""
@@ -4335,7 +4366,7 @@ class TestTeamCompletion:
             observed_session_ids.append(identity.session_id if identity is not None else None)
             return _scripted_team(answer("Hello world!"))
 
-        with patch("mindroom.api.openai_compat._build_team", side_effect=fake_build_team):
+        with patch("mindroom.teams.envelope._build_detached_team", side_effect=fake_build_team):
             response = team_app_client.post(
                 "/v1/chat/completions",
                 json={
@@ -4365,7 +4396,7 @@ class TestTeamCompletion:
             raise RuntimeError(msg)
 
         with (
-            patch("mindroom.api.openai_compat._build_team", return_value=_scripted_team()),
+            patch("mindroom.teams.envelope._build_detached_team", return_value=_scripted_team()),
             patch("mindroom.teams.leader.run_team", new=run),
         ):
             response = team_app_client.post(
@@ -4395,7 +4426,7 @@ class TestTeamCompletion:
     )
     def test_team_build_failure_returns_500(self, team_app_client: TestClient, build_error: Exception) -> None:
         """Team build failures should not expose internal exception details."""
-        with patch("mindroom.api.openai_compat._build_team", side_effect=build_error):
+        with patch("mindroom.teams.envelope._build_detached_team", side_effect=build_error):
             response = team_app_client.post(
                 "/v1/chat/completions",
                 json={
@@ -4409,7 +4440,7 @@ class TestTeamCompletion:
 
     def test_team_streaming_build_failure_returns_500(self, team_app_client: TestClient) -> None:
         """Streaming team build failures should surface a server error response before SSE starts."""
-        with patch("mindroom.api.openai_compat._build_team", side_effect=RuntimeError("team build failed")):
+        with patch("mindroom.teams.envelope._build_detached_team", side_effect=RuntimeError("team build failed")):
             response = team_app_client.post(
                 "/v1/chat/completions",
                 json={
@@ -4463,7 +4494,7 @@ class TestTeamCompletion:
             msg = "Model error"
             raise RuntimeError(msg)
 
-        with patch("mindroom.api.openai_compat._build_team", return_value=_scripted_team([Await(boom)])):
+        with patch("mindroom.teams.envelope._build_detached_team", return_value=_scripted_team([Await(boom)])):
             response = team_app_client.post(
                 "/v1/chat/completions",
                 json={
@@ -4486,7 +4517,7 @@ class TestTeamCompletion:
         answer_text: str,
     ) -> None:
         """A non-streaming team completion reads failure from how its run ended, not from the leader's text."""
-        with patch("mindroom.api.openai_compat._build_team", return_value=_scripted_team(answer(answer_text))):
+        with patch("mindroom.teams.envelope._build_detached_team", return_value=_scripted_team(answer(answer_text))):
             response = team_app_client.post(
                 "/v1/chat/completions",
                 json={"model": "team/super_team", "messages": [{"role": "user", "content": "Why?"}]},
@@ -4503,7 +4534,7 @@ class TestTeamCompletion:
             return MemberEvent("general", "GeneralAgent", "member-run", TextDelta(text))
 
         with (
-            patch("mindroom.api.openai_compat._build_team", return_value=team),
+            patch("mindroom.teams.envelope._build_detached_team", return_value=team),
             patch(
                 "mindroom.teams.leader.run_team",
                 new=_team_events(
@@ -4545,7 +4576,7 @@ class TestTeamCompletion:
             return MemberEvent(member_id, f"Agent{member_id.upper()}", f"{member_id}-run", TextDelta(text))
 
         with (
-            patch("mindroom.api.openai_compat._build_team", return_value=team),
+            patch("mindroom.teams.envelope._build_detached_team", return_value=team),
             patch(
                 "mindroom.teams.leader.run_team",
                 new=_team_events(
@@ -4581,7 +4612,7 @@ class TestTeamCompletion:
     def test_team_non_streaming_includes_thread_history(self, team_app_client: TestClient) -> None:
         """The request history reaches the leader as the turn's context messages ahead of the prompt."""
         with (
-            patch("mindroom.api.openai_compat._build_team", return_value=_scripted_team(answer("ok"))),
+            patch("mindroom.teams.envelope._build_detached_team", return_value=_scripted_team(answer("ok"))),
             _recorded_team_runs() as runs,
         ):
             response = team_app_client.post(
@@ -4623,7 +4654,7 @@ class TestTeamCompletion:
         )
 
         with (
-            patch("mindroom.api.openai_compat._build_team", return_value=_scripted_team(answer("ok"))),
+            patch("mindroom.teams.envelope._build_detached_team", return_value=_scripted_team(answer("ok"))),
             _recorded_team_runs() as runs,
         ):
             response = team_app_client.post(
@@ -4648,9 +4679,9 @@ class TestTeamCompletion:
         team = _scripted_team(answer("ok", chunk=99))
 
         with (
-            patch("mindroom.api.openai_compat._build_team", return_value=team),
+            patch("mindroom.teams.envelope._build_detached_team", return_value=team),
             patch(
-                "mindroom.api.openai_compat.prepare_materialized_team_execution",
+                "mindroom.teams.envelope.prepare_materialized_team_execution",
                 new_callable=AsyncMock,
             ) as mock_prepare,
             _recorded_team_runs() as runs,
@@ -4699,7 +4730,7 @@ class TestTeamCompletion:
         team = _scripted_team(answer("First answer", chunk=99), answer("Second answer", chunk=99), team_id="super_team")
 
         with (
-            patch("mindroom.api.openai_compat._build_team", return_value=team),
+            patch("mindroom.teams.envelope._build_detached_team", return_value=team),
             _recorded_team_runs() as runs,
             _openai_client(team_config, runtime_paths) as client,
         ):
@@ -4759,7 +4790,7 @@ class TestTeamCompletion:
         )
 
         with (
-            patch("mindroom.api.openai_compat._build_team", return_value=replace(built, spec=spec)),
+            patch("mindroom.teams.envelope._build_detached_team", return_value=replace(built, spec=spec)),
             _recorded_team_runs() as runs,
             _openai_client(team_config, runtime_paths) as client,
         ):
@@ -4804,7 +4835,7 @@ class TestTeamCompletion:
         )
         leader = built.spec.leader.model
 
-        with patch("mindroom.api.openai_compat._build_team", return_value=built):
+        with patch("mindroom.teams.envelope._build_detached_team", return_value=built):
             response = team_app_client.post(
                 "/v1/chat/completions",
                 json={"model": "team/super_team", "messages": [{"role": "user", "content": "Write it all"}]},
@@ -4842,7 +4873,7 @@ class TestTeamCompletion:
 
         with (
             patch(
-                "mindroom.api.openai_compat._build_team",
+                "mindroom.teams.envelope._build_detached_team",
                 return_value=_scripted_team(members=[("general", "GeneralAgent", ScriptedModel([]))]),
             ),
             patch(
@@ -4873,59 +4904,50 @@ class TestTeamCompletion:
         ]
 
     @pytest.mark.asyncio
-    async def test_prepare_openai_team_execution_renders_the_messages_as_sent(self) -> None:
-        """OpenAI team prep renders the leader's messages as they are sent."""
-        config = Config(
-            agents={"general": AgentConfig(display_name="GeneralAgent", role="General", rooms=[])},
-            models={"default": ModelConfig(provider="openai", id="test-model")},
-            router=RouterConfig(model="default"),
-        )
+    async def test_detached_team_events_render_the_messages_as_sent(self, team_config: Config) -> None:
+        """The detached run records preparation metadata and logs the rendered messages as the leader reads them."""
         runtime_paths = _runtime_paths()
+        request_log_contexts: list[dict[str, object]] = []
+
+        async def observe_request() -> None:
+            request_log_contexts.append(current_llm_request_log_context())
+
+        leader = ScriptedModel([[Await(observe_request), *answer("Done")]], model_params={"temperature": 0.7})
         built = _scripted_team(members=[("general", "GeneralAgent", ScriptedModel([]))])
-        leader = ScriptedModel([], model_params={"temperature": 0.7})
         built = replace(built, spec=replace(built.spec, leader=replace(built.spec.leader, model=leader)))
-        scope_context = load_bound_scope_session(
-            member_names=["general"],
-            team_name=None,
-            session_id="session-openai-team-prep",
-            runtime_paths=runtime_paths,
-            config=config,
-            execution_identity=None,
-        )
-        team_execution = _prepared_team_execution_context(
-            final_prompt="Previous team reply\n\nAnalyze this.",
-            messages=[
-                Message(role="assistant", content="Previous team reply"),
-                Message(role="user", content="Analyze this."),
-            ],
-        )
         prepared_execution = _PreparedExecutionContext(
-            turn=team_execution.turn,
+            turn=TurnMessages(
+                context=(Message(role="assistant", content="Previous team reply"),),
+                prompt=Message(role="user", content="Analyze this."),
+            ),
             unseen_event_ids=[],
-            prepared_history=team_execution.prepared_history,
+            prepared_history=PreparedHistoryState(native_history=None),
         )
-
-        with patch(
-            "mindroom.teams.envelope.prepare_bound_team_run_context",
-            new=AsyncMock(return_value=prepared_execution),
+        with (
+            patch("mindroom.teams.envelope._build_detached_team", return_value=built),
+            patch(
+                "mindroom.teams.envelope.prepare_bound_team_run_context",
+                new=AsyncMock(return_value=prepared_execution),
+            ),
         ):
-            prepared = await openai_compat._prepare_openai_team_execution(
-                scope_context=scope_context,
-                team_name="general",
-                built=built,
-                prompt="Analyze this.",
-                config=config,
-                runtime_paths=runtime_paths,
+            events = team_envelope.detached_team_events(
+                "super_team",
+                "Analyze this.",
+                "session-openai-team-prep",
+                team_config,
+                runtime_paths,
                 thread_history=[],
-                team_model_name="default",
-                execution_identity=_team_identity("general", runtime_paths, session_id="session-openai-team-prep"),
+                execution_identity=_team_identity("super_team", runtime_paths, session_id="session-openai-team-prep"),
             )
+            [finished] = [event async for event in events if isinstance(event, RunFinished)]
 
-        assert prepared.prompt_text == "Previous team reply\n\nAnalyze this."
-        assert prepared.run_metadata is not None
+        [logged] = request_log_contexts
+        assert logged["full_prompt"] == "Previous team reply\n\nAnalyze this."
+        metadata = finished.record.metadata
+        assert metadata is not None
         # The run records no route settings: nothing reads them, and the request log keeps them.
-        assert {"tools_schema", "model_params"}.isdisjoint(prepared.run_metadata)
-        assert prepared.run_metadata[constants.AI_RUN_METADATA_KEY]["compaction"]["decision"] == "none"
+        assert {"tools_schema", "model_params"}.isdisjoint(metadata)
+        assert metadata[constants.AI_RUN_METADATA_KEY]["compaction"]["decision"] == "none"
 
     @pytest.mark.parametrize(
         ("mode", "expected"),
@@ -4961,7 +4983,7 @@ class TestTeamCompletion:
             team_name="coord_team",
         )
         install_model_providers(monkeypatch, {"default": ScriptedModel([])})
-        built = openai_compat._build_team(
+        built = team_envelope._build_detached_team(
             "coord_team",
             config,
             runtime_paths,
@@ -5006,7 +5028,7 @@ class TestTeamCompletion:
             team_name="super_team",
         )
         install_model_providers(monkeypatch, {"default": ScriptedModel([])})
-        built = openai_compat._build_team(
+        built = team_envelope._build_detached_team(
             "super_team",
             team_config,
             runtime_paths,
@@ -5048,11 +5070,11 @@ class TestTeamCompletion:
             team_name="coord_team",
         )
         with (
-            patch("mindroom.api.openai_compat.resolve_exact_team_members", return_value=members),
-            patch("mindroom.api.openai_compat.build_team_spec", side_effect=RuntimeError("team build failed")),
+            patch("mindroom.teams.envelope.resolve_exact_team_members", return_value=members),
+            patch("mindroom.teams.envelope.build_team_spec", side_effect=RuntimeError("team build failed")),
             pytest.raises(RuntimeError, match="team build failed"),
         ):
-            openai_compat._build_team(
+            team_envelope._build_detached_team(
                 "coord_team",
                 config,
                 runtime_paths,
@@ -5102,7 +5124,7 @@ class TestTeamCompletion:
                 "mindroom.teams.members.resolve_agent_knowledge_access",
                 return_value=_KnowledgeResolution(knowledge=mock_knowledge),
             ),
-            patch("mindroom.api.openai_compat.build_team_spec", side_effect=build_team_spec),
+            patch("mindroom.teams.envelope.build_team_spec", side_effect=build_team_spec),
         ):
             mock_create.return_value = MagicMock(name="Research")
 
@@ -5115,7 +5137,7 @@ class TestTeamCompletion:
                 execution_identity=_team_identity("team_with_kb", runtime_paths),
                 team_name="team_with_kb",
             )
-            openai_compat._build_team(
+            team_envelope._build_detached_team(
                 "team_with_kb",
                 config,
                 runtime_paths,
