@@ -26,7 +26,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, StrictStr, TypeAdapter
 from starlette.background import BackgroundTask
 
-from mindroom.agent_run_context import prepend_knowledge_availability_notice
+from mindroom.agent_run_context import append_knowledge_availability_enrichment
 from mindroom.ai import AIStreamChunk, ai_response, stream_agent_response
 from mindroom.ai_run_metadata import reply_cost_usd
 from mindroom.api import config_lifecycle
@@ -770,11 +770,10 @@ async def _chat_completions(
             except Exception:
                 logger.warning("Knowledge resolution failed, proceeding without knowledge", exc_info=True)
                 knowledge = None
-                unavailable_bases: dict[str, KnowledgeAvailabilityDetail] = {}
+                enrichment = ()
             else:
                 knowledge = knowledge_resolution.knowledge
-                unavailable_bases = dict(knowledge_resolution.unavailable)
-            prompt = prepend_knowledge_availability_notice(prompt, unavailable_bases)
+                enrichment = append_knowledge_availability_enrichment((), knowledge_resolution.unavailable)
             turn = detached_turn_context(
                 agent_name,
                 session_id=session_id,
@@ -785,6 +784,7 @@ async def _chat_completions(
                 knowledge=knowledge,
                 refresh_scheduler=knowledge_refresh_scheduler,
             )
+            turn = replace(turn, transient_enrichment_items=enrichment)
             if req.stream:
                 response = await _stream_completion(turn, config, runtime_paths, cost)
             else:
@@ -999,30 +999,27 @@ def _build_team(
 
 
 async def _prepare_openai_team_execution(
+    ctx: ResponseTurnContext,
     *,
     scope_context: ScopeSessionContext,
-    team_name: str,
     built: BuiltTeam,
-    prompt: str,
     config: Config,
     runtime_paths: RuntimePaths,
-    thread_history: Sequence[ResolvedVisibleMessage] | None,
     team_model_name: str,
-    execution_identity: ToolExecutionIdentity,
 ) -> PreparedTeamExecution:
     """Prepare one OpenAI-compatible team turn: the scope summary, the replayed history, then the turn."""
     return await prepare_materialized_team_execution(
-        detached_turn_context(team_name, session_id=None, execution_identity=execution_identity),
+        ctx,
         scope_context=scope_context,
         built=built,
-        message=prompt,
-        thread_history=thread_history,
+        message=ctx.prompt,
+        thread_history=ctx.thread_history,
         config=config,
         runtime_paths=runtime_paths,
         runtime_model=resolve_turn_model(
             config,
             runtime_paths,
-            ModelScope(entity=team_name, explicit=team_model_name),
+            ModelScope(entity=ctx.entity_label, explicit=team_model_name),
             None,
         ),
         response_sender_id=None,
@@ -1080,16 +1077,20 @@ async def _prepare_team_turn(
     )
 
     try:
+        ctx = detached_turn_context(
+            team_name,
+            session_id=None,
+            execution_identity=execution_identity,
+            prompt=prompt,
+            thread_history=thread_history,
+        )
         prepared = await _prepare_openai_team_execution(
+            replace(ctx, transient_enrichment_items=append_knowledge_availability_enrichment((), unavailable_bases)),
             scope_context=scope_context,
-            team_name=team_name,
             built=built,
-            prompt=prepend_knowledge_availability_notice(prompt, unavailable_bases),
             config=config,
             runtime_paths=runtime_paths,
-            thread_history=thread_history,
             team_model_name=team_models.team_model_name,
-            execution_identity=execution_identity,
         )
     except Exception:
         logger.exception("Team member preparation failed", team=team_name)

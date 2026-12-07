@@ -80,6 +80,7 @@ from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import RuntimePaths, resolve_runtime_paths
 from mindroom.execution_preparation import _PreparedExecutionContext
 from mindroom.helper_usage import HelperUsageOwner, get_helper_usage_owner
+from mindroom.history.conversation_text import utterances
 from mindroom.history.request_messages import TurnMessages
 from mindroom.history.session_context import (
     create_scope_session_storage,
@@ -129,6 +130,8 @@ from tests.scripted_agent_helpers import PROBE_TOOL, registered_probe_tools
 from tests.teams.squad import built_team, resolved_members, team_spec
 from tests.teams.squad import member as team_member
 from tests.turn_model_helpers import turn_model
+
+_INITIALIZING_KB_NOTICE = "Knowledge base `docs` is initializing and unavailable for semantic search this turn."
 
 
 @contextmanager
@@ -3811,15 +3814,18 @@ class TestTeamCompletion:
             mock_prepare.return_value = _prepared_team_execution_context(final_prompt="Build it")
 
             prepared = await openai_compat._prepare_openai_team_execution(
+                detached_turn_context(
+                    "super_team",
+                    session_id=None,
+                    execution_identity=execution_identity,
+                    prompt="Build it",
+                    thread_history=[],
+                ),
                 scope_context=None,
-                team_name="super_team",
                 built=built,
-                prompt="Build it",
                 config=team_config,
                 runtime_paths=runtime_paths,
-                thread_history=[],
                 team_model_name="default",
-                execution_identity=execution_identity,
             )
 
         assert prepared is mock_prepare.return_value
@@ -4016,7 +4022,7 @@ class TestTeamCompletion:
             (
                 KnowledgeAvailability.INITIALIZING,
                 False,
-                "Knowledge base `docs` is initializing and unavailable for semantic search this turn.",
+                _INITIALIZING_KB_NOTICE,
             ),
             (
                 KnowledgeAvailability.CONFIG_MISMATCH,
@@ -4034,7 +4040,7 @@ class TestTeamCompletion:
         notice: str,
         stream: bool,
     ) -> None:
-        """Team completions should prepend the degraded knowledge notice to the prompt."""
+        """Team completions should pass the degraded knowledge notice separately from the prompt."""
         app_refresh_scheduler = RecordingRefreshScheduler()
         member_models = [("general", "GeneralAgent", ScriptedModel([])), ("code", "CodeAgent", ScriptedModel([]))]
         members = _resolved_members(member_models)
@@ -4077,7 +4083,10 @@ class TestTeamCompletion:
             )
 
         assert response.status_code == 200
-        assert notice in mock_prepare.await_args.kwargs["message"]
+        assert mock_prepare.await_args.kwargs["message"] == "Build a feature"
+        [item] = mock_prepare.await_args.args[0].transient_enrichment_items
+        assert item.key == "knowledge_availability"
+        assert notice in item.text
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("stream", [False, True])
@@ -4910,15 +4919,18 @@ class TestTeamCompletion:
             new=AsyncMock(return_value=prepared_execution),
         ):
             prepared = await openai_compat._prepare_openai_team_execution(
+                detached_turn_context(
+                    "general",
+                    session_id=None,
+                    execution_identity=_team_identity("general", runtime_paths, session_id="session-openai-team-prep"),
+                    prompt="Analyze this.",
+                    thread_history=[],
+                ),
                 scope_context=scope_context,
-                team_name="general",
                 built=built,
-                prompt="Analyze this.",
                 config=config,
                 runtime_paths=runtime_paths,
-                thread_history=[],
                 team_model_name="default",
-                execution_identity=_team_identity("general", runtime_paths, session_id="session-openai-team-prep"),
             )
 
         assert prepared.prompt_text == "Previous team reply\n\nAnalyze this."
@@ -5175,6 +5187,76 @@ def knowledge_app_client(knowledge_config: Config) -> Iterator[TestClient]:
         yield client
 
 
+@pytest.mark.parametrize(
+    "scope",
+    [HistoryScope(kind="agent", scope_id="research"), HistoryScope(kind="team", scope_id="research_team")],
+    ids=["agent", "team"],
+)
+@pytest.mark.parametrize("stream", [False, True])
+def test_knowledge_notice_is_not_replayed_as_user_prose(
+    knowledge_config: Config,
+    monkeypatch: pytest.MonkeyPatch,
+    scope: HistoryScope,
+    stream: bool,
+) -> None:
+    """The model sees the runtime's notice on the degraded turn, but the saved conversation quotes only the user."""
+    knowledge_config.teams["research_team"] = TeamConfig(
+        display_name="Research Team",
+        role="Research",
+        agents=["research", "general"],
+    )
+    knowledge_config.memory.backend = "none"
+    model_id = f"team/{scope.scope_id}" if scope.kind == "team" else scope.scope_id
+    runtime_paths = _runtime_paths_for_config(knowledge_config, {"OPENAI_COMPAT_ALLOW_UNAUTHENTICATED": "true"})
+    model = ScriptedModel([answer("First answer", chunk=99), answer("Second answer", chunk=99)])
+    install_model_providers(monkeypatch, {"default": model})
+    with (
+        patch(
+            "mindroom.knowledge.utils._lookup_knowledge_for_base",
+            side_effect=[published_index_lookup("docs", None), published_index_lookup("docs", MagicMock())],
+        ),
+        _openai_client(knowledge_config, runtime_paths) as client,
+    ):
+        bind_test_embedded_runtime(client.app, knowledge_refresh_scheduler=RecordingRefreshScheduler())
+        for prompt in ("Start", "Follow-up"):
+            response = client.post(
+                "/v1/chat/completions",
+                headers={"X-Session-Id": "knowledge-session"},
+                json={"model": model_id, "messages": [{"role": "user", "content": prompt}], "stream": stream},
+            )
+            assert response.status_code == 200, response.text
+
+    first, second = model.requests
+    [notice] = [message for message in first.messages if _INITIALIZING_KB_NOTICE in message.get_content_string()]
+    assert notice.is_turn_context
+    assert not notice.from_history
+    assert '<item key="knowledge_availability" cache_policy="volatile">' in notice.get_content_string()
+    # Full-history replay may carry the marked context for cache continuity, but not as user prose or new context.
+    assert all(
+        message.is_turn_context and message.from_history
+        for message in second.messages
+        if _INITIALIZING_KB_NOTICE in message.get_content_string()
+    )
+    assert [
+        (message.from_history, message.content)
+        for message in second.messages
+        if message.role == "user" and not message.is_turn_context
+    ] == [(True, "Start"), (False, "Follow-up")]
+
+    storage = create_scope_session_storage(
+        scope=scope,
+        config=knowledge_config,
+        runtime_paths=runtime_paths,
+        execution_identity=None,
+    )
+    session = storage.load_session("noauth:knowledge-session")
+    assert session is not None
+    assert [line.unredacted for run in session.runs for line in utterances(run) if line.kind == "said"] == [
+        "Start",
+        "Follow-up",
+    ]
+
+
 class TestKnowledgeIntegration:
     """Tests for knowledge base integration (Phase 4)."""
 
@@ -5298,11 +5380,12 @@ class TestKnowledgeIntegration:
             )
 
         assert response.status_code == 200
-        assert mock_ai.call_args.args[0].knowledge is None
-        assert (
-            "Knowledge base `docs` is initializing and unavailable for semantic search this turn."
-            in mock_ai.call_args.args[0].prompt
-        )
+        ctx = mock_ai.call_args.args[0]
+        assert ctx.knowledge is None
+        assert ctx.prompt == "Hello"
+        [item] = ctx.transient_enrichment_items
+        assert item.key == "knowledge_availability"
+        assert _INITIALIZING_KB_NOTICE in item.text
         assert refresh_scheduler.scheduled_base_ids == ["docs"]
 
     def test_streaming_with_knowledge(self, knowledge_app_client: TestClient) -> None:
