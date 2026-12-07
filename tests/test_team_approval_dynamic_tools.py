@@ -108,7 +108,6 @@ async def test_team_approval_forwards_frozen_invoking_member_functions(tmp_path:
                 target=target,
                 tool_trace_collector=[],
                 progress=progress,
-                cli_approval_handler=None,
             )
     assert isinstance(result, CompletedApprovalRun)
     assert continued.await_args.kwargs["progress"] is progress

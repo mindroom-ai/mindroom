@@ -485,12 +485,12 @@ async def _execute_child(
             original_prompt=original_prompt(child),
             continuation_count=0,
         )
-        if decision.continuation is not None:
+        if decision.continuation is not None and (switched_model := decision.continuation.model_name) is not None:
             model_calls = response.model_calls_before_resume
             budget = ModelCallBudget(build.spec.max_model_calls_per_turn, started=model_calls)
             if budget.stop_if_exhausted(entity=child.child_agent_name):
                 return _ChildOutcome(response, toolkit_owners)
-            note_child_run_id(child, uuid4().hex, runtime_paths, model_name=decision.continuation.model_name)
+            note_child_run_id(child, uuid4().hex, runtime_paths, model_name=switched_model)
             spent = {} if response.metrics is None else {response.run_id: response.metrics}
             return await _start_child_envelope(
                 child,

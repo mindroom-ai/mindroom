@@ -2,6 +2,13 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from mindroom.llm.events import ReportedCall
+
 __all__ = [
     "CONFIG_RELOAD_CALL",
     "MAX_CLI_GRANT_LIFETIME_NS",
@@ -19,6 +26,7 @@ __all__ = [
     "TurnToolRegistry",
     "cli_turn_owner",
     "headless_agent_cli_endpoint",
+    "reload_stop_text",
     "scoped_agent_cli_endpoint",
 ]
 
@@ -57,6 +65,13 @@ class CliOperationError(ValueError):
 # The control call a minimal turn reports once a config reload refused a call, which stops its run, and the key of
 # its run's metadata that holds why the run ended.
 CONFIG_RELOAD_CALL = "mindroom:config_reload"
+
+
+def reload_stop_text(controls: Sequence[ReportedCall]) -> str | None:
+    """Return the visible explanation when a config reload ended an attempt."""
+    return next((call.result for call in controls if call.tool_name == CONFIG_RELOAD_CALL), None)
+
+
 RELOAD_STOPPED = (
     "MindRoom's configuration was reloaded while this turn ran, so the turn stopped: a MindRoom call it made did not "
     "run. A new turn runs under the reloaded configuration."

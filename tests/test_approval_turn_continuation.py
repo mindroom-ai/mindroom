@@ -45,11 +45,16 @@ from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision
 from mindroom.goal_mode import GOAL_CONTINUATION_NOTICE_TEXT, GOAL_INSTRUCTIONS
 from mindroom.history.interrupted_replay import is_interrupted_replay_run
 from mindroom.history.mid_turn_compaction import without_run_usage
-from mindroom.history.run_checkpoint import FAILED_TURN_NOTE, STOPPED_BY_USER_NOTE, is_recovered_run
+from mindroom.history.run_checkpoint import (
+    FAILED_TURN_NOTE,
+    STOPPED_BY_USER_NOTE,
+    is_recovered_run,
+    recover_interrupted_turn,
+)
 from mindroom.history.storage import remove_history_of_redacted_events
 from mindroom.history.summary_message import compaction_summary_message
 from mindroom.history.turn_recorder import TurnRecorder
-from mindroom.history.types import owner_scope
+from mindroom.history.types import HistoryScope, owner_scope
 from mindroom.hooks.types import EnrichmentItem
 from mindroom.llm.errors import QUOTA_EXHAUSTED, ProviderError, ProviderUnavailable
 from mindroom.llm.events import RunFinished, ToolCompleted, ToolStarted
@@ -733,19 +738,17 @@ async def test_approval_settlement_preserves_tool_boundary(
     collected = await _collect_agent_continuation(_events(*events), presentation, run_id="run", progress=None)
     trace: list[ToolTraceEntry] = []
     result = await _stream_continuation_turn(
-        _continuation_turn_context(continuation, model_name="default", metadata=None),
+        replace(
+            _continuation_turn_context(continuation, model_name="default", metadata=None),
+            prompt=continuation.request_body,
+            show_tool_calls=presentation.show_tool_calls,
+        ),
         presentation,
-        prompt=continuation.request_body,
         resume=TurnResume(CompletedAttempt(response_text=collected.terminal_content)),
         config=config,
         runtime_paths=paths,
-        knowledge=None,
-        refresh_scheduler=None,
         tool_trace_collector=trace,
-        tool_context=turn_tool_context(config, paths, identity),
         progress=None,
-        system_enrichment_items=(),
-        quiet=False,
         subagent_cost=SubagentCost(),
     )
     assert isinstance(result, CompletedApprovalRun)
@@ -782,19 +785,18 @@ async def _settle_scripted(
     )
     monkeypatch.setattr("mindroom.approval.execution.stream_agent_response", stream)
     return await _stream_continuation_turn(
-        _continuation_turn_context(continuation, model_name="default", metadata=None),
+        replace(
+            _continuation_turn_context(continuation, model_name="default", metadata=None),
+            prompt=continuation.request_body,
+            show_tool_calls=False,
+            allow_no_report_response=quiet,
+        ),
         CollectedStreamPresentation(show_tool_calls=False),
-        prompt=continuation.request_body,
         resume=TurnResume(CompletedAttempt()),
         config=config,
         runtime_paths=paths,
-        knowledge=None,
-        refresh_scheduler=None,
         tool_trace_collector=[],
-        tool_context=turn_tool_context(config, paths, _identity("session")),
         progress=None,
-        system_enrichment_items=(),
-        quiet=quiet,
         subagent_cost=SubagentCost(),
     )
 
@@ -1501,20 +1503,33 @@ async def test_cold_approval_rebuild_restores_the_goal_tool_and_loop(
     """Reload a paused run and finish its goal with the restored native completion tool."""
     paths, config = _usage_config(tmp_path)
     identity = _identity("goal-session")
-    owner = OwnerRun(OwnerRunOption.GOAL, "$goal")
+    owner = OwnerRun(OwnerRunOption.GOAL, "$goal", objective="Verify the calculation.")
     prompt = "/goal Add two and three, then verify the result."
+    store = create_session_storage("general", config, paths, execution_identity=identity)
+
+    async def verify_completion_checkpoint() -> None:
+        # A hard restart at the next provider request must not re-enter goal mode.
+        replay = recover_interrupted_turn(
+            store,
+            identity.session_id,
+            HistoryScope(kind="agent", scope_id="general"),
+            {"$goal"},
+            natively=False,
+            owner_run_invocation=owner.invocation,
+        )
+        assert replay.owner_run == replace(owner, fulfilled=True)
+
     model = _CheckedModel(
         [
             _add("approved", 10, 1),
             answer("Checked the result."),
             answer("Verified the calculation."),
             _call("complete_goal", "goal-receipt"),
-            answer("Done."),
+            [Await(verify_completion_checkpoint), *answer("Done.")],
         ],
     )
     install_model_providers(monkeypatch, {"default": model})
     paused = await _paused_turn(config, paths, identity, prompt, show_tool_calls=False, owner_run=owner)
-    store = create_session_storage("general", config, paths, execution_identity=identity)
     saved = store.get_run(paused.run_id)
     assert saved is not None
     assert restore_owner_run(saved) == owner
@@ -1526,6 +1541,7 @@ async def test_cold_approval_rebuild_restores_the_goal_tool_and_loop(
     assert len(model.requests) == 5
     assert all("complete_goal" in {tool.name for tool in request.tools} for request in model.requests[1:])
     assert GOAL_INSTRUCTIONS in system_text(model.requests[1].messages)
+    assert owner.objective in system_text(model.requests[1].messages)
     third, fourth = model.requests[2:4]
     for notice in (third.messages[-1], fourth.messages[-2]):
         assert is_continuation_notice(notice)
@@ -2123,7 +2139,6 @@ async def test_fresh_attempt_pause_publishes_its_progress_before_returning_the_p
     """A fresh model attempt after approval streams its text, then hands its pause back with that presentation."""
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "storage")
     config = Config.model_validate({"agents": {"general": {"display_name": "General", "tools": []}}})
-    identity = _identity("session")
     continuation = approval_continuation(
         approval_id="approval-fresh-pause",
         run_id="run-saved",
@@ -2154,19 +2169,17 @@ async def test_fresh_attempt_pause_publishes_its_progress_before_returning_the_p
         published.append(chunk.content)
 
     result = await _stream_continuation_turn(
-        _continuation_turn_context(continuation, model_name="default", metadata=None),
+        replace(
+            _continuation_turn_context(continuation, model_name="default", metadata=None),
+            prompt=continuation.request_body,
+            show_tool_calls=True,
+        ),
         CollectedStreamPresentation(show_tool_calls=True, response_text="Checked."),
-        prompt=continuation.request_body,
         resume=TurnResume(CompletedAttempt()),
         config=config,
         runtime_paths=paths,
-        knowledge=None,
-        refresh_scheduler=None,
         tool_trace_collector=[],
-        tool_context=turn_tool_context(config, paths, identity),
         progress=progress,
-        system_enrichment_items=(),
-        quiet=False,
         subagent_cost=SubagentCost(),
     )
 

@@ -13,7 +13,7 @@ from mindroom.agent_cli.cli_shell_agent import bind_standard_cli
 from mindroom.agent_cli.events import stream_cli_events
 from mindroom.agent_cli.lifetime import cli_control_calls, current_cli_lifetime
 from mindroom.agent_cli.minimal_agent import minimal_attempt, minimal_turn, presented_build
-from mindroom.agent_cli.session import CONFIG_RELOAD_CALL
+from mindroom.agent_cli.session import reload_stop_text
 from mindroom.agent_loop.build import prompt_for_turn, tool_owners_by_agent
 from mindroom.agent_loop.model_loop import ModelCallBudget
 from mindroom.agent_loop.run import run_agent
@@ -32,7 +32,7 @@ from mindroom.ai_runtime import EMPTY_RESPONSE_NOTICE, reply_ended_for_follow_up
 from mindroom.approval.resume import resume_from_session
 from mindroom.budgets.pricing import model_prices
 from mindroom.config.resolution import memory_backend as agent_memory_backend
-from mindroom.constants import CLAUDE_CODE_PARKED_TTL_SECONDS
+from mindroom.constants import CLAUDE_CODE_PARKED_TTL_SECONDS, GOAL_START_INVOCATION_METADATA_KEY
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.delegation.execution import delegation_call_job, drive_delegation_stream
 from mindroom.delegation.lifecycle import (
@@ -52,6 +52,7 @@ from mindroom.execution_preparation import (
     transient_turn_messages,
 )
 from mindroom.failure_text import failure_text
+from mindroom.goal_mode import START_GOAL_TOOL_OFFER, is_goal_start
 from mindroom.history.interrupted_replay import TurnInput, stored_turn_input
 from mindroom.history.mid_turn_compaction import without_run_usage
 from mindroom.history.native import with_native_history
@@ -80,7 +81,11 @@ from mindroom.memory.entrypoint_snapshots import ConversationRef, entrypoint_sna
 from mindroom.memory.functions import MemoryPromptParts, build_memory_prompt_parts, conversation_entrypoint_preamble
 from mindroom.memory.prompting import strip_user_turn_time_prefix
 from mindroom.metadata_merge import deep_merge_metadata
-from mindroom.owner_run_options import NO_OWNER_EFFECTS, resolve_owner_run, restore_owner_run
+from mindroom.owner_run_options import (
+    NO_OWNER_EFFECTS,
+    resolve_owner_run,
+    restore_owner_run,
+)
 from mindroom.pre_model_preparation import build_agent_off_loop, prepare_prompt_branches
 from mindroom.providers import registry as provider_registry
 from mindroom.providers.login_notices import FallbackLoginCapture
@@ -132,6 +137,7 @@ from mindroom.tool_system.events import (
     append_stream_text,
 )
 from mindroom.tool_system.runtime_context import current_plugins, detached_tool_scope, tool_runtime_context
+from mindroom.turn_continuation import TURN_CONTINUATION_LIMIT
 from mindroom.turn_model import ModelScope, TurnModel, resolve_turn_model
 
 if TYPE_CHECKING:
@@ -151,7 +157,7 @@ if TYPE_CHECKING:
     from mindroom.history.turn_recorder import TurnRecorder
     from mindroom.history.types import PreparedHistoryState, ScopeSummary
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
-    from mindroom.llm.events import ReportedCall, RunEvent
+    from mindroom.llm.events import RunEvent
     from mindroom.llm.provider import ModelProvider, ModelRequest, ModelSelected
     from mindroom.llm.runs import AnyRunRecord, ToolExecution
     from mindroom.llm.usage import RunMetrics
@@ -521,11 +527,6 @@ def _attempt_request_log_context(run_context: _AgentRunContext) -> dict[str, obj
     )
 
 
-def _reload_stop_text(controls: Sequence[ReportedCall]) -> str | None:
-    """Return the visible explanation when a config reload ended this attempt."""
-    return next((call.result for call in controls if call.tool_name == CONFIG_RELOAD_CALL), None)
-
-
 def _before_persist_attempt(
     run: TurnRunState,
     run_context: _AgentRunContext,
@@ -544,7 +545,7 @@ def _before_persist_attempt(
         return
 
     controls = cli_control_calls(record.run_id)
-    stopped = _reload_stop_text(controls)
+    stopped = reload_stop_text(controls)
     is_empty = not stopped and _is_empty_reply(state, record)
     followup = completed_attempt_followup(
         run_context.turn,
@@ -552,7 +553,7 @@ def _before_persist_attempt(
         continuation,
         is_empty=is_empty,
         tool_executions=record.tools or (),
-        control_calls=() if stopped else controls,
+        control_calls=controls,
     )
     if control is not None:
         if followup.retry_empty:
@@ -1076,7 +1077,11 @@ async def _prepare_agent_and_prompt(
                 tool_names=ctx.tool_names,
                 worker_sandbox=ctx.worker_sandbox,
                 owns_run_tools=owns_scoped_replay,
-                owner_tool_offers=owner_effects.owner_tool_offers,
+                owner_tool_offers=(
+                    (START_GOAL_TOOL_OFFER,)
+                    if ctx.goal_start_invocation is not None and ctx.owner_run is None
+                    else owner_effects.owner_tool_offers
+                ),
                 delegation_executor=DelegationExecutor(
                     run_child=run_delegated_child_response,
                     run_direct_child=partial(
@@ -1242,6 +1247,7 @@ async def _prepare_agent_run_context(
     continuation: TurnContinuationRunState,
     *,
     session_id: str,
+    continuation_count: int = 0,
     runtime_paths: RuntimePaths,
     config: Config,
     scope_context: ScopeSessionContext | None,
@@ -1255,6 +1261,19 @@ async def _prepare_agent_run_context(
     model_name = continuation.active_model_name or ctx.active_model_name
     owner = continuation.owner_run if ctx.delegation_depth == 0 else None
     owner_effects = resolve_owner_run(owner)
+    reusable = ctx.reusable_build
+    can_continue = model_call_budget is None or (
+        model_call_budget.limit is None or model_call_budget.started + 1 < model_call_budget.limit
+    )
+    proposal = (
+        ctx.goal_start_invocation
+        if owner is None and continuation_count < TURN_CONTINUATION_LIMIT and can_continue
+        else None
+    )
+    if reusable is not None and (proposal is not None) != is_goal_start(
+        reusable.spec.model_functions.get("start_goal"),
+    ):
+        reusable = None
     ctx = replace(
         ctx,
         prompt=continuation.active_prompt,
@@ -1264,10 +1283,11 @@ async def _prepare_agent_run_context(
         current_timestamp_ms=continuation.active_current_timestamp_ms,
         current_prompt_is_structured=continuation.active_current_prompt_is_structured,
         active_model_name=model_name,
-        reusable_build=ctx.reusable_build
+        reusable_build=reusable
         if not owner_effects.owner_tool_offers and model_name == ctx.active_model_name
         else None,
         owner_run=owner,
+        goal_start_invocation=proposal,
     )
     pipeline_timing = ctx.pipeline_timing
     if pipeline_timing is not None:
@@ -1305,8 +1325,11 @@ async def _prepare_agent_run_context(
         extra_metadata=deep_merge_metadata(without_run_usage(ctx.matrix_run_metadata), run_extra_content),
         owner_run=ctx.owner_run,
     )
-    if ctx.agent_mode == "minimal":
+    if build.surface.mode == "minimal":
         metadata = dict(metadata or {}) | {"agent_mode": "minimal"}
+    metadata.pop(GOAL_START_INVOCATION_METADATA_KEY, None)
+    if proposal and is_goal_start(build.spec.model_functions.get("start_goal")):
+        metadata[GOAL_START_INVOCATION_METADATA_KEY] = ctx.goal_start_invocation
 
     return _AgentRunContext(
         turn=ctx,
@@ -1781,6 +1804,7 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
                 turn_recorder=run.record,
                 on_model_resolved=sinks.on_model_resolved,
                 model_call_budget=run.model_call_budget,
+                continuation_count=run.continuation_count,
                 loop_control=sinks.loop_control,
                 retry_messages=run.take_retry_messages(),
             )
@@ -1879,7 +1903,7 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
             return
 
         control_calls = cli_control_calls(attempt.run_id)
-        if stopped := _reload_stop_text(control_calls):
+        if stopped := reload_stop_text(control_calls):
             # The run stopped after the refused call, before the model could answer: the reply ends with why.
             shown = state.assistant_text
             state.assistant_text = append_stream_text(shown, stopped, separate=True)
@@ -1912,7 +1936,7 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
                 tool_executions=tuple(record.tools or ()),
                 owner_run=restore_owner_run(record),
                 # The reload's stop ends the turn, also when a model switch in the same batch asked for another attempt.
-                control_calls=() if stopped else control_calls,
+                control_calls=control_calls,
                 completed_tools=tuple(state.completed_tools),
                 build_run_metadata=_attempt_run_metadata_builder(
                     run_context,

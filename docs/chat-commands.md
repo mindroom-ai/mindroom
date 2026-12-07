@@ -90,6 +90,9 @@ You can use it in text, a media caption, or a transcribed voice message. Agents 
 If you send `/goal` without a task, MindRoom replies with usage guidance without calling a model; edit the message to add your task.
 If MindRoom groups the bare modifier with another message containing a task, it uses both together instead.
 
+An agent can also propose a goal using `start_goal`; goal mode starts in the same reply only if you accept its approval card.
+For team leaders, use `/goal` directly.
+
 ## `/hi`
 
 `/hi` shows the room's welcome message again: the agents and teams you can address, their roles and tools, and quick-start instructions.

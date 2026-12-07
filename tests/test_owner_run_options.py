@@ -8,8 +8,9 @@ from typing import TYPE_CHECKING
 import pytest
 
 from mindroom.agent_cli.cli_shell_window import cli_callable
+from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
-from mindroom.constants import MATRIX_EVENT_ID_METADATA_KEY, OWNER_RUN_METADATA_KEY
+from mindroom.constants import MATRIX_EVENT_ID_METADATA_KEY, OWNER_RUN_METADATA_KEY, resolve_runtime_paths
 from mindroom.custom_tools.code_mode import code_mode_callable
 from mindroom.goal_mode import GOAL_INSTRUCTIONS
 from mindroom.history.run_checkpoint import recover_interrupted_turn
@@ -19,6 +20,7 @@ from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution
 from mindroom.owner_run_options import (
     OwnerRun,
     OwnerRunOption,
+    can_offer_goal_start,
     owner_run_metadata,
     resolve_owner_run,
     restore_owner_run,
@@ -28,8 +30,10 @@ from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.owner_tools import tool_output_offer
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.tool_function import ToolGate
+from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+from mindroom.turn_origin import TurnIntent
 from tests.access_schema_support import with_current_room_member_access
-from tests.conftest import install_model_providers, seed_session
+from tests.conftest import install_model_providers, message_origin, seed_session
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.scripted_agent_helpers import registered_toolkit
 from tests.test_agent_turn_runtime import SESSION_ID, _reply, _stream
@@ -39,9 +43,57 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.session_storage.store import ConversationStore
+    from mindroom.tool_system.worker_routing import ExecutionChannel
 
 
 _OWNER = OwnerRun(OwnerRunOption.GOAL, "$rerun")
+
+
+@pytest.mark.parametrize(
+    ("channel", "intent", "depth", "native", "owner", "expected"),
+    [
+        ("matrix", TurnIntent.USER_MESSAGE, 0, True, None, True),
+        ("matrix", TurnIntent.ROUTER_HANDOFF, 0, True, None, True),
+        ("matrix", TurnIntent.USER_MESSAGE, 1, True, None, False),
+        ("matrix", TurnIntent.USER_MESSAGE, 0, False, None, False),
+        ("matrix", TurnIntent.MANAGED_MESSAGE, 0, True, None, False),
+        ("matrix", TurnIntent.SCHEDULED_FIRE, 0, True, None, False),
+        ("matrix", TurnIntent.EXTERNAL_TRIGGER, 0, True, None, False),
+        ("matrix", TurnIntent.JOB_FOLLOW_UP, 0, True, None, False),
+        ("matrix", TurnIntent.USER_MESSAGE, 0, True, _OWNER, False),
+        ("matrix", TurnIntent.USER_MESSAGE, 0, True, replace(_OWNER, fulfilled=True), False),
+        ("mcp", TurnIntent.USER_MESSAGE, 0, True, None, False),
+        ("headless", TurnIntent.USER_MESSAGE, 0, True, None, False),
+        ("openai_compat", TurnIntent.USER_MESSAGE, 0, True, None, False),
+    ],
+)
+def test_goal_proposals_are_only_for_human_owned_matrix_replies(
+    tmp_path: Path,
+    channel: ExecutionChannel,
+    intent: TurnIntent,
+    depth: int,
+    *,
+    native: bool,
+    owner: OwnerRun | None,
+    expected: bool,
+) -> None:
+    """Detached and synthetic turns cannot ask the user to enter goal mode."""
+    origin = replace(message_origin(), intent=intent)
+    identity = ToolExecutionIdentity(channel, "code", origin.requester_id, None, None, None, None)
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "storage")
+    assert (
+        can_offer_goal_start(
+            Config(),
+            paths,
+            owner_run=owner,
+            delegation_depth=depth,
+            supports_native_tool_approval=native,
+            execution_identity=identity,
+            origin=origin,
+            requester_id=origin.requester_id,
+        )
+        is expected
+    )
 
 
 def test_only_the_goal_owner_displaces_an_equally_named_native_plugin_function(tmp_path: Path) -> None:
@@ -135,10 +187,11 @@ def test_restart_recovers_fulfillment_only_for_the_same_invocation(store: Conver
     """Match the persisted invocation even when the rerun only links the old source."""
     scope = HistoryScope(kind="agent", scope_id="code")
     ordinary = replace(_OWNER, invocation="$original")
+    accepted = replace(_OWNER, objective="Check the deployment.")
     # A reaction rerun keeps the original event as its history source, not the synthetic rerun ID.
     rows = [
         RunRecord(
-            run_id=owner.invocation,
+            run_id=f"{owner.invocation}-{index}",
             agent_id=scope.scope_id,
             session_id="session",
             status=RunStatus.completed,
@@ -150,24 +203,33 @@ def test_restart_recovers_fulfillment_only_for_the_same_invocation(store: Conver
                     is_error=False,
                     owner_run_option="goal",
                 ),
-            ],
+            ]
+            if index < 2
+            else [],
         )
-        for owner in (ordinary, _OWNER)
+        for index, owner in enumerate((ordinary, _OWNER, accepted))
     ]
 
     seed_session(store, ConversationSession(session_id="session", kind="agent", owner_id=scope.scope_id, runs=rows))
-    replay = recover_interrupted_turn(store, "session", scope, {"$rerun"}, natively=False, owner_run=_OWNER)
-    assert replay.attempts == ["$rerun"]
-    assert replay.owner_run_fulfilled
+    replay = recover_interrupted_turn(
+        store,
+        "session",
+        scope,
+        {"$rerun"},
+        natively=False,
+        owner_run_invocation=_OWNER.invocation,
+    )
+    assert replay.attempts == ["$rerun-1", "$rerun-2"]
+    assert replay.owner_run == replace(accepted, fulfilled=True)
     edit = recover_interrupted_turn(
         store,
         "session",
         scope,
         {"$original", "$edit"},
         natively=False,
-        owner_run=replace(_OWNER, invocation="$edit"),
+        owner_run_invocation="$edit",
     )
-    assert not edit.owner_run_fulfilled
+    assert edit.owner_run is None
 
 
 @pytest.mark.asyncio

@@ -59,7 +59,6 @@ from mindroom.llm.messages import Message, is_continuation_notice, system_text
 from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, ToolExecution
 from mindroom.llm.usage import RunMetrics, TokenCounts
 from mindroom.matrix.users import AgentMatrixUser
-from mindroom.media_inputs import MediaInputs
 from mindroom.message_target import MessageTarget
 from mindroom.owner_run_options import (
     OwnerRun,
@@ -725,7 +724,6 @@ async def test_restart_resolves_hidden_call_and_never_replays_parent(
             paused_answer=PausedAnswer(text=presentation.final_text(), tool_trace=tuple(presentation.tool_trace)),
             runtime_context=runtime,
             tool_trace_collector=[],
-            refresh_scheduler=None,
             authorize=authorize,
             progress=publish,
         )
@@ -734,14 +732,14 @@ async def test_restart_resolves_hidden_call_and_never_replays_parent(
     # The turn after the recovered call answers the event its tools answer, which a routed turn's source is not.
     assert follow_up.ctx.reply_to_event_id == runtime.reply_to_event_id != continuation.source_event_ids[0]
     if control == "after-toolcall" and approved:
-        assert follow_up.reusable_build is None
+        assert follow_up.ctx.reusable_build is None
         assert follow_up.ctx.active_model_name == "new-model"
-        assert "SYSTEM NOTICE" in follow_up.prompt
-        assert continuation.request_body in follow_up.prompt
+        assert "SYSTEM NOTICE" in follow_up.ctx.prompt
+        assert continuation.request_body in follow_up.ctx.prompt
     else:
         # Any other call's result reaches the follow-up turn on its build through the recovery notice below.
-        assert follow_up.reusable_build is build
-        assert follow_up.prompt == continuation.request_body
+        assert follow_up.ctx.reusable_build is build
+        assert follow_up.ctx.prompt == continuation.request_body
     has_folded_wake.assert_not_called()
     trace = follow_up.presentation.tool_trace
     assert len(trace) == 1
@@ -870,7 +868,6 @@ async def test_a_later_save_of_the_recovered_session_keeps_the_state_the_recover
             paused_answer=PausedAnswer(text="", tool_trace=()),
             runtime_context=runtime,
             tool_trace_collector=[],
-            refresh_scheduler=None,
             authorize=authorize,
             progress=None,
         )
@@ -959,7 +956,6 @@ async def test_restart_settles_outer_bash_approval_without_running_it(
             paused_answer=PausedAnswer(text=presentation.final_text(), tool_trace=tuple(presentation.tool_trace)),
             runtime_context=runtime,
             tool_trace_collector=[],
-            refresh_scheduler=None,
             authorize=AsyncMock(),
             progress=None,
         )
@@ -1052,7 +1048,6 @@ async def test_a_recovered_approval_keeps_the_thread_messages_its_paused_turn_re
             paused_answer=PausedAnswer(text=presentation.final_text(), tool_trace=tuple(presentation.tool_trace)),
             runtime_context=runtime,
             tool_trace_collector=[],
-            refresh_scheduler=None,
             authorize=AsyncMock(),
             progress=None,
         )
@@ -1151,7 +1146,6 @@ async def test_a_recovered_approval_saves_no_tool_call_its_fold_already_summariz
             paused_answer=PausedAnswer(text=presentation.final_text(), tool_trace=tuple(presentation.tool_trace)),
             runtime_context=runtime,
             tool_trace_collector=[],
-            refresh_scheduler=None,
             authorize=AsyncMock(),
             progress=None,
         )
@@ -1167,8 +1161,8 @@ async def test_a_recovered_approval_saves_no_tool_call_its_fold_already_summariz
     assert "nested tool output" not in saved
     assert BACKGROUND_JOBS_FOLLOW_UP_PROMPT not in saved
     assert isinstance(follow_up, cli_approval_recovery.CliFollowUpTurn)
-    assert follow_up.prompt.startswith("[SYSTEM NOTICE - CLI APPROVAL RECOVERY]")
-    assert BACKGROUND_JOBS_FOLLOW_UP_PROMPT not in follow_up.prompt
+    assert follow_up.ctx.prompt.startswith("[SYSTEM NOTICE - CLI APPROVAL RECOVERY]")
+    assert BACKGROUND_JOBS_FOLLOW_UP_PROMPT not in follow_up.ctx.prompt
 
 
 @pytest.mark.asyncio
@@ -1269,7 +1263,6 @@ async def test_recovered_hidden_delegation_keeps_a_new_anchor_for_a_reused_call_
                 paused_answer=paused_answer,
                 runtime_context=runtime,
                 tool_trace_collector=[],
-                refresh_scheduler=None,
                 authorize=AsyncMock(),
                 progress=None,
                 run_child=ai.run_delegated_child_response,
@@ -1642,7 +1635,7 @@ async def test_minimal_recovery_keeps_mode_media_and_uses_fresh_shell_grant(  # 
     def check_follow_up(follow_up: cli_approval_recovery.CliFollowUpTurn) -> None:
         assert follow_up.ctx.agent_mode == "minimal"
         assert follow_up.ctx.owner_run == owner
-        assert follow_up.delegation_depth == delegation_depth
+        assert follow_up.ctx.delegation_depth == delegation_depth
         trace = follow_up.presentation.tool_trace
         assert len(trace) == (2 if nested else 1)
         assert trace[0].type == "tool_call_completed"
@@ -1655,8 +1648,8 @@ async def test_minimal_recovery_keeps_mode_media_and_uses_fresh_shell_grant(  # 
         if shell:
             assert_fresh_grant_revoked()
         if not shell or nested:
-            assert follow_up.media.images[-1].content == image.content
-            assert follow_up.media.audio[0].content == b"saved-audio"
+            assert follow_up.ctx.media.images[-1].content == image.content
+            assert follow_up.ctx.media.audio[0].content == b"saved-audio"
             assert runtime.runtime_attachment_ids
 
     async def authorize(binding, **_kwargs):
@@ -1679,7 +1672,6 @@ async def test_minimal_recovery_keeps_mode_media_and_uses_fresh_shell_grant(  # 
             paused_answer=PausedAnswer(text=presentation.response_text, tool_trace=tuple(presentation.tool_trace)),
             runtime_context=runtime,
             tool_trace_collector=[],
-            refresh_scheduler=None,
             authorize=authorize,
             progress=publish,
         )
@@ -1688,22 +1680,17 @@ async def test_minimal_recovery_keeps_mode_media_and_uses_fresh_shell_grant(  # 
         responses.append(recovered.ctx)
         check_follow_up(recovered)
         return await approval_execution._stream_continuation_turn(
-            recovered.ctx,
+            replace(
+                recovered.ctx,
+                execution_identity=runtime.execution_identity,
+                show_tool_calls=recovered.presentation.show_tool_calls,
+            ),
             recovered.presentation,
-            prompt=recovered.prompt,
-            reusable_build=recovered.reusable_build,
             resume=TurnResume(continuation_count=recovered.initial_continuation_count),
-            delegation_depth=recovered.delegation_depth,
-            media=MediaInputs(images=recovered.media.images),
             config=runtime.config,
             runtime_paths=runtime.runtime_paths,
-            knowledge=None,
-            refresh_scheduler=None,
             tool_trace_collector=[],
-            tool_context=runtime,
             progress=publish,
-            system_enrichment_items=(),
-            quiet=False,
             subagent_cost=SubagentCost(),
         )
 
