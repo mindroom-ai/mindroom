@@ -38,7 +38,6 @@ from mindroom.tool_system import agent_tool_calls
 from mindroom.tool_system.authoring import Toolkit, passthrough_tool, tool
 from mindroom.tool_system.context_scope import current_call, current_tool_call, get_tool_runtime_context
 from mindroom.tool_system.declarations import ApprovalAlias, ToolCategory, ToolFileAccess, ToolMetadata
-from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.progress import structured_tool_result
 from mindroom.tool_system.registry import ToolRegistry
 from mindroom.tool_system.runtime_context import (
@@ -200,28 +199,23 @@ def test_detached_catalog_keeps_its_session_placement(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("enforce_turn_authorization")
-@pytest.mark.parametrize("pin_plugins", [False, True], ids=["unpinned-plugins", "pinned-plugins"])
-async def test_detached_authorizer_rechecks_prepared_catalog_on_reload(tmp_path: Path, *, pin_plugins: bool) -> None:
-    """Roomless calls survive unrelated edits, but not changes to their tool or requester authority."""
+async def test_detached_authorizer_enforces_the_prepared_catalog_filter(tmp_path: Path) -> None:
+    """A roomless requester with access still cannot invoke a filtered prepared function."""
     requester = "@alice:test"
     config = with_responder_access(
-        Config(agents={"helper": AgentConfig(display_name="Helper", tools=["calculator"])}),
+        Config(agents={"helper": AgentConfig(display_name="Helper")}),
         "helper",
         users=[requester],
     )
-    current: Config | None = config
-    paths = test_runtime_paths(tmp_path)
     session = ConversationSession(session_id="session", kind="agent", owner_id="helper")
     identity = ToolExecutionIdentity("headless", "helper", requester, None, None, None, session.session_id)
     authority = DetachedRequesterContext(
         requester,
         config,
-        paths,
+        test_runtime_paths(tmp_path),
         AgentReplyMembershipIndex(),
-        lambda: current,
+        lambda: config,
         None,
-        plugins=config_plugins(config, paths) if pin_plugins else None,
     )
     catalog = agent_tool_calls.PreparedAgentToolCatalog(
         run=RunContext(run_id="run", user_id=requester, session=session),
@@ -243,37 +237,15 @@ async def test_detached_authorizer_rechecks_prepared_catalog_on_reload(tmp_path:
 
     await catalog.prepare(_authored([_toolkit("actions", keep, drop)], {}))
     target = catalog.worker_target()
-
-    async def authorize(function: str = "keep") -> None:
+    await approval_tools.authorize_prepared_tool_call(
+        await catalog.bind(ToolKey("agent", "keep")),
+        expected_worker_target=target,
+    )
+    with pytest.raises(PermissionError, match="no longer permits this prepared CLI call"):
         await approval_tools.authorize_prepared_tool_call(
-            await catalog.bind(ToolKey("agent", function)),
+            await catalog.bind(ToolKey("agent", "drop")),
             expected_worker_target=target,
         )
-
-    await authorize()
-    with pytest.raises(PermissionError, match="no longer permits this prepared CLI call"):
-        await authorize("drop")
-
-    current = config.model_copy(deep=True)
-    current.models["spare"] = ModelConfig(provider="openai", id="spare-model")
-    current.room_models["!room-b:example.test"] = "spare"
-    assert approval_tools.check_prepared_catalog_authority(catalog, key=ToolKey("agent", "keep")) is current
-    await authorize()
-
-    for revoke in (
-        lambda cfg: cfg.agents["helper"].tools.clear(),
-        lambda cfg: cfg.tool_approval.rules.append(ApprovalRuleConfig(match="keep", action="require_approval")),
-        lambda cfg: with_responder_access(cfg, "helper", users=["@bob:test"]),
-        _remove_helper,
-    ):
-        current = config.model_copy(deep=True)
-        revoke(current)
-        with pytest.raises(PermissionError, match="no longer permits"):
-            await authorize()
-
-    current = None
-    with pytest.raises(PermissionError, match="no longer permits"):
-        await authorize()
 
 
 @pytest.mark.asyncio

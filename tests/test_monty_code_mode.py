@@ -1621,7 +1621,6 @@ async def test_calls_and_discovery_recheck_authority(authority: DetachedRequeste
     async def reload_config() -> bool:
         nonlocal current
         current = current.model_copy(deep=True)
-        current.agents["code"].tools = []
         return True
 
     def should_not_run() -> None:

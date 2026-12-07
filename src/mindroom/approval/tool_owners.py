@@ -401,39 +401,25 @@ def _active_room_not_removed(old_rooms: list[str], new_rooms: list[str], context
 def check_prepared_catalog_authority(catalog: PreparedAgentToolCatalog, *, key: ToolKey | str) -> Config:
     """Return the current config if it still permits the prepared catalog and key."""
     context = catalog.authority
-    actor = context.agent_name
-    msg = "Current configuration no longer permits this prepared CLI call"
     if isinstance(context, DetachedToolRuntime):
-        current = context.authority.config_provider()
-        if current is None or actor not in current.agents:
+        if context.authority.config_provider() is not context.config:
+            msg = "Current configuration no longer permits this prepared CLI call"
             raise PermissionError(msg)
-    else:
-        current = context.current_config
+        return context.config
+    current = context.current_config
     if current is context.config:
         return current
-    if isinstance(context, DetachedToolRuntime):
-        pinned = context.authority.plugins
-        old_tools = (pinned or config_plugins(context.config, context.runtime_paths)).tools
-        current_tools = (
-            pinned.for_config(current, context.runtime_paths)
-            if pinned is not None
-            else config_plugins(current, context.runtime_paths)
-        ).tools
-    else:
-        old_tools = context.plugins.tools
-        current_tools = config_plugins(current, context.runtime_paths).tools
+    actor = context.agent_name
     old_agent, current_agent = context.config.agents.get(actor), current.agents.get(actor)
     if (
         old_agent is None
         or current_agent is None
-        or (
-            not isinstance(context, DetachedToolRuntime)
-            and not _active_room_not_removed(old_agent.rooms, current_agent.rooms, context)
-        )
-        or _call_approval_authority(current, current_tools, key, catalog)
-        != _call_approval_authority(context.config, old_tools, key, catalog)
+        or not _active_room_not_removed(old_agent.rooms, current_agent.rooms, context)
+        or _call_approval_authority(current, config_plugins(current, context.runtime_paths).tools, key, catalog)
+        != _call_approval_authority(context.config, context.plugins.tools, key, catalog)
         or _catalog_authority(current, actor) != _catalog_authority(context.config, actor)
     ):
+        msg = "Current configuration no longer permits this prepared CLI call"
         raise PermissionError(msg)
     return current
 
