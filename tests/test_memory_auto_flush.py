@@ -684,7 +684,9 @@ async def test_unresolved_shared_workspace_cursor_does_not_skip_the_peers_first_
     before = progress.read_bytes()
     blockers: list[str] = []
     assert await auto_flush.migrate_legacy_auto_flush_state(paths, config, blockers=blockers) == 0
-    assert not blockers
+    assert blockers == ["auto_flush: unresolved shared-workspace legacy cursors in agents/agent_a"]
+    [volume] = finalize_storage_format(paths, blockers=blockers)
+    assert not volume.stamp_path.exists()
     assert progress.read_bytes() == before
 
     _seed(config, session, [_run("new_b", session, T0 + 50)], agent="agent_b")
@@ -693,6 +695,11 @@ async def test_unresolved_shared_workspace_cursor_does_not_skip_the_peers_first_
     assert extractor.lines() == [_lines("new_b")]
     actual = json.loads(progress.read_bytes())["scopes"]
     assert actual["agents/agent_a"][session]["seq"] == 1
+
+    blockers.clear()
+    assert await auto_flush.migrate_legacy_auto_flush_state(paths, config, blockers=blockers) == 0
+    assert not blockers
+    assert finalize_storage_format(paths, blockers=blockers)[0].status == "current"
 
 
 @pytest.mark.asyncio

@@ -181,6 +181,8 @@ def _migrate_flush_scopes(
         if history_count := sum(map(_needs_session_log, entries.values())):
             # A known but ambiguous scope must not fall back to the removed-agent path.
             if scope is None and key in configured:
+                if blockers is not None:
+                    blockers.append(f"auto_flush: unresolved shared-workspace legacy cursors in {key}")
                 logger.warning(
                     "Memory auto-flush legacy cursors unresolved in a shared workspace",
                     scope=key,
