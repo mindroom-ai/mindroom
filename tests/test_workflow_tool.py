@@ -2127,6 +2127,7 @@ async def test_workflow_help_teaches_the_sdk_and_lists_available_agents_models_a
             "send",
             "inbox",
             "state.get",
+            "state.get_versioned",
             "state.set",
             "now",
             "random",
@@ -2141,6 +2142,7 @@ async def test_workflow_help_teaches_the_sdk_and_lists_available_agents_models_a
             "mount_dir=",
             "name labels the command",
             "workdir=None",
+            "expected_version=...",
         )
     )
     assert "[a-z0-9][a-z0-9_-]{0,63}" in guide
