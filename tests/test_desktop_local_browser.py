@@ -58,6 +58,7 @@ from mindroom.desktop.extension_cdp_relay import ExtensionCDPRelay
 from mindroom.desktop.filesystem import DesktopFilesystem
 from mindroom.desktop.local_browser import _LocalPlaywrightDesktopBrowser, build_desktop_browser_provider
 from mindroom.desktop.local_browser_runtime import (
+    CDPTabProvenance,
     local_browser_runtime_available,
     resolve_local_cdp_ws_url,
     start_local_playwright,
@@ -3028,6 +3029,32 @@ async def test_failed_opener_lookup_never_admits_a_user_tab(tmp_path: Path, monk
             await provider.execute("snapshot", {"targetId": target_id})
         page.opener.assert_awaited_once()
         assert not page.is_closed()
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_stalled_cdp_identification_does_not_hide_another_tab(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Each tab gets its own identity proof budget at startup."""
+    stalled, healthy = _FakePage(url="https://example.org/stalled"), _FakePage(url="https://example.org/healthy")
+    identify = CDPTabProvenance.identify
+
+    async def identify_one(tracker: CDPTabProvenance, page: _FakePage) -> str:
+        if page is stalled:
+            await asyncio.Future()
+        return await identify(tracker, page)
+
+    monkeypatch.setattr(CDPTabProvenance, "identify", identify_one)
+    monkeypatch.setattr("mindroom.desktop.local_browser._PAGE_ADMISSION_TIMEOUT_SECONDS", 0.1)
+    provider = _LocalPlaywrightDesktopBrowser(mode="cdp", output_dir=tmp_path, cdp_url="ws://127.0.0.1:9222")
+    provider._browser = _FakeBrowser([_FakeContext([stalled, healthy])])
+    try:
+        for _ in range(2):
+            [entry] = (await provider.execute("tabs", {})).payload["tabs"]
+            assert entry["url"] == healthy.url
     finally:
         await provider.close()
 

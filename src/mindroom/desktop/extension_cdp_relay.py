@@ -89,7 +89,6 @@ class ExtensionCDPRelay:
         on_tab_detached: Callable[[int, str], None] | None = None,
         on_tab_removed: Callable[[int], None] | None = None,
         on_clear_console: Callable[[int], None] | None = None,
-        blocked_tab_ids: dict[int, object | None] | None = None,
         on_bfcache_restore: Callable[[int], None] | None = None,
         on_peer_disconnect: Callable[[], None] | None = None,
         allow_private_networks: bool = False,
@@ -102,8 +101,7 @@ class ExtensionCDPRelay:
         self._on_tab_detached, self._on_tab_removed = on_tab_detached, on_tab_removed
         self._on_clear_console = on_clear_console
         self._on_peer_disconnect = on_peer_disconnect
-        self._blocked_tab_ids = blocked_tab_ids if blocked_tab_ids is not None else {}
-        self._refuse_owned_popups = blocked_tab_ids is not None
+        self._blocked_tab_ids = hub.tab_quarantine(peer)
         self._on_bfcache_restore = on_bfcache_restore
         self._token = secrets.token_urlsafe(32)
         self._runner: web.AppRunner | None = None
@@ -295,6 +293,9 @@ class ExtensionCDPRelay:
         if not isinstance(raw, list) or not all(isinstance(entry, dict) for entry in raw):
             msg = "Browser extension returned an invalid tab inventory."
             raise ExtensionRPCError(msg)
+        for row in raw:
+            if row.get("agentPopup") is True and _is_int(tab_id := row.get("tabId")):
+                self._blocked_tab_ids[tab_id] = None
         return raw
 
     def tab_ownership(self, chrome_tab_id: int) -> bool | None:
@@ -885,11 +886,8 @@ class ExtensionCDPRelay:
         # Chrome can finish attaching the popup after the opener and its session are gone.
         opener_id = payload.get("openerTabId")
         opener = self._tab_sessions.get(opener_id) if _is_int(opener_id) else None
-        if (
-            self._refuse_owned_popups
-            and payload.get("agentCreated", opener.agent_created if opener is not None else None) is True
-            and _is_int(tab_id := payload.get("tabId"))
-        ):
+        owned = payload.get("agentCreated", opener.agent_created if opener is not None else None)
+        if owned is True and _is_int(tab_id := payload.get("tabId")):
             self._blocked_tab_ids[tab_id] = None
             self._spawn(self.close_owned_popup(tab_id))
             return  # A refused agent popup need never be published to Playwright.

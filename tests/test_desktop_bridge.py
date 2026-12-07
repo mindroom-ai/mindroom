@@ -2332,14 +2332,13 @@ async def test_escape_recovers_stopped_local_cdp_by_observing_chrome(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("blocked", [False, True], ids=["allowed", "blocked"])
+@pytest.mark.parametrize("landing", ["allowed", "blocked", "uncommitted"])
 async def test_esc_checks_committed_redirect_without_navigating_again(
     transport: AsyncMock,
     browser_bridge: partial[DesktopBridge],
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    *,
-    blocked: bool,
+    landing: str,
 ) -> None:
     """A committed blocked redirect cannot serve the snapshot that clears the Esc latch."""
     page = _FakePage(url="https://example.org/user")
@@ -2351,7 +2350,8 @@ async def test_esc_checks_committed_redirect_without_navigating_again(
     committed = asyncio.Event()
 
     async def commit_redirect(_url: str, **_kwargs: object) -> None:
-        page.url = "http://127.0.0.1/landing" if blocked else "https://93.184.216.34/landing"
+        if landing != "uncommitted":
+            page.url = "http://127.0.0.1/landing" if landing == "blocked" else "https://93.184.216.34/landing"
         committed.set()
         await asyncio.Future()
 
@@ -2365,9 +2365,12 @@ async def test_esc_checks_committed_redirect_without_navigating_again(
     interrupted = _response(transport)
     assert interrupted.result["interrupted_by_user"] is True
     assert interrupted.result["action_outcome"] == "unknown"
+    if landing == "uncommitted":
+        # Chrome can commit after its Playwright waiter was cancelled.
+        page.url = "http://127.0.0.1/landing"
     await _handle(bridge, _event(_browser_command("snapshot", 2, target)))
-    assert _response(transport).ok is not blocked
-    assert bridge._user_interrupted is blocked
+    assert _response(transport).ok is (landing == "allowed")
+    assert bridge._user_interrupted is (landing != "allowed")
     goto.assert_awaited_once_with(requested, wait_until="domcontentloaded", timeout=page_snapshot.DEFAULT_TIMEOUT_MS)
     assert not page.is_closed()
 

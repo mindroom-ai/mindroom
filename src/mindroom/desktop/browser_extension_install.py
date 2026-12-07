@@ -132,7 +132,7 @@ def _read_inspection_file(path: Path, *, dir_fd: int | None = None) -> bytes:
     # These paths are user-owned; never block on a FIFO or read unbounded input.
     limit = 65_536
     flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
-    fd = os.open(path, flags | (os.O_NOFOLLOW if dir_fd is not None else 0), dir_fd=dir_fd)
+    fd = os.open(path, flags) if dir_fd is None else os.open(path, flags | os.O_NOFOLLOW, dir_fd=dir_fd)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             msg = "Not a regular file."

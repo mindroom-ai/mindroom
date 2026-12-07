@@ -63,6 +63,7 @@ if TYPE_CHECKING:
     from mindroom.desktop.bridge import DesktopBridge
     from mindroom.desktop.bridge_session import DesktopBridgeSession, DesktopBridgeSessionDeps
     from mindroom.desktop.browser_contract import NativeBrowserProvider
+    from mindroom.desktop.local_browser_runtime import CDPTargetClassifications
     from mindroom.desktop.session import DesktopMatrixSession
     from mindroom.matrix.device_identity import PinnedMatrixDevice
 
@@ -147,6 +148,7 @@ class _NativeDesktopHost:
         self._extension_start_lock = asyncio.Lock()
         self._slots = DesktopAccountSlots(runtime_paths)
         self._approval_interlock = DesktopApprovalInterlock()
+        self._cdp_instances: dict[str, CDPTargetClassifications] = {}
         self._stop_all_epoch = 0
         self._host_lock_fd: int | None = None
         self._config_mutations = 0
@@ -713,6 +715,7 @@ class _NativeDesktopHost:
                         slot.runtime_paths,
                         config,
                         extension_hub=self._extension_hub,
+                        cdp_instances=self._cdp_instances,
                         approval_interlock=self._approval_interlock,
                     )
                 )
@@ -989,10 +992,12 @@ class _NativeBridgeRuntime:
         *,
         extension_hub: BrowserExtensionHub | None = None,
         approval_interlock: DesktopApprovalInterlock | None = None,
+        cdp_instances: dict[str, CDPTargetClassifications] | None = None,
     ) -> None:
         self._runtime_paths, self._config = runtime_paths, config
         self._deps = deps
         self._extension_hub = extension_hub
+        self._cdp_instances = cdp_instances
         self._approval_interlock = approval_interlock
         self._session: DesktopBridgeSession | None = None
         self._opened_session: dict[str, str] = {}
@@ -1021,6 +1026,7 @@ class _NativeBridgeRuntime:
             runtime_paths=self._runtime_paths,
             http_headers=http_headers,
             extension_hub=self._extension_hub,
+            cdp_instances=self._cdp_instances,
             approval_interlock=self._approval_interlock,
             deps=self._deps,
         )

@@ -557,7 +557,7 @@ async def test_page_guard_callers_share_inflight_installation(tmp_path: Path, mo
     )
 
     tab = provider.registry.tabs[provider.registry.register(page)]
-    provider._cdp_targets.owned.add("fresh")
+    provider._cdp_targets.targets.owned.add("fresh")
     provider._admission_task(tab)
 
     async def join_installation() -> None:
@@ -900,8 +900,6 @@ async def test_legacy_peer_detaches_but_does_not_publish_refused_popup(
 
 
 def _make_fake_relay_with_announced_tab() -> tuple[Any, Any, Any, list[tuple[str, dict[str, Any]]]]:
-    from types import SimpleNamespace  # noqa: PLC0415
-
     rpc_calls: list[tuple[str, dict[str, Any]]] = []
 
     class _FakePeer:
@@ -938,7 +936,7 @@ def _make_fake_relay_with_announced_tab() -> tuple[Any, Any, Any, list[tuple[str
             return res
 
     peer = _FakePeer()
-    relay = ExtensionCDPRelay(SimpleNamespace(), peer)  # type: ignore[arg-type]
+    relay = ExtensionCDPRelay(BrowserExtensionHub(), peer)  # type: ignore[arg-type]
     session = relay._register_tab_session(
         7,
         {"targetInfo": {"targetId": "t-7", "type": "page", "title": "Tab 7", "url": "https://a.test"}},
@@ -2004,12 +2002,14 @@ async def test_extension_service_worker_restart_preserves_tab_ownership() -> Non
     assert out["keptRestored"] is True
     assert out["persistedAfterPrune"] == {
         "agentCreatedTabs": [10],
+        "agentPopupTabs": [],
         "userKeptTabs": [11],
         "agentTabGroupIds": [[10, 100]],
     }
     assert out["survivingAfterClose"] == [1, 11]
     assert out["persistedAfterClose"] == {
         "agentCreatedTabs": [],
+        "agentPopupTabs": [],
         "userKeptTabs": [11],
         "agentTabGroupIds": [],
     }
@@ -2039,6 +2039,11 @@ async def test_extension_reload_preserves_pause_instance_and_live_tab_ownership(
   const groupId = first.api.agentTabGroupIds.get(agent.tabId);
   const instanceId = first.calls.frames.find((m) => m.t === "hello").instanceId;
   assert((await first.popupMsg({ action: "togglePause" })).status.paused);
+  const popup = { id: 30, openerTabId: agent.tabId, url: "chrome://settings/", windowId: 1 };
+  first.tabs.set(popup.id, popup);
+  await first.listeners.created[0](popup);
+  assert.equal(first.calls.frames.find((m) => m.method === "chrome.tabs.onCreated").params[0].agentPopup, true);
+  for (const calls of [first.calls.attach, first.calls.remove]) assert(!calls.includes(popup.id));
   assert((await first.popupMsg({ action: "reloadExtension" })).ok);
   assert.equal(first.calls.reload, 1);
   assert.equal(sessionStore.size, 0);
@@ -2056,8 +2061,14 @@ async def test_extension_reload_preserves_pause_instance_and_live_tab_ownership(
   assert(second.tabs.has(agent.tabId));
   await second.api.handleRpc("tabs.detachAll", { closeAgentTabs: true });
   assert((await second.api.handleRpc("tabs.list")).some((tab) => tab.tabId === agent.tabId));
+  const popupRow = (await second.api.handleRpc("tabs.list")).find((tab) => tab.tabId === popup.id);
+  assert.equal(popupRow.agentCreated, true);
+  assert.equal(popupRow.agentPopup, true);
+  assert.equal(popupRow.attached, false);
+  assert(!(await second.popupMsg({ action: "togglePause" })).status.paused);
+  await assert.rejects(second.api.handleRpc("tabs.attach", { tabId: popup.id }), /refused popup/);
   assert.deepEqual(JSON.parse(sessionStore.get("mindroomTabOwnership")), {
-    agentCreatedTabs: [agent.tabId, keptAfterReload.tabId],
+    agentCreatedTabs: [agent.tabId, keptAfterReload.tabId, popup.id], agentPopupTabs: [popup.id],
     userKeptTabs: [kept.tabId], agentTabGroupIds: [[agent.tabId, groupId], [keptAfterReload.tabId, groupId]],
   });
   assert.deepEqual(JSON.parse(JSON.stringify(second.calls.storageGet)), [["mindroomTabOwnership", "mindroomInstanceId"]]);
@@ -2067,6 +2078,7 @@ async def test_extension_reload_preserves_pause_instance_and_live_tab_ownership(
   const third = createEnv({ sessionStore, localStore, sharedTabs: second.tabs, sharedGroups: second.groups });
   assert((await third.popupMsg({ action: "closeAgentTabs" })).ok);
   assert(!third.tabs.has(agent.tabId));
+  assert(!third.tabs.has(popup.id));
   assert(third.tabs.has(kept.tabId));
   assert(third.tabs.has(keptAfterReload.tabId));
   assert(!localStore.has("mindroomReloadHandoff"));
@@ -2583,6 +2595,27 @@ async def test_scoped_stop_closes_agent_tabs_without_live_attachments(tmp_path: 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["close", "act"])
+async def test_owned_tab_can_be_closed_directly_after_extension_reconnect(tmp_path: Path, action: str) -> None:
+    """Close can rebind a known owned tab without requiring a prior snapshot."""
+    async with extension_e2e_harness(tmp_path, scoped_cleanup=True) as (hub, sim, provider):
+        tab = await provider.open_tab(focus=True)
+        assert provider._extension is not None
+        chrome_id = provider._extension._target_id_to_chrome_tab[tab.target_id]
+        peer = hub.active_peer
+        await sim.disconnect_uds()
+        await wait_for_condition(lambda: not provider.running)
+        await sim.connect_uds()
+        await wait_for_condition(lambda: hub.active_peer is not None and hub.active_peer is not peer)
+        assert tab.target_id not in provider.registry.tabs
+        params: dict[str, object] = {"targetId": tab.target_id}
+        if action == "act":
+            params["request"] = {"kind": "close"}
+        assert (await provider.execute(action, params)).payload["targetId"] == tab.target_id
+        await wait_for_condition(lambda: chrome_id not in sim._tab_to_target)
+
+
+@pytest.mark.asyncio
 async def test_scoped_relay_stop_retries_unconfirmed_tab_removal(monkeypatch: pytest.MonkeyPatch) -> None:
     """A replacement relay can retry closing an agent tab when Chrome didn't confirm its removal."""
     peer = ExtensionPeer("shared", Mock(is_closing=lambda: False), extension_version="1.3.1")
@@ -2647,9 +2680,8 @@ async def test_shared_peer_relay_stop_closes_only_exclusive_agent_tabs() -> None
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("sibling", ["idle-before", "idle-after", "shared-popup"])
-async def test_shared_peer_relay_stop_closes_exclusive_popup_descendants(sibling: str) -> None:
-    """Scoped stop closes locally created popups, even with an idle sibling already connected."""
+async def test_shared_peer_relays_refuse_popup_without_adopting_it() -> None:
+    """Even an unclosed popup is refused on every relay, without publishing a Page."""
     writer = Mock(is_closing=lambda: False, drain=AsyncMock())
     peer = ExtensionPeer("shared", writer, extension_version="1.3.1")
     hub = BrowserExtensionHub()
@@ -2660,38 +2692,38 @@ async def test_shared_peer_relay_stop_closes_exclusive_popup_descendants(sibling
         method, params = sent["method"], sent["params"]
         calls.append((method, params))
         result: dict[str, Any] = {}
-        if method in {"tabs.create", "tabs.attach"}:
-            tab_id = 1 if method == "tabs.create" else params["tabId"]
-            result = {"tabId": tab_id, "targetInfo": {"targetId": f"tab-{tab_id}"}, "agentCreated": True}
-        elif method == "tabs.detach" and params.get("closeAgentTab"):
-            # Popup 4 was kept in Chrome after its attachment event.
-            result = {"removedTabIds": [] if params["tabId"] == 4 else [params["tabId"]]}
+        if method == "tabs.create":
+            result = {"tabId": 1, "targetInfo": {"targetId": "tab-1"}, "agentCreated": True}
+        elif method == "tabs.list":
+            peer._resolve_response(
+                sent["id"],
+                {"result": [{"tabId": 3, "agentCreated": True, "agentPopup": True, "attachable": True}]},
+            )
+            return
         peer._resolve_response(sent["id"], {"result": result})
 
     writer.write.side_effect = respond
     first, second = ExtensionCDPRelay(hub, peer), ExtensionCDPRelay(hub, peer)
     try:
         await first.start()
-        if sibling == "idle-before":
-            await second.start()
-        await first._handle_root_command("Target.createTarget", {"url": "about:blank"})
-        await first.attach_tab(5, before_send=lambda: None)  # Agent-created in Chrome, but not by this relay.
-        for tab_id, opener_id in ((2, 1), (3, 2), (4, 1), (6, 5)):
-            popup = {
-                "tabId": tab_id,
-                "openerTabId": opener_id,
-                "targetInfo": {"targetId": f"tab-{tab_id}"},
-                "agentCreated": True,
-            }
-            hub._handle_peer_event(peer, "chrome.tabs.onPopupAttached", [popup])
         await second.start()
-        if sibling == "shared-popup":
+        await first._handle_root_command("Target.createTarget", {"url": "about:blank"})
+        popup = {
+            "tabId": 2,
+            "openerTabId": 1,
+            "targetInfo": {"targetId": "tab-2"},
+            "agentCreated": True,
+        }
+        hub._handle_peer_event(peer, "chrome.tabs.onPopupAttached", [popup])
+        await wait_for_condition(lambda: any(method == "tabs.detach" for method, _ in calls))
+        for relay in (first, second):
+            assert 2 not in relay._tab_sessions
+            with pytest.raises(ExtensionRPCError, match="admission policy"):
+                await relay.attach_tab(2, before_send=lambda: None)
+        # A popup created while paused need not have an onPopupAttached event at all.
+        await first.list_tabs()
+        with pytest.raises(ExtensionRPCError, match="admission policy"):
             await second.attach_tab(3, before_send=lambda: None)
-
-        calls.clear()
-        closed = (1, 2, 5, 6) if sibling == "shared-popup" else (1, 2, 3, 5, 6)
-        assert await first.stop(close_agent_tabs=True) == frozenset(closed)
-        assert calls == [("tabs.detach", {"tabId": tab_id, "closeAgentTab": True}) for tab_id in sorted((*closed, 4))]
     finally:
         await asyncio.gather(first.stop(), second.stop())
 

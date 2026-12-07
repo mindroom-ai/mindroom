@@ -328,6 +328,7 @@ A timeout in the desktop app does not confirm that detachment has completed.
 MindRoom validates the URLs explicitly passed to `open` and `navigate` regardless of tab ownership. The default policy blocks private-network and loopback destinations. Allowing private networks on the bridge does not enable loopback; `browser.allow_loopback` governs that separately.
 In **Browser extension** and **Local CDP** modes, MindRoom also applies that policy to intercepted HTTP requests and WebSocket connections in agent-owned tabs.
 That includes HTTP redirect hops, except hops inside cross-site iframes in **Local CDP** mode, and service-worker and shared-worker registration is blocked in those tabs.
+In **Local CDP** mode, popups and new tabs opened from an agent-owned tab are refused and closed, including sign-in popups and links you open in a new tab from that tab.
 If `open` or `navigate` still ends on a blocked destination, MindRoom returns an error instead of its title or content.
 It attempts to blank the tab and hides it from later reads if that fails.
 MindRoom refuses newly observed agent-owned popups, even on allowed destinations, without exposing their documents or reopening their URLs.

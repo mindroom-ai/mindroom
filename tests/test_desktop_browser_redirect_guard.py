@@ -44,6 +44,7 @@ _PRIVATE_TITLE = "Private page"
 _INTERACTION_PAGES = {
     "/confirm": "<title>Confirmation page</title><script>window.confirmed = confirm('Confirmation text');</script>",
     "/confirm-start": '<a id="advance" href="/confirm">Advance</a>',
+    "/beforeunload": "<button>Activate</button><script>onbeforeunload = () => 'Leave?';</script>",
     "/batch": '<a id="advance" href="/batch-next">Advance</a>',
     "/batch-next": '<label>Next view <input id="next"></label>',
 }
@@ -650,6 +651,40 @@ async def test_extension_can_answer_navigation_confirmation(tmp_path: Path, acti
 
 
 @pytest.mark.asyncio
+async def test_extension_checks_redirect_after_accepting_beforeunload(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """The explicit goto remains responsible for its redirect after the dialog is answered."""
+    server = await asyncio.start_server(_make_redirect_handler([]), "127.0.0.1", 0)
+    public = f"http://{_PUBLIC_HOST}:{server.sockets[0].getsockname()[1]}"
+    _patch_fake_dns(monkeypatch, {_PUBLIC_HOST: "93.184.216.34"})
+    async with (
+        server,
+        extension_e2e_harness(
+            tmp_path,
+            initial_url=f"{public}/beforeunload",
+            allow_private_networks=False,
+            extra_chromium_args=_chromium_args(),
+        ) as (_hub, _sim, provider),
+    ):
+        [entry] = (await provider.execute("tabs", {})).payload["tabs"]
+        params = {"targetId": entry["targetId"]}
+        await provider.execute("snapshot", params)
+        tab = provider.registry.tabs[entry["targetId"]]
+        await tab.page.locator("button").click()
+        interrupted = await _with_browser_grant(provider, "navigate", {**params, "targetUrl": f"{public}/r302"})
+        assert interrupted.payload["dialog"]["type"] == "beforeunload"
+        try:
+            answered = await _with_browser_grant(provider, "dialog", {**params, "accept": True})
+        except PlaywrightBrowserError:
+            assert not provider.tab_is_admitted(tab)
+        else:
+            assert answered.payload["url"] == "about:blank"
+        assert tab.active_dialog is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("refused", [False, True], ids=["ordinary-navigation", "target-refused"])
 async def test_extension_batch_navigation_then_input(tmp_path: Path, *, refused: bool) -> None:
     """Ordinary navigation allows the next input; a transport refusal exposes no failure snapshot or further input."""
@@ -835,9 +870,23 @@ async def test_cdp_failed_redirect_blanking_survives_stop_start(
         server,
         _launch_cdp_chromium(tmp_path, f"{public}/user", name="quarantine", extra_args=_chromium_args()) as url,
     ):
-        provider = _LocalPlaywrightDesktopBrowser(mode="cdp", output_dir=tmp_path, cdp_url=url)
+        cdp_instances = {}
+        provider = _LocalPlaywrightDesktopBrowser(
+            mode="cdp",
+            output_dir=tmp_path,
+            cdp_url=url,
+            cdp_instances=cdp_instances,
+        )
+        sibling = _LocalPlaywrightDesktopBrowser(
+            mode="cdp",
+            output_dir=tmp_path / "sibling",
+            cdp_url=url,
+            cdp_instances=cdp_instances,
+        )
         try:
             await provider.execute("start", {})
+            await sibling.execute("start", {})
+            sibling_id, _ = await _wait_for_user_tab(sibling)
             user_id, page = await _wait_for_user_tab(provider)
             goto = page.goto
 
@@ -850,6 +899,8 @@ async def test_cdp_failed_redirect_blanking_survives_stop_start(
             monkeypatch.setattr(page, "goto", fail_to_blank)
             with pytest.raises(PlaywrightBrowserError, match="redirected to a destination blocked"):
                 await provider.execute("navigate", {"targetId": user_id, "targetUrl": f"{public}/r302"})
+            with pytest.raises(PlaywrightBrowserError, match="admission policy"):
+                await sibling.execute("snapshot", {"targetId": sibling_id})
             await provider.execute("stop", {})
             assert (await provider.execute("start", {})).payload["tabs"] == []
             [tab] = provider.registry.tabs.values()
@@ -861,6 +912,7 @@ async def test_cdp_failed_redirect_blanking_survives_stop_start(
             assert not (await provider.execute("tabs", {})).authoritative_empty_tabs
         finally:
             await provider.close()
+            await sibling.close()
 
 
 @pytest.mark.asyncio

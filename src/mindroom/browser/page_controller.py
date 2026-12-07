@@ -385,6 +385,7 @@ async def list_tabs(
     for target_id, tab in stale.items():
         if state.tabs.get(target_id) is tab:
             remove_tab(state, target_id, fallback_active=fallback_active_on_close)
+    # Title reads yield to detach or quarantine events. Recheck before publishing their results.
     return [entry for tab, entry in payload_tabs if include is None or include(tab)]
 
 

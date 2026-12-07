@@ -312,18 +312,59 @@ def write_pdf_artifact(output_dir: Path, pdf_bytes: bytes) -> Path:
     return output_dir / "pdfs" / filename
 
 
-class CDPTabProvenance:
-    """Track Chromium target identities, which outlive Playwright Pages and opener handles."""
+class CDPTargetClassifications:
+    """Ownership and refusal state shared by providers connected to one Chrome instance."""
 
     def __init__(self) -> None:
-        self._session: CDPSession | None = None
-        self._pages: WeakKeyDictionary[Page, str] = WeakKeyDictionary()
+        self.open_lock = asyncio.Lock()
         self.owned: set[str] = set()
         self.popups: set[str] = set()
         self.redirects: dict[str, object | None] = {}  # None is terminal refusal (a cached-document restore).
+        self.clear_consoles: set[Callable[[str], None]] = set()
 
-    async def watch(self, browser: Browser) -> None:
+    def quarantine(self, target_id: str | None) -> Callable[[], None] | None:
+        """Refuse a redirect and return a cleanup callback for this exact refusal."""
+        if target_id is None or target_id in self.popups or self.redirects.get(target_id, False) is None:
+            return None
+        token = self.redirects[target_id] = object()
+
+        def complete() -> None:
+            if self.redirects.get(target_id) is token:
+                for clear_console in self.clear_consoles:
+                    clear_console(target_id)
+                del self.redirects[target_id]
+
+        return complete
+
+    def forget(self, target_id: str) -> None:
+        """Forget classifications when Chrome confirms the target was destroyed."""
+        self.owned.discard(target_id)
+        self.popups.discard(target_id)
+        self.redirects.pop(target_id, None)
+
+
+class CDPTabProvenance:
+    """Bind connection-local Playwright Pages to Chromium's stable target identities."""
+
+    def __init__(
+        self,
+        instances: dict[str, CDPTargetClassifications] | None,
+        *,
+        clear_console: Callable[[str], None],
+    ) -> None:
+        self._session: CDPSession | None = None
+        self._identities: WeakKeyDictionary[Page, asyncio.Task[str]] = WeakKeyDictionary()
+        self._instances = instances if instances is not None else {}
+        self.targets = CDPTargetClassifications()
+        self._clear_console = clear_console
+
+    async def watch(self, browser: Browser, ws_url: str) -> None:
         """Subscribe before creating any owned tabs, even if Playwright hasn't published a Page yet."""
+        # The debugger path contains Chrome's browser UUID, regardless of loopback hostname or port.
+        path = urlsplit(ws_url).path
+        instance = path if path.startswith("/devtools/browser/") and path != "/devtools/browser/" else ws_url
+        targets = self.targets = self._instances.setdefault(instance, CDPTargetClassifications())
+        targets.clear_consoles.add(self._clear_console)
         session = self._session = await browser.new_browser_cdp_session()
 
         def observe(event: dict[str, Any]) -> None:
@@ -332,10 +373,7 @@ class CDPTabProvenance:
 
         def destroyed(event: dict[str, Any]) -> None:
             if self._session is session:
-                target_id = event["targetId"]
-                self.owned.discard(target_id)
-                self.popups.discard(target_id)
-                self.redirects.pop(target_id, None)
+                targets.forget(event["targetId"])
 
         session.on("Target.targetCreated", observe)
         session.on("Target.targetInfoChanged", observe)
@@ -345,14 +383,23 @@ class CDPTabProvenance:
     def disconnect(self) -> None:
         """Drop the connection, not classifications of targets which may still be alive."""
         self._session = None  # The Playwright connection owns and releases the session.
+        self.targets.clear_consoles.discard(self._clear_console)
+        for proof in self._identities.values():
+            proof.cancel()
+        self._identities.clear()
 
     def _observe(self, info: dict[str, Any]) -> None:
         opener = info.get("openerId")
-        if opener in self.owned or opener in self.popups:
-            self.popups.add(info["targetId"])
+        if opener in self.targets.owned or opener in self.targets.popups:
+            self.targets.popups.add(info["targetId"])
 
     async def identify(self, page: Page) -> str:
-        """Prove the target for this exact Page, never by URL or position in the tab strip."""
+        """Share one exact Page proof between the opener and inventory admission."""
+        if (proof := self._identities.get(page)) is None:
+            proof = self._identities[page] = asyncio.create_task(self._identify(page))
+        return await proof
+
+    async def _identify(self, page: Page) -> str:
         session = await page.context.new_cdp_session(page)
         try:
             info = (await session.send("Target.getTargetInfo"))["targetInfo"]
@@ -363,12 +410,14 @@ class CDPTabProvenance:
         finally:
             await detach_cdp_session(session, fast=True)
         self._observe(info)
-        self._pages[page] = target_id
         return target_id
 
     def target_for(self, page: Page) -> str | None:
         """Return the cached, page-scoped proof if available."""
-        return self._pages.get(page)
+        proof = self._identities.get(page)
+        if proof is not None and proof.done() and not proof.cancelled() and proof.exception() is None:
+            return proof.result()
+        return None
 
 
 async def install_browser_page_guards(
@@ -495,6 +544,7 @@ async def validate_local_browser_url(
 
 __all__ = [
     "CDPTabProvenance",
+    "CDPTargetClassifications",
     "LocalBrowserMode",
     "bound_json_value",
     "bound_list_entries",

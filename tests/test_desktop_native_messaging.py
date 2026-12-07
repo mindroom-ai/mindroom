@@ -143,7 +143,7 @@ def test_extension_manifest_key_permissions_and_icons() -> None:
 
     assert manifest["manifest_version"] == 3
     assert manifest["name"] == "MindRoom Browser Control"
-    assert manifest["version"] == bundled_browser_extension_version() == "1.3.4"
+    assert manifest["version"] == bundled_browser_extension_version() == "1.3.5"
     assert manifest["minimum_chrome_version"] == "125"
     assert manifest["homepage_url"] == "https://mindroom.chat"
     assert manifest["permissions"] == ["debugger", "tabs", "tabGroups", "nativeMessaging", "alarms", "storage"]

@@ -121,7 +121,6 @@ class ExtensionBrowserController:
             on_tab_detached=lambda tab, _: self._drop_tab(relay, tab, retire=False),
             on_tab_removed=lambda tab: self._drop_tab(relay, tab),
             on_clear_console=lambda tab: self._clear_tab_console(relay, tab),
-            blocked_tab_ids=self._blocked_tab_ids,
             on_bfcache_restore=lambda tab: self._refuse_rebound_restore(relay, tab),
             on_peer_disconnect=lambda: on_relay_invalidated(relay),
             allow_private_networks=self._allow_private_networks,
@@ -405,8 +404,6 @@ class ExtensionBrowserController:
         """Close an attached or unattached tab via Chrome, refreshing the catalog after reconnect."""
         if target_id in self._registry.retired_target_ids or self.is_target_blocked(target_id):
             return False
-        if target_id not in self._registry.tabs and self._target_ownership.get(target_id) is None:
-            await self.list_tabs()
         relay = self.relay
         chrome_tab_id = self._target_id_to_chrome_tab.get(target_id)
         if relay is None or chrome_tab_id is None:
@@ -440,6 +437,16 @@ class ExtensionBrowserController:
             # Retire the confirmed close, even if an external disconnect cleared the old mapping first.
             self._registry.remove(target_id)
         return True
+
+    async def close_requires_admission(self, target_id: str) -> bool:
+        """Require native proof for owned tabs; unbound user tabs can close without a debugger."""
+        if target_id in self._registry.tabs:
+            return True
+        if target_id in self._registry.retired_target_ids or self.is_target_blocked(target_id):
+            return False
+        if self._target_ownership.get(target_id) is None:
+            await self.list_tabs()
+        return self._target_ownership.get(target_id) is True and not self.is_target_blocked(target_id)
 
     def _remember_unattached_tab(self, chrome_tab_id: int) -> str:
         target_id = self._chrome_tab_to_target_id.get(chrome_tab_id)

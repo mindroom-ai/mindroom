@@ -543,6 +543,13 @@ class BrowserExtensionHub:
                 peer.attached_tab_ids = _parse_tab_id_set(first.get("attachedTabIds"))
             self._notify_status()
         elif (
+            method == "chrome.tabs.onCreated"
+            and isinstance(first, dict)
+            and first.get("agentPopup") is True
+            and type(tab_id := first.get("tabId")) is int
+        ):
+            self.tab_quarantine(peer)[tab_id] = None
+        elif (
             method == "chrome.tabs.onRemoved"
             and type(first) is int
             and (blocked := self._blocked_tabs.get(peer.instance_id or peer.peer_id)) is not None

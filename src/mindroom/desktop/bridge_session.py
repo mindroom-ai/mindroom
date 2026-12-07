@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.desktop.browser_contract import NativeBrowserProvider
     from mindroom.desktop.browser_extension_hub import BrowserExtensionHub
+    from mindroom.desktop.local_browser_runtime import CDPTargetClassifications
     from mindroom.desktop.native_config import NativeDesktopConfig
     from mindroom.desktop.session import DesktopMatrixSession, DesktopOwnedSession
     from mindroom.desktop.shell import DesktopApprovalInterlock
@@ -141,6 +142,7 @@ async def start_desktop_bridge_session(
     control_lease_seconds: int | None = None,
     shell_auto_approve_seconds: int | None = None,
     extension_hub: BrowserExtensionHub | None = None,
+    cdp_instances: dict[str, CDPTargetClassifications] | None = None,
     approval_interlock: DesktopApprovalInterlock | None = None,
     deps: DesktopBridgeSessionDeps | None = None,
 ) -> DesktopBridgeSession:
@@ -168,6 +170,7 @@ async def start_desktop_bridge_session(
             resources=resources,
             control_lease_expires_at_ms=lease_expires_at_ms,
             extension_hub=extension_hub,
+            cdp_instances=cdp_instances,
             approval_interlock=approval_interlock,
         )
         if shell_auto_approve_seconds is not None:
@@ -219,6 +222,7 @@ async def _build_bridge(
     resources: AsyncExitStack,
     control_lease_expires_at_ms: int | None,
     extension_hub: BrowserExtensionHub | None = None,
+    cdp_instances: dict[str, CDPTargetClassifications] | None = None,
     approval_interlock: DesktopApprovalInterlock | None = None,
 ) -> tuple[DesktopBridge, NativeBrowserProvider | None]:
     """Build the saved capabilities and their bridge, registering each provider's release on `resources`.
@@ -266,6 +270,7 @@ async def _build_bridge(
             extension_hub=resolved_hub,
             scoped_extension_cleanup=extension_hub is not None,
             filesystem=filesystem,
+            cdp_instances=cdp_instances,
         )
         resources.push_async_callback(browser.close)
     allowed_app_ids = frozenset(app_id for app_id in config.allowed_app_ids if not is_protected_system_app(app_id))
