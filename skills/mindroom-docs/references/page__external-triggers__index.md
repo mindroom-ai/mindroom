@@ -610,6 +610,7 @@ Use `triggers_write(action="watch_pr", repo="owner/repo", number=..., events=...
 - **CI scope (`"ci"`):** Tracks GitHub Check Runs (fail-fast on failed runs and one all-green notification when all runs pass and no active Check Suite is pending); legacy GitHub Commit Statuses are not tracked.
   Creating a watch returns the seeded baseline in `ci`, plus an actionable `note` when checks already failed, passed, or completed without all passing, when the check list was truncated, or when `head_sha` was unavailable.
   During a rerun, an active Check Suite can keep `ci.status` at `"pending"` even when `pending_checks` is `0`, because that count measures Check Runs, not suites.
+  An untouched third-party Check Suite that sits `queued` with zero runs and no prior runs for that SHA does not block `ci_passing`.
   Webhook-backed watches temporarily poll for completion when an active suite holds up an otherwise all-green result.
   CI notifications fire only for subsequent transitions, not for the seeded baseline.
 - **Auth modes (`auth_mode`):** Uses the watch owner's connected GitHub credentials (`"app"` or `"token"`), falling back to `"anonymous"` only when no owner credentials exist. Unreadable owner credential stores fail closed and never downgrade to anonymous requests.

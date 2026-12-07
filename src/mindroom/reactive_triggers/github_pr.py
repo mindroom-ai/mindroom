@@ -26,7 +26,7 @@ from mindroom.reactive_triggers import models as rm
 from mindroom.redaction import redact_sensitive_text
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Iterator
+    from collections.abc import Iterator
     from contextlib import AbstractAsyncContextManager
 
     from mindroom.config.main import Config
@@ -308,14 +308,21 @@ def _seeded_ci_note(ci: _JsonDict) -> str | None:
     return None
 
 
-def _next_poll_at(source_spec: rm.GitHubPRSourceSpec, state: _JsonDict, now: float, poll_delay: float) -> float | None:
+def _next_poll_at(
+    source_spec: rm.GitHubPRSourceSpec,
+    state: _JsonDict,
+    now: float,
+    poll_delay: float,
+    *,
+    slowdown: float = 1.0,
+) -> float | None:
     if source_spec.webhook_source_id is None:
         return now + poll_delay
     # The completing run's webhook can arrive before the suite is reported completed.
     attempts = state.get("ci_suite_gate_attempts", 0)
     if not attempts:
         return None
-    return now + min(_MAX_BACKOFF_SECONDS, _SUITE_GATE_RETRY_SECONDS * (2 ** (attempts - 1)))
+    return now + min(_MAX_BACKOFF_SECONDS, _SUITE_GATE_RETRY_SECONDS * slowdown * (2 ** (attempts - 1)))
 
 
 class GitHubPRPoller:
@@ -482,7 +489,7 @@ class GitHubPRPoller:
             head_sha=head_sha,
             pr_state=pr_state,
             seeded=True,
-            next_poll_at=_next_poll_at(source_spec, next_state, now, delay),
+            next_poll_at=_next_poll_at(source_spec, next_state, now, delay, slowdown=slowdown),
             state=next_state,
             updated_at=now,
         )
@@ -750,10 +757,9 @@ async def _poll_check_runs(
             state["checks_etag"] = response.etag
             return None
         _collect_check_runs(response.data, runs, seen_suite_ids)
-        if step == 0 and response.next_page is None:
-            single_page_etag = response.etag
         if response.next_page is None or step + 1 >= _MAX_PAGES:
             truncated = response.next_page is not None
+            single_page_etag = response.etag if step == 0 and not truncated else None
             break
         page = response.next_page
 
@@ -765,7 +771,8 @@ async def _poll_check_runs(
             truncated |= suites_truncated
             # Suite status can change without invalidating the check-runs ETag.
             single_page_etag = None
-            state["ci_suite_gate_attempts"] = min(suite_gate_attempts + 1, _MAX_SUITE_GATE_ATTEMPTS)
+            if pending_suite:
+                state["ci_suite_gate_attempts"] = min(suite_gate_attempts + 1, _MAX_SUITE_GATE_ATTEMPTS)
     notified_failed = (
         set(failed) if seed_only else {key for key in state.get("notified_failed_checks", []) if isinstance(key, str)}
     )
@@ -800,33 +807,34 @@ def _collect_check_runs(
                 seen_suite_ids[suite_id] = None
 
 
-async def _poll_check_suites(commit_path: str, fetch: _FetchFn, seen_suite_ids: Collection[str]) -> tuple[bool, bool]:
+async def _poll_check_suites(commit_path: str, fetch: _FetchFn, seen_suite_ids: dict[str, None]) -> tuple[bool, bool]:
     page = 1
     pending = False
     for _ in range(_MAX_PAGES):
         response = await fetch(f"{commit_path}/check-suites?per_page=100&page={page}", None)
         raw_suites = _as_mapping(response.data).get("check_suites")
-        pending = pending or (
-            isinstance(raw_suites, list)
-            and any(_is_pending_check_suite(_as_mapping(suite), seen_suite_ids) for suite in raw_suites)
-        )
+        for suite in raw_suites if isinstance(raw_suites, list) else ():
+            suite_map = _as_mapping(suite)
+            status = (_clean_str(suite_map.get("status")) or "").lower()
+            latest_count = suite_map.get("latest_check_runs_count")
+            has_runs = isinstance(latest_count, int) and not isinstance(latest_count, bool) and latest_count > 0
+            suite_id = _check_suite_id(suite_map.get("id"))
+            active = status not in {"", "queued", "completed"}
+            if suite_id is not None and (has_runs or active):
+                seen_suite_ids.pop(suite_id, None)
+                seen_suite_ids[suite_id] = None
+            # Untouched third-party app suites can sit queued indefinitely with no runs.
+            if active or (status == "queued" and (has_runs or suite_id in seen_suite_ids)):
+                pending = True
+            elif status == "completed" and has_runs:
+                # A rerun can finish after we fetched the passing check runs.
+                conclusion = (_clean_str(suite_map.get("conclusion")) or "").lower()
+                if conclusion and conclusion not in _CI_PASS_CONCLUSIONS:
+                    pending = True
         if response.next_page is None:
             return pending, False
         page = response.next_page
     return pending, True
-
-
-def _is_pending_check_suite(suite: Mapping[str, Any], seen_suite_ids: Collection[str]) -> bool:
-    status = (_clean_str(suite.get("status")) or "").lower()
-    if not status or status == "completed":
-        return False
-    latest_count = suite.get("latest_check_runs_count")
-    # Untouched third-party app suites can sit queued indefinitely with no runs.
-    return (
-        status != "queued"
-        or (isinstance(latest_count, int) and not isinstance(latest_count, bool) and latest_count > 0)
-        or _check_suite_id(suite.get("id")) in seen_suite_ids
-    )
 
 
 def _check_suite_id(value: object) -> str | None:
