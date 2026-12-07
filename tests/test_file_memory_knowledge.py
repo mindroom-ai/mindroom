@@ -391,6 +391,7 @@ class _RecordingRefreshScheduler(KnowledgeRefreshScheduler):
     def __init__(self) -> None:
         super().__init__()
         self.scheduled: list[str] = []
+        self.policy_agents: list[str | None] = []
 
     def schedule_refresh_after_cooldown(
         self,
@@ -401,10 +402,12 @@ class _RecordingRefreshScheduler(KnowledgeRefreshScheduler):
         execution_identity: ToolExecutionIdentity | None,
         cooldown_key: Hashable,
         cooldown_seconds: float,
+        policy_agent: str | None = None,
     ) -> bool:
         """Record a scheduled refresh without starting a background task."""
         del config, runtime_paths, execution_identity, cooldown_key, cooldown_seconds
         self.scheduled.append(base_id)
+        self.policy_agents.append(policy_agent)
         return True
 
 
@@ -462,6 +465,7 @@ async def test_reply_preparation_gates_owned_overlay_refresh_without_gating_shar
     assert resolution.unavailable[overlay.base_id].availability is KnowledgeAvailability.INITIALIZING
     expected_scheduled = ["docs"] if embedder_tags == ["remote"] else ["docs", overlay.base_id]
     assert scheduler.scheduled == expected_scheduled
+    assert scheduler.policy_agents == ([None] if embedder_tags == ["remote"] else [None, "alpha"])
 
 
 @pytest.mark.asyncio
@@ -486,12 +490,12 @@ async def test_file_memory_write_reuses_trust_zone_refresh_gate(
         ),
         runtime_paths,
     )
-    refreshed: list[str] = []
+    refreshed: list[tuple[object, object]] = []
     monkeypatch.setattr(
         "mindroom.memory.file_backend.schedule_semantic_file_memory_refresh",
-        lambda **kwargs: refreshed.append(str(kwargs["scope_user_id"])) or True,
+        lambda **kwargs: refreshed.append((kwargs["scope_user_id"], kwargs["agent_name"])) or True,
     )
 
     await FileMemoryBackend(runtime_paths=runtime_paths).add("Private note", "alpha", config)
 
-    assert refreshed == ([] if embedder_tags == ["remote"] else [agent_scope_user_id("alpha")])
+    assert refreshed == ([] if embedder_tags == ["remote"] else [(agent_scope_user_id("alpha"), "alpha")])

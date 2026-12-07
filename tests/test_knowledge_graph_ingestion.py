@@ -432,8 +432,8 @@ async def test_a_turn_approved_after_the_turns_after_it_were_ingested_is_ingeste
     assert _answers(store) == ["Mind: answer r2", "Mind: answer r1"]
 
 
-def _state_path(config: Config, paths: RuntimePaths) -> Path:
-    graph_name = graph_scope("mind", config, paths, None).graph_name
+def _state_path(config: Config, paths: RuntimePaths, *, agent: str = "mind") -> Path:
+    graph_name = graph_scope(agent, config, paths, None).graph_name
     return paths.storage_root / "knowledge_graph" / "ingestion" / f"{graph_name}.json"
 
 
@@ -446,9 +446,11 @@ def _save_released_state(
     paths: RuntimePaths,
     session_id: str,
     markers: dict[str, list[object]],
+    *,
+    agent: str = "mind",
 ) -> None:
     """Save the graph's progress as the released ingestion wrote it, with a conversation it already read."""
-    path = _state_path(config, paths)
+    path = _state_path(config, paths, agent=agent)
     released = {
         "updated_at": 0,
         "markers": markers,
@@ -461,6 +463,36 @@ def _save_released_state(
     }
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({"started_at": T0, "sessions": {session_id: released}}), encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_unresolved_shared_graph_cursor_does_not_skip_the_peers_first_turn(tmp_path: Path) -> None:
+    """Starting up with an ambiguous cursor leaves it usable by the next agent replying in the same session."""
+    config, paths, store = _config(backfill_days=30), _paths(tmp_path), _FakeStore()
+    config.agents = {
+        "agent_a": AgentConfig(display_name="Agent A", knowledge_graph=False),
+        "agent_b": AgentConfig(display_name="Agent B", knowledge_graph=True),
+    }
+    root = paths.storage_root / "agents" / "agent_a"
+    root.mkdir(parents=True)
+    root.with_name("agent_b").symlink_to(root, target_is_directory=True)
+    session = "!room:x:$shared"
+    owner = graph_scope("agent_a", config, paths, None)
+    assert owner.graph_name == graph_scope("agent_b", config, paths, None).graph_name
+    worker = _worker(config, paths, store)
+    _seed(config, paths, session, [f"old-{i}" for i in range(12)], agent="agent_a")
+    _save_released_state(config, paths, session, {"conversation": [T0 + 11, "old-11", RUN_DONE]}, agent="agent_a")
+    progress = _state_path(config, paths, agent="agent_a")
+    before = progress.read_bytes()
+    assert await ingestion.migrate_legacy_knowledge_graph_ingestion_state(paths, config) == 0
+    assert progress.read_bytes() == before
+
+    _seed(config, paths, session, ["new_b"], at=T0 + 50, agent="agent_b")
+    assert await _pass(worker, config, now=T0 + 100)
+
+    assert {episode.name.rsplit(" ", 1)[-1] for _, episode, _ in store.episodes} == {"new_b"}
+    actual = json.loads(progress.read_bytes())["sessions"][session]
+    assert actual["markers"]["conversation"] == [1, RUN_DONE]
 
 
 @pytest.mark.asyncio

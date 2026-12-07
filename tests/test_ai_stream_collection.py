@@ -428,12 +428,13 @@ async def test_a_collected_team_pause_keeps_the_document_state_its_resume_restor
         yield StructuredStreamChunk(content="Team document.", tool_trace=[], presentation_state=state)
         raise pause
 
-    with pytest.raises(ResponsePausedForApproval):
+    with pytest.raises(ResponsePausedForApproval) as raised:
         await collect_streamed_response_content(
             stream(),
             presentation=CollectedStreamPresentation(show_tool_calls=True),
         )
 
+    assert raised.value is pause
     assert pause.presentation is not None
     assert (pause.presentation.response_text, pause.presentation.state) == ("Team document.", state)
 

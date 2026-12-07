@@ -32,6 +32,7 @@ from mindroom.headless import (
     run_workflow,
     validate_config,
 )
+from mindroom.llm.request_context import current_llm_request_log_context
 from mindroom.providers import model_http_client
 from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.script_runs.broker import ScriptToolBroker
@@ -41,7 +42,7 @@ from mindroom.script_runs.store import ScriptRunStore
 from mindroom.script_runs.worker_client import ScriptWorkerClient
 from mindroom.session_storage.types import ConversationSession
 from mindroom.shell.supervisor import background_script_supervision_supported
-from mindroom.tool_system.agent_tool_calls import HeadlessToolAuthority, PreparedAgentToolCatalog
+from mindroom.tool_system.agent_tool_calls import PreparedAgentToolCatalog
 from mindroom.tool_system.context_scope import get_detached_requester_context
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import DetachedToolRuntime, tool_execution_scope
@@ -53,6 +54,7 @@ from mindroom.workflow_runs.models import TERMINAL_RUN_STATES, WorkflowRunState,
 from mindroom.workflow_runs.peers import NodeRef, peek_unread
 from mindroom.workflow_runs.start import reserve_workflow
 from mindroom.workflow_runs.store import WorkflowRunStore, WorkflowRunStoreError
+from tests.budget_helpers import budget_monitor_with_spend
 from tests.conftest import install_model_providers
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.providers.golden_support import Wire
@@ -76,6 +78,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.plugins import ConfigPlugins
     from mindroom.tool_system.runtime_context import DetachedRequesterContext
+    from mindroom.workflow_runs.engine import ResumeAccess
     from mindroom.workflow_runs.models import WorkflowRun
 
 pytestmark = pytest.mark.skipif(not background_script_supervision_supported(), reason="Requires process supervision.")
@@ -143,7 +146,7 @@ async def test_headless_attempt_recovery_rebinds_restrictions_for_cli_catalog(tm
                 user_id=requester,
                 session=ConversationSession(session_id=session_id, kind="agent", owner_id="coder"),
             ),
-            authority=HeadlessToolAuthority(rebound.authority, identity),
+            authority=rebound,
             store=None,
             middleware=(),
             max_tool_calls_per_turn=None,
@@ -197,6 +200,90 @@ def _provider(
     wire = Wire(lambda request: _wire_reply("chat", respond(request), len(wire.requests)))
     monkeypatch.setattr(model_http_client, "_loop_client", lambda: wire.client)
     return wire
+
+
+@pytest.mark.asyncio
+async def test_detached_workflow_agent_uses_owner_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A detached workflow agent chooses the fallback model when its owner's budget is spent."""
+    config = _config("workflow")
+    models = _header_config("chat")["models"]
+    models["fallback"] = {**models["default"], "id": "budget-fallback"}
+    models["default"]["pricing"] = {"input": 1, "output": 1}
+    config["models"] = models
+    config["budgets"] = {"monthly_limit_usd": 1, "fallback_model": "fallback"}
+
+    requester_context = headless._requester_context
+
+    @asynccontextmanager
+    async def with_budget_monitor(
+        validated: Config,
+        paths: RuntimePaths,
+        identity: ToolExecutionIdentity,
+        *,
+        plugins: ConfigPlugins,
+    ) -> AsyncIterator[DetachedRequesterContext]:
+        async with requester_context(validated, paths, identity, plugins=plugins) as context:
+            monitor = budget_monitor_with_spend(paths, {context.requester_id: 2.0})
+            yield replace(context, budget_monitor=monitor)
+
+    monkeypatch.setattr(headless, "_requester_context", with_budget_monitor)
+    wire = _provider(monkeypatch, lambda _: "child answer")
+    async with wire.client:
+        result = await run_workflow(
+            config,
+            agent="coder",
+            storage=tmp_path,
+            requester_id="@alice:localhost",
+            source='from mindroom.workflow import agent\ndef main(args): return agent("Answer")',
+            max_wall_seconds=10,
+        )
+
+    assert (result.state, result.result) == (WorkflowRunState.COMPLETED, "child answer"), result.error
+    [request] = wire.requests
+    assert json.loads(request.content)["model"] == "budget-fallback"
+
+
+@pytest.mark.asyncio
+async def test_detached_workflow_agent_inherits_owner_correlation_and_tool_filter(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The node's model request keeps its workflow owner's correlation and restricted tool surface."""
+    correlation_id = "workflow-correlation"
+    correlations: list[object] = []
+    authorize = _Owner.authorize
+
+    def filtered_owner(owner: _Owner, run: WorkflowRun) -> ResumeAccess:
+        context = authorize(owner, run)
+        assert isinstance(context, DetachedToolRuntime)
+        # Supply a live filter after admission: a filtered turn cannot start a workflow.
+        return replace(
+            context,
+            correlation_id=correlation_id,
+            tool_function_filter=lambda function: function.name != "calculate",
+        )
+
+    async def capture_correlation() -> None:
+        correlations.append(current_llm_request_log_context().get("correlation_id"))
+
+    monkeypatch.setattr(_Owner, "authorize", filtered_owner)
+    model = ScriptedModel([[Await(capture_correlation), *answer("child answer")]])
+    install_model_providers(monkeypatch, {"default": model})
+    result = await run_workflow(
+        _config("workflow", "file", "calculator"),
+        agent="coder",
+        storage=tmp_path,
+        source='from mindroom.workflow import agent\ndef main(args): return agent("Answer")',
+        max_wall_seconds=10,
+    )
+    assert (result.state, result.result) == (WorkflowRunState.COMPLETED, "child answer"), result.error
+    [request] = model.requests
+    names = {tool.name for tool in request.tools}
+    assert (correlations, "calculate" in names) == ([correlation_id], False)
+    assert "read_file" in names
 
 
 @pytest.mark.asyncio

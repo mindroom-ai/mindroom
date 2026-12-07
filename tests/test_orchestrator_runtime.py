@@ -6452,6 +6452,9 @@ async def test_startup_maintenance_waits_for_first_syncs_when_membership_refresh
         events.append("set_runtime_ready")
         ready.set()
 
+    async def enqueue_chroma(_cfg: Config) -> None:
+        events.append("schedule_chroma")
+
     async def tracked_cleanup(_cfg: Config) -> None:
         events.append("cleanup_orphaned_bots")
         cleanup_called.set()
@@ -6462,6 +6465,7 @@ async def test_startup_maintenance_waits_for_first_syncs_when_membership_refresh
     timeout_seconds = 0.15 if ended_by == "timeout" else 10.0
     with (
         _matrix_free_startup(orchestrator),
+        patch.object(orchestrator._knowledge_source_watcher, "schedule_chroma_migrations", side_effect=enqueue_chroma),
         patch.object(orchestrator.agent_reply_memberships, "needs_refresh", return_value=False),
         patch("mindroom.orchestrator.matrix_sync_startup_timeout_seconds", return_value=timeout_seconds),
         patch("mindroom.orchestrator.set_runtime_ready", side_effect=mark_ready),
@@ -6475,7 +6479,7 @@ async def test_startup_maintenance_waits_for_first_syncs_when_membership_refresh
             # while startup maintenance is still gated on the bot's initial sync.
             await asyncio.sleep(0.05)
             assert not cleanup_called.is_set()
-            assert events == ["set_runtime_ready"]
+            assert events == ["schedule_chroma", "set_runtime_ready"]
 
             if ended_by == "first_sync":
                 slow.first_sync_complete = True
@@ -6493,7 +6497,7 @@ async def test_startup_maintenance_waits_for_first_syncs_when_membership_refresh
                 with suppress(asyncio.CancelledError):
                     await runtime_task
 
-    assert events == ["set_runtime_ready", "cleanup_orphaned_bots", "setup_rooms"]
+    assert events == ["schedule_chroma", "set_runtime_ready", "cleanup_orphaned_bots", "setup_rooms"]
 
 
 @pytest.mark.asyncio

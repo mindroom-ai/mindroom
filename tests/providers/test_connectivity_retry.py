@@ -579,17 +579,15 @@ async def test_opt_in_and_opt_out_builders(tmp_path: Path, monkeypatch: pytest.M
         knowledge=None,
         model=model,
         plugins=plugins,
-        outside_matrix=False,
     )
     headless_build = create_agent(
         "helper",
         config,
         runtime_paths,
-        None,
+        ToolExecutionIdentity("headless", "helper", "@user:example.org", None, None, None, "headless-1"),
         knowledge=None,
         model=model,
         plugins=plugins,
-        outside_matrix=True,
     )
     mcp_build = create_agent(
         "helper",
@@ -599,7 +597,6 @@ async def test_opt_in_and_opt_out_builders(tmp_path: Path, monkeypatch: pytest.M
         knowledge=None,
         model=model,
         plugins=plugins,
-        outside_matrix=False,
     )
     assert matrix_build.request_template.overrides.wait_for_connectivity is True
     assert headless_build.request_template.overrides.wait_for_connectivity is False

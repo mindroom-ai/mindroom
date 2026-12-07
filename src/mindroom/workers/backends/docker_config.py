@@ -61,6 +61,7 @@ __all__ = [
     "docker_backend_cleanup_signature",
     "docker_backend_config_signature",
     "docker_primary_runtime_paths",
+    "docker_worker_name_prefix",
     "docker_workers_root",
     "normalize_docker_name_prefix",
 ]
@@ -194,6 +195,11 @@ def normalize_docker_name_prefix(raw_value: str) -> str:
     return normalized or _DEFAULT_NAME_PREFIX
 
 
+def docker_worker_name_prefix(runtime_paths: RuntimePaths) -> str:
+    """Read the naming setting without needing any other Docker configuration."""
+    return read_env(runtime_env_values(runtime_paths), _NAME_PREFIX_ENV, _DEFAULT_NAME_PREFIX) or _DEFAULT_NAME_PREFIX
+
+
 def docker_workers_root(base_storage_path: Path) -> Path:
     """Return the top-level workers directory used by the Docker backend."""
     return worker_root_path(base_storage_path, "__mindroom_root__").parent
@@ -291,7 +297,7 @@ class DockerWorkerBackendConfig:
             host_config_path=_read_host_config_path(runtime_paths, env),
             idle_timeout_seconds=read_float_env(env, _IDLE_TIMEOUT_ENV, DEFAULT_IDLE_TIMEOUT_SECONDS),
             ready_timeout_seconds=read_float_env(env, _READY_TIMEOUT_ENV, _DEFAULT_READY_TIMEOUT_SECONDS),
-            name_prefix=read_env(env, _NAME_PREFIX_ENV, _DEFAULT_NAME_PREFIX) or _DEFAULT_NAME_PREFIX,
+            name_prefix=docker_worker_name_prefix(runtime_paths),
             publish_host=publish_host,
             endpoint_host=endpoint_host,
             user=_read_docker_user(env),

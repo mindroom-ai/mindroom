@@ -1024,7 +1024,7 @@ async def test_message_edges_carry_counts_and_the_full_history_is_owner_checked(
     assert "SUPER-SECRET-STATE-VALUE" not in raw_room
     built = views._build(stack.run_id)
     assert built is not None
-    _run, _nodes, _usage, graph = built
+    _run, _nodes, _usage, graph, _show_status = built
     assert graph.edges == [{"from": "n1", "to": "n2", "kind": "message", "count": 2}]
     assert len(graph.messages) == 2
     for preview in graph.messages:

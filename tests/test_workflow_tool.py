@@ -25,7 +25,7 @@ from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.agents import _apply_tool_approval_capability
 from mindroom.config.agent import AgentConfig
 from mindroom.config.models import BackgroundToolJobsConfig, ModelConfig
-from mindroom.custom_tools.workflow import WorkflowTools
+from mindroom.custom_tools.workflow import WorkflowTools, _duration_seconds
 from mindroom.delegation import lifecycle
 from mindroom.delegation.state import SubagentPersona
 from mindroom.hooks.decorators import hook
@@ -1167,6 +1167,8 @@ async def test_resume_registers_a_new_job_when_the_old_one_ended(stack: Workflow
     """The resumed run is a new job with the same handle shape; the run keeps the job that first started it."""
     first = await _failed(stack, title="Count things")
     ended = stack.store.get_run(stack.run_id).epoch
+    read_node = partial(stack.call, "workflow_read", action="node", run_id=stack.run_id, node_id="n1")
+    original = json.loads(await read_node())
 
     handle = json.loads(await stack.call("workflow_write", action="resume", run_id=first["run_id"]))
     await stack.until(lambda: stack.store.get_run(stack.run_id).attempt == 2)
@@ -1175,6 +1177,10 @@ async def test_resume_registers_a_new_job_when_the_old_one_ended(stack: Workflow
     assert (handle["run_id"], handle["status"], handle["title"]) == (first["run_id"], "running", "Count things")
     assert handle["job_id"] != first["job_id"]
     assert (await stack.submit("@0", "tool", tool_args("counter", "append", line="a"))).cached
+    cached = json.loads(await read_node())
+    assert cached["cached"] is True
+    for field in ("started_at", "ended_at", "duration_seconds"):
+        assert cached[field] == original[field]
     await stack.finish_attempt(result="the second report")
     job = await _ended_job(stack, handle["job_id"])
     run = stack.store.get_run(first["run_id"])
@@ -1732,6 +1738,60 @@ async def test_get_workflow_reports_the_state_counts_failed_calls_and_nodes(stac
 
 
 @pytest.mark.asyncio
+async def test_node_timing_agrees_in_list_and_detail_views(stack: WorkflowStack) -> None:
+    """Stored timestamps describe settled, immediate and still-active nodes in every list that includes them."""
+    await _started(stack)
+    await stack.result("@0", "tool", tool_args("counter", "text", size=3))
+    await stack.submit("@1", "error", {"type": "ValueError", "message": "invalid"})
+    release = asyncio.Event()
+    stack.counting_tool.after_effect = release.wait
+    pending = await stack.submit("@2", "tool", tool_args("counter", "append", line="waiting"))
+    read = partial(stack.call, "workflow_read", run_id=stack.run_id)
+
+    try:
+        settled, immediate, active = json.loads(await read(action="get", nodes="all"))["nodes"]
+        [listed_active] = json.loads(await read(action="get", nodes="active"))["nodes"]
+        [listed_failed] = json.loads(await read(action="get", nodes="failed"))["nodes"]
+        assert (listed_active["id"], listed_failed["id"]) == (active["id"], immediate["id"])
+        for summary in (settled, immediate, active, listed_active, listed_failed):
+            node_id = summary["id"]
+            detail = json.loads(await read(action="node", node_id=node_id))
+            stored = stack.store.node_by_id(stack.run_id, node_id)
+            assert stored is not None
+            assert summary["started_at"] == detail["started_at"] == stored.started_at
+            assert summary["ended_at"] == detail["ended_at"] == stored.ended_at
+            assert summary["duration_seconds"] == detail["duration_seconds"]
+
+        assert isinstance(settled["duration_seconds"], float)
+        assert settled["duration_seconds"] >= 0.0
+        assert immediate["started_at"] == immediate["ended_at"]
+        assert immediate["duration_seconds"] == 0.0
+        assert active["started_at"] is not None
+        assert active["ended_at"] is None
+        assert active["duration_seconds"] is None
+    finally:
+        release.set()
+    await stack.settled(pending)
+
+
+@pytest.mark.parametrize(
+    ("started_at", "ended_at", "expected"),
+    [
+        ("2026-11-01T00:00:00Z", "2026-11-01T00:00:01.234567+00:00", 1.235),
+        ("2026-11-01T00:00:00Z", "2026-11-01T00:00:00Z", 0.0),
+        (None, "2026-11-01T00:00:00Z", None),
+        ("2026-11-01T00:00:00Z", None, None),
+        ("2026-11-01T00:00:01Z", "2026-11-01T00:00:00Z", 0.0),
+        ("invalid", "2026-11-01T00:00:00Z", None),
+        ("2026-11-01T00:00:00Z", "2026-11-01T00:00:00", None),
+    ],
+)
+def test_duration_seconds(started_at: str | None, ended_at: str | None, expected: float | None) -> None:
+    """Elapsed time is rounded, nonnegative, and absent when the timestamps cannot yield a duration."""
+    assert _duration_seconds(started_at, ended_at) == expected
+
+
+@pytest.mark.asyncio
 async def test_get_returns_only_the_current_attempts_log_tail(stack: WorkflowStack) -> None:
     """Script log lines and engine warnings are readable, even on a resumed run with prior logs."""
     handle = await _started(stack)
@@ -1905,6 +1965,7 @@ async def test_workflow_help_teaches_the_sdk_and_lists_available_agents_models_a
             "tool",
             "phase",
             "log",
+            "status",
             "run",
             "send",
             "inbox",
@@ -1926,6 +1987,7 @@ async def test_workflow_help_teaches_the_sdk_and_lists_available_agents_models_a
         )
     )
     assert "[a-z0-9][a-z0-9_-]{0,63}" in guide
+    assert 'tool("filesystem.write_file", path=..., content=json.dumps(value, indent=2))' in guide
     assert "3-6 word" in guide
     assert "Models: haiku, opus (add an effort as in opus@high)." in guide
     assert "Agents you can run with agent_name=: helper, roommate." in guide

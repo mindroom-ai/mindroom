@@ -32,6 +32,7 @@ from mindroom.history.types import HistoryScope, with_force_compaction
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.logging_config import get_logger
+from mindroom.requester_identity import agent_execution_instances
 from mindroom.session_storage.codec import decode_json, run_kind
 from mindroom.session_storage.legacy_agent_session_owners import adopt_agent_session_owners
 from mindroom.session_storage.legacy_agno2_runs import stored_timestamp
@@ -80,8 +81,10 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator, Mapping
     from pathlib import Path
 
+    from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.llm.runs import AnyRunRecord, ToolExecution
+    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 logger = get_logger(__name__)
 
@@ -170,6 +173,48 @@ async def migrate_conversation_storage(runtime_paths: RuntimePaths) -> None:
     await run_blocking_until_complete(_migrate_databases, runtime_paths)
 
 
+async def migrate_configured_conversation_storage(
+    runtime_paths: RuntimePaths,
+    config: Config,
+    database_path: Callable[[str, Config, RuntimePaths, ToolExecutionIdentity | None], Path],
+) -> None:
+    """Prepare existing configured databases the directory-based sweep could not identify."""
+    await run_blocking_until_complete(_migrate_configured_databases, runtime_paths, config, database_path)
+
+
+# LEGACY_COMPAT: Released conversation DBs whose names or owners the directory sweep cannot infer.
+# Legacy format and last releases: Agno 3 until v2026.10.608 and older owned layouts through v2026.10.725.
+# Handling: After config loads, resolve each verified agent instance's or configured team's canonical DB path.
+# Convert existing regular DBs; do not create a DB or follow a linked DB or sessions dir.
+# Coverage: tests/test_startup_convergence.py::test_post_config_sweep_upgrades_a_released_sibling_database and
+# tests/test_startup_convergence.py::test_post_config_sweep_upgrades_an_empty_configured_team_database.
+def _migrate_configured_databases(
+    runtime_paths: RuntimePaths,
+    config: Config,
+    database_path: Callable[[str, Config, RuntimePaths, ToolExecutionIdentity | None], Path],
+) -> None:
+    for agent, identity in agent_execution_instances(config, runtime_paths, config.agents):
+        try:
+            path = database_path(agent, config, runtime_paths, identity)
+            if not path.parent.is_symlink() and path.is_file(follow_symlinks=False):
+                _convert_at_startup(path, TableNames(agent), HistoryScope(kind="agent", scope_id=agent))
+        except Exception as exc:
+            logger.warning("Configured conversation database conversion skipped", agent=agent, error=str(exc))
+    for team_name in config.teams:
+        try:
+            scope = HistoryScope(kind="team", scope_id=team_name)
+            names = TableNames.of_team(scope)
+            state_root = resolve_session_state_root(
+                runtime_paths.storage_root / "teams" / names.storage_name,
+                runtime_paths,
+            )
+            path = names.database_path(state_root)
+            if not path.parent.is_symlink() and path.is_file(follow_symlinks=False):
+                _convert_at_startup(path, names, scope)
+        except Exception as exc:
+            logger.warning("Configured conversation database conversion skipped", team=team_name, error=str(exc))
+
+
 def _migrate_databases(runtime_paths: RuntimePaths) -> None:
     root = resolve_session_state_root(runtime_paths.storage_root, runtime_paths)
     stores: list[tuple[Path, TableNames, HistoryScope | None]] = [
@@ -221,7 +266,7 @@ def _convert_at_startup(path: Path, names: TableNames, owner: HistoryScope | Non
     """Convert one database the sweep found, ``owner``'s, or a team's, whose rows name it, when it needs converting."""
     with (
         ExitStack() as descriptors,
-        closing(connect_by_name(path, timeout=_STARTUP_LOCK_TIMEOUT_SECONDS)) as connection,
+        closing(connect_by_name(path, timeout=_STARTUP_LOCK_TIMEOUT_SECONDS, create=False)) as connection,
     ):
         version = layout_version(connection, names)
         if (version is not None and version >= LOG_VERSION) or not table_names(connection):
@@ -231,7 +276,7 @@ def _convert_at_startup(path: Path, names: TableNames, owner: HistoryScope | Non
             owner = database_owner(connection, names)
         owner = owner or team_owner(connection, names)
         if owner is None:
-            # A team's database with no session row naming its scope converts at that scope's next store open.
+            # An unnamed team DB needs the configured sweep or that scope's next store open.
             return
         if version is not None:
             upgrade_layout(connection, path, names, descriptors, owner)
@@ -873,5 +918,6 @@ def _write_meta(connection: sqlite3.Connection, names: TableNames, next_seq: int
 
 __all__ = [
     "convert_conversation_database",
+    "migrate_configured_conversation_storage",
     "migrate_conversation_storage",
 ]

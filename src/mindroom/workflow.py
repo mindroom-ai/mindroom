@@ -70,6 +70,7 @@ __all__ = [
     "sleep_until",
     "spawn",
     "state",
+    "status",
     "tool",
 ]
 
@@ -287,6 +288,9 @@ class _Gateway:
 
     def log(self, text: str) -> None:
         self._request("POST", "log", {"text": text})
+
+    def status(self, text: str | None) -> None:
+        self._request("POST", "status", {"text": text})
 
     def finish(self, *, result: object = None, error: str | None = None) -> None:
         self._request("POST", "finish", {"result": result} if error is None else {"error": error})
@@ -1006,6 +1010,13 @@ def log(text: str) -> None:
     """Show a progress line on the run."""
     _current_lane("log")
     _gateway().log(str(text))
+
+
+def status(text: str | None) -> None:
+    """Replace the run's live progress text, or clear it with None or an empty string."""
+    _current_lane("status")
+    normalized = None if text is None else str(text).strip() or None
+    _gateway().status(normalized)
 
 
 def now() -> datetime:

@@ -47,6 +47,7 @@ from mindroom.hooks.types import (
     validate_event_name,
 )
 from mindroom.llm.events import ReportedCall
+from mindroom.llm.request_context import bind_llm_request_log_context
 from mindroom.matrix.mentions import format_message_with_mentions
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
@@ -62,7 +63,7 @@ from mindroom.tool_jobs.runtime import JobAccessError, register_background_runti
 from mindroom.tool_system import tool_hooks
 from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tool_system.call_record import recording_tool_call_summaries, recording_tool_calls
-from mindroom.tool_system.context_scope import detached_requester_context
+from mindroom.tool_system.context_scope import detached_requester_context, get_detached_requester_context
 from mindroom.tool_system.events import format_tool_started_event
 from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call, run_tool_call
 from mindroom.tool_system.plugins import config_plugins
@@ -2290,6 +2291,61 @@ async def test_emit_custom_event_carries_the_turn_correlation_id(
 
     [seen_id] = seen
     assert seen_id.startswith(expected_prefix)
+
+
+@pytest.mark.asyncio
+async def test_emit_custom_event_from_detached_tool_call_uses_captured_bindings(tmp_path: Path) -> None:
+    """A roomless call can emit through its own hook bindings without establishing requester authority."""
+    seen: list[tuple[str | None, ...]] = []
+
+    @hook("demo:detached_event")
+    async def observe(ctx: CustomEventContext) -> None:
+        assert get_detached_requester_context() is None
+        seen.append((ctx.room_id, ctx.thread_id, ctx.sender_id, ctx.correlation_id))
+
+    async def publish() -> str:
+        await emit_custom_event("tool-policy", "demo:detached_event", {})
+        return "published"
+
+    registry = HookRegistry.from_plugins([_plugin("tool-policy", [observe])])
+    identity = ToolExecutionIdentity("mcp", "code", "@user:localhost", None, None, None, None)
+    with detached_tool_scope(identity), bind_llm_request_log_context(correlation_id="corr-detached"):
+        result = await run_tool_call(
+            _first_function(Toolkit(name="demo", tools=[publish])),
+            {},
+            ToolCallContext(run_id="run", session_id="session", user_id=None),
+            middleware=(detached_policy(registry, runtime_paths=test_runtime_paths(tmp_path)),),
+        )
+        with pytest.raises(RuntimeError, match="requires an active tool runtime context"):
+            await publish()
+
+    assert result.succeeded, result.failure_text
+    assert seen == [(None, None, "@user:localhost", "corr-detached")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event_name", ["compaction:after", "judgment:completed"])
+async def test_detached_custom_event_cannot_dispatch_builtin_hooks(tmp_path: Path, event_name: str) -> None:
+    """A detached call must not send a custom context to a registered built-in observer."""
+    seen: list[str] = []
+
+    @hook(event_name)
+    async def observe(ctx: CustomEventContext) -> None:
+        seen.append(ctx.event_name)
+
+    async def publish() -> None:
+        await emit_custom_event("tool-policy", event_name, {})
+
+    registry = HookRegistry.from_plugins([_plugin("tool-policy", [observe])])
+    result = await run_tool_call(
+        _first_function(Toolkit(name="demo", tools=[publish])),
+        {},
+        ToolCallContext(run_id="run", session_id="session", user_id=None),
+        middleware=(detached_policy(registry, runtime_paths=test_runtime_paths(tmp_path)),),
+    )
+    assert not seen
+    assert isinstance(result.error, ValueError)
+    assert "reserved namespace" in str(result.error)
 
 
 @pytest.mark.asyncio
