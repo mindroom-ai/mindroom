@@ -1130,7 +1130,9 @@ class TestAgentBot(AgentBotTestBase):
         await asyncio.wait_for(preparation_started.wait(), timeout=1.0)
         assert bot._response_runner.lifecycle_coordinator.has_active_response_for_target(target)
 
-        assert await bot._response_runner.inbox.drain_inbox_responses(cancel_after_seconds=0.01) is False
+        # This checks reservation release, not millisecond shutdown latency.
+        # Allow cancellation and the SQLite recovery proof to finish.
+        assert await bot._response_runner.inbox.drain_inbox_responses(cancel_after_seconds=1.0) is False
         assert not bot._response_runner.lifecycle_coordinator.has_active_response_for_target(target)
 
     @pytest.mark.asyncio

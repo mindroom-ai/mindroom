@@ -171,7 +171,7 @@ async def ask_child_question(
             ask_node = await asyncio.to_thread(engine.store.put_node, ask_node, run.epoch, dirty_after=False)
         if ask_node.state is WorkflowNodeState.COMPLETED:
             return str(ask_node.result)
-        engine.drop_slot(run_id, parent.key)
+        places = engine.drop_slot(run_id, parent.key)
         await engine.restate(run_id)
         cond.notify_all()
 
@@ -183,7 +183,7 @@ async def ask_child_question(
     )
     # Cleared only on normal/error exit (not CancelledError), so shutdown keeps wait="user" for recovery.
     clear_wait = None if wait_job is None else partial(wait_job[0].save_adapter, wait_job[1], wait=None)
-    async with engine.yield_slot(run_id, parent.key, before_reacquire=clear_wait):
+    async with engine.yield_slot(run_id, parent.key, places=places, before_reacquire=clear_wait):
         if wait_job is None:
             return await _wait_child_question(engine, run_id, ask_key)
         jobs, jid = wait_job
@@ -283,7 +283,7 @@ async def wait_for_messages(
                     await engine.stamp(same, cur.epoch, ignore=True, state=state, waiting_on=waiting_on)
 
         await stamp_state(WorkflowNodeState.WAITING, "peer")
-        engine.drop_slot(run_id, reader.key)
+        places = engine.drop_slot(run_id, reader.key)
         await engine.restate(run_id)
         cond.notify_all()
 
@@ -291,7 +291,7 @@ async def wait_for_messages(
         await stamp_state(WorkflowNodeState.RUNNING)
         await engine.notify(run_id)
 
-    async with engine.yield_slot(run_id, reader.key, after_reacquire=resume):
+    async with engine.yield_slot(run_id, reader.key, places=places, after_reacquire=resume):
         async with cond:
             result = await _await_peer_mail(engine, cond, run_id, read_fn, wait_seconds, deadline)
             await stamp_state(WorkflowNodeState.QUEUED)
