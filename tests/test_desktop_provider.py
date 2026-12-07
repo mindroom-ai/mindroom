@@ -1267,7 +1267,7 @@ def test_primary_capture_uses_screencapturekit(monkeypatch: pytest.MonkeyPatch) 
     captured = []
     monkeypatch.setattr(
         "mindroom.desktop.provider.macos_capture.capture_display",
-        lambda display_id: captured.append(display_id) or "image",
+        lambda display_id, **_kwargs: captured.append(display_id) or "image",
     )
     expected = FakeImage((800, 600))
     monkeypatch.setattr("mindroom.desktop.provider._pillow_image_from_macos_capture", lambda _image: expected)
@@ -1560,7 +1560,7 @@ def test_macos_window_capture_handles_xpc_save_panel_safely(monkeypatch: pytest.
         is expected
     )
     assert captured_calls == [
-        ((78, 42, panel_rect), {"attached_sheets": (panel_sheet,), "allow_xpc_panel": True}),
+        ((78, 42, panel_rect), {"attached_sheets": (panel_sheet,), "allow_xpc_panel": True, "before_capture": None}),
     ]
 
     # Foreign PID with spoofed owner_name but non-XPC bundleIdentifier is rejected even with allow_xpc_panel=True.

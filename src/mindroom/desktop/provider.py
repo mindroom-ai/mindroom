@@ -1609,7 +1609,7 @@ def _capture_macos_primary_screen_cgimage(*, before_capture: Callable[[], None] 
     if before_capture is not None:
         before_capture()
     try:
-        return macos_capture.capture_display(display_id)
+        return macos_capture.capture_display(display_id, before_capture=before_capture)
     except macos_capture.MacOSCaptureError as exc:
         raise DesktopProviderError(str(exc)) from exc
 
@@ -1693,6 +1693,7 @@ def _capture_macos_window_cgimage(
             region,
             attached_sheets=attached_sheets,
             allow_xpc_panel=allow_xpc,
+            before_capture=before_capture,
         )
     except macos_capture.MacOSCaptureError as exc:
         raise DesktopProviderError(str(exc)) from exc
