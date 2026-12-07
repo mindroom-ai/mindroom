@@ -11158,7 +11158,7 @@ Every agent running inside a workflow automatically receives the run-scoped `wor
 
 ```text
 send_peer_message(to, text)        send to an agent's name, "*" (all unfinished agents), or "script"
-read_peer_messages(wait_seconds=0) return {messages: [{from, text, sent_at}], note?}; waits for the first one
+read_peer_messages(wait_seconds=0) return unread {messages: [{from, text, sent_at}], note?}; wait if wait_seconds > 0
 list_peers()                       return id, name, status and label of every current agent and session in the run
 get_shared_state(key=None)         read one key with its version, or all keys as {key: value}
 set_shared_state(key, value, expected_version=None)  write a JSON value, optionally requiring a version match
@@ -11173,13 +11173,13 @@ from mindroom.workflow import agent, parallel
 def main(args):
     fe, be = parallel([
         lambda: agent(
-            "Build the frontend. Message 'backend' to agree on the API contract, "
-            "wait with read_peer_messages(wait_seconds=600) for their reply, then implement.",
+            "Message 'backend' to agree on the API contract. If their reply hasn't arrived, "
+            "wait with read_peer_messages(wait_seconds=20). Then build the frontend.",
             name="frontend",
         ),
         lambda: agent(
-            "Build the backend. Wait for 'frontend' with read_peer_messages(wait_seconds=600), "
-            "agree on the API contract, then implement.",
+            "Agree on the API contract with 'frontend'. If you haven't received their proposal, "
+            "wait with read_peer_messages(wait_seconds=20). Then build the backend.",
             name="backend",
         ),
     ])
@@ -11190,9 +11190,14 @@ def main(args):
   A message sent to a name that no agent holds yet is held (`held: true`) and delivered when an agent with that name starts, so parallel start order does not matter.
   When multiple agents share a name, each gets its own copy, and `"*"` reaches every unfinished agent other than the sender.
   Sending to a name whose agents have all finished fails with `'<name>' has finished and will not read this. Use spawn() to keep an agent you want to talk to.`
-- **Exactly once.** Every peer message, read cursor update, and shared-state operation runs in a single transaction keyed by its operation ID.
+- **Delivery.** Running agents that can read peer mail without approval receive unread messages before their next model step without polling.
+  Messages are delivered in order and acknowledged when the model answers. Mail that does not fit in the request stays unread.
+  Mail that arrives during a final reply can prompt one extra step if it fits and the agent has requests left.
+  `read_peer_messages()` only returns mail the agent has not already received; use `wait_seconds` when it needs to wait for new mail.
+  Between `spawn()` turns, waiting mail is added to the next `session.send()` prompt and marked read before the model answers, without the next-step delivery checks.
+- **Exactly once.** Peer sends, explicit inbox reads, and shared-state operations run in transactions keyed by their operation IDs.
   A provider retry of the same tool call returns the saved result without repeating the operation; a reused call ID in a continued turn or with different arguments is a new operation.
-  Script peer calls replay their saved results on resume like other SDK calls.
+  Script `send`, `inbox`, `state.get` and `state.set` calls are saved as run nodes and replayed on resume like other SDK calls.
 - **Reruns.** When an agent runs again as a new generation, unread outgoing messages from its earlier generation are withdrawn, and the new generation starts its read cursor at 0 so it sees what its predecessor saw.
 - **Waiting.** `read_peer_messages(wait_seconds)` and `inbox(wait_seconds)` wake on the first message and end when mail arrives or after `wait_seconds`.
   While waiting, the node releases its concurrency slot and shows `waiting` on `peer` (which does not mark the run as waiting for a person).
@@ -20511,6 +20516,9 @@ Do not report or "fix" these; they are deliberate.
   Counting them would rotate the session about every ten seconds while a reply streams, each rotation sharing a new key with every device.
 - A [temporary secret](https://docs.mindroom.chat/tools/execution-and-coding/#temporary_secrets) reaches the shell commands of the conversation whose requester gave it, in a worker too, and MindRoom removes it from tool results only on a best-effort basis; the requester accepts with each card that the agent's commands hold the value.
   A value kept for 24 hours lies unencrypted in a file of the primary, as the credential store's files do.
+  Next-step workflow peer delivery masks issued capability tokens and exact copies of the receiving conversation's active secrets before the model or its transcript sees the mail.
+  Next-step delivery leaves mail unread for the explicit tool when turn restrictions deny the read or the tool registry has before-call, environment, or result-transform hooks.
+  Before-batch hooks also defer delivery when the read tool is offered to the model.
 - A skill review sends a bounded digest of scoped conversation evidence and an index of workspace-confined context files; it redacts credentials on a best-effort basis. Both model stages use the `memory` AI policy purpose; see [What a review sees](https://docs.mindroom.chat/skills/#what-a-review-sees).
   The check that refuses skill files holding a literal credential is a heuristic for common formats; a miss is not a vulnerability, because skills live in the agent's own workspace next to the conversation history that already held the value.
 - Operator skill compaction sends bounded workspace skill text (also best-effort redacted) and a standing context index under the same `memory` policy, and requires `--force` to apply a rewrite based on truncated evidence.

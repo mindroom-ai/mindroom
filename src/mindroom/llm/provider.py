@@ -225,6 +225,8 @@ class ModelRequest:
     ``strip_encrypted_replay`` replays the history without provider-encrypted state, which the pipeline sets on the
     resend after a sticky-upstream failure (``Capabilities.sticky_replay_recovery``), with the ``retry_budget``
     the retry stage has left for a request it already sent that way.
+    ``optional_tail_id`` marks the last input message as omittable when a fallback route cannot fit it, unless
+    ``requires_optional_tail`` says the request was made solely to answer that input.
     The adapter awaits ``on_send`` with the body it hands its SDK just before sending it, without request options such
     as headers, query parameters, or timeouts; the request log composes it with its dispatch hook. An optional
     ``provider_call_sink`` receives content-free attempt telemetry and does not affect the rendered request.
@@ -251,6 +253,15 @@ class ModelRequest:
     provider_call_sink: ProviderCallSink | None = field(default=None, compare=False, repr=False)
     prompt_hold: Path | None = None
     prompt_hold_pin: list[dict[str, Any] | None] | None = None
+    optional_tail_id: str | None = None
+    requires_optional_tail: bool = False
+
+    def without_optional_tail(self) -> ModelRequest:
+        """Drop the optional input, even if another stage has rewritten the surrounding messages."""
+        if self.optional_tail_id is None:
+            return self
+        messages = tuple(message for message in self.messages if message.id != self.optional_tail_id)
+        return replace(self, messages=messages, optional_tail_id=None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -347,6 +358,12 @@ class TurnCompleted:
     message: Message
     stop_reason: StopReason | None = None
     raw_stop_reason: str | None = None
+    omitted_optional_tail: bool = False
+
+    @property
+    def context_window_exceeded(self) -> bool:
+        """Whether the provider signaled context exhaustion as a terminal event."""
+        return self.stop_reason == "output_limit" and self.raw_stop_reason == "model_context_window_exceeded"
 
 
 type StreamEvent = (
