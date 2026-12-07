@@ -441,7 +441,7 @@ async def logged_stream(inner: ModelProvider, request: ModelRequest, *, log: Req
         attempt.provider_attempt_id = request_log_id = uuid4().hex
         attempt.started_at = time()
         attempt.started_monotonic = monotonic()
-        if not log.debug.log_llm_requests:
+        if not request.log_payloads or not log.debug.log_llm_requests:
             return
         current_attempt = attempt
 

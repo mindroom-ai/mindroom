@@ -233,6 +233,9 @@ class ModelRequest:
     The adapter awaits ``on_send`` with the body it hands its SDK just before sending it, without request options such
     as headers, query parameters, or timeouts; the request log composes it with its dispatch hook. An optional
     ``provider_call_sink`` receives content-free attempt telemetry and does not affect the rendered request.
+    ``log_payloads=False`` disables application request-body and associated-response JSONL persistence even when
+    configured on. It is not a sensitive-call/privacy mode: other diagnostics may contain source content, and caller
+    callbacks/storage, error text elsewhere, SDK/CLI logging and provider retention are outside its scope.
     ``prompt_hold`` is the file that holds the system prompt of the request's conversation, which the pipeline sends
     in place of the request's own while the conversation's prompt cache is warm (``providers/pipeline/prompt_hold.py``);
     None sends the request's own. A request with a ``prompt_hold_pin``, the list every request of a fork or a resumed
@@ -255,6 +258,7 @@ class ModelRequest:
     retry_budget: object | None = None
     on_send: Callable[[Mapping[str, Any]], Awaitable[None]] = field(default=_unobserved, compare=False, repr=False)
     provider_call_sink: ProviderCallSink | None = field(default=None, compare=False, repr=False)
+    log_payloads: bool = True
     prompt_hold: Path | None = None
     prompt_hold_pin: list[dict[str, Any] | None] | None = None
     optional_tail_id: str | None = None
