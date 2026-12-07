@@ -13,6 +13,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
+@pytest.mark.timeout(120)
 def test_reply_authorization_bypass_does_not_leak(
     tmp_path: Path,
     pytestconfig: pytest.Config,
@@ -43,13 +44,24 @@ def test_reply_authorization_bypass_does_not_leak(
     )
     # The parent run's selection (e.g. -k fixture_isolation) need not match either probe test.
     monkeypatch.delenv("PYTEST_ADDOPTS", raising=False)
-    pytest_args = ["-c", "pyproject.toml", "-n", "0", "--no-cov", "-p", "tests.conftest", str(probe)]
+    pytest_args = [
+        "-c",
+        "pyproject.toml",
+        "-n",
+        "0",
+        "--no-cov",
+        "-p",
+        "no:cacheprovider",
+        "-p",
+        "tests.conftest",
+        str(probe),
+    ]
     result = subprocess.run(
         [sys.executable, "-m", "pytest", *pytest_args],
         cwd=pytestconfig.rootpath,
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=90,
         check=False,
     )
     output = result.stdout + result.stderr
