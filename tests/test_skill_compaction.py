@@ -239,7 +239,7 @@ async def test_large_context_reads_long_skill_and_support_files(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("tail", ["ambiguous-heading", "literal-credential"])
+@pytest.mark.parametrize("tail", ["ambiguous-heading", "literal-credential", "yaml-block"])
 async def test_long_evidence_that_cannot_be_safely_redacted_is_not_applied(
     used_library: _Library,
     monkeypatch: pytest.MonkeyPatch,
@@ -250,8 +250,16 @@ async def test_long_evidence_that_cannot_be_safely_redacted_is_not_applied(
     skill = _skill(used_library.root)
     _use(used_library.root, **{"deploy-checks": 0})
     prefix = "Prior supporting rule.\n" * 3_500
-    credential = "glpat-" + "a1" * 12
-    section = "When asked for a password:\n\n" if tail == "ambiguous-heading" else f"{credential}\n"
+    credential = "example phrase" if tail == "yaml-block" else "glpat-" + "a1" * 12
+    if tail == "yaml-block":
+        section = f"password: |-\n  {credential}\n"
+        masked = prefix + f"password: {REDACTED}"
+    elif tail == "ambiguous-heading":
+        section = "When asked for a password:\n\n"
+        masked = prefix + section + REDACTED
+    else:
+        section = f"{credential}\n"
+        masked = REDACTION_FAILED
     (skill / "runbook.md").write_text(prefix + section + "Always keep the trailing rule.\n")
     before = _snapshot(used_library.root)
     model = _install(monkeypatch)
@@ -264,7 +272,7 @@ async def test_long_evidence_that_cannot_be_safely_redacted_is_not_applied(
     assert "File truncated" in prompt
     assert "Always keep the trailing rule." not in prompt
     assert credential not in prompt
-    assert (prefix + section + REDACTED if tail == "ambiguous-heading" else REDACTION_FAILED) in prompt
+    assert masked in prompt
 
     [refused] = await compact_skills(used_library.config, used_library.paths, "helper", apply=True)
     assert refused.status == "error"
@@ -959,6 +967,7 @@ async def test_auto_distinguishes_provider_failures_from_request_size(
     assert len(model.requests) == 1
     assert result.status == "error"
     assert result.directory == directory
+    assert result.retry_model == ("default" if directory is not None else None)
 
 
 @pytest.mark.asyncio
@@ -1228,6 +1237,7 @@ async def test_auto_prunes_backups_even_when_every_publish_fails(
         result = await _auto(used_library, now=now)
         assert result.status == "error"
         assert result.directory == directory
+        assert result.retry_model is None
         assert str(publish_error) in (result.error or "")
         assert (skill / "SKILL.md").read_bytes() == original
         assert len(list(backup_root.iterdir())) == min(count, 5)

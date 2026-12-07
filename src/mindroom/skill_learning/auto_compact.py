@@ -62,6 +62,8 @@ class AutoCompactionOutcome:
     backup_path: Path | None = None
     summary: str = ""
     error: str | None = None
+    # A skill-specific planning failure only affects retries with this editor alias.
+    retry_model: str | None = None
 
 
 @dataclass(frozen=True)
@@ -292,5 +294,8 @@ async def compact_recent_oversized_skill(
         ):
             # Trying a different skill won't resolve a workspace, storage, or provider failure.
             outcome.directory = None
+        elif outcome.directory is not None and outcome.after is None:
+            # A completed plan sets `after` before publication starts.
+            outcome.retry_model = model_name
         outcome.error = redact_sensitive_text(str(exc) or type(exc).__name__, max_length=500)
     return outcome

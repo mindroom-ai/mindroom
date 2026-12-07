@@ -39,6 +39,7 @@ from mindroom.constants import (
 from mindroom.custom_tools.skill_manage import SkillManageTools
 from mindroom.entity_resolution import entity_identity_registry, persist_offline_entity_accounts
 from mindroom.history.interrupted_replay import InterruptedReplaySnapshot, _build_interrupted_replay_run
+from mindroom.llm.errors import TOKENS_PER_MINUTE, ContextWindowExceeded
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import (
     Capabilities,
@@ -101,7 +102,7 @@ from mindroom.turn_origin import TurnIntent
 from mindroom.usage.stats import collect_admin_usage
 from tests.conftest import bind_runtime_paths, delete_runs, install_model_providers, request_envelope, seed_session
 from tests.fakes.request_sizing import PlainRequestSizing
-from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call, usage
+from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.fakes.token_counter import fake_token_counter
 from tests.reply_turn_helpers import runner_for
 from tests.tool_job_helpers import NewerMessageWaits
@@ -3289,7 +3290,7 @@ async def test_post_review_compaction_shares_workspace_cooldown_and_clears_backo
         await review(state.next_at, f"failure-{failure}")
     assert state.next_at - clock.monotonic.return_value == AUTO_COMPACTION_COOLDOWN_SECONDS
     await review(state.next_at, "skill-failure")
-    assert (state.failures, set(state.skill_backoff)) == (0, {"deploy-checks"})
+    assert (state.failures, set(state.skill_backoff)) == (0, {("deploy-checks", None)})
     await review(state.next_at + 1, "workspace-failure")
     await runner.on_config_reload(config, config)
     await review(clock.monotonic.return_value + 1, "after-reload")
@@ -3323,7 +3324,8 @@ async def test_post_review_compaction_backoff_gives_other_skills_a_turn(
 
     await review(100)
     state = runner._compaction_state[root]
-    assert state.skill_backoff == {"deploy-checks": (1, 3_700)}
+    key = ("deploy-checks", "default")
+    assert state.skill_backoff == {key: (1, 3_700)}
     await review(101)
     names = [request.messages[-1].get_content_string().splitlines()[0] for request in model.requests]
     assert names == ["Skill name: 'deploy-checks'"] * 2 + ["Skill name: 'weekly-checks'"] * 2
@@ -3334,12 +3336,12 @@ async def test_post_review_compaction_backoff_gives_other_skills_a_turn(
     spaced_review = 100 + AUTO_COMPACTION_COOLDOWN_SECONDS
     await review(spaced_review)
     due = spaced_review + 7_200
-    assert state.skill_backoff["deploy-checks"] == (2, due)
+    assert state.skill_backoff[key] == (2, due)
     await review(due - 1)
     assert len(model.requests) == 6
     await review(due)
     assert first.read_text() == replacement.skill_md
-    assert "deploy-checks" not in state.skill_backoff
+    assert key not in state.skill_backoff
 
 
 @pytest.mark.asyncio
@@ -3373,7 +3375,7 @@ async def test_post_review_compaction_after_saturated_skill_backoff(
     at = 100.0
     for attempt in range(6):
         await review(at)
-        count, due = runner._compaction_state[root].skill_backoff["deploy-checks"]
+        count, due = runner._compaction_state[root].skill_backoff["deploy-checks", "default"]
         assert count == attempt + 1
         if attempt < 5:
             at = due
@@ -3542,6 +3544,50 @@ async def test_larger_context_thread_retries_a_truncation_skip_in_the_same_works
     await asyncio.gather(*(task for _, task in runner._compactions.values()))
     assert len(long.requests) == 1
     assert markdown.read_text() == LEARNED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gap", [600, 4_000], ids=["active-backoff", "expired-backoff"])
+async def test_model_specific_compaction_failure_does_not_affect_another_editor(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    gap: int,
+) -> None:
+    """A thread's smaller per-request allowance shouldn't affect selection in another thread."""
+    config, paths = _learner(tmp_path)
+    config.models["limited"] = ModelConfig(provider="openai", id="limited-model")
+    set_thread_model_override(paths, thread_id="$thread", model_name="limited", entity_names=["mind"], config=config)
+    runner = _runner(paths)
+    root = _skills_root(config, paths, ALICE)
+    other = _oversized_recent_skill(root, "weekly-checks")
+    markdown = _oversized_recent_skill(root)
+    original = markdown.read_bytes()
+
+    async def reject_large_request() -> None:
+        msg = "Request exceeds the model's tokens-per-minute limit"
+        raise ContextWindowExceeded(msg, provider="Synthetic", code=TOKENS_PER_MINUTE)
+
+    limited = ScriptedModel([[Await(reject_large_request)]])
+    capable = ScriptedModel([answer(_compaction_reply().model_dump_json())])
+    install_model_providers(monkeypatch, {"limited": limited, "default": capable})
+    clock = MagicMock()
+    monkeypatch.setattr(runner_module, "time", clock)
+    monkeypatch.setattr(runner_module, "review_conversation", AsyncMock(return_value=True))
+
+    clock.monotonic.return_value = 100
+    await _complete_compaction_review(runner, config, "limited", identity=ALICE)
+    await asyncio.gather(*(task for _, task in runner._compactions.values()))
+    assert len(limited.requests) == 1
+    assert markdown.read_bytes() == original
+
+    clock.monotonic.return_value += gap
+    other_thread = replace(ALICE, thread_id="$capable", resolved_thread_id="$capable", session_id="capable")
+    await _complete_compaction_review(runner, config, "capable", identity=other_thread)
+    await asyncio.gather(*(task for _, task in runner._compactions.values()))
+    assert len(capable.requests) == 1
+    assert markdown.read_text() == LEARNED
+    assert "Prior guidance." in other.read_text()
+    assert not runner._compaction_state[root].skill_backoff
 
 
 @pytest.mark.asyncio

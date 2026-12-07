@@ -154,8 +154,8 @@ class _WorkspaceCompactionState:
     agent: str
     next_at: float = float("-inf")
     failures: int = 0
-    # Keep recent failures in retry order even after their timers expire.
-    skill_backoff: OrderedDict[str, tuple[int, float]] = field(default_factory=OrderedDict)
+    # Keep recent failures in retry order, keyed by (directory, editor alias or None for publication).
+    skill_backoff: OrderedDict[tuple[str, str | None], tuple[int, float]] = field(default_factory=OrderedDict)
 
 
 @dataclass
@@ -425,8 +425,9 @@ class SkillReviewRunner:
 
         def on_applied(outcome: AutoCompactionOutcome) -> None:
             # Record success before reload can reset failure backoff.
-            if outcome.directory is not None:
-                state.skill_backoff.pop(outcome.directory, None)
+            for key in tuple(state.skill_backoff):
+                if key[0] == outcome.directory:
+                    del state.skill_backoff[key]
             cool_off()
             logger.info(
                 "Automatically compacted learned skill",
@@ -440,22 +441,28 @@ class SkillReviewRunner:
         with bound_log_context(**log_context), bind_llm_request_log_context(**log_context):
             try:
                 settings = config.agents[scope.agent].skill_learning
+                model_name = editor_model_name(config, self.runtime_paths, scope.agent, scope.identity)
+                relevant_failures = [
+                    (directory, next_at)
+                    for (directory, alias), (_, next_at) in state.skill_backoff.items()
+                    if alias is None or alias == model_name
+                ]
                 now = time.monotonic()
                 outcome = await compact_recent_oversized_skill(
                     config,
                     self.runtime_paths,
                     scope.agent,
                     skills_root=skills_root,
-                    model_name=editor_model_name(config, self.runtime_paths, scope.agent, scope.identity),
+                    model_name=model_name,
                     session_id=scope.session,
                     identity=scope.identity,
                     can_apply=lambda: self._is_current(scope.agent, lifetime),
                     timeout_seconds=max(settings.timeout_seconds, _MIN_AUTO_COMPACTION_TIMEOUT_SECONDS),
                     on_applied=on_applied,
                     excluded_directories=frozenset(
-                        directory for directory, (_, next_at) in state.skill_backoff.items() if now < next_at
+                        directory for directory, next_at in relevant_failures if now < next_at
                     ),
-                    retry_order=tuple(state.skill_backoff),
+                    retry_order=tuple(directory for directory, _ in relevant_failures),
                 )
             except Exception as exc:
                 outcome = AutoCompactionOutcome(
@@ -481,13 +488,14 @@ class SkillReviewRunner:
                 else:
                     state.failures = 0
                     state.next_at = now
-                    count = state.skill_backoff.get(outcome.directory, (0, 0.0))[0] + 1
+                    key = outcome.directory, outcome.retry_model
+                    count = state.skill_backoff.get(key, (0, 0.0))[0] + 1
                     backoff = retry_delay_seconds(
                         count,
                         initial_delay_seconds=_INITIAL_SKILL_COMPACTION_BACKOFF_SECONDS,
                         max_delay_seconds=AUTO_COMPACTION_COOLDOWN_SECONDS,
                     )
-                    _store_recent(state.skill_backoff, outcome.directory, (count, now + backoff))
+                    _store_recent(state.skill_backoff, key, (count, now + backoff))
                 _store_recent(self._compaction_state, skills_root, state)
                 logger.warning(
                     "Automatic skill compaction failed",

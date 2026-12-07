@@ -390,7 +390,7 @@ def test_text_redaction_fails_closed_when_internal_redaction_raises(
 ) -> None:
     """A redaction bug must suppress output instead of escaping into application code."""
 
-    def raise_redaction_error(_value: str) -> str:
+    def raise_redaction_error(_value: str, **_kwargs: object) -> str:
         raise RuntimeError
 
     monkeypatch.setattr(redaction, "_redact_secret_assignments", raise_redaction_error)
@@ -739,6 +739,16 @@ def test_document_redaction_has_a_separate_input_limit() -> None:
 def test_document_redaction_does_not_confuse_literal_failure_marker_with_an_error() -> None:
     """The failure flag describes the operation, not the output text."""
     assert redact_document_text(REDACTION_FAILED) == (REDACTION_FAILED, False)
+
+
+@pytest.mark.parametrize("header", ["|-", ">2+", "|+2 # folded value", "&example !!str >-"])
+def test_document_redaction_withholds_yaml_block_scalars_under_sensitive_keys(header: str) -> None:
+    """Without a reliable document boundary, withhold the scalar and flag missing evidence."""
+    body = "\r\n  example value\r\nother: trailing text\r\n"
+    text = f'  "password": {header}{body}'
+    assert redact_document_text(text) == (f'  "password": {REDACTED}', True)
+    legacy = text if header.startswith("&") else f'  "password": {REDACTED}{body}'
+    assert redact_sensitive_text(text) == redact_config_text(text) == legacy
 
 
 @pytest.mark.parametrize(

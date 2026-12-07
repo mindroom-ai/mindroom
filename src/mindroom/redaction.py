@@ -78,6 +78,10 @@ _NEXT_ASSIGNMENT_PATTERN = re.compile(
     re.IGNORECASE,
 )
 _ASSIGNMENT_VALUE_TERMINATOR_PATTERN = re.compile(r"[\r\n,&)\]}\"']")
+# YAML's literal/folded headers can include a tag or anchor, indentation, chomping, and a comment.
+_YAML_BLOCK_SCALAR_HEADER = re.compile(
+    r"(?:[&!]\S*+[ \t]++){0,2}[|>](?:[1-9][+-]?|[+-][1-9]?)?[ \t]*+(?:#[^\r\n]*)?(?=[\r\n\x85\u2028\u2029]|\Z)",
+)
 # A quoted value runs to its closing quote on its line; a backslash escapes the next character, a line break included.
 _QUOTED_VALUE_PATTERNS = {
     quote: re.compile(rf"{quote}(?P<body>(?:[^{quote}\\\r\n]|\\(?:\r\n|[\s\S]))*+)(?P<close>{quote})?")
@@ -499,7 +503,7 @@ def _replace_spans_with_redaction(value: str, spans: list[tuple[int, int]]) -> s
     return "".join(parts)
 
 
-def _redact_secret_assignments(value: str) -> tuple[str, bool]:
+def _redact_secret_assignments(value: str, *, document: bool) -> tuple[str, bool]:
     """Redact shallow key assignments and report an ambiguous mask through EOF."""
     spans: list[tuple[int, int]] = []
     incomplete = False
@@ -515,6 +519,11 @@ def _redact_secret_assignments(value: str) -> tuple[str, bool]:
         classification = _classify_key(prefix_match.group("key"))
         if not classification.is_secret:
             continue
+        if document and _YAML_BLOCK_SCALAR_HEADER.match(value, search_start):
+            # The scalar may sit in a YAML fragment or a code fence; don't guess where its body ends.
+            spans.append((search_start, len(value)))
+            incomplete = True
+            break
 
         value_span = _assignment_value_span(
             value,
@@ -751,7 +760,7 @@ def _redact_curl_password(match: re.Match[str]) -> str:
     return prefix + user + colon + REDACTED + closing
 
 
-def _redact_text(value: str, *, prose: bool) -> tuple[str, bool]:
+def _redact_text(value: str, *, prose: bool, document: bool = False) -> tuple[str, bool]:
     incomplete = False
     has_assignment = "=" in value or ":" in value
     has_url = "://" in value
@@ -781,7 +790,7 @@ def _redact_text(value: str, *, prose: bool) -> tuple[str, bool]:
     if has_token:
         redacted = _TOKEN_LIKE_PATTERN.sub(redact_token, redacted)
     if has_assignment:
-        redacted, assignments_incomplete = _redact_secret_assignments(redacted)
+        redacted, assignments_incomplete = _redact_secret_assignments(redacted, document=document)
         incomplete |= assignments_incomplete
     if has_password_option:
         redacted = _COMMAND_PATTERN.sub(_redact_password_options, redacted)
@@ -855,7 +864,7 @@ def redact_document_text(value: str, *, max_input_chars: int = 1_000_000) -> tup
     if max_input_chars < 0 or len(value) > max_input_chars:
         return REDACTION_FAILED, True
     try:
-        return _redact_text(value, prose=False)
+        return _redact_text(value, prose=False, document=True)
     except Exception:
         return REDACTION_FAILED, True
 
