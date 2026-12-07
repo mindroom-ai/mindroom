@@ -11,10 +11,10 @@ import pytest
 
 from mindroom.browser import fetch_guard
 from mindroom.browser.fetch_guard import BROWSER_WORKER_BLOCK_SCRIPT, browser_paused_request_blocked
-from mindroom.desktop import local_browser_runtime
+from mindroom.desktop import local_browser_page_guard
 from mindroom.desktop.browser_contract import PlaywrightBrowserError
 from mindroom.desktop.local_browser import _LocalPlaywrightDesktopBrowser
-from mindroom.desktop.local_browser_runtime import install_browser_page_guards
+from mindroom.desktop.local_browser_page_guard import install_browser_page_guards
 from tests.desktop_extension_sim import extension_e2e_harness, wait_for_condition
 from tests.test_desktop_local_browser import (
     _FakeBrowser,
@@ -32,6 +32,7 @@ if TYPE_CHECKING:
 
 
 _PUBLIC_HOST = "public-redirect.example.test"
+_CHILD_HOST = "isolated-child.other.test"
 _REDIRECT_CODES = (301, 302, 307, 308)
 _PRIVATE_TITLE = "Private page"
 _SERVICE_WORKER_JS = """
@@ -96,7 +97,9 @@ def _make_redirect_handler(
         elif route == "/probe":
             content_type, body = "text/plain", "from-network"
         elif route == "/sandboxed":
-            body = _SANDBOXED_PAGE
+            body = _SANDBOXED_PAGE + f'<input id="draft"><p id="method">{lines[0].split()[0]}</p>'
+            if path.endswith("?oopif"):
+                body += f'<iframe src="http://{_CHILD_HOST}:{port}/child"></iframe>'
         elif route == "/allowed" and hold_allowed is not None:
             requested, respond = hold_allowed
             requested.set()
@@ -216,7 +219,6 @@ async def test_page_guard_cdp_session_is_detached_unless_it_intercepts(
         return {"result": {"value": True}} if method == "Runtime.evaluate" else {}
 
     session = Mock(send=AsyncMock(side_effect=send), detach=AsyncMock(), on=Mock())
-    frame = Mock(evaluate=AsyncMock(return_value=True))
     main_frame = Mock(evaluate=AsyncMock())
     page = Mock(
         url="about:blank",
@@ -224,7 +226,7 @@ async def test_page_guard_cdp_session_is_detached_unless_it_intercepts(
         route=AsyncMock(),
         route_web_socket=AsyncMock(),
         add_init_script=AsyncMock(),
-        frames=[main_frame, frame],
+        frames=[main_frame],
         context=Mock(new_cdp_session=AsyncMock(return_value=session)),
     )
     if fail_on is None:
@@ -233,17 +235,16 @@ async def test_page_guard_cdp_session_is_detached_unless_it_intercepts(
         with pytest.raises(RuntimeError, match="failed"):
             await install_browser_page_guards(page, intercept_redirects=intercept_redirects)
     assert session.detach.await_count == int(detached)
-    # The main frame is reached through the page session; child frames through Playwright.
+    # No verification runs through Playwright's page-controlled evaluator.
     main_frame.evaluate.assert_not_awaited()
     if fail_on is None:
-        frame.evaluate.assert_awaited_once()
         session.send.assert_any_await(
             "Runtime.evaluate",
-            {"expression": BROWSER_WORKER_BLOCK_SCRIPT, "returnByValue": True},
+            {
+                "expression": local_browser_page_guard._WORKER_INIT,
+                "returnByValue": True,
+            },
         )
-    else:
-        # Request checks are armed before the bounded document pass, so a failed setup never reaches it.
-        frame.evaluate.assert_not_awaited()
     if intercept_redirects and fail_on is None:
         session.send.assert_any_await("Network.enable", {"maxTotalBufferSize": 0, "maxResourceBufferSize": 0})
 
@@ -423,51 +424,65 @@ async def test_extension_owned_tab_blocks_redirect_hops_to_loopback_in_real_chro
 
 
 @pytest.mark.asyncio
-async def test_extension_readmits_sandboxed_page_from_a_fresh_document(
+@pytest.mark.parametrize("oopif", [False, True])
+async def test_extension_readmits_sandboxed_post_result_without_navigating(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    *,
+    oopif: bool,
 ) -> None:
-    """Reconnect restores a secure sandboxed frame and never trusts the previous main world."""
+    """A lazy read preserves a verified POST result, unsaved input, and navigation history."""
     hits: list[str] = []
     server = await asyncio.start_server(_make_redirect_handler(hits), "127.0.0.1", 0)
     public = f"http://{_PUBLIC_HOST}:{server.sockets[0].getsockname()[1]}"
-    url = f"{public}/sandboxed"
-    _patch_fake_dns(monkeypatch, {_PUBLIC_HOST: "93.184.216.34"})
+    path = "/sandboxed?oopif" if oopif else "/sandboxed"
+    url = f"{public}{path}"
+    _patch_fake_dns(monkeypatch, {_PUBLIC_HOST: "93.184.216.34", _CHILD_HOST: "93.184.216.34"})
+    mapping = f"--host-resolver-rules=MAP {_PUBLIC_HOST} 127.0.0.1,MAP {_CHILD_HOST} 127.0.0.1"
     async with (
         server,
         extension_e2e_harness(
             tmp_path,
             allow_private_networks=False,
-            extra_chromium_args=_chromium_args(f"--unsafely-treat-insecure-origin-as-secure={public}"),
-        ) as (_hub, sim, provider),
+            extra_chromium_args=("--no-proxy-server", mapping, f"--unsafely-treat-insecure-origin-as-secure={public}"),
+        ) as (_hub, _sim, provider),
     ):
         opened = await provider.open_tab(focus=True)
-        [chrome_tab_id] = sim.attached_tab_ids
+        page = opened.page
+        await page.goto(f"{public}/before")
+        async with page.expect_navigation():
+            await page.evaluate(
+                """url => {
+              const form = document.createElement('form');
+              form.method = 'POST';
+              form.action = url;
+              document.body.append(form);
+              form.submit();
+            }""",
+                url,
+            )
+        await page.locator("#draft").fill("unsaved draft")
+        history = await page.evaluate("history.length")
+        assert await page.locator("#method").text_content() == "POST"
         assert provider._playwright is not None
         await provider._playwright.stop()
         await wait_for_condition(lambda: not provider.running)
-        await provider.execute("start", {})
-        await sim.navigate_as_user(chrome_tab_id, url)
-        async with asyncio.timeout(5):
-            while True:
-                result = await sim._cdp_send(
-                    "Runtime.evaluate",
-                    {"expression": "window.lockedBeforePageScript", "returnByValue": True},
-                    session_id=sim._tab_to_cdp_sid[chrome_tab_id],
-                )
-                if "value" in result.get("result", {}):
-                    break
-                await asyncio.sleep(0.02)
-        assert result["result"]["value"] is False
 
-        await sim.trigger_user_attach_tab(chrome_tab_id, include_ownership=True)
-        await wait_for_condition(lambda: opened.target_id in provider.registry.tabs)
-        _, tab = await provider.require_bound_tab(opened.target_id, action="snapshot")
+        assert (await provider.execute("snapshot", {"targetId": opened.target_id})).payload[
+            "targetId"
+        ] == opened.target_id
+        tab = provider.registry.tabs[opened.target_id]
+        assert tab.page is not page
+        assert await tab.page.locator("#draft").input_value() == "unsaved draft"
+        assert await tab.page.locator("#method").text_content() == "POST"
+        assert await tab.page.evaluate("history.length") == history
         await tab.page.wait_for_load_state()
         assert tab.page.url == url
         assert await tab.page.evaluate("window.lockedBeforePageScript") is True
         assert await tab.page.evaluate(_OWNED_WORKER_STATE_JS) is True
-        [child] = tab.page.main_frame.child_frames
+        children = tab.page.main_frame.child_frames
+        assert len(children) == 1 + int(oopif)
+        child = next(frame for frame in children if frame.url == "about:srcdoc")
         assert (
             await child.evaluate("""() => {
           try { navigator.serviceWorker; } catch (error) {
@@ -482,7 +497,7 @@ async def test_extension_readmits_sandboxed_page_from_a_fresh_document(
         assert (await provider.execute("snapshot", {"targetId": opened.target_id})).payload[
             "targetId"
         ] == opened.target_id
-        assert hits.count("/sandboxed") == 2
+        assert hits.count(path) == 1
 
 
 @pytest.mark.asyncio
@@ -586,7 +601,15 @@ async def test_owned_page_worker_verification_failure_leaves_it_unadmitted(
 
     async def send(method: str, _params: object = None) -> dict[str, Any]:
         if method != "Runtime.evaluate":
-            return {}
+            return {
+                "Page.getFrameTree": {
+                    "frameTree": {"frame": {"id": "root"}, "childFrames": [{"frame": {"id": "child"}}]},
+                },
+                "DOM.getFrameOwner": {"backendNodeId": 1},
+                "DOM.describeNode": {"node": {"contentDocument": {"backendNodeId": 2}}},
+                "DOM.resolveNode": {"object": {"objectId": "child-document"}},
+                "Runtime.getProperties": {"privateProperties": []},
+            }.get(method, {})
         if failure == "timeout":
             await asyncio.Event().wait()
         return {
@@ -597,10 +620,10 @@ async def test_owned_page_worker_verification_failure_leaves_it_unadmitted(
     session = Mock(send=AsyncMock(side_effect=send), detach=AsyncMock(), on=Mock())
     identity = Mock(send=AsyncMock(return_value={"targetInfo": {"targetId": "owned"}}), detach=AsyncMock())
     monkeypatch.setattr(context, "new_cdp_session", AsyncMock(side_effect=[identity, session]))
-    monkeypatch.setattr(local_browser_runtime, "_WORKER_BLOCK_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(local_browser_page_guard, "_WORKER_BLOCK_TIMEOUT_SECONDS", 0.05)
     page = await context.new_page()
     if failure == "child":
-        page.frames.append(Mock(evaluate=AsyncMock(return_value=False)))
+        page.frames.append(Mock())
     provider.registry.register(page)
     try:
         await provider.sync_contexts()
@@ -634,7 +657,7 @@ async def test_worker_script_rejects_conflicting_own_property_in_real_chromium(
             session = await page.context.new_cdp_session(page)
             try:
                 with pytest.raises(RuntimeError, match="verify the desktop browser worker guard"):
-                    await local_browser_runtime._block_workers_in_current_documents(page, session)
+                    await local_browser_page_guard._evaluate_proof(session, BROWSER_WORKER_BLOCK_SCRIPT)
             finally:
                 await session.detach()
         finally:

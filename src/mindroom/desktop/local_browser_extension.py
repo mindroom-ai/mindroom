@@ -197,6 +197,12 @@ class ExtensionBrowserController:
             else:
                 self._blocked_tab_ids.discard(tab_id)
 
+    async def refuse_popup(self, target_id: str, page: Page) -> None:
+        """Quarantine a bound popup before asking Chrome to close it if still owned."""
+        if (relay := self.relay) is not None and self.is_bound(target_id, page):
+            self.set_target_blocked(target_id, page, blocked=True)
+            await relay.close_owned_popup(self._target_id_to_chrome_tab[target_id])
+
     def is_bound(self, target_id: str, page: Page) -> bool:
         """Check cached proof against the live relay without another browser round trip."""
         relay = self.relay

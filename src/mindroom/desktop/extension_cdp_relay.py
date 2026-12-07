@@ -399,6 +399,11 @@ class ExtensionCDPRelay:
         if self._tab_sessions.get(chrome_tab_id) is session:
             self._cleanup_and_detach_tab(chrome_tab_id)
 
+    async def close_owned_popup(self, chrome_tab_id: int) -> None:
+        """Let Chrome close a refused popup only if the user has not kept it."""
+        with suppress(ExtensionRPCError, OSError):
+            await self._rpc("tabs.detach", {"tabId": chrome_tab_id, "closeAgentTab": True})
+
     def _spawn(self, coro: Coroutine[Any, Any, Any]) -> None:
         task = asyncio.create_task(coro, name="extension_cdp_relay_task")
         self._background_tasks.add(task)
@@ -858,7 +863,7 @@ class ExtensionCDPRelay:
             self._attach_from_payload(first)
 
     def _attach_popup(self, payload: dict[str, Any]) -> None:
-        # The hub broadcasts popup events; only relays attached to the opener share the popup.
+        # Chrome can finish attaching the popup after the opener and its session are gone.
         opener_id = payload.get("openerTabId")
         opener = self._tab_sessions.get(opener_id) if _is_int(opener_id) else None
         if (
@@ -867,6 +872,8 @@ class ExtensionCDPRelay:
             and _is_int(tab_id := payload.get("tabId"))
         ):
             self._on_owned_popup(tab_id)
+            self._spawn(self.close_owned_popup(tab_id))
+            return  # A refused agent popup need never be published to Playwright.
         if opener is not None and (session := self._attach_from_payload(payload)) is not None:
             session.target_info.setdefault("openerId", opener.target_id)
 

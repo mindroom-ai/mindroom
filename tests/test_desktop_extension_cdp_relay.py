@@ -585,14 +585,15 @@ async def test_page_guard_callers_share_inflight_installation(tmp_path: Path) ->
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("allowed", [True, False], ids=["allowed-landing", "blocked-landing"])
+@pytest.mark.parametrize(("allowed", "close_opener"), [(True, False), (False, False), (True, True)])
 async def test_extension_e2e_refuses_owned_popup(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
     allowed: bool,
+    close_opener: bool,
 ) -> None:
-    """Relay popup provenance refuses the initial document regardless of destination policy."""
+    """Owned popup refusal does not depend on Playwright or the opener surviving attachment."""
     server = await asyncio.start_server(_make_loopback_http_ws_handler([]), "127.0.0.1", 0)
     port = server.sockets[0].getsockname()[1]
     host = "public-popup.example.test" if allowed else "127.0.0.1"
@@ -606,14 +607,24 @@ async def test_extension_e2e_refuses_owned_popup(
             extra_chromium_args=("--no-proxy-server", "--host-resolver-rules=MAP public-popup.example.test 127.0.0.1"),
         ) as (_hub, sim, provider),
     ):
-        opener = (await provider.open_tab(focus=True)).page
-        monkeypatch.setattr(type(opener), "opener", AsyncMock(return_value=None))
+        opener = await provider.open_tab(focus=True)
         [opener_tab_id] = sim.attached_tab_ids
-        async with opener.context.expect_page() as popup_info:
-            await opener.evaluate("url => { window.open(url); }", popup_url)
-            await sim.attach_agent_popup(opener_tab_id, popup_url)
-        popup = await popup_info.value
-        await wait_for_condition(popup.is_closed)
+        assert provider._extension is not None
+        relay = provider._extension.relay
+        assert relay is not None
+
+        async def close_before_event() -> None:
+            await provider.execute("close", {"targetId": opener.target_id})
+            assert opener_tab_id not in relay._tab_sessions
+
+        await opener.page.evaluate("url => { window.open(url); }", popup_url)
+        popup = await sim.attach_agent_popup(
+            opener_tab_id,
+            popup_url,
+            before_announce=close_before_event if close_opener else None,
+        )
+        assert not relay.has_announced_page(popup)
+        await wait_for_condition(lambda: popup not in sim._tab_to_target)
         assert all("/popup" not in tab["url"] for tab in _listed_tabs(await provider.execute("tabs", {})))
 
 
@@ -623,14 +634,14 @@ async def test_extension_e2e_refuses_owned_popup(
     [(True, 0), (False, 1)],
     ids=["ownership-metadata", "legacy-no-metadata"],
 )
-async def test_extension_e2e_recovers_owned_tab_reattach_before_listing(
+async def test_extension_e2e_unproved_reattach_is_not_reloaded(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
     include_ownership: bool,
     expected_lists: int,
 ) -> None:
-    """The first action on a reattached ordinary agent tab is guarded even without a prior listing."""
+    """A document loaded while detached must stay unavailable and unmodified."""
     server_hits: list[bytes] = []
     server = await asyncio.start_server(_make_loopback_http_ws_handler(server_hits), "127.0.0.1", 0)
     host = "owned-reattach.example.test"
@@ -670,23 +681,10 @@ async def test_extension_e2e_recovers_owned_tab_reattach_before_listing(
                 target_id in provider.registry.tabs and provider.registry.tabs[target_id].page.url == f"{base_url}/"
             ),
         )
-        result = await provider.execute(
-            "act",
-            {
-                "targetId": target_id,
-                "request": {
-                    "kind": "evaluate",
-                    "fn": (
-                        f"() => fetch('http://127.0.0.1:{port}/probe', {{mode: 'no-cors'}})"
-                        ".then(() => 'reachable', () => 'blocked')"
-                    ),
-                },
-            },
-        )
-        assert result.payload["result"] == "blocked"
-        assert not any(b" /probe " in hit for hit in server_hits)
-        assert (await provider.execute("snapshot", {"targetId": target_id})).payload["targetId"] == target_id
-        assert provider.registry.tabs[target_id].owns_tab
+        with pytest.raises(PlaywrightBrowserError, match="admission policy"):
+            await provider.execute("snapshot", {"targetId": target_id})
+        assert provider.registry.tabs[target_id].page.url == f"{base_url}/"
+        assert sum(b"GET / " in hit for hit in server_hits) == 1
         assert sim.list_tabs_calls == expected_lists
 
 

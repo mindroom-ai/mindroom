@@ -2950,7 +2950,7 @@ def _install_fake_extension_start(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["cdp", "extension"])
-async def test_owned_popup_is_never_observable_during_or_after_refused_admission(  # noqa: PLR0915 - one admission lifecycle
+async def test_owned_popup_is_never_observable_during_or_after_refused_admission(  # noqa: C901, PLR0915 - one admission lifecycle
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     mode: str,
@@ -2982,6 +2982,12 @@ async def test_owned_popup_is_never_observable_during_or_after_refused_admission
 
     monkeypatch.setattr(popup, "opener", AsyncMock(side_effect=opener))
     monkeypatch.setattr(popup, "close", AsyncMock(side_effect=close))
+
+    async def close_chrome_popup(_tab_id: int) -> None:
+        await popup.close()
+
+    if relay is not None:
+        relay.close_owned_popup = close_chrome_popup
 
     async def denied(action: str, **params: object) -> None:
         with pytest.raises(PlaywrightBrowserError, match="admission policy"):

@@ -27,7 +27,7 @@ from mindroom.desktop.native_messaging_framing import (
 from tests.test_desktop_local_browser import _chromium_keychain_args, _stop_cdp_chromium, _wait_for_cdp_port
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable
+    from collections.abc import AsyncIterator, Awaitable, Callable
 
     from mindroom.desktop.filesystem import DesktopFilesystem
 
@@ -435,7 +435,13 @@ class SimulatedChromeExtension:
             {"t": "event", "method": "extension.stateChanged", "params": [{"paused": True, "attachedTabIds": []}]},
         )
 
-    async def attach_agent_popup(self, opener_tab_id: int, url: str) -> None:
+    async def attach_agent_popup(
+        self,
+        opener_tab_id: int,
+        url: str,
+        *,
+        before_announce: Callable[[], Awaitable[None]] | None = None,
+    ) -> int:
         """Report a real popup using the extension's v1.2 ownership metadata."""
         assert opener_tab_id in self._agent_created_tabs
         opener_id = self._tab_to_target[opener_tab_id]
@@ -456,7 +462,10 @@ class SimulatedChromeExtension:
             "targetInfo": await self._attach_tab_cdp(tab_id),
             "agentCreated": True,
         }
+        if before_announce is not None:
+            await before_announce()
         await self._uds_send({"t": "event", "method": "chrome.tabs.onPopupAttached", "params": [payload]})
+        return tab_id
 
     async def navigate_as_user(self, tab_id: int, url: str) -> None:
         """Navigate directly in Chromium without announcing the tab to the relay."""

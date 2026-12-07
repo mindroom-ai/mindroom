@@ -40,11 +40,11 @@ from mindroom.desktop.browser_contract import (
 )
 from mindroom.desktop.local_browser_actions import ACTION_HANDLERS, run_tab_state
 from mindroom.desktop.local_browser_extension import ExtensionBrowserController
+from mindroom.desktop.local_browser_page_guard import install_browser_page_guards
 from mindroom.desktop.local_browser_runtime import (
     CDPTabProvenance,
     LocalBrowserMode,
     browser_is_connected,
-    install_browser_page_guards,
     load_async_playwright,
     resolve_local_cdp_ws_url,
     resolve_profile_chromium_executable,
@@ -642,38 +642,29 @@ class _LocalPlaywrightDesktopBrowser:
             async with asyncio.timeout(_PAGE_ADMISSION_TIMEOUT_SECONDS):
                 owned, popup, fresh = await self._classify_page(tab)
                 if popup:
-                    self._refuse_popup(tab)
-                    await page.close()
+                    if self._extension is not None:
+                        await self._extension.refuse_popup(tab.target_id, page)
+                    elif (target := self._cdp_targets.target_for(page)) is not None:
+                        self._cdp_targets.popups.add(target)
+                        await page.close()
                     return None
                 if self._is_quarantined(tab):
                     return None
                 if owned:
                     tab.owns_tab = True
-                    recover_url = None
-                    if not fresh:
-                        url = page.url
-                        recover_url = url if url == "about:blank" else await self.validate_url(url)
                     await install_browser_page_guards(
                         page,
                         allow_private_networks=self._allow_private_networks,
                         allow_loopback=self._allow_loopback,
                         resolve_hostnames=True,
                         intercept_redirects=self._mode == "cdp",
-                        recover_url=recover_url,
+                        fresh=fresh,
                     )
-                    if recover_url is not None:
-                        await self.reject_redirected_url(page, recover_url)
                     return "guarded"
         except Exception as exc:
             logger.debug("desktop_browser_admission_failed", error_type=type(exc).__name__)
             return None
         return "user"
-
-    def _refuse_popup(self, tab: page_snapshot.BrowserTabState) -> None:
-        if self._extension is not None:
-            self._extension.set_target_blocked(tab.target_id, tab.page, blocked=True)
-        elif (target := self._cdp_targets.target_for(tab.page)) is not None:
-            self._cdp_targets.popups.add(target)
 
     async def _attach_profile_context(self, context: BrowserContext) -> None:
         def register(page: Page) -> None:
