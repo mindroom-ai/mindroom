@@ -2272,6 +2272,9 @@ async def test_browser_escape_recovery_requires_an_authoritative_empty_inventory
         assert bridge.local_status()["interrupted_by_user"] is True
     await _handle(bridge, _event(_browser_action("tabs", 4)))
     assert _response(transport).ok is (inventory != "failed")
+    if inventory == "hidden":
+        assert _response(transport).result["tabs"] == []
+        assert bridge.local_status()["interrupted_by_user"] is True
     await _handle(bridge, _event(_browser_action("start", 5)))
     recovered = inventory in {"empty", "stopped"}
     assert _response(transport).ok is recovered
@@ -2657,10 +2660,11 @@ async def test_browser_capture_during_prompt_is_a_failed_bridge_call(
     route: str,
 ) -> None:
     """A known pre-dispatch refusal must not become ok=True or an unknown outcome on the wire."""
-    page = SimpleNamespace(screenshot=AsyncMock(), pdf=AsyncMock())
+    page = SimpleNamespace(is_closed=lambda: False, screenshot=AsyncMock(), pdf=AsyncMock())
     tab = BrowserTabState(target_id="tab-1", page=page)
     record_active_dialog(tab, SimpleNamespace(type="prompt", message="Continue?", default_value=""))
     browser = _LocalPlaywrightDesktopBrowser(mode="profile", output_dir=tmp_path)
+    browser.registry.tabs[tab.target_id] = tab
     monkeypatch.setattr(browser, "require_bound_tab", AsyncMock(return_value=(tab.target_id, tab)))
     upload = AsyncMock()
     monkeypatch.setattr("mindroom.desktop.bridge.upload_encrypted_media", upload)

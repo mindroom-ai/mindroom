@@ -6,6 +6,7 @@ import asyncio
 import importlib.util
 import json
 import os
+import re
 import shutil
 import sys
 from contextlib import suppress
@@ -19,13 +20,19 @@ import httpx
 
 from mindroom.atomic_file import atomic_write_bytes_at
 from mindroom.browser.cdp_session import detach_cdp_session
-from mindroom.browser.fetch_guard import run_browser_tool_url_check
+from mindroom.browser.fetch_guard import (
+    browser_paused_request_blocked,
+    continue_or_abort_browser_fetch,
+    continue_or_abort_browser_websocket,
+    run_browser_tool_url_check,
+)
 from mindroom.desktop.browser_contract import (
     MAX_RESULT_CHARS,
     MAX_RESULT_JSON_BYTES,
     PlaywrightBrowserError,
     truncate_result_text,
 )
+from mindroom.desktop.local_browser_page_guard import install_or_verify_worker_guard
 from mindroom.desktop.native_config import NativeBrowserConfig, NativeConfigError, validate_local_cdp_url
 from mindroom.path_confinement import open_directory_within_root
 from mindroom.server_fetch_url import ServerFetchUrlError, is_loopback_url_target, validate_server_fetch_url
@@ -42,6 +49,8 @@ _LOOPBACK_BLOCKED_GUIDANCE = (
     "Enable `Allow localhost & loopback` in Settings -> This Mac -> Browser Control, "
     "or set `browser.allow_loopback: true` in native config and restart the desktop bridge."
 )
+_ALL_WEBSOCKETS_PATTERN = re.compile(r".*")
+_PAUSED_REQUEST_TASKS: set[asyncio.Task[None]] = set()
 _CDP_DISCOVERY_MAX_BYTES = 64 * 1024
 _CDP_DISCOVERY_TIMEOUT_SECONDS = 10.0
 _MACOS_CHROMIUM_BINARIES = (
@@ -261,65 +270,6 @@ def browser_is_connected(browser: Browser) -> bool:
     return bool(checker()) if callable(checker) else True
 
 
-class CDPTabProvenance:
-    """Track Chromium target identities, which outlive Playwright Pages and opener handles."""
-
-    def __init__(self) -> None:
-        self._session: CDPSession | None = None
-        self._pages: WeakKeyDictionary[Page, str] = WeakKeyDictionary()
-        self.owned: set[str] = set()
-        self.popups: set[str] = set()
-        self.redirects: set[str] = set()
-
-    async def watch(self, browser: Browser) -> None:
-        """Subscribe before creating any owned tabs, even if Playwright hasn't published a Page yet."""
-        session = self._session = await browser.new_browser_cdp_session()
-
-        def observe(event: dict[str, Any]) -> None:
-            if self._session is session:
-                self._observe(event["targetInfo"])
-
-        def destroyed(event: dict[str, Any]) -> None:
-            if self._session is session:
-                target_id = event["targetId"]
-                self.owned.discard(target_id)
-                self.popups.discard(target_id)
-                self.redirects.discard(target_id)
-
-        session.on("Target.targetCreated", observe)
-        session.on("Target.targetInfoChanged", observe)
-        session.on("Target.targetDestroyed", destroyed)
-        await session.send("Target.setDiscoverTargets", {"discover": True, "filter": [{"type": "page"}]})
-
-    def disconnect(self) -> None:
-        """Drop the connection, not classifications of targets which may still be alive."""
-        self._session = None  # The Playwright connection owns and releases the session.
-
-    def _observe(self, info: dict[str, Any]) -> None:
-        opener = info.get("openerId")
-        if opener in self.owned or opener in self.popups:
-            self.popups.add(info["targetId"])
-
-    async def identify(self, page: Page) -> str:
-        """Prove the target for this exact Page, never by URL or position in the tab strip."""
-        session = await page.context.new_cdp_session(page)
-        try:
-            info = (await session.send("Target.getTargetInfo"))["targetInfo"]
-            target_id = info["targetId"]
-            if not isinstance(target_id, str) or not target_id:
-                msg = "Could not verify the Chromium target identity."
-                raise RuntimeError(msg)
-        finally:
-            await detach_cdp_session(session, fast=True)
-        self._observe(info)
-        self._pages[page] = target_id
-        return target_id
-
-    def target_for(self, page: Page) -> str | None:
-        """Return the cached, page-scoped proof if available."""
-        return self._pages.get(page)
-
-
 def _json_byte_len(value: object) -> int:
     return len(json.dumps(value, allow_nan=False, separators=(",", ":")).encode())
 
@@ -362,6 +312,161 @@ def write_pdf_artifact(output_dir: Path, pdf_bytes: bytes) -> Path:
     return output_dir / "pdfs" / filename
 
 
+class CDPTabProvenance:
+    """Track Chromium target identities, which outlive Playwright Pages and opener handles."""
+
+    def __init__(self) -> None:
+        self._session: CDPSession | None = None
+        self._pages: WeakKeyDictionary[Page, str] = WeakKeyDictionary()
+        self.owned: set[str] = set()
+        self.popups: set[str] = set()
+        self.redirects: dict[str, object | None] = {}  # None is terminal refusal (a cached-document restore).
+
+    async def watch(self, browser: Browser) -> None:
+        """Subscribe before creating any owned tabs, even if Playwright hasn't published a Page yet."""
+        session = self._session = await browser.new_browser_cdp_session()
+
+        def observe(event: dict[str, Any]) -> None:
+            if self._session is session:
+                self._observe(event["targetInfo"])
+
+        def destroyed(event: dict[str, Any]) -> None:
+            if self._session is session:
+                target_id = event["targetId"]
+                self.owned.discard(target_id)
+                self.popups.discard(target_id)
+                self.redirects.pop(target_id, None)
+
+        session.on("Target.targetCreated", observe)
+        session.on("Target.targetInfoChanged", observe)
+        session.on("Target.targetDestroyed", destroyed)
+        await session.send("Target.setDiscoverTargets", {"discover": True, "filter": [{"type": "page"}]})
+
+    def disconnect(self) -> None:
+        """Drop the connection, not classifications of targets which may still be alive."""
+        self._session = None  # The Playwright connection owns and releases the session.
+
+    def _observe(self, info: dict[str, Any]) -> None:
+        opener = info.get("openerId")
+        if opener in self.owned or opener in self.popups:
+            self.popups.add(info["targetId"])
+
+    async def identify(self, page: Page) -> str:
+        """Prove the target for this exact Page, never by URL or position in the tab strip."""
+        session = await page.context.new_cdp_session(page)
+        try:
+            info = (await session.send("Target.getTargetInfo"))["targetInfo"]
+            target_id = info["targetId"]
+            if not isinstance(target_id, str) or not target_id:
+                msg = "Could not verify the Chromium target identity."
+                raise RuntimeError(msg)
+        finally:
+            await detach_cdp_session(session, fast=True)
+        self._observe(info)
+        self._pages[page] = target_id
+        return target_id
+
+    def target_for(self, page: Page) -> str | None:
+        """Return the cached, page-scoped proof if available."""
+        return self._pages.get(page)
+
+
+async def install_browser_page_guards(
+    page: Page,
+    *,
+    allow_private_networks: bool = False,
+    allow_loopback: bool = False,
+    resolve_hostnames: bool = True,
+    intercept_redirects: bool = False,
+    fresh: bool = True,
+    on_cache_restore: Callable[[], None] | None = None,
+) -> None:
+    """Arm transport guards and prove worker locks before an owned tab can be published."""
+    await page.route(
+        "**/*",
+        lambda route: continue_or_abort_browser_fetch(
+            route,
+            allow_private_networks=allow_private_networks,
+            allow_loopback=allow_loopback,
+            resolve_hostnames=resolve_hostnames,
+        ),
+    )
+    await page.route_web_socket(
+        _ALL_WEBSOCKETS_PATTERN,
+        lambda route: continue_or_abort_browser_websocket(
+            route,
+            allow_private_networks=allow_private_networks,
+            allow_loopback=allow_loopback,
+            resolve_hostnames=resolve_hostnames,
+        ),
+    )
+    session = await page.context.new_cdp_session(page)
+    keep_session = False
+    try:
+        if intercept_redirects:
+            # The extension relay already handles every paused redirect on its primary debugger session.
+            session.on(
+                "Fetch.requestPaused",
+                lambda paused: _spawn_paused_request_check(
+                    session,
+                    paused,
+                    allow_private_networks=allow_private_networks,
+                    allow_loopback=allow_loopback,
+                    resolve_hostnames=resolve_hostnames,
+                ),
+            )
+            # Service worker bypass needs Network enabled (Playwright enables it on the extension session).
+            await session.send("Network.enable", {"maxTotalBufferSize": 0, "maxResourceBufferSize": 0})
+            await session.send(
+                "Fetch.enable",
+                {"patterns": [{"urlPattern": "*", "requestStage": "Request"}], "handleAuthRequests": False},
+            )
+            if on_cache_restore is not None:
+
+                def on_navigated(event: dict[str, Any]) -> None:
+                    if event.get("type") == "BackForwardCacheRestore":
+                        on_cache_restore()
+
+                session.on("Page.frameNavigated", on_navigated)
+                await session.send("Page.enable")
+        await session.send("Network.setBypassServiceWorker", {"bypass": True})
+        await install_or_verify_worker_guard(page, session, fresh=fresh)
+        keep_session = intercept_redirects
+    finally:
+        if not keep_session:
+            await detach_cdp_session(session, fast=True)
+
+
+def _spawn_paused_request_check(
+    session: CDPSession,
+    paused: dict[str, Any],
+    *,
+    allow_private_networks: bool,
+    allow_loopback: bool,
+    resolve_hostnames: bool,
+) -> None:
+    async def settle() -> None:
+        blocked = await browser_paused_request_blocked(
+            paused,
+            allow_private_networks=allow_private_networks,
+            allow_loopback=allow_loopback,
+            resolve_hostnames=resolve_hostnames,
+        )
+        # The page may close while a lookup runs; Chromium then drops the paused request itself.
+        with suppress(Exception):
+            if blocked:
+                await session.send(
+                    "Fetch.failRequest",
+                    {"requestId": paused["requestId"], "errorReason": "BlockedByClient"},
+                )
+            else:
+                await session.send("Fetch.continueRequest", {"requestId": paused["requestId"]})
+
+    task = asyncio.create_task(settle(), name="browser_paused_request_check")
+    _PAUSED_REQUEST_TASKS.add(task)
+    task.add_done_callback(_PAUSED_REQUEST_TASKS.discard)
+
+
 async def validate_local_browser_url(
     raw_url: str,
     *,
@@ -394,6 +499,7 @@ __all__ = [
     "bound_json_value",
     "bound_list_entries",
     "browser_is_connected",
+    "install_browser_page_guards",
     "is_playwright_installed",
     "load_async_playwright",
     "local_browser_runtime_available",

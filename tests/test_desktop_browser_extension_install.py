@@ -163,41 +163,53 @@ def test_inspection_closes_descriptor_when_manifest_is_a_directory(
 
 @pytest.mark.parametrize(
     "entry",
-    ["unrelated", "file", "linked-manifest", "wrong-id", "v2", "non-object", "missing-version", "invalid-version"],
+    [
+        "unrelated-directory",
+        "unrelated-file",
+        "linked-manifest",
+        pytest.param("[]", id="non-object"),
+        pytest.param({"key": "YWJj"}, id="wrong-key"),
+        pytest.param({"manifest_version": 2}, id="v2"),
+        pytest.param({"manifest_version": 3.0}, id="float-mv3"),
+        pytest.param({"manifest_version": None}, id="missing-manifest-version"),
+        pytest.param({"name": None}, id="missing-name"),
+        pytest.param({"name": ""}, id="empty-name"),
+        pytest.param({"name": 1}, id="non-string-name"),
+        pytest.param({"version": None}, id="missing-version"),
+        pytest.param({"version": 1}, id="non-string-version"),
+        pytest.param({"version": "1.bad"}, id="invalid-version"),
+        pytest.param({"version": " 1.2 "}, id="version-whitespace"),
+        pytest.param({"version": "1.02"}, id="leading-zero"),
+        pytest.param({"version": "\uff11.2"}, id="non-ascii-version"),
+        pytest.param({"version": "1.65536"}, id="version-out-of-range"),
+        pytest.param({"version": "0.0"}, id="all-zero-version"),
+        pytest.param({"version": "1.2.3.4.5"}, id="too-many-components"),
+    ],
 )
-def test_install_refuses_unrelated_destinations(tmp_path: Path, entry: str) -> None:
+def test_install_refuses_unrelated_destinations(tmp_path: Path, entry: str | dict[str, object]) -> None:
     """Validation leaves unrelated entries and their directory identity untouched."""
     dest = tmp_path / "extension"
-    if entry == "file":
-        dest.write_text("keep me")
+    if entry == "unrelated-file":
+        sentinel = dest
     else:
         dest.mkdir()
+        sentinel = dest / "keep"
         manifest = dest / "manifest.json"
-        if entry == "linked-manifest":
+        if isinstance(entry, dict):
+            data = json.loads((_bundled_browser_extension_dir() / "manifest.json").read_bytes()) | entry
+            manifest.write_text(json.dumps({key: value for key, value in data.items() if value is not None}))
+        elif entry == "linked-manifest":
             manifest.symlink_to(_bundled_browser_extension_dir() / "manifest.json")
-        elif entry == "non-object":
-            manifest.write_text("[]")
-        elif entry != "unrelated":
-            data = json.loads((_bundled_browser_extension_dir() / "manifest.json").read_bytes())
-            if entry == "missing-version":
-                del data["version"]
-            else:
-                data.update(
-                    {
-                        "wrong-id": {"key": "YWJj"},
-                        "v2": {"manifest_version": 2},
-                        "invalid-version": {"version": "1.bad"},
-                    }[entry],
-                )
-            manifest.write_text(json.dumps(data))
-        (dest / "keep").write_text("keep me")
+        elif entry != "unrelated-directory":
+            manifest.write_text(entry)
+    sentinel.write_text("keep me")
     before = {p: p.lstat().st_ino for p in tmp_path.rglob("*")}
 
     with pytest.raises(ValueError, match="Refusing to replace"):
         install_browser_extension(home=tmp_path, extension_dir=dest)
 
     assert {p: p.lstat().st_ino for p in tmp_path.rglob("*")} == before
-    assert (dest if entry == "file" else dest / "keep").read_text() == "keep me"
+    assert sentinel.read_text() == "keep me"
 
 
 def test_install_accepts_empty_destination_and_valid_upgrade(tmp_path: Path) -> None:
@@ -205,21 +217,34 @@ def test_install_accepts_empty_destination_and_valid_upgrade(tmp_path: Path) -> 
     dest = tmp_path / "extension"
     dest.mkdir()
     _sync_browser_extension_dir(dest)
+    manifest = dest / "manifest.json"
+    bundled = manifest.read_bytes()
+    manifest.write_text(json.dumps(json.loads(bundled) | {"version": "0.0.65535.0"}))
     (dest / "obsolete").touch()
     _sync_browser_extension_dir(dest)
     assert not (dest / "obsolete").exists()
+    assert manifest.read_bytes() == bundled
+    assert list(tmp_path.iterdir()) == [dest]
+
+
+@pytest.mark.parametrize("dangling_symlink", [False, True])
+def test_install_accepts_missing_destination_or_dangling_symlink(tmp_path: Path, *, dangling_symlink: bool) -> None:
+    """A fresh install never writes into a final symlink's referent."""
+    dest = tmp_path / "extension"
+    if dangling_symlink:
+        dest.symlink_to(tmp_path / "missing", target_is_directory=True)
+
+    assert _sync_browser_extension_dir(dest) == dest
+    assert not dest.is_symlink()
     assert (dest / "manifest.json").is_file()
     assert list(tmp_path.iterdir()) == [dest]
 
 
-@pytest.mark.parametrize("obstructed", [False, True])
 def test_install_does_not_delete_unrelated_directory_that_appears_during_staging(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    *,
-    obstructed: bool,
 ) -> None:
-    """A directory moved into backup must be validated even when the initial path was missing."""
+    """Validate the moved directory and preserve it when rollback is obstructed."""
     dest = tmp_path / "extension"
     copytree, rename = shutil.copytree, Path.rename
 
@@ -233,7 +258,7 @@ def test_install_does_not_delete_unrelated_directory_that_appears_during_staging
 
     def move_with_obstruction(path: Path, target: Path) -> Path:
         result = rename(path, target)
-        if path == dest and obstructed:
+        if path == dest:
             dest.mkdir()
             (dest / "winner").touch()
         return result
@@ -244,10 +269,6 @@ def test_install_does_not_delete_unrelated_directory_that_appears_during_staging
         _sync_browser_extension_dir(dest)
 
     assert not list(tmp_path.glob(".extension.staging-*"))
-    if obstructed:
-        [backup] = tmp_path.glob(".extension.backup-*")
-        assert (dest / "winner").is_file()
-        assert (backup / "unrelated").read_text() == "keep me"
-    else:
-        assert not list(tmp_path.glob(".extension.backup-*"))
-        assert (dest / "unrelated").read_text() == "keep me"
+    [backup] = tmp_path.glob(".extension.backup-*")
+    assert list(dest.iterdir()) == [dest / "winner"]
+    assert (backup / "unrelated").read_text() == "keep me"

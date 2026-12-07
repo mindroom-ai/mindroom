@@ -3,23 +3,25 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import suppress
+from contextlib import AsyncExitStack, suppress
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from playwright.async_api import async_playwright
 
 from mindroom.browser import fetch_guard
 from mindroom.browser.fetch_guard import BROWSER_WORKER_BLOCK_SCRIPT, browser_paused_request_blocked
-from mindroom.browser.input_authority import BROWSER_INPUT_GUARD, BrowserInputDeniedError, BrowserInputGuard
+from mindroom.browser.input_authority import BROWSER_INPUT_GUARD, BrowserInputGuard
 from mindroom.desktop import local_browser_page_guard
-from mindroom.desktop.browser_contract import PlaywrightBrowserError
+from mindroom.desktop.browser_contract import PlaywrightActionOutcomeUnknownError, PlaywrightBrowserError
 from mindroom.desktop.local_browser import _LocalPlaywrightDesktopBrowser
-from mindroom.desktop.local_browser_page_guard import install_browser_page_guards
+from mindroom.desktop.local_browser_runtime import install_browser_page_guards
 from tests.desktop_extension_sim import extension_e2e_harness, wait_for_condition
 from tests.test_desktop_local_browser import (
     _FakeBrowser,
     _FakeContext,
+    _FakePage,
     _launch_cdp_chromium,
     _patch_fake_dns,
     _probe_page_fetch,
@@ -29,22 +31,23 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-    from playwright.async_api import Page
+    from playwright.async_api import Frame, Page
 
     from mindroom.desktop.browser_contract import BrowserProviderResult
+    from tests.desktop_extension_sim import SimulatedChromeExtension
 
 
 _PUBLIC_HOST = "public-redirect.example.test"
 _CHILD_HOST = "isolated-child.other.test"
 _REDIRECT_CODES = (301, 302, 307, 308)
 _PRIVATE_TITLE = "Private page"
-_BATCH_INPUT = '<label>Next view <input id="next"></label>'
 _INTERACTION_PAGES = {
     "/confirm": "<title>Confirmation page</title><script>window.confirmed = confirm('Confirmation text');</script>",
+    "/confirm-start": '<a id="advance" href="/confirm">Advance</a>',
     "/batch": '<a id="advance" href="/batch-next">Advance</a>',
-    "/batch?fragment": '<a id="advance" href="#next">Advance</a>' + _BATCH_INPUT,
-    "/batch-next": _BATCH_INPUT,
+    "/batch-next": '<label>Next view <input id="next"></label>',
 }
+_REMEMBER_CACHE_RESTORE = "addEventListener('pageshow', event => { window.restoredFromCache = event.persisted; })"
 _SERVICE_WORKER_JS = """
 self.addEventListener("install", (event) => {
   event.waitUntil(fetch("http://127.0.0.1:PORT/secret?from-sw", {mode: "no-cors"}).catch(() => null));
@@ -63,7 +66,7 @@ Object.defineProperty = (target, name, descriptor) =>
     name === "SharedWorker" ? target : define(target, name, descriptor);
 window.lockedBeforePageScript = typeof SharedWorker === "undefined";
 </script>
-<iframe sandbox="allow-scripts" srcdoc="<p>Sandboxed child</p>"></iframe>"""
+<iframe name="sandboxed" sandbox="allow-scripts" srcdoc="<p>Sandboxed child</p>"></iframe>"""
 _OWNED_WORKER_STATE_JS = """() => {
   const locks = {register: undefined, getRegistration: undefined, getRegistrations: undefined,
                 ready: undefined, controller: null};
@@ -109,8 +112,7 @@ def _make_redirect_handler(
             content_type, body = "text/plain", "from-network"
         elif route == "/sandboxed":
             body = _SANDBOXED_PAGE + f'<input id="draft"><p id="method">{lines[0].split()[0]}</p>'
-            if path.endswith("?oopif"):
-                body += f'<iframe src="http://{_CHILD_HOST}:{port}/child"></iframe>'
+            body += f'<iframe src="http://{_CHILD_HOST}:{port}/child"></iframe>'
         elif route == "/allowed" and hold_allowed is not None:
             requested, respond = hold_allowed
             requested.set()
@@ -235,6 +237,7 @@ async def test_page_guard_cdp_session_is_detached_unless_it_intercepts(
     page = Mock(
         url="about:blank",
         main_frame=main_frame,
+        is_closed=Mock(return_value=False),
         route=AsyncMock(),
         route_web_socket=AsyncMock(),
         add_init_script=AsyncMock(),
@@ -242,7 +245,7 @@ async def test_page_guard_cdp_session_is_detached_unless_it_intercepts(
         context=Mock(new_cdp_session=AsyncMock(return_value=session)),
     )
     if fail_on is None:
-        await install_browser_page_guards(page, intercept_redirects=intercept_redirects)
+        assert await install_browser_page_guards(page, intercept_redirects=intercept_redirects) is None
     else:
         with pytest.raises(RuntimeError, match="failed"):
             await install_browser_page_guards(page, intercept_redirects=intercept_redirects)
@@ -287,16 +290,21 @@ async def test_reject_redirected_url_blanks_only_blocked_cdp_destinations(
         allow_loopback=allow_loopback,
         headless=True,
     )
-    page = Mock(url=final_url, goto=AsyncMock())
+    context = _FakeContext([_FakePage(url=final_url)])
+    [page] = context.pages
+    tab = provider.registry.tabs[provider.registry.register(page)]
+    if mode == "cdp":
+        await provider._cdp_targets.identify(page)
     if blanked:
         with pytest.raises(PlaywrightBrowserError, match="redirected to a destination blocked"):
-            await provider.reject_redirected_url(page, "http://93.184.216.34/start")  # type: ignore[arg-type]
-        page.goto.assert_awaited_once_with("about:blank")
+            await provider.reject_redirected_url(tab, "http://93.184.216.34/start")
+        assert page.url == "about:blank"
+        assert not provider._is_quarantined(tab)
     else:
-        await provider.reject_redirected_url(page, "http://93.184.216.34/start")  # type: ignore[arg-type]
-        page.goto.assert_not_awaited()
+        await provider.reject_redirected_url(tab, "http://93.184.216.34/start")
+        assert page.url == final_url
     # A final URL equal to the already validated request is never rechecked.
-    await provider.reject_redirected_url(page, final_url)  # type: ignore[arg-type]
+    await provider.reject_redirected_url(tab, page.url)
 
 
 _STRICT_OUTCOMES = ["open:blocked", "fetch:blocked", "xhr:blocked", "navigate:blocked"]
@@ -379,6 +387,17 @@ async def test_cdp_owned_tab_bypasses_service_workers_while_user_tab_stays_exemp
                 assert await owned_page.evaluate(_OWNED_WORKER_STATE_JS) is True
                 assert await owned_page.evaluate("async () => (await fetch('/probe')).text()") == "from-network"
 
+                # A conflicting own property cannot be hidden by locking only the prototype.
+                await user_page.evaluate("""() => { Object.defineProperty(navigator.serviceWorker, 'register', {
+                    value: () => {}, writable: false, configurable: false,
+                }); }""")
+                session = await user_page.context.new_cdp_session(user_page)
+                try:
+                    with pytest.raises(RuntimeError, match="verify the desktop browser worker guard"):
+                        await local_browser_page_guard._evaluate_proof(session, BROWSER_WORKER_BLOCK_SCRIPT)
+                finally:
+                    await session.detach()
+
                 # A redirect on the user tab still reaches the server, but its blocked result is never returned.
                 hits.clear()
                 with pytest.raises(PlaywrightBrowserError, match="redirected to a destination blocked"):
@@ -436,19 +455,15 @@ async def test_extension_owned_tab_blocks_redirect_hops_to_loopback_in_real_chro
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("oopif", [False, True])
 async def test_extension_readmits_sandboxed_post_result_without_navigating(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    *,
-    oopif: bool,
 ) -> None:
-    """A lazy read preserves a verified POST result, unsaved input, and navigation history."""
+    """Rebind preserves the POST result with sandboxed and OOPIF children, but refuses an unstamped child."""
     hits: list[str] = []
     server = await asyncio.start_server(_make_redirect_handler(hits), "127.0.0.1", 0)
     public = f"http://{_PUBLIC_HOST}:{server.sockets[0].getsockname()[1]}"
-    path = "/sandboxed?oopif" if oopif else "/sandboxed"
-    url = f"{public}{path}"
+    url = f"{public}/sandboxed"
     _patch_fake_dns(monkeypatch, {_PUBLIC_HOST: "93.184.216.34", _CHILD_HOST: "93.184.216.34"})
     mapping = f"--host-resolver-rules=MAP {_PUBLIC_HOST} 127.0.0.1,MAP {_CHILD_HOST} 127.0.0.1"
     async with (
@@ -457,9 +472,10 @@ async def test_extension_readmits_sandboxed_post_result_without_navigating(
             tmp_path,
             allow_private_networks=False,
             extra_chromium_args=("--no-proxy-server", mapping, f"--unsafely-treat-insecure-origin-as-secure={public}"),
-        ) as (_hub, _sim, provider),
+        ) as (_hub, sim, provider),
     ):
         opened = await provider.open_tab(focus=True)
+        [tab_id] = sim.attached_tab_ids
         page = opened.page
         await page.goto(f"{public}/before")
         async with page.expect_navigation():
@@ -475,51 +491,56 @@ async def test_extension_readmits_sandboxed_post_result_without_navigating(
             )
         await page.locator("#draft").fill("unsaved draft")
         history = await page.evaluate("history.length")
-        assert await page.locator("#method").text_content() == "POST"
-        assert provider._playwright is not None
-        await provider._playwright.stop()
-        await wait_for_condition(lambda: not provider.running)
 
-        assert (await provider.execute("snapshot", {"targetId": opened.target_id})).payload[
-            "targetId"
-        ] == opened.target_id
-        tab = provider.registry.tabs[opened.target_id]
-        assert tab.page is not page
-        assert await tab.page.locator("#draft").input_value() == "unsaved draft"
-        assert await tab.page.locator("#method").text_content() == "POST"
-        assert await tab.page.evaluate("history.length") == history
-        await tab.page.wait_for_load_state()
-        assert tab.page.url == url
-        assert await tab.page.evaluate("window.lockedBeforePageScript") is True
-        assert await tab.page.evaluate(_OWNED_WORKER_STATE_JS) is True
-        children = tab.page.main_frame.child_frames
-        assert len(children) == 1 + int(oopif)
-        child = next(frame for frame in children if frame.url == "about:srcdoc")
-        assert (
-            await child.evaluate("""() => {
-          try { navigator.serviceWorker; } catch (error) {
-            const shared = Object.getOwnPropertyDescriptor(globalThis, 'SharedWorker');
-            return error.name === 'SecurityError' && shared.value === undefined && !shared.configurable &&
-              !Object.getOwnPropertyDescriptor(ServiceWorkerContainer.prototype, 'register').configurable;
-          }
-          return false;
-        }""")
-            is True
+        async def detach_bridge() -> None:
+            assert provider._playwright is not None
+            await provider._playwright.stop()
+            await wait_for_condition(lambda: not provider.running and not sim.attached_tab_ids)
+
+        params = {"targetId": opened.target_id}
+        await detach_bridge()
+        assert (await provider.execute("snapshot", params)).payload["targetId"] == opened.target_id
+        rebound = provider.registry.tabs[opened.target_id].page
+        assert rebound is not page
+        assert rebound.url == url
+        assert len(rebound.main_frame.child_frames) == 2
+        assert rebound.frame(name="sandboxed") is not None
+        assert await rebound.locator("#draft").input_value() == "unsaved draft"
+        assert await rebound.locator("#method").text_content() == "POST"
+        assert await rebound.evaluate("history.length") == history
+        assert await rebound.evaluate("window.lockedBeforePageScript") is True
+
+        # Load a real unstamped child while detached, leaving the stamped root and existing children in place.
+        await detach_bridge()
+        await sim._attach_tab_cdp(tab_id)
+        result = await sim._cdp_send(
+            "Runtime.evaluate",
+            {
+                "expression": """new Promise(resolve => {
+                    const child = document.createElement('iframe');
+                    child.srcdoc = '<p>Late child</p>';
+                    child.onload = () => resolve(typeof child.contentWindow.SharedWorker === 'function');
+                    document.body.append(child);
+                })""",
+                "awaitPromise": True,
+                "returnByValue": True,
+            },
+            session_id=sim._tab_to_cdp_sid[tab_id],
         )
-        assert (await provider.execute("snapshot", {"targetId": opened.target_id})).payload[
-            "targetId"
-        ] == opened.target_id
-        assert hits.count(path) == 1
+        assert result["result"]["value"] is True
+        with pytest.raises(PlaywrightBrowserError, match="admission policy"):
+            await provider.execute("snapshot", params)
+        assert provider.registry.tabs[opened.target_id].page.url == url
+        assert hits.count("/sandboxed") == 1
+        assert hits.count("/child") == 1
 
 
 async def _with_browser_grant(
     provider: _LocalPlaywrightDesktopBrowser,
     action: str,
     parameters: dict[str, object],
-    *,
-    check: Callable[[], None] = lambda: None,
 ) -> BrowserProviderResult:
-    token = BROWSER_INPUT_GUARD.set(BrowserInputGuard(check, lambda: False, lambda _: None))
+    token = BROWSER_INPUT_GUARD.set(BrowserInputGuard(lambda: None, lambda: False, lambda _: None))
     try:
         return await provider.execute(action, parameters)
     finally:
@@ -527,162 +548,178 @@ async def _with_browser_grant(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("armed", [True, False])
-async def test_extension_can_answer_navigation_confirmation(tmp_path: Path, *, armed: bool) -> None:
-    """A navigation modal cannot prevent an authorized answer or expose an unverified document."""
+@pytest.mark.parametrize("action", ["navigate", "act"])
+async def test_extension_can_answer_navigation_confirmation(tmp_path: Path, action: str) -> None:
+    """Both navigate and a click that navigates let a granted answer resolve the resulting dialog on the same tab."""
     server = await asyncio.start_server(_make_redirect_handler([]), "127.0.0.1", 0)
-    url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/confirm"
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
     async with server, extension_e2e_harness(tmp_path) as (_hub, _sim, provider):
         tab = await provider.open_tab(focus=True)
         target = {"targetId": tab.target_id}
-        answer = {**target, "accept": True}
-        if armed:
-            assert (await _with_browser_grant(provider, "dialog", answer)).payload["armed"] is True
-
-        result = await _with_browser_grant(provider, "navigate", {**target, "targetUrl": url})
-        if armed:
-            assert result.payload["url"] == url
+        params: dict[str, object]
+        if action == "act":
+            await _with_browser_grant(provider, "navigate", {**target, "targetUrl": f"{base}/confirm-start"})
+            params = {**target, "request": {"kind": "click", "ref": "#advance"}}
         else:
-            assert result.payload["interruptedByDialog"] is True
-            assert not {"url", "title", "dialog", "snapshot"} & result.payload.keys()
-            with pytest.raises(PlaywrightBrowserError, match="admission policy"):
-                await provider.execute("snapshot", target)
+            params = {**target, "targetUrl": f"{base}/confirm"}
 
-            def deny() -> None:
-                msg = "Control grant revoked"
-                raise BrowserInputDeniedError(msg)
-
-            with pytest.raises(BrowserInputDeniedError, match="Control grant revoked"):
-                await _with_browser_grant(provider, "dialog", answer, check=deny)
-            assert tab.active_dialog is not None
-            assert (await _with_browser_grant(provider, "dialog", answer)).payload["resolved"] is True
-
+        result = await _with_browser_grant(provider, action, params)
+        assert result.payload["targetId"] == tab.target_id
+        assert result.payload["interruptedByDialog"] is True
+        assert result.payload["dialog"] == {"type": "confirm", "message": "Confirmation text", "defaultValue": ""}
+        assert (await _with_browser_grant(provider, "dialog", {**target, "accept": True})).payload["resolved"] is True
         assert tab.active_dialog is None
+        assert tab.page.url == f"{base}/confirm"
         assert await tab.page.evaluate("window.confirmed") is True
         assert (await provider.execute("snapshot", target)).payload["targetId"] == tab.target_id
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("transition", ["fragment", "document", "unverified-document"])
-async def test_extension_batch_rechecks_document_before_next_step(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    transition: str,
-) -> None:
-    """Continue a batch on a proven document and report only completed steps if proof fails."""
+@pytest.mark.parametrize("refused", [False, True], ids=["ordinary-navigation", "target-refused"])
+async def test_extension_batch_navigation_then_input(tmp_path: Path, *, refused: bool) -> None:
+    """Ordinary navigation allows the next input; a transport refusal exposes no failure snapshot or further input."""
     server = await asyncio.start_server(_make_redirect_handler([]), "127.0.0.1", 0)
-    query = "?fragment" if transition == "fragment" else ""
-    url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/batch{query}"
+    url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/batch"
     async with server, extension_e2e_harness(tmp_path) as (_hub, _sim, provider):
         tab = await provider.open_tab(focus=True)
         target = {"targetId": tab.target_id}
         await _with_browser_grant(provider, "navigate", {**target, "targetUrl": url})
-        if transition == "unverified-document":
-            proof = provider._page_admission(tab.page)
-            assert isinstance(proof, local_browser_page_guard.BrowserDocumentGuard)
-            monkeypatch.setattr(proof, "refresh", AsyncMock())  # Simulate an unavailable native proof.
-        result = await _with_browser_grant(
-            provider,
-            "act",
-            {
-                **target,
-                "request": {
-                    "kind": "batch",
-                    "steps": [
-                        {"kind": "click", "ref": "#advance"},
-                        {"kind": "wait", "text": "Next view"},
-                        {"kind": "fill", "fields": [{"ref": "#next", "value": "filled"}]},
-                    ],
-                },
+        params: dict[str, object] = {
+            **target,
+            "request": {
+                "kind": "batch",
+                "steps": [
+                    {"kind": "click", "ref": "#advance"},
+                    {"kind": "wait", "text": "Next view"},
+                    {"kind": "fill", "fields": [{"ref": "#next", "value": "filled"}]},
+                ],
             },
-        )
-        if transition == "unverified-document":
-            assert result.payload["status"] == "error"
-            assert result.payload["action_outcome"] == "partial"
-            assert result.payload["completedSteps"] in {1, 2}
-            assert "snapshot" not in result.payload
+        }
+        if refused:
+            controller = provider._extension
+            assert controller is not None
+            quarantine = controller.bind_redirect_quarantine(tab.target_id, tab.page)
+            assert quarantine is not None
+
+            def block_on_commit(frame: Frame) -> None:
+                if frame is tab.page.main_frame and frame.url == f"{url}-next":
+                    # Leave the real redirect quarantine unsettled to simulate a transport refusal.
+                    quarantine()
+
+            tab.page.on("framenavigated", block_on_commit)
+            with pytest.raises(PlaywrightActionOutcomeUnknownError, match="admission policy"):
+                await _with_browser_grant(provider, "act", params)
+            assert controller.is_target_blocked(tab.target_id)
             assert await tab.page.locator("#next").input_value() == ""
         else:
+            result = await _with_browser_grant(provider, "act", params)
             assert result.payload["status"] == "ok"
             assert result.payload["completedSteps"] == 3
             assert await tab.page.locator("#next").input_value() == "filled"
+        assert tab.page.url == f"{url}-next"
+
+
+async def _prepare_extension_cached_entry(
+    provider: _LocalPlaywrightDesktopBrowser,
+    sim: SimulatedChromeExtension,
+    guarded: str,
+    unguarded: str,
+) -> str:
+    opened = await provider.open_tab(focus=True)
+    [tab_id] = sim.attached_tab_ids
+    await opened.page.goto(guarded)
+    assert provider._playwright is not None
+    await provider._playwright.stop()
+    await wait_for_condition(lambda: not provider.running and not sim.attached_tab_ids)
+    await sim.navigate_as_user(tab_id, unguarded)
+    session_id = sim._tab_to_cdp_sid[tab_id]
+    await wait_for_condition(lambda: sim._target_infos[sim._tab_to_target[tab_id]]["url"] == unguarded)
+    await sim._cdp_send("Runtime.evaluate", {"expression": _REMEMBER_CACHE_RESTORE}, session_id=session_id)
+    history = await sim._cdp_send("Page.getNavigationHistory", {}, session_id=session_id)
+    [entry] = [entry for entry in history["entries"] if entry["url"] == guarded]
+    await sim._cdp_send("Page.navigateToHistoryEntry", {"entryId": entry["id"]}, session_id=session_id)
+    await wait_for_condition(lambda: sim._target_infos[sim._tab_to_target[tab_id]]["url"] == guarded)
+    return opened.target_id
 
 
 @pytest.mark.asyncio
-async def test_extension_rechecks_documents_restored_from_bfcache(tmp_path: Path) -> None:
-    """Reattaching on a guarded history entry must not authorize other cached documents."""
+@pytest.mark.parametrize("mode", ["extension", "cdp"])
+async def test_cached_restore_on_rebound_owned_tab_refuses_target_without_navigation(
+    tmp_path: Path,
+    mode: str,
+) -> None:
+    """Restoring a cached document on a rebound owned tab permanently refuses that target without changing history."""
     hits: list[str] = []
     server = await asyncio.start_server(_make_redirect_handler(hits), "127.0.0.1", 0)
     base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
     guarded, unguarded = (f"{base}/{path}" for path in ("guarded", "unguarded"))
-    async with (
-        server,
-        extension_e2e_harness(
-            tmp_path,
-            extra_chromium_args=("--enable-features=BackForwardCache",),
-        ) as (_hub, sim, provider),
-    ):
-        opened = await provider.open_tab(focus=True)
-        [tab_id] = sim.attached_tab_ids
-        await opened.page.goto(guarded)
-        assert provider._playwright is not None
-        await provider._playwright.stop()
-        await wait_for_condition(lambda: not provider.running)
-        await sim.navigate_as_user(tab_id, unguarded)
-        session_id = sim._tab_to_cdp_sid[tab_id]
-        await sim._cdp_send(
-            "Runtime.evaluate",
-            {
-                "expression": "addEventListener('pageshow', event => { window.restoredFromCache = event.persisted; })",
-            },
-            session_id=session_id,
-        )
-        history = await sim._cdp_send("Page.getNavigationHistory", {}, session_id=session_id)
-        [guarded_entry] = [entry for entry in history["entries"] if entry["url"] == guarded]
-        await sim._cdp_send("Page.navigateToHistoryEntry", {"entryId": guarded_entry["id"]}, session_id=session_id)
-        await wait_for_condition(lambda: sim._target_infos[sim._tab_to_target[tab_id]]["url"] == guarded)
+    flags = ("--enable-features=BackForwardCache",)
+    async with server, AsyncExitStack() as stack:
+        if mode == "extension":
+            _, sim, provider = await stack.enter_async_context(
+                extension_e2e_harness(tmp_path, extra_chromium_args=flags),
+            )
+            target_id = await _prepare_extension_cached_entry(provider, sim, guarded, unguarded)
+        else:
+            cdp_url = await stack.enter_async_context(
+                _launch_cdp_chromium(tmp_path, "about:blank", name="bfcache", extra_args=flags),
+            )
+            provider = _LocalPlaywrightDesktopBrowser(
+                mode="cdp",
+                cdp_url=cdp_url,
+                output_dir=tmp_path,
+                allow_loopback=True,
+            )
+            stack.push_async_callback(provider.close)
+            original = await provider.execute("open", {"targetUrl": guarded})
+            await provider.execute("stop", {})
+            async with async_playwright() as playwright:
+                browser = await playwright.chromium.connect_over_cdp(cdp_url, no_defaults=True)
+                [user_page] = [page for page in browser.contexts[0].pages if page.url == guarded]
+                await user_page.goto(unguarded)
+                await user_page.evaluate(_REMEMBER_CACHE_RESTORE)
+                await user_page.go_back(wait_until="commit")
+            await provider.execute("start", {})
+            [target_id] = [key for key, tab in provider.registry.tabs.items() if tab.page.url == guarded]
+            assert target_id != original.payload["targetId"]
 
-        params = {"targetId": opened.target_id}
-        assert (await provider.execute("snapshot", params)).payload["targetId"] == opened.target_id
-        tab = provider.registry.tabs[opened.target_id]
+        params = {"targetId": target_id}
+        assert (await provider.execute("snapshot", params)).payload["targetId"] == target_id
+        tab = provider.registry.tabs[target_id]
+        history_length = await tab.page.evaluate("history.length")
+        navigation_hits = [path for path in hits if path in {"/guarded", "/unguarded"}]
+        assert navigation_hits.count("/unguarded") == 1
         await tab.page.go_forward(wait_until="commit")
         await tab.page.wait_for_function("window.restoredFromCache === true")
         assert tab.page.url == unguarded
-        assert not provider.tab_is_admitted(tab)
-        await tab.page.evaluate("console.log('unverified history entry')")
+        await wait_for_condition(lambda: not provider.tab_is_admitted(tab))
+        async with tab.page.expect_console_message(lambda message: message.text == "restored cached entry"):
+            await tab.page.evaluate("console.log('restored cached entry')")
         with pytest.raises(PlaywrightBrowserError, match="admission policy"):
             await provider.execute("snapshot", params)
         tabs = (await provider.execute("tabs", {})).payload["tabs"]
         assert isinstance(tabs, list)
-        assert all(entry["targetId"] != opened.target_id for entry in tabs)
+        assert all(entry["targetId"] != target_id for entry in tabs)
         assert (await provider.execute("console", {})).payload["entries"] == []
-        with pytest.raises(PlaywrightBrowserError, match="admission policy"):
-            await provider.execute("focus", params)
+        assert await tab.page.evaluate("history.length") == history_length
 
         await tab.page.go_back(wait_until="commit")
-        assert (await provider.execute("snapshot", params)).payload["targetId"] == opened.target_id
-        assert "unverified history entry" not in str((await provider.execute("console", params)).payload["entries"])
-        assert await tab.page.evaluate("history.length") == len(history["entries"])
-        assert hits.count("/unguarded") == 1
+        assert tab.page.url == guarded
+        with pytest.raises(PlaywrightBrowserError, match="admission policy"):
+            await provider.execute("snapshot", params)
+        assert await tab.page.evaluate("history.length") == history_length
+        assert [path for path in hits if path in {"/guarded", "/unguarded"}] == navigation_hits
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("landing", "close_opener", "features"),
-    [("/allowed", False, ""), ("/r302", False, ""), ("/allowed", True, ""), ("/allowed", True, "noopener")],
-)
 async def test_cdp_refuses_owned_popup_in_real_chromium(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    landing: str,
-    features: str,
-    *,
-    close_opener: bool,
 ) -> None:
-    """Refuse popups even when their first response comes after the opener has closed."""
+    """Refuse a noopener popup to an allowed URL whose response arrives after the opener is gone."""
     hits: list[str] = []
     request_started, respond = asyncio.Event(), asyncio.Event()
-    handle = _make_redirect_handler(hits, hold_allowed=(request_started, respond) if close_opener else None)
+    handle = _make_redirect_handler(hits, hold_allowed=(request_started, respond))
     server = await asyncio.start_server(handle, "127.0.0.1", 0)
     public = f"http://{_PUBLIC_HOST}:{server.sockets[0].getsockname()[1]}"
     _patch_fake_dns(monkeypatch, {_PUBLIC_HOST: "93.184.216.34"})
@@ -693,20 +730,18 @@ async def test_cdp_refuses_owned_popup_in_real_chromium(
             opener = provider.registry.tabs[str(opened.payload["targetId"])].page
             async with opener.context.expect_page() as popup_info:
                 await opener.evaluate(
-                    "([url, features]) => { window.open(url, '_blank', features); }",
-                    [f"{public}{landing}", features],
+                    "url => { window.open(url, '_blank', 'noopener'); }",
+                    f"{public}/allowed",
                 )
-                if close_opener:
-                    async with asyncio.timeout(5):
-                        await request_started.wait()
-                        await opener.close()
-                    respond.set()
+                async with asyncio.timeout(5):
+                    await request_started.wait()
+                    await opener.close()
+                respond.set()
             popup = await popup_info.value
             await wait_for_condition(popup.is_closed)
-            if close_opener:
-                assert await popup.opener() is None
+            assert await popup.opener() is None
             assert all(tab.page is not popup for tab in provider.registry.tabs.values())
-            assert hits.count(landing) == 1
+            assert hits.count("/allowed") == 1
         finally:
             respond.set()
             await provider.close()
@@ -754,77 +789,35 @@ async def test_cdp_failed_redirect_blanking_survives_stop_start(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["exception", "non-true", "timeout", "child"])
+@pytest.mark.parametrize("failure", ["exception-with-result", "non-boolean-true", "timeout"])
 async def test_owned_page_worker_verification_failure_leaves_it_unadmitted(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     failure: str,
 ) -> None:
-    """Incomplete CDP or child-frame verification is never enough to admit an owned Page."""
+    """Only an actual boolean true from the fresh page's native worker check admits it."""
     context = _FakeContext()
     provider = _LocalPlaywrightDesktopBrowser(mode="cdp", output_dir=tmp_path, cdp_url="http://localhost:9222")
     provider._browser = _FakeBrowser([context])
 
     async def send(method: str, _params: object = None) -> dict[str, Any]:
         if method != "Runtime.evaluate":
-            return {
-                "Page.getFrameTree": {
-                    "frameTree": {"frame": {"id": "root"}, "childFrames": [{"frame": {"id": "child"}}]},
-                },
-                "DOM.getFrameOwner": {"backendNodeId": 1},
-                "DOM.describeNode": {"node": {"contentDocument": {"backendNodeId": 2}}},
-                "DOM.resolveNode": {"object": {"objectId": "child-document"}},
-                "Runtime.getProperties": {"privateProperties": []},
-            }.get(method, {})
+            return {}
         if failure == "timeout":
             await asyncio.Event().wait()
-        return {
-            "exception": {"exceptionDetails": {}, "result": {"value": True}},
-            "non-true": {"result": {"value": 1}},
-        }.get(failure, {"result": {"value": True}})
+        if failure == "exception-with-result":
+            return {"exceptionDetails": {}, "result": {"value": True}}
+        return {"result": {"value": 1}}
 
     session = Mock(send=AsyncMock(side_effect=send), detach=AsyncMock(), on=Mock())
     identity = Mock(send=AsyncMock(return_value={"targetInfo": {"targetId": "owned"}}), detach=AsyncMock())
     monkeypatch.setattr(context, "new_cdp_session", AsyncMock(side_effect=[identity, session]))
     monkeypatch.setattr(local_browser_page_guard, "_WORKER_BLOCK_TIMEOUT_SECONDS", 0.05)
-    page = await context.new_page()
-    if failure == "child":
-        page.frames.append(Mock())
-    provider.registry.register(page)
     try:
-        await provider.sync_contexts()
-        [target_id] = provider.registry.tabs
         with pytest.raises(PlaywrightBrowserError, match="admission policy"):
-            await provider.execute("snapshot", {"targetId": target_id})
+            await provider.open_tab(focus=True)
         assert await provider.list_tabs() == ([], False)
+        assert any(call.args[0] == "Runtime.evaluate" for call in session.send.await_args_list)
         session.detach.assert_awaited_once()
     finally:
         await provider.close()
-
-
-@pytest.mark.asyncio
-async def test_worker_script_rejects_conflicting_own_property_in_real_chromium(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """A conflicting own property cannot be hidden by locking only the prototype."""
-    server = await asyncio.start_server(_make_redirect_handler([]), "127.0.0.1", 0)
-    url = f"http://{_PUBLIC_HOST}:{server.sockets[0].getsockname()[1]}"
-    _patch_fake_dns(monkeypatch, {_PUBLIC_HOST: "93.184.216.34"})
-    args = _chromium_args(f"--unsafely-treat-insecure-origin-as-secure={url}")
-    async with server, _launch_cdp_chromium(tmp_path, f"{url}/user", name="worker-conflict", extra_args=args) as cdp:
-        provider = _LocalPlaywrightDesktopBrowser(mode="cdp", output_dir=tmp_path, cdp_url=cdp)
-        try:
-            await provider.execute("start", {})
-            _, page = await _wait_for_user_tab(provider)
-            await page.evaluate("""() => { Object.defineProperty(navigator.serviceWorker, "register", {
-                value: () => {}, writable: false, configurable: false,
-            }); }""")
-            session = await page.context.new_cdp_session(page)
-            try:
-                with pytest.raises(RuntimeError, match="verify the desktop browser worker guard"):
-                    await local_browser_page_guard._evaluate_proof(session, BROWSER_WORKER_BLOCK_SCRIPT)
-            finally:
-                await session.detach()
-        finally:
-            await provider.close()

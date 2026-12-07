@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -13,6 +13,7 @@ from mindroom.browser import browser_settle, cdp_session, page_act, page_act_sch
 from mindroom.browser import page_controller as pc
 from mindroom.browser.input_authority import BROWSER_INPUT_GUARD, check_browser_input
 from mindroom.desktop.browser_contract import (
+    BROWSER_OUTCOME_UNKNOWN_WARNING,
     MAX_RESULT_CHARS,
     BrowserProviderResult,
     PlaywrightActionOutcomeUnknownError,
@@ -33,7 +34,7 @@ from mindroom.desktop.local_browser_runtime import bound_json_value, bound_list_
 
 if TYPE_CHECKING:
     import asyncio
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Iterator
 
     from playwright.async_api import Page
 
@@ -58,6 +59,9 @@ _SNAPSHOT_ALLOWED_PARAMS = frozenset(
 _SCREENSHOT_ALLOWED_PARAMS = frozenset({"targetId", "fullPage", "ref", "element", "type", "max_width", "maxWidth"})
 _UPLOAD_ALLOWED_PARAMS = frozenset({"paths", "ref", "inputRef", "element", "targetId", "timeoutMs"})
 _DIALOG_ALLOWED_PARAMS = frozenset({"accept", "promptText", "targetId", "timeoutMs"})
+_PUBLICATION_REFUSAL = (
+    "Desktop browser tab is no longer usable under the browser admission policy. Use open for a fresh tab."
+)
 
 
 class LocalBrowserActionHost(Protocol):
@@ -89,14 +93,6 @@ class LocalBrowserActionHost(Protocol):
         """Check whether document observations may be returned for a specific Page."""
         ...
 
-    async def ensure_tab_admitted(self, tab: page_snapshot.BrowserTabState) -> None:
-        """Require current document proof for a bound Page."""
-        ...
-
-    async def refresh_tab_documents(self) -> None:
-        """Refresh proofs of existing admitted Pages without attaching new tabs."""
-        ...
-
     async def list_tabs(self) -> tuple[list[dict[str, Any]], bool]:
         """List admitted tabs and report whether the underlying inventory is known to be empty."""
         ...
@@ -117,8 +113,8 @@ class LocalBrowserActionHost(Protocol):
         """Validate a target URL against policy."""
         ...
 
-    async def reject_redirected_url(self, page: Page, requested_url: str | None = None) -> None:
-        """Blank ``page`` and raise when its final URL is blocked by policy."""
+    async def reject_redirected_url(self, tab: page_snapshot.BrowserTabState, requested_url: str | None = None) -> None:
+        """Quarantine a blocked redirect and raise a fixed error without document details."""
         ...
 
     async def run_dispatched[T](self, action: str, call: Awaitable[T]) -> T:
@@ -142,6 +138,38 @@ def _mark_snapshot_undelivered(tab: page_snapshot.BrowserTabState, payload: dict
         tab.mark_snapshot_truncated(revision)
 
 
+def _publication_error(
+    host: LocalBrowserActionHost,
+    tab: page_snapshot.BrowserTabState,
+    *,
+    may_mutate: bool = False,
+) -> PlaywrightBrowserError | None:
+    """Fence data (including errors) from the exact tab after the final browser await."""
+    if host.tab_is_admitted(tab):
+        return None
+    guard = BROWSER_INPUT_GUARD.get()
+    if may_mutate and (guard is None or guard.dispatches):
+        return PlaywrightActionOutcomeUnknownError(_PUBLICATION_REFUSAL)
+    return PlaywrightBrowserError(_PUBLICATION_REFUSAL)
+
+
+@contextmanager
+def _fence_observation(
+    host: LocalBrowserActionHost,
+    tab: page_snapshot.BrowserTabState,
+    *,
+    may_mutate: bool = False,
+) -> Iterator[None]:
+    try:
+        yield
+    except Exception:
+        if (error := _publication_error(host, tab, may_mutate=may_mutate)) is not None:
+            raise error from None
+        raise
+    if (error := _publication_error(host, tab, may_mutate=may_mutate)) is not None:
+        raise error
+
+
 def _fit_snapshot_payload(
     tab: page_snapshot.BrowserTabState,
     payload: dict[str, object],
@@ -163,21 +191,33 @@ def _fit_snapshot_payload(
         payload["snapshotError"] = truncate_result_text(error, max_chars=max_chars)
 
 
-async def _run_open(host: LocalBrowserActionHost, parameters: dict[str, object]) -> BrowserProviderResult:
-    """Open a validated URL in a new bridge-owned tab (background by default unless ``focus=True``)."""
-    reject_unexpected_browser_params(parameters, _OPEN_ALLOWED_PARAMS)
-    focus = optional_browser_bool(parameters, "focus") is True
+async def _run_navigation(
+    host: LocalBrowserActionHost,
+    parameters: dict[str, object],
+    *,
+    action: str,
+) -> BrowserProviderResult:
+    """Navigate a bound tab or a new bridge-owned tab and return its requested observation."""
+    opening = action == "open"
+    reject_unexpected_browser_params(parameters, _OPEN_ALLOWED_PARAMS if opening else _NAVIGATE_ALLOWED_PARAMS)
+    focus = opening and optional_browser_bool(parameters, "focus") is True
     observation = _optional_observation(parameters)
     settle_ms = _optional_settle_ms(parameters)
     resolved_settle = browser_settle.DEFAULT_SETTLE_MAX_WAIT_MS if settle_ms is None else settle_ms
     target_url = required_browser_str(parameters, "targetUrl")
+    tab: page_snapshot.BrowserTabState | None = None
+    if not opening:
+        target_url = await host.validate_url(target_url)
+        _, tab = await host.require_bound_tab(optional_browser_str(parameters, "targetId"), action=action)
 
-    async def do_open() -> tuple[page_snapshot.BrowserTabState, dict[str, Any]]:
-        validated_url = await host.validate_url(target_url)
-        tab = await host.open_tab(focus=focus)
-        if focus:
-            with suppress(Exception):
-                await host.activate_tab(tab.target_id, tab.page)
+    async def do_navigation() -> tuple[str, str, dict[str, Any]] | PlaywrightBrowserError:
+        nonlocal tab
+        validated_url = await host.validate_url(target_url) if opening else target_url
+        if tab is None:
+            tab = await host.open_tab(focus=focus)
+            if focus:
+                with suppress(Exception):
+                    await host.activate_tab(tab.target_id, tab.page)
 
         title, url = await pc.navigate_tab(
             tab,
@@ -185,13 +225,37 @@ async def _run_open(host: LocalBrowserActionHost, parameters: dict[str, object])
             timeout_ms=page_snapshot.DEFAULT_TIMEOUT_MS,
             settle_ms=resolved_settle,
         )
-        await host.reject_redirected_url(tab.page, validated_url)
-        return tab, await _observe_after_navigation(host, tab, observation=observation, location=(title, url))
+        try:
+            await host.reject_redirected_url(tab, validated_url)
+        except PlaywrightBrowserError as exc:
+            # The host's fixed refusal is safe even when it has quarantined the tab.
+            return exc
+        obs = await page_act_schema.capture_post_action_observation(
+            tab,
+            observation=observation,
+            max_chars=MAX_RESULT_CHARS,
+        )
+        return title, url, obs
 
-    tab, obs = await host.run_dispatched("open", do_open())
+    try:
+        result = await host.run_dispatched(action, do_navigation())
+    except Exception:
+        if tab is not None and (error := _publication_error(host, tab, may_mutate=True)) is not None:
+            raise error from None
+        raise
+    if isinstance(result, PlaywrightBrowserError):
+        raise result
+    assert tab is not None
+    title, url, obs = result
+    if (error := _publication_error(host, tab, may_mutate=True)) is not None:
+        _mark_snapshot_undelivered(tab, obs)
+        raise error
+    host.registry.active_target_id = tab.target_id
     payload: dict[str, object] = {
-        **host.base_payload("open", running=True),
+        **host.base_payload(action, running=True),
         "targetId": tab.target_id,
+        "title": title,
+        "url": url,
         **obs,
     }
     _fit_snapshot_payload(tab, payload)
@@ -209,13 +273,13 @@ async def _run_focus(host: LocalBrowserActionHost, parameters: dict[str, object]
 
     async def do_focus() -> tuple[str, str]:
         await host.activate_tab(resolved_id, tab.page)
-        host.registry.active_target_id = resolved_id
-        await _require_post_action_document(host, tab)
-        title = page_snapshot.cached_tab_title(tab) if tab.active_dialog is not None else await tab.page.title()
-        _check_observed_document(host, tab, after_input=True)
-        return title, tab.page.url
+        return (
+            page_snapshot.cached_tab_title(tab) if tab.active_dialog is not None else await tab.page.title()
+        ), tab.page.url
 
-    title, url = await host.run_dispatched("focus", do_focus())
+    with _fence_observation(host, tab, may_mutate=True):
+        title, url = await host.run_dispatched("focus", do_focus())
+    host.registry.active_target_id = resolved_id
     return BrowserProviderResult(
         {**host.base_payload("focus", running=True), "targetId": resolved_id, "title": title, "url": url},
     )
@@ -273,78 +337,6 @@ def _optional_max_width(parameters: dict[str, object]) -> int | None:
     return snake if snake is not None else camel
 
 
-async def _run_navigate(host: LocalBrowserActionHost, parameters: dict[str, object]) -> BrowserProviderResult:
-    """Navigate one bound live tab to a validated URL, settling and optionally returning a snapshot."""
-    reject_unexpected_browser_params(parameters, _NAVIGATE_ALLOWED_PARAMS)
-    observation = _optional_observation(parameters)
-    settle_ms = _optional_settle_ms(parameters)
-    resolved_settle = browser_settle.DEFAULT_SETTLE_MAX_WAIT_MS if settle_ms is None else settle_ms
-    validated_url = await host.validate_url(required_browser_str(parameters, "targetUrl"))
-    resolved_id, tab = await host.require_bound_tab(optional_browser_str(parameters, "targetId"), action="navigate")
-
-    async def do_navigate() -> dict[str, Any]:
-        title, url = await pc.navigate_tab(
-            tab,
-            validated_url,
-            timeout_ms=page_snapshot.DEFAULT_TIMEOUT_MS,
-            settle_ms=resolved_settle,
-        )
-        await host.reject_redirected_url(tab.page, validated_url)
-        return await _observe_after_navigation(host, tab, observation=observation, location=(title, url))
-
-    obs = await host.run_dispatched("navigate", do_navigate())
-    if not tab.page.is_closed():
-        host.registry.active_target_id = resolved_id
-    payload: dict[str, object] = {
-        **host.base_payload("navigate", running=True),
-        "targetId": resolved_id,
-        **obs,
-    }
-    _fit_snapshot_payload(tab, payload)
-    return BrowserProviderResult(payload)
-
-
-async def _require_post_action_document(host: LocalBrowserActionHost, tab: page_snapshot.BrowserTabState) -> None:
-    if tab.page.is_closed():  # A successful action or batch can close its own tab.
-        return
-    try:
-        await host.ensure_tab_admitted(tab)
-    except PlaywrightBrowserError as exc:
-        raise PlaywrightActionOutcomeUnknownError(str(exc)) from exc
-
-
-async def _observe_after_navigation(
-    host: LocalBrowserActionHost,
-    tab: page_snapshot.BrowserTabState,
-    *,
-    observation: str | None = "snapshot",
-    location: tuple[str, str] | None = None,
-) -> dict[str, Any]:
-    if tab.active_dialog is not None and not host.tab_is_admitted(tab):
-        # Provide a way to address the modal, but expose no URL, title, dialog text, or snapshot.
-        return {"interruptedByDialog": True}
-    await _require_post_action_document(host, tab)
-    result = await page_act_schema.capture_post_action_observation(
-        tab,
-        observation=observation,
-        max_chars=MAX_RESULT_CHARS,
-    )
-    _check_observed_document(host, tab, after_input=True)
-    return result if location is None else {"title": location[0], "url": location[1], **result}
-
-
-def _check_observed_document(
-    host: LocalBrowserActionHost,
-    tab: page_snapshot.BrowserTabState,
-    *,
-    after_input: bool = False,
-) -> None:
-    if not host.tab_is_admitted(tab):
-        msg = "Browser document changed during the action. Refresh the tab list before continuing."
-        error = PlaywrightActionOutcomeUnknownError if after_input else PlaywrightBrowserError
-        raise error(msg)
-
-
 async def _run_snapshot(host: LocalBrowserActionHost, parameters: dict[str, object]) -> BrowserProviderResult:
     """Capture a bounded AI or ARIA snapshot from one bound tab."""
     reject_unexpected_browser_params(parameters, _SNAPSHOT_ALLOWED_PARAMS)
@@ -373,14 +365,21 @@ async def _run_snapshot(host: LocalBrowserActionHost, parameters: dict[str, obje
         )
 
     try:
-        snapshot_payload = await capture(tab)
-    except PlaywrightBrowserError as exc:
-        if not cdp_session.is_session_detach_error(exc):
-            raise
-        # A stale debugger handle is not a closed tab. Rebind exactly this ID once, never the active tab.
-        _, tab = await host.require_bound_tab(target_id, action="snapshot")
-        snapshot_payload = await capture(tab)
-    _check_observed_document(host, tab)
+        try:
+            snapshot_payload = await capture(tab)
+        except PlaywrightBrowserError as exc:
+            if not cdp_session.is_session_detach_error(exc):
+                raise
+            # A stale debugger handle is not a closed tab. Rebind exactly this ID once, never the active tab.
+            _, tab = await host.require_bound_tab(target_id, action="snapshot")
+            snapshot_payload = await capture(tab)
+    except Exception:
+        if (error := _publication_error(host, tab)) is not None:
+            raise error from None
+        raise
+    if (error := _publication_error(host, tab)) is not None:
+        _mark_snapshot_undelivered(tab, snapshot_payload)
+        raise error
     payload: dict[str, object] = {**snapshot_payload, **host.base_payload("snapshot", running=True)}
     if snapshot_mode is not None:
         payload["snapshotMode"] = snapshot_mode
@@ -401,18 +400,18 @@ async def _run_screenshot(host: LocalBrowserActionHost, parameters: dict[str, ob
         None if max_width == 0 else (page_snapshot.DEFAULT_SCREENSHOT_MAX_WIDTH if max_width is None else max_width)
     )
     resolved_id, tab = await host.require_bound_tab(optional_browser_str(parameters, "targetId"), action="screenshot")
-    image_bytes, resolved_type, selector = await host.run_dispatched(
-        "screenshot",
-        page_snapshot.capture_screenshot(
-            tab,
-            full_page=full_page,
-            ref=optional_browser_str(parameters, "ref"),
-            element=optional_browser_str(parameters, "element"),
-            image_type=image_type,
-            max_width=resolved_max_width,
-        ),
-    )
-    _check_observed_document(host, tab)
+    with _fence_observation(host, tab):
+        image_bytes, resolved_type, selector = await host.run_dispatched(
+            "screenshot",
+            page_snapshot.capture_screenshot(
+                tab,
+                full_page=full_page,
+                ref=optional_browser_str(parameters, "ref"),
+                element=optional_browser_str(parameters, "element"),
+                image_type=image_type,
+                max_width=resolved_max_width,
+            ),
+        )
     return BrowserProviderResult(
         payload={
             **host.base_payload("screenshot", running=True),
@@ -437,18 +436,17 @@ async def _run_console(host: LocalBrowserActionHost, parameters: dict[str, objec
         return BrowserProviderResult(
             {**host.base_payload("console", running=False), "entries": [], "level": level, "targetId": None},
         )
-    selected_tab: page_snapshot.BrowserTabState | None = None
     if requested_target_id is not None:
         _, selected_tab = await host.require_bound_tab(requested_target_id, action="console")
+        if (error := _publication_error(host, selected_tab)) is not None:
+            raise error
+        entries = page_snapshot.collect_console({}, level=level, selected_tab=selected_tab)
     else:
         await host.sync_contexts()
-        await host.refresh_tab_documents()
-    entries = page_snapshot.collect_console(
-        {target_id: tab for target_id, tab in host.registry.tabs.items() if host.tab_is_admitted(tab)},
-        target_id=requested_target_id,
-        level=level,
-        selected_tab=selected_tab,
-    )
+        entries = page_snapshot.collect_console(
+            {target_id: tab for target_id, tab in host.registry.tabs.items() if host.tab_is_admitted(tab)},
+            level=level,
+        )
     bounded_entries, truncated = bound_list_entries(entries, keep_latest=True)
     payload: dict[str, object] = {
         **host.base_payload("console", running=True),
@@ -480,14 +478,14 @@ async def _run_dialog(host: LocalBrowserActionHost, parameters: dict[str, object
 
         async def do_resolve() -> tuple[page_snapshot.ActiveDialog, dict[str, Any]]:
             resolved = await pc.resolve_dialog_and_settle(tab, accept=accept, prompt_text=prompt_text)
-            return resolved, await _observe_after_navigation(host, tab)
+            return resolved, await page_act_schema.capture_post_action_observation(tab, max_chars=MAX_RESULT_CHARS)
 
-        resolved, obs = await host.run_dispatched("dialog", do_resolve())
+        with _fence_observation(host, tab, may_mutate=True):
+            resolved, obs = await host.run_dispatched("dialog", do_resolve())
         payload.update(armed=False, dialogType=resolved.dialog_type, resolved=True)
         payload.update(obs)
         _fit_snapshot_payload(tab, payload)
         return BrowserProviderResult(payload)
-    await host.ensure_tab_admitted(tab)
     check_browser_input()
     guard = BROWSER_INPUT_GUARD.get()
     pc.arm_dialog(
@@ -504,8 +502,8 @@ async def _run_pdf(host: LocalBrowserActionHost, parameters: dict[str, object]) 
     """Render one bound tab to a 0o600 PDF artifact beneath ``host.output_dir``."""
     reject_unexpected_browser_params(parameters, frozenset({"targetId"}))
     resolved_id, tab = await host.require_bound_tab(optional_browser_str(parameters, "targetId"), action="pdf")
-    pdf_bytes = await host.run_dispatched("pdf", page_snapshot.capture_pdf(tab))
-    _check_observed_document(host, tab)
+    with _fence_observation(host, tab):
+        pdf_bytes = await host.run_dispatched("pdf", page_snapshot.capture_pdf(tab))
     try:
         output_path = await run_blocking_or_compensate(
             partial(write_pdf_artifact, host.output_dir, pdf_bytes),
@@ -618,33 +616,6 @@ def _parse_act_parameters(
     )
 
 
-async def _dispatch_act(
-    host: LocalBrowserActionHost,
-    tab: page_snapshot.BrowserTabState,
-    request: dict[str, Any],
-    *,
-    observation: str | None,
-    settle_ms: int | None,
-) -> tuple[str, dict[str, Any]]:
-    async def verify_document() -> None:
-        try:
-            await host.ensure_tab_admitted(tab)
-        except PlaywrightBrowserError as exc:
-            raise page_forms.BrowserActionNotSentError(str(exc)) from exc
-
-    kind, extra = await page_act.execute_act(
-        tab,
-        request,
-        observation=observation,
-        settle_ms=settle_ms,
-        snapshot_max_chars=MAX_RESULT_CHARS,
-        verify_document=verify_document,
-    )
-    if extra.get("status") != "error":
-        await _require_post_action_document(host, tab)
-    return kind, extra
-
-
 def _build_act_payload(
     host: LocalBrowserActionHost,
     *,
@@ -659,6 +630,51 @@ def _build_act_payload(
         if truncated:
             payload["result_truncated"] = True
     return {**payload, **extra}
+
+
+def _act_without_observation(
+    tab: page_snapshot.BrowserTabState,
+    kind: str,
+    extra: dict[str, Any],
+    error: PlaywrightBrowserError,
+) -> dict[str, Any]:
+    """Keep only fixed outcome and batch progress fields when an observation is refused."""
+    _mark_snapshot_undelivered(tab, extra)
+    if not isinstance(error, PlaywrightActionOutcomeUnknownError):
+        raise error
+    progress = {key: extra[key] for key in ("completedSteps", "totalSteps") if kind == "batch" and key in extra}
+    if tab.page.is_closed() and "failedStep" not in extra:
+        # A completed action can close its tab; never publish document data in that case.
+        return progress
+    if kind != "batch":
+        raise error
+    if isinstance(failed_step := extra.get("failedStep"), dict):
+        progress["failedStep"] = {"index": failed_step["index"], "kind": failed_step["kind"]}
+    return {
+        **progress,
+        "status": "error",
+        "action_outcome": "partial" if extra.get("action_outcome") == "partial" else "unknown",
+        "error": str(error),
+        "warning": BROWSER_OUTCOME_UNKNOWN_WARNING,
+    }
+
+
+def _refine_act_error(tab: page_snapshot.BrowserTabState, kind: str, exc: PlaywrightBrowserError) -> None:
+    cause = exc.__cause__
+    # Ref recovery after dispatch chains the original failure; a snapshot alone does not prove no input ran.
+    ref_error = cause if isinstance(cause, page_act_schema.BrowserRefError) else None
+    if ref_error is not None and ref_error.snapshot_obs is not None:
+        _mark_snapshot_undelivered(tab, ref_error.snapshot_obs)
+    not_sent = isinstance(ref_error.__cause__ if ref_error else cause, page_forms.BrowserActionNotSentError)
+    dry_click = not_sent and kind == "click"
+    if dry_click or (
+        isinstance(exc, PlaywrightActionOutcomeUnknownError)
+        and (not_sent or kind == "wait" or (ref_error is not None and ref_error.__cause__ is None))
+    ):
+        detail = str(cause or exc) or str(exc)
+        prefix = "No click was sent. "
+        detail = prefix + detail.removeprefix(prefix) if dry_click else detail
+        raise PlaywrightBrowserError(truncate_result_text(detail, max_chars=MAX_RESULT_CHARS)) from (cause or exc)
 
 
 async def _run_act(host: LocalBrowserActionHost, parameters: dict[str, object]) -> BrowserProviderResult:
@@ -681,29 +697,25 @@ async def _run_act(host: LocalBrowserActionHost, parameters: dict[str, object]) 
     try:
         kind, extra = await host.run_dispatched(
             "act",
-            _dispatch_act(host, tab, request, observation=observation, settle_ms=settle_ms),
+            page_act.execute_act(
+                tab,
+                request,
+                observation=observation,
+                settle_ms=settle_ms,
+                snapshot_max_chars=MAX_RESULT_CHARS,
+            ),
         )
-    except PlaywrightBrowserError as exc:
-        cause = exc.__cause__
-        # Ref recovery after dispatch chains the original failure; a snapshot alone does not prove no input ran.
-        ref_error = cause if isinstance(cause, page_act_schema.BrowserRefError) else None
-        if ref_error is not None and ref_error.snapshot_obs is not None:
-            _mark_snapshot_undelivered(tab, ref_error.snapshot_obs)
-        not_sent = isinstance(ref_error.__cause__ if ref_error else cause, page_forms.BrowserActionNotSentError)
-        dry_click = not_sent and requested_kind == "click"
-        if dry_click or (
-            isinstance(exc, PlaywrightActionOutcomeUnknownError)
-            and (not_sent or requested_kind == "wait" or (ref_error is not None and ref_error.__cause__ is None))
-        ):
-            detail = str(cause or exc) or str(exc)
-            prefix = "No click was sent. "
-            detail = prefix + detail.removeprefix(prefix) if dry_click else detail
-            raise PlaywrightBrowserError(truncate_result_text(detail, max_chars=MAX_RESULT_CHARS)) from (cause or exc)
-        raise
+    except Exception as exc:
+        with _fence_observation(host, tab, may_mutate=requested_kind != "wait"):
+            if isinstance(exc, PlaywrightBrowserError):
+                _refine_act_error(tab, requested_kind, exc)
+            raise
 
-    if kind == "batch" and extra.get("status") == "error":
+    if (error := _publication_error(host, tab, may_mutate=kind != "wait")) is not None:
+        extra = _act_without_observation(tab, kind, extra, error)
+    elif kind == "batch" and extra.get("status") == "error":
         _mark_snapshot_undelivered(tab, extra)
-    if kind != "close" and not tab.page.is_closed():
+    if error is None and kind != "close" and not tab.page.is_closed():
         host.registry.active_target_id = resolved_id
     payload = _build_act_payload(host, kind=kind, target_id=resolved_id, extra=extra)
     _fit_snapshot_payload(tab, payload)
@@ -746,8 +758,8 @@ ACTION_HANDLERS: dict[str, Callable[[LocalBrowserActionHost, dict[str, object]],
     "console": _run_console,
     "dialog": _run_dialog,
     "focus": _run_focus,
-    "navigate": _run_navigate,
-    "open": _run_open,
+    "navigate": partial(_run_navigation, action="navigate"),
+    "open": partial(_run_navigation, action="open"),
     "pdf": _run_pdf,
     "screenshot": _run_screenshot,
     "snapshot": _run_snapshot,

@@ -7841,7 +7841,6 @@ depends_on = [
     "mindroom.browser.cdp_session",
     "mindroom.desktop.browser_contract",
     "mindroom.desktop.browser_extension_hub",
-    "mindroom.desktop.browser_extension_install",
     "mindroom.desktop.extension_cdp_relay",
     "mindroom.desktop.native_messaging_framing",
 ]
@@ -7861,7 +7860,7 @@ depends_on = [
     "mindroom.browser.cdp_session",
     "mindroom.browser.fetch_guard",
 ]
-visibility = ["mindroom.desktop.local_browser"]
+visibility = ["mindroom.desktop.local_browser_runtime"]
 
 [[modules]]
 path = "mindroom.desktop.local_browser_runtime"
@@ -7869,6 +7868,7 @@ depends_on = [
     "mindroom.atomic_file",
     "mindroom.browser.cdp_session",
     "mindroom.browser.fetch_guard",
+    "mindroom.desktop.local_browser_page_guard",
     "mindroom.desktop.native_config",
     "mindroom.desktop.browser_contract",
     "mindroom.path_confinement",
@@ -7912,7 +7912,6 @@ depends_on = [
     "mindroom.desktop.browser_contract",
     "mindroom.desktop.local_browser_actions",
     "mindroom.desktop.local_browser_extension",
-    "mindroom.desktop.local_browser_page_guard",
     "mindroom.desktop.local_browser_runtime",
     "mindroom.desktop.native_config",
     "mindroom.logging_config",

@@ -41,7 +41,6 @@ class BrowserInputGuard:
     dispatches: int = 0
     target_is_current: Callable[[], bool] | None = None
     check_deadline: Callable[[], None] | None = None
-    document_is_current: Callable[[], bool] | None = None
 
     def _check_fresh(self) -> None:
         """Check authority and the original command deadline for fresh work."""
@@ -49,17 +48,14 @@ class BrowserInputGuard:
         if self.check_deadline is not None:
             self.check_deadline()
 
-    def mark_dispatch(self, *, dialog_only: bool = False) -> None:
+    def mark_dispatch(self) -> None:
         """Check the owner's permission in the task about to send input."""
         self._check_fresh()
-        self._record_dispatch(dialog_only=dialog_only)
+        self._record_dispatch()
 
-    def _record_dispatch(self, *, dialog_only: bool) -> None:
+    def _record_dispatch(self) -> None:
         if self.target_is_current is not None and not self.target_is_current():
             msg = "Browser extension target detached before dispatch. Refresh the tab list before continuing."
-            raise BrowserInputDeniedError(msg)
-        if not dialog_only and self.document_is_current is not None and not self.document_is_current():
-            msg = "Browser document changed before dispatch. Refresh the tab snapshot before continuing."
             raise BrowserInputDeniedError(msg)
         self.dispatches += 1
 
@@ -67,7 +63,7 @@ class BrowserInputGuard:
         """A one-shot answer outlives its arming command, but not its original grant or target."""
         try:
             self.check()
-            self._record_dispatch(dialog_only=True)
+            self._record_dispatch()
         except (BrowserInputDeniedError, asyncio.CancelledError):
             return False
         return True
@@ -82,10 +78,10 @@ def check_browser_input() -> None:
         guard._check_fresh()
 
 
-def mark_browser_dispatch(*, dialog_only: bool = False) -> None:
+def mark_browser_dispatch() -> None:
     """Check and record an about-to-send mutation, without an intervening await."""
     if (guard := BROWSER_INPUT_GUARD.get()) is not None:
-        guard.mark_dispatch(dialog_only=dialog_only)
+        guard.mark_dispatch()
 
 
 async def dispatch_browser_input[**P, T](call: Callable[P, Awaitable[T]], /, *args: P.args, **kwargs: P.kwargs) -> T:

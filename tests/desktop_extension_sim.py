@@ -103,9 +103,11 @@ class SimulatedChromeExtension:
         *,
         browser_name: str = "Chrome",
         instance_id: str = "sim-ext-1",
+        extension_version: str = "1.3.1",
     ) -> None:
         self._cdp_port, self._socket_path = cdp_port, socket_path
         self._browser_name, self._instance_id = browser_name, instance_id
+        self._extension_version = extension_version
         self._http: aiohttp.ClientSession | None = None
         self._cdp_ws: aiohttp.ClientWebSocketResponse | None = None
         self._uds_reader: asyncio.StreamReader | None = None
@@ -234,7 +236,7 @@ class SimulatedChromeExtension:
                 "t": "hello",
                 "browserName": self._browser_name,
                 "userAgent": self._user_agent,
-                "extensionVersion": "1.3.1",
+                "extensionVersion": self._extension_version,
                 "instanceId": self._instance_id,
                 "paused": False,
             },
@@ -662,13 +664,14 @@ async def extension_e2e_harness(
     filesystem: DesktopFilesystem | None = None,
     scoped_cleanup: bool = False,
     extra_chromium_args: tuple[str, ...] = (),
+    extension_version: str = "1.3.1",
 ) -> AsyncIterator[tuple[BrowserExtensionHub, SimulatedChromeExtension, _LocalPlaywrightDesktopBrowser]]:
     """Run real headless Chromium + SimulatedChromeExtension + BrowserExtensionHub + LocalPlaywrightDesktopBrowser."""
     proc, cdp_port = await launch_headless_chromium(tmp_path, initial_url=initial_url, extra_args=extra_chromium_args)
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="mr-ext-") as sock_dir:
         sock_path = Path(sock_dir) / "relay.sock"
         hub = BrowserExtensionHub(socket_path=sock_path)
-        sim = SimulatedChromeExtension(cdp_port, sock_path)
+        sim = SimulatedChromeExtension(cdp_port, sock_path, extension_version=extension_version)
         provider = _LocalPlaywrightDesktopBrowser(
             mode="extension",
             output_dir=tmp_path / "out",

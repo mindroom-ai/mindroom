@@ -46,7 +46,7 @@ from mindroom.browser.page_snapshot import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Mapping
+    from collections.abc import Callable, Mapping
 
     from mindroom.browser.cdp_targeting import ResolvedRef
 
@@ -362,7 +362,6 @@ async def _execute_batch(
     *,
     settle_ms: int,
     snapshot_max_chars: int | None,
-    verify_document: Callable[[], Awaitable[None]] | None,
 ) -> tuple[bool, dict[str, Any]]:
     has_mutating = any(clean_str(step.get("kind")) in _SETTLING_ACT_KINDS for step in steps)
     completed: list[dict[str, Any]] = []
@@ -377,7 +376,6 @@ async def _execute_batch(
             assert step_kind is not None
             prior_dialog = tab.active_dialog
             try:
-                await _verify_act_document(verify_document)
                 step_extra = await _execute_single_act(
                     tab,
                     step_kind,
@@ -397,7 +395,11 @@ async def _execute_batch(
             completed.append({"index": index, "kind": step_kind, **step_extra})
     if failed is not None:
         fail_idx, fail_kind, fail_exc = failed
-        fresh_obs = await _batch_failure_snapshot(tab, fail_exc, snapshot_max_chars, verify_document)
+        fresh_obs = (
+            fail_exc.snapshot_obs
+            if isinstance(fail_exc, BrowserRefError) and fail_exc.snapshot_obs is not None
+            else await best_effort_snapshot(tab, max_chars=snapshot_max_chars)
+        )
         err_detail = fail_exc.reason if isinstance(fail_exc, BrowserRefError) else str(fail_exc)
         refusal = fail_exc.__cause__ if isinstance(fail_exc, BrowserRefError) else fail_exc
         not_sent = fail_kind == "wait" or refusal is None or isinstance(refusal, BrowserActionNotSentError)
@@ -421,26 +423,6 @@ async def _execute_batch(
     return True, {"steps": completed, "completedSteps": len(completed), "totalSteps": len(steps)}
 
 
-async def _verify_act_document(verify_document: Callable[[], Awaitable[None]] | None) -> None:
-    if verify_document is not None:
-        await verify_document()
-
-
-async def _batch_failure_snapshot(
-    tab: BrowserTabState,
-    exc: Exception,
-    max_chars: int | None,
-    verify_document: Callable[[], Awaitable[None]] | None,
-) -> dict[str, Any] | None:
-    try:
-        await _verify_act_document(verify_document)
-    except BrowserActionNotSentError:
-        return None  # Report step progress, not content from the unverified document.
-    if isinstance(exc, BrowserRefError) and exc.snapshot_obs is not None:
-        return exc.snapshot_obs
-    return await best_effort_snapshot(tab, max_chars=max_chars)
-
-
 async def execute_act(
     tab: BrowserTabState,
     request: Mapping[str, Any],
@@ -449,7 +431,6 @@ async def execute_act(
     observation: str | None = None,
     settle_ms: int | None = None,
     snapshot_max_chars: int | None = None,
-    verify_document: Callable[[], Awaitable[None]] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Validate and execute one ``act`` request (including ``batch``) with settle and optional snapshot."""
     kind = validate_act_request(tab, request)
@@ -466,7 +447,6 @@ async def execute_act(
             cast("list[dict[str, Any]]", request["steps"]),
             settle_ms=resolved_settle,
             snapshot_max_chars=snapshot_max_chars,
-            verify_document=verify_document,
         )
         if not ok:
             return kind, extra
@@ -488,7 +468,6 @@ async def execute_act(
         extra.update(dialog_interrupt_payload(tab))
     if (resolved_obs == "snapshot" or extra.get("interruptedByDialog") is True) and kind != "close":
         try:
-            await _verify_act_document(verify_document)
             obs = await capture_observation_snapshot(tab, max_chars=snapshot_max_chars)
         except Exception as exc:
             extra["snapshotError"] = str(exc) or type(exc).__name__

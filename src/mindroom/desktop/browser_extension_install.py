@@ -182,8 +182,16 @@ def _version_tuple(version: str | None) -> tuple[int, ...]:
 
 
 def _mv3_version(manifest: dict[str, object]) -> str | None:
-    version = _manifest_version(manifest)
-    return version if manifest.get("manifest_version") == 3 and _version_tuple(version) else None
+    manifest_version = manifest.get("manifest_version")
+    name = manifest.get("name")
+    version = manifest.get("version")
+    if type(manifest_version) is not int or manifest_version != 3:
+        return None
+    if not isinstance(name, str) or not name.strip() or not isinstance(version, str):
+        return None
+    # Chrome requires the raw spelling to be canonical, unlike the running-version comparison.
+    parts = _version_tuple(version)
+    return version if any(parts) and version == ".".join(map(str, parts)) else None
 
 
 def is_extension_version_outdated(running_version: str | None, bundled_version: str | None) -> bool:
