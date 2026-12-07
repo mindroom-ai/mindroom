@@ -724,6 +724,11 @@ class ScriptRunManager:
         )
         return [run for run in runs if run.run_kind == "script"]
 
+    def is_run_busy(self, run_id: str) -> bool:
+        """Return whether an in-process operation currently holds the run lock."""
+        lock = self._run_locks.get(run_id)
+        return lock is not None and lock.locked()
+
     async def reconcile_durable(
         self,
         *,
@@ -1179,11 +1184,8 @@ class ScriptRunManager:
             raise ScriptRunManagerError(msg)
         if backend is None or run.worker_id is None or run.worker_key is None:
             return None
-        workers = await asyncio.to_thread(backend.list_workers, include_idle=True)
-        return next(
-            (worker for worker in workers if worker.worker_id == run.worker_id and worker.worker_key == run.worker_key),
-            None,
-        )
+        worker = await asyncio.to_thread(backend.get_worker, run.worker_key)
+        return worker if worker is not None and worker.worker_id == run.worker_id else None
 
     def worker_backend_for(self, run: ScriptRunRecord) -> WorkerBackend | None:
         """Return the published backend only when it is the run's exact owning cleanup backend."""

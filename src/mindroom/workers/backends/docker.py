@@ -788,6 +788,17 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
             self._save_metadata(paths, metadata)
             return self._to_handle(metadata, container, now=timestamp, paths=paths)
 
+    def get_worker(self, worker_key: str, *, now: float | None = None) -> WorkerHandle | None:
+        """Read one worker without waiting for any other worker's startup."""
+        timestamp = time.time() if now is None else now
+        with self._worker_locks.for_key(worker_key):
+            paths = self._worker_paths(worker_key)
+            metadata = self._load_metadata(paths, expected_worker_key=worker_key)
+            if metadata is None:
+                return None
+            container = self._read_owned_container(metadata.worker_key)
+            return self._to_handle(metadata, container, now=timestamp, paths=paths)
+
     def list_workers(self, *, include_idle: bool = True, now: float | None = None) -> list[WorkerHandle]:
         """List workers known to this backend."""
         timestamp = time.time() if now is None else now
