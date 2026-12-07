@@ -294,8 +294,22 @@ def _pr(
     }
 
 
-def _chk(cid: int, name: str, conclusion: str | None, *, status: str = "completed") -> dict[str, Any]:
-    return {"id": cid, "name": name, "status": status, "conclusion": conclusion}
+def _chk(
+    cid: int,
+    name: str,
+    conclusion: str | None,
+    *,
+    status: str = "completed",
+    suite: int | str | None = None,
+) -> dict[str, Any]:
+    run = {"id": cid, "name": name, "status": status, "conclusion": conclusion}
+    if suite is not None:
+        run["check_suite"] = {"id": suite}
+    return run
+
+
+def _suite(sid: int | str, status: str, count: int) -> dict[str, Any]:
+    return {"id": sid, "status": status, "latest_check_runs_count": count}
 
 
 def _cmt(cid: int, body: str, login: str = "alice", *, user_type: str = "User") -> dict[str, Any]:
@@ -357,6 +371,7 @@ class _FakeGitHub:
         self.set_json(f"{rc_base}&direction=asc&per_page=100", [], etag=f'"{tag}c"')
         chk_p = f"/repos/{repo}/commits/{sha}/check-runs?per_page=100&page=1"
         self.set_json(chk_p, {"check_runs": []}, etag=f'"{tag}k"')
+        self.set_json(f"/repos/{repo}/commits/{sha}/check-suites?per_page=100&page=1", {"check_suites": []})
 
     def client(self) -> httpx.AsyncClient:
         async def _handler(request: httpx.Request) -> httpx.Response:
@@ -807,6 +822,7 @@ async def test_watch_pr_reports_seeded_ci_without_replaying_it(
     fake = _FakeGitHub()
     fake.seed_open("ext/repo", 4689)
     check_path = "/repos/ext/repo/commits/sha1/check-runs?per_page=100&page=1"
+    suites_path = "/repos/ext/repo/commits/sha1/check-suites?per_page=100&page=1"
     url = "https://github.com/ext/repo/runs/1"
     lint = _chk(1, "pre-commit", "failure" if already_failing else "success") | {"html_url": url}
     passed = _chk(2, "pytest", "success")
@@ -834,7 +850,10 @@ async def test_watch_pr_reports_seeded_ci_without_replaying_it(
             else "no ci_passing notification will fire for this baseline"
         )
         assert note_fragment in result["note"]
-        assert [path for path, _, _ in fake.calls] == ["/repos/ext/repo/pulls/4689", check_path]
+        expected_calls = ["/repos/ext/repo/pulls/4689", check_path]
+        if not already_failing:
+            expected_calls.append(suites_path)
+        assert [path for path, _, _ in fake.calls] == expected_calls
 
         poller = GitHubPRPoller(store=store, config_provider=lambda: cfg, runtime_paths=paths, client=http)
         t0 = time.time() + 1_000
@@ -884,6 +903,7 @@ async def test_watch_pr_seeded_ci_edge_states(tmp_path: Path, monkeypatch: pytes
     ci = result["ci"]
     assert ci["status"] == {"truncated": "pending", "many_failed": "failing"}.get(case, case)
     assert ("note" in result) == (case not in {"none", "pending"})
+    assert not any("/check-suites?" in path for path, _, _ in fake.calls)
     if case == "unavailable":
         assert ci == {"status": "unavailable"}
         assert len(fake.calls) == 1
@@ -899,6 +919,155 @@ async def test_watch_pr_seeded_ci_edge_states(tmp_path: Path, monkeypatch: pytes
         assert (ci["total_checks"], ci["pending_checks"], ci["failed_count"]) == (len(runs), int(case == "pending"), 0)
         if case == "non_passing":
             assert "completed without all passing (for example cancelled)" in result["note"]
+
+
+@pytest.mark.asyncio
+async def test_watch_pr_seeds_ci_pending_on_truncated_suites(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A passing snapshot needs the entire suites list, even when every inspected suite is completed."""
+    repo = "ext/repo"
+    fake = _FakeGitHub()
+    fake.seed_open(repo, 21)
+    commit = f"/repos/{repo}/commits/sha1"
+    suites = f"{commit}/check-suites?per_page=100&page="
+    fake.set_json(f"{commit}/check-runs?per_page=100&page=1", {"check_runs": [_chk(1, "test", "success", suite=1)]})
+    for page in range(1, 4):
+        suite_page = {"check_suites": [_suite(page, "completed", 1)]}
+        fake.set_json(f"{suites}{page}", suite_page, next_path=f"{suites}{page + 1}")
+    cfg, paths = _config(tmp_path)
+    async with _patch_github(monkeypatch, fake):
+        with tool_runtime_context(_tool_ctx(cfg, paths)):
+            watch = await _watch(TriggersTools(), repo=repo, number=21, events=["ci"])
+    assert watch["status"] == "ok", watch
+    assert (watch["ci"]["status"], watch["ci"]["truncated"]) == ("pending", True)
+    assert "Check Suites" in watch["note"]
+    assert [path for path, _, _ in fake.calls if path.startswith(suites)] == [f"{suites}{page}" for page in range(1, 4)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("status", "count"), [("queued", 0), ("in_progress", 2), ("requested", 2), ("queued", 2)])
+async def test_poller_does_not_report_ci_passing_during_rerun(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    status: str,
+    count: int,
+) -> None:
+    """A rerunning suite's failed/cancelled checks can disappear before their replacements are visible."""
+    repo, tid = "ext/repo", "rerun-ci"
+    pr_path = f"/repos/{repo}/pulls/20"
+    checks = f"/repos/{repo}/commits/sha1/check-runs?per_page=100&page=1"
+    suites = f"/repos/{repo}/commits/sha1/check-suites?per_page=100&page=1"
+    fake = _FakeGitHub()
+    fake.seed_open(repo, 20)
+    cfg, paths = _config(tmp_path)
+    store = ReactiveTriggerStore(paths)
+    async with _patch_github(monkeypatch, fake) as http:
+        with tool_runtime_context(_tool_ctx(cfg, paths)):
+            watch = await _watch(TriggersTools(), repo=repo, number=20, events=["ci"], trigger_id=tid)
+        assert watch["status"] == "ok", watch
+        poller = GitHubPRPoller(store=store, config_provider=lambda: cfg, runtime_paths=paths, client=http)
+        passing = [_chk(1, "lint", "success", suite=10), _chk(2, "docs", "success", suite=10)]
+        failed = [_chk(3, "unit", "failure", suite=20), _chk(4, "build", "cancelled", suite=20)]
+        fake.set_json(checks, {"check_runs": passing + failed}, etag='"failed"')
+        t0 = time.time() + 1_000
+        fake.calls.clear()
+        assert await poller.poll_due_once(now=t0) == 1
+        assert _cp(store, tid).state["last_ci_overall"] == "failing"
+        assert [item["type"] for item in store.list_firings(trigger_id=tid)[0].event.data["items"]] == ["ci_failure"]
+        assert [(path, etag) for path, etag, _ in fake.calls] == [(pr_path, '"ep"'), (checks, '"ek"')]
+        fake.calls.clear()
+        assert await poller.poll_due_once(now=t0 + 1_000) == 0
+        assert [(path, etag) for path, etag, _ in fake.calls] == [(pr_path, '"ep"'), (checks, '"failed"')]
+
+        fake.set_json(checks, {"check_runs": passing}, etag='"rerun"')
+        page2 = suites.removesuffix("1") + "2"
+        fake.set_json(suites, {"check_suites": [_suite(10, "completed", 2)]}, next_path=page2)
+        fake.set_json(page2, {"check_suites": [_suite(" 20 ", f" {status.upper()} ", count)]})
+        enqueued = await poller.poll_due_once(now=t0 + 2_000)
+        assert enqueued == 0, [f.event.data["items"] for f in store.list_firings(trigger_id=tid)]
+        gated = _cp(store, tid).state
+        assert gated["last_ci_overall"] == "pending"
+        assert gated["checks_etag"] is None
+        assert set(gated["seen_check_suite_ids"]) == {"10", "20"}
+
+        fake.calls.clear()
+        assert await poller.poll_due_once(now=t0 + 3_000) == 0
+        assert [(path, etag) for path, etag, _ in fake.calls] == [
+            (pr_path, '"ep"'),
+            (checks, None),
+            (suites, None),
+            (page2, None),
+        ]
+
+        replacements = [_chk(5, "unit", "success", suite=20), _chk(6, "build", "success", suite=20)]
+        fake.set_json(checks, {"check_runs": passing + replacements}, etag='"settled"')
+        settled_suites = [_suite(10, "completed", 2), _suite(20, "completed", 2), _suite(30, "queued", 0)]
+        fake.set_json(suites, {"check_suites": settled_suites})
+        assert await poller.poll_due_once(now=t0 + 4_000) == 1
+        items = store.list_firings(trigger_id=tid)[0].event.data["items"]
+        assert [(item["type"], item["total"]) for item in items] == [("ci_passing", 4)]
+
+        fake.calls.clear()
+        assert await poller.poll_due_once(now=t0 + 5_000) == 0
+        assert [(path, etag) for path, etag, _ in fake.calls] == [(pr_path, '"ep"'), (checks, '"settled"')]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("status", "count"), [("in_progress", 0), ("queued", 2)])
+async def test_watch_pr_seeds_ci_pending_during_rerun(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    status: str,
+    count: int,
+) -> None:
+    """A check_run-only CI webhook watch follows up after seeding until the suites settle."""
+    repo, tid = "ext/repo", "seed-rerun"
+    fake = _FakeGitHub()
+    fake.seed_open(repo, 21)
+    commit = f"/repos/{repo}/commits/sha1"
+    checks, suites = (f"{commit}/check-{kind}?per_page=100&page=1" for kind in ("runs", "suites"))
+    fake.set_json(checks, {"check_runs": [_chk(1, "lint", "success", suite=10)]}, etag='"unchanged"')
+    fake.set_json(suites, {"check_suites": [_suite(20, status, count)]})
+    src = _gh_source([repo], allowed_events=["pull_request", "check_run"])
+    cfg, paths = _config(tmp_path, event_sources={"gh": src}, github_pr_polling_enabled=False)
+    store = ReactiveTriggerStore(paths)
+    async with _patch_github(monkeypatch, fake) as http:
+        with tool_runtime_context(_tool_ctx(cfg, paths)):
+            watch = await _watch(TriggersTools(), repo=repo, number=21, events=["ci"], trigger_id=tid)
+        assert (watch["status"], watch["delivery_mode"]) == ("ok", "webhook"), watch
+        assert watch["ci"]["status"] == "pending"
+        seed = _cp(store, tid)
+        assert seed.state["last_ci_overall"] == "pending"
+        assert seed.next_poll_at is not None
+        delay = seed.next_poll_at - seed.updated_at
+        assert 0 < delay <= 60
+
+        poller = GitHubPRPoller(store=store, config_provider=lambda: cfg, runtime_paths=paths, client=http)
+        due = seed.next_poll_at
+
+        async def _concurrent_nudge(path: str) -> None:
+            if path == suites:
+                _, _, nudged = _deliver_gh(src, cfg, paths, store, "check_run", repo, "d1", due + 1, action="completed")
+                assert nudged
+
+        fake.on_request = _concurrent_nudge
+        assert await poller.poll_due_once(now=due) == 0
+        due += 1
+        assert _cp(store, tid).next_poll_at == due
+        fake.on_request = None
+
+        for _ in range(12):
+            assert await poller.poll_due_once(now=due) == 0
+            next_due = _cp(store, tid).next_poll_at
+            assert next_due is not None
+            assert delay <= next_due - due <= 3_600
+            delay, due = next_due - due, next_due
+        assert delay == 3_600
+
+        # The suites catch up without another check-run change or webhook.
+        fake.set_json(suites, {"check_suites": [_suite(20, "completed", count)]})
+        assert await poller.poll_due_once(now=due) == 1
+        assert store.list_firings(trigger_id=tid)[0].event.data["items"][0]["type"] == "ci_passing"
+        assert _cp(store, tid).next_poll_at is None
 
 
 @pytest.mark.asyncio
@@ -918,17 +1087,22 @@ async def test_poller_ci_check_runs_transitions_cancelled_truncation_and_sha_res
             "status"
         ] == "ok"
 
+    # Active checkpoints written before suite tracking lack the key on disk.
+    seed = _cp(store, "pr-ci")
+    seed.state.pop("seen_check_suite_ids")
+    store.upsert_github_pr_checkpoint("pr-ci", seed)
     poller = GitHubPRPoller(store=store, config_provider=lambda: cfg, runtime_paths=paths, client=http)
     t0 = time.time() + 1_000
     c_a = "/repos/ext/repo/commits/shaA/check-runs?per_page=100&page="
     runs_a1 = [
-        _chk(1, "pytest", "failure"),
+        _chk(1, "pytest", "failure", suite=20),
         _chk(2, "cancel", "cancelled"),
         _chk(3, "lint", None, status="in_progress"),
     ]
     fake.set_json(f"{c_a}1", {"check_runs": runs_a1}, etag='"k1"')
     assert await poller.poll_due_once(now=t0) == 1
     assert [it["type"] for it in store.list_firings(trigger_id="pr-ci")[0].event.data["items"]] == ["ci_failure"]
+    assert _cp(store, "pr-ci").state["seen_check_suite_ids"] == ["20"]
     runs_a2 = [_chk(1, "pytest", "failure"), _chk(2, "cancel", "cancelled"), _chk(3, "lint", "success")]
     fake.set_json(f"{c_a}1", {"check_runs": runs_a2}, etag='"k2"')
     assert await poller.poll_due_once(now=t0 + 10_000) == 0
@@ -942,11 +1116,13 @@ async def test_poller_ci_check_runs_transitions_cancelled_truncation_and_sha_res
     assert await poller.poll_due_once(now=t0 + 30_000) == 1
     assert store.list_firings(trigger_id="pr-ci")[0].event.data["items"][0]["conclusion"] == "timed_out"
 
-    fake.set_json("/repos/ext/repo/pulls/20", _pr("ext/repo", 20, sha="shaC"), etag='"pC"')
+    fake.seed_open("ext/repo", 20, sha="shaC", tag="c20-new")
     c_c = "/repos/ext/repo/commits/shaC/check-runs?per_page=100&page=1"
-    fake.set_json(c_c, {"check_runs": [_chk(31, "unit", "success"), _chk(32, "opt", "cancelled")]}, etag='"kC1"')
+    unit = _chk(31, "unit", "success", suite=" 30 ")
+    fake.set_json(c_c, {"check_runs": [unit, _chk(32, "opt", "cancelled")]}, etag='"kC1"')
     assert await poller.poll_due_once(now=t0 + 40_000) == 0
-    fake.set_json(c_c, {"check_runs": [_chk(31, "unit", "success"), _chk(32, "opt", "skipped")]}, etag='"kC2"')
+    assert _cp(store, "pr-ci").state["seen_check_suite_ids"] == ["30"]
+    fake.set_json(c_c, {"check_runs": [unit, _chk(32, "opt", "skipped")]}, etag='"kC2"')
     assert await poller.poll_due_once(now=t0 + 50_000) == 1
     first_pass = store.list_firings(trigger_id="pr-ci")[0].event
     assert first_pass.data["items"][0]["type"] == "ci_passing"

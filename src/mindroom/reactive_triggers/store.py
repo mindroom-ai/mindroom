@@ -803,8 +803,8 @@ class ReactiveTriggerStore:
                 live is not None
                 and live.next_poll_at is not None
                 and poll_started_at is not None
-                and cp.next_poll_at is None
                 and live.next_poll_at > poll_started_at
+                and (cp.next_poll_at is None or live.next_poll_at < cp.next_poll_at)
             ):
                 cp.next_poll_at = live.next_poll_at
             _upsert_github_pr_checkpoint(conn, trigger_id, cp)

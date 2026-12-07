@@ -26,7 +26,7 @@ from mindroom.reactive_triggers import models as rm
 from mindroom.redaction import redact_sensitive_text
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Collection, Iterator
     from contextlib import AbstractAsyncContextManager
 
     from mindroom.config.main import Config
@@ -70,6 +70,8 @@ _MAX_PAGES = 3
 _MAX_SEEDED_FAILED_CHECKS = 10
 _MAX_SEEDED_URL_LEN = 2048
 _MAX_BACKOFF_SECONDS = 3600.0
+_SUITE_GATE_RETRY_SECONDS = 15.0
+_MAX_SUITE_GATE_ATTEMPTS = 9  # 15 seconds * 2**8 reaches the backoff cap.
 _API_ERRORS = (httpx.HTTPError, TimeoutError, ghc.GitHubClientError)
 _github_pr_http_client = partial(stateless_http_client, timeout=20.0)
 
@@ -265,12 +267,11 @@ async def seed_github_pr_watch(
             pr_state, head_sha, state, _, ci = await _sync_pr(source_spec, None, _fetch, now=now, require_open=True)
         except _API_ERRORS as exc:
             _fail(f"Failed to reach GitHub API for {repo}#{number}: {exc}", exc)
-    next_poll_at = None if webhook_source_id is not None else now + float(poll_interval_seconds)
     checkpoint = rm.GitHubPRCheckpoint(
         head_sha=head_sha,
         pr_state=pr_state,
         seeded=True,
-        next_poll_at=next_poll_at,
+        next_poll_at=_next_poll_at(source_spec, state, now, float(poll_interval_seconds)),
         state=state,
         updated_at=now,
     )
@@ -301,10 +302,20 @@ def _seeded_ci_note(ci: _JsonDict) -> str | None:
             return "PR head SHA was unavailable when seeding, so existing Check Runs were not inspected."
         case "pending" | "none" if ci["truncated"]:
             return (
-                "More than 300 Check Runs exist for this head SHA; seeded CI counts cover only the first 3 pages "
-                "and ci_passing is suppressed while truncated."
+                "GitHub Check Runs or Check Suites extend past the first 3 pages and ci_passing is suppressed "
+                "while truncated."
             )
     return None
+
+
+def _next_poll_at(source_spec: rm.GitHubPRSourceSpec, state: _JsonDict, now: float, poll_delay: float) -> float | None:
+    if source_spec.webhook_source_id is None:
+        return now + poll_delay
+    # The completing run's webhook can arrive before the suite is reported completed.
+    attempts = state.get("ci_suite_gate_attempts", 0)
+    if not attempts:
+        return None
+    return now + min(_MAX_BACKOFF_SECONDS, _SUITE_GATE_RETRY_SECONDS * (2 ** (attempts - 1)))
 
 
 class GitHubPRPoller:
@@ -467,12 +478,11 @@ class GitHubPRPoller:
         low_quota = 10 if auth_mode == "anonymous" else 100
         slowdown = 2.0 if remaining_limits and min(remaining_limits) < low_quota else 1.0
         delay = max(min_poll, base_interval * slowdown * random.uniform(0.9, 1.1))  # noqa: S311
-        next_poll_at = None if source_spec.webhook_source_id is not None else now + delay
         next_checkpoint = rm.GitHubPRCheckpoint(
             head_sha=head_sha,
             pr_state=pr_state,
             seeded=True,
-            next_poll_at=next_poll_at,
+            next_poll_at=_next_poll_at(source_spec, next_state, now, delay),
             state=next_state,
             updated_at=now,
         )
@@ -565,6 +575,8 @@ async def _sync_pr(
     ci = None
     if "ci" in source_spec.events and pr_state == "open" and head_sha:
         ci = await _poll_check_runs(source_spec, head_sha, state, fetch, pairs, seed_only=is_seed)
+    else:
+        state.pop("ci_suite_gate_attempts", None)
     terminal_event_type = {"merged": "merge", "closed": "close"}.get(pr_state)
     if not is_seed and previous_pr_state == "open" and terminal_event_type in source_spec.events:
         summary = f"PR #{source_spec.number} {'merged' if pr_state == 'merged' else 'closed without merge'}"
@@ -709,24 +721,35 @@ async def _poll_check_runs(
     seed_only: bool,
 ) -> _JsonDict | None:
     if seed_only or state.get("ci_head_sha") != head_sha:
-        state.update(ci_head_sha=head_sha, checks_etag=None, notified_failed_checks=[], last_ci_overall="none")
+        state.update(
+            ci_head_sha=head_sha,
+            checks_etag=None,
+            notified_failed_checks=[],
+            last_ci_overall="none",
+            seen_check_suite_ids=[],
+        )
+        state.pop("ci_suite_gate_attempts", None)
+    suite_gate_attempts = state.pop("ci_suite_gate_attempts", 0)
+    # LEGACY_COMPAT: Prior PR checkpoints may lack seen_check_suite_ids.
+    # Legacy format: Per-SHA CI state without check suite history.
+    # Last legacy release: v2026.12.259 at this base; new polls record observed suites.
+    # Handling: Read missing history as empty and learn suite IDs from check runs.
+    # Coverage: tests/test_github_pr_watcher.py::test_poller_ci_check_runs_transitions_cancelled_truncation_and_sha_reset.
+    seen_suite_ids = _load_seen_ids(state, "seen_check_suite_ids", seed_only=seed_only)
     runs: dict[str, Mapping[str, Any]] = {}
     request_etag = None if seed_only else _clean_str(state.get("checks_etag"))
     single_page_etag: str | None = None
     page = 1
     truncated = False
 
+    commit_path = f"/repos/{source_spec.repo}/commits/{head_sha}"
     for step in range(_MAX_PAGES):
-        check_path = f"/repos/{source_spec.repo}/commits/{head_sha}/check-runs?per_page=100&page={page}"
+        check_path = f"{commit_path}/check-runs?per_page=100&page={page}"
         response = await fetch(check_path, None if step > 0 else request_etag)
         if response.status_code == 304:
             state["checks_etag"] = response.etag
             return None
-        raw_runs = _as_mapping(response.data).get("check_runs")
-        for run in raw_runs if isinstance(raw_runs, list) else ():
-            if isinstance(run, Mapping):
-                run_key = str(run["id"]) if run.get("id") is not None else (_clean_str(run.get("name")) or "check")
-                runs.setdefault(run_key, run)
+        _collect_check_runs(response.data, runs, seen_suite_ids)
         if step == 0 and response.next_page is None:
             single_page_etag = response.etag
         if response.next_page is None or step + 1 >= _MAX_PAGES:
@@ -735,6 +758,14 @@ async def _poll_check_runs(
         page = response.next_page
 
     failed, overall, pending_count = _tally_checks(runs, truncated=truncated)
+    if overall == "passing":
+        pending_suite, suites_truncated = await _poll_check_suites(commit_path, fetch, seen_suite_ids)
+        if pending_suite or suites_truncated:
+            overall = "pending"
+            truncated |= suites_truncated
+            # Suite status can change without invalidating the check-runs ETag.
+            single_page_etag = None
+            state["ci_suite_gate_attempts"] = min(suite_gate_attempts + 1, _MAX_SUITE_GATE_ATTEMPTS)
     notified_failed = (
         set(failed) if seed_only else {key for key in state.get("notified_failed_checks", []) if isinstance(key, str)}
     )
@@ -748,9 +779,58 @@ async def _poll_check_runs(
         pass_item: _JsonDict = {"type": "ci_passing", "sha": head_sha, "total": len(runs), "summary": summary}
         out.append((pass_item, f"ci:pass:{head_sha}:{run_ids_digest}"))
     state["checks_etag"] = single_page_etag
+    state["seen_check_suite_ids"] = list(seen_suite_ids)[-_SEEN_AND_TEXT_LIMIT:]
     state["notified_failed_checks"] = sorted(notified_failed | set(failed))
     state["last_ci_overall"] = overall
     return _seeded_ci_summary(failed, overall, len(runs), pending_count, truncated=truncated) if seed_only else None
+
+
+def _collect_check_runs(
+    data: object,
+    runs: dict[str, Mapping[str, Any]],
+    seen_suite_ids: dict[str, None],
+) -> None:
+    raw_runs = _as_mapping(data).get("check_runs")
+    for run in raw_runs if isinstance(raw_runs, list) else ():
+        if isinstance(run, Mapping):
+            run_key = str(run["id"]) if run.get("id") is not None else (_clean_str(run.get("name")) or "check")
+            runs.setdefault(run_key, run)
+            if (suite_id := _check_suite_id(_as_mapping(run.get("check_suite")).get("id"))) is not None:
+                seen_suite_ids.pop(suite_id, None)
+                seen_suite_ids[suite_id] = None
+
+
+async def _poll_check_suites(commit_path: str, fetch: _FetchFn, seen_suite_ids: Collection[str]) -> tuple[bool, bool]:
+    page = 1
+    pending = False
+    for _ in range(_MAX_PAGES):
+        response = await fetch(f"{commit_path}/check-suites?per_page=100&page={page}", None)
+        raw_suites = _as_mapping(response.data).get("check_suites")
+        pending = pending or (
+            isinstance(raw_suites, list)
+            and any(_is_pending_check_suite(_as_mapping(suite), seen_suite_ids) for suite in raw_suites)
+        )
+        if response.next_page is None:
+            return pending, False
+        page = response.next_page
+    return pending, True
+
+
+def _is_pending_check_suite(suite: Mapping[str, Any], seen_suite_ids: Collection[str]) -> bool:
+    status = (_clean_str(suite.get("status")) or "").lower()
+    if not status or status == "completed":
+        return False
+    latest_count = suite.get("latest_check_runs_count")
+    # Untouched third-party app suites can sit queued indefinitely with no runs.
+    return (
+        status != "queued"
+        or (isinstance(latest_count, int) and not isinstance(latest_count, bool) and latest_count > 0)
+        or _check_suite_id(suite.get("id")) in seen_suite_ids
+    )
+
+
+def _check_suite_id(value: object) -> str | None:
+    return str(value) if isinstance(value, int) and not isinstance(value, bool) else _clean_str(value)
 
 
 def _seeded_ci_summary(
