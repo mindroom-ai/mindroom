@@ -13,6 +13,7 @@ from mindroom.commands.handler import CommandHandlerContext, handle_command
 from mindroom.commands.parsing import CommandType
 from mindroom.commands.registry import command_has_side_effects
 from mindroom.inbound_turn_normalizer import TextNormalizationRequest
+from mindroom.matrix.guarded_rooms import send_refused
 from mindroom.model_selection import model_selection_names_runtime, model_selection_targets_other_runtime
 from mindroom.steward_duties import (
     put_room_state_as_steward,
@@ -143,6 +144,11 @@ class CommandTurnExecutor:
             target=target,
         )
         if command_turn is None:
+            return
+        if command.type is CommandType.PLUGIN and (contact_owner_substituted or send_refused(room.room_id)):
+            # Refuse before a checkpoint or outbox write can commit an unapproved reply.
+            self.deps.logger.info("plugin_command_refused_for_contact", room_id=room.room_id, event_id=event.event_id)
+            await self.deps.turn_store.record_turn(canonicalize_turn_record(command_turn, completed=True))
             return
         if await self._recover_visible_response(
             room_id=room.room_id,

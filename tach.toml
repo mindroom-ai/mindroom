@@ -7158,12 +7158,15 @@ depends_on = [
 path = "mindroom.matrix.guarded_rooms"
 depends_on = []
 visibility = [
+    "mindroom.command_turn_executor",
+    "mindroom.commands.handler",
     "mindroom.contacts.policy",
     "mindroom.hooks.execution",
     "mindroom.custom_tools.matrix_conversation_operations",
     "mindroom.ingress_validation",
     "mindroom.matrix.client_delivery",
     "mindroom.response_runner",
+    "mindroom.turns.ingress",
     "mindroom.voice.ingress",
     "mindroom.voice.visible_voice_echo",
 ]
@@ -9081,6 +9084,7 @@ depends_on = ["mindroom.commands.parsing", "mindroom.tool_system.plugin_imports"
 path = "mindroom.commands.handler"
 depends_on = [
     "mindroom.commands.registry",
+    "mindroom.matrix.guarded_rooms",
     "mindroom.plugin_context",
     "mindroom.runtime_resolution",
     "mindroom.tool_system.worker_routing",
@@ -10605,6 +10609,7 @@ visibility = [
 path = "mindroom.command_turn_executor"
 depends_on = [
     "mindroom.commands.registry",
+    "mindroom.matrix.guarded_rooms",
     "mindroom.tool_system.plugins",
     "mindroom.model_selection",
     "mindroom.commands.handler",
@@ -10752,6 +10757,7 @@ depends_on = [
     "mindroom.inbound_turn_normalizer",
     "mindroom.matrix.client_visible_messages",
     "mindroom.matrix.event_info",
+    "mindroom.matrix.guarded_rooms",
     "mindroom.matrix.message_content",
     "mindroom.matrix.thread_membership",
     "mindroom.matrix.transport_progress",

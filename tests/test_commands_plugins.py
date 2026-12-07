@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from nio import RoomSendResponse
 
 from mindroom import constants
 from mindroom.commands.parsing import CommandType, builtin_command_specs, command_parser, get_command_help
@@ -21,6 +22,7 @@ from mindroom.config.plugin import PluginEntryConfig
 from mindroom.dispatch_recovery_context import turn_dispatch_recovery_scope
 from mindroom.event_journal.models import EventClass, EventKind
 from mindroom.matrix.journal_ingress import _inbound_event
+from mindroom.matrix.thread_membership import ThreadMembershipLookupError
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.plugin_api import CommandContext, command
 from mindroom.reply_lifecycle import WriteStage
@@ -513,12 +515,12 @@ async def slow(ctx: CommandContext) -> None:
     assert harness.gateway.sent[-1].response_text == "❌ This plugin command is no longer available."
 
 
-def _install_privileged_command(config: Config, root: Path, admin: str) -> Path:
+def _install_privileged_command(config: Config, root: Path, admin: str, *, side_effects: bool = False) -> Path:
     _write_command_plugin(
         root,
         "privileged",
-        """
-@command("admin-act", description="Privileged", admin_only=True, allow_entity_for_human=True)
+        f"""
+@command("admin-act", description="Privileged", admin_only=True, allow_entity_for_human=True, side_effects={side_effects})
 async def admin_act(ctx: CommandContext) -> str:
     (ctx.plugin_context.state_root / "called").touch()
     return "ran"
@@ -533,14 +535,28 @@ async def admin_act(ctx: CommandContext) -> str:
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
-async def test_contact_cannot_run_a_plugin_command_as_the_admin_owner(
+@pytest.mark.parametrize(
+    ("local_owner", "side_effects", "target_ready"),
+    [
+        pytest.param(False, False, True, id="contact-command"),
+        pytest.param(True, False, True, id="owner-command"),
+        pytest.param(True, True, True, id="owner-side-effects"),
+        pytest.param(True, False, False, id="target-not-ready"),
+    ],
+)
+async def test_guarded_contact_commands_never_reach_the_outbox(
     contact_voice: tuple[Config, nio.MatrixRoom, nio.RoomMessageAudio],
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    local_owner: bool,
+    side_effects: bool,
+    target_ready: bool,
 ) -> None:
-    """Contact turns may run conversation as the owner but never plugin commands as that owner."""
+    """Even an owner's command result or an unresolved-target notice must not be retried outside the guard."""
     config, room, contact_message = contact_voice
     owner = "@owner:localhost"
-    called = _install_privileged_command(config, tmp_path / "privileged", owner)
+    called = _install_privileged_command(config, tmp_path / "privileged", owner, side_effects=side_effects)
     user_id = _entity_user_id(config, "mind_owner")
     agent = AgentMatrixUser(agent_name="mind_owner", user_id=user_id, display_name="Mind", password=None)
     bot = make_test_agent_bot(agent, config, rooms=[room.room_id])
@@ -548,27 +564,44 @@ async def test_contact_cannot_run_a_plugin_command_as_the_admin_owner(
     room.add_member(owner, None, None)
     client = make_matrix_client_mock(user_id=user_id)
     client.rooms = {room.room_id: room}
+    client.room_send.return_value = RoomSendResponse("$command-result:localhost", room.room_id)
     bot.client = client
-    event = _text_event("/admin-act", sender=contact_message.sender)
+    event = _text_event(
+        "/admin-act" if target_ready else "!help",
+        sender=owner if local_owner else contact_message.sender,
+    )
     event.source["room_id"] = room.room_id
     event.source["content"]["m.mentions"] = {"user_ids": [user_id]}
 
-    gateway_type = type(bot._delivery_gateway)
-    with patch.object(gateway_type, "send_text", autospec=True, side_effect=gateway_type.send_text) as send_text:
-        await admit_dispatch_event(bot._journal_dispatcher, room, event, EventKind.MESSAGE, EventClass.ACTIONABLE)
-        await bot._journal_dispatcher.drain_once()
-        await drain_coalescing(bot)
+    if not target_ready:
+        monkeypatch.setattr(
+            bot._conversation_resolver,
+            "coalescing_thread_id",
+            AsyncMock(side_effect=ThreadMembershipLookupError),
+        )
 
-    assert not called.exists()
-    send_text.assert_not_called()
-    client.room_send.assert_not_awaited()
+    await admit_dispatch_event(bot._journal_dispatcher, room, event, EventKind.MESSAGE, EventClass.ACTIONABLE)
+    await bot._journal_dispatcher.drain_once()
+    await drain_coalescing(bot)
+
     principal = bot.journal_principal()
+    final = await principal.load_matrix_delivery(delivery_id=event.event_id, stage=WriteStage.FINAL)
+    sends_before_recovery = client.room_send.await_count
+    recovery_complete = await bot._recover_unacknowledged_matrix_deliveries()
+
+    assert final is None
+    assert recovery_complete
     assert await principal.load_matrix_delivery(delivery_id=event.event_id, stage=WriteStage.FINAL) is None
+    assert sends_before_recovery == 0
+    client.room_send.assert_not_awaited()
+    assert not called.exists()
     assert not await principal.is_pending(event.event_id)
-    record = await bot._turn_store.get_turn_record(event.event_id)
-    assert record is not None
-    assert record.completed
-    assert record.response_event_id is None
+    if target_ready:
+        record = await bot._turn_store.get_turn_record(event.event_id)
+        assert record is not None
+        assert record.completed
+        assert not record.command_execution_started
+        assert record.response_event_id is None
 
 
 @pytest.mark.asyncio

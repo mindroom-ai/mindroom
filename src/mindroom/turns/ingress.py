@@ -44,6 +44,7 @@ from mindroom.inbound_turn_normalizer import (
 )
 from mindroom.matrix.client_visible_messages import extract_visible_edit_body
 from mindroom.matrix.event_info import EventInfo, origin_server_ts_from_event_source
+from mindroom.matrix.guarded_rooms import send_refused
 from mindroom.matrix.media import (
     FileMessageEvent,
     MatrixMediaEvent,
@@ -535,7 +536,10 @@ class TurnIngress:
                 room=room,
                 trust_skip_mentions=facts.sender_is_managed,
             )
-            if facts.origin.blocks_unmentioned_managed_sender and not analysis.am_i_mentioned:
+            # A notice queued here could be retried outside the contact-room guard.
+            if send_refused(room.room_id) or (
+                facts.origin.blocks_unmentioned_managed_sender and not analysis.am_i_mentioned
+            ):
                 await self.deps.visible_responses.settle_source_events_ignored(TurnRecord.create([event.event_id]))
                 return True
             # A model selection names one device: no other bot answers for it, and that bot shares the command's claim.

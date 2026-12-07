@@ -34,6 +34,7 @@ from mindroom.entity_resolution import (
 )
 from mindroom.logging_config import get_logger
 from mindroom.matrix.event_info import EventInfo
+from mindroom.matrix.guarded_rooms import send_refused
 from mindroom.matrix.room_membership import room_membership_is_complete
 from mindroom.message_target import MessageTarget
 from mindroom.model_selection import MODEL_SELECTION_CONTENT_KEY
@@ -495,7 +496,7 @@ async def handle_command(  # noqa: C901, PLR0912, PLR0915
     result_extra_content = None
 
     if command.type is CommandType.PLUGIN:
-        if contact_owner_substituted:
+        if contact_owner_substituted or send_refused(room.room_id):
             # A visible refusal would itself be blocked by the contact-room send guard.
             context.logger.info("plugin_command_refused_for_contact", room_id=room.room_id, event_id=event.event_id)
             return False
