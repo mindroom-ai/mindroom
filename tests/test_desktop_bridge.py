@@ -2282,6 +2282,56 @@ async def test_browser_escape_recovery_requires_an_authoritative_empty_inventory
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("user_tab", [False, True], ids=["empty-browser", "user-tab"])
+async def test_escape_recovers_stopped_local_cdp_by_observing_chrome(
+    transport: AsyncMock,
+    browser_bridge: partial[DesktopBridge],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    user_tab: bool,
+) -> None:
+    """Esc permits CDP observation after Stop without creating a context or taking a new control grant."""
+    page = _FakePage(url="https://example.org/kept") if user_tab else None
+    browser, manager = _fake_playwright_browser(monkeypatch, tmp_path, page, mode="cdp")
+    contexts = manager.cdp_browser.contexts if user_tab else []
+    entered, release = asyncio.Event(), asyncio.Event()
+    start_driver = manager.start
+
+    async def start() -> object:
+        entered.set()
+        await release.wait()
+        return await start_driver()
+
+    monkeypatch.setattr(manager, "start", start)
+    bridge = browser_bridge(browser)
+    await _escape_during_browser_start(bridge, entered, release)
+    assert _response(transport).result["interrupted_by_user"] is True
+    await _handle(bridge, _event(_browser_action("stop", 2)))
+    assert _response(transport).ok
+    assert not browser.running
+    manager.cdp_browser = _FakeBrowser(contexts)
+
+    await _handle(bridge, _event(_browser_action("tabs", 3)))
+    result = _response(transport)
+    assert result.ok
+    assert result.result["running"] is True
+    assert len(manager.cdp_browser.contexts) == int(user_tab)
+    if user_tab:
+        assert page is not None
+        assert not page.is_closed()
+        assert bridge.local_status()["interrupted_by_user"] is True
+        [entry] = result.result["tabs"]
+        await _handle(bridge, _event(_browser_command("snapshot", 4, entry["targetId"])))
+        assert _response(transport).ok
+    else:
+        assert result.result["tabs"] == []
+    assert not bridge._user_interrupted
+    await _handle(bridge, _event(_browser_action("start", 5)))
+    assert _response(transport).ok
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("fence", ["stop", "escape", "regrant", "expired-command"])
 async def test_prearmed_browser_dialog_uses_live_control_at_dispatch(
     transport: AsyncMock,

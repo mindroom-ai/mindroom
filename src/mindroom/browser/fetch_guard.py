@@ -36,7 +36,7 @@ _WS_BLOCKED_CLOSE_REASON = "Destination blocked"
 # Playwright route handlers never see redirect hops, and service or shared workers fetch outside the page's
 # request interception. Guarded pages therefore get this script, which mirrors Playwright's own
 # ``service_workers="block"`` approach, plus a CDP-level paused request check. The properties stay
-# non-configurable so page scripts cannot restore them, and a second run on the same document is a no-op.
+# non-configurable so page scripts cannot restore them. Install once, before site scripts run.
 BROWSER_WORKER_BLOCK_SCRIPT = """(() => {
   const lock = (target, name, value) => {
     Object.defineProperty(target, name, { value, writable: false, configurable: false });
@@ -50,8 +50,12 @@ BROWSER_WORKER_BLOCK_SCRIPT = """(() => {
       if (globalThis.origin !== "null" || error.name !== "SecurityError") throw error;
     }
     for (const [name, value] of Object.entries({
-      register: undefined, getRegistration: undefined, getRegistrations: undefined,
-      ready: undefined, controller: null,
+      register: () => Promise.reject(new DOMException(
+        "Service workers are blocked by the desktop browser policy.", "SecurityError")),
+      getRegistration: () => Promise.resolve(undefined),
+      getRegistrations: () => Promise.resolve([]),
+      ready: new Promise(() => {}),
+      controller: null,
     })) {
       lock(ServiceWorkerContainer.prototype, name, value);
       if (container) lock(container, name, value);

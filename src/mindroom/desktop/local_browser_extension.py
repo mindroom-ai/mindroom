@@ -54,7 +54,6 @@ class ExtensionBrowserController:
         self._on_page_bound, self._is_admitted = on_page_bound, is_admitted
         # None is terminal; a redirect holds a unique token until its exact cleanup finishes.
         self._blocked_tab_ids: dict[int, object | None] = {}
-        self._blocked_by_browser: dict[str, dict[int, object | None]] = {}
         self.relay: ExtensionCDPRelay | None = None
         self.user_disconnected = False
 
@@ -112,7 +111,7 @@ class ExtensionBrowserController:
         if browser != self._known_tab_browser:
             self._known_tab_ids = set()
             self._known_tab_browser = browser
-        self._blocked_tab_ids = self._blocked_by_browser.setdefault(browser, {})
+        self._blocked_tab_ids = self._hub.tab_quarantine(peer)
         relay = ExtensionCDPRelay(
             self._hub,
             peer,
@@ -385,7 +384,7 @@ class ExtensionBrowserController:
 
         def before_send() -> None:
             tab = self._registry.tabs.get(target_id)
-            if self.relay is not relay or tab is None or tab.page is not page or not self._include_bound_tab(tab):
+            if self.relay is not relay or tab is None or tab.page is not page or not self._is_admitted(tab):
                 msg = f"Browser extension tab {target_id!r} is no longer attached."
                 raise PlaywrightBrowserError(msg)
             mark_browser_dispatch()
@@ -409,7 +408,7 @@ class ExtensionBrowserController:
                 self.relay is relay
                 and self.is_relay_for_active_peer()
                 and (
-                    self._include_bound_tab(bound)
+                    self._is_admitted(bound)
                     if bound is not None
                     else self._is_unbound_user_tab(relay, target_id, chrome_tab_id)
                 )
@@ -445,13 +444,6 @@ class ExtensionBrowserController:
             self._target_id_to_chrome_tab[target_id] = chrome_tab_id
         self.unattached_tab_ids[target_id] = chrome_tab_id
         return target_id
-
-    def _include_bound_tab(self, tab: BrowserTabState) -> bool:
-        return (
-            self.is_bound(tab.target_id, tab.page)
-            and not self.is_target_blocked(tab.target_id)
-            and self._is_admitted(tab)
-        )
 
     def _is_unbound_user_tab(self, relay: ExtensionCDPRelay, target_id: str, tab_id: int) -> bool:
         return (
@@ -500,7 +492,7 @@ class ExtensionBrowserController:
             elif target_id is not None:
                 self.unattached_tab_ids.pop(target_id, None)
 
-        bound_tabs = await self._registry.list_tabs(include=self._include_bound_tab)
+        bound_tabs = await self._registry.list_tabs(include=self._is_admitted)
         if relay is not self.relay or not self.is_relay_for_active_peer():
             return [], False
         # Per-tab active means browser foreground, not the agent's activeTargetId.

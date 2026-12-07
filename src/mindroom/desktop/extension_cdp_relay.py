@@ -866,7 +866,6 @@ class ExtensionCDPRelay:
                     self._on_tab_detached(tab_id, str(params[1]) if len(params) >= 2 else "detached")
         elif method == "chrome.tabs.onRemoved" and _is_int(first):
             self._known_tab_ids.discard(first)
-            self._blocked_tab_ids.pop(first, None)
             self._cleanup_and_detach_tab(first)
             if self._on_tab_removed is not None:
                 with suppress(Exception):

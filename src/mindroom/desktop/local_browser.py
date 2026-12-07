@@ -234,7 +234,7 @@ class _LocalPlaywrightDesktopBrowser:
                 {**self.base_payload(action), "profiles": [self._mode], "selected_profile": self._mode},
             )
         if action in {"status", "tabs"}:
-            if not self.running and self._extension is not None and self._extension.should_auto_connect():
+            if not self.running and self._should_auto_connect(action):
                 try:
                     await self.run_dispatched(action, self._ensure_started())
                 except PlaywrightBrowserError:
@@ -421,11 +421,8 @@ class _LocalPlaywrightDesktopBrowser:
             )
         if self._mode == "cdp":
             await self._cdp_targets.watch(browser)
-        self._context = (
-            browser.contexts[0]
-            if browser.contexts
-            else (await dispatch_browser_input(browser.new_context) if self._mode == "cdp" else None)
-        )
+        # Connecting for observation must not create a context. Open creates one if needed.
+        self._context = next(iter(browser.contexts), None)
         await self.sync_contexts()
 
     def _reset_after_external_exit(self) -> None:
@@ -909,8 +906,14 @@ class _LocalPlaywrightDesktopBrowser:
         msg = "Local desktop browser context is unavailable."
         raise PlaywrightBrowserError(msg)
 
+    def _should_auto_connect(self, action: str) -> bool:
+        # These reads also let the bridge re-observe after Esc without granting fresh input.
+        return (self._mode == "cdp" and action in {"tabs", "snapshot"}) or (
+            self._extension is not None and self._extension.should_auto_connect()
+        )
+
     async def _require_running(self, action: str) -> None:
-        if not self.running and self._extension is not None and self._extension.should_auto_connect():
+        if not self.running and self._should_auto_connect(action):
             await self._ensure_started()
         if not self.running:
             msg = (

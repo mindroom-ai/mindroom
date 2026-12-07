@@ -3033,6 +3033,28 @@ async def test_failed_opener_lookup_never_admits_a_user_tab(tmp_path: Path, monk
 
 
 @pytest.mark.asyncio
+async def test_failed_cdp_navigation_leaves_unchanged_user_document_alone(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A pre-commit timeout does not turn an existing user URL into a refused redirect."""
+    page = _FakePage(url="http://127.0.0.1/private")
+    provider = _LocalPlaywrightDesktopBrowser(mode="cdp", output_dir=tmp_path, cdp_url="ws://127.0.0.1:9222")
+    provider._browser = _FakeBrowser([_FakeContext([page])])
+    goto = AsyncMock(side_effect=RuntimeError("Navigation timed out before commit"))
+    monkeypatch.setattr(page, "goto", goto)
+    try:
+        [entry] = (await provider.execute("tabs", {})).payload["tabs"]
+        requested = "https://93.184.216.34/next"
+        with pytest.raises(PlaywrightActionOutcomeUnknownError, match="timed out before commit"):
+            await provider.execute("navigate", {"targetId": entry["targetId"], "targetUrl": requested, "settleMs": 0})
+        goto.assert_awaited_once_with(requested, wait_until="domcontentloaded", timeout=30_000)
+        assert (await provider.execute("tabs", {})).payload["tabs"] == [entry]
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
 async def test_extension_failed_redirect_blanking_stays_hidden_after_rebind(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

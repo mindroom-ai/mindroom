@@ -67,15 +67,18 @@ Object.defineProperty = (target, name, descriptor) =>
 window.lockedBeforePageScript = typeof SharedWorker === "undefined";
 </script>
 <iframe name="sandboxed" sandbox="allow-scripts" srcdoc="<p>Sandboxed child</p>"></iframe>"""
-_OWNED_WORKER_STATE_JS = """() => {
-  const locks = {register: undefined, getRegistration: undefined, getRegistrations: undefined,
-                ready: undefined, controller: null};
+_OWNED_WORKER_STATE_JS = """async () => {
+  const sw = navigator.serviceWorker;
+  const registrationError = await sw.register('/sw.js').catch(error => error.name);
+  const locks = {register: sw.register, getRegistration: sw.getRegistration, getRegistrations: sw.getRegistrations,
+                 ready: sw.ready, controller: null};
   const locked = (object, key, value) => {
     const d = Object.getOwnPropertyDescriptor(object, key);
     return d && "value" in d && d.value === value && !d.writable && !d.configurable;
   };
-  const sw = navigator.serviceWorker;
-  return locked(globalThis, "SharedWorker", undefined) && Object.entries(locks).every(([key, value]) =>
+  return registrationError === "SecurityError" && await sw.getRegistration() === undefined &&
+    (await sw.getRegistrations()).length === 0 && sw.ready instanceof Promise &&
+    locked(globalThis, "SharedWorker", undefined) && Object.entries(locks).every(([key, value]) =>
     locked(ServiceWorkerContainer.prototype, key, value) && locked(sw, key, value) && sw[key] === value
   );
 }"""
@@ -383,8 +386,6 @@ async def test_cdp_owned_tab_bypasses_service_workers_while_user_tab_stays_exemp
                 opened = await provider.execute("open", {"targetUrl": f"{public}/owned"})
                 owned_page = provider.registry.tabs[str(opened.payload["targetId"])].page
                 assert await owned_page.evaluate(_OWNED_WORKER_STATE_JS) is True
-                assert await owned_page.evaluate(BROWSER_WORKER_BLOCK_SCRIPT) is True
-                assert await owned_page.evaluate(_OWNED_WORKER_STATE_JS) is True
                 assert await owned_page.evaluate("async () => (await fetch('/probe')).text()") == "from-network"
 
                 # A conflicting own property cannot be hidden by locking only the prototype.
@@ -452,6 +453,64 @@ async def test_extension_owned_tab_blocks_redirect_hops_to_loopback_in_real_chro
 
     assert results[False] == ([_STRICT_OUTCOMES] * 4, [])
     assert results[True] == ([_PERMISSIVE_OUTCOMES] * 4, ["/secret"] * 16)
+
+
+@pytest.mark.asyncio
+async def test_extension_quarantines_committed_failed_navigation_across_accounts(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A sibling relay cannot observe a refused user tab even if it was already attached."""
+    server = await asyncio.start_server(_make_redirect_handler([]), "127.0.0.1", 0)
+    public = f"http://{_PUBLIC_HOST}:{server.sockets[0].getsockname()[1]}"
+    _patch_fake_dns(monkeypatch, {_PUBLIC_HOST: "93.184.216.34"})
+    async with (
+        server,
+        extension_e2e_harness(
+            tmp_path,
+            initial_url=f"{public}/user",
+            allow_private_networks=False,
+            scoped_cleanup=True,
+            extra_chromium_args=_chromium_args(),
+        ) as (hub, _sim, provider),
+        AsyncExitStack() as resources,
+    ):
+        sibling = _LocalPlaywrightDesktopBrowser(
+            mode="extension",
+            output_dir=tmp_path / "sibling",
+            extension_hub=hub,
+            scoped_extension_cleanup=True,
+        )
+        resources.push_async_callback(sibling.close)
+        [entry] = (await provider.execute("tabs", {})).payload["tabs"]
+        params = {"targetId": entry["targetId"]}
+        await provider.execute("snapshot", params)
+        await sibling.execute("snapshot", params)
+        page = provider.registry.tabs[entry["targetId"]].page
+        goto = page.goto
+
+        async def fail_after_commit(url: str, **_kwargs: object) -> None:
+            if url == "about:blank":
+                msg = "Could not blank the page"
+                raise RuntimeError(msg)
+            await goto(url, wait_until="commit")
+            msg = "Renderer did not finish loading"
+            raise TimeoutError(msg)
+
+        monkeypatch.setattr(page, "goto", fail_after_commit)
+        with pytest.raises(PlaywrightBrowserError, match=r"^Navigation was redirected to a destination blocked"):
+            await provider.execute("navigate", {**params, "targetUrl": f"{public}/r302", "settleMs": 0})
+        assert page.url.endswith("/secret")
+        with pytest.raises(PlaywrightBrowserError, match="admission policy"):
+            await sibling.execute("snapshot", params)
+        await sibling.execute("stop", {})
+        assert (await sibling.execute("start", {})).payload["tabs"] == []
+        tabs = await sibling.execute("tabs", {})
+        assert tabs.payload["tabs"] == []
+        assert not tabs.authoritative_empty_tabs
+        with pytest.raises(PlaywrightBrowserError, match=r"tab.*was not found"):
+            await sibling.execute("snapshot", params)
+        assert not page.is_closed()
 
 
 @pytest.mark.asyncio
