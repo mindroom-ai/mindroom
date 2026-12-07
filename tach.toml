@@ -16677,11 +16677,17 @@ depends_on = [
     "mindroom.api.app_state",
     "mindroom.api.composer_access",
     "mindroom.api.config_lifecycle",
+    "mindroom.budgets.monitor",
+    "mindroom.budgets.pricing",
     "mindroom.helper_usage",
+    "mindroom.llm",
     "mindroom.logging_config",
     "mindroom.plugin_http",
     "mindroom.providers.credentials",
+    "mindroom.providers.openai",
     "mindroom.providers.registry",
+    "mindroom.requester_identity",
+    "mindroom.tool_system.worker_routing",
 ]
 visibility = ["mindroom.api.main"]
 

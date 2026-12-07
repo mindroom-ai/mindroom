@@ -59,6 +59,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
     from mindroom.ai_policy import AIPolicyError, AIPolicyScope
+    from mindroom.budgets.monitor import BudgetMonitor
     from mindroom.config.ai_policy import AIPurpose
     from mindroom.config.main import Config
     from mindroom.config.models import ModelConfig
@@ -196,11 +197,12 @@ def build_model_provider(
     *,
     execution_identity: ToolExecutionIdentity | None = None,
     purpose: AIPurpose = "chat",
+    budget_monitor: BudgetMonitor | None = None,
 ) -> ModelProvider:
     """Return the provider for the model configured as ``model_name``, with the full request pipeline.
 
     ``execution_identity`` scopes Codex and Kimi prompt-cache and session keys, and Claude Code and GitHub Copilot
-    processes.
+    processes. Detached callers may explicitly supply their budget monitor for fallback admission.
     Raises ``ValueError`` for an unknown model name, an unsupported provider, or ``extra_kwargs`` its route
     does not accept. A model with ``fallbacks`` answers through its fallback chain (``_fallback_chain``), whose
     providers are built on first use.
@@ -233,6 +235,7 @@ def build_model_provider(
                 runtime_paths,
                 bound_requester,
                 candidate_ref,
+                budget_monitor,
             )
 
         stage = partial(
@@ -256,12 +259,20 @@ def _budget_allows_fallback(
     runtime_paths: RuntimePaths,
     bound_requester: str | None,
     candidate_ref: str,
+    monitor: BudgetMonitor | None,
 ) -> bool:
     from mindroom.budgets.monitor import budget_model  # noqa: PLC0415
 
     requester_id = bound_requester if bound_requester is not None else current_requester_id()
     return (
-        budget_model(config, runtime_paths, current_budget_monitor(), requester_id, candidate_ref, log_fallback=False)
+        budget_model(
+            config,
+            runtime_paths,
+            monitor or current_budget_monitor(),
+            requester_id,
+            candidate_ref,
+            log_fallback=False,
+        )
         == candidate_ref
     )
 

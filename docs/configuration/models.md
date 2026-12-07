@@ -38,6 +38,7 @@ The [macOS app's local model setup](../installation/macos-app.md#local-ai-models
 
 For MindRoom Chat's composer edits, set `defaults.composer_edit_model` to a model name or `name@level` to choose which model receives the draft text, surrounding draft context, and any rewrite instruction.
 The setting is optional and defaults to `null`, which uses `default` if configured; composer edits follow the `chat` [AI policy](../ai-policy.md).
+Composer edits count toward the signed-in user's [budget](../budgets.md); at the cap they use the configured budget fallback.
 
 ## Model Config Fields
 

@@ -491,11 +491,16 @@ def function_declarations(tools: Sequence[ToolSpec]) -> dict[str, Any] | None:
     return {"function_declarations": declarations} if declarations else None
 
 
-def without_tool_selection(config: Mapping[str, Any], *, vertexai: bool) -> GenerateContentConfig:
+def without_tool_selection(
+    config: Mapping[str, Any],
+    *,
+    vertexai: bool,
+    plain_text: bool = False,
+) -> GenerateContentConfig:
     """Return the config of a decision request: function schemas kept, native tools gone, JSON output requested.
 
     ``config`` is the request dict this adapter builds. JSON output is requested except on Vertex AI when the
-    request keeps function declarations.
+    request keeps function declarations, or when the request explicitly opts into plain text.
     """
     generation_config = GenerateContentConfig.model_validate(config)
     if generation_config.cached_content:
@@ -520,7 +525,7 @@ def without_tool_selection(config: Mapping[str, Any], *, vertexai: bool) -> Gene
     # Accepted risk: models that reject JSON output with declarations, or JSON output at all (reportedly
     # older Gemini models and Gemma), fail every check closed, the same outcome as a leaked function call.
     # Vertex AI acceptance beside declarations is unverified, so Vertex gets JSON only without them.
-    json_output = not (vertexai and declaration_tools)
+    json_output = not plain_text and not (vertexai and declaration_tools)
     # The reply's authored output schema never shapes a decision.
     return generation_config.model_copy(
         update={

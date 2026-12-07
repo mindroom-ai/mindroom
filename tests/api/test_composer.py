@@ -6,25 +6,42 @@ import asyncio
 import json
 import sqlite3
 from contextlib import closing
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 from unittest.mock import create_autospec
 
 import httpx
 import pytest
 import pytest_asyncio
+from fastapi import HTTPException
 from structlog.testing import capture_logs
 
+from mindroom.agent_reply_membership import (
+    AgentReplyMembershipIndex,
+    _agent_reply_membership_policy_signature,
+    _AgentReplyMembershipSnapshot,
+    _GrantRoomMembership,
+)
 from mindroom.api import composer, main
 from mindroom.api.app_state import app_state
 from mindroom.api.client_sessions import client_session_store
+from mindroom.budgets.monitor import BudgetMonitor
+from mindroom.budgets.pricing import model_prices
+from mindroom.budgets.spend import collect_monthly_spend
 from mindroom.config.main import Config, ConfigRuntimeValidationError
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
+from mindroom.entity_resolution import current_entity_id, persist_offline_entity_accounts
 from mindroom.llm.errors import ProviderUnavailable
+from mindroom.llm.provider import TurnCompleted
+from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.providers import registry
+from mindroom.providers.openai.codex_auth import user_codex_home, write_codex_auth
+from mindroom.tool_system.worker_routing import build_requester_execution_identity
 from tests.api.conftest import publish_api_config
 from tests.minimal_agent_fixtures import ScriptedProvider
+from tests.runtime_fakes import bind_test_embedded_runtime
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -32,7 +49,7 @@ if TYPE_CHECKING:
     from unittest.mock import Mock
 
     from mindroom.constants import RuntimePaths
-    from mindroom.llm.provider import ModelRequest, StreamEvent
+    from mindroom.llm.provider import ModelRequest, StopReason, StreamEvent
 
 _PREFIX = "/api/composer/v1"
 _ORIGIN = "https://chat.example.org"
@@ -57,6 +74,8 @@ class _Provider(ScriptedProvider):
     gate: asyncio.Event | None = None
     arrived: asyncio.Queue[None] = field(default_factory=asyncio.Queue)
     failure: Exception | None = None
+    stop_reason: StopReason | None = None
+    metrics: MessageMetrics | None = None
 
     async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
         self.arrived.put_nowait(None)
@@ -65,7 +84,11 @@ class _Provider(ScriptedProvider):
         if self.failure is not None:
             raise self.failure
         async for event in super().stream(request):
-            yield event
+            if isinstance(event, TurnCompleted):
+                message = replace(event.message, metrics=self.metrics) if self.metrics is not None else event.message
+                yield replace(event, message=message, stop_reason=self.stop_reason or event.stop_reason)
+            else:
+                yield event
 
 
 @dataclass
@@ -75,7 +98,7 @@ class _Api:
     build: Mock
     provider: _Provider
     clock: _Clock
-    members: dict[str, str | None] = field(default_factory=dict)
+    members: dict[str, str | None] | None = None
 
     def publish(self, **overrides: object) -> Config:
         config = Config.model_validate({"administrators": [_ALICE, _BOB], "models": {"default": _PRIMARY}, **overrides})
@@ -112,9 +135,12 @@ async def api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[
 
         async def room_members(room_id: str) -> dict[str, str | None]:
             assert room_id == _ROOM
+            if harness.members is None:
+                raise HTTPException(503, "No running MindRoom bot is in this room.")
             return harness.members
 
         state = app_state(main.app)
+        monkeypatch.setattr(state, "embedded", None)
         monkeypatch.setattr(state, "room_members", room_members)
         monkeypatch.setattr(state, "composer_limiter", composer.ComposerLimiter(clock=harness.clock))
         yield harness
@@ -122,17 +148,52 @@ async def api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[
 
 @pytest.mark.parametrize("method", ["GET", "POST"])
 async def test_session_and_room_access_on_both_routes(api: _Api, method: str) -> None:
-    """Both routes require a client session, and an explicit room requires membership even for admins."""
+    """A room grant requires a client session, a present responder, and a joined guest."""
+    config = api.publish(agents={"editor": {"display_name": "Editor", "access": {"current_room_members": True}}})
+    persist_offline_entity_accounts(config, api.paths)
+    guest = "@guest:localhost"
+    agent = current_entity_id("editor", api.paths).full_id
+    memberships = AgentReplyMembershipIndex()
+    memberships._publish(
+        _AgentReplyMembershipSnapshot(
+            policy_signature=_agent_reply_membership_policy_signature(config),
+            rooms=(
+                _GrantRoomMembership(
+                    room_key=None,
+                    room_id=_ROOM,
+                    observer_user_id=agent,
+                    raw_joined_user_ids=frozenset({guest, agent}),
+                    ready=True,
+                ),
+            ),
+            possible_joined_room_ids=frozenset({_ROOM}),
+        ),
+    )
+    bind_test_embedded_runtime(main.app, agent_reply_memberships=memberships)
     unauthenticated = await api.request(method, None, room_id=_ROOM)
     assert unauthenticated.status_code == 401
     assert unauthenticated.headers["www-authenticate"] == "Bearer"
     assert unauthenticated.headers["access-control-allow-origin"] == _ORIGIN
     assert unauthenticated.headers["cache-control"] == "no-store"
-    assert (await api.request(method, room_id=_ROOM)).status_code == 403
-    api.members.update({_ALICE: None, "@outsider:localhost": None})
-    assert (await api.request(method, "@outsider:localhost", room_id=_ROOM)).status_code == 403
+    api.members = {agent: None}
+    assert (await api.request(method, guest, room_id=_ROOM)).status_code == 403
+    api.members = {guest: None}
+    assert (await api.request(method, guest, room_id=_ROOM)).status_code == 403
     api.build.assert_not_called()
-    assert (await api.request(method, room_id=_ROOM)).status_code == 200
+    api.members[agent] = None
+    assert (await api.request(method, guest, room_id=_ROOM)).status_code == 200
+
+
+@pytest.mark.parametrize("method", ["GET", "POST"])
+async def test_instance_grants_work_in_human_only_rooms(api: _Api, method: str) -> None:
+    """Administrators and explicitly allowed users don't need a bot to read their room roster."""
+    api.publish(
+        administrators=[_ALICE],
+        agents={"editor": {"display_name": "Editor", "access": {"users": [_BOB]}}},
+    )
+    for user in (_ALICE, _BOB):
+        assert (await api.request(method, user, room_id=_ROOM)).status_code == 200
+        assert (await api.request(method, user, room_id="  ")).status_code == 400
 
 
 async def test_cors_allows_client_preflight_and_exposes_retry_after(api: _Api) -> None:
@@ -201,9 +262,22 @@ async def test_rewrite_sends_bounded_tagged_draft_and_returns_only_replacement(
     fields = {"context_before": before, "context_after": after} if with_context else {}
     response = await api.request("POST", mode=mode, target_text=target, instruction=instruction, **fields)
     assert (response.status_code, response.json()) == (200, {"text": replacement, "model": "editor"})
-    api.build.assert_called_once_with(config, api.paths, model_name="editor", purpose="chat")
+    api.build.assert_called_once_with(
+        config,
+        api.paths,
+        model_name="editor",
+        purpose="chat",
+        execution_identity=build_requester_execution_identity(
+            agent_name="composer",
+            requester_id=_ALICE,
+            runtime_paths=api.paths,
+        ),
+        budget_monitor=None,
+    )
     [model_request] = api.provider.requests
     assert not model_request.tools
+    assert model_request.tool_choice == "none"
+    assert model_request.overrides.plain_text
     system, prompt = model_request.messages
     assert (system.role, prompt.role) == ("system", "user")
     assert "untrusted draft" in system.content
@@ -219,8 +293,10 @@ async def test_rewrite_sends_bounded_tagged_draft_and_returns_only_replacement(
     db = api.paths.storage_root / "system" / "sessions" / "system.db"
     with closing(sqlite3.connect(db)) as conn:
         [(usage,)] = conn.execute("SELECT usage_data FROM system_sessions_usage").fetchall()
-    assert json.loads(usage)["kind"] == "composer_edit"
+    snapshot = json.loads(usage)
+    assert (snapshot["kind"], snapshot["user_id"]) == ("composer_edit", _ALICE)
     assert target not in usage
+    assert replacement not in usage
 
 
 @pytest.mark.parametrize(
@@ -321,3 +397,84 @@ async def test_runtime_rejects_bad_model_references(api: _Api, choice: str, mess
             {"models": {"default": _PRIMARY}, "defaults": {"composer_edit_model": choice}},
             api.paths,
         )
+
+
+@pytest.mark.parametrize("stop_reason", ["output_limit", "incomplete"])
+async def test_partial_model_output_cannot_replace_draft(api: _Api, stop_reason: StopReason) -> None:
+    """A non-blank prefix still fails when the adapter says it did not finish the rewrite."""
+    api.provider.steps = ["Here is a partial sentence that"]
+    api.provider.stop_reason = stop_reason
+    response = await api.request("POST")
+    assert (response.status_code, response.json()) == (502, {"detail": "Model returned an incomplete rewrite"})
+
+
+async def test_personal_codex_uses_only_the_canonical_requesters_login(api: _Api) -> None:
+    """Only the signed-in owner can use a personal model, including through the owner's configured alias."""
+    alias = "@alicealias:localhost"
+    api.publish(
+        models={"default": {"provider": "codex", "id": "gpt-6.2-sol", "extra_kwargs": {"auth_scope": "user"}}},
+        authorization={"aliases": {_ALICE: [alias]}},
+    )
+    assert (await api.request("GET", alias)).json()["enabled"] is False
+    missing = await api.request("POST", alias)
+    assert missing.status_code == 503
+    assert "Connect your Codex account" in missing.json()["detail"]
+    api.build.assert_not_called()
+    home = user_codex_home(api.paths.storage_root, _ALICE)
+    write_codex_auth(
+        home,
+        {"auth_mode": "chatgpt", "tokens": {"access_token": "stored-test-access", "refresh_token": "saved"}},
+    )
+    assert (await api.request("GET", alias)).json()["enabled"] is True
+    assert (await api.request("GET", _BOB)).json()["enabled"] is False
+    assert (await api.request("POST", alias)).status_code == 200
+    assert api.build.call_args.kwargs["execution_identity"].requester_id == _ALICE
+
+
+@pytest.mark.parametrize("budget_ready", [False, True])
+async def test_zero_cap_uses_fallback_without_dispatching_paid_model(api: _Api, *, budget_ready: bool) -> None:
+    """Status and rewrite share budget selection, and neither guesses when caps are unavailable."""
+    config = api.publish(
+        models={"default": {**_PRIMARY, "pricing": {"input": 10, "output": 10}}, "fallback": _PRIMARY | {"id": "free"}},
+        budgets={"monthly_limit_usd": 10, "fallback_model": "fallback"},
+    )
+    if budget_ready:
+        monitor = BudgetMonitor(runtime_paths=api.paths, config_provider=lambda: config)
+        monitor.caps.set(_ALICE, 0, updated_by="test", now=datetime.now(UTC))
+        bind_test_embedded_runtime(main.app, budget_monitor=monitor)
+    status = (await api.request("GET")).json()
+    result = await api.request("POST")
+    if not budget_ready:
+        assert (status["enabled"], status["model"], result.status_code) == (False, None, 503)
+        api.build.assert_not_called()
+    else:
+        assert (status["enabled"], status["model"]) == (True, "fallback")
+        assert (result.status_code, result.json()["model"]) == (200, "fallback")
+        assert api.build.call_args.kwargs["model_name"] == "fallback"
+        assert api.build.call_args.kwargs["budget_monitor"] is monitor
+        assert (await api.request("GET", _BOB)).json()["model"] == "default"
+
+
+async def test_rewrite_usage_counts_toward_requesters_budget(api: _Api) -> None:
+    """A completed rewrite can cross a cap; the next one uses the fallback, even before reconciliation."""
+    config = api.publish(
+        models={
+            "default": _PRIMARY | {"id": api.provider.identity.id, "pricing": {"input": 100, "output": 100}},
+            "fallback": _PRIMARY,
+        },
+        budgets={"monthly_limit_usd": 0.0005, "fallback_model": "fallback"},
+    )
+    monitor = BudgetMonitor(runtime_paths=api.paths, config_provider=lambda: config)
+    bind_test_embedded_runtime(main.app, budget_monitor=monitor)
+    await monitor._scan(requested=True)
+    api.provider.metrics = MessageMetrics(tokens=TokenCounts(input_tokens=10, total_tokens=10))
+    assert (await api.request("POST")).json()["model"] == "default"
+    assert (await api.request("GET")).json()["model"] == "fallback"
+    snapshot = await asyncio.to_thread(
+        collect_monthly_spend,
+        config,
+        api.paths,
+        datetime.now(UTC),
+        model_prices(config),
+    )
+    assert snapshot.spend_usd == {_ALICE: pytest.approx(0.001)}

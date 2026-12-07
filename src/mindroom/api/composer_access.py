@@ -81,19 +81,6 @@ async def _read_room_members(
         raise HTTPException(503, _MEMBERSHIP_UNAVAILABLE) from None
 
 
-async def _require_joined_room(
-    request: Request,
-    user_id: str,
-    room_id: str,
-) -> Mapping[str, str | None]:
-    if not room_id:
-        raise HTTPException(400, "Room ID must not be blank.")
-    members = await _read_room_members(app_state(request.app).room_members, room_id)
-    if user_id not in members:
-        raise HTTPException(403, "Not a member of this room.")
-    return members
-
-
 async def _authorized_in_room(
     request: Request,
     user_id: str,
@@ -101,11 +88,9 @@ async def _authorized_in_room(
     config: Config,
     runtime_paths: RuntimePaths,
     memberships: AgentReplyMembershipIndex,
-    members: Mapping[str, str | None] | None,
 ) -> bool:
     state = app_state(request.app)
-    if members is None:
-        members = await _read_room_members(state.room_members, room_id)
+    members = await _read_room_members(state.room_members, room_id)
     if user_id not in members:
         return False
     entity_by_user_id = prepared_entity_names_by_user_id(config, runtime_paths)
@@ -168,20 +153,12 @@ async def authorize_composer_user(
     config: Config,
     *,
     room_id: str | None,
-    require_joined_room: bool = False,
 ) -> None:
-    """Admit admins and users allowed to converse with a responder, including guests with a room grant.
-
-    A supplied rewrite room must be joined even for a user with a global grant; dictation uses its room only to grant
-    access it could not grant instance-wide.
-    """
+    """Admit admins and instance-wide users first; require a joined room only to grant room-scoped access."""
     runtime_paths = snapshot.runtime_paths
     if not is_access_checked_requester_id(user_id, config, runtime_paths):
         raise HTTPException(403, _FORBIDDEN)
     room_id = room_id.strip() if room_id is not None else None
-    members = (
-        await _require_joined_room(request, user_id, room_id) if require_joined_room and room_id is not None else None
-    )
     if is_administrator(user_id, snapshot):
         return
 
@@ -190,7 +167,7 @@ async def authorize_composer_user(
     allowed, pending = await _instance_responder_access(request, user_id, config, runtime_paths, memberships)
     if allowed:
         return
-    if room_id and await _authorized_in_room(request, user_id, room_id, config, runtime_paths, memberships, members):
+    if room_id and await _authorized_in_room(request, user_id, room_id, config, runtime_paths, memberships):
         return
     if pending:
         raise HTTPException(503, _MEMBERSHIP_UNAVAILABLE)

@@ -303,7 +303,7 @@ class GeminiProvider:
         """Return the generation config of one request; a decision request keeps its function schemas uncallable."""
         config = self._generation_config(request, system_instruction, injected)
         if disables_tools(request.tool_choice):
-            return self._decision_config(config)
+            return self._no_tools_config(config, plain_text=request.overrides.plain_text)
         return config
 
     def _generation_config(
@@ -399,13 +399,17 @@ class GeminiProvider:
             chosen["tools"] = [declarations]
         return chosen
 
-    def _decision_config(self, config: dict[str, Any]) -> dict[str, Any] | GenerateContentConfig:
-        """Keep function schemas but disable function calling and native tools for a decision request."""
+    def _no_tools_config(self, config: dict[str, Any], *, plain_text: bool) -> dict[str, Any] | GenerateContentConfig:
+        """Keep function schemas but disable function calling and native tools."""
         settings = self.settings
         if settings.effective_http_extra_body():
             msg = "Participation decisions cannot safely apply Gemini body overrides"
             raise ValueError(msg)
-        return without_tool_selection(config, vertexai=self._client_params()["vertexai"]) if config else config
+        return (
+            without_tool_selection(config, vertexai=self._client_params()["vertexai"], plain_text=plain_text)
+            if config or plain_text
+            else config
+        )
 
     def _sdk_client(self) -> Client:
         if self._client is None:
