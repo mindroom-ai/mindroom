@@ -6694,7 +6694,7 @@
         },
         "max_reactive_triggers_per_owner": {
           "default": 50,
-          "description": "Maximum reactive trigger records one owner may create",
+          "description": "Maximum active (enabled, unexpired) reactive triggers per owner; terminal and expired rules are pruned automatically",
           "maximum": 1000,
           "minimum": 1,
           "title": "Max Reactive Triggers Per Owner",
