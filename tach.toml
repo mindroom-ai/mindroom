@@ -535,8 +535,18 @@ expose = [
 ]
 
 [[modules]]
+path = "mindroom.agent_cli.launchers"
+depends_on = []
+visibility = ["mindroom.agent_cli.shell_access", "mindroom.script_runs.manager"]
+
+[[interfaces]]
+from = ["mindroom.agent_cli.launchers"]
+expose = ["local_agent_cli_bin_dir"]
+
+[[modules]]
 path = "mindroom.agent_cli.shell_access"
 depends_on = [
+    "mindroom.agent_cli.launchers",
     "mindroom.tool_system.settings",
     "mindroom.agent_cli.shell_contract",
     "mindroom.tool_system.agent_tools",
@@ -20276,6 +20286,7 @@ expose = ["capture", "hold"]
 [[modules]]
 path = "mindroom.script_runs.manager"
 depends_on = [
+    "mindroom.agent_cli.launchers",
     "mindroom.ai_policy",
     "mindroom.background_tasks",
     "mindroom.config.resolution",
@@ -20285,6 +20296,7 @@ depends_on = [
     "mindroom.logging_config",
     "mindroom.origins",
     "mindroom.path_confinement",
+    "mindroom.runtime_env_policy",
     "mindroom.script_runs.launch_contract",
     "mindroom.script_runs.models",
     "mindroom.script_runs.policy",

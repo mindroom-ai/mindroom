@@ -1087,7 +1087,8 @@ def _sandbox_shell_execution_runtime_env_values(
             process_env=process_env,
         ),
     )
-    return cast("Mapping[str, str]", MappingProxyType(merged_env))
+    cleaned_env = runtime_env_policy.scrub_active_service_venv_env(merged_env, process_env=process_env)
+    return cast("Mapping[str, str]", MappingProxyType(cleaned_env))
 
 
 # Keep the retired "python" name for compatibility with sandbox execution requests.

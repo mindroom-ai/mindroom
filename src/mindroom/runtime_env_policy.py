@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import fnmatch
+import os
+import sys
 from collections.abc import Mapping  # noqa: TC003 - public annotations support typing.get_type_hints().
+from pathlib import Path
 from types import MappingProxyType
 from typing import cast
 from urllib.parse import urlparse
@@ -54,6 +57,8 @@ __all__ = [
     "sandbox_shell_system_env",
     "sandbox_subprocess_system_env",
     "sandbox_worker_extra_env",
+    "scrub_active_service_venv_env",
+    "scrub_active_service_venv_path",
     "shell_passthrough_env",
     "strip_authenticated_proxy_env",
     "worker_extra_env",
@@ -434,6 +439,7 @@ _SANDBOX_SHELL_SYSTEM_ENV_NAMES = _SANDBOX_SUBPROCESS_SYSTEM_ENV_NAMES | frozens
         "XDG_CACHE_HOME",
     },
 )
+_UV_RUNNER_ENV_NAMES = frozenset({"UV_PROJECT_ENVIRONMENT", "UV_ACTIVE"})
 SHELL_NON_INTERACTIVE_ENV_DEFAULTS = MappingProxyType(
     {"NO_COLOR": "1", "TERM": "dumb", "PAGER": "cat", "GIT_PAGER": "cat"},
 )
@@ -567,14 +573,103 @@ def shell_passthrough_env(
     *,
     patterns: tuple[str, ...],
 ) -> dict[str, str]:
-    """Return explicit shell passthrough values after control-env denial."""
+    """Return explicit shell passthrough values, never including host uv runner overrides."""
     if not patterns:
         return {}
     return {
         key: value
         for key, value in env.items()
-        if is_shell_passthrough_allowed_env_name(key) and any(fnmatch.fnmatchcase(key, pattern) for pattern in patterns)
+        if key not in _UV_RUNNER_ENV_NAMES
+        and is_shell_passthrough_allowed_env_name(key)
+        and any(fnmatch.fnmatchcase(key, pattern) for pattern in patterns)
     }
+
+
+def _normalized_absolute_path(path: str | Path) -> Path:
+    # Keep the lexical path as well as the resolved one so a symlink cannot hide a venv path.
+    return Path(os.path.abspath(path))  # noqa: PTH100 - must not follow symlinks
+
+
+def _active_service_venv_roots() -> frozenset[Path]:
+    prefix = Path(sys.prefix)
+    resolved = prefix.resolve()
+    if resolved == Path(sys.base_prefix).resolve():
+        return frozenset()
+    return frozenset({_normalized_absolute_path(prefix), resolved})
+
+
+def _path_is_in_roots(path: Path, roots: frozenset[Path]) -> bool:
+    return any(path.is_relative_to(root) for root in roots)
+
+
+def _without_venv_bins(path: str, roots: frozenset[Path]) -> str:
+    if not roots:
+        return path
+    bins = {root / name for root in roots for name in ("bin", "Scripts")}
+    if sys.executable:
+        # Resolve the directory, not the executable: a venv's python is often a symlink into a system bin.
+        parent = Path(sys.executable).parent
+        bins.update(
+            candidate
+            for candidate in (_normalized_absolute_path(parent), parent.resolve())
+            if _path_is_in_roots(candidate, roots)
+        )
+    return os.pathsep.join(
+        entry
+        for entry in path.split(os.pathsep)
+        if not entry or (_normalized_absolute_path(entry) not in bins and Path(entry).resolve() not in bins)
+    )
+
+
+def scrub_active_service_venv_path(path: str) -> str:
+    """Remove the running service virtualenv's executable directories from PATH."""
+    return _without_venv_bins(path, _active_service_venv_roots())
+
+
+def _scrub_venv_paths(env: dict[str, str], roots: frozenset[Path]) -> None:
+    def targets_service_venv(value: str) -> bool:
+        return bool(value) and (
+            _path_is_in_roots(_normalized_absolute_path(value), roots)
+            or _path_is_in_roots(Path(value).resolve(), roots)
+        )
+
+    if targets_service_venv(env.get("VIRTUAL_ENV", "")):
+        env.pop("VIRTUAL_ENV")
+        env.pop("VIRTUAL_ENV_PROMPT", None)
+    if targets_service_venv(env.get("UV_PROJECT_ENVIRONMENT", "")):
+        env.pop("UV_PROJECT_ENVIRONMENT")
+    if any(targets_service_venv(part) for part in env.get("PYTHONHOME", "").split(os.pathsep)):
+        env.pop("PYTHONHOME")
+    if "PYTHONPATH" in env:
+        python_path = os.pathsep.join(
+            entry for entry in env.pop("PYTHONPATH").split(os.pathsep) if not targets_service_venv(entry)
+        )
+        if python_path:
+            env["PYTHONPATH"] = python_path
+    if "PATH" in env:
+        env["PATH"] = _without_venv_bins(env["PATH"], roots)
+
+
+def scrub_active_service_venv_env(
+    env: Mapping[str, str],
+    *,
+    process_env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Remove service Python paths and uv runner state from a child env, leaving unrelated venvs alone.
+
+    Compare uv variables to their inherited values as even a relative runner override can redirect uv in the child.
+    ``process_env`` is the inherited process snapshot when it differs from ``os.environ``.
+    """
+    cleaned = dict(env)
+    source = os.environ if process_env is None else process_env
+    for name in _UV_RUNNER_ENV_NAMES:
+        if cleaned.get(name) == source.get(name):
+            cleaned.pop(name, None)
+    if roots := _active_service_venv_roots():
+        _scrub_venv_paths(cleaned, roots)
+    if not cleaned.get("VIRTUAL_ENV"):
+        cleaned.pop("UV_ACTIVE", None)
+    return cleaned
 
 
 def credentials_encryption_key_value(value: str | None) -> str | None:

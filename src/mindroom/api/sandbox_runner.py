@@ -70,6 +70,7 @@ from mindroom.runtime_env_policy import (
     SANDBOX_RUNTIME_ENV_BY_KEY,
     SANDBOX_STARTUP_MANIFEST_PATH_ENV,
     sandbox_runner_startup_process_env,
+    scrub_active_service_venv_path,
     strip_authenticated_proxy_env,
 )
 from mindroom.runtime_resolution import resolve_agent_runtime
@@ -1230,7 +1231,7 @@ def _prepared_shell_execution_env(
         prepend_entries=(str(prepared.paths.venv_dir / "bin"),),
     )
     if worker_path is not None:
-        worker_execution_env["PATH"] = worker_path
+        worker_execution_env["PATH"] = scrub_active_service_venv_path(worker_path)
     return worker_execution_env
 
 

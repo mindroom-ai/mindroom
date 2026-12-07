@@ -33,6 +33,7 @@ from mindroom.runtime_env_policy import (
     is_trusted_tool_runtime_env_file_name,
     sandbox_runner_runtime_state_env,
     sandbox_subprocess_system_env,
+    scrub_active_service_venv_env,
     strip_authenticated_proxy_env,
 )
 from mindroom.tool_system.worker_routing import worker_dir_name
@@ -311,7 +312,7 @@ def generic_subprocess_env() -> dict[str, str]:
     if existing_python_path:
         python_path_parts.append(existing_python_path)
     env["PYTHONPATH"] = os.pathsep.join(python_path_parts)
-    return env
+    return scrub_active_service_venv_env(env)
 
 
 def worker_tmp_dir(paths: LocalWorkerStatePaths) -> Path:
@@ -363,6 +364,7 @@ def worker_resource_limit_env(environ: Mapping[str, str] | None = None) -> dict[
 
 def worker_subprocess_env(paths: LocalWorkerStatePaths) -> dict[str, str]:
     """Build the subprocess env for one prepared local worker."""
+    # The generic env has already scrubbed the service venv from inherited PATH.
     env = generic_subprocess_env()
     env.update(worker_resource_limit_env())
     env["HOME"] = str(paths.root)
@@ -378,6 +380,8 @@ def worker_subprocess_env(paths: LocalWorkerStatePaths) -> dict[str, str]:
         prepend_entries=(str(paths.venv_dir / "bin"),),
     ) or str(paths.venv_dir / "bin")
 
+    # The worker interpreter needs the service dependencies to import the runner. The shell command's env
+    # is scrubbed separately; these paths are for the Python bootstrap, not inherited agent settings.
     python_path_parts = [str(_project_src_path()), *_current_runtime_site_packages()]
     existing_python_path = env.get("PYTHONPATH", "")
     if existing_python_path:

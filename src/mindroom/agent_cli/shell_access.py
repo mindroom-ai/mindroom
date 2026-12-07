@@ -9,14 +9,10 @@ the network, so the API must refuse requests without credentials.
 from __future__ import annotations
 
 import ipaddress
-import os
-import shlex
-import sys
-import tempfile
-from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
+from mindroom.agent_cli.launchers import local_agent_cli_bin_dir
 from mindroom.agent_cli.shell_contract import AgentCliShellEnv
 from mindroom.runtime_state import get_api_server_address
 from mindroom.tool_system.agent_tools import resolve_agent_tools
@@ -42,46 +38,6 @@ _GATEWAY_URL_ENV = "MINDROOM_SCRIPT_GATEWAY_URL"
 
 def _shell_runs_in_primary(agent_tools: AgentTools, runtime_paths: RuntimePaths) -> bool:
     return not agent_tools.runs_in_worker("shell", tool_placement(runtime_paths, agent_tools.tools))
-
-
-def _ensure_launcher(bin_dir: Path, name: str, script: str) -> None:
-    launcher = bin_dir / name
-    # -P keeps a checkout in the shell's working directory from shadowing the installed package.
-    contents = f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -P -c {shlex.quote(script)} "$@"\n'
-    if launcher.is_file() and launcher.read_text(encoding="utf-8") == contents and os.access(launcher, os.X_OK):
-        return
-
-    bin_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    staged = None
-    try:
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=bin_dir, delete=False) as temp:
-            staged = Path(temp.name)
-            temp.write(contents)
-        staged.chmod(0o700)
-        staged.replace(launcher)
-    finally:
-        if staged is not None:
-            staged.unlink(missing_ok=True)
-
-
-def _local_bin_dir(runtime_paths: RuntimePaths) -> str:
-    """Expose `mindroom-agent` and `apply_patch` without adding MindRoom's whole environment to PATH.
-
-    It lives in MindRoom's own storage rather than shared temp, where another local user
-    could recreate the name with their own programs after a temp cleaner removed it.
-    """
-    bin_dir = runtime_paths.storage_root / "agent_cli_bin"
-    _ensure_launcher(
-        bin_dir,
-        "mindroom-agent",
-        "import sys; from mindroom.agent_cli.main import main; sys.exit(main())",
-    )
-    _ensure_launcher(
-        bin_dir,
-        "apply_patch",
-        "import sys; from mindroom.agent_cli.apply_patch import main; sys.exit(main())",
-    )
-    return str(bin_dir)
 
 
 def _safe_origin(value: str) -> str:
@@ -240,7 +196,7 @@ def agent_cli_shell_env(
             api_address = get_api_server_address()
             assert api_address is not None
             base_url = api_address.base_url
-        return AgentCliShellEnv(base_url, token, _local_bin_dir(runtime_paths))
+        return AgentCliShellEnv(base_url, token, local_agent_cli_bin_dir(runtime_paths.storage_root))
     primary_url, gateway_only = _worker_primary_endpoint(runtime_paths)
     assert primary_url is not None
     return AgentCliShellEnv(primary_url, token, gateway_only=gateway_only)
