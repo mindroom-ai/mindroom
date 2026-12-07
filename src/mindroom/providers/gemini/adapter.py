@@ -90,8 +90,8 @@ _NON_CONTEXT_CONFIG_FIELDS = (
 )
 # How the SDK's ``ValueError`` begins when a Gemini API client has no API key at all.
 _NO_API_KEY_ERROR = "No API key was provided."
-# These specific 3.x releases also reject non-default sampling, including their dated and preview variants.
-_DEFAULT_SAMPLING_3_X = re.compile(r"gemini-3\.(?:5-flash-lite|[68]-flash)(?:-(?:preview(?:-[\d-]+)?|\d+))?")
+# Gemini 3.5 Flash-Lite also requires default sampling, including its dated and preview variants.
+_FLASH_LITE_3_5 = re.compile(r"gemini-3\.5-flash-lite(?:-(?:preview(?:-[\d-]+)?|\d+))?")
 
 
 def _provider_default_sampling(model_id: str) -> bool:
@@ -99,7 +99,7 @@ def _provider_default_sampling(model_id: str) -> bool:
     if version is None:
         return False
     name = model_id.lower().rsplit("/", 1)[-1]
-    return version >= (4, 0) or _DEFAULT_SAMPLING_3_X.fullmatch(name) is not None
+    return version >= (3, 6) or _FLASH_LITE_3_5.fullmatch(name) is not None
 
 
 @dataclass(slots=True, kw_only=True)

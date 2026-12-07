@@ -18,7 +18,10 @@ _CLAUDE_REVISION = re.compile(r"-v\d+(?::\d+)?$")
 _CLAUDE_DATE = re.compile(r"-\d{8}$")
 _CLAUDE_VERSION = re.compile(r"claude-(?:([a-z]+)-)?(\d+)(?:[.-](\d+))?(?:-(haiku|sonnet|opus))?(?=[-:]|$)")
 _GPT_VERSION = re.compile(r"gpt-(\d+)(?:\.(\d+))?(?=[-:@]|$)")
-_GEMINI_VERSION = re.compile(r"gemini-(\d+)(?:\.(\d+))?(?:[.-]|$)")
+_GEMINI_VERSION = re.compile(
+    r"(?:(?:projects/[^/]+/locations/[^/]+/)?publishers/google/models/|models/|google/)?"
+    r"gemini-(\d+)(?:\.(\d+))?(?:[.-]|$)",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,6 +78,5 @@ def parse_openai_gpt_version(model_id: str) -> tuple[int, int] | None:
 
 
 def parse_gemini_version(model_id: str) -> tuple[int, int] | None:
-    """Read the Gemini generation, without guessing which release a floating alias points to."""
-    name = model_id.lower().removeprefix("models/").removeprefix("google/")
-    return _version(_GEMINI_VERSION.match(name))
+    """Read the Gemini generation from a model ID or Vertex resource path, not a floating alias."""
+    return _version(_GEMINI_VERSION.match(model_id.lower()))

@@ -39,6 +39,7 @@ if TYPE_CHECKING:
     from mindroom.llm.media import File, Image
     from mindroom.llm.provider import StopReason, ToolSpec
     from mindroom.providers.anthropic.settings import ClaudeRouteKind
+    from mindroom.providers.model_families import ClaudeModel
 
 logger = get_logger(__name__)
 
@@ -99,14 +100,24 @@ def supports_forced_tool_use(model_id: str, *, manual_thinking: bool) -> bool:
     return model.version < _FORCED_TOOL_REJECTION_MIN.get(model.tier or "", (5, 1))
 
 
-def checks_thinking_prefix(model_id: str, route: ClaudeRouteKind) -> bool:
-    """Return whether the route rejects or drops this model's replayed thinking once the context before it changed."""
-    if (model := parse_claude_model(model_id)) is None:
-        return route != "anthropic" or has_claude_model_marker(model_id)
+def _parsed_checks_thinking_prefix(model: ClaudeModel, route: ClaudeRouteKind) -> bool:
     if route == "bedrock_claude" and model.tier == "mythos" and model.version == (5, 1):
         return False
     floor = (5, 5) if model.tier in _STANDARD_TIERS else (5, 1)
     return model.version is not None and model.version >= floor
+
+
+def checks_thinking_prefix(model_id: str, route: ClaudeRouteKind) -> bool:
+    """Assume unknown Claude releases check replayed thinking against its original prefix."""
+    if (model := parse_claude_model(model_id)) is None:
+        return route != "anthropic" or has_claude_model_marker(model_id)
+    return _parsed_checks_thinking_prefix(model, route)
+
+
+def supports_thinking_binding(model_id: str, route: ClaudeRouteKind) -> bool:
+    """Only infer support for adaptive thinking binding on versioned releases that check the prefix."""
+    model = parse_claude_model(model_id)
+    return model is not None and _parsed_checks_thinking_prefix(model, route)
 
 
 def stop_reason_of(raw: str | None) -> StopReason | None:
@@ -549,5 +560,6 @@ __all__ = [
     "supports_forced_tool_use",
     "supports_prefill",
     "supports_structured_outputs",
+    "supports_thinking_binding",
     "tool_call_from_block",
 ]

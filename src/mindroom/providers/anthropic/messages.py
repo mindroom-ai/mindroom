@@ -92,6 +92,7 @@ from mindroom.providers.anthropic.wire import (
     supports_forced_tool_use,
     supports_prefill,
     supports_structured_outputs,
+    supports_thinking_binding,
     tool_call_from_block,
 )
 from mindroom.providers.assistant_turn import (
@@ -485,7 +486,7 @@ class ClaudeProvider:
         if (
             self.route not in _THINKING_BINDING_ROUTES
             or request.overrides.omit_thinking_setting
-            or not checks_thinking_prefix(self._sent_model_id, self.route)
+            or not supports_thinking_binding(self._sent_model_id, self.route)
         ):
             return params
         owner = _thinking_owner(params)

@@ -587,7 +587,7 @@ Changing `seed` changes the response length, split point, and tool-call choice, 
 ## Claude Through OpenRouter
 
 Use `provider: anthropic` with OpenRouter's Messages endpoint and set `context_window` to enable planning for Claude [native compaction](history.md#native-compaction).
-Use Anthropic's ID (`claude-opus-5-5`), not OpenRouter's slug (`anthropic/claude-opus-5.5`), so MindRoom selects the correct Claude capabilities.
+MindRoom detects the same Claude capabilities from Anthropic's ID (`claude-opus-5-5`) and OpenRouter's slug (`anthropic/claude-opus-5.5`).
 Set `base_url` to `https://openrouter.ai/api` without `/v1` because the Anthropic SDK appends it.
 Always set a model-specific OpenRouter `api_key`; without it, MindRoom can send your shared Anthropic key to OpenRouter.
 Any `ANTHROPIC_CUSTOM_HEADERS` are also sent to OpenRouter, even with a model-specific key.
@@ -611,7 +611,7 @@ models:
 
 Use `provider: openrouter` with `api: responses` to send requests to OpenRouter's Responses endpoint (`https://openrouter.ai/api/v1`).
 MindRoom uses the shared OpenRouter credential, including `OPENROUTER_API_KEY` or `OPENROUTER_API_KEY_FILE`, unless you set a model-specific `api_key`.
-Use an `openai/` GPT model ID (GPT-5.3 Codex, GPT-5.4, or GPT-6) and set `context_window` to enable planning for [native compaction](history.md#native-compaction).
+Use an `openai/` GPT model ID (GPT-5.3 Codex, GPT-5.4, or GPT-6 and later) and set `context_window` to enable planning for [native compaction](history.md#native-compaction).
 Omit `api` or set `api: chat_completions` to keep using Chat Completions and text compaction.
 
 Existing configs with `provider: openai`, `api: responses`, and `extra_kwargs.base_url: https://openrouter.ai/api/v1` still work.

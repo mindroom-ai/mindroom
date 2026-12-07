@@ -273,6 +273,17 @@ class ResponsesAdapter:
         )
         return NativeCompactionReplay(route=route, threshold=threshold)
 
+    def _effective_model_id(self) -> str | None:
+        """Return the model sent to Responses when the body does not let OpenRouter choose another."""
+        # OpenRouter shares the "openai" wire kind and is the only route with a replay reset scope.
+        openrouter = self.wire.reset_scope is not None
+        if openrouter and self.settings.has_body_overrides(("models", "route", "preset")):
+            return None
+        sent = self.settings.effective_body_field("model", self.identity.id)
+        if not isinstance(sent, str) or (openrouter and "@preset/" in sent):
+            return None
+        return sent
+
     def request_tokens(self, request: ModelRequest, *, start: int = 0) -> int:
         """Estimate the model context ``request`` gives the model, from the body ``stream`` would send to replay it whole.
 
@@ -295,7 +306,8 @@ class ResponsesAdapter:
             reset_scope=scope,
             media_messages=media_messages,
         )
-        if not responses_replay_uses_visual_tokens(self.identity.id):
+        model_id = self._effective_model_id() or ""
+        if not responses_replay_uses_visual_tokens(model_id):
             return size()
         try:
             return size(keep_images=True)
@@ -349,11 +361,12 @@ class ResponsesAdapter:
         if start:
             rendered = replace(rendered, messages=request.messages[start:])
         kwargs, replay = self._request_args(rendered, encrypted_owner=encrypted_owner)
+        model_id = self._effective_model_id() or ""
         responses_body_parts(
             sdk_request_body(kwargs, SDK_OPTION_KEYS),
             replay.history,
             parts,
-            model_id=self.identity.id,
+            model_id=model_id,
             chained=original.previous_response_id is not None,
             static=not start,
         )

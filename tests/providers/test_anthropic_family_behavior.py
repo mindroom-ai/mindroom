@@ -1485,12 +1485,19 @@ async def test_claude_sdk_workspace_preserves_warm_cache(tmp_path: Path) -> None
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("route", "bound"),
-    [("anthropic", True), ("vertexai_claude", True), ("bedrock_claude", False)],
+    ("route", "model_id", "bound"),
+    [
+        ("anthropic", "claude-sonnet-5-5", True),
+        ("anthropic", "claude-opus-5-5", True),
+        ("anthropic", "claude-opus-6-0", True),
+        ("vertexai_claude", "claude-sonnet-5-5", True),
+        ("bedrock_claude", "anthropic.claude-sonnet-5-5", False),
+    ],
 )
 async def test_replayed_thinking_whose_context_changed_is_dropped_where_the_route_takes_the_binding(
     tmp_path: Path,
     route: str,
+    model_id: str,
     *,
     bound: bool,
 ) -> None:
@@ -1501,7 +1508,7 @@ async def test_replayed_thinking_whose_context_changed_is_dropped_where_the_rout
     it sends no binding.
     """
     wire = Wire(sse_reply([{"type": "text", "text": "Hi."}]))
-    await claude_turn(route_provider(route, tmp_path, wire), ModelRequest(messages=_user()))
+    await claude_turn(route_provider(route, tmp_path, wire, id=model_id), ModelRequest(messages=_user()))
     request, body = wire.requests[0], wire.body()
     if bound:
         assert request.headers["anthropic-beta"] == _THINKING_BINDING_BETA
@@ -1535,6 +1542,37 @@ def _two_turns_with_a_tool_loop() -> list[Message]:
         ),
         Message(role="tool", content="Seen.", tool_call_id="toolu_1"),
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route", "model_id"),
+    [("anthropic", "claude-sonnet-latest"), ("vertexai_claude", "custom-vertex-model")],
+)
+@pytest.mark.parametrize("authored", [False, True])
+async def test_unrecognized_claude_replays_earlier_thinking_only_with_authored_binding(
+    tmp_path: Path,
+    route: str,
+    model_id: str,
+    *,
+    authored: bool,
+) -> None:
+    """Unknown models need conservative replay but must not receive an unproven thinking option or beta."""
+    thinking = {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "error"}}
+    wire = Wire(sse_reply([{"type": "text", "text": "Done."}]))
+    extra_kwargs = {"thinking": thinking} if authored else {}
+    provider = route_provider(route, tmp_path, wire, id=model_id, extra_kwargs=extra_kwargs)
+    request = ModelRequest(messages=_two_turns_with_a_tool_loop())
+    await claude_turn(provider, request)
+
+    body = wire.body()
+    assert body.get("thinking") == (thinking if authored else None)
+    assert wire.requests[0].headers.get("anthropic-beta") == (_THINKING_BINDING_BETA if authored else None)
+    assert [block["type"] for block in body["messages"][1]["content"]] == (
+        ["thinking", "text"] if authored else ["text"]
+    )
+    assert provider.capabilities.strict_thinking_prefix is not None
+    assert provider.capabilities.strict_thinking_prefix(request)
 
 
 @pytest.mark.asyncio

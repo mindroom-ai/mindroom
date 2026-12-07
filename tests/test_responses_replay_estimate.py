@@ -211,6 +211,41 @@ def test_responses_image_budget_preserves_visual_cost_and_ignores_png_encoding_s
     assert estimates[0] > _sized(adapter, Message(role="user", content="Describe."))
 
 
+@pytest.mark.parametrize(
+    ("model_id", "extra_kwargs", "visual"),
+    [
+        pytest.param("openai/gpt-6.2-sol", {}, True, id="fixed"),
+        pytest.param("openai/gpt-6.2-sol", {"request_params": {"model": "openai/gpt-4o"}}, False, id="override"),
+        pytest.param("openai/gpt-4o", {"extra_body": {"model": "openai/gpt-6.2-sol"}}, True, id="override-to-patch"),
+        pytest.param("openai/gpt-6.2-sol", {"extra_body": {"models": ["openai/gpt-4o"]}}, False, id="models"),
+        pytest.param("openai/gpt-6.2-sol", {"request_params": {"route": "fallback"}}, False, id="route"),
+        pytest.param("openai/gpt-6.2-sol", {"extra_body": {"preset": "fast"}}, False, id="preset"),
+        pytest.param("openai/gpt-6.2-sol@preset/fast", {}, False, id="preset-slug"),
+    ],
+)
+def test_openrouter_responses_image_sizing_uses_only_a_fixed_sent_model(
+    tmp_path: Path,
+    model_id: str,
+    extra_kwargs: dict[str, Any],
+    *,
+    visual: bool,
+) -> None:
+    """An attachment and an inline block use patch costs only when the model sent is known."""
+    adapter = responses_adapter(tmp_path, model_id, base_url="https://openrouter.ai/api/v1", **extra_kwargs)
+    png = _png((2048, 2048))
+    text = Message(role="user", content="Describe.")
+    attachment = replace(text, images=[Image(content=png, format="png", detail="high")])
+    image_url = "data:image/png;base64," + b64encode(png).decode()
+    inline = Message(role="user", content=[{"type": "input_image", "image_url": image_url, "detail": "high"}])
+    tokens = _sized(adapter, attachment, inline)
+    if visual:
+        # Two 2048px squares at high detail, 2,500 patches each at 1.2 tokens per patch, plus framing.
+        assert 6000 <= tokens < 6100
+    else:
+        replay = _replayed_input(adapter, [text, inline])
+        assert tokens == count(adapter.token_counter, stable_serialize(replay)) + MEDIA_ALLOWANCE_TOKENS
+
+
 def test_responses_image_budget_reads_only_bounded_header_bytes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

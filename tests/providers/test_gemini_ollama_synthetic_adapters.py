@@ -1177,13 +1177,19 @@ async def test_gemini_resumes_its_own_signed_history_after_a_gemini_fallback(
     ("model_id", "defaults"),
     [
         ("gemini-3.8-flash", True),
+        ("gemini-3.7-flash", True),
         ("gemini-3.6-flash-preview", True),
+        ("gemini-3.5-flash-lite", True),
         ("models/gemini-3.5-flash-lite-001", True),
+        ("gemini-3.5-flash-lite-preview-12-05", True),
         ("gemini-4-neon-preview", True),
         ("gemini-5-pro", True),
+        ("publishers/google/models/gemini-4-pro", True),
+        ("projects/my-proj/locations/us-central1/publishers/google/models/gemini-3.6-flash", True),
         ("gemini-3.5-flash", False),
-        ("gemini-3.6-flash-lite", False),
+        ("gemini-3.6-flash-lite", True),
         ("gemini-3.1-pro-preview", False),
+        ("gemini-2.5-pro", False),
         ("gemini-flash-latest", False),
     ],
 )
@@ -1194,7 +1200,8 @@ async def test_gemini_default_sampling_models_omit_sampling_controls(
     defaults: bool,
 ) -> None:
     """Models that require their provider's sampling defaults never receive temperature, top_p, or top_k."""
-    model = {**GEMINI, "id": model_id}
+    route = GEMINI_VERTEX if model_id.startswith(("publishers/", "projects/")) else GEMINI
+    model = {**route, "id": model_id}
     dedicated = _config(model, temperature=0.2, top_p=0.9, top_k=40, seed=7)
     authored = _config(model, generation_config={"temperature": 0.2, "top_p": 0.9, "top_k": 40, "seed": 7})
 
