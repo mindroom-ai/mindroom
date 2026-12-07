@@ -52,7 +52,7 @@ from mindroom.external_triggers.store import (
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.state import MatrixState, resolve_room_id
 from mindroom.response_admission import ResponseAdmissionGate, admitted_response_decision
-from mindroom.thread_tags import ThreadTagsError
+from mindroom.thread_tags import ThreadTagsError, ThreadTagsPermissionError
 from tests.access_schema_support import refresh_memberships
 from tests.identity_helpers import persist_entity_accounts
 from tests.matrix_state_helpers import save_matrix_state
@@ -1223,9 +1223,24 @@ def test_private_owner_not_joined_blocks_delivery_before_replay_claim(
     assert not (private_trigger_api.runtime_paths.control_state_root / "external_triggers" / "replay").exists()
 
 
+@pytest.mark.parametrize(
+    ("reopen_error", "status_code", "detail"),
+    [
+        (ThreadTagsError("still resolved"), 502, "External trigger delivery failed"),
+        (
+            ThreadTagsPermissionError("insufficient power level"),
+            403,
+            "External trigger cannot reopen resolved thread due to insufficient permissions",
+        ),
+    ],
+    ids=["concurrent-tag-change", "permission-denied"],
+)
 def test_draft_delivery_reopen_failure_releases_replay_claim(
     trigger_api: TriggerApiContext,
     monkeypatch: pytest.MonkeyPatch,
+    reopen_error: ThreadTagsError,
+    status_code: int,
+    detail: str,
 ) -> None:
     """A failed reopen posts nothing and the same event can be retried with a fresh nonce."""
     ExternalTriggerStore(trigger_api.runtime_paths).update_settings(
@@ -1238,7 +1253,7 @@ def test_draft_delivery_reopen_failure_releases_replay_claim(
     state.add_account("agent_research", "mindroom_research", "fixture", domain="example.org")
     save_matrix_state(state, trigger_api.runtime_paths)
     _bind_runtime(conversation_reader=SimpleNamespace(latest_thread_event_id=AsyncMock(return_value="$thread-root")))
-    reopen = AsyncMock(side_effect=[ThreadTagsError("still resolved"), True])
+    reopen = AsyncMock(side_effect=[reopen_error, True])
     send = AsyncMock(return_value=DeliveredMatrixEvent(event_id="$draft", content_sent={}))
     monkeypatch.setattr(trigger_executor, "reopen_thread_if_resolved", reopen)
     monkeypatch.setattr(trigger_executor, "send_matrix_message", send)
@@ -1246,7 +1261,8 @@ def test_draft_delivery_reopen_failure_releases_replay_claim(
     headers = _sign(trigger_api.private_key, body=body, nonce="draft-retry")
     url = "/api/triggers/campground"
 
-    assert trigger_api.client.post(url, content=body, headers=headers).status_code == 502
+    failed = trigger_api.client.post(url, content=body, headers=headers)
+    assert (failed.status_code, failed.json()["detail"]) == (status_code, detail)
     send.assert_not_awaited()
     assert trigger_api.client.post(url, content=body, headers=headers).status_code == 409
     retry = _post_signed(trigger_api, body=body, nonce="draft-fresh")

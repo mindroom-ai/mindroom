@@ -2767,6 +2767,48 @@ async def test_target_access_checked_before_triage_and_claim_preserves_once_rule
 
 
 @pytest.mark.asyncio
+async def test_drain_uses_draft_only_setting_enabled_during_triage(tmp_path: Path) -> None:
+    """A pending wake uses the saved draft-only setting even if triage began without it."""
+    config, runtime_paths = _make_config(tmp_path)
+    store = ReactiveTriggerStore(runtime_paths)
+    bot = _make_fake_bot()
+    service = ReactiveTriggerService(
+        runtime_paths=runtime_paths,
+        config_provider=lambda: config,
+        bots=lambda: {"research": bot},
+        memberships=AgentReplyMembershipIndex(),
+        store=store,
+    )
+    triage = TriageSpec(instructions="Act", judgment="cheap")
+    rule = store.create_trigger(_external_event_rule(once=True, triage=triage))
+    event = _external_event()
+    assert store.enqueue_firing(rule.trigger_id, event.event_id, event)
+
+    async def enable_draft_only(
+        triaged_rule: ReactiveTriggerRecord,
+        _event: TriggerEvent,
+        **_kwargs: object,
+    ) -> TriageOutcome:
+        assert not triaged_rule.target.draft_only
+        target = triaged_rule.target.model_copy(update={"draft_only": True, "reopen_on_fire": True})
+        updated = triaged_rule.model_copy(update={"target": target})
+        assert await asyncio.to_thread(store.update_trigger, updated) is not None
+        return TriageOutcome(act=True, reason="yes")
+
+    send = AsyncMock(return_value=DeliveredMatrixEvent("$wake", {}))
+    with (
+        patch("mindroom.reactive_triggers.service.evaluate_triage", side_effect=enable_draft_only),
+        patch("mindroom.reactive_triggers.dispatch.send_matrix_message", send),
+        patch("mindroom.reactive_triggers.dispatch.reopen_thread_if_resolved", new=AsyncMock(return_value=False)),
+    ):
+        await service._drain_due_firings_once()
+
+    send.assert_awaited_once()
+    wake = stamped(send.await_args.args[2], send.await_args.kwargs["provenance"])
+    assert turn_restrictions_from_trusted_content(wake).no_tools
+
+
+@pytest.mark.asyncio
 async def test_drain_refreshes_config_per_firing_and_after_triage(tmp_path: Path) -> None:
     """Revoking a subscriber mid-batch skips later firings in the same drain, and mid-triage skips before claim."""
     config_allowed, runtime_paths = _make_config(tmp_path)

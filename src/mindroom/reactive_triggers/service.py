@@ -1396,7 +1396,6 @@ class ReactiveTriggerService:
         """Run pre-checks, triage, atomic claim, and Matrix dispatch for one due firing."""
         assert self._store is not None
         store = self._store
-        claimed_now = firing.status == "claimed"
         try:
             config = self.config_provider()
             rule = await self._load_firing_rule(store, firing)
@@ -1412,8 +1411,12 @@ class ReactiveTriggerService:
                 )
                 if not claimed_ok:
                     return
-                claimed_now = True
-            elif (not rule.enabled and rule.disabled_reason not in ("once_consumed", "pr_closed")) or _is_rule_expired(
+                firing = firing.model_copy(update={"status": "claimed"})
+                # Triage can outlive a rule update, including a change to the wake's tool policy.
+                rule = await self._load_firing_rule(store, firing)
+                if rule is None:
+                    return
+            if (not rule.enabled and rule.disabled_reason not in ("once_consumed", "pr_closed")) or _is_rule_expired(
                 rule,
                 time.time(),
             ):
@@ -1445,7 +1448,7 @@ class ReactiveTriggerService:
             )
             reason = f"unexpected_error:{type(exc).__name__}"
             max_attempts = 1 if isinstance(exc, (ValidationError, json.JSONDecodeError)) else 5
-            if claimed_now:
+            if firing.status == "claimed":
                 await self._run_store_update_safe(
                     store.mark_delivery_retry,
                     firing.id,

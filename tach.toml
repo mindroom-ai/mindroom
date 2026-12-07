@@ -3009,6 +3009,7 @@ depends_on = [
 [[interfaces]]
 from = ["mindroom.external_triggers.executor"]
 expose = [
+    "ExternalTriggerReopenPermissionError",
     "execute_external_trigger",
     "is_external_trigger_owner_joined_target_room",
     "post_external_trigger_notice",

@@ -22,7 +22,7 @@ from mindroom.matrix.mentions import format_entity_mention
 from mindroom.matrix.room_reconciliation import read_room_state
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT, TurnSource
 from mindroom.requester_identity import equivalent_requester_ids
-from mindroom.thread_tags import reopen_thread_if_resolved
+from mindroom.thread_tags import ThreadTagsPermissionError, reopen_thread_if_resolved
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, TurnRestrictions
 
 if TYPE_CHECKING:
@@ -34,13 +34,22 @@ if TYPE_CHECKING:
     from mindroom.external_triggers.store import TriggerDeliverySnapshot
     from mindroom.matrix.conversation_reads import ConversationReader
 
-__all__ = ["execute_external_trigger", "is_external_trigger_owner_joined_target_room", "post_external_trigger_notice"]
+__all__ = [
+    "ExternalTriggerReopenPermissionError",
+    "execute_external_trigger",
+    "is_external_trigger_owner_joined_target_room",
+    "post_external_trigger_notice",
+]
 
 logger = get_logger(__name__)
 
 _EXTERNAL_TRIGGER_ID_KEY = "io.mindroom.external_trigger.id"
 _EXTERNAL_TRIGGER_KIND_KEY = "io.mindroom.external_trigger.kind"
 _EXTERNAL_TRIGGER_EVENT_ID_KEY = "io.mindroom.external_trigger.event_id"
+
+
+class ExternalTriggerReopenPermissionError(RuntimeError):
+    """A draft-only delivery cannot proceed because Matrix denied the thread reopen."""
 
 
 def _build_external_trigger_text(target_text: str, payload: ExternalTriggerPayload, *, draft_only: bool = False) -> str:
@@ -127,7 +136,7 @@ async def execute_external_trigger(
                 requester_user_id=snapshot.owner_user_id,
                 no_tools=snapshot.target.draft_only,
             )
-        except Exception:
+        except Exception as exc:
             logger.warning(
                 "Failed to auto-reopen resolved thread before external trigger delivery",
                 trigger_id=snapshot.trigger_id,
@@ -136,6 +145,9 @@ async def execute_external_trigger(
                 exc_info=True,
             )
             if snapshot.target.draft_only:
+                if isinstance(exc, ThreadTagsPermissionError):
+                    msg = "External trigger cannot reopen resolved thread due to insufficient permissions"
+                    raise ExternalTriggerReopenPermissionError(msg) from exc
                 return None
 
     delivered = await send_matrix_message(

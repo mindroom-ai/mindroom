@@ -30,6 +30,7 @@ from mindroom.dispatch_source import (
 )
 from mindroom.entity_resolution import MissingManagedEntityAccountError, current_entity_id, entity_identity_registry
 from mindroom.external_triggers.executor import (
+    ExternalTriggerReopenPermissionError,
     _build_external_trigger_text,
     execute_external_trigger,
     post_external_trigger_notice,
@@ -542,7 +543,9 @@ async def test_execute_external_trigger_reopen_on_fire_ordering_skips_and_resili
     assert events_order == ["send"]
     assert any(entry.get("log_level") == "warning" and entry.get("thread_id") == "$thread-root" for entry in logs)
 
-    assert await run(_snapshot(reopen_on_fire=True, draft_only=True)) is None
+    with pytest.raises(ExternalTriggerReopenPermissionError, match="insufficient permissions") as raised:
+        await run(_snapshot(reopen_on_fire=True, draft_only=True))
+    assert isinstance(raised.value.__cause__, ThreadTagsPermissionError)
     assert events_order == []
     monkeypatch.setattr(
         "mindroom.external_triggers.executor.reopen_thread_if_resolved",
