@@ -2,18 +2,34 @@
 
 from __future__ import annotations
 
+import os
 import ssl
+from contextlib import AsyncExitStack
+from functools import partial
 from typing import TYPE_CHECKING
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import certifi
 import httpx
 import pytest
 
 from mindroom.http_pool import LoopHttpPool, stateless_http_client
+from mindroom.tls_trust import httpx_ssl_context
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+_client_factory = partial(stateless_http_client, timeout=20.0)
+
+
+@pytest.fixture
+def ca_bundle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, bytes, bytes]:
+    """Point HTTPX at a bundle containing a single root, with a second root available for rotation."""
+    first_root, next_root = ssl.create_default_context(cafile=certifi.where()).get_ca_certs(binary_form=True)[:2]
+    ca_file = tmp_path / "ca.pem"
+    ca_file.write_text(ssl.DER_cert_to_PEM_cert(first_root))
+    monkeypatch.setenv("SSL_CERT_FILE", str(ca_file))
+    return ca_file, first_root, next_root
 
 
 @pytest.mark.asyncio
@@ -48,42 +64,116 @@ async def test_pool_is_lazy_and_only_reuses_clients_with_a_live_owner() -> None:
 
 @pytest.mark.asyncio
 async def test_http_clients_use_only_the_ca_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """An empty CA directory must not add system roots or share its context across clients."""
+    """An empty CA directory must not add system roots or share its context or client across borrows."""
     monkeypatch.delenv("SSL_CERT_FILE", raising=False)
     monkeypatch.setenv("SSL_CERT_DIR", str(tmp_path))
     create_client = Mock(wraps=httpx.AsyncClient)
     monkeypatch.setattr(httpx, "AsyncClient", create_client)
 
-    async with stateless_http_client(timeout=20.0), stateless_http_client(timeout=30.0):
-        first, second = create_client.call_args_list
-        context = first.kwargs["verify"]
-        assert isinstance(context, ssl.SSLContext)
-        assert context is not second.kwargs["verify"]
-        assert context.cert_store_stats()["x509_ca"] == 0
+    pool = LoopHttpPool()
+    async with pool.connections():
+        async with pool.client(_client_factory) as first:
+            context = create_client.call_args.kwargs["verify"]
+            assert context.cert_store_stats()["x509_ca"] == 0
+        assert first.is_closed
+        async with pool.client(_client_factory) as second:
+            assert second is not first
+            assert create_client.call_args.kwargs["verify"] is not context
+        assert second.is_closed
 
 
 @pytest.mark.asyncio
-async def test_pool_uses_replaced_ca_bundle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """An active pool must see a replaced bundle on the next request."""
-    roots = ssl.create_default_context(cafile=certifi.where()).get_ca_certs(binary_form=True)
-    ca_file = tmp_path / "ca.pem"
-    ca_file.write_text(ssl.DER_cert_to_PEM_cert(roots[0]))
-    monkeypatch.setenv("SSL_CERT_FILE", str(ca_file))
+async def test_pool_reuses_unchanged_ca_bundle(
+    ca_bundle: tuple[Path, bytes, bytes],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Successive borrows share a client and load the unchanged CA file only once."""
+    ca_file, root, _ = ca_bundle
+    load_context = Mock(wraps=ssl.create_default_context)
+    monkeypatch.setattr(ssl, "create_default_context", load_context)
     create_client = Mock(wraps=httpx.AsyncClient)
     monkeypatch.setattr(httpx, "AsyncClient", create_client)
 
-    def factory() -> httpx.AsyncClient:
-        return stateless_http_client(timeout=20.0)
-
     pool = LoopHttpPool()
     async with pool.connections():
-        async with pool.client(factory) as first:
-            assert create_client.call_args.kwargs["verify"].get_ca_certs(binary_form=True) == [roots[0]]
+        async with pool.client(_client_factory) as first:
+            context = create_client.call_args.kwargs["verify"]
+            assert context.get_ca_certs(binary_form=True) == [root]
+        async with pool.client(_client_factory) as second:
+            assert second is first
+            assert httpx_ssl_context(os.environ) is context
+        assert not first.is_closed
+    assert first.is_closed
+    load_context.assert_called_once_with(cafile=str(ca_file))
 
-        replacement = tmp_path / "replacement.pem"
-        replacement.write_text(ssl.DER_cert_to_PEM_cert(roots[1]))
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("in_flight", [False, True], ids=["idle", "in-flight"])
+async def test_pool_uses_replaced_ca_bundle(
+    ca_bundle: tuple[Path, bytes, bytes],
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    in_flight: bool,
+) -> None:
+    """The next borrow sees the new roots; only a still-borrowed client survives retirement."""
+    ca_file, first_root, next_root = ca_bundle
+    create_client = Mock(wraps=httpx.AsyncClient)
+    monkeypatch.setattr(httpx, "AsyncClient", create_client)
+
+    pool = LoopHttpPool()
+    async with pool.connections(), AsyncExitStack() as previous_borrow:
+        first = await previous_borrow.enter_async_context(pool.client(_client_factory))
+        assert create_client.call_args.kwargs["verify"].get_ca_certs(binary_form=True) == [first_root]
+        if not in_flight:
+            await previous_borrow.aclose()
+            assert not first.is_closed
+
+        replacement = ca_file.with_name("replacement.pem")
+        replacement.write_text(ssl.DER_cert_to_PEM_cert(next_root))
         replacement.replace(ca_file)
-        async with pool.client(factory) as second:
-            assert create_client.call_args.kwargs["verify"].get_ca_certs(binary_form=True) == [roots[1]]
+        async with pool.client(_client_factory) as second:
+            assert second is not first
+            assert create_client.call_args.kwargs["verify"].get_ca_certs(binary_form=True) == [next_root]
+            assert first.is_closed == (not in_flight)
+        await previous_borrow.aclose()
         assert first.is_closed
-        assert second.is_closed
+        async with pool.client(_client_factory) as reused:
+            assert reused is second
+            assert not reused.is_closed
+    assert second.is_closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error_type", [FileNotFoundError, PermissionError], ids=["missing", "unreadable"])
+async def test_pool_surfaces_ca_file_errors_without_reusing_or_retiring_a_client(
+    ca_bundle: tuple[Path, bytes, bytes],
+    monkeypatch: pytest.MonkeyPatch,
+    error_type: type[OSError],
+) -> None:
+    """A failed load is retried, never replaced with existing trust, and does not evict a usable entry."""
+    ca_file, _, _ = ca_bundle
+    unavailable = ca_file.with_name("unavailable.pem")
+    pool = LoopHttpPool()
+    async with pool.connections():
+        async with pool.client(_client_factory) as original:
+            assert not original.is_closed
+
+        # Model a file that can be stat'ed but which OpenSSL cannot read, even when running as root.
+        denied = PermissionError() if error_type is PermissionError else None
+        if denied is not None:
+            unavailable.touch()
+        load_context = Mock(wraps=ssl.create_default_context, side_effect=denied)
+        monkeypatch.setattr(ssl, "create_default_context", load_context)
+        monkeypatch.setenv("SSL_CERT_FILE", str(unavailable))
+        monkeypatch.setenv("SSL_CERT_DIR", str(ca_file.parent))
+        for _ in range(2):
+            with pytest.raises(error_type):
+                async with pool.client(_client_factory):
+                    pytest.fail("must not borrow a client when the configured CA file cannot load")
+        assert load_context.call_args_list == [call(cafile=str(unavailable))] * 2
+
+        monkeypatch.setenv("SSL_CERT_FILE", str(ca_file))
+        async with pool.client(_client_factory) as reused:
+            assert reused is original
+            assert not reused.is_closed
+    assert original.is_closed

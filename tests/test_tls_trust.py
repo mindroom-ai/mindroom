@@ -43,7 +43,32 @@ def test_httpx_ca_file_takes_precedence(tmp_path: Path) -> None:
 
     context = tls_trust.httpx_ssl_context(env)
     assert context.get_ca_certs(binary_form=True) == [root]
-    assert tls_trust.httpx_ssl_context(env | {"SSL_CERT_FILE": ""}).get_ca_certs() == []
+    assert tls_trust.httpx_ssl_context(env) is context
+
+    dir_env = env | {"SSL_CERT_FILE": ""}
+    directory_context = tls_trust.httpx_ssl_context(dir_env)
+    assert directory_context.get_ca_certs() == []
+    assert tls_trust.httpx_ssl_context(dir_env) is not directory_context
+
+
+def test_httpx_ca_file_tracks_replacement_of_symlink_target(tmp_path: Path) -> None:
+    """A stable symlink to a replaced bundle must invalidate the cached roots."""
+    old_root, new_root = tls_trust.httpx_ssl_context({}).get_ca_certs(binary_form=True)[:2]
+    ca_file = tmp_path / "ca.pem"
+    ca_file.write_text(ssl.DER_cert_to_PEM_cert(old_root))
+    link = tmp_path / "ca-link.pem"
+    link.symlink_to(ca_file)
+    env = {"SSL_CERT_FILE": str(link)}
+
+    original = tls_trust.httpx_ssl_context(env)
+    assert original.get_ca_certs(binary_form=True) == [old_root]
+
+    replacement = tmp_path / "replacement.pem"
+    replacement.write_text(ssl.DER_cert_to_PEM_cert(new_root))
+    replacement.replace(ca_file)
+    refreshed = tls_trust.httpx_ssl_context(env)
+    assert refreshed.get_ca_certs(binary_form=True) == [new_root]
+    assert tls_trust.httpx_ssl_context(env) is refreshed
 
 
 def test_httpx_does_not_share_contexts_with_other_tls_clients() -> None:

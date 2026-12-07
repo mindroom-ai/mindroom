@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 import functools
+import os
 import ssl
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import certifi
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-__all__ = ["httpx_ssl_context", "verifying_ssl_context"]
+__all__ = ["httpx_ssl_context", "httpx_trust_stamp", "verifying_ssl_context"]
 
 
 def verifying_ssl_context(env: Mapping[str, str], *, shared: bool = True) -> ssl.SSLContext:
@@ -27,20 +28,38 @@ def verifying_ssl_context(env: Mapping[str, str], *, shared: bool = True) -> ssl
     return (_shared_context if shared else _new_context)(operator_trust=operator_trust)
 
 
+def httpx_trust_stamp(env: Mapping[str, str]) -> tuple[object, ...] | None:
+    """Identify a cacheable HTTPX CA store; pass an empty mapping when environment trust is disabled."""
+    if cafile := env.get("SSL_CERT_FILE"):
+        try:
+            # Follow symlinks and stat the exact path passed to OpenSSL.
+            st = os.stat(cafile)  # noqa: PTH116
+        except OSError:
+            return None
+        return ("file", cafile, st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+    if env.get("SSL_CERT_DIR"):
+        # An overwritten certificate need not change the directory's own metadata.
+        return None
+    return ("certifi",)
+
+
 def httpx_ssl_context(env: Mapping[str, str]) -> ssl.SSLContext:
-    """Match HTTPX's CA policy; pass an empty mapping when environment trust is disabled."""
-    # An operator can replace the trust store in place, so only cache the packaged bundle.
+    """Match HTTPX's CA policy without reloading an unchanged bundle."""
+    stamp = httpx_trust_stamp(env)
+    if stamp is not None:
+        return _cached_httpx_context(stamp)
     if cafile := env.get("SSL_CERT_FILE"):
         return ssl.create_default_context(cafile=cafile)
     if capath := env.get("SSL_CERT_DIR"):
         return ssl.create_default_context(capath=capath)
-    return _default_httpx_context()
+    return _cached_httpx_context(("certifi",))
 
 
-@functools.cache
-def _default_httpx_context() -> ssl.SSLContext:
+@functools.lru_cache(maxsize=16)
+def _cached_httpx_context(stamp: tuple[object, ...]) -> ssl.SSLContext:
     # httpcore sets ALPN on the supplied context, so never share this with other TLS clients.
-    return ssl.create_default_context(cafile=certifi.where())
+    cafile = certifi.where() if stamp == ("certifi",) else cast("str", stamp[1])
+    return ssl.create_default_context(cafile=cafile)
 
 
 def _new_context(*, operator_trust: bool) -> ssl.SSLContext:

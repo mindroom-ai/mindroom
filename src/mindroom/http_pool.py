@@ -4,18 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import os
-from contextlib import asynccontextmanager, nullcontext
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 from typing import TYPE_CHECKING
 
 import httpx
 
-from mindroom.tls_trust import httpx_ssl_context
+from mindroom.tls_trust import httpx_ssl_context, httpx_trust_stamp
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
-    from contextlib import AbstractAsyncContextManager
 
 __all__ = ["LoopHttpPool", "runtime_http_pool", "stateless_http_client"]
 
@@ -36,10 +35,19 @@ def stateless_http_client(*, timeout: float | None, trust_env: bool = True) -> h
 type _ClientFactory = Callable[[], httpx.AsyncClient]
 
 
+@dataclass(slots=True, eq=False)
+class _PooledClient:
+    stamp: tuple[object, ...]
+    client: httpx.AsyncClient
+    in_use: int = 0
+    retired: bool = False
+
+
 @dataclass(slots=True)
 class _LoopScope:
     owners: int = 0
-    clients: dict[_ClientFactory, httpx.AsyncClient] = field(default_factory=dict)
+    clients: dict[_ClientFactory, _PooledClient] = field(default_factory=dict)
+    retired: set[_PooledClient] = field(default_factory=set)
 
 
 class LoopHttpPool:
@@ -60,23 +68,46 @@ class LoopHttpPool:
             scope.owners -= 1
             if not scope.owners:
                 del self._scopes[loop]
-                await asyncio.gather(*(client.aclose() for client in scope.clients.values()))
+                try:
+                    entries = (*scope.clients.values(), *scope.retired)
+                    await asyncio.gather(*(entry.client.aclose() for entry in entries))
+                finally:
+                    scope.clients.clear()
+                    scope.retired.clear()
 
-    def client(
-        self,
-        factory: _ClientFactory,
-        *,
-        trust_env: bool = True,
-    ) -> AbstractAsyncContextManager[httpx.AsyncClient]:
+    @asynccontextmanager
+    async def client(self, factory: _ClientFactory, *, trust_env: bool = True) -> AsyncIterator[httpx.AsyncClient]:
         """Borrow a client using the same trust_env setting as its factory."""
         scope = self._scopes.get(asyncio.get_running_loop())
-        # The next request must read current CA roots rather than reuse a connection or transport.
-        if scope is None or (trust_env and (os.environ.get("SSL_CERT_FILE") or os.environ.get("SSL_CERT_DIR"))):
-            return factory()
-        client = scope.clients.get(factory)
-        if client is None:
-            client = scope.clients[factory] = factory()
-        return nullcontext(client)
+        stamp = httpx_trust_stamp(os.environ if trust_env else {}) if scope is not None else None
+        if scope is None or stamp is None:
+            async with factory() as standalone:
+                yield standalone
+            return
+
+        stale = None
+        entry = scope.clients.get(factory)
+        if entry is None or entry.stamp != stamp:
+            # Leave the current entry intact if the new trust store fails to load.
+            new_client = factory()
+            if entry is not None:
+                entry.retired = True
+                if entry.in_use == 0:
+                    stale = entry.client
+                else:
+                    scope.retired.add(entry)
+            entry = scope.clients[factory] = _PooledClient(stamp=stamp, client=new_client)
+
+        entry.in_use += 1
+        try:
+            if stale is not None:
+                await stale.aclose()
+            yield entry.client
+        finally:
+            entry.in_use -= 1
+            if entry.retired and entry.in_use == 0:
+                scope.retired.discard(entry)
+                await entry.client.aclose()
 
 
 runtime_http_pool = LoopHttpPool()
