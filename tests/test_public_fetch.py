@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import socket
 import threading
 import time
@@ -378,36 +377,54 @@ class _RecordingStream(httpcore.AsyncMockStream):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("use_env_proxy", "dialed", "request_line"),
+    ("use_env_proxy", "no_proxy", "url", "direct_host"),
     [
-        (False, (PUBLIC_ADDRESS, 80), b"GET /page HTTP/1.1\r\n"),
-        (True, (_PROXY_HOST, 3128), b"GET http://media.example/page HTTP/1.1\r\n"),
+        (False, "", "http://media.example/page", PUBLIC_ADDRESS),
+        (True, "", "http://media.example/page", None),
+        (True, "*.example.com", "http://files.example.com/page", PUBLIC_ADDRESS),
+        (True, "*.example.com", "http://example.com/page", None),
+        (True, "fd00::/8", "http://media.example/page", None),
+        (True, "2606:4700::/32", "http://[2606:4700::1111]/page", "2606:4700::1111"),
     ],
+    ids=["direct", "proxy", "wildcard-subdomain", "wildcard-apex", "unrelated-ipv6-cidr", "matching-ipv6-cidr"],
 )
-async def test_the_environment_proxy_carries_a_fetch_only_when_asked(
+async def test_environment_proxy_routing_is_applied_to_each_hop(
     monkeypatch: pytest.MonkeyPatch,
     use_env_proxy: bool,
-    dialed: tuple[str, int],
-    request_line: bytes,
+    no_proxy: str,
+    url: str,
+    direct_host: str | None,
 ) -> None:
-    """Without the flag a fetch dials the address it validated, even when a proxy is configured."""
-    for name in tuple(os.environ):
-        if name.lower() in {"http_proxy", "https_proxy", "all_proxy", "no_proxy"}:
-            monkeypatch.delenv(name)
+    """The opt-in enables proxy routing, and a redirect still honors wildcard and CIDR bypasses."""
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.lower(), raising=False)
     monkeypatch.delenv("REQUEST_METHOD", raising=False)
     monkeypatch.setenv("HTTP_PROXY", f"http://{_PROXY_HOST}:3128")
+    if no_proxy:
+        monkeypatch.setenv("NO_PROXY", no_proxy)
     public_dns(monkeypatch)
     streams: list[tuple[tuple[str, int], _RecordingStream]] = []
+    start = "http://start.test/start" if no_proxy else url
 
     async def connect(_backend: httpcore.AnyIOBackend, host: str, port: int, **_kwargs: object) -> _RecordingStream:
-        stream = _RecordingStream([b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npage"])
+        response = (
+            f"HTTP/1.1 302 Found\r\nLocation: {url}\r\nContent-Length: 0\r\n\r\n".encode()
+            if no_proxy and not streams
+            else b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npage"
+        )
+        stream = _RecordingStream([response])
         streams.append(((host, port), stream))
         return stream
 
     monkeypatch.setattr(httpcore.AnyIOBackend, "connect_tcp", connect)
 
-    result = await fetch_public_url("http://media.example/page", max_bytes=1024, use_env_proxy=use_env_proxy)
+    result = await fetch_public_url(start, max_bytes=1024, use_env_proxy=use_env_proxy)
 
     assert result.content == b"page"
-    assert [address for address, _stream in streams] == [dialed]
-    assert streams[0][1].written.startswith(request_line)
+    proxy_address = (_PROXY_HOST, 3128)
+    dialed = [proxy_address] if no_proxy else []
+    dialed.append((direct_host, 80) if direct_host is not None else proxy_address)
+    assert [address for address, _stream in streams] == dialed
+    target = "/page" if direct_host is not None else url
+    assert streams[-1][1].written.startswith(f"GET {target} HTTP/1.1\r\n".encode())
