@@ -4,12 +4,13 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager, nullcontext
+import json
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from dataclasses import replace
 from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock, Mock, call
+from unittest.mock import AsyncMock, Mock, call, patch
 from uuid import uuid4
 
 import nio
@@ -19,7 +20,13 @@ from nio.crypto import OlmDevice
 from nio.durable import DurableSyncConfig, open_durable_sync
 from nio.store import SqliteMemoryStore
 
-from mindroom.desktop.session import DesktopMatrixSession, _open_owned_session, open_desktop_client
+from mindroom.desktop.session import (
+    DesktopMatrixSession,
+    DesktopSessionError,
+    _desktop_transport_binding_path,
+    _open_owned_session,
+    open_desktop_client,
+)
 from mindroom.matrix.client_session import MindRoomAsyncClient
 from mindroom.matrix.device_identity import PinnedMatrixDevice
 from mindroom.matrix.olm_to_device import (
@@ -34,7 +41,7 @@ from mindroom.matrix.olm_to_device import (
 from tests.desktop_helpers import runtime_paths
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable
+    from collections.abc import AsyncIterator, Callable, Iterator
     from pathlib import Path
     from uuid import UUID
 
@@ -42,6 +49,23 @@ if TYPE_CHECKING:
 
 SENDER = "@cloud:example.org"
 RECIPIENT = "@desktop:example.org"
+
+
+@contextmanager
+def _cancel_before_put(client: nio.AsyncClient) -> Iterator[None]:
+    send = client.send
+
+    async def stop(method: str, path: str, *args: object, **kwargs: object) -> ClientResponse:
+        if method == "PUT":
+            raise asyncio.CancelledError
+        return await send(method, path, *args, **kwargs)
+
+    with patch.object(client, "send", stop):
+        yield
+
+
+def _to_device_puts(requests: list[dict]) -> list[dict]:
+    return [request for request in requests if "/sendToDevice/" in request["path"]]
 
 
 @pytest.mark.parametrize(
@@ -258,7 +282,7 @@ async def test_previous_http_attempt_does_not_wedge_ordinary_sends_after_revocat
         assert client._pending_encrypted_to_device is not None
         with pytest.raises(OlmToDeviceSendAbortedError):
             await send(content={}, authorize=lambda: True)
-        assert sum("/sendToDevice/" in request["path"] for request in requests) == 1
+        assert len(_to_device_puts(requests)) == 1
         assert client._pending_encrypted_to_device is None
 
         other = nio.AsyncClient(client.homeserver, other_user, "OTHER", config=client.config)
@@ -274,7 +298,7 @@ async def test_previous_http_attempt_does_not_wedge_ordinary_sends_after_revocat
                 content={},
                 authorize=lambda: True,
             )
-            assert sum("/sendToDevice/" in request["path"] for request in requests) == 2
+            assert len(_to_device_puts(requests)) == 2
             assert set(requests[-1]["body"]["messages"][other_user]) == {"OTHER"}
         finally:
             other.store.database.close()
@@ -289,15 +313,7 @@ async def test_abandoned_scoped_put_is_retired_when_durable_client_reopens(tmp_p
     async with olm_transport(durable_path=path, consumer_id=consumer_id) as (client, peer, requests, _):
         assert peer.olm is not None
         target = PinnedMatrixDevice(RECIPIENT, "DESKTOP", peer.olm.account.identity_keys["ed25519"])
-        send = client.send
-
-        async def stop_before_put(method: str, url: str, *args: object, **kwargs: object) -> ClientResponse:
-            if method == "PUT":
-                raise asyncio.CancelledError
-            return await send(method, url, *args, **kwargs)
-
-        client.send = stop_before_put
-        with pytest.raises(asyncio.CancelledError):
+        with _cancel_before_put(client), pytest.raises(asyncio.CancelledError):
             await send_encrypted_to_device(
                 client,
                 target,
@@ -327,7 +343,7 @@ async def test_abandoned_scoped_put_is_retired_when_durable_client_reopens(tmp_p
                 content={},
                 authorize=lambda: True,
             )
-            (put,) = [request for request in requests if "/sendToDevice/" in request["path"]]
+            (put,) = _to_device_puts(requests)
             assert put["path"] != old_path
             assert reopened._crypto._pending() is None
         finally:
@@ -344,16 +360,8 @@ async def test_open_desktop_client_retires_legacy_ciphertext_before_standalone_p
         saved = DesktopMatrixSession(client.homeserver, SENDER, "CLOUD", "test-token")
         paths = runtime_paths(tmp_path)
         owner = await _open_owned_session(saved, runtime_paths=paths, allow_create=True)
-        send = owner.client.send
-
-        async def stop_before_put(method: str, path: str, *args: object, **kwargs: object) -> ClientResponse:
-            if method == "PUT":
-                raise asyncio.CancelledError
-            return await send(method, path, *args, **kwargs)
-
-        owner.client.send = stop_before_put
         try:
-            with pytest.raises(asyncio.CancelledError):
+            with _cancel_before_put(owner.client), pytest.raises(asyncio.CancelledError):
                 await send_encrypted_to_device(owner.client, target, event_type="io.mindroom.test", content={})
             pending = owner.source._crypto._pending()
             assert pending is not None
@@ -362,13 +370,32 @@ async def test_open_desktop_client_retires_legacy_ciphertext_before_standalone_p
         finally:
             await owner.close()
 
-        reopened = await open_desktop_client(saved, paths)
+        binding_path = _desktop_transport_binding_path(paths, saved)
+        binding = binding_path.read_text()
+        binding_path.write_text(json.dumps(json.loads(binding) | {"stream_id": str(uuid4())}))
+        with pytest.raises(DesktopSessionError, match="different durable stream"):
+            await open_desktop_client(saved, paths)
+        assert not _to_device_puts(requests)
+
+        # On the next valid open, the matching request must still be present just before retirement.
+        binding_path.write_text(binding)
+        retire = MindRoomAsyncClient.retire_pending_encrypted_to_device
+
+        def retire_original(client: MindRoomAsyncClient) -> None:
+            assert client._durable_session is not None
+            pending_request = client._durable_session._crypto._pending()
+            assert pending_request is not None
+            assert pending_request[0].request_id == legacy_tx
+            retire(client)
+
+        with patch.object(MindRoomAsyncClient, "retire_pending_encrypted_to_device", retire_original):
+            reopened = await open_desktop_client(saved, paths)
         try:
             assert reopened.source._crypto._pending() is None
             assert (await resolve_pinned_device(reopened.client, target)).ed25519 == target.ed25519
-            assert not any("/sendToDevice/" in req["path"] for req in requests)
+            assert not _to_device_puts(requests)
             await send_encrypted_to_device(reopened.client, target, event_type="io.mindroom.test", content={"fresh": 1})
-            (put,) = [req for req in requests if "/sendToDevice/" in req["path"]]
+            (put,) = _to_device_puts(requests)
             assert not put["path"].endswith(f"/{legacy_tx}")
         finally:
             await reopened.close()
@@ -408,7 +435,7 @@ async def test_scoped_retry_uses_one_put_for_current_content(tmp_path: Path, dur
             with pytest.raises(OlmToDeviceSendAbortedError):
                 await send(content=content)
         await send(content=content)
-        first, retry = [request for request in requests if "/sendToDevice/" in request["path"]]
+        first, retry = _to_device_puts(requests)
         assert (first["path"] != retry["path"]) is strip
         assert (first["body"] != retry["body"]) is strip
 

@@ -399,11 +399,14 @@ class DesktopCommandJournal:
             ):
                 msg = "Desktop command already has a different outcome."
                 raise DesktopCommandJournalError(msg)
-            delivery_id = self._queue_response(response, key, delivered=delivered)
-            self._database.execute(
-                "UPDATE commands SET state='completed',delivery_id=? WHERE controller_key=? AND request_id=?",
-                (delivery_id, key, command.request_id),
-            )
+            self._complete_command(key, command.request_id, response, delivered=delivered)
+
+    def _complete_command(self, key: str, request_id: str, response: DesktopResponse, *, delivered: bool) -> None:
+        delivery_id = self._queue_response(response, key, delivered=delivered)
+        self._database.execute(
+            "UPDATE commands SET state='completed',delivery_id=? WHERE controller_key=? AND request_id=?",
+            (delivery_id, key, request_id),
+        )
 
     def _queue_response(self, response: DesktopResponse, controller_key: str, *, delivered: bool = False) -> str:
         encoded = _encode(response.to_content())
@@ -467,10 +470,13 @@ class DesktopCommandJournal:
     def retire_controller(self, controller_key: str, *, exclude_request_ids: Collection[str] = ()) -> bool:
         """Retire removed-controller work without erasing execution or replay history."""
         with self._database:
-            retired = self._database.execute(
-                "UPDATE responses SET delivered=1 WHERE controller_key=? AND delivered=0",
-                (controller_key,),
-            ).rowcount
+            changed = (
+                self._database.execute(
+                    "UPDATE responses SET delivered=1 WHERE controller_key=? AND delivered=0",
+                    (controller_key,),
+                ).rowcount
+                > 0
+            )
             for entry in self.queued(controller_key):
                 command = entry.command
                 assert command is not None
@@ -483,15 +489,11 @@ class DesktopCommandJournal:
                     result={"action_outcome": "not_sent"},
                     error="Desktop controller was removed before the command was sent.",
                 )
-                delivery_id = self._queue_response(response, controller_key, delivered=True)
-                self._database.execute(
-                    "UPDATE commands SET state='completed',delivery_id=? WHERE controller_key=? AND request_id=?",
-                    (delivery_id, controller_key, command.request_id),
-                )
-                retired += 1
-            if retired:
+                self._complete_command(controller_key, command.request_id, response, delivered=True)
+                changed = True
+            if changed:
                 self._prune_delivered_responses()
-        return bool(retired)
+        return changed
 
     def _prune_delivered_responses(self) -> None:
         self._database.execute(

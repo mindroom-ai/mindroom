@@ -223,9 +223,9 @@ class MindRoomAsyncClient(nio.AsyncClient):
         finally:
             _SCOPED_TO_DEVICE_SEND.reset(token)
 
-    def _scoped_to_device(self) -> _ScopedToDeviceSend | None:
+    def _scoped_to_device(self, tx_id: str | None = None) -> _ScopedToDeviceSend | None:
         scope = _SCOPED_TO_DEVICE_SEND.get()
-        return scope if scope is not None and scope.client is self else None
+        return scope if scope is not None and scope.client is self and (tx_id is None or scope.tx_id == tx_id) else None
 
     @staticmethod
     def _retire_durable_request(session: DurableSync, request: CryptoRequest) -> None:
@@ -246,8 +246,7 @@ class MindRoomAsyncClient(nio.AsyncClient):
                 self._retire_durable_request(session, pending[0])
 
     def _authorize_to_device_handoff(self, tx_id: str) -> None:
-        scope = self._scoped_to_device()
-        if scope is not None and scope.tx_id == tx_id and scope.authorize():
+        if (scope := self._scoped_to_device(tx_id)) is not None and scope.authorize():
             return
         if (session := self._durable_session) is not None:
             pending = session._outbound.crypto._pending()
@@ -284,24 +283,28 @@ class MindRoomAsyncClient(nio.AsyncClient):
         if self._process_shutdown_transport_fenced:
             raise _MatrixTransportShutdownError
         endpoint, _, tx_id = path.partition("?")[0].rpartition("/")
-        scoped_put = (
-            method == "PUT"
+        scoped_tx_id = (
+            tx_id
+            if method == "PUT"
             and endpoint.endswith("/sendToDevice/m.room.encrypted")
             and tx_id.startswith(_SCOPED_TO_DEVICE_PREFIX)
+            else None
         )
-        if scoped_put and self._durable_session is not None:
-            scope = self._scoped_to_device()
-            if scope is None or scope.tx_id != tx_id:
-                # Let nio retire this abandoned request in its own transaction,
-                # without blocking unrelated key verification or maintenance.
-                return cast("aiohttp.ClientResponse", _RetiredScopedResponse())
+        if (
+            scoped_tx_id is not None
+            and self._durable_session is not None
+            and self._scoped_to_device(scoped_tx_id) is None
+        ):
+            # Let nio retire this abandoned request in its own transaction,
+            # without blocking unrelated key verification or maintenance.
+            return cast("aiohttp.ClientResponse", _RetiredScopedResponse())
         custom_headers = self.config.custom_headers
         if isinstance(custom_headers, _AsyncRequestHeaders):
             await custom_headers.prepare()
         if self._process_shutdown_transport_fenced:
             raise _MatrixTransportShutdownError
         # aiohttp keeps custom headers (including machine credentials) on cross-origin redirects.
-        allow_redirects = not custom_headers and not scoped_put
+        allow_redirects = not custom_headers and scoped_tx_id is None
         # nio retries connection errors while logging only "Timed out", so name the real cause here.
         bound = self.config.request_timeout
         no_total_timeout = timeout == 0 and not isinstance(timeout, bool) and bound > 0
@@ -320,7 +323,7 @@ class MindRoomAsyncClient(nio.AsyncClient):
                     trace_context=trace_context,
                     request_timeout=request_timeout,
                     allow_redirects=allow_redirects,
-                    scoped_tx_id=tx_id if scoped_put else None,
+                    scoped_tx_id=scoped_tx_id,
                 )
             else:
                 response = await super().send(method, path, data, headers, trace_context, timeout)

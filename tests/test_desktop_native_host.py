@@ -16,7 +16,7 @@ import ssl
 import stat
 import sys
 import time
-from contextlib import suppress
+from contextlib import closing, suppress
 from dataclasses import dataclass, replace
 from functools import partial
 from itertools import count
@@ -3100,12 +3100,9 @@ async def test_native_shutdown_flushes_only_still_paired_outcomes(
             await host.handle(_request("stop"))
             bridge_transport.assert_awaited_once()
             assert bridge_transport.await_args.args[1] == controller
-        journal = DesktopCommandJournal.load(path, controller_key=key)
-        try:
+        with closing(DesktopCommandJournal.load(path, controller_key=key)) as journal:
             assert journal.pending_responses_with_controller() == []
             assert journal.get(command.request_id, key).response == response
-        finally:
-            journal.close()
     finally:
         await host.shutdown()
 

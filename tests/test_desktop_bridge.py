@@ -1858,6 +1858,21 @@ class _ArmedEscapeMonitor(EscapeInterruptMonitor):
         del wait
 
 
+def _escape_monitor_spies(
+    callback: Callable[[], None],
+    *,
+    start: Mock | None = None,
+    stop: Mock,
+) -> EscapeInterruptMonitor:
+    monitor = _ArmedEscapeMonitor(callback)
+    if start is not None:
+        start.side_effect = monitor.start
+        monitor.start = start
+    stop.side_effect = monitor.stop
+    monitor.stop = stop
+    return monitor
+
+
 def _make_browser_bridge(
     resources: AsyncExitStack,
     browser: BrowserProvider,
@@ -2509,11 +2524,12 @@ async def test_parked_browser_input_still_needs_live_authority(  # noqa: C901, P
     )
     browser, _ = _fake_playwright_browser(monkeypatch, tmp_path, page, mode="cdp")
     now = NOW_SECONDS
-    bridge = browser_bridge(browser, clock=lambda: now)
-    start_monitor = Mock(wraps=bridge._escape_monitor.start)
-    stop_monitor = Mock(wraps=bridge._escape_monitor.stop)
-    monkeypatch.setattr(bridge._escape_monitor, "start", start_monitor)
-    monkeypatch.setattr(bridge._escape_monitor, "stop", stop_monitor)
+    start_monitor, stop_monitor = Mock(), Mock()
+    bridge = browser_bridge(
+        browser,
+        clock=lambda: now,
+        monitor=partial(_escape_monitor_spies, start=start_monitor, stop=stop_monitor),
+    )
 
     async def fill_and_open_dialog(*_args: object, **_kwargs: object) -> None:
         page.actions.append(("fill",))  # Already sent before the browser opens its modal.
@@ -2621,9 +2637,8 @@ async def test_finishing_parked_input_during_control_entry_keeps_escape_armed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The new scope is registered before the parked task can release the tap."""
-    bridge = browser_bridge(FakeBrowserProvider())
-    stop_monitor = Mock(wraps=bridge._escape_monitor.stop)
-    monkeypatch.setattr(bridge._escape_monitor, "stop", stop_monitor)
+    stop_monitor = Mock()
+    bridge = browser_bridge(FakeBrowserProvider(), monitor=partial(_escape_monitor_spies, stop=stop_monitor))
     key = controller_journal_key(CONTROLLER)
     resume = asyncio.Event()
     finished = threading.Event()
@@ -4172,6 +4187,7 @@ def _two_controller_bridge(
     provider: FakeProvider,
     shell: DesktopShell | None = None,
     journal_path: Path | None = None,
+    escape_monitor_factory: Callable[[Callable[[], None]], EscapeInterruptMonitor] | None = None,
 ) -> tuple[DesktopBridge, PinnedMatrixDevice, PinnedMatrixDevice, DesktopControllerPolicy, DesktopControllerPolicy]:
     ctrl_a = PinnedMatrixDevice("@ctrl-a:example.org", "DEV_A", "key-a")
     ctrl_b = PinnedMatrixDevice("@ctrl-b:example.org", "DEV_B", "key-b")
@@ -4192,6 +4208,7 @@ def _two_controller_bridge(
         clock=lambda: NOW_SECONDS,
         monotonic_clock=lambda: NOW_SECONDS,
         journal_path=journal_path,
+        escape_monitor_factory=escape_monitor_factory,
     )
     return bridge, ctrl_a, ctrl_b, policy_a, policy_b
 
@@ -4199,10 +4216,11 @@ def _two_controller_bridge(
 @pytest.mark.asyncio
 async def test_esc_never_relatches_removed_controller_with_parked_input() -> None:
     """A stale dialog neither keeps the tap armed nor shares a surviving controller's Esc latch."""
-    bridge, a, b, _, policy_b = _two_controller_bridge(provider=FakeProvider())
+    bridge, a, b, _, policy_b = _two_controller_bridge(
+        provider=FakeProvider(),
+        escape_monitor_factory=_ArmedEscapeMonitor,
+    )
     a_key, b_key = map(controller_journal_key, (a, b))
-    monitor = _ArmedEscapeMonitor(bridge._on_physical_escape)
-    bridge._escape_monitor = monitor
     bridge.grant_local_control(60, controller_key=a_key)
     bridge.grant_local_control(60, controller_key=b_key)
     resume = asyncio.Event()

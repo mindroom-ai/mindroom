@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+from contextlib import closing
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -115,10 +116,9 @@ def test_retired_responses_release_outbox_and_session_capacity(
 ) -> None:
     """Retiring responses prunes orphans but leaves replay state until normal capacity eviction."""
     monkeypatch.setattr("mindroom.desktop.command_journal._MAX_SESSIONS", 1)
-    journal = DesktopCommandJournal.load(tmp_path / "commands.sqlite3", max_entries=2)
     orphan = replace(RESPONSE, request_id="orphan")
     second = replace(COMMAND, request_id="next", session_id="new-session")
-    try:
+    with closing(DesktopCommandJournal.load(tmp_path / "commands.sqlite3", max_entries=2)) as journal:
         journal.admit(COMMAND, FINGERPRINT, "removed")
         journal.remember_response(COMMAND, FINGERPRINT, RESPONSE, "removed")
         journal.queue_response(orphan, "removed")
@@ -132,8 +132,6 @@ def test_retired_responses_release_outbox_and_session_capacity(
         assert journal.sequence_error(COMMAND, "removed") is not None
         journal.admit(second, FINGERPRINT, "active")
         assert journal.sequence_error(COMMAND, "removed") is None
-    finally:
-        journal.close()
 
 
 def test_legacy_receipts_import_without_repeating_started_control(tmp_path: Path) -> None:
@@ -179,13 +177,10 @@ def test_offline_removal_does_not_claim_unmigrated_legacy_receipts(tmp_path: Pat
     assert not retire_offline_controller(tmp_path, "removed-secondary")
     assert path.exists() is existing_sqlite
 
-    journal = DesktopCommandJournal.load(path, controller_key="primary", legacy_path=legacy)
-    try:
+    with closing(DesktopCommandJournal.load(path, controller_key="primary", legacy_path=legacy)) as journal:
         assert journal.get(COMMAND.request_id, "removed-secondary") is None
         assert journal.get(COMMAND.request_id, "primary").command_fingerprint == FINGERPRINT
         assert journal.sequence_error(COMMAND, "primary") is not None
-    finally:
-        journal.close()
 
 
 def test_dangling_legacy_journal_symlink_is_skipped(tmp_path: Path) -> None:
