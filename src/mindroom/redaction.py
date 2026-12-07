@@ -78,9 +78,10 @@ _NEXT_ASSIGNMENT_PATTERN = re.compile(
     re.IGNORECASE,
 )
 _ASSIGNMENT_VALUE_TERMINATOR_PATTERN = re.compile(r"[\r\n,&)\]}\"']")
+_YAML_LINE_BREAKS = "\r\n\x85\u2028\u2029"
 # YAML's literal/folded indicators can include indentation, chomping, and a trailing comment.
 _YAML_BLOCK_SCALAR_INDICATOR = re.compile(
-    r"[|>](?:[1-9][+-]?|[+-][1-9]?)?[ \t]*+(?=#|[\r\n\x85\u2028\u2029]|\Z)",
+    rf"[|>](?:[1-9][+-]?|[+-][1-9]?)?[ \t]*+(?=#|[{_YAML_LINE_BREAKS}]|\Z)",
 )
 # A quoted value runs to its closing quote on its line; a backslash escapes the next character, a line break included.
 _QUOTED_VALUE_PATTERNS = {
@@ -442,17 +443,27 @@ def _forward_match_start(pattern: re.Pattern[str], value: str) -> Callable[[int]
 
 
 def _starts_yaml_multiline_secret(value: str, start: int, *, next_ws: Callable[[int], int]) -> bool:
-    """Recognize a block indicator or a comment that leaves the value on a later line."""
+    """Recognize YAML syntax that may put the sensitive value on a later line."""
     pos = start
     for _ in range(2):  # YAML permits one anchor and one tag.
-        if pos >= len(value) or value[pos] not in "&!":
+        if pos >= len(value):
+            break
+        marker = value[pos]
+        if marker not in "&!":
             break
         end = next_ws(pos)
-        if end >= len(value) or value[end] not in " \t":
-            break
-        pos = end + 1
-        while pos < len(value) and value[pos] in " \t":
-            pos += 1
+        if end < len(value) and value[end] in " \t":
+            pos = end + 1
+            while pos < len(value) and value[pos] in " \t":
+                pos += 1
+            if pos >= len(value) or value[pos] not in _YAML_LINE_BREAKS:
+                continue
+            end = pos
+        if end < len(value) and value[end] in _YAML_LINE_BREAKS:
+            # An anchor would otherwise be skipped as a delimiter; a tag-like password can be redacted on its own.
+            next_line = end + (2 if value.startswith("\r\n", end) else 1)
+            return marker == "&" or (next_line < len(value) and value[next_line] in " \t")
+        break
     return pos < len(value) and (value[pos] == "#" or _YAML_BLOCK_SCALAR_INDICATOR.match(value, pos) is not None)
 
 

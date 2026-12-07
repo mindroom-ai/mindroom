@@ -282,8 +282,18 @@ async def test_long_evidence_that_cannot_be_safely_redacted_is_not_applied(
     assert _snapshot(used_library.root) == before
 
 
-@pytest.mark.parametrize("tail", ["# comment\n  |-\n  synthetic-value", "&a # comment\n  synthetic-value"])
-def test_commented_yaml_credentials_leave_skill_evidence_incomplete(library: _Library, tail: str) -> None:
+@pytest.mark.parametrize(
+    "tail",
+    [
+        pytest.param("# comment\n  |-\n  synthetic-value", id="comment"),
+        pytest.param("&a # comment\n  synthetic-value", id="anchor-comment"),
+        pytest.param("&shared\n  |-\n    synthetic-value", id="anchored-block"),
+        pytest.param("&a\n  synthetic-value", id="anchored-plain"),
+        pytest.param("&a   \n  synthetic-value", id="anchor-trailing-spaces"),
+        pytest.param("!str\n  |-\n    synthetic-value", id="tagged-block"),
+    ],
+)
+def test_later_yaml_credentials_leave_skill_evidence_incomplete(library: _Library, tail: str) -> None:
     """A later-line credential is withheld and marks the evidence as truncated even with room in the budget."""
     markdown = _markdown(body=f"password: {tail}\nLast rule.")
     skill = _skill(library.root, markdown=markdown)

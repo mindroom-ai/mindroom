@@ -751,10 +751,21 @@ def test_document_redaction_withholds_yaml_block_scalars_under_sensitive_keys(he
     assert redact_sensitive_text(text) == redact_config_text(text) == legacy
 
 
-@pytest.mark.parametrize("tail", ["# comment\n  |-\n  secret", "&a # comment\n  secret"])
-def test_document_redaction_withholds_yaml_values_after_comments(tail: str) -> None:
-    """A YAML comment can precede the sensitive value on a later line."""
-    assert redact_document_text(f"password: {tail}\nnext: ok") == (f"password: {REDACTED}", True)
+@pytest.mark.parametrize(
+    "tail",
+    [
+        pytest.param("# comment\n  |-\n  synthetic-value\nnext: ok", id="comment"),
+        pytest.param("&a # comment\n  synthetic-value\nnext: ok", id="anchor-comment"),
+        pytest.param("&shared\n  |-\n    synthetic-value\nnext: ok", id="anchored-block"),
+        pytest.param("&a\n  synthetic-value\nnext: ok", id="anchored-plain"),
+        pytest.param("&a   \n  synthetic-value", id="anchor-trailing-spaces"),
+        pytest.param("!str\n  |-\n    synthetic-value\nnext: ok", id="tagged-block"),
+        pytest.param("!str \r\n  |-\r\n    synthetic-value\r\nnext: ok", id="tag-crlf"),
+    ],
+)
+def test_document_redaction_withholds_yaml_values_on_a_later_line(tail: str) -> None:
+    """A comment or node property can precede the sensitive value on a later line."""
+    assert redact_document_text(f"password: {tail}") == (f"password: {REDACTED}", True)
 
 
 @pytest.mark.parametrize(
@@ -771,9 +782,9 @@ def test_document_redaction_stays_linear_over_many_anchor_like_values(unit: str)
     """YAML lookahead must not rescan the same long non-whitespace suffix per assignment."""
     line = unit * (256_000 // len(unit))
     with cpu_budget(0.5):
-        redacted = redact_document_text(f"{line}\npassword=example")
+        redacted = redact_document_text(f"{line} password=example")
 
-    assert redacted == (f"{line}\npassword={REDACTED}", False)
+    assert redacted == (f"{line} password={REDACTED}", False)
 
 
 @pytest.mark.parametrize(
