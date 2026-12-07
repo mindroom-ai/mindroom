@@ -47,7 +47,7 @@ from mindroom.session_storage.agent_storage import (
     create_session_storage,
     prepare_configured_conversation_storage,
 )
-from mindroom.session_storage.schema import LOG_VERSION, layout_version, quote_identifier
+from mindroom.session_storage.schema import LOG_VERSION, TableNames, layout_version, quote_identifier
 from mindroom.session_storage.store import connect_by_name
 from mindroom.session_storage.types import ConversationSession
 from mindroom.slack.legacy_watch_migration import migrate_startup_slack_watches
@@ -516,12 +516,33 @@ async def test_progress_keeps_history_markers_when_configured_agent_scopes_colli
     assert "recheck_at" not in graph_entries["independent"]
 
 
+async def test_post_config_sweep_upgrades_a_released_sibling_database(tmp_path: Path) -> None:
+    """Only the config-aware sweep finds a released DB whose name does not match the shared directory."""
+    paths = _paths(tmp_path)
+    config = Config(agents={name: AgentConfig(display_name=name) for name in ("agent_a", "alias_agent")})
+    workspace = paths.storage_root / "agents" / "agent_a"
+    workspace.mkdir(parents=True)
+    workspace.with_name("alias_agent").symlink_to(workspace, target_is_directory=True)
+    database = agent_session_database_path("alias_agent", config, paths, None)
+    database.parent.mkdir()
+    fixture = Path(__file__).parent / "fixtures" / "conversation_layout_3" / "agent_code.sql"
+    names = TableNames("alias_agent")
+    with closing(sqlite3.connect(database)) as db:
+        db.executescript(fixture.read_text(encoding="utf-8").replace("code_sessions", names.sessions))
+    await prepare_runtime_storage(paths)
+    with closing(sqlite3.connect(database)) as db:
+        assert layout_version(db, names) == 3
+    await prepare_configured_conversation_storage(paths, config)
+    with closing(sqlite3.connect(database)) as db:
+        assert layout_version(db, names) == LOG_VERSION
+
+
 @pytest.mark.parametrize("separate_session_root", [False, True])
 async def test_bridge_boot_resolves_unique_cursors_in_a_symlinked_workspace(
     tmp_path: Path,
     separate_session_root: bool,
 ) -> None:
-    """The post-config sweep upgrades non-directory-named DBs, including a disabled agent's, before probing."""
+    """After startup, uniquely owned cursors live only in each agent's progress bucket."""
     session_root = tmp_path / "session-data"
     paths = resolve_runtime_paths(
         config_path=tmp_path / "config.yaml",
@@ -547,8 +568,6 @@ async def test_bridge_boot_resolves_unique_cursors_in_a_symlinked_workspace(
     _seed_turns(active, "session_a", "run_a", "later_a")
     _seed_turns(alias, "session_b", "run_b", "later_b", "new_b")
     _seed_turns(alias, "wrong_time", "run_wrong_time")
-    with alias.transaction(write=True) as db:
-        db.execute(f"UPDATE {quote_identifier(alias.names.log_meta)} SET version = 6")  # noqa: S608
     flush, graph = _legacy_progress_files(
         paths,
         config,
@@ -575,11 +594,19 @@ async def test_bridge_boot_resolves_unique_cursors_in_a_symlinked_workspace(
             assert layout_version(db, alias.names) == LOG_VERSION
         current_flush = json.loads(flush.read_bytes())["scopes"]["agents/agent_a"]
         current_graph = json.loads(graph.read_bytes())["sessions"]
-        for session, owner in (("session_a", active), ("session_b", alias)):
+        alias_flush = json.loads(flush.read_bytes())["scopes"]["agents/alias_agent"]
+        alias_graph_path = graph.with_name(f"{graph_scope('alias_agent', config, paths, None).progress_key}.json")
+        alias_graph = json.loads(alias_graph_path.read_bytes())["sessions"]
+        assert "session_b" not in current_flush
+        assert "session_b" not in current_graph
+        for session, owner, flush_state, graph_state in (
+            ("session_a", active, current_flush, current_graph),
+            ("session_b", alias, alias_flush, alias_graph),
+        ):
             turns = matrix_turns(owner, session)
-            assert current_flush[session]["seq"] == turns[0].seq
-            assert current_graph[session]["markers"]["conversation"] == [turns[0].seq, RUN_DONE]
-        assert current_graph["session_b"]["markers"]["tool_results"] == [
+            assert flush_state[session]["seq"] == turns[0].seq
+            assert graph_state[session]["markers"]["conversation"] == [turns[0].seq, RUN_DONE]
+        assert alias_graph["session_b"]["markers"]["tool_results"] == [
             matrix_turns(alias, "session_b")[1].seq,
             RUN_DONE,
         ]
@@ -775,7 +802,7 @@ async def test_startup_converts_docker_worker_disk_records_without_a_daemon(tmp_
     worker_b = "v1:default:unscoped:agent_b"
     worker_c = "v1:default:unscoped:agent_c"
     control = root / "workers" / ".mindroom-worker-control"
-    mounted = {"worker_key": worker_a, "status": "running", "worker_id": "untrusted"}
+    mounted = {"worker_key": worker_a, "status": "running", "worker_id": "untrusted", "container_name": "untrusted"}
     legacy = _write(worker_root_path(root, worker_a) / "metadata" / "worker.json", mounted)
     _write(worker_root_path(root, worker_b) / "metadata" / "worker.json", mounted)
     _write(worker_root_path(root, worker_c) / "metadata" / "worker.json", {"worker_key": worker_c, "status": "failed"})

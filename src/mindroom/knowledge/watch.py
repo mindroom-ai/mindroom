@@ -255,6 +255,11 @@ class KnowledgeSourceWatcher:
                 git=poll_target.git,
             )
 
+        await self.schedule_chroma_migrations(config)
+
+    async def schedule_chroma_migrations(self, config: Config) -> None:
+        """Enqueue legacy knowledge refreshes without waiting for source watchers or room setup."""
+        runtime_paths = self._runtime_paths
         for refresh in await run_blocking_until_complete(chroma_era_refreshes, config, runtime_paths):
             # A reload during a conversion must not queue the same conversion again.
             if not self._refresh_scheduler.is_refreshing(refresh.target):

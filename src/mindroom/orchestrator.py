@@ -737,6 +737,7 @@ class _MultiAgentOrchestrator:
         await self._tool_job_runtime.sync()
         await self._script_runtime.start()
         await self._workflow_runtime.start()
+        await self._knowledge_source_watcher.schedule_chroma_migrations(self.config)
 
     async def _setup_startup_rooms_and_memberships(self, bots: list[AgentBot]) -> None:
         """Run startup room setup, then publish trigger delivery runtime."""

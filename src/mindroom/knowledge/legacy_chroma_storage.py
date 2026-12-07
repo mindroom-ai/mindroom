@@ -6,10 +6,12 @@ import shutil
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from mindroom.knowledge.file_memory_knowledge import resolve_agent_file_memory_knowledge
 from mindroom.knowledge.index_metadata import load_publication
+from mindroom.knowledge.indexing_config import storage_key_for_base
 from mindroom.knowledge.registry import (
     configured_knowledge_instances,
     published_index_storage_path,
@@ -18,13 +20,14 @@ from mindroom.knowledge.registry import (
 )
 from mindroom.knowledge.vector_store import StoredRow
 from mindroom.logging_config import get_logger
+from mindroom.path_confinement import open_regular_file_within_root
 from mindroom.requester_identity import agent_instances
+from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.tool_system.dependencies import ensure_optional_deps, optional_dependency_environment
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping, Sequence
-    from pathlib import Path
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -35,7 +38,6 @@ if TYPE_CHECKING:
 __all__ = [
     "chroma_era_publication",
     "chroma_era_refreshes",
-    "chroma_era_shared_base_ids",
     "legacy_chroma_rows",
     "legacy_chroma_store_exists",
     "remove_legacy_chroma_storage",
@@ -63,7 +65,37 @@ class ChromaEraRefresh:
     target: KnowledgeRefreshTarget
     config: Config
     execution_identity: ToolExecutionIdentity | None
-    indexed_count: int
+    indexed_count: int | None
+
+
+# LEGACY_COMPAT: Private semantic knowledge before primary-owned index storage.
+# Legacy format: v2026.10.568 resolved a configured private base's index under its agent's state root,
+# `knowledge_db/<storage_key_for_base>/`, with `indexing_settings.json` and `chroma.sqlite3`.
+# Private file-memory overlays resolved as shared bases even then; their source path makes the shared key unique.
+# Last legacy release: v2026.10.568; v2026.10.569 uses the primary-owned private namespace and owned SQLite.
+# Handling: Probe only the expected paths, without following links or opening Chroma. Rebuild from the configured
+# source; a current primary-owned publication supersedes the old files, which are not changed here.
+# Coverage: tests/test_knowledge_manager.py::test_startup_rebuilds_released_private_chroma_storage.
+def _has_released_private_chroma(
+    base_id: str,
+    source_path: Path,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    identity: ToolExecutionIdentity,
+) -> bool:
+    agent_name = config.get_private_knowledge_base_agent(base_id)
+    if agent_name is None:
+        return False
+    state_root = resolve_agent_storage(agent_name, config, runtime_paths, identity).state_root
+    root = Path(state_root.anchor)
+    index = state_root.relative_to(root) / "knowledge_db" / storage_key_for_base(base_id, source_path)
+    for filename in ("chroma.sqlite3", "indexing_settings.json"):
+        try:
+            with open_regular_file_within_root(root, index / filename):
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def _published_chroma_refreshes(
@@ -84,19 +116,28 @@ def _published_chroma_refreshes(
                 publication = load_publication(published_index_storage_path(key))
                 if publication is not None and chroma_era_publication(publication.settings):
                     found[target] = ChromaEraRefresh(target, config, identity, publication.indexed_count)
+                elif (
+                    publication is None
+                    and identity is not None
+                    and _has_released_private_chroma(
+                        base_id,
+                        Path(key.knowledge_path),
+                        config,
+                        runtime_paths,
+                        identity,
+                    )
+                ):
+                    found[target] = ChromaEraRefresh(target, config, identity, None)
         except (OSError, ValueError, RuntimeError) as exc:
             logger.warning("Could not inspect a legacy knowledge publication", base_id=base_id, error=str(exc))
-    return sorted(found.values(), key=lambda refresh: (refresh.indexed_count, refresh.target.base_id))
-
-
-def chroma_era_shared_base_ids(config: Config, runtime_paths: RuntimePaths) -> list[str]:
-    """Return the configured shared semantic bases still published from Chroma, smallest first."""
-    candidates = (
-        (base_id, config, None)
-        for base_id, base in config.knowledge_bases.items()
-        if base.mode == "semantic" and config.get_private_knowledge_base_agent(base_id) is None
+    return sorted(
+        found.values(),
+        key=lambda refresh: (
+            refresh.indexed_count is None,
+            refresh.indexed_count or 0,
+            refresh.target.base_id,
+        ),
     )
-    return [refresh.target.base_id for refresh in _published_chroma_refreshes(candidates, runtime_paths)]
 
 
 def _chroma_candidates(

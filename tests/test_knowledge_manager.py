@@ -7,6 +7,7 @@ import base64
 import contextvars
 import fcntl
 import gc
+import hashlib
 import json
 import os
 import signal
@@ -117,7 +118,7 @@ from mindroom.knowledge.index_metadata import (
 )
 from mindroom.knowledge.index_reader import PublishedIndexReader
 from mindroom.knowledge.indexing_config import IndexingSettings, indexing_settings_key, knowledge_git_dir
-from mindroom.knowledge.legacy_chroma_storage import chroma_era_shared_base_ids
+from mindroom.knowledge.legacy_chroma_storage import chroma_era_refreshes
 from mindroom.knowledge.manager import KnowledgeManager
 from mindroom.knowledge.readers import ensure_reader_available
 from mindroom.knowledge.redaction import credential_free_url_identity, redact_credentials_in_text
@@ -153,7 +154,7 @@ from mindroom.knowledge.watch import KnowledgeSourceWatcher, _shared_poll_target
 from mindroom.logging_config import subprocess_logging_env
 from mindroom.memory_scope_ids import agent_scope_user_id
 from mindroom.orchestrator import _MultiAgentOrchestrator
-from mindroom.runtime_resolution import resolve_agent_runtime
+from mindroom.runtime_resolution import resolve_agent_runtime, resolve_agent_storage
 from mindroom.tool_system.context_scope import detached_requester_context
 from mindroom.tool_system.runtime_context import DetachedRequesterContext
 from mindroom.tool_system.worker_routing import (
@@ -1733,13 +1734,15 @@ def test_chroma_era_shared_bases_convert_smallest_first(tmp_path: Path) -> None:
             ),
         )
 
-    assert chroma_era_shared_base_ids(config, runtime_paths) == ["small", "big"]
+    assert [refresh.target.base_id for refresh in chroma_era_refreshes(config, runtime_paths)] == ["small", "big"]
 
 
+@pytest.mark.parametrize("stop_while_refreshing", [False, True])
 @pytest.mark.asyncio
 async def test_source_watcher_sync_converts_chroma_era_bases_once(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    stop_while_refreshing: bool,
 ) -> None:
     """Watcher sync schedules one refresh for a base Chroma published, so its conversion starts at boot; an owned base gets none."""
     config = _config(
@@ -1763,25 +1766,98 @@ async def test_source_watcher_sync_converts_chroma_era_bases_once(
         )
     refreshed: list[str] = []
     release = asyncio.Event()
+    cancelled = asyncio.Event()
 
     async def _fake_refresh(base_id: str, **_kwargs: object) -> None:
         refreshed.append(base_id)
-        await release.wait()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
 
     monkeypatch.setattr("mindroom.knowledge.refresh_runner.refresh_knowledge_binding_in_subprocess", _fake_refresh)
     scheduler = KnowledgeRefreshScheduler()
     source_watcher = KnowledgeSourceWatcher(scheduler, runtime_paths)
 
-    await source_watcher.sync(config)
+    await source_watcher.schedule_chroma_migrations(config)
     await _wait_until(lambda: bool(refreshed), "the Chroma-era base was not refreshed")
     # A config reload syncs again while the conversion runs; that must not queue a second conversion.
     await source_watcher.sync(config)
-    release.set()
-    await _wait_until(lambda: not scheduler._tasks, "the conversion did not finish")
+    if not stop_while_refreshing:
+        release.set()
+        await _wait_until(lambda: not scheduler._tasks, "the conversion did not finish")
     await source_watcher.stop()
     await scheduler.shutdown()
 
     assert refreshed == ["legacy"]
+    assert not scheduler._tasks
+    assert cancelled.is_set() == stop_while_refreshing
+
+
+@pytest.mark.asyncio
+async def test_startup_rebuilds_released_private_chroma_storage(tmp_path: Path) -> None:
+    """Ignore linked old indexes, rebuild from source only, and never enqueue again after publication."""
+    paths = test_runtime_paths(tmp_path)
+    config = bind_runtime_paths(
+        Config(
+            agents={
+                "agent_a": AgentConfig(
+                    display_name="Agent A",
+                    private=AgentPrivateConfig(per="user", knowledge=AgentPrivateKnowledgeConfig(path="knowledge")),
+                ),
+            },
+        ),
+        paths,
+    )
+    base = config.resolve_agent("agent_a").policy.private_knowledge_base_id
+    assert base is not None
+    identity = build_requester_execution_identity(
+        agent_name="agent_a",
+        runtime_paths=paths,
+        requester_id="@owner:localhost",
+    )
+    key = resolve_published_index_key(
+        base,
+        config=config,
+        runtime_paths=paths,
+        execution_identity=identity,
+        create=True,
+    )
+    source = Path(key.knowledge_path)
+    source.mkdir(parents=True, exist_ok=True)
+    (source / "note.md").write_text("Rebuild this workspace document", encoding="utf-8")
+    state_root = resolve_agent_storage("agent_a", config, paths, identity).state_root
+    digest = hashlib.sha256(f"{base}:{source}".encode()).hexdigest()[:8]
+    released = state_root / "knowledge_db" / f"__agent_private___agent_a_{digest}"
+    released.parent.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "chroma.sqlite3").write_bytes(b"not trusted data")
+    released.symlink_to(outside, target_is_directory=True)
+    assert not chroma_era_refreshes(config, paths)
+    released.unlink()
+    released.mkdir()
+    (released / "chroma.sqlite3").symlink_to(outside / "chroma.sqlite3")
+    assert not chroma_era_refreshes(config, paths)
+    (released / "indexing_settings.json").write_bytes(b"intentionally not JSON")
+
+    scheduler = KnowledgeRefreshScheduler()
+    watcher = KnowledgeSourceWatcher(scheduler, paths)
+    try:
+        await watcher.schedule_chroma_migrations(config)
+        assert scheduler._tasks
+        await _wait_until(lambda: not scheduler._tasks, "The private index refresh did not finish")
+        publication = load_publication(published_index_storage_path(key))
+        assert publication is not None
+        assert publication.settings.vector_store
+        assert publication.indexed_count == 1
+        assert (released / "indexing_settings.json").read_bytes() == b"intentionally not JSON"
+        await watcher.schedule_chroma_migrations(config)
+        assert not scheduler._tasks
+    finally:
+        await watcher.stop()
+        await scheduler.shutdown()
 
 
 @pytest.mark.asyncio

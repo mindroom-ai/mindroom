@@ -463,6 +463,110 @@ def _save_released_state(
     path.write_text(json.dumps({"started_at": T0, "sessions": {session_id: released}}), encoding="utf-8")
 
 
+@pytest.mark.parametrize("owner_enabled", [False, True])
+@pytest.mark.asyncio
+async def test_migrated_shared_graph_cursor_never_skips_an_alias_agents_turn(
+    tmp_path: Path,
+    owner_enabled: bool,
+) -> None:
+    """Two DBs ingest new turns from the same session into the same graph without sharing progress."""
+    config, paths, store = _config(backfill_days=30), _paths(tmp_path), _FakeStore()
+    config.agents = {
+        "agent_a": AgentConfig(display_name="Agent A", knowledge_graph=owner_enabled),
+        "agent_b": AgentConfig(display_name="Agent B", knowledge_graph=True),
+    }
+    root = paths.storage_root / "agents" / "agent_a"
+    root.mkdir(parents=True)
+    root.with_name("agent_b").symlink_to(root, target_is_directory=True)
+    session = "!room:x:$shared"
+    owner = graph_scope("agent_a", config, paths, None)
+    alias = graph_scope("agent_b", config, paths, None)
+    assert owner.graph_name == alias.graph_name
+    worker = _worker(config, paths, store)
+    owner_file = worker._state_path(owner.progress_key)
+    owner_file.parent.mkdir(parents=True)
+    _seed(config, paths, session, [f"old-{i}" for i in range(12)], agent="agent_a")
+    owner_file.write_text(
+        json.dumps(
+            {
+                "started_at": T0,
+                "sessions": {
+                    session: {"markers": {"conversation": [T0 + 11, "old-11", RUN_DONE]}},
+                },
+            },
+        ),
+        encoding="utf-8",
+    )
+    assert await ingestion.migrate_legacy_knowledge_graph_ingestion_state(paths, config) == 1
+    before = json.loads(owner_file.read_bytes())["sessions"][session]
+    assert before["markers"]["conversation"] == [12, RUN_DONE]
+
+    _seed(config, paths, session, ["new_b"], at=T0 + 50, agent="agent_b")
+    if owner_enabled:
+        _seed(config, paths, session, ["new_a"], at=T0 + 60, agent="agent_a")
+    assert await _pass(worker, config, now=T0 + 100)
+
+    actual = json.loads(worker._state_path(alias.progress_key).read_bytes())["sessions"][session]
+    assert actual["markers"]["conversation"] == [1, RUN_DONE]
+    after = json.loads(owner_file.read_bytes())["sessions"][session]
+    if owner_enabled:
+        assert after["markers"]["conversation"] == [13, RUN_DONE]
+    else:
+        assert after == before
+    assert {episode.name.rsplit(" ", 1)[-1] for _, episode, _ in store.episodes} == (
+        {"new_a", "new_b"} if owner_enabled else {"new_b"}
+    )
+    assert {graph for graph, _episode, _usage in store.episodes} == {owner.graph_name}
+
+
+@pytest.mark.asyncio
+async def test_shared_graph_cursor_move_can_retry_after_the_destination_commits(tmp_path: Path) -> None:
+    """If the old file survives a crash, the next boot removes its copy without rolling back the new cursor."""
+    config, paths = _config(), _paths(tmp_path)
+    config.agents = {name: AgentConfig(display_name=name, knowledge_graph=True) for name in ("agent_a", "agent_b")}
+    workspace = paths.storage_root / "agents" / "agent_a"
+    workspace.mkdir(parents=True)
+    workspace.with_name("agent_b").symlink_to(workspace, target_is_directory=True)
+    worker = _worker(config, paths, _FakeStore())
+    alias = graph_scope("agent_b", config, paths, None)
+    source, destination = worker._state_path(alias.graph_name), worker._state_path(alias.progress_key)
+    source.parent.mkdir(parents=True)
+    session = "!room:x:$shared"
+    _seed(config, paths, session, ["covered", "later"], agent="agent_b")
+    source.write_text(
+        json.dumps(
+            {
+                "started_at": T0,
+                "sessions": {session: {"markers": {"conversation": [T0, "covered", RUN_DONE]}}},
+            },
+        ),
+        encoding="utf-8",
+    )
+    original = source.read_bytes()
+    write = legacy_ingestion.write_json_file_durable
+
+    def fail_source(path: Path, record: dict[str, Any], *, strict_atomic_replace: bool) -> None:
+        if path == source:
+            assert destination.is_file()
+            msg = "simulated failure saving source"
+            raise OSError(msg)
+        write(path, record, strict_atomic_replace=strict_atomic_replace)
+
+    with patch.object(legacy_ingestion, "write_json_file_durable", side_effect=fail_source):
+        assert await ingestion.migrate_legacy_knowledge_graph_ingestion_state(paths, config) == 0
+    assert source.read_bytes() == original
+    copied = json.loads(destination.read_bytes())
+    assert copied["started_at"] == T0
+    assert copied["sessions"][session]["markers"]["conversation"] == [1, RUN_DONE]
+    copied["sessions"][session]["markers"]["conversation"] = [2, RUN_DONE]
+    destination.write_text(json.dumps(copied), encoding="utf-8")
+
+    assert await ingestion.migrate_legacy_knowledge_graph_ingestion_state(paths, config) == 1
+    assert json.loads(source.read_bytes())["sessions"] == {}
+    assert json.loads(destination.read_bytes()) == copied
+    assert await ingestion.migrate_legacy_knowledge_graph_ingestion_state(paths, config) == 0
+
+
 @pytest.mark.asyncio
 async def test_released_progress_ingests_only_the_turns_after_its_markers(tmp_path: Path) -> None:
     """A marker past ``R`` converts to its place, so ``P``, approved after ``R``, and ``R`` stay done and ``N`` is added."""

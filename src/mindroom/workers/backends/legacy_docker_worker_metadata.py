@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 
 from mindroom.durable_write import write_json_file_durable
 from mindroom.tool_system.worker_routing import worker_dir_name
-from mindroom.workers.worker_retirement import open_worker_state_root, read_worker_identity
+from mindroom.workers.worker_retirement import open_worker_state_root, read_worker_identity_record
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -26,9 +26,9 @@ _LEGACY_METADATA_PATH = ("metadata", "worker.json")
 # has no record under `workers/.mindroom-worker-control/<worker_dir>/metadata/worker.json`.
 # Last legacy release: v2026.9.284; replacement: v2026.9.285, which keeps the record in the unmounted control
 # directory.
-# Handling: The old file was writable by the worker's own tool code, so only its `worker_key` is read,
-# through bounded no-follow descriptors, and it is adopted only when `worker_dir_name(worker_key)` names the
-# directory holding the file; that digest-bound name cannot be claimed for another worker's key.
+# Handling: Read the untrusted record through bounded no-follow descriptors. A Docker-shaped record must have a
+# container name (unlike local worker records) and its `worker_key` must name the directory holding it.
+# The digest-bound directory name cannot be claimed for another worker's key.
 # Every other field is discarded and the owner writes a fresh idle control record, so the worker is listed,
 # idle-stopped, shut down, and retired again while its container is only addressed by the name derived from the key.
 # Unverifiable records are skipped with a warning and the old file stays inert inside the worker's own root.
@@ -52,14 +52,18 @@ def legacy_docker_worker_keys(workers_root: Path, *, control_root: Path) -> list
             with open_worker_state_root(workers_root, workers_subpath=(), worker_name=worker_name) as state:
                 if state.worker_fd is None:
                     continue
-                worker_key = read_worker_identity(
-                    state.worker_fd,
-                    identity_path=_LEGACY_METADATA_PATH,
-                    identity_field_path=("worker_key",),
-                )
+                record = read_worker_identity_record(state.worker_fd, identity_path=_LEGACY_METADATA_PATH)
         except (OSError, TypeError, ValueError):
             logger.warning("Skipping unreadable legacy Docker worker record in %r", worker_name, exc_info=True)
             continue
+        container_name = record.get("container_name")
+        if (
+            not isinstance(container_name, str)
+            or not container_name.strip()
+            or record.get("backend_name", "docker") != "docker"
+        ):
+            continue
+        worker_key = record.get("worker_key")
         if not isinstance(worker_key, str) or worker_dir_name(worker_key) != worker_name:
             logger.warning("Skipping legacy Docker worker record whose key does not own %r", worker_name)
             continue

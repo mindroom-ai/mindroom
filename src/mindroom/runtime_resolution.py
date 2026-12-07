@@ -310,6 +310,20 @@ def resolve_agent_storage(
     )
 
 
+def shared_agent_progress_root(agent_name: str, config: Config, storage_root: Path) -> Path:
+    """Name a shared agent's DB-local cursor by its logical, not symlink-resolved, state directory."""
+    logical = resolve_agent_state_storage_path(agent_name=agent_name, base_storage_path=storage_root)
+    # Agent names can differ only by boundary underscores, which normalize to the same storage directory.
+    if agent_name != logical.name and any(
+        other != agent_name
+        and agent.private is None
+        and resolve_agent_state_storage_path(agent_name=other, base_storage_path=storage_root) == logical
+        for other, agent in config.agents.items()
+    ):
+        return logical.with_name(agent_name)
+    return logical
+
+
 def shared_knowledge_path(raw_path: str, runtime_paths: RuntimePaths) -> Path:
     """Resolve one shared knowledge path, following no link below storage that workers write; others follow links."""
     lexical = Path(os.path.normpath(config_relative_path(raw_path, runtime_paths)))
@@ -390,5 +404,6 @@ __all__ = [
     "resolve_agent_runtime",
     "resolve_agent_storage",
     "resolve_knowledge_binding",
+    "shared_agent_progress_root",
     "shared_knowledge_path",
 ]

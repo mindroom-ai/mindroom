@@ -651,6 +651,52 @@ def _save_released_entry(tmp_path: Path, config: Config, session: str, marker: l
     path.write_text(json.dumps(state), encoding="utf-8")
 
 
+@pytest.mark.parametrize("owner_enabled", [False, True])
+@pytest.mark.asyncio
+async def test_migrated_shared_workspace_cursor_never_skips_an_alias_agents_turn(
+    tmp_path: Path,
+    extractor: _Extractor,
+    owner_enabled: bool,
+) -> None:
+    """The owner's high seq cannot suppress an alias's first turn, even when both flush into one workspace."""
+    config = _config(
+        tmp_path,
+        agents={
+            "agent_a": AgentConfig(display_name="Agent A", memory_backend="file" if owner_enabled else "none"),
+            "agent_b": AgentConfig(display_name="Agent B", memory_backend="file"),
+        },
+    )
+    paths = runtime_paths_for(config)
+    root = paths.storage_root / "agents" / "agent_a"
+    root.mkdir(parents=True)
+    root.with_name("agent_b").symlink_to(root, target_is_directory=True)
+    worker = await _started(config)
+    session = _thread("shared")
+    _seed(config, session, [_run(f"old-{i}", session, T0 + i + 1) for i in range(12)], agent="agent_a")
+    progress = paths.storage_root / "tracking" / "memory_auto_flush.json"
+    state = json.loads(progress.read_bytes())
+    state["scopes"]["agents/agent_a"] = {session: {"marker": [T0 + 12, "old-11"]}}
+    progress.write_text(json.dumps(state), encoding="utf-8")
+    assert await auto_flush.migrate_legacy_auto_flush_state(paths, config) == 1
+    before = json.loads(progress.read_bytes())["scopes"]["agents/agent_a"][session]
+    assert before["seq"] == 12
+
+    _seed(config, session, [_run("new_b", session, T0 + 50)], agent="agent_b")
+    if owner_enabled:
+        _seed(config, session, [_run("new_a", session, T0 + 60)], agent="agent_a")
+    await worker._run_cycle(config)
+
+    actual = json.loads(progress.read_bytes())["scopes"]
+    assert actual["agents/agent_b"][session]["seq"] == 1
+    expected = [_lines("new_b")]
+    if owner_enabled:
+        expected.append(_lines("new_a"))
+        assert actual["agents/agent_a"][session]["seq"] == 13
+    else:
+        assert actual["agents/agent_a"][session] == before
+    assert sorted(extractor.lines()) == sorted(expected)
+
+
 @pytest.mark.asyncio
 async def test_released_progress_reads_only_the_turns_after_its_marker(tmp_path: Path, extractor: _Extractor) -> None:
     """A marker past ``R`` converts to its place in the log, so ``R`` and ``P`` are not read again and later turns are."""

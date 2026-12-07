@@ -11044,6 +11044,9 @@ visibility = ["mindroom.knowledge.file_indexer", "mindroom.knowledge.manager", "
 [[modules]]
 path = "mindroom.knowledge.legacy_chroma_storage"
 depends_on = [
+    "mindroom.knowledge.indexing_config",
+    "mindroom.path_confinement",
+    "mindroom.runtime_resolution",
     "mindroom.knowledge.index_metadata",
     "mindroom.knowledge.registry",
     "mindroom.knowledge.vector_store",
@@ -11483,6 +11486,7 @@ expose = [
     "resolve_agent_runtime",
     "resolve_agent_storage",
     "resolve_knowledge_binding",
+    "shared_agent_progress_root",
     "shared_knowledge_path",
 ]
 from = ["mindroom.runtime_resolution"]
