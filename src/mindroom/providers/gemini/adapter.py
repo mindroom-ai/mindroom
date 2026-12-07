@@ -322,6 +322,7 @@ class GeminiProvider:
                 vertexai=self._client_params()["vertexai"],
                 provider=self.identity.provider,
                 text_reply=request.tool_free_text,
+                plain_text=request.overrides.plain_text,
             )
         return config
 

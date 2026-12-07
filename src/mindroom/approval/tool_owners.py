@@ -72,13 +72,14 @@ _NON_CATALOG_CONFIG_FIELDS = frozenset(
 )
 
 # `DefaultsConfig` fields that shape only prompts, streaming/UI presentation, Matrix dispatch/history replay,
-# thread summaries, or background automations—never prepared toolkits or permissions. Every other
+# thread summaries, composer editing, or background automations—never prepared toolkits or permissions. Every other
 # `DefaultsConfig` field (including future ones) stays included in `_catalog_authority` (fail-closed).
 _NON_CATALOG_DEFAULTS_FIELDS = frozenset(
     {
         "automations",
         "cheap_model",
         "coalescing",
+        "composer_edit_model",
         "cold_cache",
         "enable_streaming",
         "large_message_strategy",

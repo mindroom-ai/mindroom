@@ -375,6 +375,8 @@ def _active_sites(
         )
     if config.defaults.thread_summary_model or config.agents or config.teams:
         yield _Site("defaults.thread_summary_model", "summary", config.defaults.thread_summary_model or "default")
+    if config.defaults.composer_edit_model is not None or "default" in config.models:
+        yield _Site("defaults.composer_edit_model", "chat", config.defaults.composer_edit_model or "default")
     rooms = (config.rooms.get(key) for key in config.managed_room_keys())
     if any(room is None or not room.description.strip() for room in rooms):
         yield _Site("topic_generator", "summary", "default")

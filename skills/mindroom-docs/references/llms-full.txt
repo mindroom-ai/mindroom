@@ -2209,10 +2209,14 @@ The same model can have different IDs on different providers; check the [OpenAI]
 
 Letter case, surrounding spaces, and `-` versus `_` do not matter, so `Llama-CPP` means `llama_cpp`.
 A `provider` value that does not match one of these fails config load with an error that names the model and lists these values, even when no agent uses that model.
-Config load and `mindroom config validate` also fail, naming each reference, when an agent, a team, or the router (including the implicit `default` an entity without a `model` uses), a `room_models` or `room_thread_summary_models` entry, `defaults.thread_summary_model`, or `voice.intelligence.model` while voice is enabled names a model that `models` does not define.
+Config load and `mindroom config validate` also fail, naming each reference, when an agent, a team, or the router (including the implicit `default` an entity without a `model` uses), a `room_models` or `room_thread_summary_models` entry, `defaults.thread_summary_model`, `defaults.composer_edit_model`, or `voice.intelligence.model` while voice is enabled names a model that `models` does not define.
 
 To generate a starter config for one provider, use `mindroom config init --provider <preset>` (see [Getting Started](https://docs.mindroom.chat/getting-started/)).
 The [macOS app's local model setup](https://docs.mindroom.chat/installation/macos-app/#local-ai-models) downloads and runs models with one click, with hardware recommendations including Qwen3.8 27B when memory permits.
+
+For MindRoom Chat's composer edits, set `defaults.composer_edit_model` to a model name or `name@level` to choose which model receives the draft text, surrounding draft context, and any rewrite instruction.
+The setting is optional and defaults to `null`, which uses `default` if configured; composer edits follow the `chat` [AI policy](https://docs.mindroom.chat/ai-policy/).
+Composer edits count toward the signed-in user's [budget](https://docs.mindroom.chat/budgets/); at the cap they use the configured budget fallback.
 
 ## Model Config Fields
 
@@ -7874,10 +7878,12 @@ Helper work adds tokens without adding runs, including retries and rejected outp
 | `knowledge_graph` | Fact extraction for the [knowledge graph](https://docs.mindroom.chat/knowledge-graph/) |
 | `listening` | Silent turns of a [listening agent](https://docs.mindroom.chat/configuration/agents/#listening), which no requester asked for |
 | `realtime_voice` | Speech-model tokens of a realtime voice call, one request per response |
-| `routing`, `room_topic`, `team_mode`, `thread_summary`, `voice_dictation`, `voice_normalization`, `voice_transcription`, `call_transcript` | Internal AI work, reported under the entity `system:internal`; `voice_dictation` is streaming composer dictation, and `call_transcript` is the speech-to-text and notes of transcribed calls between people |
+| `composer_edit` | In-composer text editing, reported under `system:internal` and attributed to the signed-in requester |
+| `routing`, `room_topic`, `team_mode`, `thread_summary`, `voice_dictation`, `voice_normalization`, `voice_transcription`, `call_transcript` | Internal AI work, reported under `system:internal` without a human requester; `voice_dictation` is streaming composer dictation, and `call_transcript` is the speech-to-text and notes of transcribed calls between people |
 
 Helpers are attributed to the conversation and requester that triggered them, and stay unattributed when no requester is known.
-`system:internal` usage has no human requester, appears only in organization reports, and transcription is counted only when the provider reports tokens.
+`system:internal` usage appears only in organization reports and normally has no human requester; `composer_edit` is attributed to the signed-in requester.
+Transcription is counted only when the provider reports tokens.
 Embedding calls and calls to separately configured judgment backends, such as participation or mid-turn judges, are not counted.
 
 **Requesters.** Usage is grouped by canonical Matrix user ID, with known aliases combined; `user_id: null` holds unattributed usage.
@@ -8154,8 +8160,9 @@ Reasoning and thinking tokens are charged at the output price.
 Audio tokens count at the model's text prices.
 Internal work with no requester (`system:internal`) and usage without a date or requester are not charged.
 A completed agent or team reply's cost counts as soon as the reply finishes, in chat and on the [OpenAI-compatible API](https://docs.mindroom.chat/openai-api/).
+Composer edits (`composer_edit`) also count toward the requester's cap immediately when the provider reports usage, including on model refusals.
 A reply that is stopped, fails, or finishes after a tool approval counts once spend is recounted from recorded usage, which such a reply starts soon after it ends.
-Other usage, such as delegated agents, voice calls, and helper work, counts at the next recount: at startup, about every six hours, when the month starts, when budgets are turned on, and after a config change that adds or removes agents or teams, makes an agent private or shared, or changes model prices, bot accounts, the internal user, or bridge aliases.
+Other usage, such as delegated agents, voice calls, and other helper work, counts at the next recount: at startup, about every six hours, when the month starts, when budgets are turned on, and after a config change that adds or removes agents or teams, makes an agent private or shared, or changes model prices, bot accounts, the internal user, or bridge aliases.
 A reply that already started finishes on its model, so the reply that reaches the cap still uses its model and the user's next reply uses the fallback.
 
 ## Over-Budget Replies
@@ -20934,6 +20941,8 @@ It does not parse `SKILL.md` contents or evaluate skill eligibility, and it does
 
 `PLUGIN_API_VERSION` in `mindroom.plugin_api` is the version, as `(major, minor)`, of what this page and [Hooks](https://docs.mindroom.chat/hooks/) let plugins use: the manifest format, and the names they say to import from `mindroom.plugin_api` and the other modules they name.
 A change that only adds to the API bumps the minor version, so a plugin written for an earlier minor of the same major keeps working.
+Plugin API 1.58 adds the optional `tool_choice` parameter to `complete_prompt`.
+It also adds `stop_reason`, the provider's normalized stop reason, and `fallback_model`, the alias of the fallback model that answered, to `HelperResult`.
 A breaking change, one that removes or changes anything a plugin uses, bumps the major version.
 Anything a major bump removes or changes is first deprecated for at least 30 days, announced in this section with the date from which it may go.
 The hook filter `agents=(ROUTER_AGENT_NAME,)` is deprecated since plugin API 1.33 and may go from 2027-01-01; a hook says [`scope="room"` or `scope="service"`](https://docs.mindroom.chat/hooks/#the-hook-decorator) instead.

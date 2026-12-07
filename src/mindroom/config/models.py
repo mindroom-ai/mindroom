@@ -854,6 +854,11 @@ class DefaultsConfig(BaseModel):
         description="Model config name for generating thread summaries (e.g., 'haiku'). Uses 'default' if not set.",
         json_schema_extra=dashboard_hint(reference="model"),
     )
+    composer_edit_model: str | None = Field(
+        default=None,
+        description="Model alias for in-composer AI text fixes and quick rewrites (falls back to 'default')",
+        json_schema_extra=dashboard_hint(reference="model"),
+    )
     thread_summary_temperature: float | None = Field(
         default=0.2,
         description=(

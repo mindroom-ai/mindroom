@@ -39,6 +39,7 @@ type IndependentUsageKind = Literal[
     "call_transcript",
     "claude_agent",
     "compaction_summary",
+    "composer_edit",
     "memory_auto_flush",
     "memory_extraction",
     "knowledge_chunk_context",

@@ -1456,6 +1456,21 @@ async def test_gemini_decision_requests_with_search_drop_the_search(
     assert ("responseMimeType" in body["generationConfig"]) is json_output
 
 
+@pytest.mark.asyncio
+async def test_gemini_tool_free_text_requests_drop_search_without_requesting_json(tmp_path: Path) -> None:
+    """A text rewrite must neither enable Google Search nor coerce the replacement into JSON."""
+    request, _ = await run_adapter(
+        _config(GEMINI, search=True),
+        _request(tool_choice="none", overrides=RequestOverrides(plain_text=True)),
+        tmp_path,
+        gemini_sse(_gemini_chunk({"text": "A revised draft."})),
+    )
+    body = request["body"]
+    assert "tools" not in body
+    assert "toolConfig" not in body
+    assert "responseMimeType" not in body.get("generationConfig", {})
+
+
 # A server-side Google Search call and its result as the Gemini API streams them, and as the reply stores them, in
 # google-genai's field names, which the SDK sends back as they are, as it sends a reply's own parts.
 _SEARCH_CALL = {"id": "search-1", "toolType": "GOOGLE_SEARCH_WEB", "args": {"queries": ["Paris weather"]}}
@@ -2850,6 +2865,22 @@ async def test_ollama_native_settings_reach_the_chat_request(tmp_path: Path) -> 
     assert rotated_request.headers["authorization"] == "Bearer rotated-key"
     assert json.loads(rotated_request.content)["options"] == {**body["options"], **penalties}
     assert json.loads(patched_request.content)["options"] == {"num_ctx": 4096}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("settings", [{"format": "json"}, {"request_params": {"format": {"type": "object"}}}])
+async def test_ollama_plain_text_request_ignores_authored_format(tmp_path: Path, settings: dict[str, Any]) -> None:
+    """Composer's plain-text override drops both native and raw-body formats without changing normal chat."""
+    config = _config(OLLAMA, **settings)
+    plain, _ = await run_adapter(
+        config,
+        _request(tool_choice="none", overrides=RequestOverrides(plain_text=True)),
+        tmp_path,
+        ollama_ndjson(_ollama_done()),
+    )
+    normal, _ = await run_adapter(config, _request(), tmp_path, ollama_ndjson(_ollama_done()))
+    assert "format" not in plain["body"]
+    assert normal["body"]["format"] == settings.get("format", {"type": "object"})
 
 
 @pytest.mark.asyncio

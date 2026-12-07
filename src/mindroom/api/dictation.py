@@ -10,34 +10,29 @@ from collections import OrderedDict, deque
 from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 from fastapi.routing import APIRoute
 
-from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.ai_policy import AIPolicyError
 from mindroom.api import config_lifecycle
 from mindroom.api.app_state import app_state, ensure_app_state
-from mindroom.api.auth import is_administrator
 from mindroom.api.bounded_form import InvalidMultipartFormError, RequestBodyTooLargeError, parse_multipart_form
-from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowed_for_responder
-from mindroom.constants import ROUTER_AGENT_NAME, VOICE_STT_POLICY_BLOCKED_MESSAGE
-from mindroom.entity_resolution import prepared_entity_names_by_user_id
+from mindroom.api.composer_access import authorize_composer_user
+from mindroom.constants import VOICE_STT_POLICY_BLOCKED_MESSAGE
 from mindroom.helper_usage import record_system_usage
 from mindroom.logging_config import get_logger
 from mindroom.plugin_http import require_client_user
-from mindroom.requester_identity import is_access_checked_requester_id, resolve_human_requester_alias
 from mindroom.voice.handler import resolve_stt_connection, transcribe_speech
 from mindroom.voice.wav import WavError, wav_seconds
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
+    from collections.abc import Callable, Coroutine, Mapping
 
     from fastapi import FastAPI
 
     from mindroom.api.config_lifecycle import ApiSnapshot
     from mindroom.config.main import Config
-    from mindroom.constants import RuntimePaths
 
 __all__ = ["DictationLimiter", "close_dictation_http_client", "dictation_status", "router", "transcribe_dictation"]
 
@@ -52,7 +47,6 @@ _MAX_LANGUAGE_CHARS = 16
 _LANGUAGE_RE = re.compile(r"^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8})*$")
 _BODY_READ_TIMEOUT_SECONDS = 15.0
 _TRANSCRIBE_TIMEOUT_SECONDS = 25.0
-_ACCESS_TIMEOUT_SECONDS = 20.0
 _MAX_IN_FLIGHT_PER_USER = 2
 _MAX_IN_FLIGHT_TOTAL = 8
 _WINDOW_SECONDS = 60.0
@@ -62,7 +56,6 @@ _CONCURRENCY_RETRY_AFTER_SECONDS = 2
 
 _DICTATION_OFF = "Dictation is not available on this MindRoom."
 _FORBIDDEN = "You are not authorized to use dictation on this MindRoom."
-_MEMBERSHIP_UNAVAILABLE = "Room membership is currently unavailable."
 
 type _RefusalCode = Literal["forbidden", "not-found", "invalid", "too-many-requests", "unavailable", "too-large"]
 _STATUS: Mapping[_RefusalCode, int] = {
@@ -251,103 +244,6 @@ def _dictation_availability(request: Request) -> tuple[ApiSnapshot, Config, bool
     return snapshot, config, True
 
 
-def _allowed_any_responder(
-    user_id: str,
-    responder_names: Sequence[str],
-    room_id: str | None,
-    config: Config,
-    runtime_paths: RuntimePaths,
-    memberships: AgentReplyMembershipIndex,
-) -> tuple[bool, bool]:
-    any_pending = False
-    for name in responder_names:
-        try:
-            if is_sender_allowed_for_responder(
-                user_id,
-                name,
-                room_id,
-                config,
-                runtime_paths,
-                memberships,
-                require_resolved_membership=True,
-            ):
-                return True, False
-        except ReplyMembershipPendingError:
-            any_pending = True
-    return False, any_pending
-
-
-async def _refresh_memberships(refresh: Callable[[], Awaitable[None]]) -> None:
-    try:
-        async with asyncio.timeout(_ACCESS_TIMEOUT_SECONDS):
-            await refresh()
-    except Exception:
-        logger.debug("dictation_membership_refresh_failed")
-
-
-async def _read_room_members(
-    room_members: Callable[[str], Awaitable[Mapping[str, str | None]]] | None,
-    room_id: str,
-) -> Mapping[str, str | None]:
-    if room_members is None:
-        raise _DictationRefusedError(code="unavailable", message=_MEMBERSHIP_UNAVAILABLE)
-    try:
-        async with asyncio.timeout(_ACCESS_TIMEOUT_SECONDS):
-            return await room_members(room_id)
-    except Exception:
-        logger.debug("dictation_room_membership_read_failed", room_id=room_id)
-        raise _DictationRefusedError(code="unavailable", message=_MEMBERSHIP_UNAVAILABLE) from None
-
-
-async def _authorized_in_room(
-    request: Request,
-    user_id: str,
-    room_id: str,
-    config: Config,
-    runtime_paths: RuntimePaths,
-    memberships: AgentReplyMembershipIndex,
-) -> bool:
-    state = app_state(request.app)
-    members = await _read_room_members(state.room_members, room_id)
-    if user_id not in members:
-        return False
-    entity_by_user_id = prepared_entity_names_by_user_id(config, runtime_paths)
-    present_responders = tuple(name for member_id in members if (name := entity_by_user_id.get(member_id)) is not None)
-    if not present_responders:
-        return False
-    room_responders = (
-        present_responders if ROUTER_AGENT_NAME in present_responders else (*present_responders, ROUTER_AGENT_NAME)
-    )
-    allowed, pending = _allowed_any_responder(user_id, room_responders, room_id, config, runtime_paths, memberships)
-    if allowed:
-        return True
-    embedded = state.embedded
-    if embedded is not None:
-        resolved = resolve_human_requester_alias(user_id, config, runtime_paths)
-        await _refresh_memberships(
-            lambda: memberships.refresh_until_member(
-                resolved,
-                room_id,
-                config,
-                runtime_paths,
-                embedded.refresh_agent_reply_memberships_when_needed,
-            ),
-        )
-        allowed, pending = _allowed_any_responder(
-            user_id,
-            room_responders,
-            room_id,
-            config,
-            runtime_paths,
-            memberships,
-        )
-        if allowed:
-            return True
-    if pending:
-        raise _DictationRefusedError(code="unavailable", message=_MEMBERSHIP_UNAVAILABLE)
-    return False
-
-
 async def _authorize_user(
     request: Request,
     user_id: str,
@@ -356,29 +252,12 @@ async def _authorize_user(
     *,
     room_id: str | None,
 ) -> None:
-    runtime_paths = snapshot.runtime_paths
-    if not is_access_checked_requester_id(user_id, config, runtime_paths):
-        raise _DictationRefusedError(code="forbidden", message=_FORBIDDEN)
-    if is_administrator(user_id, snapshot):
-        return
-
-    embedded = app_state(request.app).embedded
-    memberships = embedded.agent_reply_memberships if embedded is not None else AgentReplyMembershipIndex()
-    responders = (*config.agents, *config.teams)
-    allowed, pending = _allowed_any_responder(user_id, responders, None, config, runtime_paths, memberships)
-    if allowed:
-        return
-    if (pending or memberships.needs_refresh(config)) and embedded is not None:
-        await _refresh_memberships(embedded.refresh_agent_reply_memberships_when_needed)
-        allowed, pending = _allowed_any_responder(user_id, responders, None, config, runtime_paths, memberships)
-        if allowed:
-            return
-    room_id = room_id.strip() if room_id is not None else None
-    if room_id and await _authorized_in_room(request, user_id, room_id, config, runtime_paths, memberships):
-        return
-    if pending:
-        raise _DictationRefusedError(code="unavailable", message=_MEMBERSHIP_UNAVAILABLE)
-    raise _DictationRefusedError(code="forbidden", message=_FORBIDDEN)
+    try:
+        await authorize_composer_user(request, user_id, snapshot, config, room_id=room_id)
+    except HTTPException as exc:
+        if exc.status_code == 403:
+            raise _DictationRefusedError(code="forbidden", message=_FORBIDDEN) from None
+        raise _DictationRefusedError(code="unavailable", message=exc.detail) from None
 
 
 def _decode_optional_text(fields: Mapping[str, bytes], name: str) -> str | None:

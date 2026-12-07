@@ -27,7 +27,7 @@ from mindroom.providers.credentials import (
     model_with_dashboard_key,
     resolve_api_key_reference,
 )
-from mindroom.providers.extra_kwargs import reject_unsupported_extra_kwargs, settings_keys
+from mindroom.providers.extra_kwargs import reject_unsupported_extra_kwargs, settings_from_extra_kwargs, settings_keys
 from mindroom.providers.gemini.settings import GeminiSettings
 from mindroom.providers.github_copilot.settings import GitHubCopilotSettings
 from mindroom.providers.identity import model_identity
@@ -42,6 +42,7 @@ from mindroom.providers.openai.build import (
 )
 from mindroom.providers.openai.build import accepted_extra_kwargs as openai_accepted_extra_kwargs
 from mindroom.providers.openai.build import build_provider as build_openai_provider
+from mindroom.providers.openai.build import supports_tool_free_requests as openai_supports_tool_free_requests
 from mindroom.providers.openai.codex_auth import is_user_scoped_codex_model, user_codex_scope_key
 from mindroom.providers.pipeline.compose import wrap_provider
 from mindroom.providers.pipeline.connectivity import connectivity_retry_stream
@@ -56,9 +57,10 @@ from mindroom.token_counting.families import counter_for_model
 from mindroom.tool_system.context_scope import current_budget_monitor, current_requester_id
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Sequence
 
     from mindroom.ai_policy import AIPolicyError, AIPolicyScope
+    from mindroom.budgets.monitor import BudgetMonitor
     from mindroom.config.ai_policy import AIPurpose
     from mindroom.config.main import Config
     from mindroom.config.models import ModelConfig
@@ -67,10 +69,12 @@ if TYPE_CHECKING:
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 __all__ = [
+    "build_composer_model_provider",
     "build_model_provider",
     "check_extra_kwargs",
     "configured_model",
     "model_token_counter",
+    "supports_tool_free_requests",
 ]
 
 logger = get_logger(__name__)
@@ -108,6 +112,19 @@ def configured_model(config: Config, runtime_paths: RuntimePaths, model_name: st
     """
     model_config = model_with_dashboard_key(model_name, _model_config(config, model_name), runtime_paths)
     return resolve_api_key_reference(apply_reasoning_level(model_config), runtime_paths)
+
+
+def supports_tool_free_requests(model: ModelConfig, paths: RuntimePaths) -> bool:
+    """Check local configuration for routes that cannot honor ``tool_choice="none"``."""
+    route = provider_route(model.provider)
+    if route in OPENAI_FAMILY_PROVIDERS:
+        return openai_supports_tool_free_requests(model, paths)
+    if route == "google":
+        settings = settings_from_extra_kwargs(GeminiSettings, model.extra_kwargs or {}, provider=model.provider)
+        generation = settings.resolved_generation_config()
+        cached = settings.cached_content if settings.cached_content is not None else generation.get("cached_content")
+        return not (cached or generation.get("cachedContent") or settings.effective_http_extra_body())
+    return True
 
 
 def _build_adapter(  # noqa: PLR0911 - one dispatch branch per provider family
@@ -197,14 +214,51 @@ def build_model_provider(
     execution_identity: ToolExecutionIdentity | None = None,
     purpose: AIPurpose = "chat",
 ) -> ModelProvider:
-    """Return the provider for the model configured as ``model_name``, with the full request pipeline.
+    """Build a configured provider with its full request pipeline and configured fallbacks.
 
-    ``execution_identity`` scopes Codex and Kimi prompt-cache and session keys, and Claude Code and GitHub Copilot
-    processes.
-    Raises ``ValueError`` for an unknown model name, an unsupported provider, or ``extra_kwargs`` its route
-    does not accept. A model with ``fallbacks`` answers through its fallback chain (``_fallback_chain``), whose
-    providers are built on first use.
+    ``execution_identity`` scopes Codex and Kimi sessions and Claude Code and GitHub Copilot processes.
+    Raises ``ValueError`` for an unknown model, unsupported provider, or unsupported provider settings.
     """
+    return _build_model_provider(
+        config,
+        runtime_paths,
+        model_name,
+        execution_identity=execution_identity,
+        purpose=purpose,
+    )
+
+
+def build_composer_model_provider(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    model_name: str,
+    *,
+    execution_identity: ToolExecutionIdentity,
+    budget_monitor: BudgetMonitor | None,
+    fallback_models: Sequence[str],
+) -> ModelProvider:
+    """Build a composer provider using its filtered fallback chain and the requester's detached budget monitor."""
+    return _build_model_provider(
+        config,
+        runtime_paths,
+        model_name,
+        execution_identity=execution_identity,
+        purpose="chat",
+        budget_monitor=budget_monitor,
+        fallback_models=fallback_models,
+    )
+
+
+def _build_model_provider(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    model_name: str = "default",
+    *,
+    execution_identity: ToolExecutionIdentity | None = None,
+    purpose: AIPurpose = "chat",
+    budget_monitor: BudgetMonitor | None = None,
+    fallback_models: Sequence[str] | None = None,
+) -> ModelProvider:
     bound_scope = current_ai_policy_scope()
     provider = _build_single_provider(
         config,
@@ -214,7 +268,14 @@ def build_model_provider(
         purpose=purpose,
         bound_scope=bound_scope,
     )
-    chain = _fallback_chain(config, runtime_paths, model_name, execution_identity=execution_identity, purpose=purpose)
+    chain = _fallback_chain(
+        config,
+        runtime_paths,
+        model_name,
+        execution_identity=execution_identity,
+        purpose=purpose,
+        references=fallback_models,
+    )
     if chain:
         bound_requester = execution_identity.requester_id if execution_identity is not None else None
 
@@ -233,6 +294,7 @@ def build_model_provider(
                 runtime_paths,
                 bound_requester,
                 candidate_ref,
+                budget_monitor,
             )
 
         stage = partial(
@@ -256,12 +318,20 @@ def _budget_allows_fallback(
     runtime_paths: RuntimePaths,
     bound_requester: str | None,
     candidate_ref: str,
+    monitor: BudgetMonitor | None,
 ) -> bool:
     from mindroom.budgets.monitor import budget_model  # noqa: PLC0415
 
     requester_id = bound_requester if bound_requester is not None else current_requester_id()
     return (
-        budget_model(config, runtime_paths, current_budget_monitor(), requester_id, candidate_ref, log_fallback=False)
+        budget_model(
+            config,
+            runtime_paths,
+            monitor or current_budget_monitor(),
+            requester_id,
+            candidate_ref,
+            log_fallback=False,
+        )
         == candidate_ref
     )
 
@@ -294,6 +364,7 @@ def _fallback_chain(
     *,
     execution_identity: ToolExecutionIdentity | None = None,
     purpose: AIPurpose = "chat",
+    references: Sequence[str] | None = None,
 ) -> tuple[ChainModel, ...]:
     """Return the models ``model_name`` falls back to, in configured order, each built only when first tried.
 
@@ -301,7 +372,7 @@ def _fallback_chain(
     """
     bound_scope = current_ai_policy_scope()
     chain: list[ChainModel] = []
-    for reference in fallback_references(config.models, model_name):
+    for reference in fallback_references(config.models, model_name) if references is None else references:
         # Built once per chain, on its first failover, and logged at debug since that happens per request.
         build = cache(
             partial(

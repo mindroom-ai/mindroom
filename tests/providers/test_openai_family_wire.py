@@ -3880,6 +3880,37 @@ def _decision_reply(kind: str) -> dict[str, Any]:
     return _chat_reply(_chunk({"content": "{}"}, finish_reason="stop"))
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("api", ["chat", "responses"])
+@pytest.mark.parametrize("in_extra_body", [False, True], ids=["request-params", "extra-body"])
+async def test_plain_text_strips_authored_structured_output_from_the_wire(
+    tmp_path: Path,
+    api: str,
+    *,
+    in_extra_body: bool,
+) -> None:
+    """Explicit plain-text requests override both ways of configuring a wire format, but not verbosity."""
+    fmt = {"type": "json_object"}
+    if api == "chat":
+        config = _OPENAI_CHAT
+        fields = {"response_format": fmt}
+    else:
+        config = _OPENAI_RESPONSES
+        fields = {"text": {"format": fmt, "verbosity": "low"}}
+    params = {"extra_body": fields} if in_extra_body else fields
+    built = _Built(tmp_path, {**config, "extra_kwargs": {"request_params": params}}, _decision_reply(api))
+    request = ModelRequest(messages=[_user()])
+    await _turn(built, replace(request, overrides=RequestOverrides(plain_text=True)))
+    await _turn(built, request)
+    plain, regular = built.body(0), built.body(1)
+    if api == "chat":
+        assert "response_format" not in plain
+        assert regular["response_format"] == fmt
+    else:
+        assert plain["text"] == {"verbosity": "low"}
+        assert regular["text"] == fields["text"]
+
+
 async def _regular_and_decision_bodies(
     tmp_path: Path,
     model_config: dict[str, Any],
@@ -4087,6 +4118,20 @@ async def test_decisions_fail_before_sending_on_routes_whose_hosted_search_alway
         await _turn(built, ModelRequest(messages=[_user()], tools=[_DECISION_TOOL], tool_choice="none"))
 
     assert built.requests == []
+
+
+@pytest.mark.asyncio
+async def test_tool_free_chat_rejects_presets_on_an_openai_compatible_openrouter_endpoint(tmp_path: Path) -> None:
+    """The Chat adapter guard recognizes the endpoint even when configured as provider openai."""
+    config = {
+        **_OPENAI_CHAT,
+        "id": "openai/gpt-5@preset/writer",
+        "extra_kwargs": {"base_url": "https://openrouter.ai/api/v1/"},
+    }
+    built = _Built(tmp_path, config, _chat_reply())
+    with pytest.raises(ToolFreeRequestUnsupported, match="native OpenRouter presets"):
+        await _turn(built, ModelRequest(messages=[_user()], tool_choice="none"))
+    assert not built.requests
 
 
 @pytest.mark.asyncio

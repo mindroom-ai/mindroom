@@ -25,7 +25,7 @@ from mindroom.logging_config import get_logger
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from mindroom.llm.provider import ModelProvider
+    from mindroom.llm.provider import ModelProvider, StopReason, ToolChoice
     from mindroom.llm.usage import ProviderCall
 
 logger = get_logger(__name__)
@@ -43,6 +43,8 @@ class HelperResult[T: BaseModel]:
 
     content: T | str
     usage: HelperUsage
+    stop_reason: StopReason | None = None
+    fallback_model: str | None = None
 
 
 async def complete_prompt[T: BaseModel](
@@ -52,6 +54,7 @@ async def complete_prompt[T: BaseModel](
     instructions: Sequence[str] = (),
     schema: type[T] | None = None,
     overrides: RequestOverrides = _NO_OVERRIDES,
+    tool_choice: ToolChoice | None = None,
     run_id: str | None = None,
 ) -> HelperResult[T]:
     """Send ``prompt`` as one request under a system message of the caller's ``instructions``, each as written.
@@ -71,6 +74,7 @@ async def complete_prompt[T: BaseModel](
         ModelRequest(
             messages=messages,
             output_schema=schema,
+            tool_choice=tool_choice,
             overrides=overrides,
             provider_call_sink=ProviderCallSink(record=provider_calls.append, run_id=usage_id),
         ),
@@ -99,7 +103,12 @@ async def complete_prompt[T: BaseModel](
         requests=requests,
         provider_calls=tuple(provider_calls),
     )
-    return HelperResult(content=text if parsed is None else parsed, usage=usage)
+    return HelperResult(
+        content=text if parsed is None else parsed,
+        usage=usage,
+        stop_reason=turn.stop_reason,
+        fallback_model=reply.meta.fallback_model,
+    )
 
 
 __all__ = ["HelperResult", "complete_prompt"]

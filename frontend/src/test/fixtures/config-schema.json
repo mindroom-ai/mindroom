@@ -2255,6 +2255,22 @@
             "reference": "model"
           }
         },
+        "composer_edit_model": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Model alias for in-composer AI text fixes and quick rewrites (falls back to 'default')",
+          "title": "Composer Edit Model",
+          "x-mindroom": {
+            "reference": "model"
+          }
+        },
         "thread_summary_temperature": {
           "anyOf": [
             {
@@ -7450,6 +7466,7 @@
         },
         "thread_summary_passive": false,
         "thread_summary_model": null,
+        "composer_edit_model": null,
         "thread_summary_temperature": 0.2,
         "thread_summary_first_threshold": 1,
         "thread_summary_subsequent_interval": 4
