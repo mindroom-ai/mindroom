@@ -799,11 +799,7 @@ def worker_dir_name(worker_key: str) -> str:
 
 def worker_root_path(base_storage_path: Path, worker_key: str) -> Path:
     """Return the persistent runtime root path for a worker key."""
-    resolved_base_path = shared_storage_root(base_storage_path)
-    dir_name = worker_dir_name(worker_key)
-    if resolved_base_path.parent.name == "workers" and resolved_base_path.name == dir_name:
-        return resolved_base_path
-    return resolved_base_path / "workers" / dir_name
+    return _scoped_root(base_storage_path, "workers", worker_dir_name(worker_key))
 
 
 def shared_storage_root(base_storage_path: Path) -> Path:
@@ -816,17 +812,20 @@ def shared_storage_root(base_storage_path: Path) -> Path:
     return base_storage_path.expanduser().resolve()
 
 
+def _scoped_root(base_storage_path: Path, parent_dirname: str, dir_name: str) -> Path:
+    resolved_base_path = shared_storage_root(base_storage_path)
+    if resolved_base_path.parent.name == parent_dirname and resolved_base_path.name == dir_name:
+        return resolved_base_path
+    return resolved_base_path / parent_dirname / dir_name
+
+
 def agent_state_root_path(base_storage_path: Path, agent_name: str) -> Path:
     """Return the canonical shared state root for one agent.
 
     Agent-state resolution accepts the shared storage root or a pre-resolved
     canonical agent root.
     """
-    resolved_base_path = shared_storage_root(base_storage_path)
-    dir_name = normalize_worker_dir_part(agent_name)
-    if resolved_base_path.parent.name == "agents" and resolved_base_path.name == dir_name:
-        return resolved_base_path
-    return resolved_base_path / "agents" / dir_name
+    return _scoped_root(base_storage_path, "agents", normalize_worker_dir_part(agent_name))
 
 
 def private_instances_root_path(base_storage_path: Path) -> Path:
@@ -836,11 +835,7 @@ def private_instances_root_path(base_storage_path: Path) -> Path:
 
 def private_instance_scope_root_path(base_storage_path: Path, worker_key: str) -> Path:
     """Return the canonical shared root for one worker-scoped private-instance namespace."""
-    resolved_base_path = shared_storage_root(base_storage_path)
-    dir_name = worker_dir_name(worker_key)
-    if resolved_base_path.parent.name == _PRIVATE_INSTANCE_ROOT_DIRNAME and resolved_base_path.name == dir_name:
-        return resolved_base_path
-    return resolved_base_path / _PRIVATE_INSTANCE_ROOT_DIRNAME / dir_name
+    return _scoped_root(base_storage_path, _PRIVATE_INSTANCE_ROOT_DIRNAME, worker_dir_name(worker_key))
 
 
 def written_by_other_workers(relative_path: Path, worker_roots: Path = Path("workers")) -> bool:

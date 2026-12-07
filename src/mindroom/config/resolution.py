@@ -479,7 +479,7 @@ def agent_tool_facts(config: Config, agent_name: str, *, policy: ResolvedAgentPo
                 )
             )
         },
-        worker_tools=None if worker_tools is None else tuple(config.expand_tool_names(worker_tools)),
+        worker_tools=None if worker_tools is None else expand_tool_names(worker_tools, config.IMPLIED_TOOLS),
     )
 
 
