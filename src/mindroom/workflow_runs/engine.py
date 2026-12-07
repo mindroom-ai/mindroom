@@ -501,11 +501,15 @@ class WorkflowEngine:
         return True
 
     def _can_report_over_budget(self, run_id: str, attempt: int, settled_key: str) -> bool:
-        """Check that settlement completed, with no live nodes or current-attempt failures left."""
+        """Check for a clean settlement without blocking replay of inherited agent jobs."""
         # Unlike node_states(), nodes() also sees calls waiting on peers.
+        # Live rows for inherited jobs may just await reconciliation by the replaying script.
         nodes = self.store.nodes(run_id, light=True)
         return any(node.key == settled_key and node.state is WorkflowNodeState.COMPLETED for node in nodes) and all(
-            node.state not in LIVE_NODE_STATES
+            (
+                node.state not in LIVE_NODE_STATES
+                or (node.attempt != attempt and node.handle is not None and node.handle.kind == "job")
+            )
             and (node.attempt != attempt or node.state is WorkflowNodeState.COMPLETED)
             for node in nodes
         )

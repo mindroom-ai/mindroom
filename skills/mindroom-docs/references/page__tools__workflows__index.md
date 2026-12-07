@@ -152,6 +152,9 @@ def main(args):
 - `ask_user(question, options=None)` asks the run's requester in the thread and returns the answer; see [Questions](#questions).
 - `send(to, text)`, `inbox(wait_seconds=0)`, `state.get(key, default=None)` and `state.set(key, value)` exchange messages and shared state with the run's agents; see [Peer Messages And Shared State](#peer-messages-and-shared-state).
 - `shell(command)` runs a command with the agent's `shell` tool and returns `.ok`, `.exit_code`, and `.output`.
+  `.output` is combined formatted text: stdout then `Stderr:` on exit 0, `Exit code N` then `Output:` and `Stderr:` sections on non-zero exit, or `Stopped after Ns.` followed by any output sections on timeout.
+  Empty streams are omitted, and tail notices may appear.
+  Redirect stderr in the command (`2>/tmp/err.log` or `2>/dev/null`) when you need clean stdout on success.
   Pass `workdir` to change the command's starting directory without changing the workspace.
   The default inline limit is 50 KiB per stream (stdout and stderr separately); redirect to a file and read it for more.
 - `tool("kit.fn", **arguments)` calls another tool of the agent and returns its result; `tool("kit", "fn", **arguments)` is equivalent.
@@ -580,7 +583,10 @@ def main(args):
   `foreach(items, fn, max_concurrent=4)` and `parallel(fns, max_concurrent=4)` hold one fan-out to fewer.
   The script itself works on at most 256 items of one fan-out at a time, whatever the limit.
 - When calls fail, the others still finish, and then the fan-out raises `PartialFailure`.
-  Its `.ok` holds the results that succeeded, in order; `.results` has one entry per position, with `None` where the call failed; `.errors` maps each failed position to its exception; `.items` holds the items of a `foreach`.
+  Its `.ok` holds the results that succeeded, in input order.
+  `.results` has one entry per position, with `None` where the call failed; since `None` can also be a successful result, check `i in e.errors` to identify failures.
+  `.errors` is a `dict[int, BaseException]` keyed by 0-based position for failures only; iterate `for i, exc in e.errors.items()`, not `zip(e.items, e.errors)`.
+  `.items` is the original `foreach()` input list in input order, including failed positions, or `None` for `parallel()`.
   Its message names the failures, for example `2 of 5 calls failed: [1] AgentError(failed): ...; [3] KeyError: 'x'`.
   A `PartialFailure` that the script does not catch fails the run.
 - An exception of the script's own code inside a function, such as a `KeyError`, fails only that item, and the run shows it as a failed call of kind `error` where it happened.

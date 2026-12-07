@@ -447,6 +447,90 @@ async def test_further_turn_that_a_call_finds_due_stops_at_the_limit(stack: Work
     assert stack.store.get_run(stack.run_id).error == "Stopped at the cost limit ($0.60 of $0.50)."
 
 
+@pytest.mark.skipif(not background_script_supervision_supported(), reason="Local scripts require process supervision.")
+@pytest.mark.asyncio
+async def test_reload_reports_after_both_inherited_parallel_agents_finish_over_budget(
+    local_stack: LocalWorkflowStack,  # noqa: F811 - pytest fixture
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Replay can collect both finished jobs and report, even when the first one alone crosses the cap."""
+    local_stack.context.config.models["default"].pricing = ModelPricing(input=1, output=2)
+    local_stack.show()
+    local_stack.engine.agents = local_stack._agents
+    local_stack.script_agents(monkeypatch)
+    gate = asyncio.Event()
+    model = local_stack.child_script(*[[Await(gate.wait), *_turn(1.2)] for _ in range(2)])
+    run = await local_stack.start(
+        """\
+from mindroom.workflow import agent, parallel
+
+
+def main(args):
+    return {"report": parallel(lambda: agent("First finding"), lambda: agent("Second finding"))}
+""",
+        **_LIMIT,
+    )
+    assert run.state is WorkflowRunState.RUNNING, run.error
+    keys = ("/0:p0@0", "/0:p1@0")
+    await local_stack.until(lambda: all(_states(local_stack).get(key) == "running" for key in keys))
+    await local_stack.scripts.revoke(local_stack.attempt.run_id, reason=PLUGIN_TOOLS_CHANGED)
+    ended = await local_stack.scripts.reconcile_durable(run_id=local_stack.attempt.run_id)
+    assert ended.state is ScriptRunState.INTERRUPTED
+    assert (await local_stack.engine.settle(run, replay=True)).state is WorkflowRunState.STARTING
+
+    gate.set()
+    await local_stack.until(lambda: all(local_stack.node_job(key).status == "completed" for key in keys))
+    assert {
+        node.key: (node.attempt, node.state) for node in local_stack.store.nodes(run.run_id) if node.key in keys
+    } == dict.fromkeys(keys, (1, WorkflowNodeState.RUNNING))
+
+    assert await local_stack.maintain() == [run.run_id]
+    done = await local_stack.engine.wait(run.run_id)
+    assert (done.attempt, done.state) == (2, WorkflowRunState.COMPLETED), done.error
+    assert done.result == {"report": ["done", "done"]}
+    assert len(model.requests) == 2
+    assert run_usage(local_stack.store, run.run_id)["cost_usd"] == pytest.approx(2.4)
+
+
+@pytest.mark.parametrize("blocker", ["failed-agent", "sleep"])
+@pytest.mark.asyncio
+async def test_reload_does_not_report_an_unclean_over_budget_drain(stack: WorkflowStack, blocker: str) -> None:
+    """An inherited job that fails, or a timer still waiting, prevents an over-budget report."""
+    await stack.start(**_LIMIT)
+    gate = asyncio.Event()
+
+    async def fail() -> None:
+        msg = "The model failed."
+        raise RuntimeError(msg)
+
+    first, sibling = "/0:p0@0", "/0:p1@0"
+    work, other_work = {"prompt": "Finish the report"}, {"prompt": "Second finding"}
+    model = stack.child_script([Await(gate.wait), *_turn(1.2)], [Await(gate.wait), Await(fail)])
+    assert (await stack.submit(first, "agent", work)).state == "running"
+    await stack.until(lambda: len(model.requests) == 1)
+    if blocker == "failed-agent":
+        assert (await stack.submit(sibling, "agent", other_work)).state == "running"
+    else:
+        assert (await stack.submit(sibling, "sleep", {"seconds": 600})).state == "waiting"
+
+    await stack.scripts.end(stack.attempt.run_id, ScriptRunState.INTERRUPTED, reason=PLUGIN_TOOLS_CHANGED)
+    assert await stack.maintain() == [stack.run_id]
+    gate.set()
+    await stack.until(lambda: stack.node_job(first).status == "completed")
+    if blocker == "failed-agent":
+        await stack.until(lambda: stack.node_job(sibling).status == "failed")
+    assert _states(stack) == {first: "running", sibling: "running" if blocker == "failed-agent" else "waiting"}
+
+    assert (await stack.submit(first, "agent", work)).state == "completed"
+    if blocker == "failed-agent":
+        # Replay encounters the failed job, but cannot start a fresh turn at the cap.
+        assert (await stack.submit(sibling, "agent", other_work)).state == "queued"
+    await stack.until(lambda: stack.store.get_run(stack.run_id).state is WorkflowRunState.INTERRUPTED)
+    done = stack.store.get_run(stack.run_id)
+    assert (done.attempt, done.result, done.error) == (2, None, "Stopped at the cost limit ($1.20 of $1.00).")
+    assert len(model.requests) == (2 if blocker == "failed-agent" else 1)
+
+
 @pytest.mark.asyncio
 async def test_reload_interrupts_budget_refusal_after_unattached_agent_finishes(stack: WorkflowStack) -> None:
     """Replay can stall on a refused call before it reaches an agent that outlived the old attempt."""
