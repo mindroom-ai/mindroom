@@ -795,14 +795,36 @@ def test_chunked_redaction_keeps_qualifiers_with_credential_phrases(label: str, 
         "Don't use curl -u with local accounts.",
         "Don't paste password=example, use a placeholder.",
         "Use password=example, and don't paste it.",
+        "Use password=example and don't paste it.",
         "mysql -p'example\\' app # don't use in production",
+        '{"password":"example","mode":"local"}',
+        'export "PASSWORD=example" # use a placeholder',
     ],
 )
-def test_chunked_redaction_keeps_prose_apostrophes_outside_credential_values(line: str) -> None:
-    """A contraction outside a credential value is not an unclosed quote."""
+def test_chunked_redaction_keeps_quotes_outside_credential_values(line: str) -> None:
+    """Prose apostrophes and separate quoted fields don't belong to the credential's shell word."""
     prefix = f"Safe.\n\n{line}\n\n"
     tail = "Keep this local rule.\n" * 4_000
     assert redact_sensitive_text_chunks(prefix + tail) == (redact_sensitive_text(prefix) + tail, False)
+
+
+@pytest.mark.parametrize(
+    "assignment",
+    [
+        "PASSWORD=$'first\nsynthetic-secret'",
+        'PASSWORD=prefix"first\nsynthetic-secret"',
+        "PASSWORD=\"prefix\"'first\nsynthetic-secret'",
+        'PASSWORD="prefix"middle"first\nsynthetic-secret"',
+        'PASSWORD=prefix"synthetic-secret"',
+        'PASSWORD=,"synthetic-secret"',
+        "\"PASSWORD=prefix\"'first\nsynthetic-secret'",
+    ],
+)
+def test_chunked_redaction_withholds_unmasked_quoted_assignment_segments(assignment: str) -> None:
+    """The single-chunk assignment rule need not consume the entire assigned shell word."""
+    prefix = "Keep this local rule.\n\n"
+    tail = "Keep the later rule.\n" * 4_000
+    assert redact_sensitive_text_chunks(f"{prefix}export {assignment}\n{tail}") == (prefix, True)
 
 
 def test_chunked_redaction_does_not_resume_after_a_mask_to_chunk_end() -> None:

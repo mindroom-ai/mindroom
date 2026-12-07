@@ -73,7 +73,7 @@ _API_KEY_MESSAGE_PATTERN = re.compile(
 )
 _ASSIGNMENT_PREFIX_PATTERN = re.compile(
     r"(?<![A-Za-z0-9_.-])"
-    r"(?P<open>[\"']?)(?P<key>[A-Za-z0-9_.-]++)(?P<close>[\"']?)[^\S\r\n]*+(?::|=(?!=))[^\S\r\n]*+",
+    r"(?P<open>[\"']?)(?P<key>[A-Za-z0-9_.-]++)(?P<close>[\"']?)[^\S\r\n]*+(?P<separator>:|=(?!=))[^\S\r\n]*+",
     re.IGNORECASE,
 )
 _NEXT_ASSIGNMENT_PATTERN = re.compile(
@@ -873,30 +873,44 @@ def _has_unclosed_shell_quote(word: str) -> bool:
     return False
 
 
+def _has_unclosed_assignment_quote(line: str, start: int) -> bool:
+    pattern = _QUOTED_VALUE_PATTERNS.get(line[start : start + 1])
+    return pattern is not None and not cast("re.Match[str]", pattern.match(line, start))["close"]
+
+
 def _has_unsafe_assignment_value(line: str, assignments: list[re.Match[str]]) -> bool:
     unquoted_end = _unquoted_assignment_end(line)
     resume_at = 0
+    checked_word_end = 0
     for assignment in assignments:
         if assignment.start() < resume_at:
             continue
         start = assignment.end()
         key_quote = "" if assignment["close"] else assignment["open"]
         after_quoted_key = bool(key_quote and line.startswith(key_quote, start))
-        if not after_quoted_key:
-            # A quote can open right before the value or immediately before the key.
-            quote_start = start if line[start : start + 1] in _QUOTED_VALUE_PATTERNS else assignment.start()
-            if (pattern := _QUOTED_VALUE_PATTERNS.get(line[quote_start : quote_start + 1])) is not None:
-                quoted = cast("re.Match[str]", pattern.match(line, quote_start))
-                if not quoted["close"]:
-                    return True
-        span = _assignment_value_span(line, start, key_quote=key_quote, unquoted_value_end=unquoted_end)
-        if span is None:
-            continue
-        value_start, value_end, resume_at = span
+        if not after_quoted_key and (
+            _has_unclosed_assignment_quote(line, start) or _has_unclosed_assignment_quote(line, assignment.start())
+        ):
+            return True
+        value_start, value_end, resume_at = _assignment_value_span(
+            line,
+            start,
+            key_quote=key_quote,
+            unquoted_value_end=unquoted_end,
+        ) or (start, start, start)
         if line.startswith(_CHUNK_CONTINUATION, value_end - 1) or line.startswith(_CHUNK_CONTINUATION, resume_at):
             return True
         if after_quoted_key and _has_unclosed_shell_quote(line[value_start:value_end]):
             return True
+        if assignment["separator"] == "=" and start >= checked_word_end:
+            # Shell segments can be joined without whitespace. Check once per word whether
+            # the single-chunk rule leaves a quote beyond the part it consumes.
+            word_start = assignment.start() if key_quote else start
+            word = _SHELL_WORD_PATTERN.match(line, word_start)
+            checked_word_end = word.end() if word else start
+            suffix = line[resume_at:checked_word_end].removeprefix(key_quote)
+            if '"' in suffix or "'" in suffix:
+                return True
     return False
 
 

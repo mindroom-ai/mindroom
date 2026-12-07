@@ -1007,6 +1007,30 @@ async def test_auto_skips_incomplete_or_impossible_evidence(
 
 
 @pytest.mark.asyncio
+async def test_compaction_withholds_unmasked_multiline_assignment_value(
+    used_library: _Library,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Neither preview nor automatic compaction sends the unmasked tail of a shell assignment."""
+    used_library.config.models["default"].context_window = 128_000
+    body = "Keep the local rule.\n\nexport PASSWORD=$'first\nsynthetic-secret'\n" + "Later evidence.\n" * 5_000
+    _skill(used_library.root, markdown=_markdown(body=body))
+    _use(used_library.root, **{"deploy-checks": 0})
+    model = _install(monkeypatch)
+
+    [preview] = await compact_skills(used_library.config, used_library.paths, "helper")
+
+    assert preview.status == "dry_run"
+    [request] = model.requests
+    prompt = request.messages[-1].get_content_string()
+    assert "Keep the local rule." in prompt
+    assert "synthetic-secret" not in prompt
+    assert preview.truncated
+    assert (await _auto(used_library)).status == "none"
+    assert len(model.requests) == 1
+
+
+@pytest.mark.asyncio
 async def test_auto_backup_enforces_workspace_cooldown_across_fresh_attempts(
     used_library: _Library,
     monkeypatch: pytest.MonkeyPatch,
