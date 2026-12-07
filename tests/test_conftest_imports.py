@@ -76,8 +76,8 @@ _CHILD_PYTEST = """
 """
 
 
-def test_o200k_loading_starts_after_collection(tmp_path: Path) -> None:
-    """Collecting a tokenizer consumer is offline; running it preloads o200k before the test body."""
+def test_o200k_loads_only_when_tests_run(tmp_path: Path) -> None:
+    """Collecting and planning are offline; running a test preloads o200k before its body."""
     test_file = tmp_path / "test_token_encoder.py"
     test_file.write_text(
         dedent("""
@@ -99,7 +99,9 @@ def test_o200k_loading_starts_after_collection(tmp_path: Path) -> None:
         get_encoding = Mock(return_value=object())
         tiktoken.get_encoding = get_encoding
     """) + dedent(_CHILD_PYTEST)
-    _run_python(probe + "\nget_encoding.assert_not_called()\n", str(test_file), "--collect-only")
+    no_lookup = probe + "\nget_encoding.assert_not_called()\n"
+    _run_python(no_lookup, str(test_file), "--collect-only")
+    _run_python(no_lookup, str(_REPO_ROOT / "tests/test_token_counting.py"), "--noconftest", "--setup-plan")
     _run_python(probe + '\nget_encoding.assert_called_once_with("o200k_base")\n', str(test_file))
 
 

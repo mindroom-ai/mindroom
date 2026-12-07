@@ -166,7 +166,16 @@ class _ImportWatch:
 
 
 _IMPORT_WATCH = pytest.StashKey[_ImportWatch]()
-_TOKEN_ENCODER_WATCH_STARTED = pytest.StashKey[bool]()
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _loaded_o200k(pytestconfig: pytest.Config) -> Iterator[None]:
+    """Warm the tokenizer only in real test runs, including on lazy import and reload."""
+    # A cold vocabulary load may download data; never do this during collection or a setup plan.
+    with ExitStack() as subscriptions:
+        watch = pytestconfig.stash[_IMPORT_WATCH]
+        watch.when_loaded(subscriptions, "mindroom.token_counting.families", lambda module: module.load_o200k())
+        yield
 
 
 @pytest.hookimpl(optionalhook=True)
@@ -983,14 +992,10 @@ def pytest_configure(config: pytest.Config) -> None:
 @pytest.hookimpl(tryfirst=True, hookwrapper=True)
 def pytest_runtest_protocol(item: pytest.Item) -> Iterator[None]:
     """Apply preventative defaults before fixture setup and undo them after the test's own patches."""
-    config = item.config
-    watch = config.stash[_IMPORT_WATCH]
-    if _TOKEN_ENCODER_WATCH_STARTED not in config.stash:
-        # A cold vocabulary load may download data. Start watching only when tests run, including any reloads.
-        config.stash[_TOKEN_ENCODER_WATCH_STARTED] = True
-        token_subscriptions = ExitStack()
-        config.add_cleanup(token_subscriptions.close)
-        watch.when_loaded(token_subscriptions, "mindroom.token_counting.families", lambda module: module.load_o200k())
+    if item.config.option.setupplan:
+        yield
+        return
+    watch = item.config.stash[_IMPORT_WATCH]
     fixturenames = set(getattr(item, "fixturenames", ()))
     parent_name = item.parent.name if item.parent is not None else ""
     with pytest.MonkeyPatch.context() as patcher:
