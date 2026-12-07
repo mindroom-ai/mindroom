@@ -12,6 +12,7 @@ from contextlib import closing
 from dataclasses import asdict, fields
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 from structlog.testing import capture_logs
@@ -28,6 +29,7 @@ from mindroom.orchestration import storage_preparation
 from mindroom.session_storage.agent_storage import create_session_storage, create_state_storage
 from mindroom.session_storage.legacy_agno3_conversion import migrate_conversation_storage
 from mindroom.session_storage.schema import LOG_VERSION, TableNames
+from mindroom.storage_format import finalize_storage_format
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 _FIXTURES = Path(__file__).parent / "fixtures" / "delegation_snapshots"
@@ -521,8 +523,11 @@ async def test_an_unclean_session_file_withholds_the_receipt_until_repaired(defe
         target_path.unlink()
         target_path.symlink_to(outside)
 
-    await migrate_subagent_sessions(paths)
+    blockers: list[str] = []
+    await migrate_subagent_sessions(paths, blockers=blockers)
     assert not receipt.exists()
+    assert not blockers
+    assert finalize_storage_format(paths, blockers=blockers)[0].status == "current"
 
     # Repair the defective file back to the legacy snapshot and verify the next boot migrates it and writes the receipt.
     target_path.unlink()
@@ -575,3 +580,25 @@ async def test_an_unreadable_sessions_directory_withholds_the_receipt_until_read
 
     assert receipt.is_file()
     assert all(set(child) == _CHILD_FIELDS for child in _session_children(paths).values())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["read", "write"])
+async def test_retryable_snapshot_errors_withhold_receipt_and_stamp(tmp_path: Path, operation: str) -> None:
+    """A snapshot that cannot be read or atomically rewritten must be retried on the bridge."""
+    paths = _restore("v2026.10.18", tmp_path)
+    snapshot = sorted(subagent_sessions_dir(paths).glob("*.json"))[0]
+    receipt = tracking_dir(paths) / legacy_snapshots._RECEIPT
+    blockers: list[str] = []
+    original = snapshot.read_bytes()
+    function = "Path.read_text" if operation == "read" else "write_json_file_durable"
+    target = "pathlib" if operation == "read" else "mindroom.delegation.legacy_snapshots"
+    with patch(f"{target}.{function}", side_effect=PermissionError("snapshot unavailable")):
+        await migrate_subagent_sessions(paths, blockers=blockers)
+    assert f"subagent_snapshots: cannot rewrite {snapshot}" in blockers
+    assert not receipt.exists()
+    assert snapshot.read_bytes() == original
+    [volume] = finalize_storage_format(paths, blockers=blockers)
+    assert not volume.stamp_path.exists()
+    await migrate_subagent_sessions(paths)
+    assert receipt.is_file()

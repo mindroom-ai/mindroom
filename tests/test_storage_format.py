@@ -145,7 +145,6 @@ def test_fresh_ignores_noise_workspaces_and_non_state(tmp_path: Path) -> None:
         "config.yaml",
         ".env",
         "local/file",
-        "plugins/plugin.py",
         "skills/skill.md",
         "shared_directories/data",
         "user-file.txt",
@@ -171,9 +170,14 @@ def test_fresh_ignores_noise_workspaces_and_non_state(tmp_path: Path) -> None:
         "attachments/record.json",
         "tool_jobs/job.json",
         "private_instances/scope/owner.json",
+        "oauth_state/a",
+        "temporary_secrets/a",
+        "plugins/plugin.py",
+        "primary_runtime_scoped_credentials/a",
+        "accounts/a",
     ],
 )
-def test_primary_state_is_unstamped_v0(tmp_path: Path, indicator: str) -> None:
+def test_primary_state_is_unstamped_v0(tmp_path: Path, indicator: str, monkeypatch: pytest.MonkeyPatch) -> None:
     """A positive MindRoom state indicator is enough to distinguish an existing volume."""
     paths = _paths(tmp_path / "data")
     _write(paths.storage_root / indicator)
@@ -182,6 +186,9 @@ def test_primary_state_is_unstamped_v0(tmp_path: Path, indicator: str) -> None:
     assert volume.detail
     assert indicator.startswith(volume.detail)
     assert not volume.stamp_path.exists()
+    _set_floor(monkeypatch)
+    with pytest.raises(StorageFormatError, match="unstamped pre-v1"):
+        check_storage_format(paths)
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")

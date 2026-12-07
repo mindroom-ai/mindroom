@@ -9,8 +9,10 @@ readers take only the current shape.
 from __future__ import annotations
 
 import sqlite3
+import stat
 from contextlib import closing
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, Literal
 
 from mindroom.background_tasks import run_blocking_until_complete
@@ -190,17 +192,45 @@ def _upgrade_collection(collection: KnowledgeCollection, meta: CollectionMeta) -
         connection.commit()
 
 
-async def migrate_knowledge_index_state(runtime_paths: RuntimePaths) -> None:
+async def migrate_knowledge_index_state(runtime_paths: RuntimePaths, *, blockers: list[str] | None = None) -> None:
     """Convert every knowledge base directory an earlier release left, before any refresh or search reads one."""
-    await run_blocking_until_complete(_migrate_knowledge_index_state, runtime_paths)
+    await run_blocking_until_complete(partial(_migrate_knowledge_index_state, runtime_paths, blockers=blockers))
 
 
-def _migrate_knowledge_index_state(runtime_paths: RuntimePaths) -> None:
+def _mode(path: Path, pending: list[str]) -> int:
+    try:
+        return path.lstat().st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return 0
+    except OSError as error:
+        pending.append(f"knowledge_index_state: cannot inspect {path}")
+        logger.warning("knowledge_index_state_scan_failed", path=str(path), error=str(error))
+        return 0
+
+
+def _directories(root: Path, pending: list[str]) -> list[Path]:
+    if not stat.S_ISDIR(_mode(root, pending)):
+        return []
+    try:
+        children = sorted(root.iterdir())
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+    except OSError as error:
+        pending.append(f"knowledge_index_state: cannot list {root}")
+        logger.warning("knowledge_index_state_scan_failed", path=str(root), error=str(error))
+        return []
+    return [child for child in children if stat.S_ISDIR(_mode(child, pending))]
+
+
+def _migrate_knowledge_index_state(runtime_paths: RuntimePaths, *, blockers: list[str] | None = None) -> None:
+    pending = [] if blockers is None else blockers
     root = runtime_paths.storage_root / "knowledge_db"
-    states = [*root.glob(f"*/{_LEGACY_STATE_FILE}"), *root.glob(f"private/*/knowledge_db/*/{_LEGACY_STATE_FILE}")]
-    for state_file in sorted(states):
-        storage = state_file.parent
-        if storage.is_symlink() or state_file.is_symlink():
+    bases = _directories(root, pending)
+    if root / "private" in bases:
+        for namespace in _directories(root / "private", pending):
+            bases.extend(_directories(namespace / "knowledge_db", pending))
+    for storage in sorted(bases):
+        if not stat.S_ISREG(_mode(storage / _LEGACY_STATE_FILE, pending)):
             continue
         try:
             _migrate_base(storage)
@@ -209,7 +239,11 @@ def _migrate_knowledge_index_state(runtime_paths: RuntimePaths) -> None:
             # access refreshes it from what did. The legacy state goes too, because that refresh publishes over it and
             # a rerun would restore the older publication.
             logger.warning("knowledge_index_state_conversion_failed", storage=str(storage), error=str(error))
+        try:
             _delete_legacy_state(storage)
+        except OSError as error:
+            pending.append(f"knowledge_index_state: cannot remove legacy state in {storage}")
+            logger.warning("knowledge_index_state_cleanup_failed", storage=str(storage), error=str(error))
 
 
 def _migrate_base(storage: Path) -> None:
@@ -232,7 +266,6 @@ def _migrate_base(storage: Path) -> None:
         status = _legacy_refresh_status(payload)
         if status != RefreshStatus():
             update_refresh_status(storage, lambda _current: status)
-    _delete_legacy_state(storage)
 
 
 def _delete_legacy_state(storage: Path) -> None:

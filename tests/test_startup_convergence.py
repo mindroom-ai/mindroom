@@ -11,7 +11,7 @@ import sqlite3
 from contextlib import closing
 from pathlib import Path
 from typing import TYPE_CHECKING
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 from structlog.testing import capture_logs
@@ -574,6 +574,11 @@ async def test_startup_keeps_history_markers_when_configured_agents_share_a_work
     assert "recheck_at" not in graph_entries["current"]
     assert not peer_db.exists()
 
+    blockers = await prepare_configured_storage(paths, config)
+    assert f"knowledge_graph: unresolved shared-workspace legacy cursors in {graph.stem}" in blockers
+    [volume] = finalize_storage_format(paths, blockers=blockers)
+    assert not volume.stamp_path.exists()
+
 
 @pytest.mark.parametrize(
     ("fixture_path", "before"),
@@ -997,7 +1002,7 @@ async def test_runtime_finalizes_after_journal_binding_and_ledger_import(tmp_pat
     stamp = root / "tracking" / "storage_format.json"
     config = Config()
     if failure == "pre_config":
-        _write(root / "subagent_sessions" / "broken.json", {})
+        _write(root / "mcp_gateway" / "oauth.sqlite3", "unreadable database")
     elif failure == "post_config":
         config = Config(agents={"live": AgentConfig(display_name="Live")})
         _write(
@@ -1050,12 +1055,25 @@ async def test_runtime_finalizes_after_journal_binding_and_ledger_import(tmp_pat
     assert stamp.exists() is (failure is None)
 
 
-@pytest.mark.parametrize("active_failure", [None, "cursor", "unreadable"])
-async def test_only_live_knowledge_graph_state_can_block_finalization(
+@pytest.mark.parametrize(
+    ("case", "retryable"),
+    [
+        ("malformed", False),
+        ("invalid_shape", False),
+        ("missing_db", False),
+        ("mixed_markers", False),
+        ("file_io", True),
+        ("db_open", True),
+        ("db_read", True),
+    ],
+)
+async def test_only_retryable_graph_failures_block_finalization(
     tmp_path: Path,
-    active_failure: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    retryable: bool,
 ) -> None:
-    """A generation change leaves old history alone, but the live graph must be readable and converged."""
+    """Historical files never block; an active graph blocks only when it has retryable work."""
     paths = _paths(tmp_path)
     config = Config(agents={"off": AgentConfig(display_name="Off")})
     directory = paths.storage_root / "knowledge_graph" / "ingestion"
@@ -1068,19 +1086,45 @@ async def test_only_live_knowledge_graph_state_can_block_finalization(
     config.knowledge_graph.generation += 1
     active_name = graph_scope("off", config, paths, None).graph_name
     assert active_name != old_name
-    if active_failure == "cursor":
-        _write(directory / f"{active_name}.json", {"sessions": {"history": marker}})
-    elif active_failure == "unreadable":
-        _write(directory / f"{active_name}.json", {}).write_text("{")
-    post = await prepare_configured_storage(paths, config)
-    [status] = finalize_storage_format(paths, blockers=post)
+    active = directory / f"{active_name}.json"
+    _write(active, {"sessions": {"history": marker}})
+    if case == "malformed":
+        active.write_text("{")
+    elif case == "invalid_shape":
+        active.write_text("[]")
+    elif case == "mixed_markers":
+        create_session_storage("off", config, paths, None)
+        _write(active, {"sessions": {"history": {"markers": {**marker["markers"], "tools": [1, RUN_DONE]}}}})
+    elif case == "file_io":
+        lstat = Path.lstat
+
+        def deny_read(path: Path) -> os.stat_result:
+            if path == active:
+                raise PermissionError(errno.EACCES, "cannot read ingestion progress", path)
+            return lstat(path)
+
+        monkeypatch.setattr(Path, "lstat", deny_read)
+    elif case == "db_open":
+        monkeypatch.setattr(
+            "mindroom.knowledge_graph.legacy_ingestion.open_prepared_conversation_store",
+            Mock(side_effect=sqlite3.OperationalError("database temporarily locked")),
+        )
+    elif case == "db_read":
+        create_session_storage("off", config, paths, None)
+        monkeypatch.setattr(
+            "mindroom.knowledge_graph.legacy_ingestion.matrix_turns",
+            Mock(side_effect=sqlite3.OperationalError("cannot read session log")),
+        )
+
+    blockers = await prepare_configured_storage(paths, config)
+    [status] = finalize_storage_format(paths, blockers=blockers)
     historical_sessions = json.loads(historical.read_bytes())["sessions"]
     assert historical_sessions["history"] == marker
     assert "recheck_at" not in historical_sessions["metadata"]
-    if active_failure is None:
-        assert not post
-        assert status.status == "current"
-    else:
-        assert len(post) == 1
-        assert active_name in post[0]
+    if retryable:
+        assert len(blockers) == 1
+        assert active_name in blockers[0]
         assert status.status == "older_supported"
+    else:
+        assert not blockers
+        assert status.status == "current"

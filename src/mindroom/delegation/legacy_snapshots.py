@@ -9,6 +9,7 @@ except for the fields ``DelegationChild`` defaults itself because run metadata i
 from __future__ import annotations
 
 import json
+import stat
 from typing import TYPE_CHECKING, Any, cast
 
 from mindroom.background_tasks import run_blocking_until_complete
@@ -75,7 +76,7 @@ def _normalize_child(child: object) -> tuple[object, bool]:
         current["persona"] = {"skills": [], "knowledge": None, **persona}
     try:
         DelegationChild.from_dict(current)
-    except (KeyError, TypeError):
+    except (ValueError, KeyError, TypeError):
         return child, False
     return (child if current == child else current), True
 
@@ -112,32 +113,35 @@ def _migrate_subagent_sessions(runtime_paths: RuntimePaths, blockers: list[str] 
         return
     root = subagent_sessions_dir(runtime_paths)
     try:
-        if root.is_symlink() or not root.is_dir():
-            if root.exists(follow_symlinks=False):
-                pending.append(f"subagent_snapshots: unusable directory {root}")
+        if not stat.S_ISDIR(root.lstat().st_mode):
+            pending.append(f"subagent_snapshots: unusable directory {root}")
             return
         entries = sorted(path for path in root.iterdir() if path.name.endswith(".json"))
+    except FileNotFoundError:
+        return
     except OSError as error:
         pending.append(f"subagent_snapshots: cannot list {root}")
         logger.warning("subagent_session_rewrite_skipped", path=str(root), error=str(error))
         return
-    first_skipped = None
+    clean = True
     for path in entries:
-        if not _rewrite_session_snapshot(path):
-            first_skipped = first_skipped or path
-    if first_skipped is None:
+        try:
+            clean = _rewrite_session_snapshot(path) and clean
+        except OSError as error:
+            clean = False
+            pending.append(f"subagent_snapshots: cannot rewrite {path}")
+            logger.warning("subagent_session_rewrite_skipped", path=str(path), error=str(error))
+    if clean:
         write_json_file_durable(receipt, {"version": _RECEIPT_VERSION}, strict_atomic_replace=True)
-    else:
-        pending.append(f"subagent_snapshots: receipt withheld (skipped {first_skipped})")
 
 
 def _rewrite_session_snapshot(path: Path) -> bool:
-    if path.is_symlink():
+    if not stat.S_ISREG(path.lstat().st_mode):
         return False
     try:
         payload = json.loads(path.read_text())
         stored = payload["child"]
-    except (OSError, ValueError, KeyError, TypeError) as error:
+    except (ValueError, KeyError, TypeError, RecursionError) as error:
         # Its reader fails for this subagent alone, as before the rewrite, so the rest of startup goes on.
         logger.warning("subagent_session_rewrite_skipped", path=str(path), error=str(error))
         return False

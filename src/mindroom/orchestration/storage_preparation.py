@@ -74,7 +74,7 @@ async def prepare_runtime_storage(
     await migrate_tool_credential_defaults(runtime_paths, blockers=blockers)
     if await run_blocking_until_complete(_unreadable_env_copies, runtime_paths):
         blockers.append("legacy_env_credentials: unreadable stored credential documents")
-    await migrate_knowledge_index_state(runtime_paths)
+    await migrate_knowledge_index_state(runtime_paths, blockers=blockers)
     await run_blocking_until_complete(retire_state_root_worker_mounts, runtime_paths)
     if runtime_paths.control_state_root is not None:
         replay = external_trigger_replay_store(runtime_paths.control_state_root)
