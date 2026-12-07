@@ -858,6 +858,49 @@ async def test_cdp_refuses_owned_popup_in_real_chromium(
 
 
 @pytest.mark.asyncio
+async def test_cdp_refuses_orphaned_owned_popup_after_stop_start(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Chromium's opener frame ID survives while the agent is disconnected and its opener closes."""
+    server = await asyncio.start_server(_make_redirect_handler([]), "127.0.0.1", 0)
+    public = f"http://{_PUBLIC_HOST}:{server.sockets[0].getsockname()[1]}"
+    _patch_fake_dns(monkeypatch, {_PUBLIC_HOST: "93.184.216.34"})
+    async with (
+        server,
+        _launch_cdp_chromium(tmp_path, "about:blank", name="orphaned-popup", extra_args=_chromium_args()) as url,
+        async_playwright() as playwright,
+        AsyncExitStack() as resources,
+    ):
+        browser = await playwright.chromium.connect_over_cdp(url, no_defaults=True)
+        resources.push_async_callback(browser.close)
+        provider = _LocalPlaywrightDesktopBrowser(mode="cdp", output_dir=tmp_path, cdp_url=url)
+        resources.push_async_callback(provider.close)
+        opened = await provider.execute("open", {"targetUrl": f"{public}/opener"})
+        managed_page = provider.registry.tabs[str(opened.payload["targetId"])].page
+        opener_id = provider._cdp_targets.target_for(managed_page)
+        assert opener_id is not None
+        await provider.execute("stop", {})
+
+        context = browser.contexts[0]
+        [opener] = [page for page in context.pages if page.url == f"{public}/opener"]
+        async with context.expect_page() as popup_info:
+            await opener.evaluate("url => window.open(url, '_blank', 'noopener')", f"{public}/allowed")
+        popup = await popup_info.value
+        await opener.close()
+        assert await popup.opener() is None
+        session = await context.new_cdp_session(popup)
+        target = (await session.send("Target.getTargetInfo"))["targetInfo"]
+        await session.detach()
+        assert not target.get("openerId")
+        assert target["openerFrameId"] == opener_id
+
+        started = await provider.execute("start", {})
+        assert all(entry["url"] != popup.url for entry in started.payload["tabs"])
+        await wait_for_condition(popup.is_closed)
+
+
+@pytest.mark.asyncio
 async def test_cdp_failed_redirect_blanking_survives_stop_start(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

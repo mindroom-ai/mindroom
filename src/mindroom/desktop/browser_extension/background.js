@@ -101,6 +101,12 @@ function tabSummary(tab) {
   };
 }
 
+function requireExplicitlyAttachableTab(tab) {
+  if (agentCreatedTabs.get(tab.id)?.popup) throw new Error("MindRoom cannot attach to a refused popup.");
+  const url = tab.url || tab.pendingUrl || "";
+  if (!isAttachableUrl(url)) throw new Error(`Cannot attach to restricted browser URL: ${url || "(empty)"}`);
+}
+
 function isAgentOwnedTab(tabId) {
   return agentCreatedTabs.has(tabId) && !userKeptTabs.has(tabId);
 }
@@ -576,9 +582,7 @@ async function handleRpc(method, params = {}) {
     }
     case "tabs.attach": {
       const tab = await chrome.tabs.get(params.tabId);
-      if (agentCreatedTabs.get(tab.id)?.popup) throw new Error("MindRoom cannot attach to a refused popup.");
-      const url = tab.url || tab.pendingUrl || "";
-      if (!isAttachableUrl(url)) throw new Error(`Cannot attach to restricted browser URL: ${url || "(empty)"}`);
+      requireExplicitlyAttachableTab(tab);
       const targetInfo = await attachTabDebugger(params.tabId, epoch);
       return { tabId: params.tabId, targetInfo, agentCreated: agentCreatedTabs.has(params.tabId) };
     }
@@ -835,9 +839,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         if (paused) throw new Error("Resume MindRoom Browser Control before attaching a tab.");
         const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
         if (!activeTab || typeof activeTab.id !== "number") throw new Error("No active tab found.");
-        if (!isAttachableUrl(activeTab.url || activeTab.pendingUrl || "")) {
-          throw new Error("This page cannot be attached.");
-        }
+        requireExplicitlyAttachableTab(activeTab);
         const targetInfo = await attachTabDebugger(activeTab.id, epoch);
         requireAttachmentEpoch(epoch);
         sendMessage({

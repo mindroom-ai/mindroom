@@ -1581,6 +1581,7 @@ _BG_TAB_GROUPS_HARNESS = (
   let popupListener;
   let current = false;
   let attached = false;
+  let refusedPopup = false;
   await e1.api.handleIncomingMessage({ t: "relay_status", connected: true });
   const popupSandbox = {
     setInterval: () => 0,
@@ -1603,7 +1604,7 @@ _BG_TAB_GROUPS_HARNESS = (
                 { tabId: 1, title: "User", url: "https://u.test", agentCreated: false, attachable: true, attached: true },
                 { tabId: 2, title: "Agent", url: "https://a.test", agentCreated: true, attachable: true, attached: true },
               ],
-              activeTab: { attached, attachable: current },
+              activeTab: { attached, attachable: current, agentPopup: refusedPopup },
             },
           };
         },
@@ -1637,6 +1638,12 @@ _BG_TAB_GROUPS_HARNESS = (
   assert.equal(domIds["activate-btn"].textContent, "Use This Browser");
   assert(!domIds["activate-btn"].disabled);
   assert.equal(domIds["attach-btn"].textContent, "Active Tab Attached");
+  attached = false;
+  refusedPopup = true;
+  popupListener({ t: "hubInfoChanged" });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(domIds["attach-btn"].textContent, "Refused Popup");
+  assert(domIds["attach-btn"].disabled);
   await domIds["pause-btn"].listeners.click[0]();
   assert.equal(domIds["error-banner"].textContent, "Connection lost.");
   assert(!domIds["error-banner"].classList.contains("hidden"));
@@ -1897,6 +1904,7 @@ async def test_extension_background_and_popup_tab_groups_ownership_and_cleanup()
         {"action": "closeAgentTabs"},
         {"action": "reloadExtension"},
         {"action": "getStatus"},
+        {"action": "getStatus"},
         {"action": "togglePause"},
     ]
 
@@ -2066,7 +2074,14 @@ async def test_extension_reload_preserves_pause_instance_and_live_tab_ownership(
   assert.equal(popupRow.agentPopup, true);
   assert.equal(popupRow.attached, false);
   assert(!(await second.popupMsg({ action: "togglePause" })).status.paused);
+  second.tabs.get(1).active = false;
+  popup.active = true;
+  popup.url = "https://popup.example/";
   await assert.rejects(second.api.handleRpc("tabs.attach", { tabId: popup.id }), /refused popup/);
+  const rejected = await second.popupMsg({ action: "attachActiveTab" });
+  assert.equal(rejected.ok, false);
+  assert.match(rejected.error, /refused popup/);
+  assert(!second.calls.attach.includes(popup.id));
   assert.deepEqual(JSON.parse(sessionStore.get("mindroomTabOwnership")), {
     agentCreatedTabs: [agent.tabId, keptAfterReload.tabId, popup.id], agentPopupTabs: [popup.id],
     userKeptTabs: [kept.tabId], agentTabGroupIds: [[agent.tabId, groupId], [keptAfterReload.tabId, groupId]],

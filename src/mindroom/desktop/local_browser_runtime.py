@@ -326,6 +326,7 @@ class CDPTargetClassifications:
 
     def __init__(self) -> None:
         self.open_lock = asyncio.Lock()
+        # Keep opener provenance for this browser instance even after the target closes.
         self.owned: set[str] = set()
         self.popups: set[str] = set()
         self.redirects: dict[str, object | None] = {}  # None is terminal refusal (a cached-document restore).
@@ -344,12 +345,6 @@ class CDPTargetClassifications:
                 del self.redirects[target_id]
 
         return complete
-
-    def forget(self, target_id: str) -> None:
-        """Forget classifications when Chrome confirms the target was destroyed."""
-        self.owned.discard(target_id)
-        self.popups.discard(target_id)
-        self.redirects.pop(target_id, None)
 
 
 class CDPTabProvenance:
@@ -382,7 +377,7 @@ class CDPTabProvenance:
 
         def destroyed(event: dict[str, Any]) -> None:
             if self._session is session:
-                targets.forget(event["targetId"])
+                targets.redirects.pop(event["targetId"], None)
 
         session.on("Target.targetCreated", observe)
         session.on("Target.targetInfoChanged", observe)
@@ -398,8 +393,11 @@ class CDPTabProvenance:
         self._identities.clear()
 
     def _observe(self, info: dict[str, Any]) -> None:
-        opener = info.get("openerId")
-        if opener in self.targets.owned or opener in self.targets.popups:
+        # Chrome uses the target ID for its top frame and can retain openerFrameId after dropping openerId.
+        if any(
+            opener in self.targets.owned or opener in self.targets.popups
+            for opener in (info.get("openerId"), info.get("openerFrameId"))
+        ):
             self.targets.popups.add(info["targetId"])
 
     async def identify(self, page: Page) -> str:
