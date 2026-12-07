@@ -13,6 +13,7 @@ from mindroom.config.models import ModelPricing
 from mindroom.event_journal.tool_jobs import TERMINAL_STATUSES
 from mindroom.matrix.event_types import WORKFLOW_QUESTION_CONTENT_KEY, WORKFLOW_RUN_CONTENT_KEY
 from mindroom.script_runs import manager as manager_module
+from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
 from mindroom.script_runs.models import ScriptRunState
 from mindroom.script_runs.reasons import PLUGIN_TOOLS_CHANGED
 from mindroom.shell.supervisor import background_script_supervision_supported
@@ -294,8 +295,13 @@ async def test_nested_run_can_report_over_ancestor_cap_but_parent_cannot_start_m
     assert len(model.requests) == 1
 
 
+@pytest.mark.parametrize("child_kind", ["agent", "tool"])
 @pytest.mark.asyncio
-async def test_parent_budget_waits_for_agent_in_a_recovered_nested_run(stack: WorkflowStack) -> None:
+async def test_parent_budget_waits_for_work_in_a_recovered_nested_run(
+    stack: WorkflowStack,
+    child_kind: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The child can do work after recovery even before replay reattaches the parent's launch call."""
     await stack.start(**_LIMIT)
     parent = stack.run_id
@@ -307,24 +313,46 @@ async def test_parent_budget_waits_for_agent_in_a_recovered_nested_run(stack: Wo
     assert frozenset(await stack.recover()) == {parent, child.run_id}
 
     gate = asyncio.Event()
-    model = stack.child_script([Await(gate.wait), *_turn()], _turn(1.2))
     stack.run_id = child.run_id
-    receipt = await stack.submit("@0", "agent", {"prompt": "Finish the nested work"})
-    await stack.until(lambda: len(model.requests) == 1)
+    if child_kind == "agent":
+        model = stack.child_script([Await(gate.wait), *_turn()], _turn(1.2))
+        receipt = await stack.submit("@0", "agent", {"prompt": "Finish the nested work"})
+        await stack.until(lambda: len(model.requests) == 1)
+    else:
+        stack.child_script(_turn(1.2))
+        stack.counting_tool.after_effect = gate.wait
+        receipt = await stack.submit("@0", "tool", tool_args("counter", "append", line="once"))
+        await stack.until(lambda: stack.counting_tool.lines == ["once"])
     stack.run_id = parent
+    parent_places = stack.engine.places_for(stack.store.get_run(parent))
     assert await stack.result("@1", "agent", {"prompt": "Go over the cap"}) == "done"
+    await stack.until(lambda: not parent_places.working)
+    assert await _agent(stack, 2) == "queued"
+    if child_kind == "tool":
+        monkeypatch.setattr(stack.engine, "agents", lambda: None)
+    # An unclean report must defer the stop, not race with opening the child's gate.
+    with pytest.raises(ScriptRuntimeUnavailableError, match="Try again"):
+        await stack.finish_attempt(result="partial")
     await stack.maintain()
     assert stack.store.get_run(parent).state is WorkflowRunState.RUNNING
 
     gate.set()
     stack.run_id = child.run_id
+    child_places = stack.engine.places_for(stack.store.get_run(child.run_id))
     done = await stack.settled(receipt)
-    assert (done.state, done.result) == ("completed", "done")
-    assert stack.node_job("@0").status == "completed"
+    if child_kind == "agent":
+        assert (done.state, done.result) == ("completed", "done")
+        assert stack.node_job("@0").status == "completed"
+        cost = "$1.80"
+    else:
+        assert (done.state, done.result) == ("completed", "appended")
+        assert stack.counting_tool.lines == ["once"]
+        cost = "$1.20"
 
+    await stack.until(lambda: not child_places.working)
     await stack.maintain()
     await stack.until(lambda: stack.store.get_run(parent).state is WorkflowRunState.INTERRUPTED)
-    assert stack.store.get_run(parent).error == "Stopped at the cost limit ($1.80 of $1.00)."
+    assert stack.store.get_run(parent).error == f"Stopped at the cost limit ({cost} of $1.00)."
 
 
 @pytest.mark.asyncio

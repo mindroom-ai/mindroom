@@ -518,9 +518,9 @@ class WorkflowEngine:
         return all(n.state is WorkflowNodeState.COMPLETED for n in snapshot if n.attempt == attempt)
 
     async def defer_budget_stop(self, run: WorkflowRun) -> bool:
-        """Under the run lock, remember to recheck the cap if calls or agents still need to drain."""
+        """Under the run lock, remember to recheck the cap if work still needs to drain."""
         places = self.places_for(run)
-        places.budget_recheck = bool(places.working or places.waking or await self._has_in_flight_agents(run.run_id))
+        places.budget_recheck = bool(places.working or places.waking or await self._has_in_flight_work(run.run_id))
         return places.budget_recheck
 
     def _live_handles(self, run_id: str) -> list[DispatchHandle]:
@@ -530,21 +530,36 @@ class WorkflowEngine:
             if node.state in LIVE_NODE_STATES and node.handle is not None
         ]
 
-    async def _has_in_flight_agents(self, run_id: str) -> bool:
-        """Check all agents a stop would reach, including ones without slots or in nested runs."""
-        if (runtime := self.agents()) is None:
-            return False
+    def _is_current_epoch(self, run_id: str, epoch: int) -> bool:
+        """Check whether a slot pool still belongs to the current attempt."""
+        with suppress(WorkflowRunNotFoundError):
+            return self.store.get_run(run_id).epoch == epoch
+        return False
+
+    async def _has_in_flight_work(self, run_id: str) -> bool:
+        """Check for live jobs and nested calls a stop would reach, even without a slot in this run."""
+        runtime = self.agents()
+        seen = {run_id}
         pending = [run_id]
         while pending:
             for handle in await asyncio.to_thread(self._live_handles, pending.pop()):
-                if handle.kind == "job" and works(runtime, handle.ref):
+                if handle.kind == "job" and runtime is not None and works(runtime, handle.ref):
                     return True
-                if handle.kind == "run":
-                    pending.append(handle.ref)
+                if handle.kind != "run" or (child_id := handle.ref) in seen:
+                    continue
+                seen.add(child_id)
+                if (
+                    (child_state := self._runs.get(child_id)) is not None
+                    and (child_places := child_state.places) is not None
+                    and (child_places.working or child_places.waking)
+                    and await asyncio.to_thread(self._is_current_epoch, child_id, child_places.epoch)
+                ):
+                    return True
+                pending.append(child_id)
         return False
 
     async def _recheck_budget(self, run: WorkflowRun) -> None:
-        """Revisit a budget stop deferred by agents that might finish without releasing a slot here."""
+        """Revisit a budget stop deferred by work that might finish without releasing a slot here."""
         state = self._runs.get(run.run_id)
         if state is None or (places := state.places) is None or places.epoch != run.epoch or not places.budget_recheck:
             return
