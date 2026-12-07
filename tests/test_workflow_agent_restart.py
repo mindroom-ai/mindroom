@@ -36,7 +36,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Sequence
     from pathlib import Path
 
-    from mindroom.tool_jobs.runtime import BackgroundJob
+    from mindroom.tool_jobs.runtime import BackgroundJob, BackgroundOutcome
     from mindroom.workflow_runs.models import WorkflowNode
     from mindroom.workflow_runs.store import WorkflowRunStore
 
@@ -282,6 +282,57 @@ async def test_agent_that_cannot_be_continued_after_a_tool_call_is_indeterminate
         await stack.result("@0", "agent", _PROMPT)
     assert (stopped.value.kind, _node(stack).state) == ("indeterminate", WorkflowNodeState.INDETERMINATE)
     assert (stack.node_job("@0").status, stack.counting_tool.lines, len(_node_jobs(stack))) == ("interrupted", ["a"], 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wrote", [False, True])
+async def test_recovery_settles_a_pending_timeout_cancellation(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    wrote: bool,
+) -> None:
+    """Recovery reads the cause from the durable cancellation, without the waiter that asked for it."""
+    await _working(stack, after_append=wrote)
+    before = stack.node_job("@0")
+    cleanup, release = stack.jobs._cleanup, asyncio.Event()
+
+    async def held_cleanup(job: BackgroundJob) -> BackgroundOutcome | None:
+        await release.wait()
+        return await cleanup(job)
+
+    monkeypatch.setattr(stack.jobs, "_cleanup", held_cleanup)
+    try:
+        await stack.jobs.request_cancel(before.job_id, adapter_patch={agent_nodes._WORKFLOW_TIMED_OUT_KEY: True})
+        assert stack.node_job("@0").status == "cancel_requested"
+        # Snapshot the request before the old runtime can publish the terminal cancellation.
+        asyncio.get_running_loop().call_soon(release.set)
+        await stack.kill()
+    finally:
+        release.set()
+
+    job = stack.node_job("@0")
+    assert job.status == "cancelled"
+    assert job.adapter[agent_nodes._WORKFLOW_TIMED_OUT_KEY] is True
+    assert delegation_child(job).delegation_id == delegation_child(before).delegation_id
+    assert await stack.recover() == [stack.run_id]
+
+    # Read the saved outcome without submitting a call that might immediately retry a safe timeout.
+    run = stack.store.get_run(stack.run_id)
+    async with stack.engine.condition(run.run_id):
+        assert not await nodes_module.reconcile(stack.engine, run, _node(stack), run.epoch)
+
+    node = _node(stack)
+    assert node.error is not None
+    assert str(node.error["message"]).startswith(agent_nodes._TIMED_OUT)
+    if wrote:
+        assert (node.state, node.error["kind"], node.error["cause"]) == (
+            WorkflowNodeState.INDETERMINATE,
+            "indeterminate",
+            "timeout",
+        )
+    else:
+        assert node.state is WorkflowNodeState.FAILED
+        assert node.error == {"kind": "timeout", "message": agent_nodes._TIMED_OUT}
 
 
 @pytest.mark.asyncio
