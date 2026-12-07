@@ -340,6 +340,8 @@ class ReactiveTriggerService:
             self._github_pr_poll_task = None
             poll_task.cancel()
             await asyncio.gather(poll_task, return_exceptions=True)
+        if self._github_pr_poller is not None:
+            await self._github_pr_poller.aclose()
         await self.stop_script_checks()
         self._restored_rooms.clear()
         self._refetch_waits.clear()

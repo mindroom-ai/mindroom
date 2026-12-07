@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
+from functools import partial
 from typing import Literal
 from urllib.parse import quote
 
@@ -10,6 +12,7 @@ import httpx
 from pydantic import BaseModel, ValidationError
 
 from mindroom.http_error_detail import error_detail_from_response, validation_error_detail
+from mindroom.http_pool import LoopHttpClient, stateless_http_client
 from mindroom.script_runs.wire import (
     SCRIPT_PROTOCOL_VERSION,
     SandboxScriptCancelResponse,
@@ -29,7 +32,14 @@ _TOKEN_HEADER = "x-mindroom-sandbox-token"  # noqa: S105
 _REQUEST_TIMEOUT_SECONDS = 15.0
 _WORKER_TOO_OLD = "This worker image is too old to run workflows. Update it."
 
-__all__ = ["ScriptWorkerClient"]
+__all__ = ["ScriptWorkerClient", "aclose_script_worker_connections"]
+
+_worker_http = LoopHttpClient(partial(stateless_http_client, timeout=_REQUEST_TIMEOUT_SECONDS))
+
+
+async def aclose_script_worker_connections() -> None:
+    """Close the runtime loop's pooled script worker connections."""
+    await _worker_http.aclose()
 
 
 @dataclass(slots=True)
@@ -128,7 +138,11 @@ class ScriptWorkerClient:
             message = "Worker authentication token is unavailable."
             raise ScriptWorkerError(message)
         try:
-            async with httpx.AsyncClient(timeout=_REQUEST_TIMEOUT_SECONDS, transport=self.transport) as client:
+            async with (
+                nullcontext(_worker_http.get())
+                if self.transport is None
+                else httpx.AsyncClient(timeout=_REQUEST_TIMEOUT_SECONDS, transport=self.transport)
+            ) as client:
                 # The body carries the worker key, which names the requester, because access logs record URLs.
                 response = await client.post(url, headers={_TOKEN_HEADER: token}, json=request.model_dump(mode="json"))
         except httpx.HTTPError as exc:

@@ -58,6 +58,7 @@ from mindroom.hooks.execution import emit, service_bot_ready_emission
 from mindroom.hooks.registry import HookRegistry, HookRegistryLifetime, HookRegistryState
 from mindroom.hooks.types import EVENT_CONFIG_RELOADED
 from mindroom.integrations import bind_integrations, unbind_integrations
+from mindroom.judgment.client import aclose_judgment_connections
 from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler, runtime_refresh_scheduler
 from mindroom.knowledge.status import reconcile_knowledge_mode_transition_states
 from mindroom.knowledge.watch import KnowledgeSourceWatcher
@@ -90,6 +91,7 @@ from mindroom.runtime_state import (
     set_runtime_starting,
 )
 from mindroom.scheduling.runtime import ScheduledTaskRuntime
+from mindroom.script_runs.worker_client import aclose_script_worker_connections
 from mindroom.skill_learning.runner import SkillReviewRunner
 from mindroom.startup_errors import EventJournalLostError, MatrixSessionPoisonedError, PermanentStartupError
 from mindroom.startup_maintenance import StartupMaintenanceController
@@ -2112,7 +2114,11 @@ async def _finish_runtime_shutdown(
         reset_runtime_state()
         shutdown_primary_worker_manager()
         await run_process_shutdown_closers()
-        await aclose_model_http_client()
+        await asyncio.gather(
+            aclose_model_http_client(),
+            aclose_judgment_connections(),
+            aclose_script_worker_connections(),
+        )
 
 
 async def _wait_for_runtime_shutdown_cleanup(

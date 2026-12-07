@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import ssl
 from typing import TYPE_CHECKING, Any, Literal
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -21,7 +23,7 @@ from mindroom.script_runs.wire import (
     WorkerScriptCancel,
     WorkerScriptStatus,
 )
-from mindroom.script_runs.worker_client import ScriptWorkerClient
+from mindroom.script_runs.worker_client import ScriptWorkerClient, aclose_script_worker_connections
 from mindroom.workers.models import WorkerHandle, worker_api_endpoint
 
 if TYPE_CHECKING:
@@ -159,6 +161,30 @@ async def test_a_worker_from_before_workflows_refuses_a_workflow_launch() -> Non
     with pytest.raises(ScriptWorkerError) as plain:
         await _launch(_client(refuse))
     assert "too old to run workflows" not in str(plain.value)
+
+
+@pytest.mark.asyncio
+async def test_default_worker_calls_reuse_tls_and_transport_but_not_cookies(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A worker response cannot add cookies to later calls, even though they share a connection pool."""
+    load_context = Mock(wraps=ssl.create_default_context)
+    monkeypatch.setattr(ssl, "create_default_context", load_context)
+    transports: list[httpx.AsyncHTTPTransport] = []
+
+    async def respond(transport: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
+        transports.append(transport)
+        assert "cookie" not in request.headers
+        assert request.extensions["timeout"]["read"] == 15.0
+        return httpx.Response(200, json={"ok": True, "state": "running"}, headers={"Set-Cookie": "session=old; Path=/"})
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", respond)
+    client = ScriptWorkerClient()
+    try:
+        for _ in range(2):
+            assert (await client.status(_handle(), run_id=_RUN_ID)).state == "running"
+        assert transports[0] is transports[1]
+        assert load_context.call_count == 1
+    finally:
+        await aclose_script_worker_connections()
 
 
 @pytest.mark.asyncio

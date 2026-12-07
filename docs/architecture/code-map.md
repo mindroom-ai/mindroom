@@ -34,6 +34,7 @@ Matrix sync callback
 |--------|---------|
 | `failure_text.py` | The text a caught exception reports: its text, or its type name when it has none |
 | `github_app_auth.py` | GitHub App installation tokens minted from an App private key and cached until near expiry, shared by Git knowledge sources and Agent Keys |
+| `http_pool.py` | Cookie-free HTTP connection pools with shared TLS trust for the GitHub API and PR poller, script workers, and probability judgments |
 | `tls_trust.py` | Shared TLS trust (system store plus certifi's roots, unless the operator sets `SSL_CERT_FILE` or `SSL_CERT_DIR`) for Matrix, the egress broker's upstream connections, and Realtime speech |
 | `bounded_bytes.py` | Shared asynchronous byte collection that rejects overflowing chunks before buffering them |
 | `public_fetch.py` | The guarded fetch of one public HTTP(S) URL under one deadline, shared by the `website`, `trafilatura`, and `newspaper` tools, worker media, and plugins |

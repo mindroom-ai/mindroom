@@ -63,6 +63,7 @@ from mindroom.history.session_context import scope_session_database_path
 from mindroom.history.types import HistoryScope
 from mindroom.hooks.context import HookBindings
 from mindroom.hooks.registry import HookRegistryState
+from mindroom.judgment.client import aclose_judgment_connections
 from mindroom.llm.events import ToolCompleted, ToolProgress, ToolStarted
 from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message
@@ -75,6 +76,7 @@ from mindroom.providers.model_http_client import aclose_model_http_client
 from mindroom.redaction import redact_sensitive_text
 from mindroom.response_turn import TurnSinks, detached_turn_context
 from mindroom.script_runs.manager import ScriptRunManagerError
+from mindroom.script_runs.worker_client import aclose_script_worker_connections
 from mindroom.tool_jobs.instances import background_runtime_scope
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.output_files import tool_workdir
@@ -388,22 +390,26 @@ def _running_run(lead: str) -> HeadlessRun:
     )
 
 
-# The last headless session or workflow to end closes its event loop's pooled model connections.
-_MODEL_CONNECTION_LEASES: Counter[asyncio.AbstractEventLoop] = Counter()
+# The last headless session or workflow to end closes its event loop's pooled HTTP connections.
+_HTTP_CONNECTION_LEASES: Counter[asyncio.AbstractEventLoop] = Counter()
 
 
 @asynccontextmanager
-async def _headless_model_connections() -> AsyncIterator[None]:
-    """Keep model connections open until the last headless invocation on this loop ends."""
+async def _headless_http_connections() -> AsyncIterator[None]:
+    """Keep HTTP connections open until the last headless invocation on this loop ends."""
     loop = asyncio.get_running_loop()
-    _MODEL_CONNECTION_LEASES[loop] += 1
+    _HTTP_CONNECTION_LEASES[loop] += 1
     try:
         yield
     finally:
-        _MODEL_CONNECTION_LEASES[loop] -= 1
-        if not _MODEL_CONNECTION_LEASES[loop]:
-            del _MODEL_CONNECTION_LEASES[loop]
-            await aclose_model_http_client()
+        _HTTP_CONNECTION_LEASES[loop] -= 1
+        if not _HTTP_CONNECTION_LEASES[loop]:
+            del _HTTP_CONNECTION_LEASES[loop]
+            await asyncio.gather(
+                aclose_model_http_client(),
+                aclose_judgment_connections(),
+                aclose_script_worker_connections(),
+            )
 
 
 @asynccontextmanager
@@ -628,7 +634,7 @@ async def _open_session(
         reachable = reachable_agents(config, name)
         tools = plugins.tools
         mcp = await stack.enter_async_context(_headless_mcp_scope(config, paths, reachable, tools))
-        await stack.enter_async_context(_headless_model_connections())
+        await stack.enter_async_context(_headless_http_connections())
         if storage is None:
             await stack.enter_async_context(temporary_storage_live_sessions(paths.storage_root))
         return _OpenSession(stack.pop_all(), authority, identity, workdir, tools, mcp, reachable)
@@ -1424,7 +1430,7 @@ async def run_workflow(
         with detached_child_run_scope():
             async with (
                 _requester_context(validated, paths, identity, plugins=plugins) as authority,
-                _headless_model_connections(),
+                _headless_http_connections(),
                 _headless_mcp_scope(validated, paths, reachable_agents(validated, agent), plugins.tools) as mcp,
             ):
                 with mcp_server_manager_scope(mcp):

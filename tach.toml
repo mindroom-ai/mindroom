@@ -3298,6 +3298,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.api.github_requests"
 depends_on = [
+    "mindroom.http_pool",
     "mindroom.api.client_sessions",
     "mindroom.api.config_lifecycle",
     "mindroom.credentials.manager",
@@ -3919,7 +3920,7 @@ depends_on = []
 
 [[modules]]
 path = "mindroom.script_runs.worker_client"
-depends_on = ["mindroom.http_error_detail", "mindroom.script_runs.wire", "mindroom.workers.models"]
+depends_on = ["mindroom.http_pool", "mindroom.http_error_detail", "mindroom.script_runs.wire", "mindroom.workers.models"]
 
 [[modules]]
 path = "mindroom.script_runs.wire"
@@ -5944,6 +5945,8 @@ visibility = ["mindroom.orchestrator"]
 [[modules]]
 path = "mindroom.orchestrator"
 depends_on = [
+    "mindroom.judgment.client",
+    "mindroom.script_runs.worker_client",
     "mindroom.storage_format",
     "mindroom.event_journal.legacy_ledger",
     "mindroom.memory.auto_flush",
@@ -8562,6 +8565,10 @@ depends_on = [
     "mindroom.matrix.device_identity",
     "mindroom.matrix.event_types",
 ]
+
+[[modules]]
+path = "mindroom.http_pool"
+depends_on = ["mindroom.tls_trust"]
 
 [[modules]]
 path = "mindroom.tls_trust"
@@ -15759,7 +15766,7 @@ depends_on = ["mindroom.redaction"]
 
 [[modules]]
 path = "mindroom.judgment.client"
-depends_on = ["mindroom.json_utils", "mindroom.judgment.answers", "mindroom.judgment.execution", "mindroom.judgment.state", "mindroom.llm", "mindroom.judgment._provider_calls"]
+depends_on = ["mindroom.http_pool", "mindroom.json_utils", "mindroom.judgment.answers", "mindroom.judgment.execution", "mindroom.judgment.state", "mindroom.llm", "mindroom.judgment._provider_calls"]
 
 [[modules]]
 path = "mindroom.judgment.typesafe"
@@ -17094,6 +17101,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.reactive_triggers.github_pr"
 depends_on = [
+    "mindroom.http_pool",
     "mindroom.credentials.manager",
     "mindroom.config.triggers",
     "mindroom.github_client",
@@ -20168,6 +20176,8 @@ depends_on = ["mindroom.constants"]
 [[modules]]
 path = "mindroom.headless"
 depends_on = [
+    "mindroom.judgment.client",
+    "mindroom.script_runs.worker_client",
     "mindroom._headless_approvals",
     "mindroom._headless_config",
     "mindroom._headless_gateway",

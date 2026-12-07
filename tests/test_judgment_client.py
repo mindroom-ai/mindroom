@@ -21,6 +21,7 @@ from mindroom.judgment.client import (
     JudgmentWire,
     _accept_probability,
     _parse_json,
+    aclose_judgment_connections,
 )
 from mindroom.judgment.execution import JudgmentCapacity
 from mindroom.judgment.openai_decisions import OPENAI_DECISIONS
@@ -101,6 +102,25 @@ async def test_client_posts_exact_contract_and_retains_probability() -> None:
     assert str(seen[0].url) == _ENDPOINT
     assert seen[0].headers["authorization"] == "Bearer test-secret"
     assert json.loads(seen[0].content)["state"] == json.loads(_request().body or b"")["state"]
+
+
+async def test_default_judgments_share_connections_not_their_deadlines(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fresh evaluators reuse a provider connection pool without inheriting each other's HTTP timeout."""
+    seen: list[tuple[httpx.AsyncHTTPTransport, float]] = []
+
+    async def respond(transport: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
+        seen.append((transport, request.extensions["timeout"]["read"]))
+        return httpx.Response(200, content=_response_body())
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", respond)
+    try:
+        for seconds in (1.5, 2.5):
+            client = JudgmentClient(api_key="test", wire=SYSTEM_ONE, timeout_seconds=seconds)
+            assert (await client.judge(_request(), owner="turn", allow_network=True)).failure is None
+        assert seen[0][0] is seen[1][0]
+        assert [timeout for _, timeout in seen] == [1.5, 2.5]
+    finally:
+        await aclose_judgment_connections()
 
 
 @pytest.mark.parametrize("probability", [0.0, 0.8, 1.0, True, -0.1, 1.1, "0.9", None, float("nan"), float("inf")])

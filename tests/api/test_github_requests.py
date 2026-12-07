@@ -61,6 +61,7 @@ class GitHubPeer:
 
     def __init__(self) -> None:
         self.requests: list[httpx.Request] = []
+        self.clients: list[httpx.AsyncClient] = []
         self.handler: Handler = lambda _request: httpx.Response(200, json={"ok": True})
 
     def handle(self, request: httpx.Request) -> httpx.Response | Awaitable[httpx.Response]:
@@ -96,11 +97,13 @@ def github(monkeypatch: pytest.MonkeyPatch) -> GitHubPeer:
     real = github_requests._github_client()
 
     def client() -> httpx.AsyncClient:
-        return httpx.AsyncClient(
+        mocked = httpx.AsyncClient(
             timeout=real.timeout,
             follow_redirects=real.follow_redirects,
             transport=httpx.MockTransport(peer.handle),
         )
+        peer.clients.append(mocked)
+        return mocked
 
     monkeypatch.setattr(github_requests, "_github_client", client)
     return peer
@@ -200,6 +203,21 @@ def ask(
 ) -> httpx.Response:
     """Ask the route for ``path`` with ``fields`` beside it, by default a GET, presenting the ``auth`` headers."""
     return client.post("/api/github/request", json={"method": "GET", "path": path, **fields}, headers=auth)
+
+
+def test_github_pool_lives_for_one_app_lifespan(app: FastAPI, paths: RuntimePaths, github: GitHubPeer) -> None:
+    """Proxy requests and token checks share one client, closed before the test server's loop ends."""
+    connect(paths, ALICE)
+    auth = session(app, ALICE)
+    github.handler = lambda _: httpx.Response(200, json={"login": "alice-gh"})
+    for count in (1, 2):
+        with TestClient(app) as client:
+            assert len(github.clients) == count - 1
+            assert ask(client, auth).status_code == 200
+            assert client.put("/api/github/token", headers=auth, json={"token": ALICE_PAT}).status_code == 200
+            assert len(github.clients) == count
+            assert not github.clients[-1].is_closed
+        assert github.clients[-1].is_closed
 
 
 def test_both_routes_need_a_client_session(client: TestClient, github: GitHubPeer) -> None:
