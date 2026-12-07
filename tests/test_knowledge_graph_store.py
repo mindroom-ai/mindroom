@@ -47,18 +47,8 @@ if TYPE_CHECKING:
 
     from mindroom.knowledge_graph.embedded_server import EmbeddedServer
 
-ALPHA = GraphScope(
-    agent_name="mind",
-    execution_identity=None,
-    graph_name="kg_" + "a" * 24,
-    progress_key="kg_" + "a" * 24,
-)
-BETA = GraphScope(
-    agent_name="mind",
-    execution_identity=None,
-    graph_name="kg_" + "b" * 24,
-    progress_key="kg_" + "b" * 24,
-)
+ALPHA = GraphScope(agent_name="mind", execution_identity=None, graph_name="kg_" + "a" * 24)
+BETA = GraphScope(agent_name="mind", execution_identity=None, graph_name="kg_" + "b" * 24)
 JAN = datetime(2026, 1, 5, tzinfo=UTC)
 MAR = datetime(2026, 3, 9, tzinfo=UTC)
 

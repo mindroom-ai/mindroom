@@ -49,7 +49,7 @@ from mindroom.memory.legacy_auto_flush import (
 from mindroom.memory.prompting import redact_memory_text
 from mindroom.providers import registry as provider_registry
 from mindroom.requester_identity import agent_instances
-from mindroom.runtime_resolution import resolve_agent_storage, shared_agent_progress_root
+from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
 
@@ -83,7 +83,6 @@ class FlushScope:
     agent_name: str
     execution_identity: ToolExecutionIdentity | None
     key: str
-    storage_key: str
 
 
 class FlushConversationState(Cursor):
@@ -126,18 +125,9 @@ def _flush_scopes(config: Config, runtime_paths: RuntimePaths, agent_names: list
                 requester_id=requester_id,
             )
         )
+        # The state root is unique per agent and per private instance, and stable across restarts.
         state_root = resolve_agent_storage(agent_name, config, runtime_paths, identity).state_root
-        progress_root = (
-            state_root if requester_id is not None else shared_agent_progress_root(agent_name, config, storage_root)
-        )
-        scopes.append(
-            FlushScope(
-                agent_name,
-                identity,
-                progress_root.relative_to(storage_root).as_posix(),
-                state_root.relative_to(storage_root).as_posix(),
-            ),
-        )
+        scopes.append(FlushScope(agent_name, identity, state_root.relative_to(storage_root).as_posix()))
     return scopes
 
 

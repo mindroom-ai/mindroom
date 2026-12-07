@@ -40,7 +40,6 @@ from mindroom.oauth.spotify import migrate_legacy_spotify_credentials
 from mindroom.orchestration.storage_preparation import prepare_runtime_storage
 from mindroom.orchestrator import _MultiAgentOrchestrator, main
 from mindroom.reactive_triggers.store import ReactiveTriggerStore, reactive_trigger_db_path
-from mindroom.runtime_env_policy import SESSION_STORAGE_PATH_ENV
 from mindroom.session_storage.agent_storage import (
     agent_session_database_path,
     create_agent_state_storage,
@@ -270,7 +269,7 @@ async def test_post_config_migrations_run_before_the_runtime_is_created(tmp_path
         credentials.save_credentials("spotify", {"access_token": "legacy", "default_market": "GB"})
     assert not (root / "agents").exists()
 
-    class StartupReachedRuntimeErrorError(Exception):
+    class StartupReachedRuntimeError(Exception):
         pass
 
     def inspect_state(**_kwargs: object) -> None:
@@ -281,12 +280,12 @@ async def test_post_config_migrations_run_before_the_runtime_is_created(tmp_path
         for credentials in (manager, manager.for_primary_runtime_agent_scope("off_")):
             assert credentials.load_credentials("spotify") == {"default_market": "GB"}
             assert credentials.get_credentials_path("spotify_oauth").with_suffix(".sqlite3").is_file()
-        raise StartupReachedRuntimeErrorError
+        raise StartupReachedRuntimeError
 
     with (
         patch("mindroom.orchestrator.load_startup_config", return_value=config),
         patch("mindroom.orchestrator._MultiAgentOrchestrator", side_effect=inspect_state),
-        pytest.raises(StartupReachedRuntimeErrorError),
+        pytest.raises(StartupReachedRuntimeError),
     ):
         await main(log_level="INFO", runtime_paths=paths, api=False)
 
@@ -464,16 +463,16 @@ async def test_bridge_boot_upgrades_normalized_agent_db_before_resolving_legacy_
     assert json.loads(graph.read_bytes())["sessions"]["healthy"]["markers"]["conversation"] == [covered.seq, RUN_DONE]
 
 
-@pytest.mark.parametrize("agent_order", [("off", "off_"), ("off_", "off")], ids=["active-first", "active-last"])
-async def test_progress_keeps_history_markers_when_configured_agent_scopes_collide(
+@pytest.mark.parametrize("agent_order", [("agent_a", "agent_b"), ("agent_b", "agent_a")])
+async def test_startup_keeps_history_markers_when_configured_agents_share_a_workspace(
     tmp_path: Path,
     agent_order: tuple[str, str],
 ) -> None:
-    """Do not choose between two logs for one progress file, even if only one agent currently uses it."""
+    """Never assume the only existing DB's cursor can be reused by an agent that has not replied yet."""
     paths = _paths(tmp_path)
     agents = {
-        "off": AgentConfig(display_name="Active", memory_backend="file", knowledge_graph=True),
-        "off_": AgentConfig(display_name="Inactive", memory_backend="none", knowledge_graph=False),
+        "agent_a": AgentConfig(display_name="Agent A", memory_backend="none", knowledge_graph=False),
+        "agent_b": AgentConfig(display_name="Agent B", memory_backend="file", knowledge_graph=True),
     }
     config = Config(
         agents={name: agents[name] for name in agent_order},
@@ -481,42 +480,83 @@ async def test_progress_keeps_history_markers_when_configured_agent_scopes_colli
         knowledge_graph=KnowledgeGraphConfig(model="test"),
     )
     config.memory.auto_flush.enabled = True
-    assert config.knowledge_graph_agents() == ["off"]
-    active = create_session_storage("off", config, paths, None)
-    inactive = create_session_storage("off_", config, paths, None)
-    assert active.path.parent == inactive.path.parent
-    assert active.path != inactive.path
-    _seed_turns(active, "history", "covered", "later")
-    _seed_turns(inactive, "history", "unrelated", "more-unrelated")
+    workspace = paths.storage_root / "agents" / "agent_a"
+    workspace.mkdir(parents=True)
+    workspace.with_name("agent_b").symlink_to(workspace, target_is_directory=True)
+    owner = create_session_storage("agent_a", config, paths, None)
+    _seed_turns(owner, "history", "covered", "later")
+    peer_db = agent_session_database_path("agent_b", config, paths, None)
+    assert owner.path.parent == peer_db.parent
+    assert not peer_db.exists()
 
-    flush, graph = _legacy_progress_files(paths, config, "off", history="covered")
-    assert graph.stem == graph_scope("off_", config, paths, None).graph_name
+    flush, graph = _legacy_progress_files(paths, config, "agent_a", history="covered", second="older")
+    assert graph.stem == graph_scope("agent_b", config, paths, None).graph_name
     flush_payload = json.loads(flush.read_bytes())
     graph_payload = json.loads(graph.read_bytes())
-    flush_payload["scopes"]["agents/off"]["independent"] = {"marker": [], "recheck_at": 1}
-    graph_payload["sessions"]["history"]["markers"]["tool_results"] = [10, "unrelated", RUN_DONE]
-    graph_payload["sessions"]["independent"] = {"markers": {"conversation": [7, RUN_DONE]}, "recheck_at": 1}
+    flush_payload["scopes"]["agents/agent_a"]["empty"] = {"marker": []}
+    flush_payload["scopes"]["agents/agent_a"]["current"] = {"seq": 7, "recheck_at": 1}
+    graph_payload["sessions"]["empty"] = {"markers": {}, "recheck_at": 1}
+    graph_payload["sessions"]["current"] = {"markers": {"conversation": [7, RUN_DONE]}, "recheck_at": 1}
     _write(flush, flush_payload)
     _write(graph, graph_payload)
 
-    with capture_logs() as logs:
-        assert await migrate_legacy_auto_flush_state(paths, config) == 1
-        assert await migrate_legacy_knowledge_graph_ingestion_state(paths, config) == 1
+    class ReachedRuntimeError(Exception):
+        pass
 
-    warnings = [log for log in logs if log["log_level"] == "warning"]
-    assert [log["scope"] for log in warnings] == ["agents/off", graph.stem]
-    assert all(log["unresolved_count"] == 1 and log["reasons"] == {"multiple session owners": 1} for log in warnings)
-    flush_entries = json.loads(flush.read_bytes())["scopes"]["agents/off"]
+    with (
+        patch("mindroom.orchestrator.setup_logging"),
+        patch("mindroom.orchestrator.load_startup_config", return_value=config),
+        patch("mindroom.orchestrator._MultiAgentOrchestrator", side_effect=ReachedRuntimeError),
+        patch("mindroom.memory.legacy_auto_flush.open_prepared_conversation_store", side_effect=AssertionError),
+        patch("mindroom.knowledge_graph.legacy_ingestion.open_prepared_conversation_store", side_effect=AssertionError),
+        capture_logs() as logs,
+        pytest.raises(ReachedRuntimeError),
+    ):
+        await main(log_level="INFO", runtime_paths=paths, api=False)
+
+    warnings = [log for log in logs if log["log_level"] == "warning" and "unresolved_count" in log]
+    assert warnings == [
+        {
+            "event": "Memory auto-flush legacy cursors unresolved in a shared workspace",
+            "log_level": "warning",
+            "scope": "agents/agent_a",
+            "unresolved_count": 2,
+        },
+        {
+            "event": "Knowledge graph legacy cursors unresolved in a shared workspace",
+            "log_level": "warning",
+            "graph": graph.stem,
+            "unresolved_count": 2,
+        },
+    ]
+    flush_entries = json.loads(flush.read_bytes())["scopes"]["agents/agent_a"]
     graph_entries = json.loads(graph.read_bytes())["sessions"]
-    assert flush_entries["history"] == flush_payload["scopes"]["agents/off"]["history"]
-    assert graph_entries["history"] == graph_payload["sessions"]["history"]
-    assert flush_entries["independent"]["seq"] is None
-    assert graph_entries["independent"]["markers"] == {"conversation": [7, RUN_DONE]}
-    assert "recheck_at" not in flush_entries["independent"]
-    assert "recheck_at" not in graph_entries["independent"]
+    for session in ("history", "second"):
+        assert flush_entries[session] == flush_payload["scopes"]["agents/agent_a"][session]
+        assert graph_entries[session] == graph_payload["sessions"][session]
+    assert flush_entries["empty"]["seq"] is None
+    assert "marker" not in flush_entries["empty"]
+    assert flush_entries["current"]["seq"] == 7
+    assert "recheck_at" not in flush_entries["current"]
+    assert graph_entries["empty"]["markers"] == {}
+    assert "recheck_at" not in graph_entries["empty"]
+    assert graph_entries["current"]["markers"] == {"conversation": [7, RUN_DONE]}
+    assert "recheck_at" not in graph_entries["current"]
+    assert not peer_db.exists()
 
 
-async def test_post_config_sweep_upgrades_a_released_sibling_database(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("fixture_path", "before"),
+    [
+        ("conversation_layout_3/agent_code.sql", 3),
+        ("legacy_agno3/storage/agent_code.sql", None),
+    ],
+)
+async def test_post_config_sweep_upgrades_a_released_sibling_database(
+    tmp_path: Path,
+    fixture_path: str,
+    before: int | None,
+) -> None:
     """Only the config-aware sweep finds a released DB whose name does not match the shared directory."""
     paths = _paths(tmp_path)
     config = Config(agents={name: AgentConfig(display_name=name) for name in ("agent_a", "alias_agent")})
@@ -525,166 +565,16 @@ async def test_post_config_sweep_upgrades_a_released_sibling_database(tmp_path: 
     workspace.with_name("alias_agent").symlink_to(workspace, target_is_directory=True)
     database = agent_session_database_path("alias_agent", config, paths, None)
     database.parent.mkdir()
-    fixture = Path(__file__).parent / "fixtures" / "conversation_layout_3" / "agent_code.sql"
+    fixture = Path(__file__).parent / "fixtures" / fixture_path
     names = TableNames("alias_agent")
     with closing(sqlite3.connect(database)) as db:
         db.executescript(fixture.read_text(encoding="utf-8").replace("code_sessions", names.sessions))
     await prepare_runtime_storage(paths)
     with closing(sqlite3.connect(database)) as db:
-        assert layout_version(db, names) == 3
+        assert layout_version(db, names) == before
     await prepare_configured_conversation_storage(paths, config)
     with closing(sqlite3.connect(database)) as db:
         assert layout_version(db, names) == LOG_VERSION
-
-
-@pytest.mark.parametrize("separate_session_root", [False, True])
-async def test_bridge_boot_resolves_unique_cursors_in_a_symlinked_workspace(
-    tmp_path: Path,
-    separate_session_root: bool,
-) -> None:
-    """After startup, uniquely owned cursors live only in each agent's progress bucket."""
-    session_root = tmp_path / "session-data"
-    paths = resolve_runtime_paths(
-        config_path=tmp_path / "config.yaml",
-        storage_path=tmp_path / "data",
-        process_env={SESSION_STORAGE_PATH_ENV: str(session_root)} if separate_session_root else {},
-    )
-    config = Config(
-        agents={
-            "agent_a": AgentConfig(display_name="Agent A", memory_backend="file", knowledge_graph=True),
-            "alias_agent": AgentConfig(display_name="Alias Agent", memory_backend="none", knowledge_graph=False),
-        },
-        models={"test": ModelConfig(provider="openai", id="test-model")},
-        knowledge_graph=KnowledgeGraphConfig(model="test"),
-    )
-    assert config.knowledge_graph_agents() == ["agent_a"]
-    workspace = paths.storage_root / "agents" / "agent_a"
-    workspace.mkdir(parents=True)
-    workspace.with_name("alias_agent").symlink_to(workspace, target_is_directory=True)
-    active = create_session_storage("agent_a", config, paths, None)
-    alias = create_session_storage("alias_agent", config, paths, None)
-    assert active.path.parent == alias.path.parent
-    assert alias.path.parent.parent == (session_root / "agents" / "agent_a" if separate_session_root else workspace)
-    _seed_turns(active, "session_a", "run_a", "later_a")
-    _seed_turns(alias, "session_b", "run_b", "later_b", "new_b")
-    _seed_turns(alias, "wrong_time", "run_wrong_time")
-    flush, graph = _legacy_progress_files(
-        paths,
-        config,
-        "agent_a",
-        session_a="run_a",
-        session_b="run_b",
-        absent="not-stored",
-    )
-    assert graph.stem == graph_scope("alias_agent", config, paths, None).graph_name
-    flush_entries = json.loads(flush.read_bytes())["scopes"]["agents/agent_a"]
-    graph_entries = json.loads(graph.read_bytes())["sessions"]
-    flush_entries["wrong_time"] = {"marker": [11, "run_wrong_time"]}
-    graph_entries["wrong_time"] = {"markers": {"conversation": [11, "run_wrong_time", RUN_DONE]}}
-    graph_entries["session_b"]["markers"]["tool_results"] = [20, "later_b", RUN_DONE]
-    graph_entries["session_a"]["markers"]["tool_results"] = []
-    _write(flush, {"scopes": {"agents/agent_a": flush_entries}})
-    _write(graph, {"sessions": graph_entries})
-
-    class ReachedRuntimeError(Exception):
-        pass
-
-    def inspect_state(**_kwargs: object) -> None:
-        with alias.transaction(write=False) as db:
-            assert layout_version(db, alias.names) == LOG_VERSION
-        current_flush = json.loads(flush.read_bytes())["scopes"]["agents/agent_a"]
-        current_graph = json.loads(graph.read_bytes())["sessions"]
-        alias_flush = json.loads(flush.read_bytes())["scopes"]["agents/alias_agent"]
-        alias_graph_path = graph.with_name(f"{graph_scope('alias_agent', config, paths, None).progress_key}.json")
-        alias_graph = json.loads(alias_graph_path.read_bytes())["sessions"]
-        assert "session_b" not in current_flush
-        assert "session_b" not in current_graph
-        for session, owner, flush_state, graph_state in (
-            ("session_a", active, current_flush, current_graph),
-            ("session_b", alias, alias_flush, alias_graph),
-        ):
-            turns = matrix_turns(owner, session)
-            assert flush_state[session]["seq"] == turns[0].seq
-            assert graph_state[session]["markers"]["conversation"] == [turns[0].seq, RUN_DONE]
-        assert alias_graph["session_b"]["markers"]["tool_results"] == [
-            matrix_turns(alias, "session_b")[1].seq,
-            RUN_DONE,
-        ]
-        for session in ("absent", "wrong_time"):
-            assert current_flush[session] == flush_entries[session]
-            assert current_graph[session] == graph_entries[session]
-        raise ReachedRuntimeError
-
-    with (
-        patch("mindroom.orchestrator.load_startup_config", return_value=config),
-        patch("mindroom.orchestrator._MultiAgentOrchestrator", side_effect=inspect_state),
-        patch("mindroom.memory.legacy_auto_flush.matrix_turns", wraps=matrix_turns) as flush_turns,
-        patch("mindroom.knowledge_graph.legacy_ingestion.matrix_turns", wraps=matrix_turns) as graph_turns,
-        pytest.raises(ReachedRuntimeError),
-    ):
-        await main(log_level="INFO", runtime_paths=paths, api=False)
-
-    for loaded in (flush_turns, graph_turns):
-        assert [(call.args[0].path, call.args[1]) for call in loaded.call_args_list] == [
-            (active.path, "session_a"),
-            (alias.path, "session_b"),
-        ]
-
-
-@pytest.mark.parametrize("sibling", ["missing", "unprepared", "corrupt", "linked", "nonregular", "unconfigured"])
-async def test_shared_cursor_search_requires_every_candidate_to_open(
-    tmp_path: Path,
-    sibling: str,
-) -> None:
-    """Only a genuinely absent DB counts as a clean candidate; a failed probe never implies unique ownership."""
-    paths = _paths(tmp_path)
-    config = Config(agents={name: AgentConfig(display_name=name) for name in ("agent_a", "agent_a_")})
-    active = create_session_storage("agent_a", config, paths, None)
-    candidate = agent_session_database_path("agent_a_", config, paths, None)
-    assert candidate.parent == active.path.parent
-    _seed_turns(active, "history", "covered")
-    _seed_turns(active, "mixed_logs", "mixed_first")
-    flush, graph = _legacy_progress_files(paths, config, "agent_a", history="covered")
-    flush_legacy = json.loads(flush.read_bytes())["scopes"]["agents/agent_a"]["history"]
-    graph_legacy = json.loads(graph.read_bytes())["sessions"]["history"]
-    graph_entries = {
-        "history": graph_legacy,
-        "mixed_logs": {
-            "markers": {"conversation": [10, "mixed_first", RUN_DONE], "tool_results": [10, "other", RUN_DONE]},
-        },
-        "empty": {"recheck_at": 1},
-    }
-    _write(graph, {"sessions": graph_entries})
-    if sibling == "unprepared":
-        candidate.touch()
-    elif sibling == "corrupt":
-        candidate.write_bytes(b"not SQLite")
-    elif sibling == "linked":
-        candidate.symlink_to(tmp_path / "not-present.db")
-    elif sibling == "nonregular":
-        candidate.mkdir()
-    elif sibling == "unconfigured":
-        candidate.with_name("removed_agent.db").touch()
-
-    with capture_logs() as logs:
-        assert await migrate_legacy_auto_flush_state(paths, config) == int(sibling == "missing")
-        assert await migrate_legacy_knowledge_graph_ingestion_state(paths, config) == 1 + int(sibling == "missing")
-
-    current_graph = json.loads(graph.read_bytes())["sessions"]
-    assert "recheck_at" not in current_graph["empty"]
-    assert current_graph["mixed_logs"] == graph_entries["mixed_logs"]
-    current_flush = json.loads(flush.read_bytes())["scopes"]["agents/agent_a"]
-    if sibling == "missing":
-        assert "marker" not in current_flush["history"]
-        assert not candidate.exists()
-    else:
-        assert current_flush["history"] == flush_legacy
-        assert current_graph["history"] == graph_legacy
-        summaries = [log for log in logs if log["event"] == "Shared legacy cursors left unresolved"]
-        assert [log["reasons"] for log in summaries] == [
-            {"incomplete candidate set": 1},
-            {"incomplete candidate set": 2},
-        ]
 
 
 async def test_progress_does_not_guess_the_owner_when_a_removed_agents_database_remains(tmp_path: Path) -> None:

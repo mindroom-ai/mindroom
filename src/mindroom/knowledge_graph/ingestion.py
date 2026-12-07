@@ -222,10 +222,10 @@ class KnowledgeGraphIngestionWorker:
                         scopes = []
                     fills = {name: fill for name, fill in fills.items() if not fill.done()}
                     for scope in scopes:
-                        if scope.progress_key in fills:
-                            self._looked_again.add(scope.progress_key)
+                        if scope.graph_name in fills:
+                            self._looked_again.add(scope.graph_name)
                         else:
-                            fills[scope.progress_key] = asyncio.create_task(self._fill(scope.progress_key))
+                            fills[scope.graph_name] = asyncio.create_task(self._fill(scope.graph_name))
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(self._wake_event.wait(), timeout=interval)
         finally:
@@ -234,7 +234,7 @@ class KnowledgeGraphIngestionWorker:
                 fill.cancel()
             await asyncio.gather(*fills.values(), return_exceptions=True)
 
-    async def _fill(self, progress_key: str) -> None:
+    async def _fill(self, graph_name: str) -> None:
         """Run one graph's passes back to back, so a long backlog in another graph never holds it up.
 
         Stop after a pass that added nothing, unless a look arrived during it, or once the config changes, leaving the
@@ -243,18 +243,18 @@ class KnowledgeGraphIngestionWorker:
         while True:
             async with self._slots:
                 # Read once a place is free, so a pass that waited for one never runs on settings changed meanwhile.
-                self._looked_again.discard(progress_key)
+                self._looked_again.discard(graph_name)
                 config = self.config_provider()
                 if config is None:
                     return
                 # The latest look's graphs hold only for the config it listed them under.
-                scope = self._listed.get(progress_key) if config is self._listed_config else None
+                scope = self._listed.get(graph_name) if config is self._listed_config else None
                 if scope is None:
                     # The next look starts what the new config maintains, such as this graph's next generation.
                     self._wake_event.set()
                     return
                 progressed = await self._ingest_graph(config, scope, now=time.time())
-            if not progressed and progress_key not in self._looked_again:
+            if not progressed and graph_name not in self._looked_again:
                 return
 
     async def _maintained_graphs(self, config: Config) -> list[GraphScope]:
@@ -266,14 +266,14 @@ class KnowledgeGraphIngestionWorker:
             # Until a listing succeeds, so a clean pass of a graph listed earlier cannot clear the failure.
             self._clean[_LISTING] = False
             raise
-        self._listed = {scope.progress_key: scope for scope in scopes}
+        self._listed = {scope.graph_name: scope for scope in scopes}
         self._listed_config = config
         self._clean = {name: clean for name, clean in self._clean.items() if name in self._listed}
         return scopes
 
     def _hold_failure(self, scope: GraphScope, message: str, exc: Exception) -> None:
         """Report a graph's failure and keep health failing until its next clean pass, however others' passes end."""
-        self._clean[scope.progress_key] = False
+        self._clean[scope.graph_name] = False
         _report_failure(message, exc, agent=scope.agent_name)
 
     async def _ingest_graph(self, config: Config, scope: GraphScope, *, now: float) -> bool:
@@ -290,7 +290,7 @@ class KnowledgeGraphIngestionWorker:
             agent_keys = await asyncio.to_thread(prepared_entity_names_by_user_id, config, self.runtime_paths)
             names = entity_names(config, agent_keys)
             budget = config.knowledge_graph.ingest.max_sessions_per_cycle
-            state = await asyncio.to_thread(self._load_state, scope.progress_key, now)
+            state = await asyncio.to_thread(self._load_state, scope.graph_name, now)
             due, changed, unreadable = await asyncio.to_thread(
                 self._due_sessions,
                 config,
@@ -302,7 +302,7 @@ class KnowledgeGraphIngestionWorker:
             for exc in unreadable:
                 self._hold_failure(scope, "Knowledge graph ingestion could not read a conversation", exc)
             if changed:
-                await self._persist(scope.progress_key, state)
+                await self._persist(scope.graph_name, state)
                 # A conversation finished while listing is a clean outcome; one it could not read saved its failure.
                 outcomes.append(True)
             results = []
@@ -324,9 +324,9 @@ class KnowledgeGraphIngestionWorker:
             progressed = []
         # A pass that tried nothing drops the graph's outcome, so the graph no longer holds health failing.
         if outcomes:
-            self._clean[scope.progress_key] = all(outcomes)
+            self._clean[scope.graph_name] = all(outcomes)
         else:
-            self._clean.pop(scope.progress_key, None)
+            self._clean.pop(scope.graph_name, None)
         # Health clears at the end of any pass once every maintained graph's last pass that tried something was clean;
         # a conversation still waiting for its retry makes each of its graph's passes unclean.
         if self._clean and all(self._clean.values()):
@@ -395,7 +395,7 @@ class KnowledgeGraphIngestionWorker:
             # One conversation whose redactions cannot be checked must not stop the agent's others.
             self._hold_failure(scope, "Knowledge graph ingestion could not check a conversation for redactions", exc)
             _back_off(state["sessions"].setdefault(session.session_id, _new_session_state()), now)
-            await self._persist(scope.progress_key, state)
+            await self._persist(scope.graph_name, state)
             return None
         if kept is None:
             return None
@@ -449,7 +449,7 @@ class KnowledgeGraphIngestionWorker:
             if new_turns:
                 entry["markers"][kind] = [new_turns[-1].seq, RUN_DONE]
         _finish(entry, session.updated_at)
-        await self._persist(scope.progress_key, state)
+        await self._persist(scope.graph_name, state)
         return clean
 
     async def _add(
@@ -477,7 +477,7 @@ class KnowledgeGraphIngestionWorker:
             self._hold_failure(scope, "Knowledge graph ingestion failed", exc)
             if entry["bad_outputs"] < _MAX_BAD_OUTPUTS and now - entry["failing_since"] < _MAX_FAILING_SECONDS:
                 _back_off(entry, now)
-                await self._persist(scope.progress_key, state)
+                await self._persist(scope.graph_name, state)
                 return None
             logger.exception(
                 "Knowledge graph dropped an episode it could not extract",
@@ -489,24 +489,24 @@ class KnowledgeGraphIngestionWorker:
         if entry["failing_piece"] == piece:
             entry.update(failures=0, bad_outputs=0, failing_since=0, failing_piece=[])
         entry["markers"][kind] = list(rendered.progress)
-        await self._persist(scope.progress_key, state)
+        await self._persist(scope.graph_name, state)
         return not dropped
 
-    async def _persist(self, progress_key: str, state: _GraphState) -> None:
-        await asyncio.to_thread(write_json_file_durable, self._state_path(progress_key), state)
+    async def _persist(self, graph_name: str, state: _GraphState) -> None:
+        await asyncio.to_thread(write_json_file_durable, self._state_path(graph_name), state)
 
-    def _state_path(self, progress_key: str) -> Path:
-        return self.runtime_paths.storage_root / "knowledge_graph" / "ingestion" / f"{progress_key}.json"
+    def _state_path(self, graph_name: str) -> Path:
+        return self.runtime_paths.storage_root / "knowledge_graph" / "ingestion" / f"{graph_name}.json"
 
-    def _load_state(self, progress_key: str, now: float) -> _GraphState:
+    def _load_state(self, graph_name: str, now: float) -> _GraphState:
         try:
-            return json.loads(self._state_path(progress_key).read_text(encoding="utf-8"))
+            return json.loads(self._state_path(graph_name).read_text(encoding="utf-8"))
         except FileNotFoundError:
             pass
         except ValueError:
             # Starting over re-extracts recent conversations, which Graphiti merges with what it already holds.
-            logger.warning("Knowledge graph ingestion state was unreadable; starting over", graph=progress_key)
+            logger.warning("Knowledge graph ingestion state was unreadable; starting over", graph=graph_name)
         # Saved at once, so the backfill window stays anchored to when the graph started.
         state: _GraphState = {"started_at": now, "sessions": {}}
-        write_json_file_durable(self._state_path(progress_key), state)
+        write_json_file_durable(self._state_path(graph_name), state)
         return state

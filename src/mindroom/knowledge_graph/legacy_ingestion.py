@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections import defaultdict
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from mindroom.durable_write import write_json_file_durable
@@ -13,7 +12,6 @@ from mindroom.knowledge_graph.scope import graph_scope_for_instance
 from mindroom.logging_config import get_logger
 from mindroom.requester_identity import agent_instances
 from mindroom.session_storage.agent_storage import agent_session_database_path
-from mindroom.session_storage.legacy_cursor_ownership import LegacyCursorOwnership
 from mindroom.session_storage.store import open_prepared_conversation_store
 
 if TYPE_CHECKING:
@@ -43,7 +41,7 @@ def migrate_ingestion_progress(
 ) -> int:
     """Convert the legacy progress files, resolving graphs only once a file needs migration."""
     directory = runtime_paths.storage_root / "knowledge_graph" / "ingestion"
-    scopes: dict[str, set[GraphScope]] | None = None
+    scopes: dict[str, GraphScope | None] | None = None
     migrated = 0
     for path, state, legacy in _legacy_graphs(directory):
         if scopes is None:
@@ -51,72 +49,28 @@ def migrate_ingestion_progress(
         if path.stem not in scopes:
             logger.debug("Knowledge graph migration skipped an orphaned graph", graph=path.stem)
             continue
-        candidates = scopes[path.stem]
-        scope = next(iter(candidates)) if len(candidates) == 1 else None
-        ownership = None
+        scope = scopes[path.stem]
         storage = None
-        if any(entry.old_marker for entry in legacy.values()):
+        if history_count := sum(entry.old_marker for entry in legacy.values()):
             if scope is None:
-                ownership = LegacyCursorOwnership.open(candidates, config, runtime_paths)
+                logger.warning(
+                    "Knowledge graph legacy cursors unresolved in a shared workspace",
+                    graph=path.stem,
+                    unresolved_count=history_count,
+                )
             else:
                 storage = _migration_storage(scope, config, runtime_paths)
-        changed = _convert_graph_progress(
-            path,
-            legacy,
-            storage,
-            new_session_state,
-            translate_markers,
-            scope=scope,
-            ownership=ownership,
-        )
-        if ownership is not None:
-            ownership.warn_unresolved(
-                progress="knowledge graph",
-                scope=path.stem,
-                count=sum(entry.old_marker and session_id not in changed for session_id, entry in legacy.items()),
-            )
+        changed = _convert_graph_progress(path, legacy, storage, new_session_state, translate_markers)
         if changed:
+            state["sessions"].update(changed)
             try:
-                _save_graph_migration(path, state, changed)
+                write_json_file_durable(path, state, strict_atomic_replace=True)
             except (OSError, ValueError, RuntimeError) as exc:
                 logger.warning("Could not save migrated graph ingestion progress", path=str(path), error=str(exc))
                 continue
             migrated += len(changed)
             logger.info("Migrated knowledge graph ingestion progress", graph=path.stem, migrated_count=len(changed))
     return migrated
-
-
-def _save_graph_migration(
-    path: Path,
-    state: dict[str, Any],
-    changed: dict[str, tuple[str, dict[str, Any]]],
-) -> None:
-    moved: dict[str, dict[str, Any]] = defaultdict(dict)
-    for session_id, (target, entry) in changed.items():
-        if target == path.stem:
-            state["sessions"][session_id] = entry
-        else:
-            moved[target][session_id] = entry
-    # A crash can leave a duplicate, never a lost cursor. Existing destinations always win on retry.
-    for target, entries in moved.items():
-        destination = path.with_name(f"{target}.json")
-        if destination.exists(follow_symlinks=False):
-            if not destination.is_file(follow_symlinks=False):
-                msg = f"Cannot merge into a non-regular progress file: {destination}"
-                raise ValueError(msg)
-            updated = json.loads(destination.read_bytes())
-            if not isinstance(updated, dict) or not isinstance(updated.get("sessions"), dict):
-                msg = f"Cannot merge into invalid ingestion progress: {destination}"
-                raise ValueError(msg)
-        else:
-            updated = {"started_at": state.get("started_at", 0), "sessions": {}}
-        sessions = updated["sessions"]
-        if missing := {session_id: entry for session_id, entry in entries.items() if session_id not in sessions}:
-            sessions.update(missing)
-            write_json_file_durable(destination, updated, strict_atomic_replace=True)
-        for session_id in entries:
-            del state["sessions"][session_id]
-    write_json_file_durable(path, state, strict_atomic_replace=True)
 
 
 class _LegacySession(NamedTuple):
@@ -157,8 +111,8 @@ def _legacy_graphs(directory: Path) -> Iterator[tuple[Path, dict[str, Any], dict
             logger.warning("Knowledge graph migration skipped a file", path=str(path), error_type=type(exc).__name__)
 
 
-def _migration_scopes(config: Config, runtime_paths: RuntimePaths) -> dict[str, set[GraphScope]]:
-    scopes: dict[str, set[GraphScope]] = {}
+def _migration_scopes(config: Config, runtime_paths: RuntimePaths) -> dict[str, GraphScope | None]:
+    scopes: dict[str, GraphScope | None] = {}
     for agent in config.agents:
         try:
             instances = agent_instances(config, runtime_paths, [agent])
@@ -171,8 +125,11 @@ def _migration_scopes(config: Config, runtime_paths: RuntimePaths) -> dict[str, 
             except (OSError, ValueError, RuntimeError) as exc:
                 logger.warning("Knowledge graph migration skipped an agent scope", agent=name, error=str(exc))
                 continue
-            scopes.setdefault(scope.graph_name, set()).add(scope)
-            scopes.setdefault(scope.progress_key, set()).add(scope)
+            graph = scope.graph_name
+            if graph not in scopes:
+                scopes[graph] = scope
+            elif (previous := scopes[graph]) is not None and previous != scope:
+                scopes[graph] = None
     return scopes
 
 
@@ -197,27 +154,15 @@ def _convert_graph_progress(
     storage: ConversationStore | None,
     new_session_state: Callable[[], IngestionSessionState],
     translate_markers: _MarkerTranslator,
-    *,
-    scope: GraphScope | None,
-    ownership: LegacyCursorOwnership[GraphScope] | None,
-) -> dict[str, tuple[str, dict[str, Any]]]:
+) -> dict[str, dict[str, Any]]:
     changed = {}
     for session_id, candidate in legacy.items():
         entry, markers, old_marker = candidate
-        target = path.stem
         if old_marker:
-            owner, store = scope, storage
-            if ownership is not None:
-                match = ownership.resolve(session_id, _released_ingestion_run_keys(markers))
-                if match is None:
-                    continue
-                owner, store = match
-                # A released kind with no cursor does not need to prove ownership.
-                markers = {kind: marker for kind, marker in markers.items() if marker != []}
-            if store is None:
+            if storage is None:
                 continue
             try:
-                current = translate_markers(markers, matrix_turns(store, session_id))
+                current = translate_markers(markers, matrix_turns(storage, session_id))
             except Exception as exc:
                 # Like the runtime reader, isolate any decode failure to the session whose rows we read.
                 logger.warning(
@@ -231,12 +176,7 @@ def _convert_graph_progress(
                 logger.warning("Knowledge graph migration skipped a session with mixed marker formats", path=str(path))
                 continue
             markers = current
-            if owner is not None:
-                target = owner.progress_key
-        changed[session_id] = (
-            target,
-            {**{k: entry.get(k, v) for k, v in new_session_state().items()}, "markers": markers},
-        )
+        changed[session_id] = {**{k: entry.get(k, v) for k, v in new_session_state().items()}, "markers": markers}
     return changed
 
 
@@ -250,27 +190,12 @@ def _convert_graph_progress(
 # before the first completed turn whose `(created_at, run_id)` is after M, or not before it when M stopped part-way
 # through a split run, so that run is rendered again from its start and its done pieces repeat once, repeating their
 # extraction; a kind without a marker starts at the log's beginning, and an entry with no marker at all starts as a
-# conversation first seen does. In a shared graph, all run keys must prove the same unique owner.
-# Converted entries are saved in one progress write. No turn the released code had not ingested is lost.
-# A turn it skipped, one that sorted before an ingested turn created in the same second, is
+# conversation first seen does. The converted entries are saved in one progress write. No turn the released code
+# had not ingested is lost. A turn it skipped, one that sorted before an ingested turn created in the same second, is
 # not guaranteed to be recovered. An ingested turn is rendered again when an uningested one precedes it in the log,
 # which repeats its extraction cost and can add provenance, since episodes carry no stable id.
 # Coverage: tests/test_knowledge_graph_ingestion.py::test_released_progress_ingests_only_the_turns_after_its_markers
 # and tests/test_knowledge_graph_ingestion.py::test_released_progress_part_way_through_a_run_renders_it_again.
-def _released_ingestion_run_keys(markers: Mapping[str, object]) -> list[tuple[int, str]]:
-    keys: list[tuple[int, str]] = []
-    for marker in markers.values():
-        if marker == []:
-            continue
-        if not isinstance(marker, list) or len(marker) != _RELEASED_MARKER_LENGTH:
-            return []
-        created_at, run_id, _ = marker
-        if type(created_at) is not int or not isinstance(run_id, str) or not run_id:
-            return []
-        keys.append((created_at, run_id))
-    return keys
-
-
 def released_ingestion_markers(
     markers: Mapping[str, Sequence[int | str]],
     turns: Sequence[LoggedRun],

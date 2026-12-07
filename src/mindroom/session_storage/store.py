@@ -154,16 +154,11 @@ def _verify_database_path(connection: sqlite3.Connection, path: Path, expected: 
     return connection
 
 
-def open_prepared_conversation_store(
-    path: Path,
-    *,
-    allowed_sibling_names: Collection[str] = (),
-) -> ConversationStore | None:
+def open_prepared_conversation_store(path: Path) -> ConversationStore | None:
     """Read a current, unambiguous progress scope without creating, archiving or upgrading files."""
     # Legacy progress identifies the scope directory, not the DB name. Another agent's DB can remain after removal.
     if path.parent.is_dir(follow_symlinks=False) and any(
-        sibling.suffix == ".db" and sibling.name != path.name and sibling.name not in allowed_sibling_names
-        for sibling in path.parent.iterdir()
+        sibling.suffix == ".db" and sibling.name != path.name for sibling in path.parent.iterdir()
     ):
         msg = f"Ambiguous conversation database: {path.parent} contains a sibling .db entry"
         raise ValueError(msg)
@@ -284,16 +279,6 @@ class ConversationStore:
             row = connection.execute(
                 f"SELECT 1 FROM {quote_identifier(self.names.sessions)} WHERE session_id = ?",  # noqa: S608
                 (session_id,),
-            ).fetchone()
-        return row is not None
-
-    def has_run(self, session_id: str, run_id: str, *, created_at: int | None = None) -> bool:
-        """Probe the run ID index without decoding any run or message payloads."""
-        with self.transaction(write=False) as connection:
-            row = connection.execute(
-                f"SELECT 1 FROM {quote_identifier(self.names.log_runs)} "  # noqa: S608
-                "WHERE run_id = ? AND session_id = ? AND (? IS NULL OR created_at = ?)",
-                (run_id, session_id, created_at, created_at),
             ).fetchone()
         return row is not None
 

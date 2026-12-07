@@ -1243,7 +1243,6 @@ visibility = [
     "mindroom.automations.exploration",
     "mindroom.memory._mem0_backend",
     "mindroom.orchestrator",
-    "mindroom.session_storage.legacy_cursor_ownership",
 ]
 
 [[modules]]
@@ -1368,11 +1367,6 @@ visibility = ["mindroom.session_storage.legacy_session_columns"]
 path = "mindroom.session_storage.legacy_conversion_backup"
 depends_on = ["mindroom.path_confinement"]
 visibility = ["mindroom.session_storage.legacy_agno3_conversion", "mindroom.session_storage.legacy_session_columns"]
-
-[[modules]]
-path = "mindroom.session_storage.legacy_cursor_ownership"
-depends_on = ["mindroom.logging_config", "mindroom.session_storage.agent_storage", "mindroom.session_storage.store"]
-visibility = ["mindroom.knowledge_graph.legacy_ingestion", "mindroom.memory.legacy_auto_flush"]
 
 [[modules]]
 path = "mindroom.session_storage.legacy_agno3_conversion"
@@ -5349,7 +5343,6 @@ expose = ["open_prepared_conversation_store"]
 visibility = [
     "mindroom.knowledge_graph.legacy_ingestion",
     "mindroom.memory.legacy_auto_flush",
-    "mindroom.session_storage.legacy_cursor_ownership",
 ]
 
 [[modules]]
@@ -6713,7 +6706,6 @@ depends_on = [
     "mindroom.logging_config",
     "mindroom.runtime_env_policy",
     "mindroom.session_storage.agent_storage",
-    "mindroom.session_storage.legacy_cursor_ownership",
     "mindroom.session_storage.schema",
     "mindroom.session_storage.store",
 ]
@@ -11486,7 +11478,6 @@ expose = [
     "resolve_agent_runtime",
     "resolve_agent_storage",
     "resolve_knowledge_binding",
-    "shared_agent_progress_root",
     "shared_knowledge_path",
 ]
 from = ["mindroom.runtime_resolution"]
@@ -16262,7 +16253,6 @@ depends_on = [
     "mindroom.logging_config",
     "mindroom.requester_identity",
     "mindroom.session_storage.agent_storage",
-    "mindroom.session_storage.legacy_cursor_ownership",
     "mindroom.session_storage.store",
 ]
 visibility = ["mindroom.knowledge_graph.ingestion"]

@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 
 from mindroom.embeddings.signatures import effective_knowledge_embedder_signature
 from mindroom.requester_identity import agent_instances
-from mindroom.runtime_resolution import resolve_agent_storage, shared_agent_progress_root
+from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
 
 if TYPE_CHECKING:
@@ -32,7 +32,6 @@ class GraphScope:
     agent_name: str
     execution_identity: ToolExecutionIdentity | None
     graph_name: str
-    progress_key: str
 
 
 def _graph_name(scope_key: str, signature: Sequence[str]) -> str:
@@ -70,16 +69,13 @@ def graph_scope(
 ) -> GraphScope:
     """Return the graph of one agent, or of the private instance the identity resolves to."""
     state_root = resolve_agent_storage(agent_name, config, runtime_paths, execution_identity).state_root
-    storage_root = runtime_paths.storage_root.expanduser().resolve()
-    graph_name = _graph_name(state_root.relative_to(storage_root).as_posix(), _graph_signature(config))
+    # The state root is unique per agent and per private instance, and stable across restarts.
+    scope_key = state_root.relative_to(runtime_paths.storage_root).as_posix()
     is_private = config.get_agent(agent_name).private is not None
-    # Config validates names against AGENT_NAME_PATTERN, so the suffix is one filename component.
-    separate_progress = not is_private and state_root != shared_agent_progress_root(agent_name, config, storage_root)
     return GraphScope(
         agent_name=agent_name,
         execution_identity=execution_identity if is_private else None,
-        graph_name=graph_name,
-        progress_key=f"{graph_name}__{agent_name}" if separate_progress else graph_name,
+        graph_name=_graph_name(scope_key, _graph_signature(config)),
     )
 
 

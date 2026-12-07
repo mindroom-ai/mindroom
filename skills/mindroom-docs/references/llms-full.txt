@@ -29420,7 +29420,8 @@ When a future release declares a higher supported upgrade floor, it will direct 
 Startup adopts eligible local attachments, Slack watches, Git checkouts, and Docker worker records without requiring those features to run.
 Legacy knowledge indexes, including private knowledge and file-memory indexes, are queued for conversion at startup and can finish in the background.
 Let these conversions finish before upgrading beyond the bridge.
-If agents share a workspace and startup reports unresolved legacy cursors, keep the pre-upgrade backup and investigate before advancing past the bridge; startup leaves those cursors unchanged rather than guessing which agent's history they track.
+If multiple configured agents share a workspace, startup logs unresolved legacy cursors that depend on conversation history and leaves them unchanged rather than guessing which agent's history they track.
+Keep the pre-upgrade backup and investigate these warnings before advancing past the bridge.
 
 The bridge moves legacy Spotify tokens out of the `spotify` credential document and into the OAuth database, leaving tool settings in place. If you roll back to a release that reads tokens from that document, the Spotify connection will need to be re-established there unless you restore its pre-bridge credentials backup.
 
@@ -29490,7 +29491,7 @@ That start also checks again every copy a `Left` warning named, so first remove 
 
 ## Upgrading to progress kept in conversation order
 
-This upgrade needs no action: conversation databases convert at the first start without a backup. Memory auto-flush and knowledge-graph ingestion then convert progress at startup, leaving history-dependent cursors untouched if their conversation database is missing or not ready. The `exploration` automation still converts its progress on its next check.
+This upgrade needs no action: conversation databases convert at the first start without a backup. Memory auto-flush and knowledge-graph ingestion then convert progress at startup, leaving history-dependent cursors untouched if their conversation database is missing, not ready, or ambiguous because multiple agents share a workspace. The `exploration` automation still converts its progress on its next check.
 
 ### Going back from progress kept in conversation order
 
