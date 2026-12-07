@@ -262,14 +262,12 @@ class MatrixHttpReceiver:
         self._check_sender(event, pin)
         if room is None or not {pin.user_id, self.client.user_id}.issubset(room.users):
             return
-        limit = cached_homeserver_max_upload_size(self.client)
-        if limit is None:
-            # Discover an advertised cap on first contact without making hello depend on the media endpoint.
-            try:
-                async with asyncio.timeout(1):
-                    limit = await homeserver_max_upload_size(self.client)
-            except TimeoutError:
-                pass
+        # Discover an advertised cap on first contact without making hello depend on the media endpoint.
+        try:
+            async with asyncio.timeout(1):
+                limit = await homeserver_max_upload_size(self.client)
+        except TimeoutError:
+            limit = None
         if target.closing or not self._answers_hello(request):
             return
         cap = _media_limit(limit)

@@ -13,8 +13,8 @@ from unittest.mock import AsyncMock, Mock
 import nio
 import pytest
 
-from mindroom.matrix.http_media import HttpMediaError, download_encrypted_http_body, upload_encrypted_http_body
-from mindroom.matrix.http_protocol import EncryptedHttpBody
+from mindroom.matrix.http_media import download_encrypted_http_body, upload_encrypted_http_body
+from mindroom.matrix.http_protocol import EncryptedHttpBody, HttpProtocolError
 from tests.matrix.http_wire_fixtures import MXC_BODY, MXC_CIPHERTEXT, MXC_PLAINTEXT
 
 if TYPE_CHECKING:
@@ -80,10 +80,24 @@ async def test_roundtrip_encrypts_before_uploading_and_downloads_ciphertext() ->
     )
 
 
+@pytest.mark.parametrize("uri", ["", "not-an-mxc-uri"])
+async def test_missing_or_invalid_upload_uri_uses_upload_error(uri: str) -> None:
+    client, _ = _stream()
+    client.upload.return_value = nio.UploadResponse(uri), None
+    with pytest.raises(HttpProtocolError) as failed:
+        await upload_encrypted_http_body(client, b"a", max_bytes=48, timeout_seconds=1)
+    assert failed.value.code == "mxc_upload_failed"
+    if uri:
+        assert isinstance(failed.value.__cause__, HttpProtocolError)
+        assert failed.value.__cause__.code == "invalid_request"
+    else:
+        assert failed.value.__cause__ is None
+
+
 async def test_n9_tamper_and_wrong_plaintext_length() -> None:
     ciphertext = base64.b64decode(MXC_CIPHERTEXT)
     client, _ = _stream(bytes([ciphertext[0] ^ 1]) + ciphertext[1:])
-    with pytest.raises(HttpMediaError) as flipped:
+    with pytest.raises(HttpProtocolError) as flipped:
         await download_encrypted_http_body(
             client,
             EncryptedHttpBody.from_content(MXC_BODY),
@@ -97,7 +111,7 @@ async def test_n9_tamper_and_wrong_plaintext_length() -> None:
     digest = base64.b64encode(sha256(short).digest()).decode().rstrip("=")
     client, _ = _stream(short)
     body = EncryptedHttpBody.from_content({**MXC_BODY, "hashes": {"sha256": digest}})
-    with pytest.raises(HttpMediaError) as mismatch:
+    with pytest.raises(HttpProtocolError) as mismatch:
         await download_encrypted_http_body(client, body, max_bytes=48, timeout_seconds=1)
     assert mismatch.value.code == "mxc_decrypt_failed"
 
@@ -112,7 +126,7 @@ async def test_n9_declared_size_overrun_hits_streaming_limit_before_decryption()
         pytest.fail("An over-limit stream must not be read further")
 
     client.send.return_value.content.iter_chunked = overrun
-    with pytest.raises(HttpMediaError) as exceeded:
+    with pytest.raises(HttpProtocolError) as exceeded:
         await download_encrypted_http_body(client, body, max_bytes=48, timeout_seconds=1)
     assert exceeded.value.code == "body_too_large"
     release.assert_called_once()
@@ -120,7 +134,7 @@ async def test_n9_declared_size_overrun_hits_streaming_limit_before_decryption()
 
 async def test_entire_download_and_upload_have_one_deadline_each() -> None:
     client, release = _stream(*([b"a"] * 48), pause=0.005)
-    with pytest.raises(HttpMediaError) as timed_out:
+    with pytest.raises(HttpProtocolError) as timed_out:
         await download_encrypted_http_body(
             client,
             EncryptedHttpBody.from_content(MXC_BODY),
@@ -134,6 +148,6 @@ async def test_entire_download_and_upload_have_one_deadline_each() -> None:
         await asyncio.sleep(1)
 
     client.upload.side_effect = stall
-    with pytest.raises(HttpMediaError) as upload_timeout:
+    with pytest.raises(HttpProtocolError) as upload_timeout:
         await upload_encrypted_http_body(client, b"a", max_bytes=48, timeout_seconds=0.01)
     assert upload_timeout.value.code == "mxc_upload_failed"

@@ -1444,7 +1444,7 @@ class AgentBot:
 
     @property
     def can_receive_matrix_http(self) -> bool:
-        """Accept HTTP RPCs only while the receive loop is live and this bot is taking new work."""
+        """Return whether this bot is eligible for room-scoped Matrix HTTP discovery."""
         return self.running and self.accepting_work and self.observes_room_members
 
     @property
@@ -2026,7 +2026,10 @@ class AgentBot:
             client=client,
             runtime_paths=self.runtime_paths,
             answers_in_room=lambda room_id: self.orchestrator.http_room_steward(room_id) is self,
-            target_getter=lambda: self.orchestrator.matrix_http_target if self.can_receive_matrix_http else None,
+            # Addressed RPCs can arrive before the first sync frame settles.
+            target_getter=lambda: (
+                self.orchestrator.matrix_http_target if self.running and self.accepting_work else None
+            ),
             start_task=partial(self.create_owned_task, name="matrix_http"),
         ).receive
 

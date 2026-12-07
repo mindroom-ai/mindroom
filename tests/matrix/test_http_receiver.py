@@ -29,10 +29,20 @@ from tests.matrix.http_receiver_support import (
     mxc_request,
     unexpected_asgi,
 )
-from tests.matrix.http_wire_fixtures import GET_REQUEST, HELLO_AGENT, HELLO_RESPONSE, HELLO_ROOM, POST_REQUEST
+from tests.matrix.http_wire_fixtures import (
+    GET_REQUEST,
+    HELLO_AGENT,
+    HELLO_RESPONSE,
+    HELLO_ROOM,
+    NO_CONTENT,
+    POST_REQUEST,
+)
 
 if TYPE_CHECKING:
+    from starlette.types import Receive, Scope, Send
+
     from mindroom.constants import RuntimePaths
+    from tests.matrix.http_receiver_support import ReceiverBot
 
 pytestmark = pytest.mark.asyncio
 
@@ -72,9 +82,10 @@ async def test_room_hello_fanout_does_not_let_non_steward_reserve_the_shared_id(
     assert steward.reply(HTTP_HELLO_RESPONSE_TYPE) == HELLO_RESPONSE
 
 
-@pytest.mark.parametrize("transition", ["quiesce", "restart_backoff", "retire"])
-async def test_room_hello_fails_over_to_the_live_peer(paths: RuntimePaths, transition: str) -> None:
-    target = MatrixHttpTarget(unexpected_asgi, EPOCH)
+def _room_http_peers(
+    target: MatrixHttpTarget,
+    paths: RuntimePaths,
+) -> tuple[_MultiAgentOrchestrator, tuple[AgentBot, ReceiverBot], tuple[AgentBot, ReceiverBot]]:
     config = validate_config_with_runtime(
         {
             "agents": {name: {"display_name": name} for name in ("high", "low")},
@@ -84,9 +95,8 @@ async def test_room_hello_fails_over_to_the_live_peer(paths: RuntimePaths, trans
     )
     runtime = _MultiAgentOrchestrator(runtime_paths=paths, config=config)
     runtime.matrix_http_target = target
-    bots = []
-    wire = []
-    for name, power in [("high", 100), ("low", 0)]:
+
+    def add_peer(name: str, power: int) -> tuple[AgentBot, ReceiverBot]:
         user_id = f"@mindroom_{name}:example.org"
         peer = make_bot(target, paths, bot_id=user_id)
         peer.client.rooms[ROOM_ID].power_levels.users[user_id] = power
@@ -98,10 +108,15 @@ async def test_room_hello_fails_over_to_the_live_peer(paths: RuntimePaths, trans
         assert runtime.agent_reply_membership_sync.observer_frame_settled(user_id)
         bot._register_matrix_http_receiver(peer.client)
         peer.callback = peer.client.on_matrix_http_event
-        bots.append(bot)
-        wire.append(peer)
+        return bot, peer
 
-    high, low = bots
+    return runtime, add_peer("high", 100), add_peer("low", 0)
+
+
+@pytest.mark.parametrize("transition", ["quiesce", "restart_backoff", "retire"])
+async def test_room_hello_fails_over_to_the_live_peer(paths: RuntimePaths, transition: str) -> None:
+    target = MatrixHttpTarget(unexpected_asgi, EPOCH)
+    runtime, (high, high_wire), (low, low_wire) = _room_http_peers(target, paths)
     assert runtime.http_room_steward(ROOM_ID) is high
     if transition == "quiesce":
         await high.quiesce_matrix_ingestion()
@@ -112,16 +127,46 @@ async def test_room_hello_fails_over_to_the_live_peer(paths: RuntimePaths, trans
 
     assert high.running  # Still registered, with the same cached power and device.
     assert runtime.http_room_steward(ROOM_ID) is low
-    assert wire[0].schedule(HELLO_ROOM, HTTP_HELLO_REQUEST_TYPE) is None
-    assert wire[0].schedule(HELLO_AGENT, HTTP_HELLO_REQUEST_TYPE) is None
-    assert wire[0].schedule(GET_REQUEST) is None
-    await wire[1].receive(HELLO_ROOM, HTTP_HELLO_REQUEST_TYPE)
-    assert wire[1].reply(HTTP_HELLO_RESPONSE_TYPE) == HELLO_RESPONSE
-    if transition == "restart_backoff":
-        high.mark_sync_loop_started()
-        assert runtime.http_room_steward(ROOM_ID) is low
-        assert runtime.agent_reply_membership_sync.observer_frame_settled(high.matrix_id.full_id)
-        assert runtime.http_room_steward(ROOM_ID) is high
+    assert high_wire.schedule(HELLO_ROOM, HTTP_HELLO_REQUEST_TYPE) is None
+    if transition != "restart_backoff":
+        assert high_wire.schedule(HELLO_AGENT, HTTP_HELLO_REQUEST_TYPE) is None
+        assert high_wire.schedule(GET_REQUEST) is None
+    await low_wire.receive(HELLO_ROOM, HTTP_HELLO_REQUEST_TYPE)
+    assert low_wire.reply(HTTP_HELLO_RESPONSE_TYPE) == HELLO_RESPONSE
+
+
+async def test_first_frame_after_receive_loop_restart_answers_addressed_http(paths: RuntimePaths) -> None:
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
+        assert scope["method"] == "POST"
+        assert scope["path"] == POST_REQUEST["path"]
+        assert (await receive())["body"] == b'{"mode":"fix","target_text":"hello"}'
+        await send({"type": "http.response.start", "status": 204, "headers": []})
+        await send({"type": "http.response.body", "body": b""})
+
+    runtime, (high, high_wire), (low, low_wire) = _room_http_peers(MatrixHttpTarget(app, EPOCH), paths)
+    assert runtime.http_room_steward(ROOM_ID) is high
+    high.invalidate_agent_reply_memberships(reason="receive_loop_ended")
+    high.mark_sync_loop_started()
+    assert high.running
+    assert high.accepting_work
+    assert not high.observes_room_members
+
+    # Decrypted to-device events can reach the receiver before the first frame settles.
+    mutation = high_wire.schedule(POST_REQUEST)
+    assert mutation is not None
+    await mutation
+    assert high_wire.reply() == {**NO_CONTENT, "request_id": POST_REQUEST["request_id"]}
+    hello = high_wire.schedule(HELLO_AGENT, HTTP_HELLO_REQUEST_TYPE)
+    assert hello is not None
+    await hello
+    assert high_wire.reply(HTTP_HELLO_RESPONSE_TYPE) == {**HELLO_RESPONSE, "request_id": HELLO_AGENT["request_id"]}
+
+    assert runtime.http_room_steward(ROOM_ID) is low
+    assert high_wire.schedule(HELLO_ROOM, HTTP_HELLO_REQUEST_TYPE) is None
+    await low_wire.receive(HELLO_ROOM, HTTP_HELLO_REQUEST_TYPE)
+    assert low_wire.reply(HTTP_HELLO_RESPONSE_TYPE) == HELLO_RESPONSE
+    assert runtime.agent_reply_membership_sync.observer_frame_settled(high.matrix_id.full_id)
+    assert runtime.http_room_steward(ROOM_ID) is high
 
 
 async def test_room_hello_rechecks_steward_after_joined_members_lookup(paths: RuntimePaths) -> None:

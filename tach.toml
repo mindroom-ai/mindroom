@@ -7827,7 +7827,7 @@ depends_on = [
 
 [[interfaces]]
 from = ["mindroom.matrix.http_media"]
-expose = ["HttpMediaError", "download_encrypted_http_body", "upload_encrypted_http_body"]
+expose = ["download_encrypted_http_body", "upload_encrypted_http_body"]
 
 [[modules]]
 path = "mindroom.matrix.http_media"

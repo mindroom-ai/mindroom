@@ -1218,8 +1218,9 @@ class TestAgentBot(AgentBotTestBase):
                 _shutdown_requested: asyncio.Event | None,
                 *,
                 on_started: Callable[[str, int], Awaitable[None]] | None = None,
+                on_stopping: object | None = None,
             ) -> None:
-                del on_started
+                del on_started, on_stopping
 
             async def serve(self) -> None:
                 set_api_server_address("127.0.0.1", 8765)
@@ -1272,7 +1273,9 @@ class TestAgentBot(AgentBotTestBase):
                 _shutdown_requested: asyncio.Event | None,
                 *,
                 on_started: Callable[[str, int], Awaitable[None]] | None = None,
+                on_stopping: object | None = None,
             ) -> None:
+                del on_stopping
                 self.on_started = on_started
 
             async def serve(self) -> None:
@@ -1345,8 +1348,9 @@ class TestAgentBot(AgentBotTestBase):
                 _shutdown_requested: asyncio.Event | None,
                 *,
                 on_started: Callable[[str, int], Awaitable[None]] | None = None,
+                on_stopping: object | None = None,
             ) -> None:
-                del on_started
+                del on_started, on_stopping
 
             async def serve(self) -> None:
                 [provider] = providers
@@ -1397,8 +1401,9 @@ class TestAgentBot(AgentBotTestBase):
                 _shutdown_requested: asyncio.Event | None,
                 *,
                 on_started: Callable[[str, int], Awaitable[None]] | None = None,
+                on_stopping: object | None = None,
             ) -> None:
-                del on_started
+                del on_started, on_stopping
 
             async def serve(self) -> None:
                 # The listener's socket listens before the API serves, so the request waits for it rather than fail.
@@ -1467,8 +1472,9 @@ class TestAgentBot(AgentBotTestBase):
                 _shutdown_requested: asyncio.Event | None,
                 *,
                 on_started: Callable[[str, int], Awaitable[None]] | None = None,
+                on_stopping: object | None = None,
             ) -> None:
-                del on_started
+                del on_started, on_stopping
 
             async def serve(self) -> None:
                 assert get_app_state(api_main.app).tailnet_ssh_status == GatewayStatus()
@@ -1505,7 +1511,9 @@ class TestAgentBot(AgentBotTestBase):
                 _shutdown_requested: asyncio.Event | None,
                 *,
                 on_started: Callable[[str, int], Awaitable[None]] | None = None,
+                on_stopping: object | None = None,
             ) -> None:
+                del on_stopping
                 self.on_started = on_started
 
             async def serve(self) -> None:
@@ -1566,7 +1574,9 @@ class TestAgentBot(AgentBotTestBase):
                 _shutdown_requested: asyncio.Event | None,
                 *,
                 on_started: Callable[[str, int], Awaitable[None]] | None = None,
+                on_stopping: object | None = None,
             ) -> None:
+                del on_stopping
                 self.on_started = on_started
 
             async def serve(self) -> None:
@@ -1626,7 +1636,9 @@ class TestAgentBot(AgentBotTestBase):
                 _shutdown_requested: asyncio.Event | None,
                 *,
                 on_started: Callable[[str, int], Awaitable[None]] | None = None,
+                on_stopping: object | None = None,
             ) -> None:
+                del on_stopping
                 self.on_started = on_started
 
             async def serve(self) -> None:
@@ -1687,7 +1699,9 @@ class TestAgentBot(AgentBotTestBase):
                 _shutdown_requested: asyncio.Event | None,
                 *,
                 on_started: Callable[[str, int], Awaitable[None]] | None = None,
+                on_stopping: object | None = None,
             ) -> None:
+                del on_stopping
                 self.on_started = on_started
 
             async def serve(self) -> None:
@@ -1746,8 +1760,9 @@ class TestAgentBot(AgentBotTestBase):
                 _shutdown_requested: asyncio.Event | None,
                 *,
                 on_started: object | None = None,
+                on_stopping: object | None = None,
             ) -> None:
-                del on_started
+                del on_started, on_stopping
 
             async def serve(self) -> None:
                 set_api_server_address("127.0.0.1", 8765)
@@ -1785,8 +1800,9 @@ class TestAgentBot(AgentBotTestBase):
                 _shutdown_requested: asyncio.Event | None,
                 *,
                 on_started: object | None = None,
+                on_stopping: object | None = None,
             ) -> None:
-                del on_started
+                del on_started, on_stopping
 
             async def serve(self) -> None:
                 raise SystemExit(1)

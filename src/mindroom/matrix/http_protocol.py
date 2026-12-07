@@ -8,6 +8,7 @@ import base64
 import json
 import re
 import time
+from functools import cache
 from typing import TYPE_CHECKING, Annotated, Literal, Self
 from urllib.parse import unquote
 
@@ -201,6 +202,11 @@ def _decode_inline(value: str) -> bytes:
     return body
 
 
+@cache
+def _adapter[T](model: type[T]) -> TypeAdapter[T]:
+    return TypeAdapter(model)
+
+
 @dataclass(
     config=ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True),
     frozen=True,
@@ -217,7 +223,7 @@ class _WireModel:
 
     def to_content(self) -> dict[str, object]:
         """Serialize without absent fields."""
-        return TypeAdapter(type(self)).dump_python(self, mode="json", exclude_none=True)
+        return _adapter(type(self)).dump_python(self, mode="json", exclude_none=True)
 
     @classmethod
     def from_content(cls, raw: object) -> Self:
@@ -226,7 +232,7 @@ class _WireModel:
             encoded = json.dumps(raw, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
             if len(encoded) > MAX_ENVELOPE_JSON_BYTES:
                 raise HttpProtocolError("body_too_large")
-            return TypeAdapter(cls).validate_json(encoded)
+            return _adapter(cls).validate_json(encoded)
         except (TypeError, ValueError, RecursionError):
             raise HttpProtocolError("invalid_request") from None
 

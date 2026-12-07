@@ -160,11 +160,9 @@ def ensure_app_state(api_app: FastAPI) -> _MindroomAppState:
     return state
 
 
-def share_app_state(source: FastAPI, target: FastAPI) -> _MindroomAppState:
+def share_app_state(source: FastAPI, target: FastAPI) -> None:
     """Use the same live state for both views of the API."""
-    state = ensure_app_state(source)
-    target.state.mindroom_app_state = state
-    return state
+    target.state.mindroom_app_state = ensure_app_state(source)
 
 
 def app_state(api_app: FastAPI) -> _MindroomAppState:
