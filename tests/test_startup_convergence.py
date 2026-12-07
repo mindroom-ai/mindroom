@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import hashlib
 import json
 import math
@@ -749,6 +750,54 @@ async def test_startup_rewrites_retained_attachments_after_storage_is_moved(tmp_
         assert loaded is not None
         assert loaded.to_payload() == expected
         assert loaded.local_path.read_bytes() == data
+
+
+@pytest.mark.parametrize(
+    ("opener", "error_number"),
+    [("open_regular_file_within_root", errno.EACCES), ("open_directory_within_root", errno.EMFILE)],
+)
+async def test_startup_keeps_moved_attachment_when_retained_media_is_temporarily_unreadable(
+    tmp_path: Path,
+    opener: str,
+    error_number: int,
+) -> None:
+    """A failed probe at the new root must not discard metadata by looking under the old root."""
+    original_root = tmp_path / "original"
+    source = tmp_path / "notes.txt"
+    source.write_bytes(b"restored attachment")
+    record = await asyncio.to_thread(
+        register_local_attachment,
+        original_root,
+        source,
+        kind="file",
+        room_id="!room:example.org",
+    )
+    assert record is not None
+    paths = _paths(tmp_path)
+    original_root.rename(paths.storage_root)
+    metadata = paths.storage_root / "attachments" / f"{record.attachment_id}.json"
+    original_bytes = metadata.read_bytes()
+
+    # Inject the open failure so the permission case is exercised even if pytest runs as root.
+    with (
+        patch(f"mindroom.attachments.storage.{opener}", side_effect=OSError(error_number, "temporary open failure")),
+        capture_logs() as logs,
+    ):
+        await prepare_runtime_storage(paths)
+
+    assert metadata.read_bytes() == original_bytes
+    assert any(
+        entry["event"] == "Could not verify relocated retained attachment; leaving record for retry"
+        and entry["log_level"] == "warning"
+        and entry["attachment_id"] == record.attachment_id
+        for entry in logs
+    )
+    loaded = load_attachment(paths.storage_root, record.attachment_id)
+    assert loaded is not None
+    assert loaded.attachment_id == record.attachment_id
+    assert loaded.room_id == record.room_id
+    assert loaded.local_path == paths.storage_root / "incoming_media" / record.local_path.name
+    assert loaded.local_path.read_bytes() == b"restored attachment"
 
 
 async def test_startup_converts_docker_worker_disk_records_without_a_daemon(tmp_path: Path) -> None:
