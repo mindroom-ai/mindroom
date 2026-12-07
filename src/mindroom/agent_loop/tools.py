@@ -4,8 +4,6 @@
 from __future__ import annotations
 
 import asyncio
-import math
-import threading
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, cast
 
@@ -23,7 +21,7 @@ from mindroom.tool_system.invocation import (
     execute_tool_call,
     parse_tool_arguments,
 )
-from mindroom.tool_system.progress import shown_progress, tool_progress_reporter, track_tool_output_writes
+from mindroom.tool_system.progress import display_progress, tool_progress_reporter, track_tool_output_writes
 from mindroom.tool_system.tool_access import InvalidToolArgumentsError, validate_tool_arguments
 from mindroom.tool_system.tool_function import check_turn_restrictions, turn_restrictions_refusal
 from mindroom.turn_restrictions import TurnRestrictions
@@ -481,46 +479,13 @@ async def _run_call(
     """Run one call, hand over its progress while it runs, record its outcome, and hand it over with its result."""
     execution = call.execution
     context = run.call_context(execution.tool_call_id, human_approved=execution.human_approved)
-    loop = asyncio.get_running_loop()
-    lock = threading.Lock()
-    latest: str | None = None
-    flush_scheduled = False
-    returned = False
-    last_flush = -math.inf
-
-    def flush() -> None:
-        nonlocal latest, flush_scheduled, last_flush
-        with lock:
-            text, latest, flush_scheduled = latest, None, False
-        last_flush = loop.time()
-        if text is not None:
-            # Output can print credentials; mask them as the call's result preview does.
-            emit(ToolProgress(execution.tool_call_id, shown_progress(text)))
-
-    def schedule_flush() -> None:
-        loop.call_later(max(0.0, last_flush + _PROGRESS_FLUSH_SECONDS - loop.time()), flush)
-
-    def report(text: str) -> None:
-        # Any thread may report, and a tool, such as untrusted worker code, may report far faster than anyone can
-        # watch: keep only the newest report and flush it at most as often as live frames go out.
-        nonlocal latest, flush_scheduled
-        with lock:
-            if returned:
-                return  # A thread that outlives the call cannot report for it.
-            latest = text
-            if flush_scheduled:
-                return
-            flush_scheduled = True
-        loop.call_soon_threadsafe(schedule_flush)
-
     read_only = call.function.is_read_only_call(execution.tool_args)
-    try:
+    async with display_progress(
+        lambda text: emit(ToolProgress(execution.tool_call_id, text)),
+        interval=_PROGRESS_FLUSH_SECONDS,
+    ) as report:
         with tool_progress_reporter(report), track_tool_output_writes(enabled=read_only) as output_writes:
             outcome = await execute_tool_call(call.function, execution.tool_args, context, middleware=middleware)
-    finally:
-        with lock:
-            returned = True
-        flush()  # The latest report lands before the result.
     execution.read_only = read_only and not (
         outcome.is_error or output_writes.started or outcome.saved_output is not None
     )

@@ -65,6 +65,7 @@ class ShellOutputBuffer:
     max_bytes: int = _MAX_OUTPUT_BYTES
     chunks: deque[_OutputChunk] = field(default_factory=deque)
     byte_count: int = 0
+    printed_bytes: int = 0
     retained_newlines: int = 0
     # Which caps dropped output, and every line the command printed, so a notice can say what was left out.
     bytes_capped: bool = False
@@ -91,6 +92,7 @@ class ShellOutputBuffer:
         self.open_line = not text.endswith("\n")
 
         encoded = text.encode("utf-8", errors="replace")
+        self.printed_bytes += len(encoded)
         if len(encoded) > self.max_bytes:
             self.chunks.clear()
             self.byte_count = 0
@@ -217,21 +219,13 @@ class ShellOutputBuffer:
         self.partial_head = False
 
 
-def _progress_lines(buffer: ShellOutputBuffer) -> str:
-    """Return what a running command printed so far, each line in the state it was redrawn to last.
-
-    Drop a partial first line: rotation may have removed the label needed to mask a credential in it.
-    Report remaining lines whole so redaction can see their context before taking a visible tail.
-    """
-    raw = buffer.text()
-    if buffer.partial_head:
-        _, newline, raw = raw.partition("\n")
-        if not newline:
-            return ""
-    text = raw.rstrip("\n")
-    if "\r" not in text:
-        return text
-    return "\n".join(line.rstrip("\r").rsplit("\r", 1)[-1] for line in text.split("\n"))
+def _progress_lines(buffer: ShellOutputBuffer, *, stream: str, heading: str = "") -> tuple[str, bool]:
+    """Return intact output or a byte count, with whether the count replaced the stream."""
+    if not buffer.capped:
+        raw = buffer.text().rstrip("\n")
+        if len(heading) + len(raw) <= _MAX_PROGRESS_REPORT_CHARS:
+            return (heading + raw if raw else ""), False
+    return f"[{stream}: {buffer.printed_bytes} bytes printed]", True
 
 
 class ShellOutputProgress:
@@ -258,19 +252,16 @@ class ShellOutputProgress:
             return
         self._due = now + _PROGRESS_INTERVAL_SECONDS
         self._last_appends = last_appends
-        text = _progress_lines(self._stdout_buf)
-        if errors := _progress_lines(self._stderr_buf):
-            stderr = f"Stderr:\n{errors}"
+        text, stdout_count = _progress_lines(self._stdout_buf, stream="stdout")
+        errors, _ = _progress_lines(self._stderr_buf, stream="stderr", heading="Stderr:\n")
+        if not text:
+            text = errors
+        elif errors:
             # The stream that printed last ends the report, where the live view shows its tail.
-            if not text:
-                text = stderr
-            else:
-                stderr_last = last_appends[1] > last_appends[0]
-                combined = f"{text}\n{stderr}" if stderr_last else f"{stderr}\nStdout:\n{text}"
-                if len(combined) <= _MAX_PROGRESS_REPORT_CHARS:
-                    text = combined
-                elif stderr_last:
-                    text = stderr
+            stderr_last = last_appends[1] > last_appends[0]
+            heading = "" if stdout_count else "Stdout:\n"
+            combined = f"{text}\n{errors}" if stderr_last else f"{errors}\n{heading}{text}"
+            text = combined if len(combined) <= _MAX_PROGRESS_REPORT_CHARS else errors if stderr_last else text
         if text and text != self._sent:
             self._sent = text
             self._report(text)

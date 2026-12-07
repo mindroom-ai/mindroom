@@ -8,12 +8,11 @@ from __future__ import annotations
 
 import asyncio
 import json
-import threading
 from typing import TYPE_CHECKING, cast
 
 from mindroom.api import sandbox_request_cancellation
 from mindroom.background_tasks import create_background_task
-from mindroom.tool_system.progress import tool_progress_reporter
+from mindroom.tool_system.progress import LatestProgress, tool_progress_reporter
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
@@ -23,43 +22,6 @@ if TYPE_CHECKING:
 __all__ = ["stream_execution"]
 
 _KEEPALIVE_LINE = b'{"keepalive": true}\n'
-
-
-class _LatestProgress:
-    """The newest progress a call reported; a newer report replaces one the stream has not sent yet."""
-
-    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
-        self._loop = loop
-        self._lock = threading.Lock()
-        self._pending: str | None = None
-        self._scheduled = False
-        self._text: str | None = None
-        self.changed = asyncio.Event()
-
-    def report(self, text: str) -> None:
-        # Coalesce reports from tool threads before handing them off to the loop.
-        with self._lock:
-            self._pending = text
-            if self._scheduled:
-                return
-            self._scheduled = True
-        try:
-            self._loop.call_soon_threadsafe(self._flush)
-        except RuntimeError:  # The loop closed before the report could be scheduled.
-            with self._lock:
-                self._pending, self._scheduled = None, False
-
-    def _flush(self) -> None:
-        with self._lock:
-            text, self._pending, self._scheduled = self._pending, None, False
-        if text is not None:
-            self._text = text
-            self.changed.set()
-
-    def take(self) -> str | None:
-        text, self._text = self._text, None
-        self.changed.clear()
-        return text
 
 
 def _queued(frames: asyncio.Queue[bytes] | None) -> list[bytes]:
@@ -84,7 +46,8 @@ async def stream_execution(
     command's output puts each line into ``frames``, which are sent in order before the result line; the queue is
     short, so the call waits while the primary reads slowly.
     """
-    progress = _LatestProgress(asyncio.get_running_loop())
+    progress = LatestProgress(asyncio.get_running_loop())
+    assert progress.changed is not None
 
     async def run() -> BaseModel:
         with sandbox_request_cancellation.track_request(request_id), tool_progress_reporter(progress.report):
@@ -92,6 +55,8 @@ async def stream_execution(
                 return await execute()
             except Exception as error:
                 return failure(error)
+            finally:
+                progress.seal()
 
     call = create_background_task(run(), name="sandbox-execute")
     try:
@@ -116,6 +81,8 @@ async def stream_execution(
             if finished:
                 return
     finally:
+        progress.seal()
+        progress.take()
         if not call.done():
             # The primary hung up. Stopping is synchronous, so a repeated cancellation cannot skip it.
             sandbox_request_cancellation.cancel_request(request_id)

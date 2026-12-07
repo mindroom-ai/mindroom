@@ -486,10 +486,9 @@ async def test_a_running_calls_output_is_redacted_before_it_leaves_the_call() ->
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("parts", [800, 2500], ids=["within-report-window", "beyond-report-window"])
-async def test_a_credential_longer_than_the_shown_output_stays_masked(parts: int) -> None:
+async def test_a_credential_longer_than_the_shown_output_stays_masked() -> None:
     """The value is masked before either cut can drop its credential label."""
-    secret = "".join(f"{index:04x}" for index in range(parts))
+    secret = "".join(f"{index:04x}" for index in range(2500))
 
     def export(name: str) -> str:
         """Print a long key, then finish.
@@ -582,44 +581,39 @@ async def test_a_call_reporting_faster_than_frames_go_out_yields_at_most_ten_eve
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("count", "long_report"),
-    [pytest.param(20_000, False, id="short-reports"), pytest.param(200, True, id="long-reports")],
-)
-async def test_a_flood_of_progress_reports_costs_a_few_events_and_keeps_the_latest(
-    count: int,
-    *,
-    long_report: bool,
-) -> None:
-    """Only the coalesced reports that reach the UI cost a redaction scan, even for long inputs."""
-    lead = "password=" + "x" * 10_000 + "\n" if long_report else ""
+async def test_a_flood_of_progress_reports_costs_a_few_events_and_keeps_the_latest() -> None:
+    """Only emitted reports are scanned, off the loop, and the final update precedes the result."""
+    lead = "password=" + "x" * 10_000 + "\n"
+    burst = (lead + "step one", lead + "step two")
+    final = lead + "finished reporting"
+    scans: list[tuple[str, int]] = []
 
-    def flood(count: int) -> str:
-        """Report many times from this thread, then finish.
+    def scan(text: str) -> str:
+        scans.append((text, threading.get_ident()))
+        return redact_sensitive_text(text)
 
-        Args:
-            count: How many reports to make.
-
-        """
-        for index in range(count):
-            report_tool_progress(f"{lead}report {index}")
+    def flood() -> str:
+        """Report many times from this thread, then finish."""
+        for index in range(5_000):
+            report_tool_progress(burst[index % 2])
+        report_tool_progress(final)
         return "done"
 
-    planned = _planned(spec(ScriptedModel([]), toolkit(flood)).functions, tool_call("flood", "c1", count=count))
-
+    planned = _planned(spec(ScriptedModel([]), toolkit(flood)).functions, tool_call("flood", "c1"))
     loop = asyncio.get_running_loop()
     with (
-        patch("mindroom.tool_system.progress.redact_sensitive_text", wraps=redact_sensitive_text) as redact,
+        patch("mindroom.tool_system.progress.redact_sensitive_text", side_effect=scan),
         patch.object(loop, "call_soon_threadsafe", wraps=loop.call_soon_threadsafe) as hop,
     ):
         items = [item async for item in dispatch_tool_calls(planned, run=context(), middleware=())]
 
     reports = [item for item in items if isinstance(item, ToolProgress)]
-    assert 0 < len(reports) < 1000
-    assert redact.call_count == len(reports)
-    assert hop.call_count < 1000
-    shown_lead = f"password={REDACTED}\n" if lead else ""
-    assert reports[-1].text == f"{shown_lead}report {count - 1}"
+    assert len(scans) == len(reports)
+    assert all(thread != threading.get_ident() for _, thread in scans)
+    assert hop.call_count < 12
+    assert scans[-1][0] == final
+    assert items[-2] == ToolProgress("c1", f"password={REDACTED}\nfinished reporting")
+    assert items[-1] == (planned[0], planned[0].answer)
 
 
 @pytest.mark.asyncio

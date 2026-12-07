@@ -13311,7 +13311,6 @@ depends_on = [
 [[modules]]
 path = "mindroom.delegation.activity"
 depends_on = [
-    "mindroom.constants",
     "mindroom.delegation.state",
     "mindroom.tool_system.events",
     "mindroom.tool_system.progress",

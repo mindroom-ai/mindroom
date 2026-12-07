@@ -25,7 +25,7 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DebugConfig, ModelConfig
 from mindroom.config.plugin import PluginEntryConfig
-from mindroom.constants import HOOK_MESSAGE_RECEIVED_DEPTH_KEY, TOOL_TRACE_CONTENT_KEY
+from mindroom.constants import HOOK_MESSAGE_RECEIVED_DEPTH_KEY, REDACTION_MAX_TEXT_INPUT_CHARS, TOOL_TRACE_CONTENT_KEY
 from mindroom.hooks.context import (
     CustomEventContext,
     HookBindings,
@@ -52,7 +52,7 @@ from mindroom.matrix.mentions import format_message_with_mentions
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
 from mindroom.oauth.providers import OAuthConnectionRequired
-from mindroom.redaction import REDACTED
+from mindroom.redaction import REDACTED, REDACTION_FAILED
 from mindroom.secret_requests import _TemporarySecrets, secret_holder
 from mindroom.session_ids import create_session_id
 from mindroom.tool_jobs.control import JobControl, job_control_context
@@ -1807,37 +1807,22 @@ async def test_tool_progress_masks_a_cli_bearer_without_clipping_the_report() ->
     assert outer == expected
 
 
-@pytest.mark.asyncio
-async def test_progress_reaches_primary_exact_secret_filter_intact(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Redacting a password assignment first would leave part of the registered secret in the report."""
-    credential = "password=demo-first,demo-second"
+@pytest.mark.parametrize("overflow", [False, True], ids=["intact", "above-inner-budget"])
+def test_progress_reaches_primary_exact_secret_filter_intact(*, overflow: bool) -> None:
+    """The exact filter sees the original comma-containing secret, even if an inner listener cannot inspect it."""
+    credential = "password=demo-first,demo-second" + ("x" * REDACTION_MAX_TEXT_INPUT_CHARS if overflow else "")
     raw = "info\n" * 1600 + credential + "\nready"
-    runtime = _tool_runtime_context(tmp_path)
-    holder = secret_holder(runtime.execution_identity)
-    assert holder is not None
-    store = _TemporarySecrets()
-    store.give(
-        holder,
-        "PASSPHRASE",
-        credential,
-        keep="memory",
-        now=time.time(),
-        storage_root=runtime.runtime_paths.storage_root,
-    )
-    monkeypatch.setattr(tool_hooks, "temporary_secrets", lambda: store)
-    mask = await tool_hooks.given_secret_masker(runtime.execution_identity, runtime.runtime_paths)
-
+    mask = tool_hooks._given_secret_masker({"PASSPHRASE": credential})
     outer: list[str] = []
+    inner: list[str] = []
     with (
         tool_progress_reporter(lambda text: outer.append(shown_progress(text))),
         tool_progress_through(mask),
-        tool_progress_reporter(lambda _text: None, forward=True),
+        tool_progress_reporter(inner.append, forward=True),
     ):
         report_tool_progress(raw)
 
+    assert inner == [REDACTION_FAILED if overflow else raw]
     [shown] = outer
     assert shown.rsplit("info\n", 1)[-1] == f"{REDACTED}\nready"
 

@@ -10,7 +10,6 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal
 
 from mindroom.background_tasks import create_background_task
-from mindroom.constants import REDACTION_MAX_TEXT_INPUT_CHARS
 from mindroom.delegation.state import (
     TERMINAL_CHILD_STATUSES,
     caller_tool_call_id,
@@ -20,7 +19,7 @@ from mindroom.delegation.state import (
 from mindroom.logging_config import get_logger
 from mindroom.redaction import REDACTION_FAILED, redact_sensitive_text
 from mindroom.tool_system.events import ToolTraceEntry, format_tool_completed_event, format_tool_started_event
-from mindroom.tool_system.progress import shown_progress
+from mindroom.tool_system.progress import append_bounded_text, shown_progress
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -41,7 +40,7 @@ _MAX_TOOL_ITEMS = 20
 _MAX_TASK_CHARACTERS = 1_000
 _MAX_RESULT_CHARACTERS = 1_000
 _MAX_PREVIEW_CHARACTERS = 300
-# The raw text a cap keeps past its limit, so redaction sees a secret whole before the limit cuts the redacted text.
+# Extra context in the bounded head scanned by _clip before it cuts the redacted text.
 _REDACTION_MARGIN = 4_000
 
 type _SubagentStatus = Literal["running", "awaiting_approval", "paused", "completed", "failed", "cancelled", "denied"]
@@ -129,9 +128,8 @@ def _text_length(items: list[_SubagentItem]) -> int:
     return sum(len(item.text) for item in items if item.kind == "text")
 
 
-def _cut_oldest_text(items: list[_SubagentItem], limit: int) -> int:
-    """Cut the oldest text in place until the items' text totals at most ``limit``; return how many items it removed."""
-    excess = _text_length(items) - limit
+def _cut_oldest_text(items: list[_SubagentItem], excess: int) -> int:
+    """Remove ``excess`` characters from the oldest text in place; return how many items it removed."""
     removed = 0
     index = 0
     while excess > 0 and index < len(items):
@@ -146,6 +144,27 @@ def _cut_oldest_text(items: list[_SubagentItem], limit: int) -> int:
         del items[index]
         removed += 1
     return removed
+
+
+def _visible_items(
+    items: list[_SubagentItem],
+    open_item: _SubagentItem | None,
+    hidden: int | None,
+) -> tuple[int, int]:
+    """Apply the cut cursor to a view in place, returning its new cursor and number of missing rows."""
+    if open_item is not None:
+        items.append(open_item)
+    total = _text_length(items)
+    if hidden is None or hidden > total or total - hidden > _MAX_TEXT_CHARACTERS:
+        hidden = max(0, total - _CUT_TEXT_CHARACTERS)
+    return hidden, _cut_oldest_text(items, hidden)
+
+
+def _render_open_text(text: str | None) -> _SubagentItem | None:
+    """Redact an immutable text run, mapping withheld input to its own display item."""
+    if text is None:
+        return _SubagentItem(kind="text", text=REDACTION_FAILED)
+    return _SubagentItem(kind="text", text=redact_sensitive_text(text)) if text else None
 
 
 def _public_entry(entry: ToolTraceEntry) -> ToolTraceEntry:
@@ -192,9 +211,10 @@ class _SubagentActivity:
     cost_usd: float | None = None
     # Finalized text is redacted; raw text is retained only in the open run.
     _items: list[_SubagentItem] = field(default_factory=list)
-    _open_text: str = ""
-    # Once a text run exceeds the scan budget, withhold it and all its remaining deltas until a new tool row.
-    _open_text_withheld: bool = False
+    _open_text: str | None = ""  # None withholds this run until a new tool row.
+    _open_render: asyncio.Task[_SubagentItem | None] | None = None
+    # Appends leave the cut cursor valid; closing or withholding the run invalidates captured cursors.
+    _rebase: int = 0
     # The IDs of the calls that started and have not completed, whether or not the cap kept their rows.
     _running_calls: set[str] = field(default_factory=set)
     # How many characters of redacted text the cap hides, kept from one cut to the next; None when the retained
@@ -234,34 +254,36 @@ class _SubagentActivity:
 
     def add_text(self, text: str) -> None:
         """Keep the open text run whole for redaction, or withhold it if it exceeds the scan budget."""
-        if not text or self._open_text_withheld:
+        if not text or self._open_text is None:
             return
-        if len(self._open_text) + len(text) > REDACTION_MAX_TEXT_INPUT_CHARS:
-            self._open_text = ""
-            self._open_text_withheld = True
+        self._open_text = append_bounded_text(self._open_text, text)
+        self._open_render = None
+        if self._open_text is None:
             self._hidden = None
-        else:
-            self._open_text += text
+            self._rebase += 1
 
-    def _redacted_open_text(self) -> _SubagentItem | None:
-        """Return the display item for an open text run, without changing the accumulator."""
-        if self._open_text_withheld:
-            return _SubagentItem(kind="text", text=REDACTION_FAILED)
-        if self._open_text:
-            return _SubagentItem(kind="text", text=redact_sensitive_text(self._open_text))
-        return None
+    async def _prepare_open_text(self) -> _SubagentItem | None:
+        """Share the render of this version between the sender and a new tool row."""
+        text = self._open_text
+        if not text:
+            return _render_open_text(text)
+        if self._open_render is None:
+            self._open_render = create_background_task(
+                asyncio.to_thread(_render_open_text, text),
+                name="subagent-activity-redaction",
+            )
+        return await asyncio.shield(self._open_render)
 
-    def _close_open_text(self) -> None:
-        """Store the redacted text run and trim the transcript before appending a new tool row."""
-        if (item := self._redacted_open_text()) is None:
+    def _close_open_text(self, open_item: _SubagentItem | None) -> None:
+        """Materialize the same view as the sender before appending a new tool row."""
+        if open_item is None and (open_item := _render_open_text(self._open_text)) is None:
             return
-        self._items.append(item)
-        self._open_text, self._open_text_withheld = "", False
-        if _text_length(self._items) > _MAX_TEXT_CHARACTERS:
-            self.items_dropped += _cut_oldest_text(self._items, _CUT_TEXT_CHARACTERS)
-            self._hidden = None
+        _, dropped = _visible_items(self._items, open_item, self._hidden)
+        self.items_dropped += dropped
+        self._open_text, self._open_render, self._hidden = "", None, 0
+        self._rebase += 1
 
-    def tool_started(self, event: ToolStarted, *, now: float) -> None:
+    def tool_started(self, event: ToolStarted, *, now: float, open_item: _SubagentItem | None = None) -> None:
         """Add a running tool row started at ``now``; a call announced again as it resumes keeps its row and start.
 
         Every other start counts as a call the run made, one under an ID a completed call had too.
@@ -271,7 +293,7 @@ class _SubagentActivity:
         if call_id not in self._running_calls:
             self._running_calls.add(call_id)
             self.tool_calls += 1
-        self._set_tool(call_id, _public_entry(entry), "running", started_at=now)
+        self._set_tool(call_id, _public_entry(entry), "running", started_at=now, open_item=open_item)
 
     def _tool_index(self, tool_call_id: str) -> int | None:
         """Return the index of the newest tool row for ``tool_call_id``, or None."""
@@ -281,7 +303,7 @@ class _SubagentActivity:
                 return index
         return None
 
-    def tool_completed(self, event: ToolCompleted, *, now: float) -> None:
+    def tool_completed(self, event: ToolCompleted, *, now: float, open_item: _SubagentItem | None = None) -> None:
         """Finish the row with the same call id at ``now``, or append a finished row when none matches."""
         entry = _public_entry(format_tool_completed_event(event.call))
         self._running_calls.discard(event.call.tool_call_id)
@@ -291,6 +313,7 @@ class _SubagentActivity:
             "error" if event.call.is_error else "done",
             started_at=None,
             ended_at=now,
+            open_item=open_item,
         )
 
     def tool_progress(self, tool_call_id: str, text: str) -> bool:
@@ -312,6 +335,7 @@ class _SubagentActivity:
         *,
         started_at: float | None,
         ended_at: float | None = None,
+        open_item: _SubagentItem | None,
     ) -> None:
         """Update the call's newest row, else append one; past the cap, drop the oldest tool row.
 
@@ -330,7 +354,7 @@ class _SubagentActivity:
                 progress=item.progress if state == "running" and item.state == "running" else None,
             )
             return
-        self._close_open_text()
+        self._close_open_text(open_item)
         self._items.append(
             _SubagentItem(
                 kind="tool",
@@ -382,17 +406,12 @@ class _SubagentActivity:
         ]
 
     def snapshot(self) -> SubagentSnapshot:
-        """Build the snapshot by redacting the open text run before applying the display cap.
+        """Render the activity synchronously for non-live reducers."""
+        return self._snapshot(_render_open_text(self._open_text), self._items.copy())
 
-        Text past 6,000 characters is cut to its newest 5,000; until the next cut, the text keeps its start.
-        """
-        items = list(self._items)
-        if (open_text := self._redacted_open_text()) is not None:
-            items.append(open_text)
-        total = _text_length(items)
-        if self._hidden is None or self._hidden > total or total - self._hidden > _MAX_TEXT_CHARACTERS:
-            self._hidden = max(0, total - _CUT_TEXT_CHARACTERS)
-        dropped = _cut_oldest_text(items, total - self._hidden)
+    def _snapshot(self, open_item: _SubagentItem | None, items: list[_SubagentItem]) -> SubagentSnapshot:
+        """Combine the captured state and rendered open run, updating this view's cut cursor."""
+        self._hidden, dropped = _visible_items(items, open_item, self._hidden)
         return SubagentSnapshot(
             delegation_id=self.delegation_id,
             subagent_id=self.subagent_id,
@@ -428,9 +447,10 @@ _OPEN: dict[str, ActivityFeed] = {}
 
 
 class ActivityFeed:
-    """Hand one child's snapshots to a sink without ever delaying or failing the child.
+    """Deliver one child's snapshots off its event path and contain feed failures.
 
-    Changes only update the activity and mark it dirty. One sender task per feed hands the sink the latest snapshot at
+    Changes update the activity and mark it dirty; a new tool row first prepares any open text to finalize.
+    One sender task per feed hands the sink the latest snapshot at
     most once per 250 ms window, or at once after a status change. A child that pauses keeps its feed, so every attempt
     of one delegation publishes through one sender, in order.
     """
@@ -479,17 +499,26 @@ class ActivityFeed:
 
     def text(self, text: str) -> None:
         """Add the child's words; they go out with the next window's snapshot."""
-        self._activity.add_text(text)
-        self._mark()
+        if text:
+            self._activity.add_text(text)
+            self._mark()
 
-    def tool_started(self, event: ToolStarted, *, now: float) -> None:
+    async def tool_started(self, event: ToolStarted, *, now: float) -> None:
         """Add a running tool row started at ``now``; it goes out with the next window's snapshot."""
-        self._activity.tool_started(event, now=now)
+        activity = self._activity
+        open_item = (
+            await activity._prepare_open_text() if activity._tool_index(event.call.tool_call_id) is None else None
+        )
+        activity.tool_started(event, now=now, open_item=open_item)
         self._mark()
 
-    def tool_completed(self, event: ToolCompleted) -> None:
+    async def tool_completed(self, event: ToolCompleted) -> None:
         """Finish a tool row; it goes out with the next window's snapshot."""
-        self._activity.tool_completed(event, now=time.time())
+        activity = self._activity
+        open_item = (
+            await activity._prepare_open_text() if activity._tool_index(event.call.tool_call_id) is None else None
+        )
+        activity.tool_completed(event, now=time.time(), open_item=open_item)
         self._mark()
 
     def tool_progress(self, tool_call_id: str, text: str) -> None:
@@ -547,6 +576,12 @@ class ActivityFeed:
             self._wake.clear()
             self._dirty = False
             try:
-                self._sink(self._activity.snapshot())
+                activity = self._activity
+                captured, items, sink = replace(activity), activity._items.copy(), self._sink
+                open_item = await activity._prepare_open_text()
+                snapshot = captured._snapshot(open_item, items)
+                if activity._rebase == captured._rebase:
+                    activity._hidden = captured._hidden
+                sink(snapshot)
             except Exception:
                 logger.exception("Sub-agent activity sink failed", delegation_id=self._activity.delegation_id)

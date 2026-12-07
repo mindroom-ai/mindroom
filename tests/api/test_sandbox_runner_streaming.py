@@ -12,7 +12,6 @@ import threading
 import time
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any
-from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -20,7 +19,6 @@ from fastapi.testclient import TestClient
 import mindroom.api.sandbox_runner as sandbox_runner_module
 from mindroom import constants
 from mindroom.api import sandbox_protocol, sandbox_request_cancellation
-from mindroom.api.sandbox_execute_stream import _LatestProgress
 from mindroom.api.sandbox_runner_app import app as sandbox_runner_app
 from mindroom.constants import REDACTION_MAX_TEXT_INPUT_CHARS, resolve_primary_runtime_paths
 from mindroom.redaction import REDACTION_FAILED
@@ -89,31 +87,6 @@ def _result(result: object) -> dict[str, Any]:
     }
 
 
-@pytest.mark.parametrize("closed_loop", [False, True], ids=["burst", "retry-after-closed-loop"])
-def test_latest_progress_schedules_one_callback_and_flushes_only_the_newest_report(*, closed_loop: bool) -> None:
-    """The stream can retain only one pending report even if its event loop isn't draining callbacks."""
-    loop = Mock(spec=asyncio.AbstractEventLoop)
-    schedule = loop.call_soon_threadsafe
-    progress = _LatestProgress(loop)
-    if closed_loop:
-        schedule.side_effect = RuntimeError("Event loop is closed")
-        progress.report("stale")
-        assert not progress.changed.is_set()
-        schedule.reset_mock(side_effect=True)
-
-    for index in range(1_000):
-        progress.report(f"step {index}")
-
-    assert schedule.call_count == 1
-    assert not progress.changed.is_set()
-    callback, *args = schedule.call_args.args
-    callback(*args)
-    assert progress.changed.is_set()
-    assert progress.take() == "step 999"
-    assert not progress.changed.is_set()
-    assert progress.take() is None
-
-
 def test_a_call_streams_its_progress_and_keepalives_before_its_result(
     runner: TestClient,
     monkeypatch: pytest.MonkeyPatch,
@@ -133,41 +106,20 @@ def test_a_call_streams_its_progress_and_keepalives_before_its_result(
     assert frames[-1] == _result("done")
 
 
-@pytest.mark.parametrize("overflow", [False, True], ids=["fits", "above-redaction-limit"])
-@pytest.mark.parametrize("subprocess", [False, True], ids=["http-stream", "request-child"])
-def test_progress_reaches_the_primary_unmasked_and_uncut(
+def test_http_progress_reaches_the_primary_intact_at_the_scan_budget(
     runner: TestClient,
     monkeypatch: pytest.MonkeyPatch,
-    *,
-    overflow: bool,
-    subprocess: bool,
 ) -> None:
-    """Only the primary can mask a temporary secret; the worker relays intact reports up to the scan budget."""
+    """Only the primary can mask a temporary secret; the worker relays its report raw and intact."""
     credential = "password=demo-first,demo-second"
-    report = "x" * (REDACTION_MAX_TEXT_INPUT_CHARS - len(credential) - 1 + overflow) + "\n" + credential
-    expected = REDACTION_FAILED if overflow else report
+    report = "x" * (REDACTION_MAX_TEXT_INPUT_CHARS - len(credential) - 1) + "\n" + credential
 
     async def entrypoint() -> str:
         report_tool_progress(report)
-        await asyncio.sleep(0.1)
         return "done"
 
     _fake_tool(monkeypatch, entrypoint)
-    if subprocess:
-        envelope = sandbox_protocol.serialize_subprocess_envelope(
-            request=sandbox_runner_module.PreparedSandboxRunnerExecuteRequest(
-                tool_name="fake",
-                function_name="call",
-            ).model_dump(mode="json"),
-            runtime_paths=constants.serialize_runtime_paths(resolve_primary_runtime_paths(process_env={})),
-            config_yaml="agents: {}\n",
-        )
-        reports: list[str] = []
-        code, _, _ = sandbox_runner_module._run_subprocess_worker_payload(envelope, reports.append)
-        assert code == 0
-        assert reports == [expected]
-    else:
-        assert _stream(runner)[0] == {"progress": expected}
+    assert _stream(runner) == [{"progress": report}, _result("done")]
 
 
 def test_a_synchronous_call_runs_off_the_event_loop_so_keepalives_keep_flowing(
@@ -369,9 +321,12 @@ def test_an_unexpected_runner_error_after_the_stream_started_is_a_worker_failure
 def test_a_spawned_child_runs_a_job_request_as_part_of_that_job(monkeypatch: pytest.MonkeyPatch) -> None:
     """A per-request child binds the job its request belongs to before running the tool."""
     seen: list[bool] = []
+    report = "password=" + "x" * (REDACTION_MAX_TEXT_INPUT_CHARS - len("password="))
 
     async def fake_execute(*_args: object, **_kwargs: object) -> ExecuteResponse:
         seen.append(job_owns_execution())
+        report_tool_progress(report)
+        report_tool_progress(report + "x")
         return ExecuteResponse(ok=True, result="done")
 
     monkeypatch.setattr(sandbox_runner_module, "_execute_prepared_request_inprocess", fake_execute)
@@ -386,7 +341,10 @@ def test_a_spawned_child_runs_a_job_request_as_part_of_that_job(monkeypatch: pyt
             runtime_paths=constants.serialize_runtime_paths(runtime_paths),
             config_yaml="agents: {}\n",
         )
-        sandbox_runner_module._run_subprocess_worker_payload(envelope, lambda _text: None)
+        reports: list[str] = []
+        code, _, _ = sandbox_runner_module._run_subprocess_worker_payload(envelope, reports.append)
+        assert code == 0
+        assert reports == [report, REDACTION_FAILED]
 
     assert seen == [False, True]
 

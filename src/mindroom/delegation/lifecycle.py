@@ -19,7 +19,7 @@ from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowe
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.budgets.pricing import model_prices, price_run_usage
 from mindroom.config.models import unsupported_level_message
-from mindroom.constants import MAX_DELEGATION_DEPTH, REDACTION_MAX_TEXT_INPUT_CHARS, runtime_matrix_homeserver
+from mindroom.constants import MAX_DELEGATION_DEPTH, runtime_matrix_homeserver
 from mindroom.delegation.activity import ActivityFeed
 from mindroom.delegation.audit import (
     ChildAudit,
@@ -66,7 +66,7 @@ from mindroom.run_telemetry import prior_provider_calls
 from mindroom.shell.background_scope import shell_background_scope
 from mindroom.tool_jobs.control import job_stopped_by_shutdown
 from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
-from mindroom.tool_system.progress import report_tool_progress, structured_tool_result
+from mindroom.tool_system.progress import append_bounded_text, report_tool_progress, structured_tool_result
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import attachment_id_available_in_tool_runtime_context
 from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
@@ -74,7 +74,7 @@ from mindroom.turn_model import ModelScope, TurnBudget, resolve_turn_model
 from mindroom.workers.placements import dedicated_worker_placement
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Iterator, Sequence
+    from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
     from typing import TypeGuard
 
     import nio
@@ -729,12 +729,17 @@ def report_child_approval_wait(child: DelegationChild, *, awaiting: bool) -> Non
 def _report_child_activity(observation: ChildRunObservation, text: str) -> None:
     if not text:
         return
-    if observation.activity is not None and len(observation.activity) + len(text) <= REDACTION_MAX_TEXT_INPUT_CHARS:
-        observation.activity += text
-        report_tool_progress(observation.activity)
-    else:
-        observation.activity = None
-        report_tool_progress(REDACTION_FAILED)
+    observation.activity = append_bounded_text(observation.activity, text)
+    report_tool_progress(REDACTION_FAILED if observation.activity is None else observation.activity)
+
+
+async def _publish_tool_row(delegation_id: str, update: Callable[[ActivityFeed], Awaitable[None]]) -> None:
+    """Prepare and commit a row in observer order, containing feed failures as for synchronous updates."""
+    if (feed := ActivityFeed.find(delegation_id)) is not None:
+        try:
+            await update(feed)
+        except Exception:
+            logger.exception("Sub-agent activity update failed", delegation_id=delegation_id)
 
 
 async def observe_child_event(event: RunEvent) -> None:
@@ -757,7 +762,7 @@ async def observe_child_event(event: RunEvent) -> None:
         started_at = observation.child.tool_started_at.setdefault(event.call.tool_call_id, time.time())
         started = datetime.fromtimestamp(started_at, UTC).strftime("%H:%M:%S")
         _report_child_activity(observation, f"\nCalling {event.call.tool_name} (started {started} UTC)\n")
-        _publish(delegation_id, lambda feed: feed.tool_started(event, now=started_at))
+        await _publish_tool_row(delegation_id, lambda feed: feed.tool_started(event, now=started_at))
     elif isinstance(event, ToolProgress):
         _publish(delegation_id, lambda feed: feed.tool_progress(event.tool_call_id, event.text))
         return
@@ -767,7 +772,7 @@ async def observe_child_event(event: RunEvent) -> None:
         observation.response = record
     elif isinstance(event, ToolCompleted):
         observation.child.tool_started_at.pop(event.call.tool_call_id, None)
-        _publish(delegation_id, lambda feed: feed.tool_completed(event))
+        await _publish_tool_row(delegation_id, lambda feed: feed.tool_completed(event))
     else:
         return
     await record_child_event(observation.audit, event)

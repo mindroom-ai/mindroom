@@ -69,7 +69,7 @@ from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.events import CollectedStreamPresentation
 from mindroom.tool_system.invocation import client_tool_result
 from mindroom.tool_system.progress import (
-    shown_progress,
+    display_progress,
     structured_result_requested,
     structured_tool_result,
     tool_progress_reporter,
@@ -634,23 +634,13 @@ class LiveTurnTools(TurnToolBridge):
         return await stream.write_stdin(seq, data, eof)
 
     @staticmethod
-    def _progress_reporter(call: _Call, loop: asyncio.AbstractEventLoop) -> Callable[[str], None]:
-        def report(message: str) -> None:
-            bounded = shown_progress(message, limit=_MAX_PROGRESS_LENGTH)
-
-            def _apply() -> None:
-                if call.receipt.status in _TERMINAL_STATUSES or call.receipt.progress == bounded:
-                    return
-                call.receipt = call.receipt.model_copy(
-                    update={"progress": bounded, "progress_revision": call.receipt.progress_revision + 1},
-                )
-                call.notify()
-
-            if not loop.is_closed():
-                with suppress(RuntimeError):
-                    loop.call_soon_threadsafe(_apply)
-
-        return report
+    def _show_progress(call: _Call, text: str) -> None:
+        if call.receipt.status in _TERMINAL_STATUSES or call.receipt.progress == text:
+            return
+        call.receipt = call.receipt.model_copy(
+            update={"progress": text, "progress_revision": call.receipt.progress_revision + 1},
+        )
+        call.notify()
 
     def _admit(self, queued: _Queued, window: str) -> None:
         call = self._calls[str(queued.operation.call_id)] if isinstance(queued.operation, ToolCallOperation) else None
@@ -1200,44 +1190,44 @@ class LiveTurnTools(TurnToolBridge):
                 cancelled_never_ran = True
 
             structured = structured_tool_result() if operation.raw_result else nullcontext()
-            report = self._progress_reporter(call, asyncio.get_running_loop())
-            with (
-                structured as metadata,
-                call_progress_sink_scope(
-                    report,
-                    on_refused=mark_refused,
-                    on_cancelled_never_ran=mark_cancelled_never_ran,
-                    stream=call.stream,
-                ),
-                # The tool-hook mask runs inside both listeners; delegated tools do not report to the parent's receipt.
-                tool_progress_reporter(report, forward=True) if key.toolkit != "delegate" else nullcontext(),
-            ):
-                events = self._execute(
-                    binding,
-                    call_id,
-                    arguments,
-                    parent=call.receipt.parent_bash_call_id,
-                    shell_leaf=partial(self._invoke_shell, binding, window=window)
-                    if key == ToolKey("shell", SHELL_FUNCTION)
-                    else None,
-                    authorize=authorize,
-                )
-                async with closing_async_stream(events):
-                    async for event in events:
-                        self._check_control(event)
-                        if isinstance(event, AgentToolCallMedia):
-                            self._media.setdefault(window, []).append(event.media)
-                            media_results.append(event.media)
-                        elif isinstance(event, AgentToolCallWaiting):
-                            call.receipt = call.receipt.model_copy(update={"status": "waiting"})
-                        elif event.kind == "started":
-                            started = True
-                            call.receipt = call.receipt.model_copy(update={"status": "running"})
-                        else:
-                            status = "failed" if event.call.is_error else "completed"
-                            result = event.saved_output if event.saved_output is not None else event.call.result
-                            if metadata is not None and event.structured is not None:
-                                status, result = _structured_outcome(event, metadata)
+            async with display_progress(partial(self._show_progress, call), limit=_MAX_PROGRESS_LENGTH) as report:
+                with (
+                    structured as metadata,
+                    call_progress_sink_scope(
+                        report,
+                        on_refused=mark_refused,
+                        on_cancelled_never_ran=mark_cancelled_never_ran,
+                        stream=call.stream,
+                    ),
+                    # The tool-hook mask runs inside both listeners; delegated tools do not report to the parent's receipt.
+                    tool_progress_reporter(report, forward=True) if key.toolkit != "delegate" else nullcontext(),
+                ):
+                    events = self._execute(
+                        binding,
+                        call_id,
+                        arguments,
+                        parent=call.receipt.parent_bash_call_id,
+                        shell_leaf=partial(self._invoke_shell, binding, window=window)
+                        if key == ToolKey("shell", SHELL_FUNCTION)
+                        else None,
+                        authorize=authorize,
+                    )
+                    async with closing_async_stream(events):
+                        async for event in events:
+                            self._check_control(event)
+                            if isinstance(event, AgentToolCallMedia):
+                                self._media.setdefault(window, []).append(event.media)
+                                media_results.append(event.media)
+                            elif isinstance(event, AgentToolCallWaiting):
+                                call.receipt = call.receipt.model_copy(update={"status": "waiting"})
+                            elif event.kind == "started":
+                                started = True
+                                call.receipt = call.receipt.model_copy(update={"status": "running"})
+                            else:
+                                status = "failed" if event.call.is_error else "completed"
+                                result = event.saved_output if event.saved_output is not None else event.call.result
+                                if metadata is not None and event.structured is not None:
+                                    status, result = _structured_outcome(event, metadata)
         except _StaleAttemptError as exc:
             status = "cancelled"
             result = str(exc)

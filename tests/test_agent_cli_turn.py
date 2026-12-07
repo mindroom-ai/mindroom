@@ -366,7 +366,7 @@ async def _allow(key, arguments) -> None:
 
 @pytest.mark.asyncio
 async def test_nested_shell_receipt_masks_progress_before_keeping_its_latest_tail(tmp_path: Path) -> None:
-    secret = "top-secret-token-" + "a" * 400
+    secret = "top-secret-token-" + "a" * 10_000
     lead = "old output\n" + "x" * 300 + "\nAuthorization: Bearer "
     latest = "\nlatest output"
     release = asyncio.Event()

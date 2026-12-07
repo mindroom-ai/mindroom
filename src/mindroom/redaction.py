@@ -83,15 +83,31 @@ _YAML_LINE_BREAKS = "\r\n\x85\u2028\u2029"
 _YAML_BLOCK_SCALAR_INDICATOR = re.compile(
     rf"[|>](?:[1-9][+-]?|[+-][1-9]?)?[ \t]*+(?=#|[{_YAML_LINE_BREAKS}]|\Z)",
 )
-# Flow punctuation is safe after a closing quote, but not in a plain scalar.
-_YAML_QUOTED_SCALAR_BOUNDARY = re.compile(rf"[ \t]*+(?=[{_YAML_LINE_BREAKS},\]}}]|\Z|(?<=[ \t])#)")
-_YAML_SINGLE_QUOTED_SCALAR = re.compile(rf"'[^'{_YAML_LINE_BREAKS}]*+'")
-_YAML_LINE_BREAK_PATTERN = re.compile(rf"[{_YAML_LINE_BREAKS}]")
-# Match only at line starts, keeping the indentation while skipping blank lines and comment lines.
+# These patterns are matched at the known value position, never searched for within a value.
+_YAML_QUOTED_SCALAR = re.compile(
+    rf"(?:'[^'{_YAML_LINE_BREAKS}]*+'|\"(?:[^\"\\{_YAML_LINE_BREAKS}]|\\[^{_YAML_LINE_BREAKS}])*+\")"
+    rf"(?=[ \t]*+(?:[{_YAML_LINE_BREAKS},\]}}]|\Z|(?<=[ \t])#))",
+)
+_YAML_ANCHOR = re.compile(r"&[A-Za-z0-9_.-]++")
+# In particular, '&' in a shorthand tag is part of the token, not a shell/query separator.
+_YAML_TAG = re.compile(r"!(?:[A-Za-z0-9_.-]*+!)?(?:[A-Za-z0-9_./:+?=$@~&;()*-]|%[0-9A-Fa-f]{2})++")
+_YAML_PROPERTY_GAP = re.compile(r"[ \t]*+")
+_YAML_TAG_LINE_END = re.compile(rf"(?:[ \t]++#[^{_YAML_LINE_BREAKS}]*+)?[ \t]*+[{_YAML_LINE_BREAKS}]")
+# Search forward for content lines, retaining the indentation and skipping blank lines and comments.
 _YAML_CONTENT_LINE = re.compile(rf"(?<=[{_YAML_LINE_BREAKS}])[ \t]*+[^ \t#{_YAML_LINE_BREAKS}]")
-_YAML_SIBLING_KEY = re.compile(rf"[A-Za-z0-9_.-]++:(?=[ \t{_YAML_LINE_BREAKS}]|\Z)")
-_YAML_DOCUMENT_MARKER = re.compile(rf"(?:---|\.\.\.)(?=[ \t{_YAML_LINE_BREAKS}]|\Z)")
-_MARKDOWN_CLOSING_FENCE = re.compile(rf"(?:`{{3,}}+|~{{3,}}+)[ \t]*+(?=[{_YAML_LINE_BREAKS}]|\Z)")
+_FENCE = r"`{3,}+|~{3,}+"
+_YAML_BLOCK_BOUNDARY = re.compile(
+    rf"(?P<indent>[ \t]*+)(?:(?P<marker>---|\.\.\.)(?=[ \t{_YAML_LINE_BREAKS}]|\Z)"
+    rf"|(?P<fence>{_FENCE})[ \t]*+(?=[{_YAML_LINE_BREAKS}]|\Z)"
+    rf"|(?:[A-Za-z0-9_.-]++|'[^'{_YAML_LINE_BREAKS}]*+'|\"[^\"\\{_YAML_LINE_BREAKS}]*+\")"
+    rf":(?=[ \t{_YAML_LINE_BREAKS}]|\Z))",
+)
+# Only track enough preceding context to reject a presumed block boundary inside a flow collection.
+_YAML_CONTEXT_TOKEN = re.compile(
+    rf"(?:\A|(?<=[{_YAML_LINE_BREAKS}]))[ ]{{0,3}}(?P<fence>{_FENCE})"
+    rf"|(?<![^ \t{_YAML_LINE_BREAKS}])#|\\[\\\"]|''|[\[\]{{}}'\"]",
+)
+_YAML_LINE_TAIL = re.compile(rf"[^{_YAML_LINE_BREAKS}]*+")
 # A quoted value runs to its closing quote on its line; a backslash escapes the next character, a line break included.
 _QUOTED_VALUE_PATTERNS = {
     quote: re.compile(rf"{quote}(?P<body>(?:[^{quote}\\\r\n]|\\(?:\r\n|[\s\S]))*+)(?P<close>{quote})?")
@@ -461,49 +477,120 @@ def _block_key_indent(value: str, key_start: int) -> int | None:
     return key_start - start
 
 
-def _is_yaml_block_boundary(value: str, start: int, key_indent: int) -> bool:
-    """Tell whether a content line definitely ends a value under a key at this indentation."""
-    content_start = start
-    while content_start < len(value) and value[content_start] in " \t":
-        content_start += 1
-    return content_start - start <= key_indent and bool(
-        _YAML_SIBLING_KEY.match(value, content_start)
-        or _YAML_DOCUMENT_MARKER.match(value, content_start)
-        or _MARKDOWN_CLOSING_FENCE.match(value, content_start),
-    )
+class _YamlTagContext:
+    """Track just enough document context to identify definite ends for standalone tags."""
+
+    def __init__(self, value: str) -> None:
+        self.value = value
+        self.next_content = _forward_match_start(_YAML_CONTENT_LINE, value)
+        self.cursor = 0
+        self.flow: list[str] = []
+        self.fence = ""
+        self.quote = ""
+
+    def _fence_token(self, marks: str, end: int) -> None:
+        end = cast("re.Match[str]", _YAML_LINE_TAIL.match(self.value, self.cursor, end)).end()
+        if self.fence and marks.startswith(self.fence) and _YAML_PROPERTY_GAP.fullmatch(self.value, self.cursor, end):
+            self.fence = self.quote = ""
+            self.flow.clear()
+            self.cursor = end
+        elif not (self.fence or self.flow or self.quote) and (
+            marks[0] == "~" or self.value.find("`", self.cursor, end) < 0
+        ):
+            self.fence = marks
+            self.cursor = end
+
+    def _advance(self, end: int) -> None:
+        """Scan preceding text once, never search backward for a flow or fence opener."""
+        while token := _YAML_CONTEXT_TOKEN.search(self.value, self.cursor, end):
+            self.cursor = token.end()
+            mark = token[0]
+            if marks := token["fence"]:
+                self._fence_token(marks, end)
+            elif self.quote:
+                if mark == self.quote:
+                    self.quote = ""
+            elif mark == "#":
+                self.cursor = cast("re.Match[str]", _YAML_LINE_TAIL.match(self.value, self.cursor, end)).end()
+            elif mark in ("'", '"') and self._can_open_quote(token.start()):
+                self.quote = mark
+            elif mark in {"{", "["}:
+                self.flow.append("}" if mark == "{" else "]")
+            elif self.flow and mark == self.flow[-1]:
+                self.flow.pop()
+        self.cursor = end
+
+    def _can_open_quote(self, position: int) -> bool:
+        return position == 0 or self.value[position - 1] in " \t:[{,?" + _YAML_LINE_BREAKS
+
+    def ends_tag(self, position: int, key_start: int, *, inline: bool) -> bool:
+        """Accept a matched flow closer or a definite block/document boundary on the next content line."""
+        if inline:
+            self._advance(key_start)
+            return bool(self.flow and not self.quote and self.value[position] == self.flow[-1])
+        line = self.next_content(position)
+        if line == len(self.value):
+            return True
+        match = _YAML_BLOCK_BOUNDARY.match(self.value, line)
+        if match is None:
+            return False
+        indent = len(match["indent"])
+        if match["marker"]:
+            return indent == 0
+        self._advance(key_start)
+        if (marks := match["fence"]) and self.fence:
+            return indent <= 3 and match["indent"] == " " * indent and marks.startswith(self.fence)
+        key_indent = _block_key_indent(self.value, key_start)
+        return not self.flow and not self.quote and key_indent is not None and indent <= key_indent
 
 
-def _yaml_scalar_start(
+def _yaml_decorated_span(
     value: str,
     start: int,
     key_start: int,
     *,
-    next_ws: Callable[[int], int],
-    continues: Callable[[int, int], bool],
-) -> int | None:
-    """Skip YAML node properties, or return None if the value may not be a single inline scalar."""
-    pos = start
-    markers = ""
-    while pos < len(value) and (marker := value[pos]) in "&!":
-        if marker in markers:  # YAML permits one anchor and one tag.
-            return None
-        markers += marker
-        end = pos = next_ws(pos)
-        while pos < len(value) and value[pos] in " \t":
-            pos += 1
-        if pos < len(value) and value[pos] in _YAML_LINE_BREAKS:
-            if (
-                "&" in markers
-                or (key_indent := _block_key_indent(value, key_start)) is None
-                or continues(pos, key_indent)
-            ):
-                return None
-            return start  # A tag-like password can be redacted on its own.
-        if pos == end:
-            return None if "&" in markers else start
-    if pos == len(value) or value[pos] == "#" or _YAML_BLOCK_SCALAR_INDICATOR.match(value, pos):
-        return None
-    return pos
+    quoted_key: bool,
+    context: _YamlTagContext,
+) -> tuple[int, int | None, int]:
+    """Mask a decorated scalar with a known end, or withhold it through EOF rather than guessing."""
+    unknown = (start, None, len(value))
+    marker = value[start]
+    if marker not in "&!":
+        return unknown
+    property_pattern, other_pattern = (_YAML_TAG, _YAML_ANCHOR) if marker == "!" else (_YAML_ANCHOR, _YAML_TAG)
+    prop = property_pattern.match(value, start)
+    if prop is None:
+        return unknown
+    end = prop.end()
+    scalar = cast("re.Match[str]", _YAML_PROPERTY_GAP.match(value, end)).end()
+    other = other_pattern.match(value, scalar) if scalar > end else None
+    if scalar > end:
+        if other is not None:
+            scalar = cast("re.Match[str]", _YAML_PROPERTY_GAP.match(value, other.end())).end()
+            if scalar == other.end():
+                return unknown
+        if quoted := _YAML_QUOTED_SCALAR.match(value, scalar):
+            end = quoted.end()
+            return start, end, end
+    if (
+        marker == "!"
+        and other is None
+        and (
+            end == len(value)
+            or (
+                quoted_key
+                and scalar < len(value)
+                and value[scalar] in "]}"
+                and context.ends_tag(scalar, key_start, inline=True)
+            )
+            or (
+                (line_end := _YAML_TAG_LINE_END.match(value, end))
+                and context.ends_tag(line_end.end(), key_start, inline=False)
+            )
+        )
+    ):
+        return start, end, end
+    return unknown
 
 
 def _rest_of_text_span(value: str, start: int) -> tuple[int, None, int] | None:
@@ -556,20 +643,6 @@ def _assignment_value_span(
     return (value_start, value_end, value_end) if value_end > value_start else None
 
 
-def _yaml_scalar_end(value: str, start: int) -> int | None:
-    """Only a closed, single-line quoted scalar has a safe end without parsing the surrounding YAML."""
-    if value[start] == "'":
-        # Backslashes are literal in YAML single quotes; doubled quotes will fail the boundary check.
-        quoted = _YAML_SINGLE_QUOTED_SCALAR.match(value, start)
-    elif value[start] == '"':
-        quoted = _QUOTED_VALUE_PATTERNS['"'].match(value, start)
-        if quoted is None or not quoted.group("close") or _YAML_LINE_BREAK_PATTERN.search(value, start, quoted.end()):
-            return None
-    else:
-        return None
-    return quoted.end() if quoted and _YAML_QUOTED_SCALAR_BOUNDARY.match(value, quoted.end()) else None
-
-
 def _replace_spans_with_redaction(value: str, spans: list[tuple[int, int]]) -> str:
     if not spans:
         return value
@@ -588,12 +661,7 @@ def _redact_secret_assignments(value: str, *, document: bool) -> tuple[str, bool
     incomplete = False
     literal_terminator = _forward_match_start(_ASSIGNMENT_VALUE_TERMINATOR_PATTERN, value)
     next_assignment = _forward_match_start(_NEXT_ASSIGNMENT_PATTERN, value)
-    next_ws = _forward_match_start(_WHITESPACE_PATTERN, value)
-    next_yaml_content_line = _forward_match_start(_YAML_CONTENT_LINE, value)
-
-    def yaml_continues(line_break: int, key_indent: int) -> bool:
-        start = next_yaml_content_line(line_break + 1)
-        return start < len(value) and not _is_yaml_block_boundary(value, start, key_indent)
+    yaml_context = _YamlTagContext(value) if document else None
 
     def unquoted_value_end(value_start: int) -> int:
         return min(literal_terminator(value_start), next_assignment(value_start))
@@ -604,51 +672,44 @@ def _redact_secret_assignments(value: str, *, document: bool) -> tuple[str, bool
         classification = _classify_key(prefix_match.group("key"))
         if not classification.is_secret:
             continue
+        key_quote, key_close = prefix_match.group("open", "close")
         if (
-            document
+            yaml_context is not None
             and prefix_match.group("sep") == ":"
-            and 0 < search_start < len(value)
-            and (value[search_start - 1] in " \t" or prefix_match.group("close"))
+            and search_start < len(value)
+            and (value[search_start - 1] in " \t" or key_close)
+            and (value[search_start] in "&!#" or _YAML_BLOCK_SCALAR_INDICATOR.match(value, search_start))
         ):
-            scalar_start = _yaml_scalar_start(
+            value_start, end, search_start = _yaml_decorated_span(
                 value,
                 search_start,
                 prefix_match.start(),
-                next_ws=next_ws,
-                continues=yaml_continues,
+                quoted_key=bool(key_quote) and key_quote == key_close,
+                context=yaml_context,
             )
-            if scalar_start != search_start:
-                scalar_end = None if scalar_start is None else _yaml_scalar_end(value, scalar_start)
-                if scalar_end is None:
-                    # The value may sit in a YAML fragment or a code fence; don't guess where its body ends.
-                    spans.append((search_start, len(value)))
-                    incomplete = True
-                    break
-                spans.append((search_start, scalar_end))
-                search_start = scalar_end
+            value_end = len(value) if end is None else end
+        else:
+            value_span = _assignment_value_span(
+                value,
+                search_start,
+                key_quote="" if key_close else key_quote,
+                unquoted_value_end=unquoted_value_end,
+            )
+            if value_span is None:
                 continue
-
-        value_span = _assignment_value_span(
-            value,
-            search_start,
-            key_quote="" if prefix_match.group("close") else prefix_match.group("open"),
-            unquoted_value_end=unquoted_value_end,
-        )
-        if value_span is None:
-            continue
-        value_start, end, search_start = value_span
-        value_end = len(value) if end is None else end
-        if (
-            classification.normalized == "authorization"
-            and value_end - value_start <= len(f"bearer {REDACTED}")
-            and value[value_start:value_end].lower() in {"basic", "bearer", f"bearer {REDACTED}"}
-        ) or (
-            classification.normalized == "id_token"
-            and _ID_TOKEN_PERMISSION_PATTERN.match(value, value_start, value_end)
-        ):
-            # A value that is not a credential may still hold later assignments, as the rest of a text does.
-            search_start = value_start
-            continue
+            value_start, end, search_start = value_span
+            value_end = len(value) if end is None else end
+            if (
+                classification.normalized == "authorization"
+                and value_end - value_start <= len(f"bearer {REDACTED}")
+                and value[value_start:value_end].lower() in {"basic", "bearer", f"bearer {REDACTED}"}
+            ) or (
+                classification.normalized == "id_token"
+                and _ID_TOKEN_PERMISSION_PATTERN.match(value, value_start, value_end)
+            ):
+                # A value that is not a credential may still hold later assignments, as the rest of a text does.
+                search_start = value_start
+                continue
         spans.append((value_start, value_end))
         incomplete |= end is None
 

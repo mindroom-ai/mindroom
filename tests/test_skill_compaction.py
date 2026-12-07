@@ -222,6 +222,8 @@ async def test_large_context_reads_long_skill_and_support_files(
     support = [
         "Supporting evidence.\n" * 5_100 + f"Last rule in support file {index}.\n" for index in range(support_count)
     ]
+    credential_block = '```yaml\npassword: &shared "anchored-example"\ntoken: !standalone-example\n```\n'
+    support[0] = credential_block + support[0]
     for index, text in enumerate(support):
         (skill / f"support-{index}.md").write_text(text)
     replacement = _plan(_markdown(body="Last markdown rule."))
@@ -235,7 +237,11 @@ async def test_large_context_reads_long_skill_and_support_files(
     prompt = request.messages[-1].get_content_string()
     assert markdown.replace("PASSWORD=example", f"PASSWORD={REDACTED}") in prompt
     assert "PASSWORD=example" not in prompt
-    assert all(text in prompt for text in support)
+    masked_support = support[0].replace('&shared "anchored-example"', REDACTED).replace("!standalone-example", REDACTED)
+    assert masked_support in prompt
+    assert "anchored-example" not in prompt
+    assert "standalone-example" not in prompt
+    assert all(text in prompt for text in support[1:])
     assert (skill / "SKILL.md").read_text() == replacement.skill_md
 
 
@@ -309,28 +315,6 @@ def test_later_yaml_credentials_leave_skill_evidence_incomplete(library: _Librar
     assert f"password: {REDACTED}\n[File truncated: evidence limit or redaction.]" in evidence
     assert "synthetic-value" not in evidence
     assert "Last rule." not in evidence
-
-
-@pytest.mark.parametrize(
-    ("prefix", "value", "suffix"),
-    [
-        pytest.param("password: ", '&shared "example-value"', "\nLast rule.\n", id="anchor"),
-        pytest.param("```yaml\npassword: ", "!example", "\n```\nLast rule.\n", id="tag-before-fence"),
-    ],
-)
-def test_inline_yaml_credential_is_masked_in_skill_file_excerpt(
-    tmp_path: Path,
-    prefix: str,
-    value: str,
-    suffix: str,
-) -> None:
-    """Masking a single-line credential keeps the rest of the skill evidence complete."""
-    (tmp_path / "runbook.md").write_text(f"{prefix}{value}{suffix}")
-    skill_fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        assert compaction._file_excerpt(skill_fd, "runbook.md", 4_000) == (f"{prefix}{REDACTED}{suffix}", False)
-    finally:
-        os.close(skill_fd)
 
 
 @pytest.mark.asyncio

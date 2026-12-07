@@ -365,44 +365,15 @@ async def test_a_subagent_reports_what_it_says_and_calls_as_progress(tmp_path: P
     ) -> TurnResult:
         assert sinks.on_attempt_start is not None
         sinks.on_attempt_start("child-run", ctx.active_model_name)
-        await observe_child_event(TextDelta("Reading "))
-        await observe_child_event(TextDelta("the logs."))
+        first = "Reading the logs.\npassword=" + "x" * 9_000
+        second = "y" * 2_000 + "\nready"
+        await observe_child_event(TextDelta(first))
+        await observe_child_event(TextDelta(second))
         await observe_child_event(
             ToolStarted(ToolExecution(tool_call_id="call-1", tool_name="lookup", tool_args={}).call),
         )
-        return TurnResult("done")
-
-    with (
-        tool_runtime_context(context),
-        tool_progress_reporter(reports.append),
-        patch("mindroom.ai.ai_response", side_effect=talking_child),
-    ):
-        await tools.run_subagent(agent_name="child", task="Inspect the logs")
-
-    assert reports[:2] == ["Reading ", "Reading the logs."]
-    assert re.fullmatch(r"Reading the logs\.\nCalling lookup \(started \d\d:\d\d:\d\d UTC\)\n", reports[2])
-    assert len(reports) == 3
-
-
-@pytest.mark.asyncio
-async def test_a_subagents_progress_masks_split_credentials_and_latches_at_the_input_limit(tmp_path: Path) -> None:
-    """Progress keeps credential context across text deltas, then withholds output past the scan budget."""
-    tools, config, runtime_paths = _tools(tmp_path)
-    context = _delegate_runtime_context(config, runtime_paths, execution_identity=_identity())
-    reports: list[str] = []
-
-    async def talking_child(
-        ctx: ResponseTurnContext,
-        *_args: object,
-        sinks: TurnSinks,
-        **_kwargs: object,
-    ) -> TurnResult:
-        assert sinks.on_attempt_start is not None
-        sinks.on_attempt_start("child-run", ctx.active_model_name)
-        first = "info\n" * 1600 + "Bearer DEMO_FIRST"
-        second = "SECOND\nready"
-        for text in (first, second, "x" * (REDACTION_MAX_TEXT_INPUT_CHARS - len(first + second) + 1), "later"):
-            await observe_child_event(TextDelta(text))
+        await observe_child_event(TextDelta("x" * REDACTION_MAX_TEXT_INPUT_CHARS))
+        await observe_child_event(TextDelta("later"))
         return TurnResult("done")
 
     with (
@@ -412,12 +383,10 @@ async def test_a_subagents_progress_masks_split_credentials_and_latches_at_the_i
     ):
         await tools.run_subagent(agent_name="child", task="Inspect the logs")
 
-    assert [report.rsplit("info\n", 1)[-1] for report in reports] == [
-        f"Bearer {REDACTED}",
-        f"Bearer {REDACTED}\nready",
-        REDACTION_FAILED,
-        REDACTION_FAILED,
-    ]
+    prefix = f"Reading the logs.\npassword={REDACTED}"
+    assert reports[:2] == [prefix, prefix + "\nready"]
+    assert re.fullmatch(re.escape(prefix) + r"\nready\nCalling lookup \(started \d\d:\d\d:\d\d UTC\)\n", reports[2])
+    assert reports[3:] == [REDACTION_FAILED, REDACTION_FAILED]
 
 
 @pytest.mark.asyncio

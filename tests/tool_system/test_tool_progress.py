@@ -2,21 +2,20 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import asyncio
+from unittest.mock import patch
 
 import pytest
 
 from mindroom.constants import REDACTION_MAX_TEXT_INPUT_CHARS
 from mindroom.redaction import REDACTED, REDACTION_FAILED
 from mindroom.tool_system.progress import (
-    cap_progress,
+    LatestProgress,
+    append_bounded_text,
     report_tool_progress,
     shown_progress,
     tool_progress_reporter,
 )
-
-if TYPE_CHECKING:
-    from collections.abc import Callable
 
 
 def test_a_nested_progress_reporter_keeps_its_reports_from_the_one_it_shadows() -> None:
@@ -55,7 +54,7 @@ def test_job_progress_masks_a_long_private_key_before_capping() -> None:
     tail = "\n" + "x" * (2000 - len(REDACTED) - 1)
     progress: list[str] = []
 
-    with tool_progress_reporter(lambda text: progress.append(cap_progress(text))):
+    with tool_progress_reporter(lambda text: progress.append(shown_progress(text, limit=2_000))):
         report_tool_progress("setup\n" * 800 + key + tail)
 
     assert progress == [REDACTED + tail]
@@ -72,7 +71,55 @@ def test_reporter_preserves_the_whole_report_up_to_the_scan_limit() -> None:
     assert seen == [report, REDACTION_FAILED]
 
 
-@pytest.mark.parametrize("display", [cap_progress, shown_progress])
-def test_display_helpers_withhold_uninspectable_reports(display: Callable[[str], str]) -> None:
-    """Direct callers of the display helpers cannot expose a tail from an oversized report either."""
-    assert display("x" * (REDACTION_MAX_TEXT_INPUT_CHARS + 1)) == REDACTION_FAILED
+def test_display_withholds_uninspectable_reports() -> None:
+    """Direct callers of the display helper cannot expose a tail from an oversized report either."""
+    assert shown_progress("x" * (REDACTION_MAX_TEXT_INPUT_CHARS + 1)) == REDACTION_FAILED
+
+
+@pytest.mark.parametrize(
+    ("previous", "delta", "expected"),
+    [("", "x" * (REDACTION_MAX_TEXT_INPUT_CHARS + 1), None), (None, "later", None), ("x", "", "x")],
+)
+def test_bounded_append(previous: str | None, delta: str, expected: str | None) -> None:
+    """An oversized initial delta is withheld without dropping context or reopening the run."""
+    assert append_bounded_text(previous, delta) == expected
+
+
+@pytest.mark.asyncio
+async def test_latest_slot_coalesces_a_blocked_reader_and_keeps_empty_reports() -> None:
+    """Burst writes need one queued wake, and a wake that races with an opportunistic read is harmless."""
+    loop = asyncio.get_running_loop()
+    slot = LatestProgress(loop)
+    changed = slot.changed
+    assert changed is not None
+    with patch.object(loop, "call_soon_threadsafe", wraps=loop.call_soon_threadsafe) as schedule:
+        for index in range(1_000):
+            slot.report(f"step {index}")
+        assert schedule.call_count == 1
+        assert len(schedule.call_args.args) == 1  # No queued reference to a report body.
+    assert not changed.is_set()
+    assert slot.read() == slot.take() == "step 999"
+    await asyncio.sleep(0)
+    assert not changed.is_set()
+
+    slot.report("")
+    await asyncio.wait_for(changed.wait(), timeout=5)
+    slot.seal()
+    slot.report("too late")
+    assert slot.take() == ""
+    assert not changed.is_set()
+    assert slot.take() is None
+
+
+def test_latest_slot_drops_pending_and_ignores_reports_after_loop_close() -> None:
+    """A real closed loop cannot wake a reader or retain the last write of a late-running thread."""
+    loop = asyncio.new_event_loop()
+    slot = LatestProgress(loop)
+    slot.report("pending")
+    loop.close()
+    with patch.object(loop, "call_soon_threadsafe", wraps=loop.call_soon_threadsafe) as schedule:
+        slot.report("late")
+    schedule.assert_not_called()
+    assert slot.read() is None
+    assert slot.changed is not None
+    assert not slot.changed.is_set()
