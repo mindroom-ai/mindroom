@@ -16,6 +16,7 @@ from mindroom.logging_config import get_logger
 from mindroom.matrix.device_identity import PinnedMatrixDevice
 from mindroom.matrix.olm_to_device import (
     ToDeviceAdmission,
+    ToDeviceDroppedError,
     authenticated_sender_matches,
     pinned_authenticated_sender,
     register_admitted_to_device_callback,
@@ -54,14 +55,6 @@ class _Request:
     request_id: str
     room_id: str
     thread_id: str | None
-
-
-class _DroppedError(Exception):
-    """A request this device declines; by design, the client receives no reply."""
-
-    def __init__(self, *, reason: str) -> None:
-        super().__init__(reason)
-        self.reason = reason
 
 
 def _is_request(event: object) -> TypeIs[nio.AuthenticatedToDeviceEvent]:
@@ -179,7 +172,7 @@ class _Receiver:
         thread_id = request.thread_id
         if root_first and thread_id is not None:
             if (denial := await model_picker_thread_root_denial(self.client, request.room_id, thread_id)) is not None:
-                raise _DroppedError(reason=denial)
+                raise ToDeviceDroppedError(reason=denial)
             thread_id = None
         scope = await validate_model_picker_scope(
             client=self.client,
@@ -192,7 +185,7 @@ class _Receiver:
             recheck_membership=False,
         )
         if isinstance(scope, str):
-            raise _DroppedError(reason=scope)
+            raise ToDeviceDroppedError(reason=scope)
         return scope
 
     def _selection(self, request: _Request, config: Config, scope: ModelPickerScope) -> dict[str, object]:
@@ -221,9 +214,9 @@ class _Receiver:
         """Send the catalog and return its model count, or raise why the request is dropped."""
         config = self.config_getter()
         if len(config.models) > _MAX_MODELS:
-            raise _DroppedError(reason="too_many_models")
+            raise ToDeviceDroppedError(reason="too_many_models")
         if not authenticated_sender_matches(self.client, event, target):
-            raise _DroppedError(reason="sender_device_changed")
+            raise ToDeviceDroppedError(reason="sender_device_changed")
         scope = await self._scope(event, request, config)
         entries, revision = await self.catalog.snapshot(config)
         content: dict[str, object] = {
@@ -240,18 +233,18 @@ class _Receiver:
             content["thread_id"] = request.thread_id
         # Match the transport's default JSON representation, including escapes.
         if len(json.dumps(content).encode("utf-8")) > _MAX_RESPONSE_BYTES:
-            raise _DroppedError(reason="response_too_large")
+            raise ToDeviceDroppedError(reason="response_too_large")
 
         # Authorize at the NIO handoff; NIO owns preparation and delivery retries.
         if self.config_getter() is not config:
-            raise _DroppedError(reason="config_changed")
+            raise ToDeviceDroppedError(reason="config_changed")
         # Reprove the root first so the final membership read catches departures during that lookup.
         if await self._scope(event, request, config, root_first=True) != scope:
-            raise _DroppedError(reason="scope_changed")
+            raise ToDeviceDroppedError(reason="scope_changed")
         if self.config_getter() is not config:
-            raise _DroppedError(reason="config_changed")
+            raise ToDeviceDroppedError(reason="config_changed")
         if not authenticated_sender_matches(self.client, event, target):
-            raise _DroppedError(reason="sender_device_changed")
+            raise ToDeviceDroppedError(reason="sender_device_changed")
         await send_encrypted_to_device(
             self.client,
             target,
@@ -261,44 +254,24 @@ class _Receiver:
         return len(entries)
 
     async def on_event(self, event: nio.AuthenticatedToDeviceEvent) -> None:
-        request = _parse(event)
-        if request is None:
+        if (request := _parse(event)) is None:
             return
-        key = (event.sender, event.authenticated_sender.device_id, request)
-        admitted = self.admission.active.get(key)
-        if admitted is None:
-            return
-        deadline, target = admitted
-        received = deadline - _DEADLINE_SECONDS
-        deadline_scope = asyncio.timeout(max(0, deadline - time.monotonic()))
-        try:
-            async with deadline_scope:
-                model_count = await self._respond(event, request, target)
-        except _DroppedError as dropped:
-            _drop(event, request, dropped.reason, received)
-        except asyncio.CancelledError:
-            # Shutdown or restart cancels the task mid-request. Only the awaited
-            # body can raise it: the outcome handlers never await, so no request
-            # logs twice.
-            _drop(event, request, "cancelled", received)
-            raise
-        except Exception as exc:
-            # An inner TimeoutError, such as an upload timeout, is an error, not this deadline.
-            if isinstance(exc, TimeoutError) and deadline_scope.expired():
-                _drop(event, request, "timeout", received)
-                return
-            # Operational unavailability is a timeout to the client, never a
-            # partial catalog or a provider/configuration error disclosure.
-            logger.warning(
+        await self.admission.run_admitted(
+            (event.sender, event.authenticated_sender.device_id, request),
+            lambda target: self._respond(event, request, target),
+            on_drop=lambda reason, received: _drop(event, request, reason, received),
+            on_error=lambda exc, received: logger.warning(
                 "model_catalog_dropped",
                 reason="error",
                 error_type=type(exc).__name__,
                 **_log_context(event, request, received),
-            )
-        else:
-            logger.info("model_catalog_answered", model_count=model_count, **_log_context(event, request, received))
-        finally:
-            self.admission.active.pop(key, None)
+            ),
+            on_answered=lambda count, received: logger.info(
+                "model_catalog_answered",
+                model_count=count,
+                **_log_context(event, request, received),
+            ),
+        )
 
 
 def register_model_catalog_receiver(
