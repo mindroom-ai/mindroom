@@ -39,6 +39,7 @@ if TYPE_CHECKING:
     from mindroom.hooks.context import (
         CustomEventContext,
         ToolAfterCallContext,
+        ToolBeforeBatchContext,
         ToolBeforeCallContext,
         ToolEnvironmentContext,
         ToolResultTransformContext,
@@ -236,6 +237,57 @@ async def active(ctx):
     assert base.automations.get("sample_check") is not None
     assert base.with_callbacks(callbacks).automations is base.automations
     assert all(entry.plugin_name == "greet" for entry in base.hooks_for("tool:result_transform"))
+
+
+async def test_headless_subagent_custom_events_require_child_tool_call(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A delegated turn cannot use its parent's scope before a child tool call starts."""
+    provider = ScriptedProvider([[("run_subagent", {"agent_name": "coder", "task": "Greet"})], [("greet", {})]])
+    provider.install(monkeypatch)
+    event = "greet:delegated_tool"
+    correlations: dict[str, str] = {}
+    events: list[tuple[object, str]] = []
+    rejected: list[str] = []
+
+    @hook(event)
+    async def observe(ctx: CustomEventContext) -> None:
+        events.append((ctx.payload["phase"], ctx.correlation_id))
+
+    @hook("tool:before_batch")
+    async def plan(ctx: ToolBeforeBatchContext) -> None:
+        if any(call.tool_name == "greet" for call in ctx.calls):
+            correlations["child"] = ctx.correlation_id
+            try:
+                await emit_custom_event("greet", event, {"phase": "child batch"})
+            except RuntimeError as error:
+                rejected.append(str(error))
+
+    @hook("tool:before_call")
+    async def before(ctx: ToolBeforeCallContext) -> None:
+        if ctx.tool_name == "run_subagent":
+            correlations["parent"] = ctx.correlation_id
+        elif ctx.tool_name == "greet":
+            await emit_custom_event("greet", event, {"phase": "child call"})
+
+    @hook("tool:after_call")
+    async def after(ctx: ToolAfterCallContext) -> None:
+        if ctx.tool_name == "run_subagent":
+            await emit_custom_event("greet", event, {"phase": "parent call"})
+
+    result = await run_turn(
+        _config_for(_plugin(tmp_path / "greet"), delegate_to=["coder"]),
+        agent="coder",
+        prompt="go",
+        storage=tmp_path / "state",
+        hooks=[plan, before, after, observe],
+    )
+
+    assert result.completed
+    assert correlations["child"] != correlations["parent"]
+    assert events == [("child call", correlations["child"]), ("parent call", correlations["parent"])]
+    assert rejected == ["emit_custom_event() requires an active tool runtime context"]
 
 
 async def test_task_inheriting_tool_hook_scope_cannot_emit_after_headless_turn(

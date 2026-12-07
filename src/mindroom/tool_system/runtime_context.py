@@ -1055,9 +1055,14 @@ def tool_runtime_context(context: ToolRuntimeContext | None) -> Iterator[None]:
 
 @contextmanager
 def detached_tool_scope(identity: ToolExecutionIdentity | None) -> Iterator[None]:
-    """Run as ``identity`` outside any Matrix conversation, clearing the context of one that encloses this scope."""
+    """Run as ``identity`` without inheriting a Matrix context or a detached custom-event scope."""
     with tool_runtime_context(None), bind_detached_execution_identity(identity):
-        yield
+        # Batch hooks can run here before a new tool call replaces the enclosing call frame.
+        token = _DETACHED_CUSTOM_EVENT_SCOPE.set(None)
+        try:
+            yield
+        finally:
+            _DETACHED_CUSTOM_EVENT_SCOPE.reset(token)
 
 
 @contextmanager

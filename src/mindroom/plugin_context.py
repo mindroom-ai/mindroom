@@ -120,7 +120,7 @@ def current_plugin_context(plugin_name: str) -> PluginContext:
             pin_generation=True,
         )
     msg = (
-        "current_plugin_context() needs a tool call in a Matrix conversation or a mapped /v1 request"
-        " (API key mapped to a user)"
+        "current_plugin_context() needs a tool call in a Matrix conversation, a mapped /v1 request"
+        " (API key mapped to a user), or a headless run"
     )
     raise RuntimeError(msg)

@@ -283,9 +283,9 @@ def test_matrix_tool_plugin_context_keeps_captured_settings_until_revoked(tmp_pa
     assert not (runtime_paths.storage_root / "plugins" / "demo").exists()
 
 
-def test_current_plugin_context_error_names_mapped_v1_requests() -> None:
-    """The diagnostic must not suggest that any OpenAI-compatible API key grants plugin context."""
-    with pytest.raises(RuntimeError, match="mapped /v1 request"):
+def test_current_plugin_context_error_names_supported_tool_calls() -> None:
+    """The diagnostic lists the supported invocation paths and qualifies the API path."""
+    with pytest.raises(RuntimeError, match=r"Matrix conversation.*mapped /v1 request.*headless run"):
         current_plugin_context("demo")
 
 
