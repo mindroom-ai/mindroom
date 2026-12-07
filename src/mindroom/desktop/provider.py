@@ -8,6 +8,7 @@ import sys
 import time
 import unicodedata
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import TYPE_CHECKING, Any, Protocol
 
 from mindroom.desktop import macos_capture, macos_imageio, macos_input, macos_paste
@@ -28,6 +29,7 @@ from mindroom.desktop.accessibility import (
     create_accessibility_backend,
     rect_inside,
     require_app_input_access,
+    require_app_observation_access,
     require_safe_app_access,
 )
 from mindroom.desktop.displays import DisplayGeometry, DisplayMappingError, display_for_region, macos_displays
@@ -391,6 +393,7 @@ class PyAutoGuiDesktopProvider:
         self._display_geometry = macos_displays if sys.platform == "darwin" else self._primary_display_geometry
         self._max_screenshot_width = max_screenshot_width
         self._jpeg_quality = jpeg_quality
+        self._allowed_app_ids = allowed_app_ids
         self._accessibility = accessibility_backend or create_accessibility_backend(
             allowed_app_ids,
             self._screen_size,
@@ -498,6 +501,7 @@ class PyAutoGuiDesktopProvider:
         *,
         screen_width: int,
         screen_height: int,
+        before_capture: Callable[[], None],
     ) -> tuple[macos_imageio.EncodedCapture | None, PillowImage | None]:
         _validate_region(region, screen_width=screen_width, screen_height=screen_height)
         if refusal := app_access_refusal(PRIMARY_SCREEN_APP_ID):
@@ -511,8 +515,10 @@ class PyAutoGuiDesktopProvider:
                 screen_height=screen_height,
                 max_width=self._max_screenshot_width,
                 jpeg_quality=self._jpeg_quality,
+                before_capture=before_capture,
             )
         else:
+            before_capture()
             image = self._capture_screen()
             source_width, source_height = image.size
             left = round(region.x * source_width / screen_width)
@@ -528,6 +534,8 @@ class PyAutoGuiDesktopProvider:
         self,
         target: AccessibilityCapture,
         region: DesktopRect,
+        *,
+        before_capture: Callable[[], None],
     ) -> tuple[macos_imageio.EncodedCapture | None, PillowImage | None]:
         assert target.process_id is not None
         if self._capture_app_window is None:
@@ -542,7 +550,9 @@ class PyAutoGuiDesktopProvider:
                 allow_xpc_panel=target.allow_xpc_panel,
                 max_width=self._max_screenshot_width,
                 jpeg_quality=self._jpeg_quality,
+                before_capture=before_capture,
             )
+        before_capture()
         return (
             None,
             self._capture_app_window(
@@ -560,14 +570,16 @@ class PyAutoGuiDesktopProvider:
         region = target.state.window
         screen_width, screen_height = self._screen_size()
         display = self._mapped_display(region)
+        before_capture = partial(require_app_observation_access, app_id, self._allowed_app_ids)
         if target.process_id is None:
             encoded, image = self._capture_primary_screen_region(
                 region,
                 screen_width=screen_width,
                 screen_height=screen_height,
+                before_capture=before_capture,
             )
         else:
-            encoded, image = self._capture_target_window_region(target, region)
+            encoded, image = self._capture_target_window_region(target, region, before_capture=before_capture)
         if self._mapped_display(region) != display:
             msg = "The display changed during capture; request fresh app state."
             raise DesktopProviderError(msg)
@@ -1586,15 +1598,18 @@ def _validate_region(region: DesktopRect, *, screen_width: int, screen_height: i
         raise DesktopProviderError(msg)
 
 
-def _capture_macos_primary_screen_cgimage() -> object:
+def _capture_macos_primary_screen_cgimage(*, before_capture: Callable[[], None] | None = None) -> object:
     """Capture the primary macOS display as a raw ``CGImage``."""
     import Quartz  # noqa: PLC0415
 
     if not Quartz.CGPreflightScreenCaptureAccess():  # ty: ignore[missing-attribute]
         msg = "macOS Screen Recording permission is required for desktop screenshots."
         raise DesktopProviderError(msg)
+    display_id = int(Quartz.CGMainDisplayID())  # ty: ignore[missing-attribute]
+    if before_capture is not None:
+        before_capture()
     try:
-        return macos_capture.capture_display(int(Quartz.CGMainDisplayID()))  # ty: ignore[missing-attribute]
+        return macos_capture.capture_display(display_id)
     except macos_capture.MacOSCaptureError as exc:
         raise DesktopProviderError(str(exc)) from exc
 
@@ -1611,9 +1626,10 @@ def _capture_macos_primary_screen_fast(
     screen_height: int,
     max_width: int,
     jpeg_quality: int,
+    before_capture: Callable[[], None],
 ) -> tuple[macos_imageio.EncodedCapture | None, PillowImage | None]:
     """Use native CoreGraphics crop + ImageIO JPEG fast-path, falling back to Pillow."""
-    cg_image = _capture_macos_primary_screen_cgimage()
+    cg_image = _capture_macos_primary_screen_cgimage(before_capture=before_capture)
     target_cg: object | None = cg_image
     needs_crop = not (
         region.x == 0 and region.y == 0 and region.width == screen_width and region.height == screen_height
@@ -1653,6 +1669,7 @@ def _capture_macos_window_cgimage(
     *,
     attached_sheets: tuple[AttachedSheetCapture, ...] = (),
     allow_xpc_panel: bool = False,
+    before_capture: Callable[[], None] | None = None,
 ) -> object:
     """Capture the one Core Graphics window matching the revalidated AX target as a raw ``CGImage``."""
     import Quartz  # noqa: PLC0415
@@ -1667,6 +1684,8 @@ def _capture_macos_window_cgimage(
         expected_window_id=window_id,
         allow_xpc_panel=allow_xpc,
     )
+    if before_capture is not None:
+        before_capture()
     try:
         cg_image = macos_capture.capture_window(
             resolved_window_id,
@@ -1719,6 +1738,7 @@ def _capture_macos_window_fast(
     allow_xpc_panel: bool = False,
     max_width: int,
     jpeg_quality: int,
+    before_capture: Callable[[], None],
 ) -> tuple[macos_imageio.EncodedCapture | None, PillowImage | None]:
     """Encode a captured macOS window ``CGImage`` directly via ImageIO, falling back to Pillow."""
     cg_image = _capture_macos_window_cgimage(
@@ -1727,6 +1747,7 @@ def _capture_macos_window_fast(
         window_id,
         attached_sheets=attached_sheets,
         allow_xpc_panel=allow_xpc_panel,
+        before_capture=before_capture,
     )
     encoded = macos_imageio.encode_cgimage_to_jpeg(cg_image, max_width=max_width, jpeg_quality=jpeg_quality)
     if encoded is not None:

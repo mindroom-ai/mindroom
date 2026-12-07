@@ -14,6 +14,7 @@ from PIL import Image
 
 from mindroom.desktop import macos_input
 from mindroom.desktop.accessibility import (
+    PRIMARY_SCREEN_APP_ID,
     AccessibilityActionOutcomeUnknownError,
     AccessibilityCapture,
     AccessibilityElement,
@@ -23,6 +24,7 @@ from mindroom.desktop.accessibility import (
     DesktopRect,
     ElementActionTarget,
     KeyboardTarget,
+    desktop_app_scope,
 )
 from mindroom.desktop.displays import DisplayGeometry, DisplayMappingError
 from mindroom.desktop.gui_actions import execute_batch_step, execute_fallback_control
@@ -417,6 +419,7 @@ def _provider() -> tuple[PyAutoGuiDesktopProvider, FakePyAutoGui, FakeAccessibil
     pyautogui = FakePyAutoGui()
     accessibility = FakeAccessibilityBackend()
     provider = object.__new__(PyAutoGuiDesktopProvider)
+    provider._allowed_app_ids = frozenset({"com.example.Editor", PRIMARY_SCREEN_APP_ID})
     provider._pyautogui = pyautogui
     provider._capture_screen = pyautogui.screenshot
     provider._capture_app_window = lambda _pid, region, _wid=None, **_kw: FakeImage(
@@ -1213,6 +1216,32 @@ def test_keypress_is_not_sent_after_the_allowed_app_loses_keyboard_focus() -> No
         provider.keypress(app_id="com.example.Editor", state_id="state-1", keys=["enter"])
 
     assert pyautogui.calls == []
+
+
+@pytest.mark.parametrize("app_id", ["com.example.Editor", PRIMARY_SCREEN_APP_ID])
+def test_capture_does_not_read_pixels_when_access_stops_during_display_lookup(app_id: str) -> None:
+    """A valid prepared capture cannot start after its display preflight ends desktop access."""
+    provider, _, backend = _provider()
+    if app_id == PRIMARY_SCREEN_APP_ID:
+        backend.process_id = None
+    stopped = False
+    display_geometry = provider._display_geometry
+
+    def stop_during_display_lookup() -> tuple[DisplayGeometry, ...]:
+        nonlocal stopped
+        stopped = True
+        return display_geometry()
+
+    provider._display_geometry = stop_during_display_lookup
+    provider._capture_screen = lambda: pytest.fail("Read screen pixels after Stop Access")
+    provider._capture_app_window = lambda *_args, **_kwargs: pytest.fail("Read window pixels after Stop Access")
+    with (
+        desktop_app_scope(lambda: "stopped" if stopped else "saved_apps"),
+        pytest.raises(AccessibilityError, match="Desktop access stopped") as exc,
+    ):
+        provider.screenshot(app_id=app_id, state_id="state-1")
+    assert exc.value.refusal is not None
+    assert exc.value.refusal.reason == "desktop_stopped"
 
 
 def test_capture_rejects_display_replacement_during_capture() -> None:

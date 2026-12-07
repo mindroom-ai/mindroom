@@ -822,6 +822,38 @@ def test_mac_chromium_ax_enablement_caches_by_pid_and_launch_date(monkeypatch: p
     assert services.app_attribute_calls == [(("app", 99), "AXManualAccessibility", True)]
 
 
+@pytest.mark.parametrize("attribute", ["AXManualAccessibility", "AXEnhancedUserInterface"])
+def test_mac_stop_during_ax_enablement_read_prevents_the_write(
+    monkeypatch: pytest.MonkeyPatch,
+    attribute: str,
+) -> None:
+    """Fence the write after a blocking read of either enablement attribute."""
+    backend, services, workspace = _fake_mac_backend()
+    app_id = workspace.applications[0].bundle_id = "com.google.Chrome"
+    backend._allowed_app_ids = frozenset({app_id})
+    read_attribute = services.AXUIElementCopyAttributeValue
+    stopped = False
+    writes_before_stop = []
+    if attribute == "AXEnhancedUserInterface":
+        services.app_attribute_errors["AXManualAccessibility"] = -25205
+        writes_before_stop.append((("app", 42), "AXManualAccessibility", True))
+
+    def stop_in_enablement_read(reference: object, name: str, unused: object) -> tuple[int, object | None]:
+        nonlocal stopped
+        if name == attribute:
+            stopped = True
+        return read_attribute(reference, name, unused)
+
+    monkeypatch.setattr(services, "AXUIElementCopyAttributeValue", stop_in_enablement_read)
+    with desktop_app_scope(lambda: "stopped" if stopped else "saved_apps"), pytest.raises(AccessibilityError) as exc:
+        backend.get_app_state(app_id)
+
+    assert stopped
+    assert exc.value.refusal is not None
+    assert exc.value.refusal.reason == "desktop_stopped"
+    assert services.app_attribute_calls == writes_before_stop
+
+
 def test_mac_element_scroll_rejects_bounds_outside_allowed_window() -> None:
     """Element-scoped pixel scrolling cannot land on a different visible application."""
     backend, services, _ = _fake_mac_backend()

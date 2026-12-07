@@ -853,6 +853,21 @@ class _StoredMacState:
     child_window_id: int | None | _UnsetType = _UNSET
 
 
+@dataclass(frozen=True, slots=True)
+class _GuardedAXEnablementServices:
+    """Guard enablement writes without replacing the shared AX services object."""
+
+    services: Any
+    before_write: Callable[[], None]
+
+    def __getattr__(self, name: str) -> Any:  # noqa: ANN401
+        return getattr(self.services, name)
+
+    def AXUIElementSetAttributeValue(self, reference: object, attribute: str, value: object) -> int:  # noqa: N802
+        self.before_write()
+        return int(self.services.AXUIElementSetAttributeValue(reference, attribute, value))
+
+
 class _MacAccessibilityBackend:
     """macOS AXUIElement backend with exact app allowlisting and stale-state checks."""
 
@@ -2613,7 +2628,7 @@ class _MacAccessibilityBackend:
         """Enable AX for Chromium/Electron apps (and sparse unlisted apps), tracking flips for teardown."""
         self._require_allowed(app_id)
         return self._get_ax_tracker().ensure_enabled(
-            self._services,
+            _GuardedAXEnablementServices(self._services, partial(self._require_allowed, app_id)),
             application,
             app_id,
             allow_unlisted_probe=allow_unlisted_probe,
@@ -3465,7 +3480,7 @@ class _MacAccessibilityBackend:
         raise AccessibilityActionOutcomeUnknownError(msg)
 
     def _require_allowed(self, app_id: str) -> None:
-        _require_allowed_app(app_id, self._allowed_app_ids)
+        require_app_observation_access(app_id, self._allowed_app_ids)
 
 
 class _ScreenshotOnlyAccessibilityBackend:
@@ -3712,13 +3727,14 @@ class _ScreenshotOnlyAccessibilityBackend:
         self.element_for_action(app_id, state_id, element_index)
 
     def _require_primary(self, app_id: str) -> None:
-        _require_allowed_app(app_id, self._allowed_app_ids)
+        require_app_observation_access(app_id, self._allowed_app_ids)
         if app_id != PRIMARY_SCREEN_APP_ID:
             msg = "Semantic application accessibility is currently available only on macOS."
             raise AccessibilityError(msg)
 
 
-def _require_allowed_app(app_id: str, allowed_app_ids: frozenset[str]) -> None:
+def require_app_observation_access(app_id: str, allowed_app_ids: frozenset[str]) -> None:
+    """Require live app scope at an observation boundary without repeating OS probes."""
     scope = _require_observation_scope()
     if refusal := app_access_refusal(
         app_id,
@@ -4272,6 +4288,7 @@ __all__ = [
     "matches_wait_condition",
     "rect_inside",
     "require_app_input_access",
+    "require_app_observation_access",
     "require_safe_app_access",
     "state_fingerprint",
 ]
