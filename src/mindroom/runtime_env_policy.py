@@ -681,11 +681,13 @@ def scrub_active_service_venv_env(
     *,
     process_env: Mapping[str, str] | None = None,
     cwd: Path | None = None,
+    require_venv_for_uv_active: bool = True,
 ) -> dict[str, str]:
     """Remove service Python paths and uv runner state from a child env, leaving unrelated venvs alone.
 
     Supply ``process_env`` to drop inherited uv values in an ambient env, before layering explicit overrides.
-    Relative paths can only be checked once the child ``cwd`` is known.
+    Relative paths can only be checked once the child ``cwd`` is known. Defer the ``UV_ACTIVE`` check only
+    for intermediate environments, where the worker may still supply ``VIRTUAL_ENV``.
     """
     cleaned = dict(env)
     if process_env is not None:
@@ -694,7 +696,7 @@ def scrub_active_service_venv_env(
                 cleaned.pop(name, None)
     if roots := _active_service_venv_roots():
         _scrub_venv_paths(cleaned, roots, cwd)
-    if not cleaned.get("VIRTUAL_ENV"):
+    if require_venv_for_uv_active and not cleaned.get("VIRTUAL_ENV"):
         cleaned.pop("UV_ACTIVE", None)
     return cleaned
 

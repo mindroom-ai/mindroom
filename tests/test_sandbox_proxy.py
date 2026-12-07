@@ -4005,6 +4005,62 @@ async def test_proxy_shell_scrubs_primary_venv_after_call_overlay(
     assert request.execution_env.get("UV_PROJECT_ENVIRONMENT") == expected_venv
 
 
+@pytest.mark.parametrize("source", ["call", "ambient"])
+def test_proxy_shell_preserves_explicit_uv_active_for_prepared_worker(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    source: str,
+) -> None:
+    """The primary sends explicit UV_ACTIVE even though only the worker supplies VIRTUAL_ENV."""
+    monkeypatch.setenv("UV_ACTIVE", "1")
+    primary = resolve_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        storage_path=tmp_path / "primary",
+        process_env={"PATH": os.defpath, "UV_ACTIVE": "1"},
+    )
+    explicit = {"UV_ACTIVE": "1"} if source == "call" else {}
+    with collected_tool_environment(ToolEnvironment(values=explicit, pass_through=("*",))):
+        request, handle, _sandbox = sandbox_proxy_module._build_execute_request(
+            sandbox_proxy_module.WorkerStandIns(
+                tool_name="shell",
+                runtime_paths=primary,
+                credentials_manager=None,
+                tools=builtin_tool_registry(),
+                execution_env=build_execution_tool_env(
+                    "shell",
+                    primary,
+                    extra_env_passthrough="*",
+                    shell_process_env=primary.process_env,
+                ),
+                worker_target=_worker_target(primary, "shared", "code", _placed_identity()),
+            ),
+            worker_manager=_TrackingWorkerManager(),
+            function_name="run_shell_command",
+            wire_args=["true"],
+            wire_kwargs={},
+        )
+    assert handle is not None
+    assert "VIRTUAL_ENV" not in request.execution_env
+
+    runner = replace(primary, storage_root=tmp_path / "runner", process_env={})
+    paths = local_worker_state_paths_for_root(tmp_path / "worker")
+    paths.workspace.mkdir(parents=True)
+    call = execute_call(
+        runner,
+        prepared_worker=sandbox_worker_prep.PreparedWorkerRequest(handle, paths, paths.workspace),
+        **request.model_dump(exclude={"protocol"}),
+    )
+    launch, _ = sandbox_runner_module._shell_launch(
+        call,
+        lambda toolkit, process_environ: toolkit.command_launch(*call.request.args, process_environ=process_environ),
+    )
+
+    assert launch.env["VIRTUAL_ENV"] == str(paths.venv_dir)
+    assert launch.env.get("UV_ACTIVE") == explicit.get("UV_ACTIVE")
+    assert request.execution_env.get("UV_ACTIVE") == explicit.get("UV_ACTIVE")
+    assert request.environment.set_names == list(explicit)
+
+
 def test_dedicated_worker_runtime_config_resolves_include_tags(tmp_path: Path) -> None:
     """Dedicated workers must load configs split across !include files."""
     (tmp_path / "models.yaml").write_text(

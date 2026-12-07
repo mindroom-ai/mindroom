@@ -937,8 +937,9 @@ def _build_execute_request(
                 ),
             }
     if tool_name == "shell" and execution_env:
-        # Call passthrough can reintroduce the primary venv after the base snapshot was scrubbed.
-        execution_env = scrub_active_service_venv_env(execution_env)
+        # Call passthrough can restore the primary venv; ambient UV_ACTIVE is already filtered.
+        # The worker may still supply VIRTUAL_ENV for an explicit UV_ACTIVE override.
+        execution_env = scrub_active_service_venv_env(execution_env, require_venv_for_uv_active=False)
     request = ExecuteRequest(
         **dict(route),
         tool_name=tool_name,
