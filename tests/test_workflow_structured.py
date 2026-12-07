@@ -354,17 +354,22 @@ async def _provider_fails() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("ends", ["fails", "is cancelled", "times out", "never starts"])
+@pytest.mark.parametrize(
+    ("ends", "writes_again"),
+    [("fails", False), ("is cancelled", False), ("times out", False), ("times out", True), ("never starts", False)],
+)
 async def test_correction_that_ends_without_an_answer_keeps_what_the_first_turn_did(
     stack: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
     ends: str,
+    writes_again: bool,
 ) -> None:
     """No end of a further turn proves that the first turn's tool call did nothing: a resume does not repeat it."""
     gate = asyncio.Event()
     wrote, again = calls(tool_call("append", "c1", line="a")), calls(tool_call("append", "c2", line="b"))
     further = [Await(_provider_fails)] if ends == "fails" else [Await(gate.wait), *answer(_GOOD)]
-    model = stack.child_script(wrote, answer("no json here"), further, again, answer(_GOOD))
+    correction = [again, further] if writes_again else [further]
+    model = stack.child_script(wrote, answer("no json here"), *correction, again, answer(_GOOD))
     second = _turn_job_id(stack.store.get_run(stack.run_id), "@0", 1, 2)
     start = stack.jobs.start
 
@@ -390,7 +395,17 @@ async def test_correction_that_ends_without_an_answer_keeps_what_the_first_turn_
         await stack.result("@0", "agent", _ASK)
 
     assert failed.value.kind == "indeterminate"
-    assert stack.counting_tool.lines == ["a"]
+    node = stack.store.get_node(stack.run_id, "@0")
+    assert node is not None
+    assert node.state is WorkflowNodeState.INDETERMINATE
+    assert node.error is not None
+    assert failed.value.receipt.error == node.error
+    if ends == "times out":
+        assert node.error["cause"] == "timeout"
+        assert str(node.error["message"]).startswith(agent_nodes._TIMED_OUT)
+    else:
+        assert "cause" not in node.error
+    assert stack.counting_tool.lines == (["a", "b"] if writes_again else ["a"])
 
 
 @pytest.mark.asyncio
