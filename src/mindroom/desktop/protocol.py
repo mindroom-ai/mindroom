@@ -5,11 +5,14 @@ from __future__ import annotations
 import hashlib
 import json
 import unicodedata
+from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Literal, cast
 from urllib.parse import urlsplit
 
 from mindroom.desktop.input import (
+    CLICK_MODIFIERS,
+    DESKTOP_SAFE_KEYS,
     DESKTOP_SCROLL_DIRECTIONS,
     PASTE_FORMATS,
     normalize_click_modifiers,
@@ -46,7 +49,7 @@ MAX_WAIT_FOR_TIMEOUT_MS = 10_000
 _MAX_WINDOW_ID = 0xFFFFFFFF
 MAX_BATCH_STEPS = 10
 MAX_BATCH_STEP_WAIT_MS = 2_000
-MAX_BATCH_TOTAL_WAIT_MS = 3_000
+_MAX_BATCH_TOTAL_WAIT_MS = 3_000
 _GUI_ACTION_SPECS: dict[str, tuple[Literal["semantic", "pointer", "input"], frozenset[str]]] = {
     "click_element": ("semantic", frozenset({"element_ref", "element_index", "click_count", "modifiers"})),
     "set_value": ("semantic", frozenset({"element_ref", "element_index", "value"})),
@@ -67,16 +70,87 @@ _BATCH_NON_GUI_ALLOWED_KEYS: dict[str, frozenset[str]] = {
     "wait": frozenset({"action", "ms"}),
     "wait_for": frozenset({"action", "text", "role", "state", "timeout_ms", "window_id"}),
 }
-BATCH_STEP_ACTIONS: tuple[str, ...] = (*_GUI_ACTION_SPECS, *_BATCH_NON_GUI_ALLOWED_KEYS)
-_BATCH_STEP_ACTION_SET = frozenset(BATCH_STEP_ACTIONS)
+_BATCH_STEP_ACTIONS: tuple[str, ...] = (*_GUI_ACTION_SPECS, *_BATCH_NON_GUI_ALLOWED_KEYS)
+_BATCH_STEP_ACTION_SET = frozenset(_BATCH_STEP_ACTIONS)
 DESKTOP_SEMANTIC_CONTROL_ACTIONS = frozenset(
     action for action, (kind, _) in _GUI_ACTION_SPECS.items() if kind == "semantic"
 )
-_DESKTOP_FALLBACK_CONTROL_ACTIONS = frozenset(
-    action for action, (kind, _) in _GUI_ACTION_SPECS.items() if kind != "semantic"
-)
 DESKTOP_GUI_CONTROL_ACTIONS = frozenset(_GUI_ACTION_SPECS)
-_GUI_BUTTONS = frozenset({"left", "middle", "right"})
+_GUI_BUTTONS = ("left", "middle", "right")
+_GUI_KEY_ENUM = sorted(
+    DESKTOP_SAFE_KEYS | {"command", "cmd", "ctrl", "shift", "a", "c", "x", "v", "z", "f", "s", "l", "k"},
+)
+_GUI_PARAMETER_SCHEMAS: dict[str, dict[str, object]] = {
+    "element_ref": {"type": "string"},
+    "element_index": {"type": "integer", "minimum": 0},
+    "action_name": {"type": "string"},
+    "value": {"type": "string", "maxLength": 2000},
+    "x": {"type": "integer", "minimum": 0, "maximum": 1000},
+    "y": {"type": "integer", "minimum": 0, "maximum": 1000},
+    "button": {"type": "string", "enum": list(_GUI_BUTTONS)},
+    "click_count": {"type": "integer", "minimum": 1, "maximum": 3},
+    "modifiers": {
+        "type": "array",
+        "items": {"type": "string", "enum": sorted(CLICK_MODIFIERS)},
+        "maxItems": 4,
+    },
+    "start_x": {"type": "integer", "minimum": 0, "maximum": 1000},
+    "start_y": {"type": "integer", "minimum": 0, "maximum": 1000},
+    "end_x": {"type": "integer", "minimum": 0, "maximum": 1000},
+    "end_y": {"type": "integer", "minimum": 0, "maximum": 1000},
+    "duration_ms": {"type": "integer", "minimum": 100, "maximum": 2000},
+    "text": {"type": "string", "minLength": 1, "maxLength": 2000},
+    "format": {"type": "string", "enum": sorted(PASTE_FORMATS)},
+    "start": {"type": "integer", "minimum": 0},
+    "end": {"type": "integer", "minimum": 0},
+    "direction": {"type": "string", "enum": sorted(DESKTOP_SCROLL_DIRECTIONS)},
+    "pages": {"type": "integer", "minimum": 1, "maximum": 10},
+    "keys": {
+        "type": "array",
+        "items": {"type": "string", "enum": _GUI_KEY_ENUM},
+        "minItems": 1,
+        "maxItems": 3,
+    },
+    "ms": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": MAX_BATCH_STEP_WAIT_MS,
+        "description": "Milliseconds to wait (wait step only).",
+    },
+    "role": {"type": "string", "minLength": 1, "maxLength": 256},
+    "state": {"type": "string", "enum": ["present", "absent"]},
+    "timeout_ms": {"type": "integer", "minimum": 1, "maximum": MAX_BATCH_STEP_WAIT_MS},
+    "window_id": {"type": "integer", "minimum": 1},
+}
+_GUI_CONTROL_PARAMETER_OVERRIDES: dict[str, dict[str, object]] = {
+    "element_ref": {"description": "Element ref from state_id (preferred over element_index)."},
+    "element_index": {"description": "Element index from state_id."},
+    "action_name": {"description": "Semantic action advertised by element."},
+    "x": {"description": "Fallback x in window."},
+    "y": {"description": "Fallback y in window."},
+    "button": {"default": "left"},
+    "click_count": {"default": 1, "description": "Optional click count (1-3) for click or click_element."},
+    "modifiers": {"description": "Optional modifier keys (cmd, shift, alt, ctrl) held during click or click_element."},
+    "duration_ms": {"default": 500},
+    "text": {
+        "description": (
+            "Text for type_text (without element_ref/element_index, no newlines/tabs/control chars; "
+            "use keypress for Enter/Tab), paste (supports multiline text/md/html), or select_text substring match."
+        ),
+    },
+    "format": {"default": "text", "description": "Paste format: text (default), md (Markdown->HTML), or html."},
+    "start": {"description": "0-based inclusive start character index for select_text."},
+    "end": {"description": "0-based exclusive end character index for select_text."},
+    "pages": {"default": 1},
+    "keys": {
+        "description": (
+            "Navigation (including space), shift+nav/return, command/ctrl+a/c/x/v/z/f/s/l/k/enter, "
+            "or command/ctrl+shift+z/f (no OS shortcuts; optional element_ref/element_index targets one element)."
+        ),
+    },
+}
+_GUI_ACTION_KEYS = frozenset().union(*(keys for _, keys in _GUI_ACTION_SPECS.values()))
+_BATCH_ACTION_KEYS = _GUI_ACTION_KEYS.union(*_BATCH_NON_GUI_ALLOWED_KEYS.values())
 _MAX_SCREENSHOT_BYTES = 10 * 1024 * 1024
 MAX_SHELL_OUTPUT_BYTES = 10 * 1024 * 1024
 SHELL_OUTPUT_MIME_TYPE = "text/plain"
@@ -119,7 +193,8 @@ type DesktopAction = Literal[
     "kill_shell",
 ]
 
-DESKTOP_CONTROL_ACTIONS = frozenset({"launch_app", *DESKTOP_GUI_CONTROL_ACTIONS, "batch", "browser_control"})
+DESKTOP_NATIVE_CONTROL_ACTIONS = ("launch_app", *_GUI_ACTION_SPECS, "batch")
+DESKTOP_CONTROL_ACTIONS = frozenset((*DESKTOP_NATIVE_CONTROL_ACTIONS, "browser_control"))
 DESKTOP_BROWSER_ACTIONS = frozenset({"browser_observe", "browser_control"})
 DESKTOP_APP_CONTROL_ACTIONS = DESKTOP_CONTROL_ACTIONS - DESKTOP_BROWSER_ACTIONS
 DESKTOP_FILE_ACTIONS = frozenset({"list_folders", "list_directory", "read_file"})
@@ -154,19 +229,22 @@ MEDIA_MAX_BYTES: dict[DesktopMediaKind, int] = {
 
 def desktop_observation_mode(action: str, value: object = "both") -> DesktopObservationMode:
     """Validate explicit native observation choices before any local operation."""
-    if not isinstance(value, str) or value not in {"none", "tree", "screenshot", "both"}:
-        msg = "Desktop observation must be none, tree, screenshot, or both."
-        raise DesktopProtocolError(msg)
-    if value != "both" and action not in DESKTOP_APP_ACTIONS:
+    match value if isinstance(value, str) else None:
+        case ("none" | "tree" | "screenshot" | "both") as mode:
+            pass
+        case _:
+            msg = "Desktop observation must be none, tree, screenshot, or both."
+            raise DesktopProtocolError(msg)
+    if mode != "both" and action not in DESKTOP_APP_ACTIONS:
         msg = "Desktop observation selection requires an application action."
         raise DesktopProtocolError(msg)
-    if action == "screenshot" and value in {"none", "tree"}:
+    if action == "screenshot" and mode in {"none", "tree"}:
         msg = "The screenshot action requires a screenshot observation."
         raise DesktopProtocolError(msg)
-    if value == "none" and action not in DESKTOP_APP_CONTROL_ACTIONS:
+    if mode == "none" and action not in DESKTOP_APP_CONTROL_ACTIONS:
         msg = f"The {action} action requires an observation."
         raise DesktopProtocolError(msg)
-    return value
+    return mode
 
 
 def desktop_settle_ms(
@@ -317,6 +395,43 @@ def desktop_full_state(action: str, value: object = False, *, supplied: bool = F
     return value
 
 
+def gui_control_parameter_properties() -> dict[str, object]:
+    """Expose the protocol's GUI parameters and batch step schema for desktop_control."""
+    step_schema = {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "action": {"type": "string", "enum": list(_BATCH_STEP_ACTIONS)},
+            "state_id": {"type": "string", "description": "Optional state_id override for this step."},
+            **{key: schema for key, schema in _GUI_PARAMETER_SCHEMAS.items() if key in _BATCH_ACTION_KEYS},
+        },
+        "required": ["action"],
+    }
+    properties: dict[str, object] = {
+        "state_id": {
+            "type": "string",
+            "description": "App state ID (required except launch_app; default for batch steps; expires after 120s).",
+        },
+        **{
+            key: {**schema, **_GUI_CONTROL_PARAMETER_OVERRIDES.get(key, {})}
+            for key, schema in _GUI_PARAMETER_SCHEMAS.items()
+            if key in _GUI_ACTION_KEYS
+        },
+        "steps": {
+            "type": "array",
+            "items": step_schema,
+            "minItems": 1,
+            "maxItems": MAX_BATCH_STEPS,
+            "description": (
+                f"Ordered list of 1-{MAX_BATCH_STEPS} steps for action='batch' "
+                f"(sum of wait/drag ms + settle_ms <= {_MAX_BATCH_TOTAL_WAIT_MS})."
+            ),
+        },
+    }
+    # The tool schema may be adapted independently of the constraints used to parse the wire payload.
+    return deepcopy(properties)
+
+
 def batch_duration_ms(steps: list[dict[str, object]], *, settle_ms: int = 0) -> int:
     """Return total explicit wait, wait_for, and drag duration in milliseconds plus settle_ms."""
     step_ms = 0
@@ -388,10 +503,10 @@ def validate_batch_steps(steps: object, *, settle_ms: int = 0) -> list[dict[str,
         raise DesktopProtocolError(msg)
     normalized_steps = [_validate_batch_step(raw_step, index) for index, raw_step in enumerate(steps)]
     total_duration_ms = batch_duration_ms(normalized_steps, settle_ms=settle_ms)
-    if total_duration_ms > MAX_BATCH_TOTAL_WAIT_MS:
+    if total_duration_ms > _MAX_BATCH_TOTAL_WAIT_MS:
         msg = (
             f"Desktop batch total wait/drag duration plus settle_ms ({total_duration_ms}ms) "
-            f"must not exceed {MAX_BATCH_TOTAL_WAIT_MS}ms."
+            f"must not exceed {_MAX_BATCH_TOTAL_WAIT_MS}ms."
         )
         raise DesktopProtocolError(msg)
     return normalized_steps
@@ -410,7 +525,7 @@ def _validate_batch_step(raw_step: object, index: int) -> dict[str, object]:
             msg = f"Unexpected parameters in batch step {index} ({action}): {', '.join(unexpected)}."
             raise DesktopProtocolError(msg)
         if action == "wait":
-            return {"action": "wait", "ms": _gui_int(step, "ms", ctx, minimum=1, maximum=MAX_BATCH_STEP_WAIT_MS)}
+            return {"action": "wait", "ms": _gui_int(step, "ms", ctx)}
         return _validate_batch_wait_for_step(step, ctx)
     normalized_action = normalize_gui_control_action(
         action,
@@ -428,9 +543,9 @@ def _validate_batch_step(raw_step: object, index: int) -> dict[str, object]:
 def _validate_batch_wait_for_step(step: dict[str, object], ctx: _GuiParseContext) -> dict[str, object]:
     normalized: dict[str, object] = {"action": "wait_for"}
     if "text" in step:
-        normalized["text"] = _gui_str(step, "text", ctx, max_length=2_000)
+        normalized["text"] = _gui_str(step, "text", ctx)
     if "role" in step:
-        normalized["role"] = _gui_str(step, "role", ctx, max_length=256)
+        normalized["role"] = _gui_str(step, "role", ctx)
     if "text" not in normalized and "role" not in normalized:
         msg = f"{ctx.action_prefix}wait_for requires at least one of text or role."
         raise DesktopProtocolError(msg)
@@ -439,19 +554,17 @@ def _validate_batch_wait_for_step(step: dict[str, object], ctx: _GuiParseContext
         step,
         "timeout_ms",
         ctx,
-        minimum=1,
-        maximum=MAX_BATCH_STEP_WAIT_MS,
         default=MAX_BATCH_STEP_WAIT_MS,
     )
     if "window_id" in step:
-        normalized["window_id"] = _gui_int(step, "window_id", ctx, minimum=1, maximum=_MAX_WINDOW_ID)
+        normalized["window_id"] = _gui_int(step, "window_id", ctx, maximum=_MAX_WINDOW_ID)
     return normalized
 
 
 def _normalize_click_options(parameters: Mapping[str, object], ctx: _GuiParseContext) -> dict[str, object]:
     options: dict[str, object] = {}
     if "click_count" in parameters:
-        options["click_count"] = _gui_int(parameters, "click_count", ctx, minimum=1, maximum=3)
+        options["click_count"] = _gui_int(parameters, "click_count", ctx)
     if "modifiers" in parameters:
         raw_modifiers = parameters["modifiers"]
         if not isinstance(raw_modifiers, list) or any(not isinstance(item, str) for item in raw_modifiers):
@@ -474,10 +587,10 @@ def _normalize_semantic_gui_action(
     if action == "click_element":
         normalized.update(_normalize_click_options(parameters, ctx))
     elif action == "set_value":
-        normalized["value"] = _gui_str(parameters, "value", ctx, max_length=2_000, allow_empty=True)
+        normalized["value"] = _gui_str(parameters, "value", ctx, allow_empty=True)
     elif action == "scroll_element":
         normalized["direction"] = _gui_direction(parameters, ctx)
-        normalized["pages"] = _gui_int(parameters, "pages", ctx, minimum=1, maximum=10, default=1)
+        normalized["pages"] = _gui_int(parameters, "pages", ctx, default=1)
     elif action == "perform_action":
         normalized["action_name"] = _gui_str(parameters, "action_name", ctx, max_length=256)
     elif action == "select_text":
@@ -492,8 +605,8 @@ def _normalize_select_text_args(parameters: Mapping[str, object], ctx: _GuiParse
         msg = f"{ctx.action_prefix}select_text requires either text or both start and end."
         raise DesktopProtocolError(msg)
     if has_text:
-        return {"text": _gui_str(parameters, "text", ctx, max_length=2_000)}
-    start = _gui_int(parameters, "start", ctx, minimum=0)
+        return {"text": _gui_str(parameters, "text", ctx)}
+    start = _gui_int(parameters, "start", ctx)
     end = _gui_int(parameters, "end", ctx, minimum=start)
     return {"start": start, "end": end}
 
@@ -505,15 +618,12 @@ def _normalize_pointer_gui_action(
 ) -> dict[str, object]:
     if action == "drag":
         return {
-            **{
-                key: _gui_int(parameters, key, ctx, minimum=0, maximum=1_000)
-                for key in ("start_x", "start_y", "end_x", "end_y")
-            },
-            "duration_ms": _gui_int(parameters, "duration_ms", ctx, minimum=100, maximum=2_000, default=500),
+            **{key: _gui_int(parameters, key, ctx) for key in ("start_x", "start_y", "end_x", "end_y")},
+            "duration_ms": _gui_int(parameters, "duration_ms", ctx, default=500),
         }
     normalized: dict[str, object] = {
-        "x": _gui_int(parameters, "x", ctx, minimum=0, maximum=1_000),
-        "y": _gui_int(parameters, "y", ctx, minimum=0, maximum=1_000),
+        "x": _gui_int(parameters, "x", ctx),
+        "y": _gui_int(parameters, "y", ctx),
     }
     if action != "hover":
         button = parameters.get("button", "left")
@@ -528,7 +638,7 @@ def _normalize_pointer_gui_action(
 
 def _normalize_paste_action(parameters: Mapping[str, object], ctx: _GuiParseContext) -> dict[str, object]:
     target = _gui_element_target(parameters, ctx, required=False)
-    text = _gui_str(parameters, "text", ctx, max_length=2_000)
+    text = _gui_str(parameters, "text", ctx)
     if any(unicodedata.category(ch) == "Cc" and ch not in {"\n", "\r", "\t"} for ch in text):
         msg = f"{ctx.action_prefix}paste text must not contain non-whitespace control characters."
         raise DesktopProtocolError(msg)
@@ -549,7 +659,7 @@ def _normalize_scroll_action(parameters: Mapping[str, object], ctx: _GuiParseCon
             return {
                 **target,
                 "direction": _gui_direction(parameters, ctx),
-                "pages": _gui_int(parameters, "pages", ctx, minimum=1, maximum=10, default=1),
+                "pages": _gui_int(parameters, "pages", ctx, default=1),
             }
         if "pages" in parameters:
             msg = f"{ctx.action_prefix}scroll pages requires direction."
@@ -557,14 +667,14 @@ def _normalize_scroll_action(parameters: Mapping[str, object], ctx: _GuiParseCon
         return target
     normalized: dict[str, object] = {
         "direction": _gui_direction(parameters, ctx),
-        "pages": _gui_int(parameters, "pages", ctx, minimum=1, maximum=10, default=1),
+        "pages": _gui_int(parameters, "pages", ctx, default=1),
     }
     if ("x" in parameters) != ("y" in parameters):
         msg = f"{ctx.action_prefix}scroll x and y must be supplied together."
         raise DesktopProtocolError(msg)
     if "x" in parameters:
-        normalized["x"] = _gui_int(parameters, "x", ctx, minimum=0, maximum=1_000)
-        normalized["y"] = _gui_int(parameters, "y", ctx, minimum=0, maximum=1_000)
+        normalized["x"] = _gui_int(parameters, "x", ctx)
+        normalized["y"] = _gui_int(parameters, "y", ctx)
     return normalized
 
 
@@ -589,7 +699,7 @@ def _normalize_input_gui_action(
 ) -> dict[str, object]:
     if action == "type_text":
         target = _gui_element_target(parameters, ctx, required=False)
-        text = _gui_str(parameters, "text", ctx, max_length=2_000)
+        text = _gui_str(parameters, "text", ctx)
         if not target and any(unicodedata.category(ch) == "Cc" for ch in text):
             msg = (
                 f"{ctx.param_prefix}text without element_ref or element_index must not contain line breaks, "
@@ -612,13 +722,13 @@ def _gui_element_target(
 ) -> dict[str, object]:
     if not ctx.allow_element_ref:
         if required or "element_index" in parameters:
-            return {"element_index": _gui_int(parameters, "element_index", ctx, minimum=0)}
+            return {"element_index": _gui_int(parameters, "element_index", ctx)}
         return {}
     target: dict[str, object] = {}
     if "element_ref" in parameters:
         target["element_ref"] = _gui_str(parameters, "element_ref", ctx, max_length=256)
     if "element_index" in parameters:
-        target["element_index"] = _gui_int(parameters, "element_index", ctx, minimum=0)
+        target["element_index"] = _gui_int(parameters, "element_index", ctx)
     if required and not target:
         msg = f"{ctx.action_prefix}requires element_ref or element_index."
         raise DesktopProtocolError(msg)
@@ -630,10 +740,13 @@ def _gui_int(
     key: str,
     ctx: _GuiParseContext,
     *,
-    minimum: int,
+    minimum: int | None = None,
     maximum: int | None = None,
     default: int | None = None,
 ) -> int:
+    schema = _GUI_PARAMETER_SCHEMAS[key]
+    minimum = cast("int", schema["minimum"]) if minimum is None else minimum
+    maximum = cast("int | None", schema.get("maximum")) if maximum is None else maximum
     if key not in parameters:
         if default is not None:
             return default
@@ -656,9 +769,10 @@ def _gui_str(
     key: str,
     ctx: _GuiParseContext,
     *,
-    max_length: int,
+    max_length: int | None = None,
     allow_empty: bool = False,
 ) -> str:
+    max_length = cast("int", _GUI_PARAMETER_SCHEMAS[key]["maxLength"]) if max_length is None else max_length
     value = parameters.get(key)
     if not isinstance(value, str) or (not value and not allow_empty):
         qualifier = "a string" if allow_empty else "a non-empty string"
@@ -1300,7 +1414,6 @@ def _pairing_status_fields(raw: object, label: str) -> tuple[str, str, bool, str
 
 
 __all__ = [
-    "BATCH_STEP_ACTIONS",
     "DEFAULT_WAIT_FOR_TIMEOUT_MS",
     "DESKTOP_APP_ACTIONS",
     "DESKTOP_APP_CONTROL_ACTIONS",
@@ -1312,6 +1425,7 @@ __all__ = [
     "DESKTOP_DISCONNECT_REQUEST_EVENT_TYPE",
     "DESKTOP_FILE_ACTIONS",
     "DESKTOP_GUI_CONTROL_ACTIONS",
+    "DESKTOP_NATIVE_CONTROL_ACTIONS",
     "DESKTOP_PAIRING_ACCEPTED_EVENT_TYPE",
     "DESKTOP_PAIRING_CLAIM_EVENT_TYPE",
     "DESKTOP_PAIRING_CONFIRMED_EVENT_TYPE",
@@ -1324,7 +1438,6 @@ __all__ = [
     "DESKTOP_SHELL_PROTOCOL_VERSION",
     "MAX_BATCH_STEPS",
     "MAX_BATCH_STEP_WAIT_MS",
-    "MAX_BATCH_TOTAL_WAIT_MS",
     "MAX_COMMAND_TTL_MS",
     "MAX_INLINE_RESPONSE_BYTES",
     "MAX_SETTLE_MS",
@@ -1360,6 +1473,7 @@ __all__ = [
     "desktop_wait_state",
     "desktop_window_id",
     "event_content",
+    "gui_control_parameter_properties",
     "normalize_gui_control_action",
     "validate_batch_steps",
 ]

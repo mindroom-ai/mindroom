@@ -2781,7 +2781,6 @@ depends_on = [
     "mindroom.desktop.client",
     "mindroom.desktop.configuration",
     "mindroom.desktop.credentials",
-    "mindroom.desktop.input",
     "mindroom.desktop.media",
     "mindroom.desktop.protocol",
     "mindroom.llm",

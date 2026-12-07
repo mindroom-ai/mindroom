@@ -38,6 +38,7 @@ from mindroom.desktop.accessibility import (
     DesktopApp,
     DesktopRect,
     DesktopWindowInfo,
+    InputDestination,
     _filter_accessibility_state,
     _MacAccessibilityBackend,
 )
@@ -66,7 +67,12 @@ from mindroom.desktop.filesystem import DesktopFilesystem
 from mindroom.desktop.local_browser import _LocalPlaywrightDesktopBrowser
 from mindroom.desktop.local_browser_runtime import write_pdf_artifact
 from mindroom.desktop.media import DesktopMediaError, download_encrypted_media
-from mindroom.desktop.os_safety import DisplaySleepAssertion, EscapeInterruptMonitor, protected_security_app_error
+from mindroom.desktop.os_safety import (
+    DisplaySleepAssertion,
+    EscapeInterruptMonitor,
+    UserInterruptedError,
+    protected_security_app_error,
+)
 from mindroom.desktop.protocol import (
     DESKTOP_COMMAND_EVENT_TYPE,
     DESKTOP_SHELL_PROTOCOL_VERSION,
@@ -719,24 +725,20 @@ class _BlockingClickProvider(FakeProvider):
     def click(
         self,
         *,
-        app_id: str,
-        state_id: str,
+        destination: InputDestination,
         x: int,
         y: int,
         button: str,
-        allow_window_fallback: bool = False,
         **_extra: object,
     ) -> None:
         """Block like slow activation and input posting do on a real Mac."""
         self.started.set()
         assert self.release.wait(5)
         super().click(
-            app_id=app_id,
-            state_id=state_id,
+            destination=destination,
             x=x,
             y=y,
             button=button,
-            allow_window_fallback=allow_window_fallback,
         )
 
 
@@ -3286,21 +3288,17 @@ class _EndingProvider(FakeProvider):
     def click(
         self,
         *,
-        app_id: str,
-        state_id: str,
+        destination: InputDestination,
         x: int,
         y: int,
         button: str,
-        allow_window_fallback: bool = False,
         **_extra: object,
     ) -> None:
         super().click(
-            app_id=app_id,
-            state_id=state_id,
+            destination=destination,
             x=x,
             y=y,
             button=button,
-            allow_window_fallback=allow_window_fallback,
         )
         if self.fence_after_click:
             self.bridge.fence()
@@ -3844,8 +3842,8 @@ async def test_local_stop_drains_posted_click_without_follow_up(
     loop = asyncio.get_running_loop()
     click = provider.click
 
-    def hold_click(*, app_id: str, state_id: str, x: int, y: int, button: str, **_kwargs: object) -> None:
-        click(app_id=app_id, state_id=state_id, x=x, y=y, button=button)
+    def hold_click(*, destination: InputDestination, x: int, y: int, button: str, **_kwargs: object) -> None:
+        click(destination=destination, x=x, y=y, button=button)
         loop.call_soon_threadsafe(posted.set)
         assert release.wait(5)
 
@@ -5089,22 +5087,18 @@ async def test_wire_trimmed_screenshot_backed_click_succeeds_after_unrelated_ax_
         def click(
             self,
             *,
-            app_id: str,
-            state_id: str,
+            destination: InputDestination,
             x: int,
             y: int,
             button: str,
-            allow_window_fallback: bool = False,
             **_extra: object,
         ) -> None:
-            backend.prepare_fallback(app_id, state_id, allow_window_fallback=allow_window_fallback)
+            backend.prepare_fallback(destination)
             super().click(
-                app_id=app_id,
-                state_id=state_id,
+                destination=destination,
                 x=x,
                 y=y,
                 button=button,
-                allow_window_fallback=allow_window_fallback,
             )
 
     provider = _MacBackedProvider()
@@ -5163,7 +5157,7 @@ async def test_wire_trimmed_screenshot_backed_click_succeeds_after_unrelated_ax_
     assert not _response(transport).ok
     assert "window geometry changed" in (_response(transport).error or "")
 
-    # 4. A small untruncated tree that fits inline keeps strict AX revalidation (allow_window_fallback=False).
+    # 4. A small untruncated tree that fits inline keeps strict AX revalidation.
     services.attributes["window-1"]["size"] = SimpleNamespace(width=800, height=600)
     services.attributes["window-1"]["children"] = UserList(["button"])
     await bridge.on_to_device_event(
@@ -5390,17 +5384,17 @@ async def test_chained_observation_none_and_settle_ms_sequence(transport: AsyncM
             timeline.append(("screenshot", state_id))
             return super().screenshot(app_id=app_id, state_id=state_id)
 
-        def click(self, **kwargs: object) -> None:
-            timeline.append(("click", kwargs["state_id"]))
-            super().click(**kwargs)  # type: ignore[arg-type]
+        def click(self, *, destination: InputDestination, **kwargs: object) -> None:
+            timeline.append(("click", destination.state_id))
+            super().click(destination=destination, **kwargs)  # type: ignore[arg-type]
 
-        def type_text(self, **kwargs: object) -> None:
-            timeline.append(("type_text", kwargs["state_id"]))
-            super().type_text(**kwargs)  # type: ignore[arg-type]
+        def type_text(self, *, destination: InputDestination, **kwargs: object) -> None:
+            timeline.append(("type_text", destination.state_id))
+            super().type_text(destination=destination, **kwargs)  # type: ignore[arg-type]
 
-        def keypress(self, **kwargs: object) -> None:
-            timeline.append(("keypress", kwargs["state_id"]))
-            super().keypress(**kwargs)  # type: ignore[arg-type]
+        def keypress(self, *, destination: InputDestination, **kwargs: object) -> None:
+            timeline.append(("keypress", destination.state_id))
+            super().keypress(destination=destination, **kwargs)  # type: ignore[arg-type]
 
     async def fake_sleep(seconds: float) -> None:
         timeline.append(("sleep", seconds))
@@ -5647,13 +5641,9 @@ async def test_launch_app_with_observation_none_invalidates_prior_state_id(
             self.calls.append(("launch_app", app_id))
             backend.launch_app(app_id)
 
-        def click(self, **kwargs: object) -> None:
-            backend.prepare_fallback(
-                str(kwargs["app_id"]),
-                str(kwargs["state_id"]),
-                allow_window_fallback=bool(kwargs.get("allow_window_fallback", False)),
-            )
-            super().click(**kwargs)  # type: ignore[arg-type]
+        def click(self, *, destination: InputDestination, **kwargs: object) -> None:
+            backend.prepare_fallback(destination)
+            super().click(destination=destination, **kwargs)  # type: ignore[arg-type]
 
     provider = _BackendBackedProvider()
     bridge = DesktopBridge(object(), provider, _policy(allow_control=True), clock=lambda: NOW_SECONDS)
@@ -5843,8 +5833,8 @@ async def test_change_aware_settle_ms_exits_early_with_mac_backend(
                 replace_state_id=replace_state_id,
             )
 
-        def click_element(self, *, app_id: str, state_id: str, element_index: int, **_extra: object) -> None:
-            backend.click_element(app_id, state_id, element_index)
+        def click_element(self, *, destination: InputDestination, element_index: int, **_extra: object) -> None:
+            backend.click_element(destination.app_id, destination.state_id, element_index)
             services.collection_count = 0
 
             def open_dialog_on_third_walk(count: int) -> None:
@@ -6192,8 +6182,8 @@ async def test_explicit_settle_ms_zero_skips_phase_one_wait_with_mac_backend(
                 replace_state_id=replace_state_id,
             )
 
-        def click_element(self, *, app_id: str, state_id: str, element_index: int, **_extra: object) -> None:
-            backend.click_element(app_id, state_id, element_index)
+        def click_element(self, *, destination: InputDestination, element_index: int, **_extra: object) -> None:
+            backend.click_element(destination.app_id, destination.state_id, element_index)
 
     bridge = DesktopBridge(
         object(),
@@ -6813,12 +6803,12 @@ async def test_follow_up_retry_respects_ttl_error_type_action_kind_and_scope(
             self.on_screenshot: Callable[[], None] | None = None
             self.screenshot_calls = 0
 
-        def click_element(self, *, app_id: str, state_id: str, element_index: int, **_extra: object) -> None:
+        def click_element(self, *, destination: InputDestination, element_index: int, **_extra: object) -> None:
             if self.fail_click_error is not None:
                 err = self.fail_click_error
                 self.fail_click_error = None
                 raise err
-            super().click_element(app_id=app_id, state_id=state_id, element_index=element_index)
+            super().click_element(destination=destination, element_index=element_index)
 
         def screenshot(self, *, app_id: str, state_id: str) -> ScreenCapture:
             self.screenshot_calls += 1
@@ -6930,7 +6920,8 @@ async def test_bridge_window_id_selection_pinning_and_fallback_when_closed(trans
     assert reply2.result["state"]["window_id"] == 202
     assert reply2.result["state"]["diff"]["base_state_id"] == s1
     s2 = reply2.result["state"]["state_id"]
-    assert bridge._observations.pinned_window_id(s2) == 202
+    assert (destination := bridge._observations.input_destination(s2)) is not None
+    assert destination.pinned_window_id == 202
     assert provider.window_id_calls == [202, 202]
 
     # When the pinned window closes after an action, follow-up falls back to the active window with a concise warning.
@@ -6996,8 +6987,8 @@ async def test_bridge_scoped_and_filtered_get_app_state_end_to_end(
                 root_element_index=root_element_index,
             )
 
-        def click_element(self, *, app_id: str, state_id: str, element_index: int, **_extra: object) -> None:
-            backend.click_element(app_id, state_id, element_index)
+        def click_element(self, *, destination: InputDestination, element_index: int, **_extra: object) -> None:
+            backend.click_element(destination.app_id, destination.state_id, element_index)
 
     bridge = DesktopBridge(
         client=object(),
@@ -8206,6 +8197,64 @@ async def test_oversized_follow_up_preserves_recovery_warning(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("batch", "prior_step", "input_sent", "outcome"),
+    [
+        (False, None, False, "not_sent"),
+        (False, None, True, "unknown"),
+        (True, "wait", False, "not_sent"),
+        (True, "click_element", False, "partial"),
+        (True, "click_element", True, "unknown"),
+    ],
+)
+async def test_interrupted_input_counts_only_confirmed_batch_steps(
+    transport: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    batch: bool,
+    prior_step: str | None,
+    input_sent: bool,
+    outcome: str,
+) -> None:
+    """A wait counts as a completed step but not as input; unconfirmed input remains unknown."""
+    provider = FakeProvider()
+
+    def interrupted_click(**_kwargs: object) -> None:
+        raise UserInterruptedError(input_sent=input_sent)
+
+    monkeypatch.setattr(provider, "click", interrupted_click)
+    bridge = DesktopBridge(object(), provider, _policy(allow_control=True), clock=lambda: NOW_SECONDS)
+    try:
+        await _send(bridge, "get_app_state", 1, app=APP_ID, observation="tree")
+        state = _response(transport).result["state"]
+        assert isinstance(state, dict)
+        state_id = state["state_id"]
+        x, y = 10, 20
+        if batch:
+            prior = {"ms": 1} if prior_step == "wait" else {"element_index": 0}
+            await _send(
+                bridge,
+                "batch",
+                2,
+                app=APP_ID,
+                state_id=state_id,
+                steps=[{"action": prior_step, **prior}, {"action": "click", "x": x, "y": y, "button": "left"}],
+                observation="none",
+            )
+        else:
+            await _send(bridge, "click", 2, app=APP_ID, state_id=state_id, observation="none", x=x, y=y, button="left")
+        response = _response(transport)
+        assert not response.ok
+        assert response.result["action_outcome"] == outcome
+        assert response.result["interrupted_by_user"] is True
+        assert "action_completed" not in response.result
+        assert response.result.get("completed_steps") == (1 if batch else None)
+        assert response.result.get("total_steps") == (2 if batch else None)
+    finally:
+        bridge.close()
+
+
+@pytest.mark.asyncio
 async def test_batch_reports_step_zero_error_partial_with_fresh_state_and_unknown_outcomes(
     transport: AsyncMock,
 ) -> None:
@@ -8216,20 +8265,20 @@ async def test_batch_reports_step_zero_error_partial_with_fresh_state_and_unknow
             super().__init__()
             self.fail_on: dict[str, Exception] = {}
 
-        def click_element(self, *, app_id: str, state_id: str, element_index: int, **_extra: object) -> None:
+        def click_element(self, *, destination: InputDestination, element_index: int, **_extra: object) -> None:
             if "click_element" in self.fail_on:
                 raise self.fail_on["click_element"]
-            super().click_element(app_id=app_id, state_id=state_id, element_index=element_index)
+            super().click_element(destination=destination, element_index=element_index)
 
-        def click(self, **kwargs: object) -> None:
+        def click(self, *, destination: InputDestination, **kwargs: object) -> None:
             if "click" in self.fail_on:
                 raise self.fail_on["click"]
-            super().click(**kwargs)  # type: ignore[arg-type]
+            super().click(destination=destination, **kwargs)  # type: ignore[arg-type]
 
-        def keypress(self, **kwargs: object) -> None:
+        def keypress(self, *, destination: InputDestination, **kwargs: object) -> None:
             if "keypress" in self.fail_on:
                 raise self.fail_on["keypress"]
-            super().keypress(**kwargs)  # type: ignore[arg-type]
+            super().keypress(destination=destination, **kwargs)  # type: ignore[arg-type]
 
     provider = _FaultyProvider()
     bridge = DesktopBridge(object(), provider, _policy(allow_control=True), clock=lambda: NOW_SECONDS)
@@ -8458,24 +8507,22 @@ async def test_batch_with_mac_backend_chains_text_edits_and_keypress_and_blocks_
         def set_value(
             self,
             *,
-            app_id: str,
-            state_id: str,
+            destination: InputDestination,
             element_index: int,
             value: str,
             allow_value_change: bool = False,
             is_interrupted: Callable[[], bool] | None = None,
         ) -> None:
             backend.set_value(
-                app_id,
-                state_id,
+                destination.app_id,
+                destination.state_id,
                 element_index,
                 value,
                 allow_value_change=allow_value_change,
                 is_interrupted=is_interrupted,
             )
             super().set_value(
-                app_id=app_id,
-                state_id=state_id,
+                destination=destination,
                 element_index=element_index,
                 value=value,
                 allow_value_change=allow_value_change,
@@ -8484,8 +8531,7 @@ async def test_batch_with_mac_backend_chains_text_edits_and_keypress_and_blocks_
         def select_text(
             self,
             *,
-            app_id: str,
-            state_id: str,
+            destination: InputDestination,
             element_index: int,
             text: str | None = None,
             start: int | None = None,
@@ -8494,8 +8540,8 @@ async def test_batch_with_mac_backend_chains_text_edits_and_keypress_and_blocks_
             is_interrupted: Callable[[], bool] | None = None,
         ) -> None:
             backend.select_text(
-                app_id,
-                state_id,
+                destination.app_id,
+                destination.state_id,
                 element_index,
                 text=text,
                 start=start,
@@ -8504,10 +8550,10 @@ async def test_batch_with_mac_backend_chains_text_edits_and_keypress_and_blocks_
                 is_interrupted=is_interrupted,
             )
 
-        def type_text(self, **kwargs: object) -> None:
+        def type_text(self, *, destination: InputDestination, **kwargs: object) -> None:
             target = backend.prepare_typing(
-                kwargs["app_id"],
-                kwargs["state_id"],
+                destination.app_id,
+                destination.state_id,
                 kwargs["element_index"],
                 allow_value_change=kwargs["allow_value_change"],
             )
@@ -8517,47 +8563,39 @@ async def test_batch_with_mac_backend_chains_text_edits_and_keypress_and_blocks_
         def keypress(
             self,
             *,
-            app_id: str,
-            state_id: str,
+            destination: InputDestination,
             keys: list[str],
             element_index: int | None = None,
-            allow_window_fallback: bool = False,
             is_interrupted: Callable[[], bool] | None = None,
         ) -> None:
             target = (
-                backend.prepare_element_keypress(app_id, state_id, element_index)
+                backend.prepare_element_keypress(destination.app_id, destination.state_id, element_index)
                 if element_index is not None
-                else backend.prepare_keyboard(app_id, state_id, allow_window_fallback=allow_window_fallback)
+                else backend.prepare_keyboard(destination)
             )
             target()
             super().keypress(
-                app_id=app_id,
-                state_id=state_id,
+                destination=destination,
                 keys=keys,
                 element_index=element_index,
-                allow_window_fallback=allow_window_fallback,
                 is_interrupted=is_interrupted,
             )
 
         def click(
             self,
             *,
-            app_id: str,
-            state_id: str,
+            destination: InputDestination,
             x: int,
             y: int,
             button: str,
-            allow_window_fallback: bool = False,
             **_extra: object,
         ) -> None:
-            backend.prepare_fallback(app_id, state_id, allow_window_fallback=allow_window_fallback)
+            backend.prepare_fallback(destination)
             super().click(
-                app_id=app_id,
-                state_id=state_id,
+                destination=destination,
                 x=x,
                 y=y,
                 button=button,
-                allow_window_fallback=allow_window_fallback,
             )
 
     provider = _MacBackedProvider()
@@ -8717,8 +8755,7 @@ class _DiffWindowBatchProvider(FakeProvider):
     def set_value(
         self,
         *,
-        app_id: str,
-        state_id: str,
+        destination: InputDestination,
         element_index: int,
         value: str,
         allow_value_change: bool = False,
@@ -8728,37 +8765,32 @@ class _DiffWindowBatchProvider(FakeProvider):
             raise self.fail_on_call[("set_value", self.call_counts["set_value"])]
         self.window_values[202] = value
         super().set_value(
-            app_id=app_id,
-            state_id=state_id,
+            destination=destination,
             element_index=element_index,
             value=value,
             allow_value_change=allow_value_change,
             is_interrupted=is_interrupted,
         )
 
-    def click_element(self, *, app_id: str, state_id: str, element_index: int, **_extra: object) -> None:
+    def click_element(self, *, destination: InputDestination, element_index: int, **_extra: object) -> None:
         if ("click_element", self._next_call("click_element")) in self.fail_on_call:
             raise self.fail_on_call[("click_element", self.call_counts["click_element"])]
-        super().click_element(app_id=app_id, state_id=state_id, element_index=element_index)
+        super().click_element(destination=destination, element_index=element_index)
 
     def keypress(
         self,
         *,
-        app_id: str,
-        state_id: str,
+        destination: InputDestination,
         keys: list[str],
         element_index: int | None = None,
-        allow_window_fallback: bool = False,
         is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         if ("keypress", self._next_call("keypress")) in self.fail_on_call:
             raise self.fail_on_call[("keypress", self.call_counts["keypress"])]
         super().keypress(
-            app_id=app_id,
-            state_id=state_id,
+            destination=destination,
             keys=keys,
             element_index=element_index,
-            allow_window_fallback=allow_window_fallback,
             is_interrupted=is_interrupted,
         )
 
@@ -8863,57 +8895,51 @@ def _mac_multi_window_batch_harness(
         def set_value(
             self,
             *,
-            app_id: str,
-            state_id: str,
+            destination: InputDestination,
             element_index: int,
             value: str,
             allow_value_change: bool = False,
             is_interrupted: Callable[[], bool] | None = None,
         ) -> None:
             backend.set_value(
-                app_id,
-                state_id,
+                destination.app_id,
+                destination.state_id,
                 element_index,
                 value,
                 allow_value_change=allow_value_change,
                 is_interrupted=is_interrupted,
             )
             super().set_value(
-                app_id=app_id,
-                state_id=state_id,
+                destination=destination,
                 element_index=element_index,
                 value=value,
                 allow_value_change=allow_value_change,
             )
 
-        def click_element(self, *, app_id: str, state_id: str, element_index: int, **_extra: object) -> None:
-            fallback = backend.click_element(app_id, state_id, element_index)
+        def click_element(self, *, destination: InputDestination, element_index: int, **_extra: object) -> None:
+            fallback = backend.click_element(destination.app_id, destination.state_id, element_index)
             if fallback is None and on_press_effect:
                 on_press_effect.pop(0)()
-            super().click_element(app_id=app_id, state_id=state_id, element_index=element_index)
+            super().click_element(destination=destination, element_index=element_index)
 
         def keypress(
             self,
             *,
-            app_id: str,
-            state_id: str,
+            destination: InputDestination,
             keys: list[str],
             element_index: int | None = None,
-            allow_window_fallback: bool = False,
             is_interrupted: Callable[[], bool] | None = None,
         ) -> None:
             target = (
-                backend.prepare_element_keypress(app_id, state_id, element_index)
+                backend.prepare_element_keypress(destination.app_id, destination.state_id, element_index)
                 if element_index is not None
-                else backend.prepare_keyboard(app_id, state_id, allow_window_fallback=allow_window_fallback)
+                else backend.prepare_keyboard(destination)
             )
             target()
             super().keypress(
-                app_id=app_id,
-                state_id=state_id,
+                destination=destination,
                 keys=keys,
                 element_index=element_index,
-                allow_window_fallback=allow_window_fallback,
                 is_interrupted=is_interrupted,
             )
 
@@ -9595,31 +9621,29 @@ def _mac_autowait_cross_pr_harness(
                 replace_state_id=replace_state_id,
             )
 
-        def click_element(self, *, app_id: str, state_id: str, element_index: int, **_extra: object) -> None:
-            backend.click_element(app_id, state_id, element_index)
-            super().click_element(app_id=app_id, state_id=state_id, element_index=element_index)
+        def click_element(self, *, destination: InputDestination, element_index: int, **_extra: object) -> None:
+            backend.click_element(destination.app_id, destination.state_id, element_index)
+            super().click_element(destination=destination, element_index=element_index)
 
         def set_value(
             self,
             *,
-            app_id: str,
-            state_id: str,
+            destination: InputDestination,
             element_index: int,
             value: str,
             allow_value_change: bool = False,
             is_interrupted: Callable[[], bool] | None = None,
         ) -> None:
             backend.set_value(
-                app_id,
-                state_id,
+                destination.app_id,
+                destination.state_id,
                 element_index,
                 value,
                 allow_value_change=allow_value_change,
                 is_interrupted=is_interrupted,
             )
             super().set_value(
-                app_id=app_id,
-                state_id=state_id,
+                destination=destination,
                 element_index=element_index,
                 value=value,
                 allow_value_change=allow_value_change,
@@ -9628,25 +9652,21 @@ def _mac_autowait_cross_pr_harness(
         def keypress(
             self,
             *,
-            app_id: str,
-            state_id: str,
+            destination: InputDestination,
             keys: list[str],
             element_index: int | None = None,
-            allow_window_fallback: bool = False,
             is_interrupted: Callable[[], bool] | None = None,
         ) -> None:
             target = (
-                backend.prepare_element_keypress(app_id, state_id, element_index)
+                backend.prepare_element_keypress(destination.app_id, destination.state_id, element_index)
                 if element_index is not None
-                else backend.prepare_keyboard(app_id, state_id, allow_window_fallback=allow_window_fallback)
+                else backend.prepare_keyboard(destination)
             )
             target()
             super().keypress(
-                app_id=app_id,
-                state_id=state_id,
+                destination=destination,
                 keys=keys,
                 element_index=element_index,
-                allow_window_fallback=allow_window_fallback,
                 is_interrupted=is_interrupted,
             )
 
