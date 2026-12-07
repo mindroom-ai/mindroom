@@ -47,7 +47,7 @@ from mindroom.session_storage.agent_storage import (
     prepare_configured_conversation_storage,
 )
 from mindroom.session_storage.schema import LOG_VERSION, TableNames, layout_version, quote_identifier
-from mindroom.session_storage.store import connect_by_name
+from mindroom.session_storage.store import connect_by_name, open_prepared_conversation_store
 from mindroom.session_storage.types import ConversationSession
 from mindroom.slack.legacy_watch_migration import migrate_startup_slack_watches
 from mindroom.tool_system.worker_routing import agent_state_root_path, worker_dir_name, worker_root_path
@@ -96,6 +96,29 @@ async def test_startup_database_connection_does_not_create_a_missing_file(tmp_pa
     with pytest.raises(sqlite3.OperationalError, match="unable to open database file"):
         connect_by_name(database, create=False)
     assert not database.exists()
+
+
+@pytest.mark.parametrize("vanishes", [False, True])
+async def test_read_only_database_open_treats_a_file_disappearing_after_stat_as_missing(
+    tmp_path: Path,
+    vanishes: bool,
+) -> None:
+    """A real SQLite error is not suppressed if the file still exists."""
+    database = tmp_path / "agent_a.db"
+    database.touch()
+
+    def connect(*_args: object, **_kwargs: object) -> None:
+        if vanishes:
+            database.unlink()
+        msg = "unable to open database file"
+        raise sqlite3.OperationalError(msg)
+
+    with patch("mindroom.session_storage.store.sqlite3.connect", side_effect=connect):
+        if vanishes:
+            assert open_prepared_conversation_store(database) is None
+        else:
+            with pytest.raises(sqlite3.OperationalError, match="unable to open database file"):
+                open_prepared_conversation_store(database)
 
 
 async def test_startup_skips_unreadable_graph_ingestion_directory(

@@ -120,7 +120,8 @@ def _archive_legacy_watches_file(watches_path: Path) -> None:
 # Last legacy release: v2026.11.651; replacement: `reactive_triggers.db` rules with `source_id="slack"`.
 # Handling: At primary startup or Slack bind, atomically import into SQLite once under `watches.json.lock` with marker `slack_watches_v1`, then archive
 #   `watches.json` to `watches.json.migrated` only after commit.
-# Coverage: tests/slack/test_event_source.py::test_migrate_legacy_slack_watches_and_replay_roots_once.
+# Coverage: tests/slack/test_event_source.py::test_migrate_legacy_slack_watches_and_replay_roots_once;
+# tests/test_startup_convergence.py::test_post_config_adopts_local_git_and_slack_without_starting_their_services.
 def migrate_legacy_slack_watches(runtime_paths: RuntimePaths, store: ReactiveTriggerStore, config: Config) -> int:
     """Import legacy ``watches.json`` rules and unexpired replay watch thread roots once, then archive the file."""
     control_state_root = runtime_paths.control_state_root

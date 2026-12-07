@@ -3749,6 +3749,42 @@ async def test_startup_adopts_docker_records_but_not_local_worker_records(tmp_pa
     assert not _control_metadata_path(root, explicit_non_docker_key).parents[1].exists()
 
 
+@pytest.mark.asyncio
+async def test_startup_skips_corrupt_docker_records_and_adopts_healthy_peers(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Review the whole tree at startup even when mounted or control records cannot be decoded."""
+    paths = test_runtime_paths(tmp_path)
+    root = paths.storage_root
+    healthy_key = "v1:default:unscoped:agent_a"
+    healthy = worker_root_path(root, healthy_key) / "metadata" / "worker.json"
+    healthy.parent.mkdir(parents=True)
+    healthy.write_text(json.dumps({"worker_key": healthy_key, "container_name": "untrusted"}), encoding="utf-8")
+    nested = b'{"worker_key":' + b"[" * 65536 + b"0" + b"]" * 65536 + b"}"
+    bad_records = {
+        worker_root_path(root, "v1:default:unscoped:agent_b") / "metadata" / "worker.json": nested,
+        worker_root_path(root, "v1:default:unscoped:agent_c") / "metadata" / "worker.json": (
+            b'{"worker_key":"\\ud800","container_name":"untrusted"}'
+        ),
+        worker_root_path(root, "v1:default:unscoped:agent_d") / "metadata" / "worker.json": b'{"worker_key":"\xff"}',
+        _control_metadata_path(root, "v1:default:unscoped:agent_e"): nested,
+    }
+    for path, record in bad_records.items():
+        path.parent.mkdir(parents=True)
+        path.write_bytes(record)
+
+    await prepare_runtime_storage(paths)
+
+    assert {path: path.read_bytes() for path in bad_records} == bad_records
+    adopted = json.loads(_control_metadata_path(root, healthy_key).read_bytes())
+    assert adopted["worker_key"] == healthy_key
+    assert adopted["container_name"] != "untrusted"
+    assert adopted["status"] == "idle"
+    assert sum("Skipping unreadable legacy Docker worker record" in msg for msg in caplog.messages) == 3
+    assert sum("Skipping unreadable Docker control record" in msg for msg in caplog.messages) == 1
+
+
 def test_docker_backend_adopts_legacy_mounted_worker_records(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

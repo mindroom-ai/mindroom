@@ -11,19 +11,17 @@ from functools import partial
 from typing import TYPE_CHECKING
 
 from mindroom.ai_policy import (
-    agent_ai_policy_scope,
-    check_tags_allowed,
-    is_model_allowed,
     refresh_active_ai_policy_scope,
     restricted_ai_policy_scope,
     retained_destination,
 )
-from mindroom.config.models import fallback_references
 from mindroom.config.resolution import agent_knowledge_base_ids
 from mindroom.embeddings.errors import extract_classified_embedder_detail
 from mindroom.knowledge.availability import KnowledgeAvailability
 from mindroom.knowledge.file_memory_knowledge import resolve_agent_file_memory_knowledge
 from mindroom.knowledge.refresh_policy import (
+    agent_knowledge_refresh_allowed,
+    file_memory_refresh_allowed,
     ready_index_effective_availability,
     refresh_cooldown_key,
     refresh_trigger,
@@ -126,23 +124,6 @@ def _lookup_knowledge_for_base(
         return None
 
 
-def file_memory_refresh_allowed(agent_name: str, config: Config) -> bool:
-    """Return whether an agent's own file-memory overlay may schedule a semantic refresh."""
-    with agent_ai_policy_scope(config, agent_name):
-        return (
-            restricted_ai_policy_scope() is None
-            or check_tags_allowed(
-                config.ai_policy,
-                purpose="embedding",
-                destination="memory.embedder",
-                tags=config.memory.embedder.tags,
-                site="knowledge_refresh",
-                consequence="skipped",
-            )
-            is None
-        )
-
-
 def _agent_refresh_scheduler(
     scheduler: KnowledgeRefreshScheduler | None,
     config: Config,
@@ -154,17 +135,7 @@ def _agent_refresh_scheduler(
         base_id != file_memory_base_id and config.get_private_knowledge_base_agent(base_id) != agent_name
     ):
         return scheduler
-    if not file_memory_refresh_allowed(agent_name, config):
-        return None
-    if model := config.get_knowledge_base_config(base_id).chunk_context_model:
-        # The refresh child does not inherit the agent scope, including for model fallbacks.
-        with agent_ai_policy_scope(config, agent_name):
-            if restricted_ai_policy_scope() is not None and any(
-                not is_model_allowed(config.ai_policy, config.models, ref, purpose="memory")
-                for ref in (model, *fallback_references(config.models, model))
-            ):
-                return None
-    return scheduler
+    return scheduler if agent_knowledge_refresh_allowed(agent_name, config, base_id) else None
 
 
 def _schedule_refresh_for_availability(

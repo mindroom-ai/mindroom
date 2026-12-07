@@ -32,7 +32,7 @@ from mindroom.history.types import HistoryScope, with_force_compaction
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.logging_config import get_logger
-from mindroom.requester_identity import agent_instances
+from mindroom.requester_identity import agent_execution_instances
 from mindroom.session_storage.codec import decode_json, run_kind
 from mindroom.session_storage.legacy_agent_session_owners import adopt_agent_session_owners
 from mindroom.session_storage.legacy_agno2_runs import stored_timestamp
@@ -75,7 +75,6 @@ from mindroom.session_storage.store import (
     upsert_run,
 )
 from mindroom.sqlite_utils import begun
-from mindroom.tool_system.worker_routing import build_requester_execution_identity
 from mindroom.usage.storage import SYSTEM_USAGE_OWNER, SYSTEM_USAGE_STORAGE_NAME
 
 if TYPE_CHECKING:
@@ -183,22 +182,18 @@ async def migrate_configured_conversation_storage(
     await run_blocking_until_complete(_migrate_configured_databases, runtime_paths, config, database_path)
 
 
+# LEGACY_COMPAT: Released conversation DBs whose names the directory sweep cannot infer (e.g. symlinked agents).
+# Legacy format and last releases: Agno 3 until v2026.10.608 and older owned layouts through v2026.10.725.
+# Handling: After config loads, resolve each verified instance's canonical session DB path. Convert an existing
+# regular DB with the same migrator as the directory sweep; do not create a DB or follow a linked DB or sessions dir.
+# Coverage: tests/test_startup_convergence.py::test_post_config_sweep_upgrades_a_released_sibling_database.
 def _migrate_configured_databases(
     runtime_paths: RuntimePaths,
     config: Config,
     database_path: Callable[[str, Config, RuntimePaths, ToolExecutionIdentity | None], Path],
 ) -> None:
-    for agent, requester in agent_instances(config, runtime_paths, config.agents):
+    for agent, identity in agent_execution_instances(config, runtime_paths, config.agents):
         try:
-            identity = (
-                None
-                if requester is None
-                else build_requester_execution_identity(
-                    agent_name=agent,
-                    runtime_paths=runtime_paths,
-                    requester_id=requester,
-                )
-            )
             path = database_path(agent, config, runtime_paths, identity)
             if not path.parent.is_symlink() and path.is_file(follow_symlinks=False):
                 _convert_at_startup(path, TableNames(agent), HistoryScope(kind="agent", scope_id=agent))

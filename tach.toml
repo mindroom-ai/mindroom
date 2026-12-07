@@ -1390,7 +1390,6 @@ depends_on = [
     "mindroom.logging_config",
     "mindroom.sqlite_utils",
     "mindroom.requester_identity",
-    "mindroom.tool_system.worker_routing",
 ]
 visibility = [
     "mindroom.session_storage.agent_storage",
@@ -11036,6 +11035,7 @@ visibility = ["mindroom.knowledge.file_indexer", "mindroom.knowledge.manager", "
 [[modules]]
 path = "mindroom.knowledge.legacy_chroma_storage"
 depends_on = [
+    "mindroom.knowledge.refresh_policy",
     "mindroom.knowledge.indexing_config",
     "mindroom.path_confinement",
     "mindroom.runtime_resolution",
@@ -11046,7 +11046,6 @@ depends_on = [
     "mindroom.logging_config",
     "mindroom.knowledge.file_memory_knowledge",
     "mindroom.requester_identity",
-    "mindroom.tool_system.worker_routing",
 ]
 visibility = ["mindroom.knowledge.collections", "mindroom.knowledge.manager", "mindroom.knowledge.watch"]
 
@@ -11249,18 +11248,19 @@ visibility = ["mindroom.api.knowledge", "mindroom.knowledge.refresh_entrypoint"]
 [[modules]]
 path = "mindroom.knowledge.refresh_policy"
 depends_on = [
+    "mindroom.ai_policy",
+    "mindroom.config.models",
     "mindroom.credentials.manager",
     "mindroom.knowledge.availability",
     "mindroom.knowledge.redaction",
     "mindroom.knowledge.registry",
 ]
-visibility = ["mindroom.knowledge.utils"]
+visibility = ["mindroom.knowledge.legacy_chroma_storage", "mindroom.knowledge.utils"]
 
 [[modules]]
 path = "mindroom.knowledge.utils"
 depends_on = [
     "mindroom.ai_policy",
-    "mindroom.config.models",
     "mindroom.embeddings.errors",
     "mindroom.knowledge.file_memory_knowledge",
     "mindroom.knowledge.availability",
@@ -20087,6 +20087,7 @@ depends_on = ["mindroom.constants"]
 [[modules]]
 path = "mindroom.requester_identity"
 depends_on = [
+    "mindroom.tool_system.worker_routing",
     "mindroom.constants",
     "mindroom.logging_config",
     "mindroom.matrix.identity",

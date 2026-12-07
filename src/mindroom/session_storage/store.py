@@ -134,7 +134,12 @@ def _connect_read_only_by_name(path: Path, *, timeout: float = BUSY_TIMEOUT_SECO
         msg = f"Refusing to open non-regular conversation database: {path}"
         raise ValueError(msg)
     uri = f"file:{quote(str(path), safe='/')}?mode=ro"
-    connection = sqlite3.connect(uri, uri=True, timeout=timeout, isolation_level=None)
+    try:
+        connection = sqlite3.connect(uri, uri=True, timeout=timeout, isolation_level=None)
+    except sqlite3.OperationalError:
+        if not path.exists(follow_symlinks=False):
+            return None
+        raise
     return _verify_database_path(connection, path, expected)
 
 

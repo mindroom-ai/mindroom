@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, cast
 from mindroom.knowledge.file_memory_knowledge import resolve_agent_file_memory_knowledge
 from mindroom.knowledge.index_metadata import load_publication
 from mindroom.knowledge.indexing_config import storage_key_for_base
+from mindroom.knowledge.refresh_policy import agent_knowledge_refresh_allowed
 from mindroom.knowledge.registry import (
     configured_knowledge_instances,
     published_index_storage_path,
@@ -21,10 +22,9 @@ from mindroom.knowledge.registry import (
 from mindroom.knowledge.vector_store import StoredRow
 from mindroom.logging_config import get_logger
 from mindroom.path_confinement import open_regular_file_within_root
-from mindroom.requester_identity import agent_instances
+from mindroom.requester_identity import agent_execution_instances
 from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.tool_system.dependencies import ensure_optional_deps, optional_dependency_environment
-from mindroom.tool_system.worker_routing import build_requester_execution_identity
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping, Sequence
@@ -99,11 +99,11 @@ def _has_released_private_chroma(
 
 
 def _published_chroma_refreshes(
-    candidates: Iterator[tuple[str, Config, ToolExecutionIdentity | None]],
+    candidates: Iterator[_ChromaCandidate],
     runtime_paths: RuntimePaths,
 ) -> list[ChromaEraRefresh]:
     found: dict[KnowledgeRefreshTarget, ChromaEraRefresh] = {}
-    for base_id, config, identity in candidates:
+    for base_id, config, identity, agent in candidates:
         try:
             key = resolve_published_index_key(
                 base_id,
@@ -112,22 +112,33 @@ def _published_chroma_refreshes(
                 execution_identity=identity,
             )
             target = refresh_target_for_published_index_key(key)
-            if target not in found:
-                publication = load_publication(published_index_storage_path(key))
-                if publication is not None and chroma_era_publication(publication.settings):
-                    found[target] = ChromaEraRefresh(target, config, identity, publication.indexed_count)
-                elif (
-                    publication is None
-                    and identity is not None
-                    and _has_released_private_chroma(
-                        base_id,
-                        Path(key.knowledge_path),
-                        config,
-                        runtime_paths,
-                        identity,
-                    )
-                ):
-                    found[target] = ChromaEraRefresh(target, config, identity, None)
+            if target in found:
+                continue
+            publication = load_publication(published_index_storage_path(key))
+            if publication is not None:
+                if not chroma_era_publication(publication.settings):
+                    continue
+            elif identity is None or not _has_released_private_chroma(
+                base_id,
+                Path(key.knowledge_path),
+                config,
+                runtime_paths,
+                identity,
+            ):
+                continue
+            if agent is not None and not agent_knowledge_refresh_allowed(agent, config, base_id):
+                logger.warning(
+                    "Legacy Chroma refresh blocked by the agent's AI destination policy",
+                    base_id=base_id,
+                    agent=agent,
+                )
+                continue
+            found[target] = ChromaEraRefresh(
+                target,
+                config,
+                identity,
+                None if publication is None else publication.indexed_count,
+            )
         except (OSError, ValueError, RuntimeError) as exc:
             logger.warning("Could not inspect a legacy knowledge publication", base_id=base_id, error=str(exc))
     return sorted(
@@ -140,30 +151,21 @@ def _published_chroma_refreshes(
     )
 
 
-def _chroma_candidates(
-    config: Config,
-    runtime_paths: RuntimePaths,
-) -> Iterator[tuple[str, Config, ToolExecutionIdentity | None]]:
+type _ChromaCandidate = tuple[str, Config, ToolExecutionIdentity | None, str | None]
+
+
+def _chroma_candidates(config: Config, runtime_paths: RuntimePaths) -> Iterator[_ChromaCandidate]:
     for base_id, identity in configured_knowledge_instances(
         config,
         runtime_paths,
         include=lambda base: base.mode == "semantic",
     ):
-        yield base_id, config, identity
-    for agent, requester in agent_instances(config, runtime_paths, config.agents):
+        yield base_id, config, identity, identity.agent_name if identity is not None else None
+    for agent, identity in agent_execution_instances(config, runtime_paths, config.agents):
         try:
-            identity = (
-                None
-                if requester is None
-                else build_requester_execution_identity(
-                    agent_name=agent,
-                    runtime_paths=runtime_paths,
-                    requester_id=requester,
-                )
-            )
             file_memory = resolve_agent_file_memory_knowledge(agent, config, runtime_paths, identity)
             if file_memory is not None:
-                yield file_memory.base_id, file_memory.config, identity
+                yield file_memory.base_id, file_memory.config, identity, agent
         except (OSError, ValueError, RuntimeError) as exc:
             logger.warning("Could not inspect a file-memory knowledge publication", agent=agent, error=str(exc))
 

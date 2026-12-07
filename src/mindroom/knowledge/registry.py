@@ -35,11 +35,10 @@ from mindroom.knowledge.indexing_config import (
 )
 from mindroom.knowledge.vector_store import KnowledgeCollection
 from mindroom.logging_config import get_logger
-from mindroom.requester_identity import agent_instances
+from mindroom.requester_identity import agent_execution_instances
 from mindroom.runtime_resolution import resolve_knowledge_binding
 from mindroom.tool_system.dependencies import ensure_optional_deps
 from mindroom.tool_system.worker_routing import (
-    build_requester_execution_identity,
     shared_storage_root,
     written_by_other_workers,
 )
@@ -189,24 +188,23 @@ def configured_knowledge_instances(
 ) -> Iterator[tuple[str, ToolExecutionIdentity | None]]:
     """List shared bases and generated private bases for primary-verified owners only."""
     for base_id, base in config.knowledge_bases.items():
-        if config.get_private_knowledge_base_agent(base_id) is None and include(base):
-            yield base_id, None
-    private_bases = {
-        agent: private_base_id
-        for agent in config.agents
-        if (private_base_id := agent_policy(config, agent).private_knowledge_base_id) is not None
-        and include(config.get_knowledge_base_config(private_base_id))
-    }
-    for agent, requester in agent_instances(config, runtime_paths, private_bases):
-        if requester is not None:
-            yield (
-                private_bases[agent],
-                build_requester_execution_identity(
-                    agent_name=agent,
-                    runtime_paths=runtime_paths,
-                    requester_id=requester,
-                ),
-            )
+        try:
+            if config.get_private_knowledge_base_agent(base_id) is None and include(base):
+                yield base_id, None
+        except Exception as exc:
+            logger.warning("Could not enumerate a configured knowledge base", base_id=base_id, error=str(exc))
+    private_bases: dict[str, str] = {}
+    for agent in config.agents:
+        try:
+            if (base_id := agent_policy(config, agent).private_knowledge_base_id) is not None and include(
+                config.get_knowledge_base_config(base_id),
+            ):
+                private_bases[agent] = base_id
+        except Exception as exc:
+            logger.warning("Could not enumerate a private knowledge base", agent=agent, error=str(exc))
+    for agent, identity in agent_execution_instances(config, runtime_paths, private_bases):
+        if identity is not None:
+            yield private_bases[agent], identity
 
 
 def _resolve_published_index_key_and_binding(

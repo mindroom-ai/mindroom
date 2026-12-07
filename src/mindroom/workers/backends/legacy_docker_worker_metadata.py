@@ -33,7 +33,9 @@ _LEGACY_METADATA_PATH = ("metadata", "worker.json")
 # idle-stopped, shut down, and retired again while its container is only addressed by the name derived from the key.
 # Unverifiable records are skipped with a warning and the old file stays inert inside the worker's own root.
 # Coverage: tests/test_docker_worker_backend.py::test_docker_backend_adopts_legacy_mounted_worker_records;
-# tests/test_docker_worker_backend.py::test_docker_backend_skips_unverifiable_legacy_worker_records.
+# tests/test_docker_worker_backend.py::test_docker_backend_skips_unverifiable_legacy_worker_records;
+# tests/test_docker_worker_backend.py::test_startup_adopts_docker_records_but_not_local_worker_records;
+# tests/test_docker_worker_backend.py::test_startup_skips_corrupt_docker_records_and_adopts_healthy_peers.
 
 
 def legacy_docker_worker_keys(workers_root: Path, *, control_root: Path) -> list[str]:
@@ -53,21 +55,20 @@ def legacy_docker_worker_keys(workers_root: Path, *, control_root: Path) -> list
                 if state.worker_fd is None:
                     continue
                 record = read_worker_identity_record(state.worker_fd, identity_path=_LEGACY_METADATA_PATH)
-        except (OSError, TypeError, ValueError):
+            container_name = record.get("container_name")
+            if (
+                not isinstance(container_name, str)
+                or not container_name.strip()
+                or record.get("backend_name", "docker") != "docker"
+            ):
+                continue
+            worker_key = record.get("worker_key")
+            if not isinstance(worker_key, str) or worker_dir_name(worker_key) != worker_name:
+                logger.warning("Skipping legacy Docker worker record whose key does not own %r", worker_name)
+                continue
+            worker_keys.append(worker_key)
+        except (OSError, RecursionError, TypeError, UnicodeError, ValueError):
             logger.warning("Skipping unreadable legacy Docker worker record in %r", worker_name, exc_info=True)
-            continue
-        container_name = record.get("container_name")
-        if (
-            not isinstance(container_name, str)
-            or not container_name.strip()
-            or record.get("backend_name", "docker") != "docker"
-        ):
-            continue
-        worker_key = record.get("worker_key")
-        if not isinstance(worker_key, str) or worker_dir_name(worker_key) != worker_name:
-            logger.warning("Skipping legacy Docker worker record whose key does not own %r", worker_name)
-            continue
-        worker_keys.append(worker_key)
     return worker_keys
 
 
@@ -83,7 +84,8 @@ def legacy_docker_worker_keys(workers_root: Path, *, control_root: Path) -> list
 # The control directory is never mounted into a worker, so the records are primary-owned; a record that is not a
 # readable JSON object is left as it is and stays unreadable to the backend, as before.
 # A container started by that release carries a launch hash of the older form, so its next ensure replaces it once.
-# Coverage: tests/test_docker_worker_backend.py::test_docker_backend_drops_retired_keys_from_old_control_records.
+# Coverage: tests/test_docker_worker_backend.py::test_docker_backend_drops_retired_keys_from_old_control_records;
+# tests/test_docker_worker_backend.py::test_startup_skips_corrupt_docker_records_and_adopts_healthy_peers.
 _RETIRED_CONTROL_RECORD_KEYS = frozenset(
     {
         "endpoint",
@@ -120,7 +122,7 @@ def drop_retired_docker_worker_record_keys(control_root: Path) -> int:
                 sort_keys=True,
             )
             updated += 1
-        except (OSError, ValueError):
+        except (OSError, RecursionError, ValueError):
             logger.warning("Skipping unreadable Docker control record %s", record_path, exc_info=True)
     return updated
 
