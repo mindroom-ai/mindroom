@@ -270,6 +270,38 @@ async def test_status_accepts_sdk_native_process_credentials(api: _Api, provider
     api.build.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("extra_kwargs", "api_key", "enabled"),
+    [
+        ({"client_params": {"auth_token": "token"}}, None, True),
+        ({"auth_token": "shadowed", "client_params": {"auth_token": None}}, None, False),
+        ({"client_params": {"api_key": "nested-key"}}, "${MISSING_COMPOSER_KEY}", True),
+        ({"client_params": {"api_key": None}}, "shadowed", False),
+    ],
+)
+async def test_status_honors_anthropic_client_credential_overrides(
+    api: _Api,
+    extra_kwargs: dict[str, object],
+    api_key: str | None,
+    *,
+    enabled: bool,
+) -> None:
+    """Nested Anthropic credentials take precedence, including an explicit override that clears one."""
+    api.publish(
+        models={
+            "default": {
+                "provider": "anthropic",
+                "id": "claude-sonnet",
+                "api_key": api_key,
+                "extra_kwargs": extra_kwargs,
+            },
+        },
+    )
+    status = (await api.request("GET")).json()
+    assert (status["enabled"], status["model"]) == (enabled, "default" if enabled else None)
+    api.build.assert_not_called()
+
+
 @pytest.mark.parametrize("mode", ["fix", "prompt"])
 @pytest.mark.parametrize("with_context", [False, True])
 async def test_rewrite_sends_bounded_tagged_draft_and_returns_only_replacement(
@@ -543,7 +575,7 @@ async def test_billed_rewrite_counts_immediately_and_after_a_restart(api: _Api, 
 
     restarted_monitor = BudgetMonitor(runtime_paths=api.paths, config_provider=lambda: config)
     bind_test_embedded_runtime(main.app, budget_monitor=restarted_monitor)
-    assert not restarted_monitor.spend_ready
+    assert not restarted_monitor.spend_ready_for(config)
     api.build.reset_mock()
     status = (await api.request("GET")).json()
     assert (status["enabled"], status["model"]) == (False, None)
@@ -553,8 +585,36 @@ async def test_billed_rewrite_counts_immediately_and_after_a_restart(api: _Api, 
     api.build.assert_not_called()
 
     await restarted_monitor._scan(requested=True)
-    assert restarted_monitor.spend_ready
+    assert restarted_monitor.spend_ready_for(config)
     assert (await api.request("GET")).json()["model"] == "fallback"
+
+
+async def test_pricing_hot_reload_waits_for_a_matching_spend_scan(api: _Api) -> None:
+    """A scan at the old prices cannot approve a rewrite after retained usage becomes billable."""
+    model = _PRIMARY | {"id": api.provider.identity.id}
+    budget = {"monthly_limit_usd": 0.0005, "fallback_model": "fallback"}
+    config = api.publish(models={"default": model, "fallback": _PRIMARY}, budgets=budget)
+    monitor = BudgetMonitor(runtime_paths=api.paths, config_provider=lambda: config)
+    bind_test_embedded_runtime(main.app, budget_monitor=monitor)
+    api.provider.metrics = MessageMetrics(tokens=TokenCounts(input_tokens=10, total_tokens=10))
+    assert (await api.request("POST")).status_code == 200
+    await monitor._scan(requested=True)
+    previous = config
+
+    priced = model | {"pricing": {"input": 100, "output": 100}}
+    config = api.publish(models={"default": priced, "fallback": _PRIMARY}, budgets=budget)
+    assert monitor.spend_ready_for(previous)
+    assert not monitor.spend_ready_for(config)
+    api.build.reset_mock()
+    status = (await api.request("GET")).json()
+    assert (status["enabled"], status["model"]) == (False, None)
+    assert (await api.request("POST")).status_code == 503
+    api.build.assert_not_called()
+
+    await monitor._scan(requested=True)
+    assert monitor.spend_ready_for(config)
+    assert (await api.request("GET")).json()["model"] == "fallback"
+    assert (await api.request("POST")).json()["model"] == "fallback"
 
 
 _PERSONAL_CODEX = {"provider": "codex", "id": "gpt-6.2-sol", "extra_kwargs": {"auth_scope": "user"}, "tags": ["local"]}

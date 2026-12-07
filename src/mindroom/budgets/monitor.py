@@ -232,6 +232,7 @@ class BudgetMonitor:
     tick_seconds: float = _TICK_SECONDS
     caps: BudgetCaps = field(init=False)
     _snapshot: SpendSnapshot | None = field(default=None, init=False)
+    _snapshot_fingerprint: str | None = field(default=None, init=False)
     # The scan fingerprint of the config the latest sync applied.
     _synced_fingerprint: str | None = field(default=None, init=False)
     # Costs of finished replies per canonical requester that the snapshot does not cover: those recorded before the
@@ -285,10 +286,12 @@ class BudgetMonitor:
         """Stop the refresh loop; the last snapshot stays readable."""
         await self._loop.stop()
 
-    @property
-    def spend_ready(self) -> bool:
-        """Whether at least one spend scan for the current budget month has completed."""
-        return self._current_snapshot() is not None
+    def spend_ready_for(self, config: Config) -> bool:
+        """Whether the completed scan covers this UTC month and the caller's pricing and usage scope."""
+        return self._current_snapshot() is not None and self._snapshot_fingerprint == _scan_fingerprint(
+            config,
+            self.runtime_paths,
+        )
 
     def _spend_usd(self, user_id: str) -> float:
         """Return a canonical requester's month-to-date spend, or zero until a scan of this month completed."""
@@ -403,12 +406,13 @@ class BudgetMonitor:
             self._costs_before_scan[user_id] = self._costs_before_scan.get(user_id, 0.0) + cost_usd
         self._costs_since_scan = {}
         try:
+            fingerprint = _scan_fingerprint(config, self.runtime_paths)
             snapshot, scan_seconds = await asyncio.to_thread(self._collect, config, self.clock())
         except Exception:
             # Usage storage is external state; keep enforcing the last good scan and the replies since it started.
             logger.warning("budget_scan_failed", exc_info=True)
             return
-        self._snapshot = snapshot
+        self._snapshot, self._snapshot_fingerprint = snapshot, fingerprint
         self._costs_before_scan = {}
         logger.info(
             "budget_scan_completed",

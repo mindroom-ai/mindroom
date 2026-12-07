@@ -2861,6 +2861,22 @@ async def test_ollama_native_settings_reach_the_chat_request(tmp_path: Path) -> 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("settings", [{"format": "json"}, {"request_params": {"format": {"type": "object"}}}])
+async def test_ollama_plain_text_request_ignores_authored_format(tmp_path: Path, settings: dict[str, Any]) -> None:
+    """Composer's plain-text override drops both native and raw-body formats without changing normal chat."""
+    config = _config(OLLAMA, **settings)
+    plain, _ = await run_adapter(
+        config,
+        _request(tool_choice="none", overrides=RequestOverrides(plain_text=True)),
+        tmp_path,
+        ollama_ndjson(_ollama_done()),
+    )
+    normal, _ = await run_adapter(config, _request(), tmp_path, ollama_ndjson(_ollama_done()))
+    assert "format" not in plain["body"]
+    assert normal["body"]["format"] == settings.get("format", {"type": "object"})
+
+
+@pytest.mark.asyncio
 async def test_ollama_request_params_merge_over_the_request_but_keep_it_streaming(tmp_path: Path) -> None:
     """Authored ``request_params`` merge over MindRoom's fields, as on other routes, and the request still streams."""
     raw_text = 'Which "example"?\nPlease summarize the first one.'

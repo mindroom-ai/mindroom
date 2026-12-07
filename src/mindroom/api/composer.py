@@ -197,7 +197,8 @@ class _Editor:
 
     def _budget_model(self, name: str, *, log_fallback: bool = False) -> str | None:
         if self.config.budgets is not None and (
-            self.monitor is None or (not self.monitor.spend_ready and is_priced_model(self.config, name))
+            self.monitor is None
+            or (is_priced_model(self.config, name) and not self.monitor.spend_ready_for(self.config))
         ):
             return None
         return budget_model(self.config, self.paths, self.monitor, self.requester_id, name, log_fallback=log_fallback)
