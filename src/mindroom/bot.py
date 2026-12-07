@@ -272,6 +272,7 @@ class AgentBot:
     _last_delivery_recovery_crashed: bool
     _delivery_projection_busy_prompt_rooms: frozenset[str]
     _delivery_recovery_task: asyncio.Task[None] | None
+    _initial_handled_turn_cleanup_done: bool
     _next_handled_turn_cleanup_at: float
     _ingestion_session: DurableSync | None
 
@@ -343,6 +344,7 @@ class AgentBot:
         self._last_delivery_recovery_crashed = False
         self._delivery_projection_busy_prompt_rooms = frozenset()
         self._delivery_recovery_task = None
+        self._initial_handled_turn_cleanup_done = False
         # Jitter the first pass so bots started together do not all prune at once.
         self._next_handled_turn_cleanup_at = time.monotonic() + _HANDLED_TURN_CLEANUP_INTERVAL_SECONDS * (
             1.0 + random.random()  # noqa: S311
@@ -2067,7 +2069,9 @@ class AgentBot:
         """Drain fleet-dependent turn replay after the responder startup pass."""
         self.release_pending_turn_journal_replay()
         await self._journal_dispatcher.drain_once()
-        await self._cleanup_handled_turns()
+        if not self._initial_handled_turn_cleanup_done:
+            await self._cleanup_handled_turns()
+            self._initial_handled_turn_cleanup_done = True
 
     async def _cleanup_handled_turns(self) -> None:
         """Apply handled-turn retention to every source dispatch no longer owns."""
