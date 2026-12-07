@@ -37,6 +37,7 @@ from mindroom.hooks.decorators import hook
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.provider import ModelIdentity, ReasoningDelta, TextDelta, UsageReported
 from mindroom.llm.request_context import apply_request_headers
+from mindroom.memory import file_backend
 from mindroom.memory import functions as memory_functions
 from mindroom.memory.entrypoint_snapshots import stable_entrypoint_preamble
 from mindroom.providers import registry
@@ -52,7 +53,7 @@ from tests.test_headless import _config, _sent
 from tests.test_tool_approval_aliases import _PLUGIN_TOOLS
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Callable
     from pathlib import Path
     from typing import Any
 
@@ -204,28 +205,41 @@ async def test_observer_stops_the_producer_before_storage_is_deleted(
     assert not list(temp_roots.iterdir())
 
 
-async def test_cancellation_drains_file_memory_snapshot(
+@pytest.mark.parametrize("write_kind", ["snapshot", "tool"])
+async def test_cancellation_drains_file_memory_write(
     temp_roots: Path,
     monkeypatch: pytest.MonkeyPatch,
+    write_kind: str,
 ) -> None:
-    """An accepted snapshot write cannot recreate an invocation's storage after it is removed."""
+    """An accepted memory write cannot recreate an invocation's storage after it is removed."""
     loop = asyncio.get_running_loop()
     started, finished = asyncio.Event(), asyncio.Event()
     release = threading.Event()
 
-    def held_snapshot(*args: Any, **kwargs: Any) -> str:  # noqa: ANN401 - forward the real writer's arguments
-        loop.call_soon_threadsafe(started.set)
-        try:
-            assert release.wait(5)
-            return stable_entrypoint_preamble(*args, **kwargs)
-        finally:
-            loop.call_soon_threadsafe(finished.set)
+    def hold[**P, T](write: Callable[P, T]) -> Callable[P, T]:
+        def held(*args: P.args, **kwargs: P.kwargs) -> T:
+            loop.call_soon_threadsafe(started.set)
+            try:
+                assert release.wait(5)
+                return write(*args, **kwargs)
+            finally:
+                loop.call_soon_threadsafe(finished.set)
 
-    monkeypatch.setattr(memory_functions, "stable_entrypoint_preamble", held_snapshot)
-    config = _config(tools=[], memory_backend="file")
+        return held
+
+    config = _config(tools=["memory"] if write_kind == "tool" else [], memory_backend="file")
     config.pop("memory")
+    if write_kind == "tool":
+        monkeypatch.setattr(file_backend, "_append_scope_memory_entry", hold(file_backend._append_scope_memory_entry))
+        model = ScriptedModel([calls(tool_call("memory", "save", action="add", content="The user likes pineapple."))])
+        install_model_providers(monkeypatch, {"default": model})
+    else:
+        monkeypatch.setattr(memory_functions, "stable_entrypoint_preamble", hold(stable_entrypoint_preamble))
 
     async def turn() -> None:
+        if write_kind == "tool":
+            await run_turn(config, agent="coder", prompt="Save the memory")
+            return
         async with HeadlessSession(config, agent="coder") as session:
             (root,) = temp_roots.iterdir()
             memory = root / "agents" / "coder" / "workspace" / "MEMORY.md"

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import time
 from dataclasses import dataclass
 from functools import partial
@@ -226,13 +225,9 @@ async def _entrypoint_preamble(
     conversation: ConversationRef | None,
 ) -> str:
     """Render the agent's `MEMORY.md` preamble, cut like every preloaded file, or the copy ``conversation`` keeps."""
-    # The file backend reads the scoped MEMORY.md from disk; keep it off the
-    # event loop (#1260).
-    entrypoint = await asyncio.to_thread(
-        backend.load_entrypoint_context,
-        agent_name,
-        config,
-        execution_identity=execution_identity,
+    # Loading the file may prepare the private workspace first; drain that work on cancellation.
+    entrypoint = await run_blocking_until_complete(
+        partial(backend.load_entrypoint_context, agent_name, config, execution_identity=execution_identity),
     )
     max_chars = config.defaults.max_preload_file_chars
     kept, cut = cap_preload_text(entrypoint.text, max_chars)

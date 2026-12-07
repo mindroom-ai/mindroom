@@ -6821,6 +6821,7 @@ path = "mindroom.memory.file_backend"
 depends_on = [
     "mindroom.ai_policy",
     "mindroom.atomic_file",
+    "mindroom.background_tasks",
     "mindroom.embeddings.errors",
     "mindroom.knowledge.refresh_policy",
     "mindroom.knowledge.retrieval",
