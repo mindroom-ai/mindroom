@@ -1029,7 +1029,7 @@ async def dispatch_agent(
         if not await engine.settle_node(node, run.epoch, state=WorkflowNodeState.FAILED, error=error) and not node.seq:
             refused = replace(node, state=WorkflowNodeState.FAILED, error=error, ended_at=utc_timestamp())
             await asyncio.to_thread(engine.store.put_node, refused, run.epoch, dirty_after=True)
-        engine.drop_slot(run.run_id, node.key)
+        engine.drop_slot(run.run_id, node.key, epoch=run.epoch)
         return receipt(cast("WorkflowNode", engine.store.get_node(run.run_id, node.key)))
     except BaseException:
         # The start failed in some other way, or the request was cancelled. A node that names its job already

@@ -344,7 +344,7 @@ async def test_call_whose_start_was_under_way_when_the_limit_was_reached_does_no
         started = True
 
     places.working.add("@2")
-    await stack.engine.start_queued(stack.run_id, "@2", start)
+    await stack.engine.start_queued(stack.run_id, "@2", start, epoch=places.epoch)
 
     assert (started, "@2" in places.working, len(stack.models["watcher"].requests)) == (False, False, 2)
     gate.set()
@@ -484,6 +484,58 @@ async def test_reload_interrupts_budget_refusal_after_unattached_agent_finishes(
     assert _states(stack)["@1"] == "completed"
     assert stack.counting_tool.lines == ["once"]
     assert len(model.requests) == 2
+
+
+@pytest.mark.parametrize("wait_before_reload", [True, False], ids=["parked-before-reload", "parked-after-reload"])
+@pytest.mark.asyncio
+async def test_reload_budget_stop_after_unattached_peer_reader_finishes(
+    stack: WorkflowStack,
+    wait_before_reload: bool,
+) -> None:
+    """Waking a reader that replay never reached must not take a slot in the new attempt."""
+    await stack.start(**_LIMIT)
+    read_mail, finish = asyncio.Event(), asyncio.Event()
+    read = calls(tool_call("read_peer_messages", "read", wait_seconds=600))
+    model = stack.child_script([Await(read_mail.wait), *read], _turn(1.2), [Await(finish.wait), *_turn()])
+    tool = tool_args("counter", "append", line="once")
+    uncached = {"cached": False}
+
+    assert await stack.result("@0", "tool", tool, uncached) == "appended"
+    reader = {"prompt": "Wait for mail", "name": "reader"}
+    assert (await stack.submit("@1", "agent", reader, {"name": "reader", "timeout": 60})).state == "running"
+    await stack.until(lambda: len(model.requests) == 1)
+    if wait_before_reload:
+        read_mail.set()
+        await stack.until(lambda: stack.store.get_node(stack.run_id, "@1").waiting_on == "peer")
+    assert await stack.result("@2", "agent", {"prompt": "Go over the cap"}) == "done"
+
+    await stack.scripts.end(stack.attempt.run_id, ScriptRunState.INTERRUPTED, reason=PLUGIN_TOOLS_CHANGED)
+    assert await stack.maintain() == [stack.run_id]
+    assert (await stack.submit("@0", "tool", tool, uncached)).state == "queued"
+    places = stack.engine._runs[stack.run_id].places
+    assert places is not None
+    read_mail.set()
+    await stack.until(lambda: stack.store.get_node(stack.run_id, "@1").waiting_on == "peer")
+    await stack.maintain()
+    assert stack.store.get_run(stack.run_id).state is WorkflowRunState.RUNNING
+    assert stack.node_job("@1").status not in TERMINAL_STATUSES
+
+    await stack.result("@3", "send", {"to": "reader", "text": "Continue"})
+    await stack.until(lambda: len(model.requests) == 3)
+    await stack.maintain()
+    assert stack.store.get_run(stack.run_id).state is WorkflowRunState.RUNNING
+    assert stack.node_job("@1").status not in TERMINAL_STATUSES
+
+    finish.set()
+    await stack.until(lambda: stack.node_job("@1").status in TERMINAL_STATUSES)
+    assert stack.node_job("@1").status == "completed"
+    await stack.maintain()
+    assert not places.working
+    await stack.until(lambda: stack.store.get_run(stack.run_id).state is WorkflowRunState.INTERRUPTED)
+    run = stack.store.get_run(stack.run_id)
+    assert (run.attempt, run.error) == (2, "Stopped at the cost limit ($1.80 of $1.00).")
+    assert (_states(stack)["@0"], _states(stack)["@1"]) == ("cancelled", "completed")
+    assert stack.counting_tool.lines == ["once"]
 
 
 @pytest.mark.asyncio

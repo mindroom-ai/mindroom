@@ -997,7 +997,7 @@ async def _dispatch_tool(
             if not settled and not node.seq:
                 refused = replace(node, state=WorkflowNodeState.FAILED, error=error, ended_at=utc_timestamp())
                 await asyncio.to_thread(engine.store.put_node, refused, run.epoch, dirty_after=True)
-            engine.drop_slot(run.run_id, node.key)
+            engine.drop_slot(run.run_id, node.key, epoch=run.epoch)
             return receipt(cast("WorkflowNode", engine.store.get_node(run.run_id, node.key)))
         if shell_plan is not None and shell_plan.prelocked is not None:
             run_resources = engine.worker_resources(node.run_id)
