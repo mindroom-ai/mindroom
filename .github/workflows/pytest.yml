@@ -41,6 +41,8 @@ jobs:
           - python-version: "3.14"
     env:
       UV_PYTHON: ${{ matrix.python-version }}
+      # Desktop tests isolate HOME; the installer and pytest must use the same browser cache.
+      PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/.venv/playwright-browsers
 
     steps:
       - uses: actions/checkout@v5
