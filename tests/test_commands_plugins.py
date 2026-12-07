@@ -25,12 +25,19 @@ from mindroom.matrix.users import AgentMatrixUser
 from mindroom.plugin_api import CommandContext, command
 from mindroom.reply_lifecycle import WriteStage
 from mindroom.routing_judgment import ResponderSelection
+from mindroom.thread_utils import has_multiple_non_agent_users_in_thread
 from mindroom.tool_system.plugin_imports import PluginValidationError
 from mindroom.tool_system.plugins import ConfigPlugins, config_plugins, prepare_plugins, publish_plugins
 from mindroom.turn_record import TurnRecord
 from mindroom.turn_restrictions import SLACK_WRITE_CAPABILITY
 from tests.bot_helpers import make_test_agent_bot
-from tests.conftest import drain_coalescing, make_matrix_client_mock, make_visible_message, runtime_paths_for
+from tests.conftest import (
+    drain_coalescing,
+    make_matrix_client_mock,
+    make_visible_message,
+    publish_test_plugins,
+    runtime_paths_for,
+)
 from tests.journal_helpers import admit_dispatch_event
 from tests.test_turns_focused import (
     _SENDER,
@@ -589,6 +596,26 @@ async def test_delegated_plugin_command_requires_an_unrestricted_turn(config: Co
     await harness.deliver(room, allowed)
     assert called.exists()
     assert harness.gateway.sent[-1].response_text == "ran"
+
+
+@pytest.mark.parametrize("claimed", [False, True], ids=["conversation", "command-claim"])
+def test_plugin_install_does_not_reclassify_thread_history(config: Config, tmp_path: Path, *, claimed: bool) -> None:
+    """An installed command spelling is not evidence that a historical message was a command."""
+    status = make_visible_message(sender="@bob:localhost", body="/status", event_id="$status:localhost")
+    root = tmp_path / "demo"
+    _write_command_plugin(root, "demo", "@command('status', description='Check status')\nasync def status(ctx): pass\n")
+    config.plugins = [PluginEntryConfig(path=str(root))]
+    paths = runtime_paths_for(config)
+    plugins = publish_test_plugins(config, paths)
+    assert plugins.commands.match_plugin_command("status") is not None
+
+    assert has_multiple_non_agent_users_in_thread(
+        [status],
+        config,
+        paths,
+        current_sender_id="@alice:localhost",
+        command_event_ids=frozenset({status.event_id}) if claimed else frozenset(),
+    ) is (not claimed)
 
 
 @pytest.mark.asyncio

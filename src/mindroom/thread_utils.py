@@ -28,7 +28,6 @@ from mindroom.matrix.mentions import resolve_mentioned_user_ids_from_text
 from mindroom.matrix.room_membership import cached_joined_member_ids, room_membership_is_complete
 from mindroom.matrix.visible_body import skips_mentions, visible_content_from_content
 from mindroom.requester_identity import is_human_requester_id, resolve_human_requester_alias
-from mindroom.tool_system.plugins import config_plugins
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
@@ -459,13 +458,9 @@ def _is_command_message(msg: ResolvedVisibleMessage, config: Config, runtime_pat
     visible_body = visible.get("body")
     body = visible_body if isinstance(visible_body, str) else msg.body
     mention_names = command_mention_names(msg.content, config, runtime_paths)
+    # Historical plugin commands are identified by their saved event claims, not today's registry.
     is_command = (
-        command_parser.parse(
-            body,
-            mention_names,
-            resolve_plugin_name=config_plugins(config, runtime_paths).commands.canonical_plugin_name,
-        )
-        is not None
+        command_parser.parse(body, mention_names) is not None
         or goal_has_task(command_input(body, mention_names)) is False
     )
     return is_command and not mentions_owner_alone(msg.content, config, runtime_paths)

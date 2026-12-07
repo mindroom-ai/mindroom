@@ -20407,7 +20407,6 @@ depends_on = [
 [[modules]]
 path = "mindroom.thread_utils"
 depends_on = [
-    "mindroom.tool_system.plugins",
     "mindroom.commands.parsing",
     "mindroom.contacts.turns",
     "mindroom.dispatch_source",

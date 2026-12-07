@@ -776,6 +776,7 @@ class TestAgentBot(AgentBotTestBase):
             *,
             requester_user_id: str,
             restrictions: TurnRestrictions,
+            command_event_ids: frozenset[str],
             extra_content: dict[str, Any] | None = None,
             media_events: list[object] | None = None,
             handled_turn: TurnRecord | None = None,
@@ -786,6 +787,7 @@ class TestAgentBot(AgentBotTestBase):
             assert mid_turn_mode is MidTurnMode.AUTO
             assert requester_user_id == "@user:localhost"
             assert not restrictions.is_restricted
+            assert not command_event_ids
             assert extra_content is None
             assert media_events is None
             assert handled_turn is not None
