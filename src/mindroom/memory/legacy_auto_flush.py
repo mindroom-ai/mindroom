@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import stat
 from typing import TYPE_CHECKING, Any
 
 from mindroom.durable_write import write_json_file_durable
@@ -55,20 +56,21 @@ def migrate_auto_flush_progress(
         logger.warning("Could not remove the legacy memory auto-flush queue", error_type=type(exc).__name__)
 
     try:
-        if path.parent.is_symlink() or not path.is_file(follow_symlinks=False):
+        try:
+            if stat.S_ISLNK(path.parent.lstat().st_mode) or not stat.S_ISREG(path.lstat().st_mode):
+                return 0
+        except (FileNotFoundError, NotADirectoryError):
             return 0
         state = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(state, dict) or not isinstance(state.get("scopes"), dict):
-            if blockers is not None:
-                blockers.append(f"auto_flush: invalid progress at {path}")
             logger.warning("Invalid memory auto-flush progress", path=str(path))
             return 0
         migrated = _migrate_flush_scopes(state, config, runtime_paths, scopes_for_agents, new_conversation, blockers)
         if migrated:
             write_json_file_durable(path, state, strict_atomic_replace=True)
             logger.info("Migrated memory auto-flush progress", migrated_count=migrated)
-    except (OSError, TypeError, ValueError, RuntimeError) as exc:
-        if blockers is not None:
+    except (OSError, TypeError, ValueError, RuntimeError, sqlite3.Error) as exc:
+        if blockers is not None and isinstance(exc, OSError | sqlite3.Error):
             blockers.append(f"auto_flush: could not migrate {path}")
         logger.warning("Could not migrate memory auto-flush progress", path=str(path), error_type=type(exc).__name__)
         return 0
@@ -111,6 +113,7 @@ def _flush_migration_storage(
     scope: FlushScope | None,
     runtime_paths: RuntimePaths,
     config: Config,
+    blockers: list[str] | None,
 ) -> ConversationStore | None:
     try:
         path = _migration_database_path(key, scope, runtime_paths, config)
@@ -119,6 +122,8 @@ def _flush_migration_storage(
             return storage
         logger.warning("Memory auto-flush migration could not find the session database", scope=key)
     except (OSError, ValueError, TypeError, RuntimeError, sqlite3.Error) as exc:
+        if blockers is not None and scope is not None and isinstance(exc, OSError | sqlite3.Error):
+            blockers.append(f"auto_flush: could not open the session database for {key}")
         logger.warning("Memory auto-flush migration could not read the session database", scope=key, error=str(exc))
     return None
 
@@ -127,12 +132,15 @@ def _migration_scopes(
     config: Config,
     runtime_paths: RuntimePaths,
     scopes_for_agents: Callable[[Config, RuntimePaths, list[str]], list[FlushScope]],
+    blockers: list[str] | None,
 ) -> dict[str, FlushScope | None]:
     configured: dict[str, FlushScope | None] = {}
     for name in config.agents:
         try:
             scopes = scopes_for_agents(config, runtime_paths, [name])
-        except (OSError, ValueError, RuntimeError) as exc:
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+            if blockers is not None and isinstance(exc, OSError | sqlite3.Error):
+                blockers.append(f"auto_flush: could not inspect the session scope for {name}")
             logger.warning("Memory auto-flush migration skipped an agent scope", agent=name, error=str(exc))
             continue
         for scope in scopes:
@@ -161,7 +169,7 @@ def _migrate_flush_scopes(
         if isinstance(conversations, dict)
     }
     configured = (
-        _migration_scopes(config, runtime_paths, scopes_for_agents)
+        _migration_scopes(config, runtime_paths, scopes_for_agents, blockers)
         if any(_needs_session_log(entry) for entries in legacy.values() for entry in entries.values())
         else {}
     )
@@ -179,10 +187,8 @@ def _migrate_flush_scopes(
                     unresolved_count=history_count,
                 )
             else:
-                storage = _flush_migration_storage(key, scope, runtime_paths, config)
-        changed = _convert_flush_entries(entries, storage, new_conversation)
-        if blockers is not None and len(changed) != len(entries):
-            blockers.append(f"auto_flush: unresolved legacy cursors in {key}")
+                storage = _flush_migration_storage(key, scope, runtime_paths, config, blockers)
+        changed = _convert_flush_entries(entries, storage, new_conversation, blockers if scope is not None else None)
         state["scopes"][key].update(changed)
         migrated += len(changed)
     return migrated
@@ -192,6 +198,7 @@ def _convert_flush_entries(
     entries: dict[str, dict[str, Any]],
     storage: ConversationStore | None,
     new_conversation: Callable[[], FlushConversationState],
+    blockers: list[str] | None,
 ) -> dict[str, dict[str, Any]]:
     changed = {}
     for session_id, entry in entries.items():
@@ -206,6 +213,8 @@ def _convert_flush_entries(
             try:
                 seq = released_flush_start(entry, matrix_turns(storage, session_id))
             except Exception as exc:
+                if blockers is not None and isinstance(exc, OSError | sqlite3.Error):
+                    blockers.append(f"auto_flush: could not read the session log for {session_id}")
                 # Like the runtime reader, isolate any decode failure to the session whose rows we read.
                 logger.warning(
                     "Memory auto-flush migration skipped a session",

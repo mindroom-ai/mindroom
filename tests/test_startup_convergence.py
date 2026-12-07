@@ -59,6 +59,7 @@ from mindroom.tool_system.worker_routing import agent_state_root_path, worker_di
 from tests.conftest import seed_session
 
 if TYPE_CHECKING:
+    import os
     from collections.abc import Iterator
 
     from mindroom.constants import RuntimePaths
@@ -606,7 +607,12 @@ async def test_post_config_sweep_upgrades_a_released_sibling_database(
         assert layout_version(db, names) == LOG_VERSION
 
 
-async def test_post_config_sweep_upgrades_an_empty_configured_team_database(tmp_path: Path) -> None:
+@pytest.mark.parametrize("inaccessible", [False, True])
+async def test_post_config_sweep_upgrades_an_empty_configured_team_database(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    inaccessible: bool,
+) -> None:
     """Config supplies the owner absent from an empty pre-v4 database, without initializing a missing store."""
     paths = _paths(tmp_path)
     config = Config(
@@ -628,11 +634,29 @@ async def test_post_config_sweep_upgrades_an_empty_configured_team_database(tmp_
         db.executescript(fixture.read_text(encoding="utf-8"))
         db.execute("PRAGMA foreign_keys = ON")
         db.execute(f"DELETE FROM {quote_identifier(names.sessions)}")  # noqa: S608
+    if inaccessible:
+        lstat = Path.lstat
+
+        def deny_sessions(path: Path) -> os.stat_result:
+            if path in {database, database.parent}:
+                raise PermissionError(errno.EACCES, "cannot access sessions", path)
+            return lstat(path)
+
+        with monkeypatch.context() as denied:
+            denied.setattr(Path, "lstat", deny_sessions)
+            pre = await prepare_runtime_storage(paths)
+            post = await prepare_configured_storage(paths, config)
+            assert any(blocker.startswith("conversation_storage: skipped") for blocker in pre)
+            assert "conversation_storage: skipped team crew: PermissionError" in post
+            [status] = finalize_storage_format(paths, blockers=(*pre, *post))
+            assert not status.stamp_path.exists()
     await prepare_runtime_storage(paths)
     with closing(sqlite3.connect(database)) as db:
         assert layout_version(db, names) == 3
 
-    await prepare_configured_conversation_storage(paths, config)
+    blockers = await prepare_configured_storage(paths, config)
+    assert not blockers
+    assert finalize_storage_format(paths, blockers=blockers)[0].status == "current"
 
     with closing(sqlite3.connect(database)) as db:
         assert layout_version(db, names) == LOG_VERSION
@@ -971,12 +995,14 @@ async def test_runtime_finalizes_after_journal_binding_and_ledger_import(tmp_pat
     malformed = _write(root / "tracking" / "malformed_responded.json", {})
     malformed.write_text("{")
     stamp = root / "tracking" / "storage_format.json"
+    config = Config()
     if failure == "pre_config":
         _write(root / "subagent_sessions" / "broken.json", {})
     elif failure == "post_config":
+        config = Config(agents={"live": AgentConfig(display_name="Live")})
         _write(
             root / "tracking" / "memory_auto_flush.json",
-            {"scopes": {"agents/gone": {"session": {"marker": [1, "r"]}}}},
+            {"scopes": {"agents/live": {"session": {"marker": [1, "r"]}}}},
         )
 
     class ReachedBotStartupError(Exception):
@@ -993,7 +1019,7 @@ async def test_runtime_finalizes_after_journal_binding_and_ledger_import(tmp_pat
         raise ReachedBotStartupError
 
     with (
-        patch("mindroom.orchestrator.load_startup_config", return_value=Config()),
+        patch("mindroom.orchestrator.load_startup_config", return_value=config),
         patch.object(_MultiAgentOrchestrator, "start", start),
     ):
         if failure == "bind":
@@ -1008,6 +1034,16 @@ async def test_runtime_finalizes_after_journal_binding_and_ledger_import(tmp_pat
                 pytest.raises(ReachedBotStartupError),
             ):
                 await main(log_level="INFO", runtime_paths=paths, api=False)
+        elif failure == "post_config":
+            with (
+                patch(
+                    "mindroom.memory.legacy_auto_flush.open_prepared_conversation_store",
+                    side_effect=sqlite3.OperationalError("database temporarily locked"),
+                ) as open_db,
+                pytest.raises(ReachedBotStartupError),
+            ):
+                await main(log_level="INFO", runtime_paths=paths, api=False)
+            open_db.assert_called_once_with(agent_session_database_path("live", config, paths, None))
         else:
             with pytest.raises(ReachedBotStartupError):
                 await main(log_level="INFO", runtime_paths=paths, api=False)

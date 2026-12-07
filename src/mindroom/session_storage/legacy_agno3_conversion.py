@@ -16,6 +16,7 @@ import json
 import math
 import os
 import sqlite3
+import stat
 import sys
 import time
 from bisect import bisect_right
@@ -184,6 +185,14 @@ async def migrate_configured_conversation_storage(
     await run_blocking_until_complete(_migrate_configured_databases, runtime_paths, config, database_path, blockers)
 
 
+def _path_mode(path: Path) -> int:
+    """Probe a startup path without following links or mistaking an I/O error for absence."""
+    try:
+        return path.lstat().st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return 0
+
+
 # LEGACY_COMPAT: Released conversation DBs whose names or owners the directory sweep cannot infer.
 # Legacy format and last releases: Agno 3 until v2026.10.608 and older owned layouts through v2026.10.725.
 # Handling: After config loads, resolve each verified agent instance's or configured team's canonical DB path.
@@ -199,7 +208,7 @@ def _migrate_configured_databases(
     for agent, identity in agent_execution_instances(config, runtime_paths, config.agents):
         try:
             path = database_path(agent, config, runtime_paths, identity)
-            if not path.parent.is_symlink() and path.is_file(follow_symlinks=False):
+            if stat.S_ISDIR(_path_mode(path.parent)) and stat.S_ISREG(_path_mode(path)):
                 _convert_at_startup(path, TableNames(agent), HistoryScope(kind="agent", scope_id=agent))
         except Exception as exc:
             if blockers is not None:
@@ -214,7 +223,7 @@ def _migrate_configured_databases(
                 runtime_paths,
             )
             path = names.database_path(state_root)
-            if not path.parent.is_symlink() and path.is_file(follow_symlinks=False):
+            if stat.S_ISDIR(_path_mode(path.parent)) and stat.S_ISREG(_path_mode(path)):
                 _convert_at_startup(path, names, scope)
         except Exception as exc:
             if blockers is not None:
@@ -238,13 +247,18 @@ def _migrate_databases(runtime_paths: RuntimePaths, blockers: list[str] | None) 
     stores.extend((directory, TableNames(directory.name), None) for directory in _directories(root / "teams", blockers))
     # The system usage store, which records internal provider calls, is a conversation database of its own.
     system = root / SYSTEM_USAGE_STORAGE_NAME
-    if not system.is_symlink() and system.is_dir():
-        stores.append((system, TableNames(system.name), SYSTEM_USAGE_OWNER))
+    try:
+        if stat.S_ISDIR(_path_mode(system)):
+            stores.append((system, TableNames(system.name), SYSTEM_USAGE_OWNER))
+    except OSError as error:
+        if blockers is not None:
+            blockers.append(f"conversation_storage: cannot inspect {system}")
+        logger.warning("conversation_conversion_skipped_store", path=str(system), error=str(error))
     for directory, names, owner in stores:
         path = names.database_path(directory)
         try:
             # A store that never wrote has no database to convert; its first open creates one.
-            if path.is_symlink() or path.exists():
+            if _path_mode(path):
                 _convert_at_startup(path, names, owner)
         except Exception as error:
             # Worker code can write session databases, so one that is linked, unreadable, locked, or malformed must not
@@ -259,9 +273,9 @@ def _shared_agent_databases(directory: Path, blockers: list[str] | None) -> list
     names = {directory.name}
     sessions = TableNames(directory.name).database_path(directory).parent
     try:
-        if not sessions.is_symlink() and sessions.is_dir():
+        if stat.S_ISDIR(_path_mode(sessions)):
             for candidate in sessions.iterdir():
-                if not (candidate.suffix == ".db" and candidate.is_file(follow_symlinks=False)):
+                if not (candidate.suffix == ".db" and stat.S_ISREG(_path_mode(candidate))):
                     continue
                 name = TableNames.of_database(candidate).storage_name
                 if AGENT_NAME_PATTERN.fullmatch(name) and normalize_worker_dir_part(name) == directory.name:
@@ -297,9 +311,9 @@ def _convert_at_startup(path: Path, names: TableNames, owner: HistoryScope | Non
 
 def _directories(root: Path, blockers: list[str] | None) -> list[Path]:
     try:
-        if root.is_symlink() or not root.is_dir():
+        if not stat.S_ISDIR(_path_mode(root)):
             return []
-        return [child for child in sorted(root.iterdir()) if not child.is_symlink() and child.is_dir()]
+        return [child for child in sorted(root.iterdir()) if stat.S_ISDIR(_path_mode(child))]
     except OSError as error:
         # Worker code can make a state directory unlistable; skip the stores beneath it instead of stopping startup.
         if blockers is not None:

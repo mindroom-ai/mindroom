@@ -433,6 +433,7 @@ def install_config_bundle(  # noqa: C901 - keep preflight, recovery and publicat
     expected_digest: str | None = None,
     revision: str | None = None,
     process_env: dict[str, str] | None = None,
+    storage_path: Path | None = None,
     storage_preflight: Callable[[RuntimePaths], object] | None = None,
 ) -> BundleInstallResult:
     """Stage, validate and publish a tree; keep the prior tree at TARGET.previous.
@@ -463,6 +464,7 @@ def install_config_bundle(  # noqa: C901 - keep preflight, recovery and publicat
                 config_path=target / config,
                 config_dir=(target / config).parent,
                 process_env=candidate_env,
+                storage_path=storage_path,
                 env_file_source=(bundle_root / config).parent / ".env",
             ),
         )
@@ -479,7 +481,11 @@ def install_config_bundle(  # noqa: C901 - keep preflight, recovery and publicat
             # Check again after copying so links cannot enter the validated tree.
             _tree_digest(stage)
             preflight(stage)
-            runtime = resolve_runtime_paths(config_path=stage / config, process_env=candidate_env)
+            runtime = resolve_runtime_paths(
+                config_path=stage / config,
+                process_env=candidate_env,
+                storage_path=storage_path,
+            )
             loaded = load_config(runtime)
             digest = _tree_digest(stage)
             if expected_digest is not None and digest != expected_digest:

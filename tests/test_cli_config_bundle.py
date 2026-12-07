@@ -751,3 +751,40 @@ def test_helm_bootstrap_does_not_touch_an_incompatible_storage_volume(
     assert not (root / ".active.lock").exists()
     assert not list(root.glob(".active.stage-*"))
     assert {path.relative_to(root): path.read_bytes() if path.is_file() else None for path in root.rglob("*")} == before
+
+
+def test_bootstrap_expands_session_storage_before_applying_the_cli_primary_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bootstrap and run resolve the same session volume even when --storage-path overrides the primary."""
+    monkeypatch.delenv("MINDROOM_STORAGE_PATH", raising=False)
+    monkeypatch.delenv("MINDROOM_SESSION_STORAGE_PATH", raising=False)
+    source, target, primary = (tmp_path / name for name in ("source", "active", "primary"))
+    source.mkdir()
+    (source / "config.yaml").write_text("agents: {}\n")
+    (source / ".env").write_text("MINDROOM_SESSION_STORAGE_PATH=${MINDROOM_STORAGE_PATH:-..}/sessions\n")
+    session_tracking = tmp_path / "sessions" / "tracking"
+    session_tracking.mkdir(parents=True)
+    (session_tracking / "storage_format.json").write_text('{"format_version":2}\n')
+
+    result = runner.invoke(
+        app,
+        [
+            "run",
+            "--config",
+            str(target / "config.yaml"),
+            "--storage-path",
+            str(primary),
+            "--bootstrap-config-bundle",
+            str(source),
+        ],
+    )
+    assert result.exit_code == 1, result.output
+    assert f"session_storage at {session_tracking.parent} has storage format v2" in normalize_console_output(
+        result.output,
+    )
+    assert not target.exists()
+    assert not (target.parent / ".active.lock").exists()
+    assert not list(target.parent.glob(".active.stage-*"))
+    assert not primary.exists()

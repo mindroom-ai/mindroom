@@ -52,8 +52,6 @@ def initialize_runtime_bundle(
     config = (
         config_path.expanduser().resolve() if config_path is not None else find_config_path(process_env=process_env)
     )
-    if storage_path is not None:
-        process_env["MINDROOM_STORAGE_PATH"] = str(storage_path.expanduser().absolute())
     try:
         install_config_bundle(
             source,
@@ -62,6 +60,7 @@ def initialize_runtime_bundle(
             initialize_only=True,
             revision=revision,
             process_env=process_env,
+            storage_path=storage_path,
             storage_preflight=check_storage_format,
         )
     except StorageFormatError as exc:
