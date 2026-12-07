@@ -365,7 +365,7 @@ async def _continue_persisted_agent(  # noqa: C901, PLR0915 - settle the resumed
 
         on_usage_updated = _note_resumed_usage
     login_fallback = FallbackLoginCapture()
-    minimal = ctx.agent_mode == "minimal"
+    cli_enabled = ctx.agent_mode == "minimal" and not tool_context.turn_restrictions.no_tools
     if proposal is not None:
         storage = replace(storage, before_persist=partial(_stamp_goal_start, *proposal))
     runner = ResumeRunner(
@@ -392,7 +392,7 @@ async def _continue_persisted_agent(  # noqa: C901, PLR0915 - settle the resumed
             refresh_scheduler=ctx.refresh_scheduler,
             run_child=run_delegated_child_response,
         )
-        if minimal
+        if cli_enabled
         else None,
         turn_recorder=turn_recorder,
         on_usage_updated=on_usage_updated,
@@ -420,16 +420,16 @@ async def _continue_persisted_agent(  # noqa: C901, PLR0915 - settle the resumed
         preview_limits=config.defaults.tool_trace_preview.to_limits(),
     )
     try:
-        async with response_cli_lifetime() if minimal else nullcontext() as lifetime:
+        async with response_cli_lifetime() if cli_enabled else nullcontext() as lifetime:
             if lifetime is not None:
                 lifetime.continuation_count = continuation.continuation_count
             collected = await _collect_agent_continuation(
-                stream_cli_events(events) if minimal else events,
+                stream_cli_events(events) if cli_enabled else events,
                 presentation,
                 run_id=continuation.run_id,
                 progress=progress,
             )
-            controls = cli_control_calls(continuation.run_id) if minimal else ()
+            controls = cli_control_calls(continuation.run_id) if cli_enabled else ()
     except ResponsePausedForApproval as error:
         return replace(error.paused, response_text=presentation.final_text(), tool_trace=tuple(presentation.tool_trace))
     except Exception as error:
