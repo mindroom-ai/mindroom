@@ -376,14 +376,15 @@ async def test_a_collector_whose_update_fails_closes_the_stream_before_the_failu
     """The stream's producer stops when its collector fails, not whenever the abandoned stream is collected."""
     closed: list[bool] = []
 
-    async def stream() -> AsyncGenerator[object]:
+    async def stream() -> AsyncGenerator[TextDelta]:
         try:
             yield TextDelta("Working.")
             yield TextDelta(" More.")
         finally:
             closed.append(True)
 
-    async def fail() -> None:
+    async def fail(chunk: TextDelta) -> None:
+        assert chunk == TextDelta("Working.")
         msg = "delivery failed"
         raise RuntimeError(msg)
 

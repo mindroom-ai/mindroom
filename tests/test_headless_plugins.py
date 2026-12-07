@@ -257,9 +257,10 @@ async def test_headless_subagent_custom_events_require_child_tool_call(
         config: Config,
         *,
         sinks: TurnSinks,
+        on_update: None,
     ) -> TurnResult:
         turn = replace(turn, tool_function_filter=lambda function: function.name != "calculate")
-        return await ai_response(turn, paths, config, sinks=sinks)
+        return await ai_response(turn, paths, config, sinks=sinks, on_update=on_update)
 
     monkeypatch.setattr(headless, "ai_response", filtered_response)
     event = "greet:delegated_tool"

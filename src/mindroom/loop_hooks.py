@@ -200,6 +200,15 @@ def agent_loop_hooks(
         optional_input=optional_input,
         after_turn=(*after_turn, *hooks.after_turn),
     )
+    if (resolve := build.inline_tool_approval) is not None:
+        plugin_plan = hooks.plan_tool_batch
+
+        async def plan_inline(state: LoopState, batch: ToolBatch) -> ToolBatch:
+            if plugin_plan is not None:
+                batch = await plugin_plan(state, batch)
+            return await resolve(agent_name, state, batch)
+
+        hooks = replace(hooks, plan_tool_batch=plan_inline)
     memory_copy = turn.memory_copy
     if memory_copy is None:
         return hooks

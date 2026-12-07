@@ -354,6 +354,7 @@ class _ClaudeSessions(SessionRegistry[LiveSession]):
         session = await self.open(
             provider,
             partial(_launch, provider, storage_root, system, tools, options),
+            storage_root=storage_root,
             replaces=replaces,
         )
         assert session is not None

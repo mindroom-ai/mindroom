@@ -8,10 +8,13 @@ from typing import TYPE_CHECKING
 from mindroom.agent_loop.prompt import render_system_messages
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
     from pathlib import Path
 
+    from mindroom.agent_loop.model_loop import LoopState
     from mindroom.agent_loop.prompt import PromptSpec
     from mindroom.agent_loop.spec import AgentSpec
+    from mindroom.agent_loop.tools import ToolBatch
     from mindroom.agent_modes import AgentMode
     from mindroom.history.types import ResolvedHistorySettings
     from mindroom.hooks.registry import HookRegistry
@@ -24,6 +27,9 @@ if TYPE_CHECKING:
     from mindroom.tool_system.output_files import ToolOutputFilePolicy
     from mindroom.tool_system.skills import SkillsToolkit
     from mindroom.workers.models import WorkerSandboxConfig
+
+
+type InlineToolApproval = Callable[[str, LoopState, ToolBatch], Awaitable[ToolBatch]]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -91,6 +97,7 @@ class AgentBuild:
     tool_hook_registry: HookRegistry | None = None
     # The configured model name that supplied spec.model, independent of the provider's model ID.
     model_name: str | None = None
+    inline_tool_approval: InlineToolApproval | None = None
 
 
 def tool_owners_by_agent(build: AgentBuild) -> dict[tuple[str, str], str]:
@@ -131,6 +138,7 @@ def appended_context[Context: (str, str | None)](existing: Context, block: str) 
 __all__ = [
     "AgentBuild",
     "AgentSurface",
+    "InlineToolApproval",
     "appended_context",
     "prompt_for_turn",
     "tool_owners_by_agent",

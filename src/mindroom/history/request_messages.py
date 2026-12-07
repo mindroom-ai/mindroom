@@ -44,6 +44,12 @@ class TurnMessages:
     context: tuple[Message, ...] = ()
     transient: tuple[Message, ...] = ()
 
+    def with_history_prompt(self, prompt: str | None) -> TurnMessages:
+        """Preserve the raw prompt instead of the augmented message when storing this turn."""
+        if prompt is None:
+            return self
+        return replace(self, prompt=replace(self.prompt, history_content=prompt))
+
     def in_request_order(self) -> tuple[Message, ...]:
         """Return the turn's messages as a request sends them: the context, the prompt, then the transient context."""
         return (*self.context, self.prompt, *self.transient)

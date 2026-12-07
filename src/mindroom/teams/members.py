@@ -42,7 +42,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
     from contextlib import AbstractContextManager
 
-    from mindroom.agent_loop.build import AgentBuild
+    from mindroom.agent_loop.build import AgentBuild, InlineToolApproval
     from mindroom.agent_loop.model_loop import LoopHooks, LoopState
     from mindroom.agent_loop.tools import ToolBatch
     from mindroom.config.main import Config
@@ -95,6 +95,7 @@ async def resolve_exact_team_members(
     active_model_names: Mapping[str, str],
     unavailable_bases: dict[str, KnowledgeAvailabilityDetail] | None = None,
     supports_native_tool_approval: bool = False,
+    inline_tool_approval: InlineToolApproval | None = None,
     required_tool_names: Mapping[str, tuple[str, ...]] | None = None,
     configured_team_name: str | None = None,
     correlation_id: str | None = None,
@@ -147,6 +148,7 @@ async def resolve_exact_team_members(
             include_interactive_questions=False,
             refresh_scheduler=refresh_scheduler,
             supports_native_tool_approval=supports_native_tool_approval,
+            inline_tool_approval=inline_tool_approval,
             required_tool_names=(required_tool_names or {}).get(agent_name, ()),
             delegation_executor=DelegationExecutor(
                 run_child=run_delegated_child_response,
@@ -350,6 +352,12 @@ def _leader_identity(
     channel: ExecutionChannel,
 ) -> str:
     """Render the leader's identity for its channel, as an agent's is rendered: Matrix, or the OpenAI-compatible API."""
+    if channel == "headless":
+        return render_prompt_template(
+            config.get_prompt("HEADLESS_TEAM_LEADER_IDENTITY_CONTEXT_TEMPLATE"),
+            display_name=display_name,
+            team_purpose=team_purpose,
+        )
     matrix_identity = render_prompt_template(
         config.get_prompt("TEAM_LEADER_IDENTITY_CONTEXT_TEMPLATE"),
         display_name=display_name,
@@ -446,7 +454,7 @@ def build_team_spec(
         ),
         markdown=config.defaults.markdown,
         markdown_format=(
-            MARKDOWN_OUTPUT_FORMAT if channel == "openai_compat" else matrix_markdown_output_format(has_tools=True)
+            MARKDOWN_OUTPUT_FORMAT if channel != "matrix" else matrix_markdown_output_format(has_tools=True)
         ),
         tool_instructions=toolkit_instructions(leader.toolkits),
         turn_context=turn_context,

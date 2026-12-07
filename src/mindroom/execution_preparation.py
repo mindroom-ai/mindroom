@@ -1046,7 +1046,7 @@ async def _prepare_execution_context_common(
         pipeline_timing.mark("prompt_assembly_ready")
 
     return _PreparedExecutionContext(
-        turn=final_messages,
+        turn=final_messages.with_history_prompt(ctx.prompt if ctx.preserve_raw_prompt else None),
         unseen_event_ids=unseen_event_ids,
         prepared_history=prepared_history,
         media=media,

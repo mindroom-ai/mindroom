@@ -624,7 +624,7 @@ async def _stream_continuation_turn(
         response_text, tool_trace = await collect_streamed_response_content(
             stream,
             presentation=presentation,
-            on_update=partial(presentation.publish, progress),
+            on_update=lambda _chunk: presentation.publish(progress),
         )
     except ResponsePausedForApproval as error:
         if error.presentation is None:
