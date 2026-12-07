@@ -3690,7 +3690,7 @@
     "functions": [
       {
         "name": "run_subagent",
-        "description": "Run one allowed configured agent as a fresh subagent and wait for its result.\nAllowed subagents for this caller: helper.\nUse only these agent names. Include full context, constraints, and expected output in task; the child does not inherit this conversation, but keeps its configured tools, workspace, and memory. Selecting your own name starts a fresh copy of yourself (omit/null agent_name also selects you if allowed).\nThe caller waits; this does not create a Matrix thread. Use continue_subagent(subagent_id) for follow-ups (keeps model and mode).\nIn Matrix, approval-required child tools pause for the user's approval before continuing. Returns the child's answer, stable subagent ID, and child-scoped audit reference.",
+        "description": "Fresh child; allowed: helper. Keeps configured tools/workspace/memory, not this conversation. Waits inline; no new Matrix thread. Returns answer, stable subagent ID and audit ref. Continue with continue_subagent; model/mode/prompt persist. Matrix approvals pause the child.",
         "parameters": {
           "type": "object",
           "properties": {
@@ -3700,15 +3700,15 @@
             },
             "agent_name": {
               "type": "string",
-              "description": "Allowed subagent name (omit/null selects yourself if allowed)."
+              "description": "Target (omit/null for yourself if allowed)."
             },
             "model": {
               "type": "string",
-              "description": "Configured model name or name@level override (omit/null for normal selection). Available models: default."
+              "description": "Model name or name@level override. Available models: default."
             },
             "title": {
               "type": "string",
-              "description": "3-6 word task title shown to observers."
+              "description": "3-6 word title shown to observers."
             },
             "mindroom_output_path": {
               "anyOf": [
@@ -14678,7 +14678,7 @@
       },
       {
         "name": "workflow_write",
-        "description": "Run durable Python workflows for parallel agent or tool work. Headless calls run inline without background jobs.\n- `start`: pass exactly one of `source` (Python), `path` (workspace file), or `name` (saved workflow). Optional: `args` (JSON object), `title`, `max_concurrent`, `resource_profile`, `max_cost_usd`. Room calls normally return a background job handle; nested and headless calls wait for the report.\n- `resume`: continue an ended run by `run_id`; optionally edit with `source` or `path`, pass `rerun=[\"n4\"]`, or raise `max_cost_usd`.\n- `cancel`: stop a run by `run_id`, keeping completed calls for resume.\n- `save`: save a run's script by `run_id` and `name` to `workflows/<name>.py`, with an optional `description`.\n\n    from mindroom.workflow import agent\n\n    def main(args):\n        topic = args[\"topic\"]\n        return agent(f\"Summarize {topic} and cite sources.\")\n\nMindRoom calls `main(args)` synchronously and accepts a text or JSON report. Resume replays Python and reuses saved calls; make writes through `shell()`, `tool()`, or `agent()`, not plain Python. Verify the effects of indeterminate calls before rerunning them.\nCall workflow_read(action=\"help\") for the full mindroom.workflow SDK reference and available agents/models.\n",
+        "description": "Run durable Python. `start` with one of `source`, `path`, or saved `name` (optional `args`, `title`, `max_concurrent`, `resource_profile`, `max_cost_usd`); `resume` (optional `source`/`path`/`rerun`), `cancel`, or `save` by `run_id`.\n\n    from mindroom.workflow import agent, foreach, parallel, spawn, shell, tool, PartialFailure\n    def main(args):\n        try: notes = foreach(args[\"items\"], lambda x: agent(f\"Review {x}\", agent_name=args.get(\"agent\")))\n        except PartialFailure as e: notes = e.ok\n        checks = parallel([lambda: agent(\"Review\", title=\"Review changes\"), lambda: shell(\"pytest\").output])\n        return spawn(\"editor\", system_prompt=\"Edit the report\").ask(str([notes, checks]))\n\nagent(task, *, agent_name=None, title=None, name=None, model=None, system_prompt=None, schema=None, minimal=False, output_path=None, ...): fresh copy by default; title only labels, name addresses peers. shell(cmd) -> .ok, .exit_code, .output. tool(\"kit.fn\", **kwargs) calls tools. Return text or JSON; MindRoom calls main(args). Resume replays Python and reuses saved calls: write via shell/tool/agent; check indeterminate effects before rerun.\nCall workflow_read(action=\"help\") only for advanced features (peers, shared state, schemas, saved workflows) or the model/agent catalog.\n",
         "parameters": {
           "type": "object",
           "properties": {

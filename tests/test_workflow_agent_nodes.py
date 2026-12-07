@@ -1384,7 +1384,7 @@ async def test_narrowed_copy_is_offered_the_tools_its_call_lists_and_no_other(
     tools: list[str],
     offered: list[str],
 ) -> None:
-    """`tools=[...]` with `system=` narrows the copy, and an empty list leaves it no tool at all."""
+    """`tools=[...]` with `system_prompt=` narrows the copy, and an empty list leaves it no tool at all."""
     model = stack.child_script(answer("done"))
 
     await stack.result("@0", "agent", _PROMPT | {"system": "Only summarize.", "tools": tools})
@@ -1404,9 +1404,9 @@ async def test_narrowed_copy_is_offered_the_tools_its_call_lists_and_no_other(
         ({"model": "opus5"}, "Cannot delegate: Unknown model 'opus5'. Available models: default."),
         ({"agent": "stranger"}, "Cannot delegate to 'stranger': it is no longer an allowed target."),
         ({"agent": "nobody"}, "Cannot delegate to 'nobody': that agent is not allowed to reply to you."),
-        ({"tools": ["shell"]}, "tools, skills and knowledge narrow a copy only together with system=."),
-        ({"tools": []}, "tools, skills and knowledge narrow a copy only together with system=."),
-        ({"knowledge": []}, "tools, skills and knowledge narrow a copy only together with system=."),
+        ({"tools": ["shell"]}, "tools, skills and knowledge narrow a copy only together with system_prompt=."),
+        ({"tools": []}, "tools, skills and knowledge narrow a copy only together with system_prompt=."),
+        ({"knowledge": []}, "tools, skills and knowledge narrow a copy only together with system_prompt=."),
         ({"dedicated_worker": True}, "Cannot delegate: watcher may not run subagents in dedicated workers."),
     ],
 )
@@ -1441,7 +1441,7 @@ async def test_another_agent_runs_as_configured_when_the_run_may_run_it(
     monkeypatch: pytest.MonkeyPatch,
     target: str,
 ) -> None:
-    """`agent=` runs an agent the owner may delegate to, or one whose bot is in the run's room, with its own tools."""
+    """`agent_name=` runs an agent the owner may delegate to, or one whose bot is in the run's room, with its own tools."""
     names = ("helper", "roommate")
     with workflow_stack(tmp_path, extra_tools=("workflow",), other_agents=names, delegate_to=("helper",)) as stack:
         stack.bot_rooms = {"roommate": (stack.context.room_id,)}
@@ -1685,7 +1685,7 @@ async def test_agents_of_a_run_that_a_subagent_started_are_one_level_below_it(st
 
 
 @pytest.mark.asyncio
-async def test_name_that_is_an_agent_logs_that_it_only_labels(stack: WorkflowStack) -> None:
+async def test_name_that_is_an_agent_logs_that_it_does_not_select_an_agent(stack: WorkflowStack) -> None:
     """`name="watcher"` runs a copy of the owner under that label, and the run says how to pick an agent."""
     stack.child_script(answer("a"), answer("b"))
 
@@ -1693,7 +1693,8 @@ async def test_name_that_is_an_agent_logs_that_it_only_labels(stack: WorkflowSta
     await stack.result("@1", "agent", _PROMPT | {"name": "notes"}, {"name": "notes"})
 
     assert stack.store.log(stack.run_id) == [
-        'name="watcher" only labels the node. Use agent="watcher" to run that agent.',
+        'name="watcher" only labels or addresses the node; it does not select an agent. '
+        'Use agent_name="watcher" to run that agent.',
     ]
     assert (_node(stack).label, _node(stack, "@1").label) == ("watcher", "notes")
 

@@ -81,7 +81,12 @@ _MAX_SERVER_FAULTS = 5
 _SUPERSEDED_EXIT_CODE = 3
 _ERROR_BYTES = 4096
 _SETTLED_STATES = frozenset({"completed", "failed", "cancelled", "indeterminate"})
-_OPTION_ALIASES = {"system_prompt": "system", "agent_name": "agent", "task": "prompt"}
+_OPTION_ALIASES = {
+    "prompt": "task",
+    "agent": "agent_name",
+    "system": "system_prompt",
+    "mindroom_output_path": "output_path",
+}
 _MODULE_LEVEL_CALL = "Call agent() inside main(args). MindRoom calls main; remove your own call."
 _RAW_THREAD_CALL = (
     "Call agent() from main or inside foreach()/parallel(). "
@@ -98,7 +103,7 @@ _NOT_FUNCTIONS = (
     "parallel() takes functions. Write parallel([lambda: agent(a), lambda: agent(b)]) or use foreach(items, fn)."
 )
 _NOT_FUNCTIONS_INLINE = (
-    "parallel() takes a list of zero-arg callables. "
+    "parallel() takes zero-arg callables. "
     "Write parallel([lambda: tool('a.x'), lambda: tool('b.y')]) or use foreach(items, fn)."
 )
 _SAME_LOOP_VARIABLE = (
@@ -368,13 +373,14 @@ def _check_options(function: str, given: Iterable[str], allowed: frozenset[str])
 
 
 def agent(
-    prompt: str,
+    task: str,
     *,
-    schema: object = None,
+    agent_name: str | None = None,
+    title: str | None = None,
     name: str | None = None,
-    agent: str | None = None,
     model: str | None = None,
-    system: str | None = None,
+    system_prompt: str | None = None,
+    schema: object = None,
     tools: list[str] | None = None,
     skills: list[str] | None = None,
     knowledge: list[str] | None = None,
@@ -389,32 +395,32 @@ def agent(
     mount_read_only: bool | None = None,
     **unknown: object,
 ) -> object:
-    """Run one agent turn and return its answer.
+    """Give a fresh agent the `task` and return its answer.
 
     Returns text, or parsed JSON matching `schema` (a JSON Schema dict).
     With `schema` the agent is asked again, up to 5 turns, until its answer matches; then AgentError(kind="schema"),
     or kind "indeterminate" when one of its turns started a tool call. `schema` excludes `output_path`.
-    The agent is a fresh copy of the workflow's owner with all its tools, unless `agent` names another configured agent.
-    `system`, `tools`, `skills`, `knowledge` or `profile` (a `subagents/<profile>.md` file) shape a copy of the owner.
-    `model` is any configured model name, such as "haiku" or "opus@high".
-    `name` labels the node and is the address other agents message; it does not select an agent.
+    The agent is a fresh copy of the workflow's owner with its tools, unless `agent_name` selects another agent.
+    `system_prompt`, `tools`, `skills`, `knowledge` or `profile` (a `subagents/<profile>.md` file) shape the copy.
+    `model` is a configured model name, optionally with a reasoning level (`name@level`).
+    `title` labels the node; `name` is its peer address and fallback label. Neither selects an agent.
     `output_path` also writes the returned answer to that caller-workspace file on the primary;
     `dedicated_worker`, `resource_profile`, `sandbox`, `mount_dir`, and `mount_read_only` match run_subagent.
     Raises AgentError when the turn fails, is cancelled, is denied, or times out after `timeout` seconds.
     """
+    _check_options("agent", unknown, _AGENT_OPTIONS)
     lane = _current_lane("agent")
-    given = _agent_options("agent", locals(), unknown, extra=frozenset({"name", "schema", "timeout"}))
-    call = {"prompt": str(prompt), **given}
-    label = lane.branch_label if name is None else None
+    call = {"prompt": str(task), **_agent_options(locals(), named=True)}
+    label = (_clean_label(str(title)) if title is not None else None) or (lane.branch_label if name is None else None)
     if schema is None:
         return str(_call("agent", call, label=label, name=name, timeout=timeout))
     return _call("agent", {**call, "schema": schema}, label=label, name=name, timeout=timeout)
 
 
 _SHARED_OPTIONS = (
-    "agent",
+    "agent_name",
     "model",
-    "system",
+    "system_prompt",
     "tools",
     "skills",
     "knowledge",
@@ -428,23 +434,23 @@ _SHARED_OPTIONS = (
     "mount_read_only",
 )
 
+_SPAWN_OPTIONS = frozenset((*_SHARED_OPTIONS, "name"))
+_AGENT_OPTIONS = _SPAWN_OPTIONS | {"task", "title", "schema", "timeout"}
+_WIRE_OPTION_NAMES = {"agent_name": "agent", "system_prompt": "system"}
+
 
 def _agent_options(
-    function: str,
     values: dict[str, object],
-    unknown: dict[str, object],
     *,
-    extra: frozenset[str] = frozenset(),
+    named: bool = False,
 ) -> dict[str, object]:
-    """Validate *unknown* and return the non-default agent options from *values*; empty lists are kept.
+    """Return the non-default wire options from *values*; empty lists are kept.
 
     Existing defaults (`minimal=False`, lone `dedicated_worker=False`, lone `sandbox=False`/`mount_read_only=False`)
     are omitted so replay digests stay unchanged, while contradictory combinations (such as
     `dedicated_worker=False, sandbox=True` or `sandbox=False, mount_dir="repo"`) travel to the engine and are refused.
     """
-    allowed = frozenset(_SHARED_OPTIONS) | extra
-    _check_options(function, unknown, allowed)
-    keys = (*_SHARED_OPTIONS, "name") if "name" in extra else _SHARED_OPTIONS
+    keys = (*_SHARED_OPTIONS, "name") if named else _SHARED_OPTIONS
     has_mount = values.get("mount_dir") is not None
     keep_false = {
         "minimal": False,
@@ -458,7 +464,7 @@ def _agent_options(
     for key in keys:
         value = values[key]
         if value is not None and (value is not False or keep_false.get(key, True)):
-            out[key] = value
+            out[_WIRE_OPTION_NAMES.get(key, key)] = value
     return out
 
 
@@ -483,9 +489,9 @@ class Session:
 def spawn(
     name: str,
     *,
-    agent: str | None = None,
+    agent_name: str | None = None,
     model: str | None = None,
-    system: str | None = None,
+    system_prompt: str | None = None,
     tools: list[str] | None = None,
     skills: list[str] | None = None,
     knowledge: list[str] | None = None,
@@ -499,9 +505,14 @@ def spawn(
     mount_read_only: bool | None = None,
     **unknown: object,
 ) -> Session:
-    """Create an agent that keeps its conversation; takes the options of agent() except prompt, schema and timeout."""
+    """Create a session that remembers its conversation across `ask()` turns.
+
+    `name` is the session's peer address and label. The agent, persona, output and worker options
+    match `agent()`; supply the message, schema and timeout to individual `ask()` turns.
+    """
+    _check_options("spawn", unknown, _SPAWN_OPTIONS)
     _current_lane("spawn")
-    given = _agent_options("spawn", locals(), unknown)
+    given = _agent_options(locals())
     label, key = str(name), _next_key()
     _call("session", {"name": label, **given}, key=key, name=label)
     return Session(key, label)
@@ -547,28 +558,19 @@ def foreach(
 
 
 def parallel(
-    fns: Iterable[Callable[[], object]],
-    *extra: object,
+    fns: Iterable[Callable[[], object]] | Callable[[], object],
+    *extra: Callable[[], object],
     max_concurrent: int | None = None,
     name: str | None = None,
 ) -> list[object]:
-    """Call each zero-arg function in parallel; return results in order or raise PartialFailure like foreach.
+    """Run zero-arg callables from an iterable or as separate arguments (`parallel(fn1, fn2)`).
 
-    `name` labels the group in the run view.
+    Returns results in order or raises PartialFailure like foreach. `name` labels the group in the run view.
     """
     durable = _durable_mode()
     if durable:
         _current_lane()
-    not_functions = _NOT_FUNCTIONS if durable else _NOT_FUNCTIONS_INLINE
-    if extra or isinstance(fns, (str, bytes, bytearray)):
-        raise WorkflowError(not_functions)
-    try:
-        iterator = iter(fns)
-    except TypeError:
-        raise WorkflowError(not_functions) from None
-    calls = list(iterator)
-    if not all(callable(call) for call in calls):
-        raise WorkflowError(not_functions)
+    calls = _parallel_calls(fns, extra, _NOT_FUNCTIONS if durable else _NOT_FUNCTIONS_INLINE)
     captured: dict[tuple[object, ...], object] = {}
     for call in calls:
         # Two functions with one body, the very same variables and no value bound to either differ in nothing.
@@ -581,6 +583,30 @@ def parallel(
     names = [f"p{position}" for position in range(len(calls))]
     labels = _parallel_branch_labels(calls)
     return _fan_out("parallel", calls, names, None, max_concurrent, name=name, branch_labels=labels)
+
+
+def _parallel_calls(
+    fns: Iterable[Callable[[], object]] | Callable[[], object],
+    extra: tuple[Callable[[], object], ...],
+    not_functions: str,
+) -> list[Callable[[], object]]:
+    if extra:
+        if not callable(fns):
+            raise WorkflowError(not_functions)
+        calls = [fns, *extra]
+    elif callable(fns):
+        calls = [fns]
+    elif isinstance(fns, (str, bytes, bytearray)):
+        raise WorkflowError(not_functions)
+    else:
+        try:
+            iterator = iter(fns)
+        except TypeError:
+            raise WorkflowError(not_functions) from None
+        calls = list(iterator)
+    if not all(callable(call) for call in calls):
+        raise WorkflowError(not_functions)
+    return calls
 
 
 def _clean_label(value: str) -> str | None:
@@ -857,8 +883,9 @@ def tool(
     cached: bool = True,
     **arguments: object,
 ) -> object:
-    """Call an owner's tool and return its JSON result. Inline only: TOOLKIT.FUNCTION or a single-function TOOLKIT.
+    """Call an owner's tool by `tool("kit.fn", ...)` or `tool("kit", "fn", ...)` and return its JSON result.
 
+    Inline Python also accepts a bare toolkit name when it has only one function.
     Keyword `cached` controls durable replay and is ignored inline and in background scripts.
     Use the optional third positional mapping for a tool argument named `cached` in any mode.
     Other keys cannot be repeated in both the mapping and tool keywords.
@@ -872,8 +899,11 @@ def tool(
     if mode == "inline":
         return _inline_backend().tool(toolkit, function, arguments)
     if function is None:
-        msg = "tool() requires separate toolkit and function arguments outside inline Python"
-        raise TypeError(msg)
+        kit, dot, fn = toolkit.rpartition(".")
+        if not (dot and kit and fn):
+            msg = 'tool() requires "toolkit.function" or separate toolkit and function arguments outside inline Python'
+            raise TypeError(msg)
+        toolkit, function = kit, fn
     if mode == "durable":
         return _tool_call(toolkit, function, arguments, cached=cached)
     try:

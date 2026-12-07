@@ -99,8 +99,8 @@ def test_sdk_turn_numbers_count_per_session(gateway: FakeWorkflowGateway, sdk: M
     gateway.respond = lambda _request: next(answers)
     schema = {"type": "object", "required": ["ok"], "properties": {"ok": {"type": "boolean"}}}
 
-    dev = sdk.spawn("dev", model="haiku", system="Write code.")
-    reviewer = sdk.spawn("reviewer", system="Review diffs.")
+    dev = sdk.spawn("dev", model="haiku", system_prompt="Write code.")
+    reviewer = sdk.spawn("reviewer", system_prompt="Review diffs.")
     assert dev.ask("Implement feature") == "d1"
     assert reviewer.ask("Review diff") == "r1"
     assert dev.ask("Fix tests", schema=schema, timeout=30) == {"ok": True}
@@ -114,8 +114,11 @@ def test_sdk_turn_numbers_count_per_session(gateway: FakeWorkflowGateway, sdk: M
     ]
     assert gateway.nodes[4]["meta"] == {"cached": True, "name": "dev", "timeout": 30}
 
-    with pytest.raises(sdk.WorkflowError, match=r"spawn\(\) has no option 'system_prompt'\. Did you mean system\?"):
-        sdk.spawn("bad", system_prompt="Oops")
+    with pytest.raises(
+        sdk.WorkflowError,
+        match=r"spawn\(\) has no option 'sytem_prompt'\. Did you mean system_prompt\?",
+    ):
+        sdk.spawn("bad", sytem_prompt="Oops")
 
 
 @pytest.mark.asyncio

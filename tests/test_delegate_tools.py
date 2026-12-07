@@ -214,14 +214,13 @@ class TestDelegateTools:
 
     def test_model_facing_tool_description_lists_allowed_targets(self, tools: DelegateTools) -> None:
         """Test that the model-visible function description includes delegation targets."""
-        description = toolkit_offers(tools, "run_subagent").description
-
-        assert description is not None
-        assert "Allowed subagents for this caller: code, research.\n" in description
-        assert "Use only these agent names." in description
-        assert "fresh subagent and wait for its result" in description
-        assert "Selecting your own name starts a fresh copy" in description
-        assert "does not inherit this conversation" in description
+        function = toolkit_offers(tools, "run_subagent")
+        assert function.description is not None
+        assert "Fresh child; allowed: code, research." in function.description
+        assert "tools/workspace/memory, not this conversation" in function.description
+        assert "Waits inline; no new Matrix thread." in function.description
+        assert "model/mode/prompt persist" in function.description
+        assert "omit/null for yourself if allowed" in function.parameters["properties"]["agent_name"]["description"]
 
     @pytest.mark.asyncio
     async def test_delegate_to_unknown_agent(self, tools: DelegateTools) -> None:

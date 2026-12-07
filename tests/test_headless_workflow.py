@@ -535,7 +535,7 @@ def main(args):
             "cannot request human approval",
         ),
         (
-            'from mindroom.workflow import agent\ndef main(args): return agent("do it", agent="stranger")',
+            'from mindroom.workflow import agent\ndef main(args): return agent("do it", agent_name="stranger")',
             "allowed target",
         ),
     ],

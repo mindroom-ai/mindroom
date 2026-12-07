@@ -1885,7 +1885,11 @@ async def test_workflow_help_teaches_the_sdk_and_lists_available_agents_models_a
     )
     guide = await stack.call("workflow_read", action="help")
 
-    assert 'workflow_read(action="help")' in write_description
+    assert write_description.rstrip().endswith(
+        'Call workflow_read(action="help") only for advanced features (peers, shared state, schemas, saved workflows) '
+        "or the model/agent catalog.",
+    )
+    assert "shell(cmd) -> .ok, .exit_code, .output." in write_description
     assert all(action in write_description for action in ("`start`", "`resume`", "`cancel`", "`save`"))
     assert "SDK:" not in write_description + read_description
     assert "Models:" not in write_description + read_description
@@ -1910,11 +1914,21 @@ async def test_workflow_help_teaches_the_sdk_and_lists_available_agents_models_a
             "random",
         )
     )
-    assert "workdir=None" in guide
+    assert all(
+        option in guide
+        for option in (
+            "timeout=3600",
+            "tail=2000",
+            "sandbox=True",
+            "mount_dir=",
+            "name labels the command",
+            "workdir=None",
+        )
+    )
     assert "[a-z0-9][a-z0-9_-]{0,63}" in guide
     assert "3-6 word" in guide
     assert "Models: haiku, opus (add an effort as in opus@high)." in guide
-    assert "Agents you can run with agent=: helper, roommate." in guide
+    assert "Agents you can run with agent_name=: helper, roommate." in guide
     assert "elsewhere" not in guide
     assert all(value in guide for value in ("daily", "Daily report.", "Report topic"))
     assert set(functions["workflow_read"].parameters["properties"]) == {
@@ -1949,9 +1963,10 @@ def test_offered_workflow_description_example_is_valid_python(stack: WorkflowSta
     functions = {function.name: function for function in adapt_toolkit(toolkit, key="workflow").functions}
     description = functions["workflow_write"].description or ""
     start = description.index("    from mindroom.workflow import ")
-    end = description.index("\n\nMindRoom calls `main(args)` synchronously and accepts a text or JSON report.", start)
+    end = description.index("\n\nagent(task,", start)
     example = textwrap.dedent(description[start:end])
 
+    assert 'agent_name=args.get("agent")' in example
     tree = ast.parse(example)
     assert any(isinstance(node, ast.FunctionDef) and node.name == "main" for node in tree.body)
 

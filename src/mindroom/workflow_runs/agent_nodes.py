@@ -140,12 +140,15 @@ _OPTIONS = frozenset(_RENAMED) | {
 _NARROWING = frozenset({"tools", "skills", "knowledge"})
 _STOPPED_JOB_STATUSES = frozenset({"cancel_requested", "cancelled", "denied"})
 _NOT_READABLE_YET = "The agent of this call cannot be read yet. Try again in a moment."
-_NARROWS_WITH_SYSTEM = "tools, skills and knowledge narrow a copy only together with system=."
+_NARROWS_WITH_SYSTEM = "tools, skills and knowledge narrow a copy only together with system_prompt=."
 _SCHEMA_WITH_OUTPUT_PATH = "schema and output_path cannot be used together: return the value and write it."
 _INTERRUPTED = "The agent was stopped before it started a tool call. A resume runs it again."
 _NO_ANSWER = "The agent's turn left no record of how it ended."
 _NODE_ENDED = "The call ended before its agent started."
-_NAME_LABELS = 'name="{name}" only labels the node. Use agent="{name}" to run that agent.'
+_NAME_LABELS = (
+    'name="{name}" only labels or addresses the node; it does not select an agent. '
+    'Use agent_name="{name}" to run that agent.'
+)
 _CORRECTION = "Your answer did not match the schema: {error}. Reply with only the corrected fenced json block."
 _NO_MATCH = "Agent '{name}' did not return JSON matching the schema after {turns} attempts. Last error: {error}."
 _CORRECTING = "The agent of this call is correcting its answer. Try again in a moment."

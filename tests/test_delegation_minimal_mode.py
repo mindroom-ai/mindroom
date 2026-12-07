@@ -41,6 +41,7 @@ from mindroom.tool_system.agent_tool_calls import PreparedAgentToolCatalog
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.toolkits import toolkit_function
 from mindroom.tool_system.worker_routing import agent_workspace_root_path
+from mindroom.workers.runtime import idle_worker_cleanup_owner
 from tests.delegation_helpers import (
     ScriptedAgents,
     _delegate_runtime_context,
@@ -182,13 +183,13 @@ def test_authoring_guidance_mentions_minimal_only_when_offered(tmp_path: Path) -
 
     def guidance() -> str:
         toolkit = DelegateTools("helper", _paths(tmp_path, {}), config, _workspace(tmp_path, "helper"))
-        return _run_subagent(toolkit).description or ""
+        return _run_subagent(toolkit).parameters["properties"]["profile"]["description"]
 
     # A local shell calls back through the running API, which this test starts only below.
-    assert "minimal=true" not in guidance()
+    assert "Explicit model overrides." in guidance()
     set_api_server_address("0.0.0.0", 8765)  # noqa: S104 - the default bind address
     try:
-        assert "minimal=true" in guidance()
+        assert "Explicit model or minimal=true overrides." in guidance()
     finally:
         clear_api_server_address()
 
@@ -199,9 +200,8 @@ def test_minimal_option_is_advertised_only_for_capable_subagents(tmp_path: Path)
 
     def offered(toolkit: DelegateTools) -> bool:
         function = _run_subagent(toolkit)
-        has_option = "minimal" in function.parameters["properties"]
-        assert has_option == ("minimal mode" in (function.description or ""))
-        return has_option
+        assert "short prompt" not in (function.description or "")
+        return "minimal" in function.parameters["properties"]
 
     # A local shell calls back through the running API, which this test starts only below.
     unready = DelegateTools("leader", _paths(tmp_path, {}), config, _workspace(tmp_path, "leader"))
@@ -214,9 +214,9 @@ def test_minimal_option_is_advertised_only_for_capable_subagents(tmp_path: Path)
             config,
             _workspace(tmp_path, "leader"),
         )
-        description = _run_subagent(ready).description or ""
-        assert "Subagents that support minimal mode: helper." in description
-        assert "not important in its system prompt" in description
+        description = _run_subagent(ready).parameters["properties"]["minimal"]["description"]
+        assert description.startswith("Supported targets: helper: short prompt + one Bash tool")
+        assert description.endswith("Use standard mode for approvals or full role/docs.")
         # Hiding the option must not change the schema other callers receive.
         assert offered(ready)
         # A local shell needs only the running API.
@@ -249,6 +249,27 @@ def test_minimal_option_is_advertised_only_for_capable_subagents(tmp_path: Path)
         assert not offered(gated_tools)
     finally:
         clear_api_server_address()
+
+
+def test_sandbox_only_minimal_guidance_does_not_override_profile(tmp_path: Path) -> None:
+    """A Matrix sandbox offers Bash-only minimal mode even when standard children cannot run it."""
+    config = _config(helper_tools=[])
+    leader = config.agents["leader"]
+    leader.delegate_to.append("leader")
+    leader.dedicated_subagent_workers = True
+    paths = _paths(
+        tmp_path,
+        {
+            **_CLI_DEPLOYMENT_ENV,
+            "MINDROOM_WORKER_BACKEND": "kubernetes",
+            "MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS": "30",
+        },
+    )
+    with idle_worker_cleanup_owner():
+        toolkit = DelegateTools("leader", paths, config, _workspace(tmp_path, "leader"), execution_identity=_identity())
+        properties = _run_subagent(toolkit).parameters["properties"]
+    assert properties["minimal"]["description"] == "With sandbox=true: Bash-only sandbox."
+    assert properties["profile"]["description"].endswith("Explicit model overrides.")
 
 
 @pytest.mark.asyncio
