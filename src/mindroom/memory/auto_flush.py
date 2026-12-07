@@ -12,6 +12,7 @@ import json
 import re
 import sys
 import time
+from bisect import insort_right
 from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, TypedDict
@@ -332,6 +333,14 @@ def _sanitize_extractor_output(raw_output: str, no_reply_token: str) -> str | No
     return " | ".join(list(unique.values())[:10]) or None
 
 
+def _file_memory_list_order(memory: MemoryResult) -> tuple[bool, str]:
+    """Match file listing order: structured entries first, then handwritten lines, each in file order."""
+    metadata = memory["metadata"]
+    assert metadata is not None
+    source_file: str = metadata["source_file"]
+    return memory["id"] == f"file:{source_file}:{metadata.get('line')}", source_file
+
+
 def _existing_memory_context(memories: list[MemoryResult], config: Config) -> str:
     """Return a few of the agent's memories for the extractor to avoid repeating."""
     context_config = config.memory.auto_flush.extractor.include_memory_context
@@ -618,7 +627,7 @@ class _MemoryAutoFlushWorker:
             token = daily_memory_refresh_loop.set(asyncio.get_running_loop())
             try:
                 # Finish the append before cancellation so a new pass cannot race the write and repeat the note.
-                await run_blocking_until_complete(
+                note = await run_blocking_until_complete(
                     append_agent_daily_memory,
                     note_text,
                     scope.agent_name,
@@ -628,7 +637,8 @@ class _MemoryAutoFlushWorker:
                 )
             finally:
                 daily_memory_refresh_loop.reset(token)
-            memories.append({"memory": note_text})
+            # The append belongs after this file's structured entries, not after the unstructured tail.
+            insort_right(memories, note, key=_file_memory_list_order)
 
     def _state_path(self) -> Path:
         return tracking_dir(self.runtime_paths) / _STATE_FILENAME

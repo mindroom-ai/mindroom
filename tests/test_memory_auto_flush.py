@@ -1449,6 +1449,43 @@ async def test_each_cycle_lazily_reuses_memories_per_scope_and_appends_off_loop(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("later_file", [False, True], ids=["unstructured-tail", "later-structured-file"])
+async def test_new_note_reaches_same_cycle_context_in_file_order(
+    tmp_path: Path,
+    extractor: _Extractor,
+    later_file: bool,
+) -> None:
+    """The next extraction sees today's new note at the default 40-result context cutoff."""
+    config = _config(tmp_path)
+    append_agent_daily_memory("Earlier note from today", "general", config, runtime_paths_for(config))
+    daily = agent_workspace_root_path(tmp_path, "general") / "memory"
+    (daily / "2000-01-01.md").write_text(
+        "Handwritten note\n" + "".join(f"- [id=entry-{i}] Stored entry {i}\n" for i in range(38)),
+        encoding="utf-8",
+    )
+    if later_file:
+        (daily / "9999-12-31.md").write_text("- [id=later] Note from a later file\n", encoding="utf-8")
+    extractor.summary = "important   decision"
+    worker = await _started(config)
+    first, second = _thread("first"), _thread("second")
+    _seed(config, first, [_run("r1", first, T0 + 10)])
+    _seed(config, second, [_run("r2", second, T0 + 11)])
+
+    await worker._run_cycle(config)
+
+    first_call, second_call = extractor.calls
+    assert (first_call["session_id"], second_call["session_id"]) == (first, second)
+    first_seq = _entry(tmp_path, first)["seq"]
+    assert cast("str", second_call["existing_context"]).splitlines() == [
+        "- Stored entry 35",
+        "- Stored entry 36",
+        "- Stored entry 37",
+        "- Earlier note from today",
+        f"- [auto_flush:{first}@{first_seq}] important decision",
+    ]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("hook_source", [None, "github_pr:watch"], ids=["direct-trigger", "polled-pr"])
 async def test_draft_runs_never_reach_a_search_enabled_memory_extractor(
     tmp_path: Path,
