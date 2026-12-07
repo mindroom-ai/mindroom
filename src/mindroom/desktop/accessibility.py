@@ -539,7 +539,7 @@ class DesktopApp:
         return {"id": self.app_id, "name": self.name, "running": self.running}
 
 
-type DesktopAppScope = Literal["saved_apps", "computer", "computer_control_ended", "stopped"]
+type DesktopAppScope = Literal["saved_apps", "computer", "computer_control_ended", "stopped"] | AppAccessRefusal
 
 
 @dataclass(frozen=True, slots=True)
@@ -565,13 +565,17 @@ def desktop_app_scope(
         _app_scope.reset(token)
 
 
-def _require_observation_scope() -> DesktopAppScope:
-    """Read live scope before collecting app data, defaulting to saved apps outside a command."""
+def command_app_scope() -> DesktopAppScope | None:
+    """Read live scope for the current command, if one is bound."""
     scope = _app_scope.get()
-    live_scope = scope.query_scope() if scope is not None else "saved_apps"
-    if live_scope == "stopped":
-        raise AccessibilityError(AppAccessRefusal("desktop_stopped", os_safety.OBSERVATION_STOPPED_ERROR))
-    return live_scope
+    return scope.query_scope() if scope is not None else None
+
+
+def _require_observation_scope() -> DesktopAppScope:
+    scope = command_app_scope() or "saved_apps"
+    if refusal := app_access_refusal(scope=scope, check_screen=False):
+        raise AccessibilityError(refusal)
+    return scope
 
 
 def _computer_scope_active() -> bool:
@@ -582,8 +586,7 @@ def app_access_refusal(
     app_id: str | None = None,
     *,
     allowed_app_ids: frozenset[str] | None = None,
-    all_apps: bool = False,
-    computer_control_ended: bool = False,
+    scope: DesktopAppScope = "saved_apps",
     check_screen: bool = True,
 ) -> AppAccessRefusal | None:
     """Check live access without performing input or observing app content.
@@ -591,32 +594,37 @@ def app_access_refusal(
     Admissions and app inventories only check the target and scope, not the live screen.
     OS-only guards omit the allowlist; a target of None there checks just the lock state.
     """
+    if scope == "stopped":
+        scope = AppAccessRefusal("desktop_stopped", os_safety.OBSERVATION_STOPPED_ERROR)
+    if isinstance(scope, AppAccessRefusal):
+        return scope
     if check_screen and os_safety.is_macos_screen_locked():
         return AppAccessRefusal("screen_locked", os_safety.SCREEN_LOCKED_ERROR)
     if app_id is not None and os_safety.is_protected_app(app_id):
         return AppAccessRefusal("protected_app", os_safety.protected_security_app_error(app_id))
     if allowed_app_ids is not None:
         valid_target = app_id is not None and not is_mindroom_app(app_id)
-        if not valid_target or (not all_apps and app_id not in allowed_app_ids):
-            if valid_target and computer_control_ended:
+        if not valid_target or (scope != "computer" and app_id not in allowed_app_ids):
+            if valid_target and scope == "computer_control_ended":
                 return AppAccessRefusal(
                     "computer_control_ended",
                     "Whole-computer control is no longer active. Ask the user to resume control.",
                 )
             return AppAccessRefusal("allowlist", "Desktop command must target an application in the local allowlist.")
-    if (
-        check_screen
-        and app_id == PRIMARY_SCREEN_APP_ID
-        and (blocked := os_safety.find_visible_protected_security_app()) is not None
-    ):
-        message = os_safety.protected_security_app_error(blocked, via_primary_screen=True)
-        return AppAccessRefusal("protected_app", message)
-    return None
+    blocked = (
+        os_safety.find_visible_protected_security_app() if check_screen and app_id == PRIMARY_SCREEN_APP_ID else None
+    )
+    return (
+        AppAccessRefusal("protected_app", os_safety.protected_security_app_error(blocked, via_primary_screen=True))
+        if blocked is not None
+        else None
+    )
 
 
 def app_targetable(app_id: str, allowed_app_ids: frozenset[str], *, all_apps: bool) -> bool:
     """Return whether an app is a valid target under the supplied scope, without probing the screen."""
-    return app_access_refusal(app_id, allowed_app_ids=allowed_app_ids, all_apps=all_apps, check_screen=False) is None
+    scope: DesktopAppScope = "computer" if all_apps else "saved_apps"
+    return app_access_refusal(app_id, allowed_app_ids=allowed_app_ids, scope=scope, check_screen=False) is None
 
 
 class AccessibilityBackend(Protocol):
@@ -3735,12 +3743,10 @@ class _ScreenshotOnlyAccessibilityBackend:
 
 def require_app_observation_access(app_id: str, allowed_app_ids: frozenset[str]) -> None:
     """Require live app scope at an observation boundary without repeating OS probes."""
-    scope = _require_observation_scope()
     if refusal := app_access_refusal(
         app_id,
         allowed_app_ids=allowed_app_ids,
-        all_apps=scope == "computer",
-        computer_control_ended=scope == "computer_control_ended",
+        scope=command_app_scope() or "saved_apps",
         check_screen=False,
     ):
         raise AccessibilityError(refusal)
@@ -4283,6 +4289,7 @@ __all__ = [
     "KeyboardTarget",
     "app_access_refusal",
     "app_targetable",
+    "command_app_scope",
     "create_accessibility_backend",
     "desktop_app_scope",
     "matches_wait_condition",

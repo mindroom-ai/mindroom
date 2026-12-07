@@ -27,6 +27,7 @@ from mindroom.desktop.accessibility import (
     BoundedBackoff,
     app_access_refusal,
     app_targetable,
+    command_app_scope,
     desktop_app_scope,
     matches_wait_condition,
     state_fingerprint,
@@ -64,7 +65,6 @@ from mindroom.desktop.observations import (
     redact_accessibility_state,
 )
 from mindroom.desktop.os_safety import (
-    OBSERVATION_STOPPED_ERROR,
     USER_INTERRUPTED_ERROR,
     AppAccessRefusal,
     DesktopGUIError,
@@ -978,16 +978,9 @@ class DesktopBridge:
             for key, old_entry in self._controllers.items()
             if key not in new_map or new_map[key].pairing_id != old_entry.pairing_id
         ]
-        self._controllers = new_map
-        self.policy = next_policy
-
-        def caller_allowed(request: DesktopShellRequest) -> bool:
-            entry = new_map.get(request.controller_key)
-            return entry is not None and entry._caller_allowed(request)
-
-        if self.shell is not None:
-            self.shell.cancel_disallowed_pending(caller_allowed)
         with self._interruption_boundary():
+            self._controllers = new_map
+            self.policy = next_policy
             for key in invalidated_keys:
                 self._control_grants.pop(key, None)
                 self._revoked_computer_controllers.discard(key)
@@ -995,7 +988,13 @@ class DesktopBridge:
                 self._retired_interruptions.add(key)
                 if self._clear_interruption(key):
                     self._retired_interruptions.remove(key)
+
+        def caller_allowed(request: DesktopShellRequest) -> bool:
+            entry = new_map.get(request.controller_key)
+            return entry is not None and entry._caller_allowed(request)
+
         if self.shell is not None:
+            self.shell.cancel_disallowed_pending(caller_allowed)
             for key in invalidated_keys:
                 self.shell.revoke(controller_key=key)
         return self.local_status()
@@ -1078,8 +1077,9 @@ class DesktopBridge:
         if policy_error is not None:
             return self._error_response(command, policy_error)
         pin_error: str | None = None
+        controller = self._controllers[controller_key]
         try:
-            await resolve_pinned_device(self.client, self._controllers[controller_key].controller)
+            await resolve_pinned_device(self.client, controller.controller)
         except OlmToDeviceError as exc:
             pin_error = str(exc)
         # The other lane can cancel this start while pin verification yields.
@@ -1109,7 +1109,7 @@ class DesktopBridge:
         )
         scope = (
             desktop_app_scope(
-                lambda: self._app_scope(controller_key) if self._accepting else "stopped",
+                lambda: self._command_app_scope(command, controller_key, controller.pairing_id),
                 input_refusal=lambda app_id: self._app_input_refusal(app_id, controller_key),
             )
             if uses_app_scope
@@ -1481,9 +1481,8 @@ class DesktopBridge:
             allow_diff=execution.allow_diff and obs.warning is None,
         )
 
-    @staticmethod
-    def _require_safe_observation(app_id: str) -> None:
-        if refusal := app_access_refusal(app_id):
+    def _require_safe_observation(self, app_id: str) -> None:
+        if refusal := self._app_access_refusal(app_id):
             raise DesktopProviderError(refusal)
 
     async def _observe_follow_up_state(
@@ -1510,7 +1509,7 @@ class DesktopBridge:
                 deadline_monotonic=deadline_monotonic,
             )
         except AccessibilityError as exc:
-            if not self._accepting or pinned_window_id is None or exc.refusal is not None:
+            if pinned_window_id is None or exc.refusal is not None:
                 raise
             self._require_safe_observation(app_id)
             state = await asyncio.to_thread(
@@ -1962,21 +1961,10 @@ class DesktopBridge:
         if command.action == "status":
             reject_unexpected_parameters(parameters, allowed=frozenset())
             return await self._status_execution(command, controller_key)
+        if refusal := app_access_refusal(scope=command_app_scope() or "saved_apps", check_screen=False):
+            raise DesktopProviderError(refusal)
         if command.action == "list_apps":
-            reject_unexpected_parameters(parameters, allowed=frozenset())
-            apps = await asyncio.to_thread(self.provider.list_apps) if self.provider is not None else []
-            if not self._accepting:
-                raise DesktopProviderError(OBSERVATION_STOPPED_ERROR)
-            # Computer scope lists every running Dock app, so the reply keeps the prefix that fits, primary screen first.
-            listed = sorted(
-                (app.to_result() for app in apps if self._observation_allowed(app.app_id, controller_key)),
-                key=lambda app: app["id"] != PRIMARY_SCREEN_APP_ID,
-            )
-
-            def reply(dropped: int) -> dict[str, object]:
-                return {"apps": listed[: len(listed) - dropped], "apps_truncated": dropped > 0}
-
-            return _Execution(reply(leftmost_fitting(command, 0, len(listed), reply)))
+            return await self._list_apps_execution(command, controller_key)
         provider = self._required_gui_provider()
         if permission_error := self._gui_permission_error(command, mode=mode):
             # Keep the lock refusal first, but report missing TCC before probing primary-screen visibility.
@@ -1990,6 +1978,22 @@ class DesktopBridge:
         if command.action == "wait_for":
             return await self._execute_wait_for(provider, prepared, controller_key)
         return await self._execute_gui_control(provider, prepared, controller_key)
+
+    async def _list_apps_execution(self, command: DesktopCommand, controller_key: str) -> _Execution:
+        reject_unexpected_parameters(command.parameters, allowed=frozenset())
+        apps = await asyncio.to_thread(self.provider.list_apps) if self.provider is not None else []
+        if refusal := app_access_refusal(scope=command_app_scope() or "saved_apps", check_screen=False):
+            raise DesktopProviderError(refusal)
+        # Computer scope lists every running Dock app, so the reply keeps the prefix that fits, primary screen first.
+        listed = sorted(
+            (app.to_result() for app in apps if self._observation_allowed(app.app_id, controller_key)),
+            key=lambda app: app["id"] != PRIMARY_SCREEN_APP_ID,
+        )
+
+        def reply(dropped: int) -> dict[str, object]:
+            return {"apps": listed[: len(listed) - dropped], "apps_truncated": dropped > 0}
+
+        return _Execution(reply(leftmost_fitting(command, 0, len(listed), reply)))
 
     async def _execute_gui_control(
         self,
@@ -2449,11 +2453,7 @@ class DesktopBridge:
             f"Desktop batch completed {completed_steps} of {total_steps} steps before step {failed_index} "
             f"({failed_action}) failed: {error_text} Do not repeat the completed steps automatically; "
         )
-        if (
-            not self._accepting
-            or isinstance(error, AppAccessRefusal)
-            or self._app_access_refusal(app_id, controller_key)
-        ):
+        if isinstance(error, AppAccessRefusal) or self._app_access_refusal(app_id, controller_key):
             warning += "no follow-up observation was taken. Request get_app_state once access is safe before deciding the next step."
             return success_response(command, result={**result, "follow_up_state": "skipped", "warning": warning})
         return _Execution(
@@ -2567,8 +2567,6 @@ class DesktopBridge:
         command: DesktopCommand,
         controller_key: str,
     ) -> AppAccessRefusal | str | None:
-        if not self._accepting:
-            return OBSERVATION_STOPPED_ERROR
         if refusal := self._app_access_refusal(app_id, controller_key):
             return refusal
         if round(self.clock() * 1000) >= command.expires_at_ms:
@@ -2798,19 +2796,32 @@ class DesktopBridge:
         )
         return "computer" if any_computer else "saved_apps"
 
+    def _command_app_scope(self, command: DesktopCommand, key: str, pairing_id: str | None) -> DesktopAppScope:
+        with self._control_lock:
+            if not self._accepting:
+                return "stopped"
+            controller = self._controllers.get(key)
+            if controller is None or controller.pairing_id != pairing_id or not controller._caller_allowed(command):
+                return AppAccessRefusal(
+                    "caller_not_allowed",
+                    "Desktop command requester or agent is no longer allowed by local policy.",
+                )
+            return self._app_scope(key)
+
     def _app_access_refusal(
         self,
         app_id: str | None,
-        controller_key: str,
+        controller_key: str | None = None,
         *,
         check_screen: bool = True,
     ) -> AppAccessRefusal | None:
-        scope = self._app_scope(controller_key)
+        scope = command_app_scope()
+        if scope is None:
+            scope = "saved_apps" if controller_key is None else self._app_scope(controller_key)
         return app_access_refusal(
             app_id,
             allowed_app_ids=self.policy.allowed_app_ids,
-            all_apps=scope == "computer",
-            computer_control_ended=scope == "computer_control_ended",
+            scope=scope,
             check_screen=check_screen,
         )
 
@@ -2822,8 +2833,7 @@ class DesktopBridge:
             )
 
     def _observation_allowed(self, app_id: str, controller_key: str) -> bool:
-        all_apps = self._app_scope(controller_key) == "computer"
-        return app_targetable(app_id, self.policy.allowed_app_ids, all_apps=all_apps)
+        return self._app_access_refusal(app_id, controller_key, check_screen=False) is None
 
     def _scope_observation_reply(
         self,
@@ -3070,7 +3080,7 @@ class DesktopBridge:
         controller_key: str,
     ) -> DesktopResponse | None:
         """Return the receipt alone if shutdown or app scope bars fresh observation."""
-        if self._accepting and self._observation_allowed(app_id, controller_key):
+        if self._observation_allowed(app_id, controller_key):
             return None
         return success_response(command, result=_without_app_observation(result))
 

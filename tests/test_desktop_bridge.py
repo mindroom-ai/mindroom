@@ -3336,7 +3336,7 @@ async def test_no_new_observation_starts_once_the_app_left_the_scope(
     ("app_id", "stop", "expected"),
     [
         (OTHER_APP_ID, False, "Whole-computer control is no longer active. Ask the user to resume control."),
-        (APP_ID, True, "Desktop control is disabled; this bridge is observe-only."),
+        (APP_ID, True, "Desktop access stopped before a new observation could be taken."),
     ],
     ids=["hud-stop", "stop-access"],
 )
@@ -6550,6 +6550,49 @@ async def test_batch_wait_for_does_not_repoll_after_access_ends(
     assert response.error == expected
     assert provider.calls == [("get_app_state", app_id)]
     bridge.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("pairing_id", "requesters"),
+    [
+        ("replacement", frozenset({"@bob:example.org"})),
+        ("replacement", frozenset({"@alice:example.org"})),
+        ("original", frozenset({"@bob:example.org"})),
+    ],
+    ids=["new-pairing-and-caller", "new-pairing", "removed-caller"],
+)
+async def test_wait_for_does_not_repoll_for_a_stale_pairing_or_caller(
+    transport: AsyncMock,
+    pairing_id: str,
+    requesters: frozenset[str],
+) -> None:
+    """Replacing a pairing or removing the requester during backoff ends even saved-app observation."""
+    policy = _policy()
+    original = DesktopControllerPolicy(CONTROLLER, policy.allowed_requester_ids, policy.allowed_agent_names, "original")
+    provider = FakeProvider(state_error_after=1)
+
+    async def reload_on_backoff(_seconds: float) -> None:
+        bridge.update_controllers((replace(original, pairing_id=pairing_id, allowed_requester_ids=requesters),))
+
+    bridge = DesktopBridge(
+        object(),
+        provider,
+        replace(policy, controllers=(original,)),
+        clock=lambda: NOW_SECONDS,
+        sleep=reload_on_backoff,
+    )
+    try:
+        await _send(bridge, "wait_for", 1, app=APP_ID, text="Never", timeout_ms=500, observation="tree")
+        response = _response(transport)
+        assert response.ok
+        assert response.result["matched"] is False
+        assert response.result["warning"] == "Desktop command requester or agent is no longer allowed by local policy."
+        assert "state" not in response.result
+        assert not bridge._observations._states
+        assert provider.calls == [("get_app_state", APP_ID)]
+    finally:
+        bridge.close()
 
 
 @pytest.mark.asyncio

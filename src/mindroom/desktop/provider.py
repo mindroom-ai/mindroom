@@ -1927,6 +1927,7 @@ def _interruptible_chunk_guard(
     def checked() -> None:
         if is_interrupted is not None and is_interrupted():
             raise UserInterruptedError(input_sent=target.input_started)
+        require_app_input_access(app_id, input_posted=target.input_started)
         check()
         # Lock state may change during AX or visibility checks, even with no app PID.
         require_safe_app_access(input_posted=target.input_started)

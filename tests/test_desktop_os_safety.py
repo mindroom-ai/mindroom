@@ -1630,7 +1630,7 @@ async def test_primary_screen_typing_stops_when_live_policy_changes(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stop", ["lock", "revoke", "narrow_scope"])
+@pytest.mark.parametrize("stop", ["lock", "revoke", "narrow_scope", "stop_access"])
 @pytest.mark.parametrize("chunks_before_stop", [0, 1])
 @pytest.mark.parametrize("stop_during_guard", [False, True], ids=["before-guard", "during-guard"])
 async def test_window_typing_stops_at_live_policy_boundary(
@@ -1653,17 +1653,23 @@ async def test_window_typing_stops_at_live_policy_boundary(
     locked = False
     stopped = False
 
+    def lock_screen() -> None:
+        nonlocal locked
+        locked = True
+
+    end_access = {
+        "lock": lock_screen,
+        "revoke": bridge.revoke_local_control,
+        "stop_access": bridge.fence,
+        "narrow_scope": lambda: bridge.grant_local_control(60),
+    }[stop]
+
     def stop_before_delivery() -> None:
-        nonlocal locked, stopped
+        nonlocal stopped
         if stopped or events_created <= 2 * chunks_before_stop:
             return
         stopped = True
-        if stop == "lock":
-            locked = True
-        elif stop == "revoke":
-            bridge.revoke_local_control()
-        else:
-            bridge.grant_local_control(60)
+        end_access()
 
     def create_key_event(_source: object, _code: int, down: bool) -> dict[str, object]:
         nonlocal events_created
@@ -1674,6 +1680,14 @@ async def test_window_typing_stops_at_live_policy_boundary(
 
     if stop_during_guard:
         services.collection_hook = lambda _count: stop_before_delivery()
+    if stop == "stop_access" and not stop_during_guard:
+        copy_attribute = services.AXUIElementCopyAttributeValue
+
+        def check_ax_read(reference: object, attribute: str, unused: object) -> tuple[int, object | None]:
+            assert not stopped, "Started a new AX read after Stop Access"
+            return copy_attribute(reference, attribute, unused)
+
+        monkeypatch.setattr(services, "AXUIElementCopyAttributeValue", check_ax_read)
     monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: locked)
     monkeypatch.setitem(
         sys.modules,
@@ -1699,6 +1713,7 @@ async def test_window_typing_stops_at_live_policy_boundary(
             "lock": SCREEN_LOCKED_ERROR,
             "revoke": "Desktop control is disabled; this bridge is observe-only.",
             "narrow_scope": "Desktop command must target an application in the local allowlist.",
+            "stop_access": "Desktop access stopped before a new observation could be taken.",
         }[stop]
         assert [(event["down"], event["text"]) for event in posted] == [
             (True, prefix),

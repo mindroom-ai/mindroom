@@ -60,7 +60,14 @@ _MINDROOM_SYNTHETIC_EVENT_USER_DATA = 0x4D524454  # ASCII "MRDT" tag stamped on 
 class AppAccessRefusal:
     """A policy denial that downstream callers can distinguish from an operation failure."""
 
-    reason: Literal["screen_locked", "protected_app", "allowlist", "computer_control_ended", "desktop_stopped"]
+    reason: Literal[
+        "screen_locked",
+        "protected_app",
+        "allowlist",
+        "computer_control_ended",
+        "desktop_stopped",
+        "caller_not_allowed",
+    ]
     message: str
 
     def __str__(self) -> str:
