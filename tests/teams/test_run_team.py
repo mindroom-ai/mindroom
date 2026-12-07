@@ -22,6 +22,7 @@ from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.helper_usage import get_helper_usage_owner
+from mindroom.history.session_context import load_bound_scope_session
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.events import RunFinished, ToolCompleted, ToolStarted
 from mindroom.llm.messages import Message
@@ -1133,7 +1134,7 @@ async def test_detached_team_events_load_off_loop_and_close_under_run_context(
         resolved_thread_id=None,
     )
     load_threads: list[int] = []
-    load: Callable[..., ScopeSessionContext] = team_envelope.load_bound_scope_session
+    load: Callable[..., ScopeSessionContext] = load_bound_scope_session
 
     def load_scope(**kwargs: object) -> ScopeSessionContext:
         load_threads.append(threading.get_ident())
