@@ -33,10 +33,13 @@ from mindroom.llm.provider import (
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.providers.assistant_turn import ThinkTagSplitter
 from mindroom.providers.errors import GEMINI_FILTERED_FINISH_REASONS, MALFORMED_FUNCTION_CALL_FINISH_REASON
-from mindroom.providers.names import is_openrouter_anthropic_model, is_openrouter_gemini_model
+from mindroom.providers.names import (
+    is_openrouter_anthropic_model,
+    is_openrouter_gemini_model,
+    is_unpinned_openrouter_route,
+)
 from mindroom.providers.openai.media import chat_audio_part, chat_file_part, chat_image_part, chat_video_part
 from mindroom.providers.openai.schema import strict_response_schema
-from mindroom.providers.openai.settings import OPENROUTER_DYNAMIC_ROUTING_KEYS
 from mindroom.providers.openai.tool_ids import chat_call_id, reformat_tool_call_ids
 from mindroom.providers.tool_policy import disable_tool_selection, disables_tools
 from mindroom.providers.wire_options import merge_body_layers, merge_headers
@@ -227,15 +230,12 @@ def folds_chat_tool_context_gauge(wire: ChatWire, body: Mapping[str, Any], model
     if wire.route != "openrouter":
         return True
     model = body.get("model", model_id)
-    if not isinstance(model, str) or not model or not OPENROUTER_DYNAMIC_ROUTING_KEYS.isdisjoint(body):
-        return False
     # An unpinned route can reach Gemini (which parses tool JSON) or Claude (whose ladder omits the meter).
+    if not isinstance(model, str) or not model or is_unpinned_openrouter_route(model, body):
+        return False
     # The ladder follows the configured ID even when the requested model overrides it.
-    normalized = model.casefold()
     return (
-        normalized != "openrouter/auto"
-        and "@preset/" not in normalized
-        and not is_openrouter_gemini_model(model)
+        not is_openrouter_gemini_model(model)
         and not is_openrouter_anthropic_model(model)
         and not is_openrouter_anthropic_model(model_id)
     )

@@ -5542,14 +5542,17 @@ async def test_chat_meter_folding_retires_old_anchors_but_preserves_new_ones(
     [
         ("@preset/forecast", {}),
         ("openrouter/auto", {}),
+        ("openrouter/free", {}),
+        ("openrouter/auto-code", {}),
         (
             "deepseek/deepseek-v4.1-flash-1017",
             {"models": ["deepseek/deepseek-v4.1-flash-1017", "google/gemini-4-neon"]},
         ),
+        ("deepseek/deepseek-v4.1-flash-1017", {"extra_body": {"fallbacks": ["google/gemini-4-neon"]}}),
         ("deepseek/deepseek-v4.1-flash-1017", {"request_params": {"route": "fallback"}}),
         ("deepseek/deepseek-v4.1-flash-1017", {"extra_body": {"preset": "forecast"}}),
     ],
-    ids=["preset-model", "auto", "model-list", "authored-route", "authored-preset"],
+    ids=["preset-model", "auto", "free", "auto-code", "model-list", "fallbacks", "authored-route", "authored-preset"],
 )
 async def test_openrouter_unpinned_chat_keeps_a_meter_separate_from_json_tool_output(
     tmp_path: Path,
