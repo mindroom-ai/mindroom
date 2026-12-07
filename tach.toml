@@ -7858,6 +7858,7 @@ depends_on = [
 path = "mindroom.desktop.local_browser_runtime"
 depends_on = [
     "mindroom.atomic_file",
+    "mindroom.browser.cdp_session",
     "mindroom.browser.fetch_guard",
     "mindroom.desktop.native_config",
     "mindroom.desktop.browser_contract",
@@ -19984,6 +19985,7 @@ visibility = [
     "mindroom.desktop.local_browser",
     "mindroom.desktop.local_browser_extension",
     "mindroom.desktop.local_browser_actions",
+    "mindroom.desktop.local_browser_runtime",
 ]
 
 [[modules]]

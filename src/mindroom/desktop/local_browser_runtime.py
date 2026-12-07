@@ -14,10 +14,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
+from weakref import WeakKeyDictionary
 
 import httpx
 
 from mindroom.atomic_file import atomic_write_bytes_at
+from mindroom.browser.cdp_session import detach_cdp_session
 from mindroom.browser.fetch_guard import (
     BROWSER_WORKER_BLOCK_SCRIPT,
     browser_paused_request_blocked,
@@ -269,6 +271,65 @@ def browser_is_connected(browser: Browser) -> bool:
     return bool(checker()) if callable(checker) else True
 
 
+class CDPTabProvenance:
+    """Track Chromium target identities, which outlive Playwright Pages and opener handles."""
+
+    def __init__(self) -> None:
+        self._session: CDPSession | None = None
+        self._pages: WeakKeyDictionary[Page, str] = WeakKeyDictionary()
+        self.owned: set[str] = set()
+        self.popups: set[str] = set()
+        self.redirects: set[str] = set()
+
+    async def watch(self, browser: Browser) -> None:
+        """Subscribe before creating any owned tabs, even if Playwright hasn't published a Page yet."""
+        session = self._session = await browser.new_browser_cdp_session()
+
+        def observe(event: dict[str, Any]) -> None:
+            if self._session is session:
+                self._observe(event["targetInfo"])
+
+        def destroyed(event: dict[str, Any]) -> None:
+            if self._session is session:
+                target_id = event["targetId"]
+                self.owned.discard(target_id)
+                self.popups.discard(target_id)
+                self.redirects.discard(target_id)
+
+        session.on("Target.targetCreated", observe)
+        session.on("Target.targetInfoChanged", observe)
+        session.on("Target.targetDestroyed", destroyed)
+        await session.send("Target.setDiscoverTargets", {"discover": True, "filter": [{"type": "page"}]})
+
+    def disconnect(self) -> None:
+        """Drop the connection, not classifications of targets which may still be alive."""
+        self._session = None  # The Playwright connection owns and releases the session.
+
+    def _observe(self, info: dict[str, Any]) -> None:
+        opener = info.get("openerId")
+        if opener in self.owned or opener in self.popups:
+            self.popups.add(info["targetId"])
+
+    async def identify(self, page: Page) -> str:
+        """Prove the target for this exact Page, never by URL or position in the tab strip."""
+        session = await page.context.new_cdp_session(page)
+        try:
+            info = (await session.send("Target.getTargetInfo"))["targetInfo"]
+            target_id = info["targetId"]
+            if not isinstance(target_id, str) or not target_id:
+                msg = "Could not verify the Chromium target identity."
+                raise RuntimeError(msg)
+        finally:
+            await detach_cdp_session(session, fast=True)
+        self._observe(info)
+        self._pages[page] = target_id
+        return target_id
+
+    def target_for(self, page: Page) -> str | None:
+        """Return the cached, page-scoped proof if available."""
+        return self._pages.get(page)
+
+
 def _json_byte_len(value: object) -> int:
     return len(json.dumps(value, allow_nan=False, separators=(",", ":")).encode())
 
@@ -318,12 +379,16 @@ async def install_browser_page_guards(
     allow_loopback: bool = False,
     resolve_hostnames: bool = True,
     intercept_redirects: bool = False,
+    recover_url: str | None = None,
 ) -> None:
     """Install HTTP fetch, redirect, worker, and WebSocket destination guards on one bridge-owned CDP page.
 
     ``intercept_redirects`` adds a page CDP session that checks every paused request, including the redirect
     hops Playwright routes never see. Extension mode leaves it off because its relay checks those requests on
     the tab's single debugger session.
+
+    A reattached owned tab may already have run scripts. Recover it into a new document rather
+    than asking its main world to verify itself. ``recover_url`` must already be validated.
     """
     await page.route(
         "**/*",
@@ -367,18 +432,26 @@ async def install_browser_page_guards(
             )
         await session.send("Network.setBypassServiceWorker", {"bypass": True})
         # Arm request checks first so a slow frame cannot delay them.
+        if recover_url is not None:
+            await page.goto("about:blank", wait_until="commit")
+            # A back/forward-cache restore could otherwise revive an unguarded document without running init scripts.
+            await session.send("Page.resetNavigationHistory")
+        if page.url != "about:blank":
+            msg = "Could not verify the desktop browser worker guard in a fresh document."
+            raise RuntimeError(msg)
         await _block_workers_in_current_documents(page, session)
+        if recover_url is not None and recover_url != "about:blank":
+            # Use a new GET, not reload (which could replay a form submission).
+            await page.goto(recover_url, wait_until="commit")
         keep_session = intercept_redirects
     finally:
         if not keep_session:
             # Only a successful Fetch guard needs to retain its CDP session.
-            with suppress(Exception):
-                await session.detach()
+            await detach_cdp_session(session, fast=True)
 
 
 async def _block_workers_in_current_documents(page: Page, session: CDPSession) -> None:
-    """Verify worker locks on a fresh blank or a reattached ordinary owned tab."""
-    # CDP reaches the main frame even if Playwright has not seen its execution context after reattach.
+    """Verify worker locks in the fresh document before navigating to any site."""
     msg = "Could not verify the desktop browser worker guard."
     async with asyncio.timeout(_WORKER_BLOCK_TIMEOUT_SECONDS):
         response = await session.send(
@@ -454,6 +527,7 @@ async def validate_local_browser_url(
 
 
 __all__ = [
+    "CDPTabProvenance",
     "LocalBrowserMode",
     "bound_json_value",
     "bound_list_entries",

@@ -176,6 +176,14 @@ class ExtensionBrowserController:
             and self.relay.tab_has_opener(tab_id)
         )
 
+    def is_fresh_open(self, target_id: str) -> bool:
+        """Return whether this attachment was created blank by the current relay."""
+        return (
+            self.relay is not None
+            and (tab_id := self._target_id_to_chrome_tab.get(target_id)) is not None
+            and self.relay.tab_created_here(tab_id)
+        )
+
     def is_target_blocked(self, target_id: str) -> bool:
         """Check the Chrome tab identity, not the transient Page or debugger attachment."""
         return self._target_id_to_chrome_tab.get(target_id) in self._blocked_tab_ids
@@ -339,7 +347,7 @@ class ExtensionBrowserController:
 
         await relay.activate_tab(chrome_tab_id, before_send=before_send)
 
-    async def close_tab(self, target_id: str, *, on_page_closed: Callable[[Page], None]) -> bool:
+    async def close_tab(self, target_id: str) -> bool:
         """Close an attached or unattached tab via Chrome, refreshing the catalog after reconnect."""
         if target_id in self._registry.retired_target_ids:
             return False
@@ -347,7 +355,12 @@ class ExtensionBrowserController:
             await self.list_tabs()
         relay = self.relay
         chrome_tab_id = self._target_id_to_chrome_tab.get(target_id)
-        if relay is None or chrome_tab_id is None or target_id in self._registry.retired_target_ids:
+        if (
+            relay is None
+            or chrome_tab_id is None
+            or target_id in self._registry.retired_target_ids
+            or chrome_tab_id in self._blocked_tab_ids
+        ):
             return False
 
         def before_send() -> None:
@@ -355,16 +368,14 @@ class ExtensionBrowserController:
                 self.relay is not relay
                 or self._target_id_to_chrome_tab.get(target_id) != chrome_tab_id
                 or target_id in self._registry.retired_target_ids
+                or chrome_tab_id in self._blocked_tab_ids
             ):
                 msg = f"Browser extension tab {target_id!r} is no longer available to close."
                 raise PlaywrightBrowserError(msg)
             mark_browser_dispatch()
 
         # The extension's onRemoved event can clear the registry before the RPC returns.
-        tab = self._registry.tabs.get(target_id)
         await relay.remove_tab(chrome_tab_id, before_send=before_send)
-        if tab is not None:
-            on_page_closed(tab.page)
         if relay is self.relay:
             self._drop_tab(relay, chrome_tab_id)
         else:
@@ -410,12 +421,12 @@ class ExtensionBrowserController:
                 tab.owns_tab = owned
         return target_id
 
-    async def list_tabs(self) -> list[dict[str, Any]]:  # noqa: C901 - merge verified Pages with the Chrome catalogue
-        """List attached Playwright tabs alongside attachable unattached extension tabs."""
+    async def list_tabs(self) -> tuple[list[dict[str, Any]], bool]:  # noqa: C901 - merge verified Pages with the Chrome catalogue
+        """Return visible tabs and whether Chrome reported an empty, unfiltered inventory."""
         relay = self.relay
         if relay is None:
             bound_tabs = await self._registry.list_tabs(include=self._is_admitted)
-            return [{**entry, "active": False, "attached": True, "owned": False} for entry in bound_tabs]
+            return [{**entry, "active": False, "attached": True, "owned": False} for entry in bound_tabs], False
 
         known_tabs = self._chrome_tab_to_target_id.copy()
         try:
@@ -429,7 +440,7 @@ class ExtensionBrowserController:
         bound_tabs = await self._registry.list_tabs(include=self._is_admitted)
         bound_by_id = {str(entry["targetId"]): entry for entry in bound_tabs}
         if relay is not self.relay:
-            return []
+            return [], False
         seen_chrome_ids: set[int] = set()
         emitted_bound_ids: set[str] = set()
         combined: list[dict[str, Any]] = []
@@ -474,13 +485,14 @@ class ExtensionBrowserController:
             and not self.is_target_blocked(str(entry["targetId"]))
         )
         if self._is_admitted is None:
-            return combined
-        return [
+            return combined, not raw_tabs
+        visible = [
             entry
             for entry in combined
             if not entry["attached"]
             or ((tab := self._registry.tabs.get(str(entry["targetId"]))) is not None and self._is_admitted(tab))
         ]
+        return visible, not raw_tabs
 
     def _on_bound_page_closed(self, relay: ExtensionCDPRelay, tab: int, target: str, page: Page) -> None:
         if (
@@ -496,6 +508,8 @@ class ExtensionBrowserController:
             return
         if (ready := self._page_ready.pop(chrome_tab_id, None)) is not None:
             ready.set()
+        if retire:
+            self._blocked_tab_ids.discard(chrome_tab_id)
         if (target_id := self._chrome_tab_to_target_id.get(chrome_tab_id)) is None:
             return
         if (tab := self._registry.tabs.get(target_id)) is not None:

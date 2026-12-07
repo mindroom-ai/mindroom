@@ -1799,11 +1799,7 @@ class DesktopBridge:
         if isinstance(result, DesktopResponse):
             return result
         payload = result.payload
-        # An offline extension's empty placeholder says nothing about Chrome's tabs.
-        empty_inventory = payload.get("tabs") == [] and (
-            payload.get("running") is True or payload.get("provider") != "local_playwright_extension"
-        )
-        if reobserve and payload.get("status") == "ok" and (action == "snapshot" or empty_inventory):
+        if reobserve and payload.get("status") == "ok" and (action == "snapshot" or result.authoritative_empty_tabs):
             with self._interruption_boundary():
                 if not self._clear_interruption(controller_key, "browser"):
                     return self._user_interrupted_response(command)

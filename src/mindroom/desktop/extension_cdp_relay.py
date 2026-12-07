@@ -49,6 +49,7 @@ class _TabSession:
     target_info: dict[str, Any]
     agent_created: bool | None = None
     announced: bool = False
+    created_here: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -282,7 +283,10 @@ class ExtensionCDPRelay:
     async def list_tabs(self) -> list[dict[str, Any]]:
         """Query the bound browser extension for all open tabs without attaching debuggers."""
         raw = await self._rpc("tabs.list", {})
-        return [entry for entry in raw if isinstance(entry, dict)] if isinstance(raw, list) else []
+        if not isinstance(raw, list) or not all(isinstance(entry, dict) for entry in raw):
+            msg = "Browser extension returned an invalid tab inventory."
+            raise ExtensionRPCError(msg)
+        return raw
 
     def tab_ownership(self, chrome_tab_id: int) -> bool | None:
         """Read the attachment's reported ownership, independently of Page identity proof."""
@@ -293,6 +297,11 @@ class ExtensionCDPRelay:
         """Return whether the debugger or the popup event identified an opener."""
         session = self._tab_sessions.get(chrome_tab_id)
         return session is not None and bool(session.target_info.get("openerId"))
+
+    def tab_created_here(self, chrome_tab_id: int) -> bool:
+        """Distinguish a new blank from a pre-existing tab attached to this relay."""
+        session = self._tab_sessions.get(chrome_tab_id)
+        return session is not None and session.created_here
 
     async def _attach_via_rpc(
         self,
@@ -348,7 +357,10 @@ class ExtensionCDPRelay:
         if self._stopped or self._invalidated:
             return None
         if method == "tabs.create":
-            return self._attach_from_payload({**result, "agentCreated": True}, announce=True)
+            session = self._attach_from_payload({**result, "agentCreated": True}, announce=True)
+            if session is not None:
+                session.created_here = True
+            return session
         return self._attach_from_payload(result)
 
     async def _await_attachment(self, setup: Coroutine[Any, Any, _TabSession]) -> _TabSession:
@@ -848,15 +860,15 @@ class ExtensionCDPRelay:
     def _attach_popup(self, payload: dict[str, Any]) -> None:
         # The hub broadcasts popup events; only relays attached to the opener share the popup.
         opener_id = payload.get("openerTabId")
-        if _is_int(opener_id) and (opener := self._tab_sessions.get(opener_id)) is not None:
-            if (
-                self._on_owned_popup is not None
-                and payload.get("agentCreated", opener.agent_created) is True
-                and _is_int(tab_id := payload.get("tabId"))
-            ):
-                self._on_owned_popup(tab_id)
-            if (session := self._attach_from_payload(payload)) is not None:
-                session.target_info.setdefault("openerId", opener.target_id)
+        opener = self._tab_sessions.get(opener_id) if _is_int(opener_id) else None
+        if (
+            self._on_owned_popup is not None
+            and payload.get("agentCreated", opener.agent_created if opener is not None else None) is True
+            and _is_int(tab_id := payload.get("tabId"))
+        ):
+            self._on_owned_popup(tab_id)
+        if opener is not None and (session := self._attach_from_payload(payload)) is not None:
+            session.target_info.setdefault("openerId", opener.target_id)
 
     def _handle_debugger_event(self, source: dict[str, Any], cdp_method: str, cdp_params: dict[str, Any]) -> None:
         tab_id = source.get("tabId")

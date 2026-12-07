@@ -29,6 +29,7 @@ from mindroom.browser import cdp_targeting, page_act, page_snapshot
 from mindroom.browser.input_authority import mark_browser_dispatch
 from mindroom.browser.page_snapshot import BrowserTabState, record_active_dialog
 from mindroom.desktop import bridge as desktop_bridge_module
+from mindroom.desktop import local_browser as local_browser_module
 from mindroom.desktop.accessibility import (
     AccessibilityActionOutcomeUnknownError,
     AccessibilityElement,
@@ -2233,14 +2234,14 @@ async def _escape_during_browser_start(bridge: DesktopBridge, entered: asyncio.E
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("inventory", ["failed", "offline", "stopped", "empty", "populated"])
+@pytest.mark.parametrize("inventory", ["failed", "offline", "stopped", "empty", "populated", "hidden"])
 async def test_browser_escape_recovery_requires_an_authoritative_empty_inventory(
     transport: AsyncMock,
     browser_bridge: partial[DesktopBridge],
     monkeypatch: pytest.MonkeyPatch,
     inventory: str,
 ) -> None:
-    """A failed, offline, or populated catalogue cannot clear the gate without a successful snapshot."""
+    """An empty public listing cannot clear Esc unless the provider confirmed no live tabs."""
     entered, release = asyncio.Event(), asyncio.Event()
     browser = FakeBrowserProvider()
 
@@ -2258,6 +2259,7 @@ async def test_browser_escape_recovery_requires_an_authoritative_empty_inventory
                 "running": inventory not in {"offline", "stopped"},
                 "tabs": [{"targetId": "a"}] if inventory == "populated" else [],
             },
+            authoritative_empty_tabs=inventory in {"empty", "stopped"},
         )
 
     monkeypatch.setattr(browser, "execute", execute)
@@ -2410,12 +2412,14 @@ async def test_stop_access_fences_input_while_bounded_browser_setup_drains(  # n
     elif phase == "proxy":
         monkeypatch.setattr("mindroom.desktop.local_browser.BrowserDestinationProxy", lambda **_kw: proxy)
     else:
-        owner, method = (manager, "start") if phase == "manager" else (browser, "_install_page_guards")
+        owner, method = (
+            (manager, "start") if phase == "manager" else (local_browser_module, "install_browser_page_guards")
+        )
         original = getattr(owner, method)
 
-        async def paused(*args: object) -> object:
+        async def paused(*args: object, **kwargs: object) -> object:
             await stall()
-            return await original(*args)
+            return await original(*args, **kwargs)
 
         monkeypatch.setattr(owner, method, paused)
     command = (

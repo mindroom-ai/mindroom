@@ -140,6 +140,8 @@ class BrowserProviderResult:
 
     payload: dict[str, object]
     image: BrowserImage | None = None
+    # Esc recovery must distinguish a confirmed empty browser from a filtered or offline listing.
+    authoritative_empty_tabs: bool = False
 
 
 class BrowserProvider(Protocol):

@@ -132,7 +132,7 @@ async def _verify_artifacts_and_lifecycle(
     opened = await provider.execute("open", {"targetUrl": f"http://127.0.0.1:{http_port}/fixture"})
     opened_id = str(opened.payload["targetId"])
     assert opened_id != pre_id
-    assert provider.registry.tabs[opened_id].page in provider.owned_pages
+    assert provider.registry.tabs[opened_id].owns_tab
     await provider.execute("close", {"targetId": opened_id})
     assert opened_id in provider.registry.retired_target_ids
     with pytest.raises(PlaywrightBrowserError, match="not found or is already closed"):
@@ -203,12 +203,12 @@ async def test_extension_attached_close_retries_tabs_api_on_the_same_target(
         with pytest.raises(PlaywrightBrowserError, match="refused to close"):
             await asyncio.wait_for(provider.execute("close", {}), timeout=3)
         assert provider.registry.tabs[target_id] is tab
-        assert tab.page in provider.owned_pages
+        assert tab.owns_tab
         assert target_id not in provider.registry.retired_target_ids
         closed = await provider.execute("act", {"request": {"kind": "close", "targetId": target_id}})
         assert closed.payload["targetId"] == target_id
         assert target_id in provider.registry.retired_target_ids
-        assert tab.page not in provider.owned_pages
+        assert target_id not in provider.registry.tabs
         assert len(removes) == 2
         assert removes[0] == removes[1]
         page_close.assert_not_called()
@@ -498,7 +498,7 @@ async def test_extension_e2e_restores_owned_tab_guards_after_reconnect(
                 assert provider._playwright is not None
                 await provider._playwright.stop()
                 await wait_for_condition(lambda: not provider.running)
-            assert not provider.owned_pages
+            assert not provider.registry.tabs
 
             probe = await provider.execute(
                 "act",
@@ -515,7 +515,6 @@ async def test_extension_e2e_restores_owned_tab_guards_after_reconnect(
             assert snapshot.payload["targetId"] == target_id
             tab = provider.registry.tabs[target_id]
             assert tab.page is not page
-            assert tab.page in provider.owned_pages
             assert tab.owns_tab is True
             assert await _probe_page_websocket(tab.page, f"ws://127.0.0.1:{port}/ws") == {
                 "event": "close",
@@ -538,10 +537,14 @@ async def test_page_guard_callers_share_inflight_installation(tmp_path: Path) ->
         await release.wait()
 
     route, route_websocket = AsyncMock(), AsyncMock(side_effect=install_websocket_route)
-    cdp = Mock(send=AsyncMock(return_value={"result": {"value": True}}), detach=AsyncMock())
+    cdp = Mock(
+        send=AsyncMock(return_value={"targetInfo": {"targetId": "fresh"}, "result": {"value": True}}),
+        detach=AsyncMock(),
+    )
     page = cast(
         "Page",
         Mock(
+            url="about:blank",
             is_closed=Mock(return_value=False),
             route=route,
             route_web_socket=route_websocket,
@@ -556,7 +559,6 @@ async def test_page_guard_callers_share_inflight_installation(tmp_path: Path) ->
         cdp_url="http://localhost:9222",
     )
 
-    provider.owned_pages.add(page)
     tab = provider.registry.tabs[provider.registry.register(page)]
 
     async def join_installation() -> None:
@@ -612,7 +614,6 @@ async def test_extension_e2e_refuses_owned_popup(
             await sim.attach_agent_popup(opener_tab_id, popup_url)
         popup = await popup_info.value
         await wait_for_condition(popup.is_closed)
-        assert popup not in provider._guarded_pages
         assert all("/popup" not in tab["url"] for tab in _listed_tabs(await provider.execute("tabs", {})))
 
 
@@ -622,17 +623,28 @@ async def test_extension_e2e_refuses_owned_popup(
     [(True, 0), (False, 1)],
     ids=["ownership-metadata", "legacy-no-metadata"],
 )
-async def test_extension_e2e_guards_popup_reattach_before_listing(
+async def test_extension_e2e_recovers_owned_tab_reattach_before_listing(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
     include_ownership: bool,
     expected_lists: int,
 ) -> None:
-    """The first action on a popup-reattached agent tab is guarded even without a prior listing."""
+    """The first action on a reattached ordinary agent tab is guarded even without a prior listing."""
     server_hits: list[bytes] = []
     server = await asyncio.start_server(_make_loopback_http_ws_handler(server_hits), "127.0.0.1", 0)
-    async with server, extension_e2e_harness(tmp_path, allow_private_networks=False) as (_hub, sim, provider):
+    host = "owned-reattach.example.test"
+    _patch_fake_dns(monkeypatch, {host: "93.184.216.34"})
+    port = server.sockets[0].getsockname()[1]
+    async with (
+        server,
+        extension_e2e_harness(
+            tmp_path,
+            allow_private_networks=False,
+            extra_chromium_args=("--no-proxy-server", f"--host-resolver-rules=MAP {host} 127.0.0.1"),
+        ) as (_hub, sim, provider),
+    ):
+        validate_url = provider.validate_url
         # Keep the opened pages blank without depending on an external site for navigation.
         monkeypatch.setattr(provider, "validate_url", AsyncMock(return_value="about:blank"))
         opened = await provider.execute("open", {"targetUrl": "about:blank"})
@@ -649,8 +661,8 @@ async def test_extension_e2e_guards_popup_reattach_before_listing(
         assert second.payload["targetId"] != target_id
         await provider.execute("snapshot", {"targetId": second.payload["targetId"]})
         assert chrome_tab_id not in sim.attached_tab_ids
-        # Make the probe same-origin so Chromium's own checks cannot mask a missing MindRoom guard.
-        base_url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+        monkeypatch.setattr(provider, "validate_url", validate_url)
+        base_url = f"http://{host}:{port}"
         await sim.navigate_as_user(chrome_tab_id, f"{base_url}/")
         await sim.trigger_user_attach_tab(chrome_tab_id, include_ownership=include_ownership)
         await wait_for_condition(
@@ -664,7 +676,10 @@ async def test_extension_e2e_guards_popup_reattach_before_listing(
                 "targetId": target_id,
                 "request": {
                     "kind": "evaluate",
-                    "fn": "() => fetch('/probe').then(() => 'reachable', () => 'blocked')",
+                    "fn": (
+                        f"() => fetch('http://127.0.0.1:{port}/probe', {{mode: 'no-cors'}})"
+                        ".then(() => 'reachable', () => 'blocked')"
+                    ),
                 },
             },
         )
@@ -822,7 +837,7 @@ async def test_extension_binds_pages_by_current_cdp_identity() -> None:
     controller = ExtensionBrowserController(registry, extension_hub=Mock(spec=BrowserExtensionHub, active_peer=peer))
     relay.list_tabs = AsyncMock(return_value=[{"tabId": tab, "attachable": True} for tab in (7, 8, 10)])
     controller.relay = relay
-    first, second, closed = [entry["targetId"] for entry in await controller.list_tabs()]
+    first, second, closed = [entry["targetId"] for entry in (await controller.list_tabs())[0]]
     relay._on_tab_removed = lambda tab: controller._drop_tab(relay, tab)
 
     def page_for(tab_id: int, *, owned: bool = False, opener: str | None = None) -> _FakePage:
@@ -2294,7 +2309,8 @@ async def test_extension_target_id_recovers_from_catalogue_and_is_retired_on_rem
         now += 20  # Attachment alone exceeds the 15-second Page budget.
     relay.attach_tab.assert_awaited_once()
     registry.active_target_id = expected
-    bound, unattached = await controller.list_tabs()
+    [bound, unattached], empty = await controller.list_tabs()
+    assert not empty
     assert (bound["targetId"], bound["active"], bound["attached"], bound["owned"]) == (expected, False, True, True)
     assert (unattached["active"], unattached["attached"]) == (True, False)
     assert registry.active_target_id == expected
@@ -2304,17 +2320,17 @@ async def test_extension_target_id_recovers_from_catalogue_and_is_retired_on_rem
 
     # A Keep decision updates ownership without changing the address or Page proof.
     relay.list_tabs.return_value[0]["agentCreated"] = False
-    assert not (await controller.list_tabs())[0]["owned"]
+    assert not (await controller.list_tabs())[0][0]["owned"]
     assert not registry.tabs[expected].owns_tab
     controller._drop_tab(relay, 7, retire=False)
-    assert (await controller.list_tabs())[0]["targetId"] == expected
+    assert (await controller.list_tabs())[0][0]["targetId"] == expected
     assert expected not in registry.retired_target_ids
     controller._drop_tab(relay, 7)
     assert expected in registry.retired_target_ids
-    replacement = (await controller.list_tabs())[0]["targetId"]
+    replacement = (await controller.list_tabs())[0][0]["targetId"]
     assert replacement != expected
     relay.list_tabs.return_value = []
-    assert await controller.list_tabs() == []
+    assert await controller.list_tabs() == ([], True)
     assert replacement in registry.retired_target_ids
 
 
@@ -2343,11 +2359,12 @@ async def test_explicit_read_rechecks_unbound_page_for_announced_tab(
     cdp = AsyncMock()
     monkeypatch.setattr(context, "new_cdp_session", AsyncMock(return_value=cdp), raising=False)
     cdp.send.return_value = {}
-    [tab] = await provider.list_tabs()
+    [tab], empty = await provider.list_tabs()
+    assert not empty
     target_id = tab["targetId"]
     relay._emit_attached(session)
     await provider.sync_contexts()  # The ordinary event path could not prove this Page.
-    assert await provider.list_tabs() == []
+    assert await provider.list_tabs() == ([], False)
     cdp.send.return_value = await relay._handle_session_command(other.session_id, "Target.getTargetInfo", {})
     with pytest.raises(PlaywrightBrowserError):
         await provider.execute("console", {"targetId": target_id})

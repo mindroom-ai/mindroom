@@ -269,7 +269,11 @@ class _FakeContext:
         self.routes.append((pattern, handler))
 
     async def new_cdp_session(self, _page: _FakePage) -> Any:  # noqa: ANN401
-        return SimpleNamespace(send=AsyncMock(return_value={"result": {"value": True}}), detach=AsyncMock(), on=Mock())
+        return SimpleNamespace(
+            send=AsyncMock(return_value={"targetInfo": {"targetId": str(id(_page))}, "result": {"value": True}}),
+            detach=AsyncMock(),
+            on=Mock(),
+        )
 
     async def new_page(self) -> _FakePage:
         page = _FakePage()
@@ -305,6 +309,9 @@ class _FakeBrowser:
 
     def is_connected(self) -> bool:
         return self.connected
+
+    async def new_browser_cdp_session(self) -> SimpleNamespace:
+        return SimpleNamespace(send=AsyncMock(), on=Mock())
 
     async def new_context(self) -> _FakeContext:
         ctx = _FakeContext()
@@ -2906,6 +2913,7 @@ def _install_fake_extension_page_identity(
     relay.tab_for_page_identity = lambda target, _: int(target)
     relay.tab_ownership = lambda _tab: owned
     relay.tab_has_opener = lambda _tab: False
+    relay.tab_created_here = lambda _tab: True
     relay.has_announced_page = lambda _tab: False
     if not hasattr(relay, "list_tabs"):
         relay.list_tabs = AsyncMock(return_value=[])

@@ -42,7 +42,13 @@ BROWSER_WORKER_BLOCK_SCRIPT = """(() => {
     Object.defineProperty(target, name, { value, writable: false, configurable: false });
   };
   if (typeof ServiceWorkerContainer !== "undefined") {
-    const container = navigator.serviceWorker;
+    let container;
+    try {
+      container = navigator.serviceWorker;
+    } catch (error) {
+      // Chromium exposes the interface in secure sandboxed frames, but denies access to the container.
+      if (globalThis.origin !== "null" || error.name !== "SecurityError") throw error;
+    }
     for (const [name, value] of Object.entries({
       register: undefined, getRegistration: undefined, getRegistrations: undefined,
       ready: undefined, controller: null,

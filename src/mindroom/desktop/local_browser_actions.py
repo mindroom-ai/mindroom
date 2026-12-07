@@ -34,7 +34,6 @@ from mindroom.desktop.local_browser_runtime import bound_json_value, bound_list_
 if TYPE_CHECKING:
     import asyncio
     from collections.abc import Awaitable, Callable
-    from weakref import WeakSet
 
     from playwright.async_api import Page
 
@@ -67,7 +66,6 @@ class LocalBrowserActionHost(Protocol):
     output_dir: Path
     filesystem: DesktopFilesystem | None
     registry: pc.BrowserTabRegistry
-    owned_pages: WeakSet[Page]
     upload_lock: asyncio.Lock
 
     @property
@@ -91,8 +89,8 @@ class LocalBrowserActionHost(Protocol):
         """Check whether document observations may be returned for a specific Page."""
         ...
 
-    async def list_tabs(self) -> list[dict[str, Any]]:
-        """List open tabs for status/tabs responses."""
+    async def list_tabs(self) -> tuple[list[dict[str, Any]], bool]:
+        """List admitted tabs and report whether the underlying inventory is known to be empty."""
         ...
 
     async def activate_tab(self, target_id: str, page: Page) -> None:
@@ -234,7 +232,6 @@ async def _close_target(host: LocalBrowserActionHost, requested_id: str | None, 
             return closed_id
         resolved_id, tab = await host.require_bound_tab(requested_id, action=action)
         await page_snapshot.close_tab_page(tab)
-        host.owned_pages.discard(tab.page)
         host.registry.remove(resolved_id)
         return resolved_id
 
@@ -666,9 +663,10 @@ async def run_tab_state(
         }
         if include_tab_count:
             payload["tabCount"] = 0
-        return BrowserProviderResult(payload)
+        # Only profile mode owns its entire browser; disconnected Chrome may still have tabs.
+        return BrowserProviderResult(payload, authoritative_empty_tabs=payload.get("mode") == "profile")
     await host.sync_contexts()
-    tabs = await host.list_tabs()
+    tabs, empty = await host.list_tabs()
     active_id = host.registry.active_target_id
     payload = {
         **host.base_payload(action, running=True),
@@ -677,7 +675,7 @@ async def run_tab_state(
     }
     if include_tab_count:
         payload["tabCount"] = len(tabs)
-    return BrowserProviderResult(payload)
+    return BrowserProviderResult(payload, authoritative_empty_tabs=empty)
 
 
 ACTION_HANDLERS: dict[str, Callable[[LocalBrowserActionHost, dict[str, object]], Awaitable[BrowserProviderResult]]] = {

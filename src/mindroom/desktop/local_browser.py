@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import nullcontext, suppress
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 from urllib.parse import urlsplit
-from weakref import WeakKeyDictionary, WeakSet
+from weakref import WeakKeyDictionary
 
 from mindroom.browser import page_controller as pc
 from mindroom.browser import page_snapshot
@@ -41,6 +41,7 @@ from mindroom.desktop.browser_contract import (
 from mindroom.desktop.local_browser_actions import ACTION_HANDLERS, run_tab_state
 from mindroom.desktop.local_browser_extension import ExtensionBrowserController
 from mindroom.desktop.local_browser_runtime import (
+    CDPTabProvenance,
     LocalBrowserMode,
     browser_is_connected,
     install_browser_page_guards,
@@ -68,6 +69,7 @@ _async_playwright: Callable[[], Any] | None = None
 
 _PAGE_ADMISSION_TIMEOUT_SECONDS = 5.0
 _LOCAL_BROWSER_MODES = frozenset({"extension", "profile", "cdp"})
+type _Admission = Literal["user", "guarded"] | None
 logger = get_logger(__name__)
 
 
@@ -131,12 +133,10 @@ class _LocalPlaywrightDesktopBrowser:
         self._context: BrowserContext | None = None
         self._destination_proxy: BrowserDestinationProxy | None = None
         self._watched_context_ids: set[int] = set()
-        self.owned_pages: WeakSet[Page] = WeakSet()
-        self._guarded_pages: WeakSet[Page] = WeakSet()
-        self._guard_tasks: WeakKeyDictionary[Page, asyncio.Task[None]] = WeakKeyDictionary()
-        self._unavailable_pages: WeakSet[Page] = WeakSet()
+        self._admissions: WeakKeyDictionary[Page, asyncio.Task[_Admission]] = WeakKeyDictionary()
+        self._cdp_targets = CDPTabProvenance()
         self._cdp_open_lock = asyncio.Lock()
-        self._background_tasks: set[asyncio.Task[None]] = set()
+        self._background_tasks: set[asyncio.Task[Any]] = set()
         self.registry = pc.BrowserTabRegistry(
             fallback_active_on_close=False,
             fallback_to_any_tab=False,
@@ -261,14 +261,14 @@ class _LocalPlaywrightDesktopBrowser:
         if self._background_tasks:
             await asyncio.gather(*tuple(self._background_tasks), return_exceptions=True)
 
-    def _spawn_background_task(self, coro: Coroutine[Any, Any, None], *, eager: bool = False) -> asyncio.Task[None]:
+    def _spawn_background_task[T](self, coro: Coroutine[Any, Any, T], *, eager: bool = False) -> asyncio.Task[T]:
         loop = asyncio.get_running_loop()
         task = asyncio.eager_task_factory(loop, coro) if eager else loop.create_task(coro)
         self._background_tasks.add(task)
         task.add_done_callback(self._finish_background_task)
         return task
 
-    def _finish_background_task(self, task: asyncio.Task[None]) -> None:
+    def _finish_background_task(self, task: asyncio.Task[Any]) -> None:
         self._background_tasks.discard(task)
         if not task.cancelled() and (error := task.exception()) is not None:
             logger.debug("desktop_browser_background_task_failed", error=str(error))
@@ -418,6 +418,8 @@ class _LocalPlaywrightDesktopBrowser:
                 "disconnected",
                 lambda _b=None: self._on_external_disconnect(expected=browser, current=self._browser),
             )
+        if self._mode == "cdp":
+            await self._cdp_targets.watch(browser)
         self._context = (
             browser.contexts[0]
             if browser.contexts
@@ -513,12 +515,10 @@ class _LocalPlaywrightDesktopBrowser:
         )
         self._context = self._browser = self._playwright = self._destination_proxy = None
         self._watched_context_ids.clear()
-        self.owned_pages.clear()
-        self._guarded_pages.clear()
-        self._unavailable_pages.clear()
-        for task in self._guard_tasks.values():
+        self._cdp_targets.disconnect()
+        for task in self._admissions.values():
             task.cancel()
-        self._guard_tasks.clear()
+        self._admissions.clear()
         if self._extension is not None:
             for tab in self.registry.tabs.values():
                 tab.owns_tab = False  # The worker alone decides which tabs to close, including late arrivals.
@@ -567,14 +567,14 @@ class _LocalPlaywrightDesktopBrowser:
     def _live_pages(self) -> tuple[Page, ...]:
         return tuple(page for context in self._contexts() for page in context.pages)
 
-    def _admission_task(self, tab: page_snapshot.BrowserTabState) -> asyncio.Task[None]:
+    def _admission_task(self, tab: page_snapshot.BrowserTabState) -> asyncio.Task[_Admission]:
         # Retain the decision for this Page, including failures, across scans and cancelled waiters.
-        if (task := self._guard_tasks.get(tab.page)) is None:
+        if (task := self._admissions.get(tab.page)) is None:
             # Admission outlives the command that discovers the Page, not its input grant.
             token = BROWSER_INPUT_GUARD.set(None)
             try:
                 task = self._spawn_background_task(self._admit_page(tab))
-                self._guard_tasks[tab.page] = task
+                self._admissions[tab.page] = task
             finally:
                 BROWSER_INPUT_GUARD.reset(token)
         return task
@@ -582,24 +582,20 @@ class _LocalPlaywrightDesktopBrowser:
     def tab_is_admitted(self, tab: page_snapshot.BrowserTabState) -> bool:
         """Check admission for the exact Page, without waiting or observing its document."""
         page, extension = tab.page, self._extension
-        if page.is_closed() or page in self._unavailable_pages:
+        if self.registry.tabs.get(tab.target_id) is not tab or page.is_closed() or self._is_quarantined(tab):
             return False
         if self._mode == "profile":
-            return self.registry.tabs.get(tab.target_id) is tab
-        task = self._guard_tasks.get(page)
-        return (
-            task is not None
-            and task.done()
-            and not task.cancelled()
-            and (not tab.owns_tab or page in self._guarded_pages)
-            and (
-                extension is None
-                or (extension.is_bound(tab.target_id, page) and not extension.is_target_blocked(tab.target_id))
-            )
-        )
+            return True
+        task = self._admissions.get(page)
+        if task is None or not task.done() or task.cancelled():
+            return False
+        admission = task.result()
+        if extension is not None and not extension.is_bound(tab.target_id, page):
+            return False
+        return admission == "guarded" or (admission == "user" and not tab.owns_tab)
 
     async def _await_admission(self, tab: page_snapshot.BrowserTabState) -> None:
-        if self._mode != "profile" and tab.page not in self._unavailable_pages:
+        if self._mode != "profile" and not self._is_quarantined(tab):
             try:
                 await asyncio.shield(self._admission_task(tab))
             except asyncio.CancelledError:
@@ -609,54 +605,75 @@ class _LocalPlaywrightDesktopBrowser:
             msg = "Desktop browser tab is unavailable under the browser admission policy. Use open for a fresh tab."
             raise PlaywrightBrowserError(msg)
 
-    async def _admit_page(self, tab: page_snapshot.BrowserTabState) -> None:
-        page, extension = tab.page, self._extension
+    def _is_quarantined(self, tab: page_snapshot.BrowserTabState) -> bool:
+        if self._extension is not None:
+            return self._extension.is_target_blocked(tab.target_id)
+        target = self._cdp_targets.target_for(tab.page)
+        return target in self._cdp_targets.redirects or target in self._cdp_targets.popups
+
+    async def _classify_page(self, tab: page_snapshot.BrowserTabState) -> tuple[bool, bool, bool]:
+        """Return ownership, popup provenance, and whether the owned document was just created blank."""
+        page = tab.page
+        if (extension := self._extension) is not None:
+            if not await extension.resolve_ownership(tab.target_id, page):
+                msg = "Could not verify browser extension tab ownership."
+                raise RuntimeError(msg)
+            owned = extension.is_target_owned(tab.target_id)
+            popup = owned and extension.has_popup_provenance(tab.target_id)
+            fresh = owned and extension.is_fresh_open(tab.target_id)
+        else:
+            async with self._cdp_open_lock:
+                cdp = self._cdp_targets
+                target = await cdp.identify(page)
+                popup = target in cdp.popups
+                fresh = tab.owns_tab  # Open registered the exact Page before releasing the lock.
+                if fresh:
+                    cdp.owned.add(target)
+                owned = target in cdp.owned
+        if not popup and not fresh:
+            # Retain Playwright's opener as supplemental evidence when target metadata is absent.
+            opener = await page.opener()
+            popup = any(candidate.page is opener and candidate.owns_tab for candidate in self.registry.tabs.values())
+        return owned, popup, fresh and page.url == "about:blank"
+
+    async def _admit_page(self, tab: page_snapshot.BrowserTabState) -> _Admission:
+        page = tab.page
         try:
-            owned = popup = False
             async with asyncio.timeout(_PAGE_ADMISSION_TIMEOUT_SECONDS):
-                if extension is not None:
-                    if not await extension.resolve_ownership(tab.target_id, page):
-                        self._block_tab(tab)
-                        return
-                    owned = extension.is_target_owned(tab.target_id)
-                    popup = owned and extension.has_popup_provenance(tab.target_id)
-                    if not popup and extension.is_target_blocked(tab.target_id):
-                        return
-                else:
-                    # The context's page event can precede the return of the bridge's own new_page call.
-                    async with self._cdp_open_lock:
-                        owned = page in self.owned_pages
-                if not popup and (extension is not None or not owned):
-                    opener = await page.opener()
-                    popup = opener in self.owned_pages and (
-                        extension is None
-                        or any(
-                            candidate.page is opener and candidate.owns_tab for candidate in self.registry.tabs.values()
-                        )
-                    )
-                if popup or owned:
-                    self.owned_pages.add(page)
-                    tab.owns_tab = True
+                owned, popup, fresh = await self._classify_page(tab)
                 if popup:
-                    self._block_tab(tab)
+                    self._refuse_popup(tab)
                     await page.close()
-                elif owned:
+                    return None
+                if self._is_quarantined(tab):
+                    return None
+                if owned:
+                    tab.owns_tab = True
+                    recover_url = None
+                    if not fresh:
+                        url = page.url
+                        recover_url = url if url == "about:blank" else await self.validate_url(url)
                     await install_browser_page_guards(
                         page,
                         allow_private_networks=self._allow_private_networks,
                         allow_loopback=self._allow_loopback,
                         resolve_hostnames=True,
                         intercept_redirects=self._mode == "cdp",
+                        recover_url=recover_url,
                     )
-                    self._guarded_pages.add(page)
+                    if recover_url is not None:
+                        await self.reject_redirected_url(page, recover_url)
+                    return "guarded"
         except Exception as exc:
-            self._block_tab(tab)
             logger.debug("desktop_browser_admission_failed", error_type=type(exc).__name__)
+            return None
+        return "user"
 
-    def _block_tab(self, tab: page_snapshot.BrowserTabState) -> None:
-        self._unavailable_pages.add(tab.page)
+    def _refuse_popup(self, tab: page_snapshot.BrowserTabState) -> None:
         if self._extension is not None:
             self._extension.set_target_blocked(tab.target_id, tab.page, blocked=True)
+        elif (target := self._cdp_targets.target_for(tab.page)) is not None:
+            self._cdp_targets.popups.add(target)
 
     async def _attach_profile_context(self, context: BrowserContext) -> None:
         def register(page: Page) -> None:
@@ -680,7 +697,7 @@ class _LocalPlaywrightDesktopBrowser:
 
     def _handle_cdp_new_page(self, page: Page, browser: Browser | None) -> None:
         if self._browser is browser and not self.is_closing() and not page.is_closed():
-            target_id = self.registry.register(page, attach_dialog_handler=page in self.owned_pages)
+            target_id = self.registry.register(page, attach_dialog_handler=False)
             self._admission_task(self.registry.tabs[target_id])
 
     async def _handle_extension_page(self, page: Page, relay: ExtensionCDPRelay) -> None:
@@ -700,7 +717,7 @@ class _LocalPlaywrightDesktopBrowser:
                 self._handle_cdp_new_page(page, browser)
             if first:
                 await asyncio.gather(
-                    *(asyncio.shield(self._guard_tasks[page]) for page in context.pages if page in self._guard_tasks),
+                    *(asyncio.shield(self._admissions[page]) for page in context.pages if page in self._admissions),
                     return_exceptions=True,
                 )
         elif first and (relay := self._extension.relay) is not None:
@@ -722,12 +739,15 @@ class _LocalPlaywrightDesktopBrowser:
             else:
                 await self._attach_cdp_context(context)
 
-    async def list_tabs(self) -> list[dict[str, Any]]:
-        """List admitted tabs, including confirmed user tabs in the extension catalogue."""
-        return await (
-            self._extension.list_tabs()
+    async def list_tabs(self) -> tuple[list[dict[str, Any]], bool]:
+        """List admitted tabs and report whether the underlying inventory is known to be empty."""
+        tabs, empty = (
+            await self._extension.list_tabs()
             if self._extension is not None
-            else self.registry.list_tabs(include=self.tab_is_admitted)
+            else (await self.registry.list_tabs(include=self.tab_is_admitted), True)
+        )
+        return tabs, empty and self.running and not tabs and not any(
+            not page.is_closed() for page in self._live_pages()
         )
 
     async def activate_tab(self, target_id: str, page: Page) -> None:
@@ -745,7 +765,9 @@ class _LocalPlaywrightDesktopBrowser:
         resolved_id = self.registry.active_target_id if target_id is None else target_id
         if resolved_id is None:
             raise self._no_active_tab_error()
-        if not await self._extension.close_tab(resolved_id, on_page_closed=self.owned_pages.discard):
+        if resolved_id in self.registry.tabs:
+            await self._prepare_bound_tab(resolved_id, action, require_explicit=True)
+        if not await self._extension.close_tab(resolved_id):
             raise self._tab_not_found_error(resolved_id)
         return resolved_id
 
@@ -840,7 +862,6 @@ class _LocalPlaywrightDesktopBrowser:
                 )
                 check_session()
                 if extension is None:
-                    self.owned_pages.add(page)
                     target_id = self.registry.register(page)
                     if self._mode == "cdp":
                         self._admission_task(self.registry.tabs[target_id])
@@ -952,22 +973,26 @@ class _LocalPlaywrightDesktopBrowser:
         final_url = page.url
         if self._mode == "profile" or final_url == requested_url or urlsplit(final_url).scheme not in {"http", "https"}:
             return
+        cdp_target = self._cdp_targets.target_for(page)
         try:
             await self.validate_url(final_url)
         except PlaywrightBrowserError:
             tab = next((tab for tab in self.registry.tabs.values() if tab.page is page), None)
-            self._unavailable_pages.add(page)
-            if tab is not None:
-                self._block_tab(tab)  # Keep the quarantine even if Chrome detaches mid-blanking.
+            extension = self._extension
+            if cdp_target is not None:
+                self._cdp_targets.redirects.add(cdp_target)
+            if tab is not None and extension is not None:
+                extension.set_target_blocked(tab.target_id, page, blocked=True)
             with suppress(Exception):
                 async with asyncio.timeout(_PAGE_ADMISSION_TIMEOUT_SECONDS):
                     await page.goto("about:blank")
                 if page.url == "about:blank":
                     if tab is not None:
                         tab.console.clear()
-                        if self._extension is not None:
-                            self._extension.set_target_blocked(tab.target_id, page, blocked=False)
-                    self._unavailable_pages.discard(page)
+                        if extension is not None:
+                            extension.set_target_blocked(tab.target_id, page, blocked=False)
+                    if cdp_target is not None:
+                        self._cdp_targets.redirects.discard(cdp_target)
             msg = "Navigation was redirected to a destination blocked by the desktop browser policy."
             raise PlaywrightBrowserError(msg) from None
 

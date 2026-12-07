@@ -161,7 +161,10 @@ def test_inspection_closes_descriptor_when_manifest_is_a_directory(
             os.close(fd)
 
 
-@pytest.mark.parametrize("entry", ["unrelated", "file", "linked-manifest", "wrong-id", "v2", "non-object"])
+@pytest.mark.parametrize(
+    "entry",
+    ["unrelated", "file", "linked-manifest", "wrong-id", "v2", "non-object", "missing-version", "invalid-version"],
+)
 def test_install_refuses_unrelated_destinations(tmp_path: Path, entry: str) -> None:
     """Validation leaves unrelated entries and their directory identity untouched."""
     dest = tmp_path / "extension"
@@ -176,7 +179,16 @@ def test_install_refuses_unrelated_destinations(tmp_path: Path, entry: str) -> N
             manifest.write_text("[]")
         elif entry != "unrelated":
             data = json.loads((_bundled_browser_extension_dir() / "manifest.json").read_bytes())
-            data.update({"key": "YWJj"} if entry == "wrong-id" else {"manifest_version": 2})
+            if entry == "missing-version":
+                del data["version"]
+            else:
+                data.update(
+                    {
+                        "wrong-id": {"key": "YWJj"},
+                        "v2": {"manifest_version": 2},
+                        "invalid-version": {"version": "1.bad"},
+                    }[entry],
+                )
             manifest.write_text(json.dumps(data))
         (dest / "keep").write_text("keep me")
     before = {p: p.lstat().st_ino for p in tmp_path.rglob("*")}

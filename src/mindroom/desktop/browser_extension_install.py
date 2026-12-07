@@ -181,6 +181,11 @@ def _version_tuple(version: str | None) -> tuple[int, ...]:
     return parts if all(part <= 65_535 for part in parts) else ()
 
 
+def _mv3_version(manifest: dict[str, object]) -> str | None:
+    version = _manifest_version(manifest)
+    return version if manifest.get("manifest_version") == 3 and _version_tuple(version) else None
+
+
 def is_extension_version_outdated(running_version: str | None, bundled_version: str | None) -> bool:
     """Return whether the running extension is unknown or older than a known bundle."""
     bundled = _version_tuple(bundled_version)
@@ -278,7 +283,7 @@ def _validate_extension_destination(path: Path) -> None:
             manifest = _read_manifest(Path("manifest.json"), dir_fd=fd)
         finally:
             os.close(fd)
-        if manifest.get("manifest_version") == 3 and _manifest_extension_id(manifest) == MINDROOM_BROWSER_EXTENSION_ID:
+        if _mv3_version(manifest) is not None and _manifest_extension_id(manifest) == MINDROOM_BROWSER_EXTENSION_ID:
             return
     except (OSError, RecursionError, ValueError):
         pass
@@ -336,10 +341,9 @@ def _installed_browser_extension_version() -> str | None:
     """Read the version staged in the default unpacked directory, without modifying it."""
     try:
         manifest = _read_manifest(_default_user_extension_dir() / "manifest.json")
-        if manifest.get("manifest_version") != 3 or _manifest_extension_id(manifest) != MINDROOM_BROWSER_EXTENSION_ID:
+        if _manifest_extension_id(manifest) != MINDROOM_BROWSER_EXTENSION_ID:
             return None
-        version = _manifest_version(manifest)
-        return version if _version_tuple(version) else None
+        return _mv3_version(manifest)
     except (OSError, RuntimeError, ValueError):
         return None
 
@@ -498,8 +502,7 @@ def _inspect_extension_copy(extension_dir: Path, source_dir: Path | None) -> Bro
     extension_error: _InspectionError | None = None
     try:
         manifest = _read_manifest(extension_dir / "manifest.json")
-        raw_version = _manifest_version(manifest)
-        installed_version = raw_version if _version_tuple(raw_version) else None
+        installed_version = _mv3_version(manifest)
         installed_extension_id = _manifest_extension_id(manifest)
         id_matches = installed_extension_id == MINDROOM_BROWSER_EXTENSION_ID
         if not id_matches:
@@ -507,7 +510,7 @@ def _inspect_extension_copy(extension_dir: Path, source_dir: Path | None) -> Bro
                 "code": "extension_id_mismatch",
                 "message": "The unpacked extension ID does not match MindRoom's.",
             }
-        elif manifest.get("manifest_version") != 3 or installed_version is None:
+        elif installed_version is None:
             extension_error = {
                 "code": "invalid_extension_manifest",
                 "message": "Expected a versioned Manifest V3 extension.",
