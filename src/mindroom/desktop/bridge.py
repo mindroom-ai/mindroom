@@ -540,12 +540,11 @@ class DesktopBridge:
     def _controls_idle(self) -> bool:
         return not self._active_controls and not any(control for _, control in self._parked_browser_input.values())
 
-    def _clear_idle_safety_guards(self) -> bool:
-        if not self._controls_idle():
-            return False
-        self._user_interrupted_event.clear()
-        self._escape_kill_switch_armed = False
-        return True
+    def _stop_idle_escape_monitor(self) -> None:
+        # Called with the control lock: a later scope must not start before this nonjoining stop.
+        if self._controls_idle():
+            self._escape_kill_switch_armed = False
+            self._escape_monitor.stop(wait=False)
 
     @contextmanager
     def _active_control_scope(
@@ -555,26 +554,28 @@ class DesktopBridge:
     ) -> Iterator[None]:
         with self._control_lock:
             first = self._controls_idle()
-        armed = self._escape_monitor.start() if first else False
-        with self._control_lock:
             self._active_controls[operation] = controller_key
-            if first:
-                self._escape_kill_switch_armed = armed
         try:
+            if first:
+                # start() waits for the tap thread; its callback takes the control lock.
+                armed = self._escape_monitor.start()
+                with self._control_lock:
+                    self._escape_kill_switch_armed = armed
             with self.display_sleep_assertion:
                 yield
         finally:
             with self._control_lock:
                 self._active_controls.pop(operation, None)
-                idle = self._clear_idle_safety_guards()
-            if idle:
-                self._escape_monitor.stop(wait=False)
+                if not self._active_controls:
+                    self._user_interrupted_event.clear()
+                self._stop_idle_escape_monitor()
 
     def _on_physical_escape(self) -> None:
         with self._control_lock:
             if not self._escape_kill_switch_armed:
                 return
-            self._user_interrupted_event.set()
+            if self._active_controls:
+                self._user_interrupted_event.set()
             if (sleeper := self._batch_sleep_task) is not None:
                 sleeper.get_loop().call_soon_threadsafe(sleeper.cancel)
             self._escape_pending = True
@@ -585,9 +586,8 @@ class DesktopBridge:
                     operation.get_loop().call_soon_threadsafe(operation.cancel, _BROWSER_ESCAPE)
             for operation, key in self._active_controls.items():
                 self._interrupted_controllers.setdefault(key, set()).add("native" if operation is None else "browser")
-            for key, control in self._parked_browser_input.values():
-                if control:
-                    self._interrupted_controllers.setdefault(key, set()).add("browser")
+            for key in {key for key, control in self._parked_browser_input.values() if control}:
+                self._interrupted_controllers.setdefault(key, set()).add("browser")
             for (key, _), command in self._in_flight.items():
                 if (domain := _interruption_domain(command)) is not None:
                     self._interrupted_controllers.setdefault(key, set()).add(domain)
@@ -1030,22 +1030,21 @@ class DesktopBridge:
         return self.revoke_local_control(controller_key=controller_key)
 
     def update_controllers(self, controllers: tuple[DesktopControllerPolicy, ...]) -> dict[str, object]:
-        """Hot-reload controllers; revoke authority only for removed or replaced pairings."""
-        if not self._accepting:
+        """Replace live pairings, including clearing them all before unpaired shutdown."""
+        if controllers and not self._accepting:
             msg = "The desktop bridge is stopping."
             raise ValueError(msg)
-        if not controllers:
-            msg = "Desktop bridge requires at least one controller."
-            raise ValueError(msg)
-        next_policy = replace(
-            self.policy,
-            controller=controllers[0].controller,
-            allowed_requester_ids=controllers[0].allowed_requester_ids,
-            allowed_agent_names=controllers[0].allowed_agent_names,
-            controllers=controllers,
-        )
+        next_policy = self.policy
+        if controllers:
+            next_policy = replace(
+                self.policy,
+                controller=controllers[0].controller,
+                allowed_requester_ids=controllers[0].allowed_requester_ids,
+                allowed_agent_names=controllers[0].allowed_agent_names,
+                controllers=controllers,
+            )
         # Replay protection follows the pinned device; live grants follow the pairing.
-        new_map = {controller_journal_key(entry.controller): entry for entry in next_policy._effective_controllers}
+        new_map = {controller_journal_key(entry.controller): entry for entry in controllers}
         invalidated_keys = [
             key
             for key, old_entry in self._controllers.items()
@@ -1898,9 +1897,8 @@ class DesktopBridge:
     def _browser_input_finished(self, task: asyncio.Task[object]) -> None:
         with self._control_lock:
             self._parked_browser_input.pop(task, None)
-            idle = self._escape_kill_switch_armed and self._clear_idle_safety_guards()
-        if idle:
-            self._escape_monitor.stop(wait=False)
+            if self._escape_kill_switch_armed:
+                self._stop_idle_escape_monitor()
 
     def _browser_input_check(self, command: DesktopCommand, controller_key: str) -> Callable[[], None]:
         control = command.action == "browser_control"

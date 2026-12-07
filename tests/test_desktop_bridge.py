@@ -2489,7 +2489,7 @@ async def test_stop_access_fences_input_while_bounded_browser_setup_drains(  # n
         ("cdp", "escape-regrant"),
     ],
 )
-async def test_parked_browser_input_still_needs_live_authority(  # noqa: C901, PLR0915 - exercise all guard invalidations
+async def test_parked_browser_input_still_needs_live_authority(  # noqa: C901, PLR0912, PLR0915 - guard invalidation grid
     transport: AsyncMock,
     browser_bridge: partial[DesktopBridge],
     monkeypatch: pytest.MonkeyPatch,
@@ -2570,9 +2570,14 @@ async def test_parked_browser_input_still_needs_live_authority(  # noqa: C901, P
             elif fence in {"escape", "reobserve", "escape-regrant"}:
                 key = controller_journal_key(CONTROLLER)
                 # A second control scope must neither restart the tap nor disarm it on exit.
-                with bridge._active_control_scope(key):
+                with bridge._active_control_scope(key, "browser_setup"):
                     start_monitor.assert_called_once()
-                await asyncio.to_thread(bridge._on_physical_escape)
+                    if fence == "escape-regrant":
+                        await asyncio.to_thread(bridge._on_physical_escape)
+                        assert bridge._user_interrupted_event.is_set()
+                if fence != "escape-regrant":
+                    await asyncio.to_thread(bridge._on_physical_escape)
+                assert not bridge._user_interrupted_event.is_set()
                 assert bridge._is_controller_interrupted(key, "browser")
                 assert not parked.cancelling()
                 if fence == "reobserve":
@@ -2582,6 +2587,13 @@ async def test_parked_browser_input_still_needs_live_authority(  # noqa: C901, P
                 elif fence == "escape-regrant":
                     bridge.grant_local_control(60)
                     assert not bridge._is_controller_interrupted(key, "browser")
+                if fence in {"reobserve", "escape-regrant"}:
+                    await _send(bridge, "get_app_state", 3, app=APP_ID, observation="tree")
+                    state_id = _response(transport).result["state"]["state_id"]
+                    await _send(bridge, "batch", 4, app=APP_ID, state_id=state_id, steps=[{"action": "wait", "ms": 1}])
+                    assert _response(transport).ok
+                    assert _response(transport).result["completed_steps"] == 1
+                    assert not parked.done()
             page.emit("dialogclosed", dialog)
             resume.set()
             await asyncio.gather(parked, return_exceptions=True)
@@ -2596,6 +2608,52 @@ async def test_parked_browser_input_still_needs_live_authority(  # noqa: C901, P
         finish_stop.set()
         if stop is not None:
             await stop
+
+
+@pytest.mark.asyncio
+async def test_finishing_parked_input_during_control_entry_keeps_escape_armed(
+    browser_bridge: partial[DesktopBridge],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The new scope is registered before the parked task can release the tap."""
+    bridge = browser_bridge(FakeBrowserProvider())
+    stop_monitor = Mock(wraps=bridge._escape_monitor.stop)
+    monkeypatch.setattr(bridge._escape_monitor, "stop", stop_monitor)
+    key = controller_journal_key(CONTROLLER)
+    resume = asyncio.Event()
+    finished = threading.Event()
+    loop = asyncio.get_running_loop()
+    with bridge._active_control_scope(key):
+        parked = asyncio.create_task(resume.wait())
+        bridge._park_browser_input(key, True, parked)
+        parked.add_done_callback(lambda _task: finished.set())
+
+    lock = bridge._control_lock
+    handoff = True
+
+    class HandoffLock:
+        def __enter__(self) -> None:
+            lock.acquire()
+
+        def __exit__(self, *_exc: object) -> None:
+            nonlocal handoff
+            lock.release()
+            if handoff:
+                handoff = False
+                loop.call_soon_threadsafe(resume.set)
+                assert finished.wait(timeout=3)
+
+    # Pause entry exactly when it releases the lock, while the real done callback runs on the loop.
+    monkeypatch.setattr(bridge, "_control_lock", HandoffLock())
+
+    def enter_control() -> None:
+        with bridge._active_control_scope(key):
+            assert bridge._escape_kill_switch_armed
+            stop_monitor.assert_not_called()
+
+    await asyncio.to_thread(enter_control)
+    await parked
+    stop_monitor.assert_called_once_with(wait=False)
 
 
 @pytest.mark.asyncio

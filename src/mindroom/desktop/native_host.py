@@ -529,11 +529,11 @@ class _NativeDesktopHost:
             updated = current.with_removed_controller(entry.controller)
             saved = _save_slot_config(slot, updated, expected_revision)
             runtime = slot.runtime
+            if runtime is not None:
+                runtime.update_controllers(saved)
             if not saved.controllers:
                 slot.pairing_state = "unpaired"
                 await self._stop_slots([slot])
-            elif runtime is not None:
-                runtime.update_controllers(saved)
         slot.last_error = None
 
     async def _pair_account(self, slot: DesktopAccountSlot, parameters: dict[str, object]) -> dict[str, object]:
@@ -1133,6 +1133,8 @@ class _NativeBridgeRuntime:
 
     def update_controllers(self, config: NativeDesktopConfig) -> dict[str, object]:
         """Hot-reload live bridge controllers from saved config without restarting the session."""
+        if not config.controllers and self._live_session() is None:
+            return self.status()  # A faulted runtime that has drained has no surviving authority.
         session = self._required_session()
         self._config = config
         return session.update_controllers(config)

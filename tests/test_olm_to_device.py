@@ -34,6 +34,9 @@ from mindroom.matrix.olm_to_device import (
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
     from pathlib import Path
+    from uuid import UUID
+
+    from aiohttp import ClientResponse
 
 SENDER = "@cloud:example.org"
 RECIPIENT = "@desktop:example.org"
@@ -118,6 +121,7 @@ async def olm_transport(
     sender: str = SENDER,
     recipient: str = RECIPIENT,
     durable_path: Path | None = None,
+    consumer_id: UUID | None = None,
     on_request: Callable[[str], web.Response | None] | None = None,
 ) -> AsyncIterator[tuple[MindRoomAsyncClient, nio.AsyncClient, list[dict], dict]]:
     """Exercise public nio calls against actual signed keys and local HTTP."""
@@ -142,6 +146,8 @@ async def olm_transport(
         if request.path.endswith("/keys/claim"):
             key = dict([next(one_time_keys)])
             return web.json_response({"one_time_keys": {recipient: {"DESKTOP": key}}})
+        if request.path.endswith("/keys/upload"):
+            return web.json_response({"one_time_key_counts": {"signed_curve25519": len(body["one_time_keys"])}})
         assert "/sendToDevice/m.room.encrypted/" in request.path
         return web.json_response({})
 
@@ -163,7 +169,7 @@ async def olm_transport(
         client.user_id, client.access_token = sender, "test-token"
         source = open_durable_sync(
             client,
-            consumer_id=uuid4(),
+            consumer_id=consumer_id or uuid4(),
             store_path=durable_path,
             config=DurableSyncConfig(to_device_only=True),
         )
@@ -224,39 +230,108 @@ async def test_public_transport_pin_mismatch_has_application_error() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("durable", [False, True], ids=["ordinary", "durable"])
-async def test_previous_http_attempt_does_not_authorize_replay(tmp_path: Path, durable: bool) -> None:
-    """A failed handoff may have sent ciphertext once, but cannot replay it after revocation."""
+async def test_previous_http_attempt_does_not_wedge_ordinary_sends_after_revocation() -> None:
+    """Aborting a stale retained PUT lets a different controller receive its reply."""
     allowed = True
+    other_user = "@other:example.org"
+    other_keys: dict = {}
 
     def reject_first_put(path: str) -> web.Response | None:
         nonlocal allowed
         if "/sendToDevice/" in path and allowed:
             allowed = False
             return web.json_response({"errcode": "M_UNKNOWN", "error": "test refusal"}, status=400)
+        if other_keys and path.endswith("/keys/query"):
+            return web.json_response({"device_keys": {other_user: {"OTHER": other_keys["device_keys"]}}})
+        if other_keys and path.endswith("/keys/claim"):
+            return web.json_response({"one_time_keys": {other_user: {"OTHER": other_keys["one_time_keys"]}}})
         return None
 
-    async with olm_transport(durable_path=tmp_path / "crypto" if durable else None, on_request=reject_first_put) as (
-        client,
-        peer,
-        requests,
-        _,
-    ):
+    async with olm_transport(on_request=reject_first_put) as (client, peer, requests, _):
         assert peer.olm is not None
         target = PinnedMatrixDevice(RECIPIENT, "DESKTOP", peer.olm.account.identity_keys["ed25519"])
         send = partial(send_encrypted_to_device, client, target, event_type="io.mindroom.test")
         with pytest.raises(OlmToDeviceError, match="delivery failed"):
             await send(content={"first": True}, authorize=lambda: allowed)
-        retained = client._pending_encrypted_to_device
+        assert client._pending_encrypted_to_device is not None
         with pytest.raises(OlmToDeviceSendAbortedError):
             await send(content={}, authorize=lambda: True)
         assert sum("/sendToDevice/" in request["path"] for request in requests) == 1
-        if durable:
-            await send(content={}, authorize=lambda: True)
+        assert client._pending_encrypted_to_device is None
+        assert client._attempted_scoped_send is None
+
+        other = nio.AsyncClient(client.homeserver, other_user, "OTHER", config=client.config)
+        other.restore_login(other_user, "OTHER", "test-token")
+        assert other.olm is not None
+        try:
+            other_keys.update(other.olm.share_keys())
+            pin = PinnedMatrixDevice(other_user, "OTHER", other.olm.account.identity_keys["ed25519"])
+            await send_encrypted_to_device(
+                client,
+                pin,
+                event_type="io.mindroom.test",
+                content={},
+                authorize=lambda: True,
+            )
             assert sum("/sendToDevice/" in request["path"] for request in requests) == 2
-        else:
-            assert retained is not None
-            assert client._pending_encrypted_to_device is retained
+            assert set(requests[-1]["body"]["messages"][other_user]) == {"OTHER"}
+        finally:
+            other.store.database.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("drain", ["pin-verification", "maintenance", "fresh-send"])
+async def test_abandoned_scoped_put_is_retired_when_durable_client_reopens(tmp_path: Path, drain: str) -> None:
+    """Startup, live verification and maintenance can drain ciphertext without sending it."""
+    path = tmp_path / "crypto"
+    consumer_id = uuid4()
+    async with olm_transport(durable_path=path, consumer_id=consumer_id) as (client, peer, requests, _):
+        assert peer.olm is not None
+        target = PinnedMatrixDevice(RECIPIENT, "DESKTOP", peer.olm.account.identity_keys["ed25519"])
+        send = client.send
+
+        async def stop_before_put(method: str, url: str, *args: object, **kwargs: object) -> ClientResponse:
+            if method == "PUT":
+                raise asyncio.CancelledError
+            return await send(method, url, *args, **kwargs)
+
+        client.send = stop_before_put
+        with pytest.raises(asyncio.CancelledError):
+            await send_encrypted_to_device(
+                client,
+                target,
+                event_type="io.mindroom.test",
+                content={},
+                authorize=lambda: True,
+            )
+        source = client._durable_session
+        assert source is not None
+        pending = source._crypto._pending()
+        assert pending is not None
+        old_path = pending[0].path
+        await source.close()
+
+        restored = MindRoomAsyncClient(client.homeserver, SENDER, "CLOUD")
+        restored.user_id, restored.access_token = SENDER, "test-token"
+        reopened = open_durable_sync(restored, consumer_id=consumer_id, store_path=path, config=source.config)
+        try:
+            if drain == "pin-verification":
+                assert (await resolve_pinned_device(restored, target)).ed25519 == target.ed25519
+            elif drain == "maintenance":
+                await reopened._outbound.maintain()
+            await send_encrypted_to_device(
+                restored,
+                target,
+                event_type="io.mindroom.test",
+                content={},
+                authorize=lambda: True,
+            )
+            (put,) = [request for request in requests if "/sendToDevice/" in request["path"]]
+            assert put["path"] != old_path
+            assert reopened._crypto._pending() is None
+        finally:
+            await reopened.close()
+            await restored.close()
 
 
 @pytest.mark.asyncio

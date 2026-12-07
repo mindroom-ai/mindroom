@@ -3066,6 +3066,51 @@ async def test_upsert_and_remove_controller_actions(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("unpair", [True, False], ids=["last-controller-removed", "ordinary-stop"])
+async def test_native_shutdown_flushes_only_still_paired_outcomes(
+    bridge_transport: AsyncMock,
+    offline_runtime_session: _OfflineMatrix,
+    tmp_path: Path,
+    empty_selected_root: Path,
+    unpair: bool,
+) -> None:
+    """Unpair retires the outbox before shutdown, but an ordinary Stop still flushes it."""
+    config = _folder_config(empty_selected_root)
+    _seed_config(tmp_path, config.to_payload())
+    host = _offline_host(tmp_path, offline_runtime_session)
+    await host.handle(_request("start"))
+    bridge = offline_runtime_session.bridge()
+    controller = config.controller
+    key = controller_journal_key(controller)
+    path = bridge.journal_path
+    assert path is not None
+    command = DesktopCommand.from_content(
+        _status_event(controller, "@person:example.org", "assistant").source["content"],
+    )
+    response = DesktopResponse(command.request_id, command.session_id, True, {})
+    try:
+        # Seed a completed receipt without waking the background delivery worker.
+        bridge._journal.admit(command, "test-fingerprint", key)
+        bridge._journal.remember_response(command, "test-fingerprint", response, key)
+        assert bridge._journal.pending_responses_with_controller()
+        if unpair:
+            await host.handle(_request("remove_controller", expected_revision=config.revision + 1, controller_key=key))
+            bridge_transport.assert_not_awaited()
+        else:
+            await host.handle(_request("stop"))
+            bridge_transport.assert_awaited_once()
+            assert bridge_transport.await_args.args[1] == controller
+        journal = DesktopCommandJournal.load(path, controller_key=key)
+        try:
+            assert journal.pending_responses_with_controller() == []
+            assert journal.get(command.request_id, key).response == response
+        finally:
+            journal.close()
+    finally:
+        await host.shutdown()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("target_index", [0, 1], ids=["primary", "secondary"])
 async def test_live_repair_revokes_only_target_grants(
     offline_runtime_session: _OfflineMatrix,

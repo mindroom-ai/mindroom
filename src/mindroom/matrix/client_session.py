@@ -14,8 +14,9 @@ from uuid import uuid4
 import aiohttp
 import nio
 from nio.client.async_client import client_session
-from nio.client.base_client import logged_in_async
-from nio.durable.transport import ConnectionRetriesExhausted, Transport
+from nio.client.base_client import _SyncItem, logged_in_async
+from nio.durable.codec import freeze_event
+from nio.durable.transport import Transport
 from nio.store.database import DefaultStore, SqliteStore
 from yarl import URL
 
@@ -33,7 +34,7 @@ from mindroom.startup_errors import PermanentStartupError
 from mindroom.tls_trust import verifying_ssl_context
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Callable, Iterable, Iterator, Mapping
+    from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterable, Iterator, Mapping
     from pathlib import Path
 
     from nio.client.async_client import AsyncDataT
@@ -86,6 +87,22 @@ class _ScopedDurableTransport(Transport):
         if (scope := _scoped_key_preparation(self.client, method, path)) is not None:
             scope.check()
         return result
+
+
+class _RetiredScopedResponse:
+    """Local acknowledgment consumed only by nio's durable HTTP transport."""
+
+    status = 200
+
+    @property
+    def content(self) -> _RetiredScopedResponse:
+        return self
+
+    async def iter_chunked(self, _size: int) -> AsyncIterator[bytes]:
+        yield b"{}"
+
+    def release(self) -> None:
+        pass
 
 
 _SAME_ORIGIN_REDIRECT_LIMIT = 5
@@ -255,24 +272,21 @@ class MindRoomAsyncClient(nio.AsyncClient):
         # matching operation; key-preparation requests and unrelated work stay intact.
         if (session := self._durable_session) is not None:
             outbound = session._outbound
-            crypto = outbound.crypto
-            pending = crypto._pending()
+            pending = outbound.crypto._pending()
             if pending is not None and pending[0].request_id == tx_id:
-                # The application journal owns retry. Retire the ciphertext and
-                # its queued message atomically without rolling back the Olm ratchet.
+                # Consume the unsendable ciphertext just as nio would consume
+                # an acknowledged request; only the application journal retries it.
                 with outbound.transaction():
-                    message = next(message for key, message in crypto._messages if key == pending[1])
-                    crypto.olm.outgoing_to_device_messages.remove(message)
-                    outbound.store.database.execute_sql("DELETE FROM NioDurableCrypto WHERE kind='request'")
-                    crypto.capture()
-            if scope is None:
-                # Maintenance/restart has no policy callback. Retry the source,
-                # not this ciphertext; the journal will rescope its next send.
-                raise ConnectionRetriesExhausted
-        elif attempted is None or attempted.tx_id != tx_id:
+                    _, observations = outbound.crypto.apply(pending[0], {})
+                    if observations:
+                        session._publish_records(tuple(freeze_event(_SyncItem("to_device", e)) for e in observations))
+                session._changed.set()
+        else:
             pending_memory = self._pending_encrypted_to_device
             if pending_memory is not None and pending_memory[0] == tx_id:
                 self._pending_encrypted_to_device = None
+            if attempted is not None and attempted.tx_id == tx_id:
+                self._attempted_scoped_send = None
         raise MatrixToDeviceSendAbortedError
 
     async def keys_query(self, user_set: Iterable[str] | None = None) -> nio.KeysQueryResponse | nio.KeysQueryError:
@@ -301,17 +315,23 @@ class MindRoomAsyncClient(nio.AsyncClient):
         """Prepare dynamic request headers before every transport attempt and bound ``timeout=0`` requests."""
         if self._process_shutdown_transport_fenced:
             raise _MatrixTransportShutdownError
-        custom_headers = self.config.custom_headers
-        if isinstance(custom_headers, _AsyncRequestHeaders):
-            await custom_headers.prepare()
-        if self._process_shutdown_transport_fenced:
-            raise _MatrixTransportShutdownError
         endpoint, _, tx_id = path.partition("?")[0].rpartition("/")
         scoped_put = (
             method == "PUT"
             and endpoint.endswith("/sendToDevice/m.room.encrypted")
             and tx_id.startswith(_SCOPED_TO_DEVICE_PREFIX)
         )
+        if scoped_put and self._durable_session is not None:
+            scope = self._scoped_to_device()
+            if scope is None or scope.tx_id != tx_id:
+                # Let nio retire this abandoned request in its own transaction,
+                # without blocking unrelated key verification or maintenance.
+                return cast("aiohttp.ClientResponse", _RetiredScopedResponse())
+        custom_headers = self.config.custom_headers
+        if isinstance(custom_headers, _AsyncRequestHeaders):
+            await custom_headers.prepare()
+        if self._process_shutdown_transport_fenced:
+            raise _MatrixTransportShutdownError
         # aiohttp keeps custom headers (including machine credentials) on cross-origin redirects.
         allow_redirects = not custom_headers and not scoped_put
         # nio retries connection errors while logging only "Timed out", so name the real cause here.
