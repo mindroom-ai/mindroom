@@ -35,6 +35,7 @@ from mindroom.tool_system.context_scope import (
     get_detached_requester_context,
     get_tool_runtime_context,
 )
+from mindroom.tool_system.output_files import active_tool_output_file_request, current_tool_output_file_request
 from mindroom.tool_system.runtime_context import (
     DetachedToolRuntime,
     ToolRuntimeContext,
@@ -112,6 +113,7 @@ Advanced workflow reference
 - Script equivalents: send(to, text), inbox(wait_seconds=0), state.get(key, default=None), state.set(key, value). Store raw JSON (not json.dumps); last write wins, so use one writer per key. get_shared_state(key) returns {key, found, value}, or the full dict with no key. state.get returns the value directly. ask_user(question, options=None) waits in the room (buttons or free text) without blocking other lanes. Headless runs cannot request input or tool approval.
 - phase(title) labels calls (also a context manager); log(text) appends a progress line. status(text) replaces live run progress; status(None) or status("") clears it. now() and random() are remembered across resumes (UTC datetime and float in [0, 1)). tool and shell accept cached=False to repeat external checks on resume.
 - Resume reuses results until a changed call (unchanged fan-out branches are retained). Only proven-unstarted effects auto-retry; indeterminate calls may have written. Inspect workflow_read(action="node") and verify effects before authorizing rerun=["n4"]. workflow_read(action="get") shows status, usage and logs. max_cost_usd stops new calls at the limit, lets active calls finish, and interrupts the run; resume with a higher cap. Top-level room starts normally return jobs; nested/headless calls wait for the report. Room approvals pause the waiting lane.
+- Pass mindroom_output_path="..." to workflow_read(action="node") to save the full node detail as JSON.
 - Save by run_id and name (1-64 chars, [a-z0-9][a-z0-9_-]{0,63}); document with module docstring and ARGS mapping. Start a saved name, or use run(name, args=None) within a script. Use short 3-6 word titles. Model names below allow name@level where supported.
 """
 _OWN_RUN = "A call of a run cannot cancel that run or one it is inside. Return from main() or raise to end the script."
@@ -403,16 +405,31 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
         if node is None:
             msg = f"Run {run.run_id} has no call {node_id}."
             raise WorkflowRunStoreError(msg)
-        detail = _node_metadata(node) | {
-            "state": node.state.value,
-            "request": _node_preview(node.request),
-            "links": node.links,
-        }
+        output_request = current_tool_output_file_request()
+        if output_request is not None:
+            return await asyncio.to_thread(_serialize_full_node_detail, store, node, output_request.policy.max_bytes)
+
+        detail = _node_detail(node)
+        truncated_fields: list[str] = []
+        detail["request"], clipped = _node_preview(node.request)
+        if clipped:
+            truncated_fields.append("request")
         if (error := node.error) is not None:
-            detail["error"] = error | {"message": _node_preview(error["message"])} if "message" in error else error
+            if "message" in error:
+                message, clipped = _node_preview(error["message"])
+                error = error | {"message": message}
+                if clipped:
+                    truncated_fields.append("error.message")
+            detail["error"] = error
         else:
             # Use the prefix in the row rather than loading a file-backed result.
-            detail["result"] = _node_preview(node.result, truncated=node.result_file is not None)
+            detail["result"], clipped = _node_preview(node.result, truncated=node.result_file is not None)
+            if clipped:
+                truncated_fields.append("result")
+        if truncated_fields:
+            detail["truncated_fields"] = truncated_fields
+            if active_tool_output_file_request() is not None:
+                detail["hint"] = 'Pass mindroom_output_path="..." to save the full untruncated node payload as JSON.'
         return json.dumps(detail, indent=2, ensure_ascii=False)
 
     async def _cancel(self, run_id: str) -> str:
@@ -840,14 +857,36 @@ def _node_metadata(node: WorkflowNode) -> dict[str, object]:
     }
 
 
-def _node_preview(value: object, *, truncated: bool = False) -> object:
-    """Keep small values and null as JSON; return a text preview when the value is too large or incomplete."""
+def _node_detail(node: WorkflowNode) -> dict[str, object]:
+    return _node_metadata(node) | {"state": node.state.value, "request": node.request, "links": node.links}
+
+
+def _serialize_full_node_detail(store: WorkflowRunStore, node: WorkflowNode, max_bytes: int) -> str:
+    detail = _node_detail(node)
+    if node.error is not None:
+        detail["error"] = node.error
+    elif node.result_file is not None:
+        try:
+            if (store.directory / node.result_file).stat().st_size > max_bytes:
+                msg = "The workflow node result exceeds the output size limit."
+                raise WorkflowRunStoreError(msg)
+            detail["result"] = store.whole_result(node)
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+            msg = "The workflow node result could not be read."
+            raise WorkflowRunStoreError(msg) from None
+    else:
+        detail["result"] = node.result
+    return json.dumps(detail, ensure_ascii=False, separators=(",", ":"))
+
+
+def _node_preview(value: object, *, truncated: bool = False) -> tuple[object, bool]:
+    """Keep small values and null as JSON; report whether the value is too large or incomplete."""
     if value is None:
-        return None
+        return None, truncated
     text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-    if not truncated and len(text) <= _NODE_DETAIL_CHARS:
-        return value
-    return _clip(text, _NODE_DETAIL_CHARS, truncated=truncated)
+    if truncated or len(text) > _NODE_DETAIL_CHARS:
+        return _clip(text, _NODE_DETAIL_CHARS, truncated=True), True
+    return value, False
 
 
 def _clip(text: str, limit: int, *, truncated: bool = False) -> str:
