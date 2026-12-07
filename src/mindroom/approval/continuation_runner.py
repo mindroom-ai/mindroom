@@ -892,7 +892,7 @@ class ApprovalContinuationRunner:
             recorder=recorder,
         )
         # A native approval can resume minimal Bash, which can publish a CLI approval in this same reply.
-        if claimed.entity_kind != "agent":
+        if not await self._approval_execution.resumes_minimal_agent(claimed):
             return await deliver()
         progress = TurnProgress()
         async with self._cli_approval_handler_scope(
@@ -1883,11 +1883,18 @@ class ApprovalContinuationRunner:
         """End an interrupted continuation's cards and release it: its sources go back to replay unless a Stop ends the reply."""
         current = await self._prepare_failure(continuation, failure)
         if current is not None:
-            if current.claim_span_id is not None and is_goal_start_approval(current):
+            if (
+                current.failure is not None
+                and current.failure.kind is ApprovalFailureKind.SHUTDOWN
+                and current.claim_span_id is not None
+                and is_goal_start_approval(current)
+            ):
                 target = continuation_target(current)
                 request = self.approval_response_request(current, target=target)
                 if await self.locked.request_remains_authorized(request):
-                    await self._approval_execution.recover_goal_start(current)
+                    reply = await self.deps.replies.store.replies.for_event(current.response_event_id)
+                    if reply is not None and not reply.terminal and not reply.unapplied_stop:
+                        await self._approval_execution.recover_goal_start(current)
             await self.deps.replies.release_approval(current.approval_id, current.generation)
 
     async def _prepare_failure(

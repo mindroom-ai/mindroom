@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import nullcontext
+from contextlib import asynccontextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from functools import partial
@@ -16,6 +16,7 @@ from mindroom.agent_cli.events import stream_cli_events
 from mindroom.agent_cli.lifetime import cli_control_calls, response_cli_lifetime
 from mindroom.agent_cli.minimal_agent import minimal_attempt, minimal_context_documents
 from mindroom.agent_loop.build import tool_owners_by_agent
+from mindroom.agent_loop.model_loop import SendRequest
 from mindroom.agents import create_agent
 from mindroom.ai import agent_run_metadata_content, run_delegated_child_response, stream_agent_response
 from mindroom.ai_policy import entity_ai_policy_scope, with_ai_policy_scope
@@ -29,8 +30,8 @@ from mindroom.approval.tool_owners import (
     validate_approval_tool_owners,
 )
 from mindroom.background_tasks import run_blocking_until_complete
-from mindroom.cancellation import current_task_is_process_shutdown
-from mindroom.constants import CONTINUED_RUNS_METADATA_KEY
+from mindroom.cancellation import USER_STOP_CANCEL_MSG, current_task_is_process_shutdown
+from mindroom.constants import CONTINUED_RUNS_METADATA_KEY, GOAL_START_INVOCATION_METADATA_KEY, OWNER_RUN_METADATA_KEY
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.delegation.execution import (
     answered_delegation_calls,
@@ -43,7 +44,7 @@ from mindroom.error_handling import StructuredReplyError
 from mindroom.goal_mode import START_GOAL_TOOL_OFFER, is_goal_start
 from mindroom.helper_usage import helper_usage_context
 from mindroom.history.interrupted_replay import stored_turn_input
-from mindroom.history.run_checkpoint import recover_failed_run, wake_was_folded
+from mindroom.history.run_checkpoint import recover_failed_run, save_run_checkpoint, wake_was_folded
 from mindroom.history.session_context import ScopeSessionContext
 from mindroom.history.types import HistoryScope
 from mindroom.llm.events import ToolCompleted, ToolProgress, ToolStarted
@@ -52,7 +53,6 @@ from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.logging_config import get_logger
 from mindroom.owner_run_options import (
-    GOAL_START_INVOCATION_METADATA_KEY,
     OwnerRun,
     OwnerRunOption,
     can_offer_goal_start,
@@ -97,7 +97,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Sequence
 
     from mindroom.agent_loop.build import AgentBuild
-    from mindroom.agent_loop.model_loop import ContinueAfterTextHook
+    from mindroom.agent_loop.model_loop import BeforeRequestHook, ContinueAfterTextHook, LoopState
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.event_journal.approval_calls import ApprovalCall
@@ -114,6 +114,7 @@ if TYPE_CHECKING:
     from mindroom.reply_ai_run_progress import ReplyAiRunProgress
     from mindroom.run_storage import RunStorage
     from mindroom.session_storage.store import ConversationStore
+    from mindroom.session_storage.types import ConversationSession
     from mindroom.streaming import ProgressPublisher
     from mindroom.tool_system.events import ToolTraceEntry
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
@@ -208,19 +209,78 @@ def _approved_goal_start(
     return OwnerRun(OwnerRunOption.GOAL, invocation, objective=arguments["goal"].strip()), call
 
 
-def _stamp_goal_start(owner: OwnerRun, call: ApprovalCall, record: AnyRunRecord) -> None:
-    """Persist activation with the successful native receipt, before its run is handed over."""
-    if record.parent_run_id is None and any(
+def _discard_refused_goal(call: ApprovalCall, record: AnyRunRecord) -> None:
+    """Undo acceptance on a Stop or a refusal, but not on interruption before the tool could answer."""
+    # Validation and resume bind this call ID to the approved built-in and its exact arguments.
+    if not current_span_stopped() and any(
         tool.tool_call_id == call.tool_call_id
-        and tool.tool_name == call.tool_name
         and tool.human_approved
-        and tool.is_error is False
-        and tool.stop_after_call
-        and tool.approval_type == EXPLICIT_CONFIRMATION_APPROVAL_TYPE
-        and call.binds_arguments(tool.tool_args)
+        and (
+            (tool.is_error is None and record.status is RunStatus.cancelled)
+            or (tool.is_error is False and tool.stop_after_call)
+        )
         for tool in record.tools or ()
     ):
-        record.metadata = owner_run_metadata(record.metadata, owner)
+        return
+    record.metadata = owner_run_metadata(record.metadata, None)
+
+
+def _write_goal_start(store: ConversationStore, record: AnyRunRecord, owner: OwnerRun | None) -> None:
+    """Update durable consent and the in-memory record the resume will copy."""
+    metadata = owner_run_metadata(record.metadata, owner)
+    assert record.session_id is not None
+    written = store.patch_run_metadata(
+        record.session_id,
+        record.run_id,
+        {OWNER_RUN_METADATA_KEY: metadata.get(OWNER_RUN_METADATA_KEY)},
+    )
+    if not written and owner is not None:
+        msg = "The goal proposal is no longer stored."
+        raise RuntimeError(msg)
+    record.metadata = metadata
+
+
+async def _checkpoint_goal_refusal(
+    store: ConversationStore,
+    session: ConversationSession,
+    state: LoopState,
+) -> SendRequest:
+    """A successful start stops the attempt. Checkpoint a veto before asking the model to continue normally."""
+    if (state.record.metadata or {}).get(OWNER_RUN_METADATA_KEY):
+        state.record.metadata = owner_run_metadata(state.record.metadata, None)
+        # Replace the paused row as well as clearing consent, so restart cannot recover the vetoed approval.
+        await save_run_checkpoint(store, session, replace(state.record, messages=list(state.history_messages)))
+    return SendRequest()
+
+
+@asynccontextmanager
+async def _accept_goal_start(
+    proposal: tuple[OwnerRun, ApprovalCall] | None,
+    build: AgentBuild,
+    persisted: RunRecord,
+    storage_factory: Callable[[], ConversationStore],
+) -> AsyncIterator[ApprovalCall | None]:
+    if proposal is None:
+        yield None
+        return
+    owner, call = proposal
+    if not is_goal_start(build.spec.model_functions.get(call.tool_name)):
+        msg = "The native goal proposal is no longer offered."
+        raise RuntimeError(msg)
+    try:
+        if current_span_stopped():
+            raise asyncio.CancelledError(USER_STOP_CANCEL_MSG)
+        # A resume can store a CANCELLED row before dispatch, replacing the paused requirements.
+        await run_session_storage_operation(storage_factory, partial(_write_goal_start, record=persisted, owner=owner))
+        if current_span_stopped():
+            raise asyncio.CancelledError(USER_STOP_CANCEL_MSG)
+        yield call
+    finally:
+        if current_span_stopped() and restore_owner_run(persisted) is not None:
+            await run_session_storage_operation(
+                storage_factory,
+                partial(_write_goal_start, record=persisted, owner=None),
+            )
 
 
 @dataclass(frozen=True)
@@ -348,7 +408,7 @@ async def _continue_persisted_agent(  # noqa: C901, PLR0915 - settle the resumed
     subagent_cost: SubagentCost,
     continue_after_text: tuple[ContinueAfterTextHook, ...] = (),
     goal_start_invocation: str | None = None,
-    proposal: tuple[OwnerRun, ApprovalCall] | None = None,
+    goal_call: ApprovalCall | None = None,
     live_ai_run: ReplyAiRunProgress | None = None,
     turn_recorder: TurnRecorder | None = None,
 ) -> CompletedApprovalRun | PausedAttempt:
@@ -376,8 +436,12 @@ async def _continue_persisted_agent(  # noqa: C901, PLR0915 - settle the resumed
         correlation_id=tool_context.correlation_id or continuation.correlation_id or continuation.approval_id,
     )
     minimal = ctx.agent_mode == "minimal"
-    if proposal is not None:
-        storage = replace(storage, before_persist=partial(_stamp_goal_start, *proposal))
+    before_request: tuple[BeforeRequestHook, ...] = ()
+    if goal_call is not None:
+        store = storage.store
+        assert store is not None
+        before_request = (partial(_checkpoint_goal_refusal, store, storage.session),)
+        storage = replace(storage, before_persist=partial(_discard_refused_goal, goal_call))
     runner = ResumeRunner(
         build=build,
         config=config,
@@ -389,6 +453,7 @@ async def _continue_persisted_agent(  # noqa: C901, PLR0915 - settle the resumed
         replay_stored_history=not continuation.history_replay_disabled,
         continue_after_text=continue_after_text,
         checkpoints=bool(continue_after_text),
+        before_request=before_request,
         prepare_wire=partial(
             minimal_attempt,
             build,
@@ -473,7 +538,7 @@ async def _continue_persisted_agent(  # noqa: C901, PLR0915 - settle the resumed
     # The usage of the turn's attempts before the paused run, which its record carries across the pause.
     spent = prior_usage_by_run(persisted.metadata)
     owner = restore_owner_run(response)
-    goal_started = proposal is not None and owner == proposal[0]
+    goal_started = goal_call is not None and owner is not None
     attempt = CompletedAttempt(
         response_text=collected.terminal_content
         or ("" if presentation.final_text() else "Tool approval continuation completed"),
@@ -694,6 +759,36 @@ class AgentApprovalExecution:
     knowledge_access: KnowledgeAccessSupport
     refresh_scheduler: Callable[[], KnowledgeRefreshScheduler | None]
 
+    async def resumes_minimal_agent(self, continuation: ApprovalContinuation) -> bool:
+        """Check the paused run's recorded wire; the agent's current default may have changed."""
+        if continuation.entity_kind != "agent":
+            return False
+        if continuation.cli_call is not None:
+            return True
+        config = self.config()
+        if continuation.entity_name not in config.agents:
+            return False
+
+        def uses_minimal_wire(store: ConversationStore) -> bool:
+            record = store.get_run(continuation.run_id)
+            return (
+                isinstance(record, RunRecord)
+                and record.session_id == continuation.session_id
+                and record.parent_run_id is None
+                and (record.metadata or {}).get("agent_mode") == "minimal"
+            )
+
+        return await run_session_storage_operation(
+            partial(
+                create_session_storage,
+                continuation.entity_name,
+                config,
+                self.runtime_paths,
+                continuation.execution_identity,
+            ),
+            uses_minimal_wire,
+        )
+
     async def recover_goal_start(self, continuation: ApprovalContinuation) -> None:
         """Retain exact consent if a crash interrupted this side-effect-free native activation before its save."""
         config = self.config()
@@ -708,7 +803,7 @@ class AgentApprovalExecution:
             if (proposal := _approved_goal_start(continuation, record, invocation)) is not None:
                 owner, _call = proposal
                 # This tool's only effect is the owner marker. No other approved call is replayed.
-                store.patch_run_metadata(record.session_id, record.run_id, owner_run_metadata(None, owner))
+                _write_goal_start(store, record, owner)
 
         await run_session_storage_operation(
             partial(
@@ -866,9 +961,6 @@ class AgentApprovalExecution:
             storage_factory=storage_factory,
         )
         storage = scope_run_storage(scope_context, telemetry=telemetry)
-        if proposal is not None and not is_goal_start(build.spec.model_functions.get(_GOAL_START.name)):
-            msg = "The native goal proposal is no longer offered."
-            raise RuntimeError(msg)
         # The resumed turn goes on from what its subagents had cost before the pause.
         subagent_cost = SubagentCost.from_metadata(persisted.metadata)
         span_handle = current_span()
@@ -942,29 +1034,30 @@ class AgentApprovalExecution:
                     approved_calls,
                     pending_approval_requirements(persisted),
                 )
-                with tool_runtime_context(tool_context), receiving_subagent_cost(subagent_cost):
-                    return await _continue_persisted_agent(
-                        build,
-                        continuation,
-                        persisted,
-                        storage=storage,
-                        paused_answer=paused_answer,
-                        config=config,
-                        runtime_paths=self.runtime_paths,
-                        refresh_scheduler=self.refresh_scheduler(),
-                        knowledge=knowledge,
-                        tool_trace_collector=tool_trace_collector,
-                        tool_context=tool_context,
-                        progress=progress,
-                        model_name=model.model_name,
-                        system_enrichment_items=system_enrichment_items,
-                        quiet=quiet,
-                        subagent_cost=subagent_cost,
-                        live_ai_run=live_ai_run,
-                        continue_after_text=owner_effects.continue_after_text,
-                        goal_start_invocation=goal_start_invocation,
-                        proposal=proposal,
-                        turn_recorder=turn_recorder,
-                    )
+                async with _accept_goal_start(proposal, build, persisted, storage_factory) as goal_call:
+                    with tool_runtime_context(tool_context), receiving_subagent_cost(subagent_cost):
+                        return await _continue_persisted_agent(
+                            build,
+                            continuation,
+                            persisted,
+                            storage=storage,
+                            paused_answer=paused_answer,
+                            config=config,
+                            runtime_paths=self.runtime_paths,
+                            refresh_scheduler=self.refresh_scheduler(),
+                            knowledge=knowledge,
+                            tool_trace_collector=tool_trace_collector,
+                            tool_context=tool_context,
+                            progress=progress,
+                            model_name=model.model_name,
+                            system_enrichment_items=system_enrichment_items,
+                            quiet=quiet,
+                            subagent_cost=subagent_cost,
+                            live_ai_run=live_ai_run,
+                            continue_after_text=owner_effects.continue_after_text,
+                            goal_start_invocation=goal_start_invocation,
+                            goal_call=goal_call,
+                            turn_recorder=turn_recorder,
+                        )
         finally:
             await finalize_consumption()

@@ -32,7 +32,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 
     from mindroom.agent_loop.build import AgentBuild
-    from mindroom.agent_loop.model_loop import ContinueAfterTextHook, LoopHooks, LoopState
+    from mindroom.agent_loop.model_loop import BeforeRequestHook, ContinueAfterTextHook, LoopHooks, LoopState
     from mindroom.agent_loop.run import Persist
     from mindroom.agent_loop.spec import AgentSpec
     from mindroom.config.main import Config
@@ -274,6 +274,7 @@ class ResumeRunner:
     checkpoints: bool = False
     """Whether to checkpoint work before another request, including a goal's completion receipt."""
     prepare_wire: _PrepareWire | None = None
+    before_request: tuple[BeforeRequestHook, ...] = ()
     on_usage_updated: Callable[[AnyRunRecord, Sequence[Message]], None] | None = None
     """Receives the live record and messages as the resumed run's usage, model, or tool calls advance."""
     on_login_fallback: Callable[[ModelSelected], None] | None = None
@@ -303,7 +304,7 @@ class ResumeRunner:
             if on_usage is not None:
                 on_usage(state.record, state.messages)
 
-        return agent_loop_hooks(
+        hooks = agent_loop_hooks(
             self.build,
             HookTurn(
                 config=self.config,
@@ -321,6 +322,7 @@ class ResumeRunner:
             ),
             steering=self.steering,
         )
+        return replace(hooks, before_request=(*self.before_request, *hooks.before_request))
 
     def events(self, paused: RunRecord, decisions: ResumeDecisions) -> AsyncIterator[RunEvent]:
         """Resume ``paused`` with ``decisions``; the stream ends with ``RunFinished`` as ``resume_agent``'s does."""

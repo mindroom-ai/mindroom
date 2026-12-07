@@ -18,7 +18,9 @@ from mindroom.config.main import Config
 from mindroom.config.models import CompactionOverrideConfig, ModelConfig, ReasoningConfig
 from mindroom.constants import (
     AI_RUN_METADATA_KEY,
+    CONTINUED_RUNS_METADATA_KEY,
     DEFAULT_COMPACTION_TIMEOUT_SECONDS,
+    GOAL_START_INVOCATION_METADATA_KEY,
     MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY,
     OWNER_RUN_METADATA_KEY,
     PRIOR_USAGE_RUN_METADATA_KEY,
@@ -580,6 +582,8 @@ def test_build_summary_input_normal_run_omits_non_summary_metadata() -> None:
         "started_at": "2026-07-17T20:00:00Z",
         "durable_outcome": {"state": "delivered"},
         OWNER_RUN_METADATA_KEY: {"option": "goal", "invocation": "$request", "fulfilled": True},
+        GOAL_START_INVOCATION_METADATA_KEY: "$request:revision-hash",
+        CONTINUED_RUNS_METADATA_KEY: ["earlier-attempt-id"],
         "mindroom_received_delegations": ["not-for-summary"],
         "mindroom_direct_child_runs": {"child": {"execution_identity": {}, "storage_bindings": {}}},
         "model_params": {"temperature": 0.2},
@@ -604,6 +608,8 @@ def test_build_summary_input_normal_run_omits_non_summary_metadata() -> None:
     assert PRIOR_USAGE_RUN_METADATA_KEY not in summary_input
     assert AI_RUN_METADATA_KEY not in summary_input
     assert MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY not in summary_input
+    assert GOAL_START_INVOCATION_METADATA_KEY not in summary_input
+    assert CONTINUED_RUNS_METADATA_KEY not in summary_input
     assert "$request" in summary_input
     assert "2026-07-17T20:00:00Z" in summary_input
     assert "durable_outcome" in summary_input

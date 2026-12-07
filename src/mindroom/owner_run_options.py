@@ -28,7 +28,6 @@ if TYPE_CHECKING:
     from mindroom.turn_origin import TurnOrigin
 
 __all__ = [
-    "GOAL_START_INVOCATION_METADATA_KEY",
     "NO_OWNER_EFFECTS",
     "OwnerRun",
     "OwnerRunEffects",
@@ -39,8 +38,6 @@ __all__ = [
     "resolve_owner_run",
     "restore_owner_run",
 ]
-
-GOAL_START_INVOCATION_METADATA_KEY = "goal_start_invocation"
 
 
 class OwnerRunOption(StrEnum):

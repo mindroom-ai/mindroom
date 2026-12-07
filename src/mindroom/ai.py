@@ -32,7 +32,7 @@ from mindroom.ai_runtime import EMPTY_RESPONSE_NOTICE, reply_ended_for_follow_up
 from mindroom.approval.resume import resume_from_session
 from mindroom.budgets.pricing import model_prices
 from mindroom.config.resolution import memory_backend as agent_memory_backend
-from mindroom.constants import CLAUDE_CODE_PARKED_TTL_SECONDS
+from mindroom.constants import CLAUDE_CODE_PARKED_TTL_SECONDS, GOAL_START_INVOCATION_METADATA_KEY
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.delegation.execution import delegation_call_job, drive_delegation_stream
 from mindroom.delegation.lifecycle import (
@@ -82,7 +82,6 @@ from mindroom.memory.functions import MemoryPromptParts, build_memory_prompt_par
 from mindroom.memory.prompting import strip_user_turn_time_prefix
 from mindroom.metadata_merge import deep_merge_metadata
 from mindroom.owner_run_options import (
-    GOAL_START_INVOCATION_METADATA_KEY,
     NO_OWNER_EFFECTS,
     resolve_owner_run,
     restore_owner_run,

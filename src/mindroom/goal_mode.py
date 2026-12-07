@@ -48,7 +48,10 @@ GOAL_TOOL_OFFER = OwnerToolOffer(
 
 
 def _start_goal(goal: str) -> ToolOutcome:
-    """Propose goal mode, where you keep working until you call complete_goal. Requires user approval on a card."""
+    """Propose goal mode for multi-step tasks that benefit from autonomous work until you call complete_goal.
+
+    Do not use for simple questions or quick replies. Call start_goal alone, not in a batch. The user must approve it.
+    """
     normalized = goal.strip() if isinstance(goal, str) else ""
     if not normalized:
         return ToolOutcome(content="Provide a non-blank goal.", is_error=True, stop_after_call=False)
