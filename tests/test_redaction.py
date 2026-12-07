@@ -23,10 +23,10 @@ from mindroom.redaction import (
     REDACTED,
     REDACTION_FAILED,
     redact_config_text,
+    redact_document_text,
     redact_log_event,
     redact_sensitive_data,
     redact_sensitive_text,
-    redact_sensitive_text_chunks,
     redact_url_credentials,
     truncate_review_text,
 )
@@ -385,7 +385,7 @@ def test_redact_sensitive_data_tolerates_malformed_ipv6_url() -> None:
     assert "http://[" in message
 
 
-def test_redact_sensitive_text_fails_closed_when_internal_redaction_raises(
+def test_text_redaction_fails_closed_when_internal_redaction_raises(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A redaction bug must suppress output instead of escaping into application code."""
@@ -396,6 +396,7 @@ def test_redact_sensitive_text_fails_closed_when_internal_redaction_raises(
     monkeypatch.setattr(redaction, "_redact_secret_assignments", raise_redaction_error)
 
     assert redact_sensitive_text("password=hunter2") == REDACTION_FAILED
+    assert redact_document_text("password=hunter2") == (REDACTION_FAILED, True)
 
 
 def test_redact_log_event_fails_closed_when_structured_redaction_raises(
@@ -723,123 +724,86 @@ def test_redact_sensitive_text_fails_closed_on_oversized_unbounded_input() -> No
     assert redact_sensitive_text(value) == REDACTION_FAILED
 
 
-def test_chunked_redaction_preserves_bounded_documents_without_changing_the_single_call_limit() -> None:
-    """Only bounded documents opt into chunking, and ordinary masking is not truncation."""
-    value = "A plain line.\n\n" * 7_000 + "Last rule."
-    assert redact_sensitive_text_chunks(value) == (value, False)
-    assert redact_sensitive_text_chunks(value, max_input_chars=len(value) - 1) == (REDACTION_FAILED, True)
+def test_document_redaction_has_a_separate_input_limit() -> None:
+    """Only bounded document callers can scan text beyond the ordinary redaction limit."""
+    value = "A plain line.\n".ljust(REDACTION_MAX_TEXT_INPUT_CHARS + 1, "x")
+    at_text_limit = value[:-1]
+    assert redact_sensitive_text(at_text_limit) == redact_config_text(at_text_limit) == at_text_limit
     assert redact_sensitive_text(value) == redact_config_text(value) == REDACTION_FAILED
-    assert redact_sensitive_text_chunks("password=hunter2, use a placeholder") == (
-        f"password={REDACTED}, use a placeholder",
-        False,
-    )
+    assert redact_document_text(value) == (value, False)
+    assert redact_document_text(value, max_input_chars=len(value)) == (value, False)
+    assert redact_document_text(value, max_input_chars=len(value) - 1) == (REDACTION_FAILED, True)
+    assert redact_document_text("", max_input_chars=-1) == (REDACTION_FAILED, True)
+
+
+def test_document_redaction_does_not_confuse_literal_failure_marker_with_an_error() -> None:
+    """The failure flag describes the operation, not the output text."""
+    assert redact_document_text(REDACTION_FAILED) == (REDACTION_FAILED, False)
 
 
 @pytest.mark.parametrize(
-    ("trigger", "value", "after"),
+    ("before_boundary", "after_boundary", "expected"),
     [
-        ("-----BEGIN PRIVATE KEY-----\n", "synthetic-secret\n-----END PRIVATE KEY-----\n", True),
-        ("-----BEGIN PRIVATE KEY-----\n", "synthetic-secret\n", False),
-        ("curl -u \\\n", " admin:synthetic-secret https://example.test\n", True),
-        ("curl -u \\\r\n", " admin:synthetic-secret https://example.test\r\n", True),
-        ('echo "password:" \\\r\n', " synthetic-secret > config\r\n", True),
-        ('mysql -p"first\\\n', 'synthetic-secret" app\n', True),
-        ('mysql -p"first\n', 'synthetic-secret" app\n', False),
-        ("curl -u admin:first\\\n", "synthetic-secret\n", False),
-        ("password= \\\n", "synthetic-secret\n", False),
-        ("password=first\\\n", "synthetic-secret\n", False),
-        ('password="first\\\n', 'synthetic-secret"\n', True),
-        ('password="first\n', 'synthetic-secret"\n', False),
-        ("password:\n", "\n  synthetic-secret\n", False),
-        ("Authorization: Bearer\n", "\nsynthetic-secret\n", True),
-        ("invalid API key provided:\n", "synthetic-secret\n", True),
-        ("https://admin:", "synthetic-secret" + "x" * 1_000 + "@example.test\n", True),
+        pytest.param(
+            "-----BEGIN PRIVATE KEY-----\n",
+            "synthetic-secret\n-----END PRIVATE KEY-----\nLast rule.\n",
+            f"{REDACTED}\nLast rule.\n",
+            id="closed-pem",
+        ),
+        pytest.param("-----BEGIN PRIVATE KEY-----\n", "synthetic-secret\nLast rule.\n", REDACTED, id="unclosed-pem"),
+        pytest.param(
+            "curl -u \\\n",
+            " admin:synthetic-secret https://example.test\nLast rule.\n",
+            f"curl -u \\\n admin:{REDACTED} https://example.test\nLast rule.\n",
+            id="continued-curl",
+        ),
+        pytest.param(
+            'echo "password:" \\\r\n',
+            " synthetic-secret > config\nLast rule.\n",
+            f'echo "password:" \\\r\n {REDACTED} > config\nLast rule.\n',
+            id="continued-echo",
+        ),
+        pytest.param(
+            'password="first\\\n',
+            'synthetic-secret"\nLast rule.\n',
+            f'password="{REDACTED}"\nLast rule.\n',
+            id="continued-assignment",
+        ),
+        pytest.param("password:\n", "\nsynthetic-secret\nLast rule.\n", f"password:\n\n{REDACTED}", id="blank-line"),
+        pytest.param(
+            "Authorization\n\n",
+            "Bearer synthetic-secret\nLast rule.\n",
+            f"Authorization\n\nBearer {REDACTED}\nLast rule.\n",
+            id="labeled-bearer",
+        ),
+        pytest.param(
+            "invalid API key provided:\n",
+            "synthetic-secret\nLast rule.\n",
+            f"invalid API key provided:\n{REDACTED}\nLast rule.\n",
+            id="labeled-api-key",
+        ),
+        pytest.param(
+            "https://admin:",
+            "x" * REDACTION_MAX_TEXT_INPUT_CHARS + "@example.test\nLast rule.\n",
+            "https://***@example.test\nLast rule.\n",
+            id="long-url",
+        ),
+        pytest.param(
+            'ssh testbox "export PASSWORD=',
+            'example"\nLast rule.\n',
+            f'ssh testbox "export PASSWORD={REDACTED}"\nLast rule.\n',
+            id="ssh-command",
+        ),
     ],
 )
-def test_chunked_redaction_keeps_boundary_secrets_out_of_evidence(trigger: str, value: str, after: bool) -> None:
-    """A potential credential cannot be separated from the context that identifies it."""
-    # Put the value immediately beyond the first window, or put a candidate newline just after the header.
-    prefix = "Safe.\n".ljust(REDACTION_MAX_TEXT_INPUT_CHARS - len(trigger) - 1, " ") + "\n"
-    redacted, incomplete = redact_sensitive_text_chunks(prefix + trigger + value + "Last rule.\n")
-    assert redacted.startswith("Safe.\n")
-    assert "synthetic-secret" not in redacted
-    assert ("Last rule." in redacted) is after
-    if after:
-        assert not incomplete
-    if trigger.startswith(("mysql", "password=")) and not after:
-        assert incomplete
-
-
-@pytest.mark.parametrize(
-    ("label", "phrase"),
-    [
-        ("Authorization", "Bearer "),
-        ("Authorization header", "Bearer token "),
-        ("Authorization\nheader:", "Bearer "),
-        ("invalid", "API key "),
-        ("incorrect", "API key "),
-    ],
-)
-def test_chunked_redaction_keeps_qualifiers_with_credential_phrases(label: str, phrase: str) -> None:
-    """A blank line must not turn a labeled credential into a bare phrase that looks like prose."""
-    tail = f"{label}\n\n{phrase}synthetic-secret\nLast rule.\n"
-    prefix = "Safe.\n".ljust(REDACTION_MAX_TEXT_INPUT_CHARS - len(label) - 3) + "\n"
-    expected = tail.replace("synthetic-secret", REDACTED)
-    assert redact_sensitive_text(tail) == expected
-    assert redact_sensitive_text_chunks(prefix + tail) == (prefix + expected, False)
-
-
-@pytest.mark.parametrize(
-    "line",
-    [
-        "Don't use curl -u with local accounts.",
-        "Don't paste password=example, use a placeholder.",
-        "Use password=example, and don't paste it.",
-        "Use password=example and don't paste it.",
-        "mysql -p'example\\' app # don't use in production",
-        '{"password":"example","mode":"local"}',
-        'export "PASSWORD=example" # use a placeholder',
-    ],
-)
-def test_chunked_redaction_keeps_quotes_outside_credential_values(line: str) -> None:
-    """Prose apostrophes and separate quoted fields don't belong to the credential's shell word."""
-    prefix = f"Safe.\n\n{line}\n\n"
-    tail = "Keep this local rule.\n" * 4_000
-    assert redact_sensitive_text_chunks(prefix + tail) == (redact_sensitive_text(prefix) + tail, False)
-
-
-@pytest.mark.parametrize(
-    "assignment",
-    [
-        "PASSWORD=$'first\nsynthetic-secret'",
-        'PASSWORD=prefix"first\nsynthetic-secret"',
-        "PASSWORD=\"prefix\"'first\nsynthetic-secret'",
-        'PASSWORD="prefix"middle"first\nsynthetic-secret"',
-        'PASSWORD=prefix"synthetic-secret"',
-        'PASSWORD=,"synthetic-secret"',
-        "\"PASSWORD=prefix\"'first\nsynthetic-secret'",
-    ],
-)
-def test_chunked_redaction_withholds_unmasked_quoted_assignment_segments(assignment: str) -> None:
-    """The single-chunk assignment rule need not consume the entire assigned shell word."""
-    prefix = "Keep this local rule.\n\n"
-    tail = "Keep the later rule.\n" * 4_000
-    assert redact_sensitive_text_chunks(f"{prefix}export {assignment}\n{tail}") == (prefix, True)
-
-
-def test_chunked_redaction_does_not_resume_after_a_mask_to_chunk_end() -> None:
-    """Mask-to-EOF in one chunk means later chunks cannot be trusted either."""
-    value = "Safe prefix.\npassword:\nfirst value line\n" + "more secret lines\n" * 5_000
-    redacted, incomplete = redact_sensitive_text_chunks(value)
-    assert incomplete
-    assert redacted == f"Safe prefix.\npassword:\n{REDACTED}"
-
-
-def test_chunked_redaction_never_emits_an_unsplittable_line_or_a_suffix_after_it() -> None:
-    """Never split a token, even if a redacted prefix would appear harmless."""
-    tail = "https://admin:" + "x" * REDACTION_MAX_TEXT_INPUT_CHARS + "@example.test\nLast rule.\n"
-    assert redact_sensitive_text_chunks(tail) == (REDACTION_FAILED, True)
-    assert redact_sensitive_text_chunks("Safe prefix.\n" + tail) == ("Safe prefix.\n", True)
+def test_document_redaction_keeps_credential_context_across_the_text_limit(
+    before_boundary: str,
+    after_boundary: str,
+    expected: str,
+) -> None:
+    """Scan the whole document without treating 64 KiB as an end-of-input boundary."""
+    prefix = "Earlier rule.\n".ljust(REDACTION_MAX_TEXT_INPUT_CHARS - len(before_boundary) - 1) + "\n"
+    assert redact_document_text(prefix + before_boundary + after_boundary) == (prefix + expected, False)
 
 
 @pytest.mark.parametrize(

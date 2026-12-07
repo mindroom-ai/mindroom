@@ -24,6 +24,7 @@ from mindroom.config.models import ModelConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.providers import registry
 from mindroom.providers.openai.schema import strict_response_schema
+from mindroom.redaction import REDACTED
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession
@@ -204,7 +205,9 @@ async def test_large_context_reads_long_skill_and_support_files(
 ) -> None:
     """A 116 KB SKILL.md and up to ~545 KB of evidence fit in one model call."""
     library.config.models["default"].context_window = window
-    markdown = _markdown(body="Legacy instructions.\n" * 5_500 + "Last markdown rule.")
+    markdown = _markdown(
+        body="Legacy instructions.\n" * 5_500 + 'ssh testbox "export PASSWORD=example"\nLast markdown rule.',
+    )
     skill = _skill(library.root, markdown=markdown)
     support = [
         "Supporting evidence.\n" * 5_100 + f"Last rule in support file {index}.\n" for index in range(support_count)
@@ -220,7 +223,8 @@ async def test_large_context_reads_long_skill_and_support_files(
     assert not result.truncated
     [request] = model.requests
     prompt = request.messages[-1].get_content_string()
-    assert markdown in prompt
+    assert markdown.replace("PASSWORD=example", f"PASSWORD={REDACTED}") in prompt
+    assert "PASSWORD=example" not in prompt
     assert all(text in prompt for text in support)
     assert (skill / "SKILL.md").read_text() == replacement.skill_md
 
@@ -992,8 +996,7 @@ async def test_auto_skips_incomplete_or_impossible_evidence(
     _skill(root, directory="long", markdown=_markdown("long", "Detailed evidence.\n" * 1000))
     opaque = _skill(root, directory="opaque", markdown=_markdown("opaque"))
     (opaque / "asset.bin").write_bytes(b"\0" * (MAX_LEARNED_SKILL_TOTAL_BYTES + 1))
-    _skill(root, directory="unresolved", markdown=_markdown("unresolved", "x" * 70_000))
-    _use(root, long=2, opaque=1, unresolved=0)
+    _use(root, long=2, opaque=1)
     model = _install(monkeypatch, _plan(_markdown("long")))
     used_library.config.models["default"].context_window = 4_000
     assert (await _auto(used_library)).status == "none"
@@ -1003,30 +1006,6 @@ async def test_auto_skips_incomplete_or_impossible_evidence(
     retried = await _auto(used_library)
     assert retried.status == "applied"
     assert retried.directory == "long"
-    assert len(model.requests) == 1
-
-
-@pytest.mark.asyncio
-async def test_compaction_withholds_unmasked_multiline_assignment_value(
-    used_library: _Library,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Neither preview nor automatic compaction sends the unmasked tail of a shell assignment."""
-    used_library.config.models["default"].context_window = 128_000
-    body = "Keep the local rule.\n\nexport PASSWORD=$'first\nsynthetic-secret'\n" + "Later evidence.\n" * 5_000
-    _skill(used_library.root, markdown=_markdown(body=body))
-    _use(used_library.root, **{"deploy-checks": 0})
-    model = _install(monkeypatch)
-
-    [preview] = await compact_skills(used_library.config, used_library.paths, "helper")
-
-    assert preview.status == "dry_run"
-    [request] = model.requests
-    prompt = request.messages[-1].get_content_string()
-    assert "Keep the local rule." in prompt
-    assert "synthetic-secret" not in prompt
-    assert preview.truncated
-    assert (await _auto(used_library)).status == "none"
     assert len(model.requests) == 1
 
 

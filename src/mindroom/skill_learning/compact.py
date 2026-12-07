@@ -22,7 +22,7 @@ from mindroom.constants import DEFAULT_COMPACTION_TIMEOUT_SECONDS, REDACTION_LOO
 from mindroom.llm.errors import ProviderError
 from mindroom.path_confinement import open_directory_within_root, read_regular_file_within_root
 from mindroom.providers import registry
-from mindroom.redaction import redact_sensitive_text, redact_sensitive_text_chunks
+from mindroom.redaction import redact_document_text, redact_sensitive_text
 from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.skill_learning.library import (
     MAX_LEARNED_SKILL_MD_CHARS,
@@ -199,8 +199,8 @@ def _file_excerpt(skill_fd: int, path: str, limit: int) -> tuple[str, bool]:
         # A partial final token (such as a URL cut before its @) is unsafe to send.
         boundary = next((i + 1 for i in range(min(len(text), cap) - 1, -1, -1) if text[i].isspace()), 0)
         text = text[:boundary]
-    body, incomplete = redact_sensitive_text_chunks(text)
-    return body[:limit], cut or incomplete or len(body) > limit
+    body, failed = redact_document_text(text)
+    return body[:limit], cut or failed or len(body) > limit
 
 
 def _normalized_support_path(path: str) -> str:
@@ -550,7 +550,7 @@ def _safe_draft(plan: CompactedSkill) -> str | None:
             validate_skill_file_content("Draft", text)
         except SkillEditError:
             return None
-        if redact_sensitive_text_chunks(text) != (text, False):
+        if redact_document_text(text) != (text, False):
             return None
     return draft
 

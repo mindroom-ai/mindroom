@@ -33,12 +33,12 @@ __all__ = [
     "URL_PATTERN",
     "nests_beyond_redaction_depth",
     "redact_config_text",
+    "redact_document_text",
     "redact_issued_tokens",
     "redact_log_event",
     "redact_private_keys",
     "redact_sensitive_data",
     "redact_sensitive_text",
-    "redact_sensitive_text_chunks",
     "redact_url_credentials",
     "truncate_review_text",
 ]
@@ -57,23 +57,19 @@ URL_PATTERN = re.compile(
     r"(?<![A-Za-z0-9+.-])(?P<prefix>[0-9+.-]*+)"
     r"(?P<url>[A-Za-z][A-Za-z0-9+.-]*+://[^\s'\"<>]+)",
 )
-_AUTHORIZATION_LABEL = r"authorization(?:\s+header)?(?:\s*:)?"
-_BEARER_LABEL = r"bearer(?:\s+token)?"
-_API_KEY_QUALIFIER = r"(?:incorrect|invalid)"
-_API_KEY_LABEL = r"api\s+key(?:\s+provided)?"
 _BEARER_TOKEN_PATTERN = re.compile(
-    rf"(?P<prefix>(?:{_AUTHORIZATION_LABEL}\s+)?{_BEARER_LABEL}\s+)"
+    r"(?P<prefix>(?:authorization(?:\s+header)?(?:\s*:)?\s+)?bearer(?:\s+token)?\s+)"
     r"(?P<token>[A-Za-z0-9._~+/=-]+)",
     re.IGNORECASE,
 )
 _API_KEY_MESSAGE_PATTERN = re.compile(
-    rf"(?P<prefix>(?:{_API_KEY_QUALIFIER}\s+)?{_API_KEY_LABEL}(?::\s*|\s+))"
-    r"(?P<token>[A-Za-z0-9._~+/=-]+)",
+    r"(?P<prefix>(?:(?:incorrect|invalid)\s+api\s+key(?:\s+provided)?|api\s+key(?:\s+provided)?)"
+    r"(?::\s*|\s+))(?P<token>[A-Za-z0-9._~+/=-]+)",
     re.IGNORECASE,
 )
 _ASSIGNMENT_PREFIX_PATTERN = re.compile(
     r"(?<![A-Za-z0-9_.-])"
-    r"(?P<open>[\"']?)(?P<key>[A-Za-z0-9_.-]++)(?P<close>[\"']?)[^\S\r\n]*+(?P<separator>:|=(?!=))[^\S\r\n]*+",
+    r"(?P<open>[\"']?)(?P<key>[A-Za-z0-9_.-]++)(?P<close>[\"']?)[^\S\r\n]*+(?::|=(?!=))[^\S\r\n]*+",
     re.IGNORECASE,
 )
 _NEXT_ASSIGNMENT_PATTERN = re.compile(
@@ -273,14 +269,6 @@ _CONTEXT_SECRET_VALUE_KEYS: frozenset[str] = frozenset(
 )
 _WHITESPACE_PATTERN = re.compile(r"\s")
 _LAST_WORD_PATTERN = re.compile(r"(?<!\S)\S*+\Z")
-_CHUNK_NEWLINE_PATTERN = re.compile(r"\r?\n|\Z")
-_CHUNK_QUOTE_PATTERN = re.compile(r"\\(?:\r\n|[\s\S])|(?P<quote>['\"])")
-_CHUNK_CONTINUATION = ("\\\n", "\\\r\n")
-# A phrase may be preceded by a separate label that disables the prose exception.
-_CHUNK_TRAILING_PHRASE = re.compile(
-    rf"(?:{_AUTHORIZATION_LABEL}|{_BEARER_LABEL}:?|{_API_KEY_QUALIFIER}|{_API_KEY_LABEL}:?|\bapi:?)\Z",
-    re.IGNORECASE,
-)
 
 type _RedactedValue = None | bool | int | float | str | list["_RedactedValue"] | dict[str, "_RedactedValue"]
 
@@ -509,20 +497,15 @@ def _replace_spans_with_redaction(value: str, spans: list[tuple[int, int]]) -> s
     return "".join(parts)
 
 
-def _unquoted_assignment_end(value: str) -> Callable[[int], int]:
+def _redact_secret_assignments(value: str) -> str:
+    """Redact shallow key assignments with one forward-only scan."""
+    spans: list[tuple[int, int]] = []
     literal_terminator = _forward_match_start(_ASSIGNMENT_VALUE_TERMINATOR_PATTERN, value)
     next_assignment = _forward_match_start(_NEXT_ASSIGNMENT_PATTERN, value)
 
     def unquoted_value_end(value_start: int) -> int:
         return min(literal_terminator(value_start), next_assignment(value_start))
 
-    return unquoted_value_end
-
-
-def _redact_secret_assignments(value: str) -> str:
-    """Redact shallow key assignments with one forward-only scan."""
-    spans: list[tuple[int, int]] = []
-    unquoted_value_end = _unquoted_assignment_end(value)
     search_start = 0
     while prefix_match := _ASSIGNMENT_PREFIX_PATTERN.search(value, search_start):
         search_start = prefix_match.end()
@@ -732,20 +715,14 @@ def redact_private_keys(value: str) -> str:
     return _PRIVATE_KEY_PATTERN.sub(REDACTED, value)
 
 
-def _password_program(command: str) -> re.Match[str] | None:
-    program = _PASSWORD_PROGRAM_PATTERN.search(command)
-    if program is None:
-        return None
-    words_before = [word for word in command[: program.start()].split() if word != "\\"]
-    if words_before and words_before[-1] not in _COMMAND_PREFIX_WORDS:
-        return None
-    return program
-
-
 def _redact_password_options(command_match: re.Match[str]) -> str:
     """Redact the password options of one command that runs curl or mysql, first or right after a word such as ``sudo``."""
     command = command_match.group(0)
-    if (program := _password_program(command)) is None:
+    program = _PASSWORD_PROGRAM_PATTERN.search(command)
+    if program is None:
+        return command
+    words_before = [word for word in command[: program.start()].split() if word != "\\"]
+    if words_before and words_before[-1] not in _COMMAND_PREFIX_WORDS:
         return command
     arguments = command[program.end() :]
     if program.group("curl"):
@@ -855,145 +832,14 @@ def redact_sensitive_text(value: str, *, max_length: int | None = None) -> str:
     return _redact_sensitive_text_fail_closed(value, max_length=max_length)
 
 
-def _has_unclosed_shell_quote(word: str) -> bool:
-    start = 0
-    while match := _CHUNK_QUOTE_PATTERN.search(word, start):
-        start = match.end()
-        if match["quote"] == "'":
-            # Backslashes are literal in shell single quotes, and the command matcher stops at raw newlines.
-            close = word.find("'", start)
-            if close < 0 or "\n" in word[start:close]:
-                return True
-            start = close + 1
-        elif match["quote"] == '"':
-            quoted = cast("re.Match[str]", _QUOTED_VALUE_PATTERNS['"'].match(word, match.start()))
-            if not quoted["close"]:
-                return True
-            start = quoted.end()
-    return False
-
-
-def _has_unclosed_assignment_quote(line: str, start: int) -> bool:
-    pattern = _QUOTED_VALUE_PATTERNS.get(line[start : start + 1])
-    return pattern is not None and not cast("re.Match[str]", pattern.match(line, start))["close"]
-
-
-def _has_unsafe_assignment_value(line: str, assignments: list[re.Match[str]]) -> bool:
-    unquoted_end = _unquoted_assignment_end(line)
-    resume_at = 0
-    checked_word_end = 0
-    for assignment in assignments:
-        if assignment.start() < resume_at:
-            continue
-        start = assignment.end()
-        key_quote = "" if assignment["close"] else assignment["open"]
-        after_quoted_key = bool(key_quote and line.startswith(key_quote, start))
-        if not after_quoted_key and (
-            _has_unclosed_assignment_quote(line, start) or _has_unclosed_assignment_quote(line, assignment.start())
-        ):
-            return True
-        value_start, value_end, resume_at = _assignment_value_span(
-            line,
-            start,
-            key_quote=key_quote,
-            unquoted_value_end=unquoted_end,
-        ) or (start, start, start)
-        if line.startswith(_CHUNK_CONTINUATION, value_end - 1) or line.startswith(_CHUNK_CONTINUATION, resume_at):
-            return True
-        if after_quoted_key and _has_unclosed_shell_quote(line[value_start:value_end]):
-            return True
-        if assignment["separator"] == "=" and start >= checked_word_end:
-            # Shell segments can be joined without whitespace. Check once per word whether
-            # the single-chunk rule leaves a quote beyond the part it consumes.
-            word_start = assignment.start() if key_quote else start
-            word = _SHELL_WORD_PATTERN.match(line, word_start)
-            checked_word_end = word.end() if word else start
-            suffix = line[resume_at:checked_word_end].removeprefix(key_quote)
-            if '"' in suffix or "'" in suffix:
-                return True
-    return False
-
-
-def _has_unsafe_password_option(line: str) -> bool:
-    for match in _COMMAND_PATTERN.finditer(line):
-        command = match[0]
-        if (program := _password_program(command)) is None:
-            continue
-        pattern, group = (
-            (_CURL_USER_OPTION_PATTERN, "word") if program["curl"] else (_MYSQL_PASSWORD_OPTION_PATTERN, "token")
-        )
-        for option in pattern.finditer(command, program.end()):
-            # An unquoted continuation within the argument can look like an argument gap to the redactor.
-            argument_end = match.start() + option.end()
-            if _has_unclosed_shell_quote(option[group]) or line.startswith(_CHUNK_CONTINUATION, argument_end):
-                return True
-    return False
-
-
-def _neutral_chunk_end(value: str, start: int, end: int) -> int:
-    safe = line_start = start
-    blank = 0
-    assignment_header = False
-    phrase = ""
-    for newline in _CHUNK_NEWLINE_PATTERN.finditer(value, start, end):
-        if newline.start() == end < len(value):
-            break  # A window edge is not a newline.
-        if newline[0] and value.endswith("\\", line_start, newline.start()):
-            continue  # Scan the whole continued command/assignment together.
-        line = value[line_start : newline.start()].rstrip()
-        line_start = newline.end()
-        if not line:
-            if not (assignment_header or phrase):
-                blank = safe = line_start
-            continue
-        assignments = [
-            match for match in _ASSIGNMENT_PREFIX_PATTERN.finditer(line) if _classify_key_text(match["key"]).is_secret
-        ]
-        shell_option = ("-u" in line or "-p" in line) and any(p in line for p in ("curl", "mysql", "mariadb"))
-        if (assignments and _has_unsafe_assignment_value(line, assignments)) or (
-            shell_option and _has_unsafe_password_option(line)
-        ):
-            # The single-chunk command matcher need not consume a raw newline inside a quote.
-            # Without a proven end to the value, keep the entire unresolved tail out of the output.
-            return blank or safe
-        assignment_header = any(
-            match.end() == len(line)
-            or (match.end() == len(line) - 1 and not match["close"] and line[-1] == match["open"])
-            for match in assignments
-        )
-        trailing_phrase = _CHUNK_TRAILING_PHRASE.search(f"{phrase} {line}")
-        phrase = " ".join(trailing_phrase[0].split()) if trailing_phrase else ""
-        if not (assignment_header or phrase):
-            safe = line_start
-    if end == len(value):
-        return end
-    return blank or safe
-
-
-def redact_sensitive_text_chunks(value: str, *, max_input_chars: int = 1_000_000) -> tuple[str, bool]:
-    """Redact bounded document text, reporting when a suffix could not be processed safely."""
-    if len(value) > max_input_chars:
+def redact_document_text(value: str, *, max_input_chars: int = 1_000_000) -> tuple[str, bool]:
+    """Redact bounded document text in a single pass, reporting fail-closed refusal or error."""
+    if max_input_chars < 0 or len(value) > max_input_chars:
         return REDACTION_FAILED, True
-    if len(value) <= REDACTION_MAX_TEXT_INPUT_CHARS:
-        redacted = redact_sensitive_text(value)
-        return redacted, redacted == REDACTION_FAILED
-
-    value = redact_private_keys(value)
-    chunks: list[str] = []
-    start = 0
-    while start < len(value):
-        end = _neutral_chunk_end(value, start, min(len(value), start + REDACTION_MAX_TEXT_INPUT_CHARS))
-        if end == start:
-            return "".join(chunks) or REDACTION_FAILED, True
-        redacted = redact_sensitive_text(value[start:end])
-        if redacted == REDACTION_FAILED:
-            return REDACTION_FAILED, True
-        chunks.append(redacted)
-        if end < len(value) and redacted.rstrip().endswith(REDACTED):
-            # A masking rule may have consumed through this chunk's EOF rather than the secret's end.
-            return "".join(chunks), True
-        start = end
-    return "".join(chunks), False
+    try:
+        return _redact_remembering_unchanged(value, max_length=None, prose=False), False
+    except Exception:
+        return REDACTION_FAILED, True
 
 
 def redact_config_text(value: str) -> str:
