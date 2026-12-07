@@ -414,6 +414,16 @@ class RoomReadHistoryWindow:
         source = clear.source
         return source if isinstance(source, dict) and source.get("room_id", self._room_id) == self._room_id else None
 
+    async def filter_messages(self, history: ThreadHistoryResult) -> list[ResolvedVisibleMessage]:
+        """Check projected messages concurrently with bounded lookups and keep their original order."""
+        messages = {message.event_id: message for message in history}
+
+        async def allows(event_id: str) -> bool:
+            return await self.allows_message(messages[event_id], thread_history=history)
+
+        allowed = await filter_event_ids(messages, allows)
+        return [message for event_id, message in messages.items() if event_id in allowed]
+
     async def allows_message(
         self,
         message: ResolvedVisibleMessage,

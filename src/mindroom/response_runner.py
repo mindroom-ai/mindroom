@@ -684,6 +684,7 @@ class ResponseRunner:
                                 self._mid_turn_gate(request)
                                 if install_mid_turn_judge
                                 and not request.can_refresh_route
+                                and request.selection_thread_id is None
                                 and (request.disposition is None or request.disposition.fixed_reply is None)
                                 else None
                             ),
@@ -1252,7 +1253,14 @@ class ResponseRunner:
                 )
             request = replace(request, system_enrichment_items=system_enrichment_items)
             if request.selection_thread_id is not None:
-                return await self.deps.request_preparer.prepare_selection(request)
+                request = await self.deps.request_preparer.prepare_selection(request)
+                # A selection's media eligibility is known only after locked preparation.
+                self.lifecycle_coordinator.install_mid_turn_gate(
+                    request.response_envelope.target,
+                    self._mid_turn_gate(request),
+                )
+                self.locked.bind_mid_turn_context(request)
+                return request
             if request.payload_preparation is None:
                 return request
             return await self.deps.request_preparer.prepare(request)

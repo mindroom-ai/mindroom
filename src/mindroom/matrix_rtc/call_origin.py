@@ -200,7 +200,7 @@ async def _snapshot_origin_context(origin: CallOrigin, context: ToolRuntimeConte
         return None
 
     trusted_sender_ids = current_internal_sender_ids(context.config, context.runtime_paths)
-    visible_history = [message for message in history if await window.allows_message(message, thread_history=history)]
+    visible_history = await window.filter_messages(history)
     messages: list[_CallBriefMessage] = []
     for message in visible_history:
         if trusted_summary_metadata(message, trusted_sender_ids=trusted_sender_ids) is not None:

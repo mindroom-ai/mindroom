@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, call
+from urllib.parse import parse_qs, unquote, urlsplit
 
 import nio
 import pytest
@@ -648,6 +649,40 @@ async def test_destination_requires_valid_authoritative_state(tmp_path: Path, fa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("room_id", [_TARGET, _OUTPUT])
+@pytest.mark.parametrize("snapshot", ["name_only", "no_policy", "departed"])
+async def test_destination_requires_current_membership_and_visibility(
+    tmp_path: Path,
+    room_id: str,
+    snapshot: str,
+) -> None:
+    """Neither partial state nor state as of the bot's departure establishes the live audience."""
+    config, paths = _setup(tmp_path)
+    client = _client({key: _room(key) for key in (_SOURCE, _TARGET, _OUTPUT)})
+    if snapshot == "name_only":
+        events = [{"type": "m.room.name", "state_key": "", "content": {"name": "Destination"}}]
+    elif snapshot == "no_policy":
+        events = [_member_state_event(_AGENT, membership="join", origin_server_ts=0)]
+    else:
+        events = [
+            {"type": "m.room.create", "state_key": "", "content": {}},
+            _member_state_event(_AGENT, membership="leave", origin_server_ts=0),
+            _member_state_event(_ALICE, membership="join", origin_server_ts=0),
+        ]
+    _serve_room_state(client, room_id, nio.RoomGetStateResponse(events, room_id))
+    auth = await authorize_cross_room_fork_access(
+        client=client,
+        config=config,
+        runtime_paths=paths,
+        hop=_hop(),
+        requester_id=_ALICE,
+        nonblocking=False,
+        output_room_id=_OUTPUT,
+    )
+    assert auth.decision is CrossRoomForkDecision.DENIED
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("dropped", [False, True])
 async def test_invalid_parent_encryption_is_not_treated_as_clear(tmp_path: Path, *, dropped: bool) -> None:
     """Reject bad encryption entries, whether surfaced in the snapshot or dropped by its decoder."""
@@ -825,336 +860,113 @@ async def test_initial_shared_visibility_is_the_only_full_history_fast_path(tmp_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("visibility_ts", [1400, 1500, 1800])
-async def test_parent_visibility_relaxed_from_joined_to_shared_denies_late_joiner(
+@pytest.mark.parametrize("visibility", ["shared", "invited", "joined"])
+@pytest.mark.parametrize("join_timestamp", [1400, 1500])
+async def test_parent_membership_is_checked_at_each_original_and_edit(
     tmp_path: Path,
-    visibility_ts: int,
+    visibility: str,
+    join_timestamp: int,
 ) -> None:
-    """A policy event's timestamp cannot prove it preceded a parent message in the room DAG."""
+    """A later join does not authorize a message with a tied or apparently later timestamp."""
     config, paths = _setup(tmp_path)
-    source = _room(_SOURCE, joined=(_AGENT, _ALICE, _BOB), history_visibility="shared")
-    target = _room(_TARGET, joined=(_AGENT, _ALICE, _BOB), history_visibility="shared")
-    client = _client({_SOURCE: source, _TARGET: target})
-
-    fork_root = make_visible_message(
-        event_id="$fork",
-        sender=_ALICE,
-        timestamp=3000,
-        content={
-            "body": "forked",
-            FORK_CONTENT_KEY: {"room_id": _SOURCE, "thread_id": "$p1", "event_id": "$p2"},
-        },
-    )
-    parent_messages = [
-        make_visible_message(event_id="$p1", sender=_ALICE, timestamp=1500, body="sent while joined"),
-        make_visible_message(event_id="$p2", thread_id="$p1", sender=_BOB, timestamp=2500, body="after shared"),
-    ]
-
-    async def read_thread(_room_id: str, _thread_id: str) -> object:
-        return thread_history_result(parent_messages, is_full_history=True)
-
-    # Bob joined at ts=2000. The policy timestamp does not prove what $p1 was sent under.
+    client = _client({key: _room(key, joined=(_AGENT, _ALICE, _BOB)) for key in (_SOURCE, _TARGET)})
+    alice = _member_state_event(_ALICE, membership="join", origin_server_ts=1000)
+    bob = _member_state_event(_BOB, membership="join", origin_server_ts=join_timestamp)
     _serve_room_state(
         client,
         _SOURCE,
         nio.RoomGetStateResponse(
-            room_id=_SOURCE,
-            events=[
-                {
-                    "type": "m.room.history_visibility",
-                    "state_key": "",
-                    "origin_server_ts": visibility_ts,
-                    "content": {"history_visibility": "shared"},
-                },
-                _member_state_event(_AGENT, membership="join", origin_server_ts=0),
-                _member_state_event(_ALICE, membership="join", origin_server_ts=1000),
-                _member_state_event(_BOB, membership="join", origin_server_ts=2000),
-            ],
-        ),
-    )
-    denied = await with_fork_prefix(
-        thread_history_result([fork_root], is_full_history=True),
-        room_id=_TARGET,
-        thread_id="$fork",
-        read_thread=read_thread,  # type: ignore[arg-type]
-        authorize_cross_room=lambda hop: authorize_cross_room_fork_access(
-            client=client,
-            config=config,
-            runtime_paths=paths,
-            hop=hop,
-            requester_id=_ALICE,
-            nonblocking=False,
-        ),
-        logger=MagicMock(),
-    )
-    assert [m.event_id for m in denied] == ["$fork"]
-    assert denied.is_full_history is True
-    assert not is_thread_history_degraded(denied)
-    assert client.room_get_state.await_args_list == [call(_SOURCE), call(_TARGET)]
-
-    # If Bob was already joined at ts=1500 (at or before $p1), the same relaxed-visibility hop is ALLOWED.
-    _serve_room_state(
-        client,
-        _SOURCE,
-        nio.RoomGetStateResponse(
-            room_id=_SOURCE,
-            events=[
-                {
-                    "type": "m.room.history_visibility",
-                    "state_key": "",
-                    "origin_server_ts": 1800,
-                    "content": {"history_visibility": "shared"},
-                },
-                _member_state_event(_AGENT, membership="join", origin_server_ts=0),
-                _member_state_event(_ALICE, membership="join", origin_server_ts=1000),
-                _member_state_event(_BOB, membership="join", origin_server_ts=1500),
-            ],
-        ),
-    )
-    allowed = await with_fork_prefix(
-        thread_history_result([fork_root], is_full_history=True),
-        room_id=_TARGET,
-        thread_id="$fork",
-        read_thread=read_thread,  # type: ignore[arg-type]
-        authorize_cross_room=lambda hop: authorize_cross_room_fork_access(
-            client=client,
-            config=config,
-            runtime_paths=paths,
-            hop=hop,
-            requester_id=_ALICE,
-            nonblocking=False,
-        ),
-        logger=MagicMock(),
-    )
-    assert [m.event_id for m in allowed] == ["$p1", "$p2", "$fork"]
-    assert allowed.is_full_history is True
-    assert not is_thread_history_degraded(allowed)
-    assert client.room_get_state.await_args_list == [call(_SOURCE), call(_TARGET)]
-
-    # A 'shared' visibility state event missing origin_server_ts fails closed as DENIED.
-    _serve_room_state(
-        client,
-        _SOURCE,
-        nio.RoomGetStateResponse(
-            room_id=_SOURCE,
-            events=[
-                _member_state_event(_AGENT, membership="join", origin_server_ts=0),
-                _member_state_event(_ALICE, membership="join", origin_server_ts=1000),
-                _member_state_event(_BOB, membership="join", origin_server_ts=1500),
-                {
-                    "type": "m.room.history_visibility",
-                    "state_key": "",
-                    "content": {"history_visibility": "shared"},
-                },
-            ],
-        ),
-    )
-    missing_ts = await authorize_cross_room_fork_access(
-        client=client,
-        config=config,
-        runtime_paths=paths,
-        hop=_hop(),
-        requester_id=_ALICE,
-        nonblocking=False,
-    )
-    assert missing_ts.decision is CrossRoomForkDecision.DENIED
-
-
-@pytest.mark.asyncio
-async def test_parent_visibility_relaxed_from_joined_to_invited_denies_late_joiner(tmp_path: Path) -> None:
-    """A skewed 'invited' policy timestamp cannot grant access to a message sent while 'joined' applied."""
-    config, paths = _setup(tmp_path)
-    source = _room(_SOURCE, joined=(_AGENT, _ALICE), history_visibility="invited")
-    target = _room(_TARGET, joined=(_AGENT, _ALICE), history_visibility="shared")
-    client = _client({_SOURCE: source, _TARGET: target})
-
-    # Alice was invited at ts=1000 and joined at ts=2000. The room switched to 'invited' after $p1,
-    # but the policy event's homeserver clock made that event appear older than even Alice's invite.
-    _serve_room_state(
-        client,
-        _SOURCE,
-        nio.RoomGetStateResponse(
-            room_id=_SOURCE,
-            events=[
+            [
                 {
                     "type": "m.room.history_visibility",
                     "state_key": "",
                     "origin_server_ts": 500,
-                    "content": {"history_visibility": "invited"},
+                    "content": {"history_visibility": visibility},
                 },
                 _member_state_event(_AGENT, membership="join", origin_server_ts=0),
-                _member_state_event(_ALICE, membership="join", origin_server_ts=2000, replaces_state="$alice-invite"),
+                alice,
+                bob,
             ],
+            _SOURCE,
         ),
     )
-    invite_source = {
-        "event_id": "$alice-invite",
-        **_member_state_event(_ALICE, membership="invite", origin_server_ts=1000),
-    }
-    client.room_get_event = AsyncMock(return_value=nio.RoomGetEventResponse.from_dict(invite_source))
-
-    fork_root = make_visible_message(
+    fork = make_visible_message(
         event_id="$fork",
         sender=_ALICE,
-        timestamp=3000,
-        content={
-            "body": "forked",
-            FORK_CONTENT_KEY: {"room_id": _SOURCE, "thread_id": "$p1", "event_id": "$p2"},
-        },
+        content={FORK_CONTENT_KEY: {"room_id": _SOURCE, "thread_id": "$p1", "event_id": "$p2"}},
     )
-    parent_messages = [
-        make_visible_message(event_id="$p1", sender=_AGENT, timestamp=1500, body="early personal message"),
-        make_visible_message(event_id="$p2", thread_id="$p1", sender=_ALICE, timestamp=2500, body="reply"),
-    ]
+    root = make_visible_message(event_id="$p1", sender=_ALICE, timestamp=1500, body="original")
+    reply = make_visible_message(event_id="$p2", thread_id="$p1", sender=_ALICE, timestamp=2500, body="reply")
+    reply.latest_event_id = "$edit"
+    reply.edited_timestamp = 2600
+    read_thread = AsyncMock(return_value=thread_history_result([root, reply], is_full_history=True))
 
-    async def read_thread(_room_id: str, _thread_id: str) -> object:
-        return thread_history_result(parent_messages, is_full_history=True)
+    async def read_fork() -> list[str]:
+        result = await with_fork_prefix(
+            thread_history_result([fork], is_full_history=True),
+            room_id=_TARGET,
+            thread_id="$fork",
+            read_thread=read_thread,
+            authorize_cross_room=lambda hop: authorize_cross_room_fork_access(
+                client=client,
+                config=config,
+                runtime_paths=paths,
+                hop=hop,
+                requester_id=_ALICE,
+                nonblocking=False,
+            ),
+            logger=MagicMock(),
+        )
+        assert result.is_full_history
+        assert not is_thread_history_degraded(result)
+        return [message.event_id for message in result]
 
-    result = await with_fork_prefix(
-        thread_history_result([fork_root], is_full_history=True),
-        room_id=_TARGET,
-        thread_id="$fork",
-        read_thread=read_thread,  # type: ignore[arg-type]
-        authorize_cross_room=lambda hop: authorize_cross_room_fork_access(
-            client=client,
-            config=config,
-            runtime_paths=paths,
-            hop=hop,
-            requester_id=_ALICE,
-            nonblocking=False,
-        ),
-        logger=MagicMock(),
-    )
-    assert [m.event_id for m in result] == ["$fork"]
-    assert result.is_full_history is True
-    assert not is_thread_history_degraded(result)
+    historical = {event_id: [alice, bob] for event_id in ("$p1", "$p2", "$edit")}
+    later_events: list[dict[str, object]] = []
+    membership_at_event = "join"
 
+    async def read_context(method: str, path: str, **_kwargs: object) -> MagicMock:
+        uri = urlsplit(path)
+        assert method == "GET"
+        assert parse_qs(uri.query)["limit"] == ["0"]
+        event_id = unquote(uri.path.rsplit("/", 1)[-1])
+        assert uri.path.startswith(nio.Api._build_path(["rooms", _SOURCE, "context"]) + "/")
+        response = MagicMock(status=200)
+        response.__aenter__.return_value = response
+        snapshot: dict[str, object] = {
+            "event": {"event_id": event_id, "unsigned": {"membership": membership_at_event}},
+            "state": historical[event_id],
+        }
+        if later_events:
+            snapshot["events_after"] = later_events
+        response.json = AsyncMock(return_value=snapshot)
+        return response
 
-@pytest.mark.asyncio
-async def test_parent_joined_visibility_denies_late_joiner_cleanly_without_degrading(tmp_path: Path) -> None:
-    """A 'joined' parent room denies the hop cleanly without degrading when an audience member joined after thread start."""
-    config, paths = _setup(tmp_path)
-    source = _room(_SOURCE, joined=(_AGENT, _ALICE, _BOB), history_visibility="joined")
-    target = _room(_TARGET, joined=(_AGENT, _ALICE, _BOB), history_visibility="shared")
-    client = _client({_SOURCE: source, _TARGET: target})
+    client.access_token = ""
+    client.send = AsyncMock(side_effect=read_context)
 
-    # Alice joined at ts=1000, Bob joined at ts=2000; parent thread starts at ts=1500.
-    _serve_room_state(
-        client,
-        _SOURCE,
-        nio.RoomGetStateResponse(
-            room_id=_SOURCE,
-            events=[
-                {
-                    "type": "m.room.history_visibility",
-                    "state_key": "",
-                    "origin_server_ts": 0,
-                    "content": {"history_visibility": "joined"},
-                },
-                _member_state_event(_AGENT, membership="join", origin_server_ts=0),
-                _member_state_event(_ALICE, membership="join", origin_server_ts=1000),
-                _member_state_event(_BOB, membership="join", origin_server_ts=2000),
-            ],
-        ),
-    )
+    historical["$p1"] = [alice, _member_state_event(_BOB, membership="invite", origin_server_ts=1000)]
+    assert await read_fork() == ["$fork"]
+    assert client.room_get_state.await_args_list == [call(_SOURCE), call(_TARGET)]
 
-    fork_root = make_visible_message(
-        event_id="$fork",
-        sender=_ALICE,
-        timestamp=3000,
-        content={
-            "body": "forked",
-            FORK_CONTENT_KEY: {"room_id": _SOURCE, "thread_id": "$p1", "event_id": "$p2"},
-        },
-    )
-    parent_messages = [
-        make_visible_message(event_id="$p1", sender=_ALICE, timestamp=1500, body="before bob joined"),
-        make_visible_message(event_id="$p2", thread_id="$p1", sender=_BOB, timestamp=2500, body="after bob joined"),
-    ]
+    historical["$p1"] = [alice, bob]
+    assert await read_fork() == ["$p1", "$p2", "$fork"]
 
-    async def read_thread(_room_id: str, _thread_id: str) -> object:
-        return thread_history_result(parent_messages, is_full_history=True)
+    # Having read the original does not authorize a replacement sent while someone was absent.
+    historical["$edit"] = [alice]
+    assert await read_fork() == ["$fork"]
 
-    denied = await with_fork_prefix(
-        thread_history_result([fork_root], is_full_history=True),
-        room_id=_TARGET,
-        thread_id="$fork",
-        read_thread=read_thread,  # type: ignore[arg-type]
-        authorize_cross_room=lambda hop: authorize_cross_room_fork_access(
-            client=client,
-            config=config,
-            runtime_paths=paths,
-            hop=hop,
-            requester_id=_ALICE,
-            nonblocking=False,
-        ),
-        logger=MagicMock(),
-    )
-    assert [m.event_id for m in denied] == ["$fork"]
-    assert denied.is_full_history is True
-    assert not is_thread_history_degraded(denied)
+    historical["$edit"] = [alice, bob]
+    later_events.append({"event_id": "$later"})
+    assert await read_fork() == ["$fork"]
 
-    # Once Bob joined at or before ts=1500, the same hop succeeds.
-    _serve_room_state(
-        client,
-        _SOURCE,
-        nio.RoomGetStateResponse(
-            room_id=_SOURCE,
-            events=[
-                {
-                    "type": "m.room.history_visibility",
-                    "state_key": "",
-                    "origin_server_ts": 0,
-                    "content": {"history_visibility": "joined"},
-                },
-                _member_state_event(_AGENT, membership="join", origin_server_ts=0),
-                _member_state_event(_ALICE, membership="join", origin_server_ts=1000),
-                _member_state_event(_BOB, membership="join", origin_server_ts=1500),
-            ],
-        ),
-    )
-    allowed = await with_fork_prefix(
-        thread_history_result([fork_root], is_full_history=True),
-        room_id=_TARGET,
-        thread_id="$fork",
-        read_thread=read_thread,  # type: ignore[arg-type]
-        authorize_cross_room=lambda hop: authorize_cross_room_fork_access(
-            client=client,
-            config=config,
-            runtime_paths=paths,
-            hop=hop,
-            requester_id=_ALICE,
-            nonblocking=False,
-        ),
-        logger=MagicMock(),
-    )
-    assert [m.event_id for m in allowed] == ["$p1", "$p2", "$fork"]
-    assert allowed.is_full_history is True
-    assert not is_thread_history_degraded(allowed)
+    # A backfilled event can return current state instead of historical state.
+    later_events.clear()
+    membership_at_event = "leave"
+    assert await read_fork() == ["$fork"]
 
-    # A failed membership walk denies cleanly without crashing or degrading.
-    parent = (await client.room_get_state(_SOURCE)).events
-    parent[-1] = _member_state_event(_BOB, membership="join", origin_server_ts=1500, replaces_state="$earlier")
-    _serve_room_state(client, _SOURCE, nio.RoomGetStateResponse(parent, _SOURCE))
-    client.room_get_event = AsyncMock(side_effect=OSError("membership read failed"))
-    errored = await with_fork_prefix(
-        thread_history_result([fork_root], is_full_history=True),
-        room_id=_TARGET,
-        thread_id="$fork",
-        read_thread=read_thread,  # type: ignore[arg-type]
-        authorize_cross_room=lambda hop: authorize_cross_room_fork_access(
-            client=client,
-            config=config,
-            runtime_paths=paths,
-            hop=hop,
-            requester_id=_ALICE,
-            nonblocking=False,
-        ),
-        logger=MagicMock(),
-    )
-    assert [m.event_id for m in errored] == ["$fork"]
-    assert errored.is_full_history is True
-    assert not is_thread_history_degraded(errored)
+    client.send.side_effect = OSError("historical state unavailable")
+    assert await read_fork() == ["$fork"]
 
 
 @pytest.mark.asyncio

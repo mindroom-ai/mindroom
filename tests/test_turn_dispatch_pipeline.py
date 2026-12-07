@@ -21,7 +21,9 @@ from mindroom.coalescing.batch import (
 )
 from mindroom.coalescing.cleanup import ReadyPendingEvent
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig, RoomConfig, TeamConfig
+from mindroom.config.judgment import LLMJudgmentConfig
 from mindroom.config.main import Config
+from mindroom.config.mid_turn import MidTurnConfig
 from mindroom.config.models import ModelConfig
 from mindroom.constants import (
     ATTACHMENT_IDS_KEY,
@@ -58,7 +60,7 @@ from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.thread_history_result import ThreadHistoryResult, thread_history_result
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
-from mindroom.mid_turn import MidTurnMode
+from mindroom.mid_turn import MidTurnMode, MidTurnOutcome, QueuedMessage
 from mindroom.reply_turn.locked_turn import LockedTurns
 from mindroom.response_payload_preparation import DispatchPayloadInputs, ResponsePayloadPreparer
 from mindroom.response_runner import ResponseRunner
@@ -113,6 +115,7 @@ if TYPE_CHECKING:
 
     from mindroom.reply_turn.request import ResponseRequest
     from mindroom.response_lifecycle import QueuedHumanNoticeReservation, _Conversation
+    from mindroom.response_runner import _LockedTurn
     from mindroom.turn_restrictions import TurnRestrictions
 
 
@@ -2310,15 +2313,17 @@ class TestAgentBot(AgentBotTestBase):
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("result", ["retained", "revoked", "preparation_failed", "room_mode"])
-    async def test_selection_builds_attachments_from_final_history(
+    async def test_selection_builds_attachments_from_final_history(  # noqa: PLR0915 - one lifecycle covers payload and judgment
         self,
         mock_agent_user: AgentMatrixUser,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
         result: str,
     ) -> None:
-        """A selection's model and tools see only the attachments from its final authorized history."""
+        """Only final authorized history informs the selection's attachments and its mid-turn gate."""
         config = self._config_for_storage(tmp_path)
+        config.judgments["default"] = LLMJudgmentConfig(provider="llm", model="default")
+        config.defaults.mid_turn = MidTurnConfig()
         bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths_for(config))
         _wrap_extracted_collaborators(bot)
         bot.client = _make_matrix_client_mock()
@@ -2354,15 +2359,30 @@ class TestAgentBot(AgentBotTestBase):
             event_id="$fork",
             content={FORK_CONTENT_KEY: {"room_id": source, "thread_id": "$parent", "event_id": "$parent"}},
         )
+        answer = replace(_visible_message(sender=sender, body="1", event_id="$selection"), thread_id="$fork")
 
         async def fetch_history(*_args: object, **_kwargs: object) -> ThreadHistoryResult:
             # The homeserver no longer authorizes the parent by the time the reply adopts its acknowledgement.
             revoked = result == "revoked" and bot.client.room_send.await_count > 0
-            return thread_history_result([fork] if revoked else [parent, fork], is_full_history=True)
+            return thread_history_result([fork, answer] if revoked else [parent, fork, answer], is_full_history=True)
 
         fetch = AsyncMock(side_effect=fetch_history)
         monkeypatch.setattr(ConversationResolver, "fetch_thread_history", fetch)
-        generate = AsyncMock()
+        runner = unwrap_extracted_collaborator(bot._response_runner)
+        evaluate = AsyncMock(return_value=True)
+        outcome = None
+
+        async def judge_follow_up(turn: _LockedTurn) -> None:
+            nonlocal outcome
+            conversation = runner.lifecycle_coordinator._conversation_for(turn.request.response_envelope.target)
+            gate = conversation.mid_turn_gate
+            assert gate is not None
+            assert gate.conversation_context is not None
+            gate.evaluate = evaluate
+            queued = QueuedMessage("$follow-up", "Can this wait?", requester_id=sender)
+            outcome = await gate.decide((queued,), current=lambda: True)
+
+        generate = AsyncMock(side_effect=judge_follow_up)
         monkeypatch.setattr(ResponseRunner, "_generate_and_settle", generate)
         if result == "preparation_failed":
             monkeypatch.setattr(
@@ -2402,6 +2422,12 @@ class TestAgentBot(AgentBotTestBase):
             expected_ids = (attachment.attachment_id,) if result == "retained" else ()
             assert (request.attachment_ids or ()) == request.response_envelope.attachment_ids == expected_ids
             assert attachment.attachment_id not in request.prompt + (request.model_prompt or "")
+            if result == "retained":
+                assert outcome is MidTurnOutcome.PAUSE
+                evaluate.assert_not_awaited()
+            else:
+                assert outcome is MidTurnOutcome.WAIT
+                evaluate.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_finalize_dispatch_failure_sends_terminal_error_message(

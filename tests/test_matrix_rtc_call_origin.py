@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -764,6 +765,61 @@ async def test_call_origin_history_window_hides_older_messages_and_derived_title
         context.client.room_get_state.return_value = unavailable
         assert await resolve(origin, context=context) is None
         read.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_direct_room_origin_checks_edited_messages_concurrently(tmp_path: Path) -> None:
+    """Original-event reads are bounded and parallel, and only verified messages survive in order."""
+    room_id = _INTEGRATION_ORIGIN_ROOM_ID
+    context = replace(
+        await _integration_context(tmp_path, requester_joined=True),
+        target=MessageTarget.resolve(room_id, None, None),
+    )
+    context.client.room_get_state.return_value = nio.RoomGetStateResponse(
+        [
+            {
+                "type": "m.room.history_visibility",
+                "state_key": "",
+                "origin_server_ts": 0,
+                "content": {"history_visibility": "shared"},
+            },
+        ],
+        room_id,
+    )
+    page = _page(*[(f"${i}", None, {"msgtype": "m.text", "body": f"Edited {i}"}) for i in range(20)])
+    context.conversation_reader.read_strict.return_value = replace(
+        page,
+        messages=tuple(
+            replace(message, room_id=room_id, revision_event_id=f"$edit{i}", revision_ts=2_000)
+            for i, message in enumerate(page.messages)
+        ),
+    )
+    in_flight = peak = 0
+
+    async def read_original(_room_id: str, event_id: str) -> nio.RoomGetEventResponse | nio.RoomGetEventError:
+        nonlocal in_flight, peak
+        in_flight += 1
+        peak = max(peak, in_flight)
+        await asyncio.sleep(0)
+        in_flight -= 1
+        if event_id == "$1":
+            return nio.RoomGetEventError("unavailable")
+        return nio.RoomGetEventResponse.from_dict(
+            {
+                "event_id": event_id,
+                "sender": _REQUESTER_ID,
+                "type": "m.room.message",
+                "origin_server_ts": 1_000,
+                "content": {"msgtype": "m.text", "body": "Original"},
+            },
+        )
+
+    context.client.room_get_event.side_effect = read_original
+    resolved = await call_origin.resolve_direct_call_origin_context(CallOrigin(room_id, None), context=context)
+
+    assert resolved is not None
+    assert [message.body for message in resolved.messages] == [f"Edited {i}" for i in range(20) if i != 1]
+    assert 1 < peak <= 8
 
 
 @pytest.mark.parametrize(
