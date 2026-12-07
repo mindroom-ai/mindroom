@@ -1014,6 +1014,7 @@ class WorkflowEngine:
             owner=owner,
             job_id=job_id,
             script_run_id=None,
+            status_text=None,
             result=None,
             error=None,
             finished_at=None,

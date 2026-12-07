@@ -37,6 +37,8 @@ __all__ = [
     "is_shell_command",
     "node_label",
     "projected_cost_usd",
+    "redacted_description",
+    "redacted_status_text",
     "redacted_title",
 ]
 
@@ -45,6 +47,7 @@ REPLACE = "replace"
 _NAME_CHARS = 80
 _MATRIX_INTEGER_DIGITS = len(str(MAX_CANONICAL_JSON_INTEGER))
 _TEXT_CHARS = 200
+_DESCRIPTION_CHARS = 300
 # How many of its newest log lines a snapshot shows: a client that adds a delta's lines keeps as many.
 LOG_LINES = 20
 MESSAGE_LINES = 50
@@ -174,6 +177,18 @@ def redacted_title(title: str | None) -> str | None:
     return redact_sensitive_text(title, max_length=_NAME_CHARS) if title else None
 
 
+def redacted_description(description: str | None) -> str | None:
+    """Return a room-safe, single-line workflow description."""
+    normalized = " ".join(description.split()) if description else ""
+    return redact_sensitive_text(normalized, max_length=_DESCRIPTION_CHARS) if normalized else None
+
+
+def redacted_status_text(text: str | None) -> str | None:
+    """Return room-safe, single-line workflow progress text."""
+    normalized = " ".join(text.split()) if text else ""
+    return redact_sensitive_text(normalized, max_length=_TEXT_CHARS) if normalized else None
+
+
 def projected_cost_usd(turn_costs: Sequence[float], open_agents: int, spent: float) -> float:
     """Return what a run will have cost if each agent still to end costs what a finished turn cost on average.
 
@@ -211,7 +226,7 @@ def graph_meta(
         state = _display_state(node)
         counts["indeterminate" if state is WorkflowNodeState.INDETERMINATE else _bucket(state)] += 1
         counts["cached"] += node.cached and node.state is WorkflowNodeState.COMPLETED
-    return {
+    meta: dict[str, object] = {
         "agent": run.agent_name,
         "thread_id": run.thread_root_event_id,
         "title": redacted_title(run.title),
@@ -225,6 +240,11 @@ def graph_meta(
         "counts": counts,
         "usage": {name: usage[name] for name in (*_USAGE, "attempt_cost_usd", "projected_cost_usd", "cost_unknown")},
     }
+    if (description := redacted_description(run.description)) is not None:
+        meta["description"] = description
+    if run.state not in TERMINAL_RUN_STATES and (status_text := redacted_status_text(run.status_text)) is not None:
+        meta["status_text"] = status_text
+    return meta
 
 
 def _natural_number(value: object) -> int | None:

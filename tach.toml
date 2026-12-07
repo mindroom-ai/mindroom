@@ -3837,6 +3837,7 @@ expose = [
     "sleep_until",
     "spawn",
     "state",
+    "status",
     "tool",
 ]
 
@@ -3992,6 +3993,8 @@ expose = [
     "is_shell_command",
     "node_label",
     "projected_cost_usd",
+    "redacted_description",
+    "redacted_status_text",
     "redacted_title",
 ]
 
@@ -4182,6 +4185,7 @@ expose = [
     "resolve_source",
     "run_info",
     "saved_source",
+    "set_status",
     "settle_from_handle",
     "start_gated",
     "submit_node",
@@ -4266,6 +4270,7 @@ expose = [
     "WORKFLOWS_DIR",
     "list_saved",
     "save_source",
+    "source_description",
     "validate_workflow_name",
 ]
 
@@ -20538,6 +20543,7 @@ depends_on = [
     "mindroom.workflow_runs.limits",
     "mindroom.workflow_runs.models",
     "mindroom.workflow_runs.nodes",
+    "mindroom.workflow_runs.saved",
     "mindroom.workflow_runs.store",
     "mindroom.tool_jobs.settings",
     "mindroom.approval.tool_approval",

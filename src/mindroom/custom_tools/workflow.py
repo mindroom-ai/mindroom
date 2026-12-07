@@ -88,7 +88,7 @@ __all__ = ["WorkflowTools", "continued_workflow_job", "handle_workflow_event", "
 _WORKFLOW_READ = "workflow_read"
 _WORKFLOW_WRITE = "workflow_write"
 _WORKFLOW_WRITE_DESCRIPTION = """\
-Run durable Python. `start` with one of `source`, `path`, or saved `name` (optional `args`, `title`, `max_concurrent`, `resource_profile`, `max_cost_usd`); `resume` (optional `source`/`path`/`rerun`), `cancel`, or `save` by `run_id`.
+Run durable Python. `start` with one of `source`, `path`, or saved `name` (optional `args`, `title`, `description`, `max_concurrent`, `resource_profile`, `max_cost_usd`); `resume` (optional `source`/`path`/`rerun`), `cancel`, or `save` by `run_id`.
 
     from mindroom.workflow import agent, foreach, parallel, spawn, shell, tool, PartialFailure
     def main(args):
@@ -97,7 +97,7 @@ Run durable Python. `start` with one of `source`, `path`, or saved `name` (optio
         checks = parallel([lambda: agent("Review", title="Review changes"), lambda: shell("pytest").output])
         return spawn("editor", system_prompt="Edit the report").ask(str([notes, checks]))
 
-agent(task, *, agent_name=None, title=None, name=None, model=None, system_prompt=None, schema=None, minimal=False, output_path=None, ...): fresh copy by default; title only labels, name addresses peers. shell(cmd) -> .ok, .exit_code, .output. tool("kit.fn", **kwargs) calls tools. Return text or JSON; MindRoom calls main(args). Resume replays Python and reuses saved calls: write via shell/tool/agent; check indeterminate effects before rerun.
+agent(task, *, agent_name=None, title=None, name=None, model=None, system_prompt=None, schema=None, minimal=False, output_path=None, ...): fresh copy by default; title only labels, name addresses peers. shell(cmd) -> .ok, .exit_code, .output. tool("kit.fn", **kwargs) calls tools. status(text) updates live run progress. Return text or JSON; MindRoom calls main(args). Resume replays Python and reuses saved calls: write via shell/tool/agent; check indeterminate effects before rerun.
 Call workflow_read(action="help") only for advanced features (peers, shared state, schemas, saved workflows) or the model/agent catalog.
 """
 _WORKFLOW_SDK_GUIDE = """\
@@ -108,7 +108,7 @@ Advanced workflow reference
 - foreach(items, fn) and parallel([fn1, fn2]) return in input order and wait for siblings before raising PartialFailure (.ok, .results, .errors, .items). max_concurrent caps parallelism; name labels the group; foreach item_label should return room-safe display text. parallel(fn1, fn2) also works; pass callables, not results. shell(cmd, timeout=3600, tail=2000, ...) returns .ok, .exit_code, .output (last 50 KiB); sandbox=True or mount_dir=... selects a sandbox; worker reuses a run-scoped pod; name labels the command; workdir=None uses the default starting directory (an override affects only that command). tool("kit.fn", **kwargs) calls an owner's tool.
 - Unsandboxed children have send_peer_message(to, text), read_peer_messages(wait_seconds=0), list_peers(), get_shared_state(key=None), set_shared_state(key, value), and ask_user(question, options=None). Name peers in the prompts; use "*" for unfinished agents or "script" for the parent. Mail to unstarted peers queues. Reads return unread {messages: [{from, text, sent_at}], note?}; waits free a lane until mail or timeout. Use bounded loops of short waits (10-30s). Example: ask be to propose via send_peer_message, fe to reply via send_peer_message after read_peer_messages, and be alone to call set_shared_state("contract", agreed_value).
 - Script equivalents: send(to, text), inbox(wait_seconds=0), state.get(key, default=None), state.set(key, value). Store raw JSON (not json.dumps); last write wins, so use one writer per key. get_shared_state(key) returns {key, found, value}, or the full dict with no key. state.get returns the value directly. ask_user(question, options=None) waits in the room (buttons or free text) without blocking other lanes. Headless runs cannot request input or tool approval.
-- phase(title) labels calls (also a context manager); log(text) emits progress. now() and random() are remembered across resumes (UTC datetime and float in [0, 1)). tool and shell accept cached=False to repeat external checks on resume.
+- phase(title) labels calls (also a context manager); log(text) appends a progress line. status(text) replaces live run progress; status(None) or status("") clears it. now() and random() are remembered across resumes (UTC datetime and float in [0, 1)). tool and shell accept cached=False to repeat external checks on resume.
 - Resume reuses results until a changed call (unchanged fan-out branches are retained). Only proven-unstarted effects auto-retry; indeterminate calls may have written. Inspect workflow_read(action="node") and verify effects before authorizing rerun=["n4"]. workflow_read(action="get") shows status, usage and logs. max_cost_usd stops new calls at the limit, lets active calls finish, and interrupts the run; resume with a higher cap. Top-level room starts normally return jobs; nested/headless calls wait for the report. Room approvals pause the waiting lane.
 - Save by run_id and name (1-64 chars, [a-z0-9][a-z0-9_-]{0,63}); document with module docstring and ARGS mapping. Start a saved name, or use run(name, args=None) within a script. Use short 3-6 word titles. Model names below allow name@level where supported.
 """
@@ -131,7 +131,17 @@ _READ_ALLOWED: dict[str, frozenset[str]] = {
 }
 _WRITE_ALLOWED: dict[str, frozenset[str]] = {
     "start": frozenset(
-        {"source", "path", "name", "args", "title", "max_concurrent", "resource_profile", "max_cost_usd"},
+        {
+            "source",
+            "path",
+            "name",
+            "args",
+            "title",
+            "description",
+            "max_concurrent",
+            "resource_profile",
+            "max_cost_usd",
+        },
     ),
     "cancel": frozenset({"run_id"}),
     "resume": frozenset({"run_id", "source", "path", "rerun", "max_cost_usd"}),
@@ -345,6 +355,8 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
         status: dict[str, Any] = {
             "run_id": run.run_id,
             "title": run.title,
+            "description": run.description,
+            "status_text": run.status_text,
             "status": display_run_status(run, calls),
             "attempt": run.attempt,
             "started_at": run.created_at,
@@ -467,6 +479,8 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
                 {
                     "run_id": run.run_id,
                     "title": run.title,
+                    "description": run.description,
+                    "status_text": run.status_text,
                     "status": statuses.get(run.run_id, run.state.value),
                     "attempt": run.attempt,
                     "created_at": run.created_at,
@@ -479,9 +493,10 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
         return json.dumps(payload, indent=2)
 
     async def _save(self, context: ToolExecutionContext, run: WorkflowRun, name: str, description: str | None) -> str:
+        effective_description = description if description is not None and description.strip() else run.description
         try:
             workspace = await asyncio.to_thread(context.agent_workspace_root, create=True)
-            await asyncio.to_thread(save_source, workspace, name, run.source, description)
+            await asyncio.to_thread(save_source, workspace, name, run.source, effective_description)
         except (OSError, ValueError) as exc:
             raise WorkflowRunStoreError(str(exc)) from exc
         return json.dumps({"name": name, "path": f"workflows/{name}.py"})

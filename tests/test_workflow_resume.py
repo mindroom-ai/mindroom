@@ -402,9 +402,12 @@ async def test_changed_call_after_a_script_edit_logs_nothing(stack: WorkflowStac
 async def test_old_attempt_is_refused_after_resume(stack: WorkflowStack) -> None:
     """Only the run's current attempt is served, so a leftover process of the earlier one cannot act."""
     old = stack.attempt
+    await nodes_module.set_status(stack.engine, old, "First attempt")
     await stack.end_attempt(ScriptRunState.FAILED)
+    assert stack.store.get_run(stack.run_id).status_text == "First attempt"
 
-    await stack.engine.reopen(stack.run_id, stack.context)
+    reopened = await stack.engine.reopen(stack.run_id, stack.context)
+    assert reopened.status_text is None
     with pytest.raises(SupersededAttemptError):
         # The run is ready for its next attempt and names none: the old one gets no call in.
         await nodes_module.submit_node(stack.engine, old, NodeRequest("@0", "tool", _A, {}))

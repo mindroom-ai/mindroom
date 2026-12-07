@@ -420,6 +420,41 @@ async def test_card_is_edited_on_status_phase_and_waiting_changes_and_else_every
 
 
 @pytest.mark.asyncio
+async def test_progress_changes_live_frames_without_editing_the_card(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A status update is redacted in both views and gets hidden when the run ends."""
+    queued = _frames(stack, monkeypatch)
+    text = " Check \n https://sample:fictionalPass123@fixture.test   " + "x" * 510
+    set_run(stack.store, stack.run_id, description=text)
+    async with stack.http() as client:
+        assert (await client.post("status", json={"text": text})).status_code == 200
+        card = await _shown(stack)
+        for field, limit in (("description", 300), ("status_text", 200)):
+            assert card[field] == queued[-1][3][field]
+            assert card[field].startswith("Check https://***@fixture.test x")
+            assert len(card[field]) == limit
+
+        stack.views.start()
+        assert (await client.post("status", json={"text": "Progress changed"})).status_code == 200
+        await stack.until(lambda: queued[-1][3].get("status_text") == "Progress changed")
+        assert (await client.post("status", json={"text": " \n "})).status_code == 200
+        await stack.until(lambda: "status_text" not in queued[-1][3])
+        assert len(_cards(stack)) == 1
+        assert (await client.post("status", json={"text": "Wrapping up"})).status_code == 200
+
+    await stack.finish_attempt("done")
+    await stack.until(lambda: len(_cards(stack)) == 2)
+    final = _cards(stack)[-1]
+    assert stack.store.get_run(stack.run_id).status_text == "Wrapping up"
+    assert final["description"] == card["description"]
+    assert "status_text" not in final
+    assert "status_text" not in queued[-1][3]
+    await stack.views.close()
+
+
+@pytest.mark.asyncio
 async def test_card_of_a_run_that_works_for_72_hours_is_edited_fewer_than_450_times(stack: WorkflowStack) -> None:
     """A run whose numbers change all the time and whose status does not edits its card six times an hour at most."""
     await stack.result("@0", "value", _NOW)

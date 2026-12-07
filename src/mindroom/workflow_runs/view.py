@@ -84,6 +84,7 @@ def _card_content(run: WorkflowRun, meta: dict[str, Any], phases: list[str]) -> 
         "requester": run.owner_user_id,
         "phases": phases,
         **{key: meta[key] for key in fields},
+        **{key: meta[key] for key in ("description", "status_text") if key in meta},
         "error": error,
     }
 
