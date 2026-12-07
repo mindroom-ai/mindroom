@@ -33,7 +33,7 @@ from mindroom.credentials.policy import CredentialPlacement, CredentialServicePo
 from mindroom.credentials.service_names import SERVICE_NAME_PATTERN, validate_service_name
 from mindroom.durable_write import create_directory_durable
 from mindroom.logging_config import get_logger
-from mindroom.path_confinement import open_directory_within_root, open_regular_file_within_root
+from mindroom.path_confinement import OS_NOISE_ENTRY_NAMES, open_directory_within_root, open_regular_file_within_root
 from mindroom.tool_system.worker_routing import (
     WORKER_CREDENTIALS_DIRNAME,
     WORKER_SHARED_CREDENTIALS_DIRNAME,
@@ -379,7 +379,7 @@ def _worker_credential_paths(storage_root: Path) -> _WorkerCredentialPaths:
     existing: list[Path] = []
     uninspectable: list[Path] = []
     for worker_root in workers_root.iterdir():
-        if worker_root.is_symlink() or not worker_root.is_dir():
+        if worker_root.name in OS_NOISE_ENTRY_NAMES or worker_root.is_symlink() or not worker_root.is_dir():
             continue
         for directory_name in (WORKER_CREDENTIALS_DIRNAME, WORKER_SHARED_CREDENTIALS_DIRNAME):
             credential_path = worker_root / directory_name

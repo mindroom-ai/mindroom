@@ -7,6 +7,7 @@ import base64
 import json
 import os
 import shutil
+import sys
 import threading
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -31,6 +32,11 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterator
 
     from playwright.async_api import Page
+
+_LINUX_WORKER_SERVICE = pytest.mark.skipif(
+    sys.platform != "linux",
+    reason="Worker services and /proc inspection require Linux.",
+)
 
 _TIMEOUT = 10
 _FORM = """<title>Form</title><input id=field><button id=go onclick="document.title = 'clicked'">Go</button>
@@ -631,6 +637,7 @@ async def _refused(url: str, headers: dict[str, str]) -> bool:
             return True
 
 
+@_LINUX_WORKER_SERVICE
 @pytest.mark.asyncio
 async def test_only_the_service_s_own_secret_opens_its_bridge_and_opening_it_starts_the_computer(
     tmp_path: Path,
@@ -670,6 +677,7 @@ async def test_only_the_service_s_own_secret_opens_its_bridge_and_opening_it_sta
         assert await _refused(url.replace("/demo/hello", "/demo/brief"), brief_secret)
 
 
+@_LINUX_WORKER_SERVICE
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("computer")
 async def test_a_plugin_of_any_valid_name_opens_its_service_s_bridge(tmp_path: Path) -> None:
@@ -687,6 +695,7 @@ async def test_a_plugin_of_any_valid_name_opens_its_service_s_bridge(tmp_path: P
             assert await bridge.receive_json() == {"method": "MindRoom.page", "params": {"page": False}}
 
 
+@_LINUX_WORKER_SERVICE
 @pytest.mark.asyncio
 async def test_the_bridge_opens_while_the_agent_s_browser_call_runs(
     tmp_path: Path,
@@ -717,6 +726,7 @@ async def test_the_bridge_opens_while_the_agent_s_browser_call_runs(
         await call
 
 
+@_LINUX_WORKER_SERVICE
 @pytest.mark.asyncio
 async def test_a_worker_without_a_computer_refuses_the_bridge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A service of a worker that runs no Computer has no agent's browser to reach."""

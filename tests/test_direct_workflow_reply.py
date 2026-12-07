@@ -395,6 +395,8 @@ async def test_workflow_partial_spend_survives_stop_or_cost_failure(
         await stack.submit("@1", "agent", {"prompt": "Wait."})
         await stack.until(lambda: len(child.requests) == 2)
         assert await _stop(turn)
+    else:
+        assert (await stack.submit("@1", "agent", {"prompt": "More work."})).state == "queued"
     await asyncio.wait_for(task, SETTLE_TIMEOUT_SECONDS)
     assert ended[-1].outcome is (TurnOutcome.CANCELLED if needs_stop else TurnOutcome.FAILED)
     summary = ended[-1].run

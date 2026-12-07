@@ -490,7 +490,6 @@ def test_reenabled_compaction_inherits_idle_unless_explicitly_disabled(
     [
         ("anthropic", {"extended_cache_time": False}, 240, 204),
         ("anthropic", {"extended_cache_time": True}, 3300, 3000),
-        ("codex", {"prompt_cache_retention": "24h"}, 86_100, 85_800),
         ("ollama", {}, 240, 204),
     ],
 )
@@ -517,6 +516,8 @@ def test_default_window_tracks_warm_not_cold_ttl(
     "model",
     [
         ModelConfig(provider="openai", id="test-model"),
+        ModelConfig(provider="openai", id="test-model", extra_kwargs={"prompt_cache_retention": "24h"}),
+        ModelConfig(provider="codex", id="test-model", extra_kwargs={"prompt_cache_retention": "24h"}),
         ModelConfig(provider="openrouter", id="google/gemini-4-neon"),
         ModelConfig(provider="google", id="gemini-4-neon"),
         ModelConfig(provider="ollama", id="test-model", extra_kwargs={"keep_alive": -1}),
