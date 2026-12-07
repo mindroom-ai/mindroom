@@ -241,13 +241,23 @@ async def test_a_bot_that_accepts_no_invitations_follows_nothing(tmp_path: Path)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("join_issued", [False, True], ids=["before-handoff", "in-flight"])
-async def test_a_listed_room_join_does_not_survive_disabling_invites(tmp_path: Path, *, join_issued: bool) -> None:
-    """A queued join is refused; an already-issued join is undone without saving the room."""
+@pytest.mark.parametrize(
+    ("join_issued", "configured"),
+    [(False, False), (True, False), (True, True)],
+    ids=["before-handoff", "in-flight", "configured-in-flight"],
+)
+async def test_a_listed_room_join_rechecks_invite_policy_after_reload(
+    tmp_path: Path,
+    *,
+    join_issued: bool,
+    configured: bool,
+) -> None:
+    """A queued join is refused; an issued join is undone unless the room became configured."""
     bot = _Bot(tmp_path, {PARENT: [_create(), _child(ROOM)], ROOM: [_create(), _parent(PARENT)]})
     config = bot.runtime.config
     disabled = config.model_copy(deep=True)
     disabled.agents["helper"].accept_invites = False
+    disabled.agents["helper"].rooms = [ROOM] if configured else []
 
     async def change_membership(
         room_id: str,
@@ -266,11 +276,18 @@ async def test_a_listed_room_join_does_not_survive_disabling_invites(tmp_path: P
         bot.runtime.config = disabled
         return result
 
-    bot.lifecycle.deps = replace(bot.lifecycle.deps, change_membership=change_membership)
+    bot.lifecycle.deps = replace(
+        bot.lifecycle.deps,
+        change_membership=change_membership,
+        get_configured_rooms=lambda: [PARENT, *bot.runtime.config.agents["helper"].rooms],
+    )
     await bot.on_space_child(ROOM)
 
-    assert bot.memberships == ([(ROOM, "join"), (ROOM, "leave")] if join_issued else [])
-    assert ROOM not in bot.client.rooms
+    expected = [(ROOM, "join")] if join_issued else []
+    if join_issued and not configured:
+        expected.append((ROOM, "leave"))
+    assert bot.memberships == expected
+    assert (ROOM in bot.client.rooms) is configured
     bot.on_room_joined.assert_not_awaited()
     if not join_issued:
         assert not bot.lifecycle.decrypt_notice_is_fenced(ROOM)

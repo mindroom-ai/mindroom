@@ -468,6 +468,68 @@ async def test_invitation_list_uses_current_inviter_at_join_boundary(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("protection", ["none", "configured", "contact"])
+async def test_direct_invite_join_rechecks_policy_after_handoff(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    protection: str,
+) -> None:
+    """A revoked in-flight direct invite keeps the room only if it gains independent authority."""
+    config = _invitee_config(tmp_path)
+    room_id, sender = "!invited:localhost", "@owner:localhost"
+    room = _current_invite(room_id, sender)
+    reloaded = config.model_copy(deep=True)
+    reloaded.agents[_INVITEE].accept_invites = False
+    if protection == "configured":
+        reloaded.agents[_INVITEE].rooms = [room_id]
+
+    async def change_membership(
+        room_id: str,
+        target: str,
+        *,
+        is_authorized: Callable[[], bool] | None = None,
+    ) -> bool:
+        if target == "join":
+            assert is_authorized is not None
+            assert is_authorized()
+            monkeypatch.setattr(lifecycle.deps.runtime, "config", reloaded)
+            client.invited_rooms.pop(room_id)
+            client.rooms[room_id] = nio.MatrixRoom(room_id, client.user_id)
+        else:
+            assert target == "leave"
+            del client.rooms[room_id]
+        return True
+
+    membership = AsyncMock(side_effect=change_membership)
+    lifecycle = _invitee_room_lifecycle(config, membership, current_invite=room)
+    client = lifecycle._client()
+    lifecycle.deps = replace(
+        lifecycle.deps,
+        get_configured_rooms=lambda: lifecycle.deps.runtime.config.agents[_INVITEE].rooms,
+    )
+    if protection == "contact":
+        is_contact_room = AsyncMock(side_effect=lambda _: lifecycle.deps.runtime.config is reloaded)
+        monkeypatch.setattr(lifecycle, "_is_contact_room", is_contact_room)
+    notice = AsyncMock()
+    monkeypatch.setattr(lifecycle, "_send_managed_room_notice", notice)
+
+    await lifecycle._record_pending_room_invite(room_id, sender)
+    await lifecycle._handle_recorded_invite(room, sender)
+
+    expected = ["join", "leave"] if protection == "none" else ["join"]
+    assert [args[1] for args, _ in membership.await_args_list] == expected
+    assert (room_id in client.rooms) is (protection != "none")
+    notice.assert_not_awaited()
+    if protection == "configured":
+        lifecycle.deps.on_room_joined.assert_awaited_once_with(room_id)
+    else:
+        lifecycle.deps.on_room_joined.assert_not_awaited()
+    assert _pending_room_invites(config, _INVITEE) == {}
+    monkeypatch.setattr(lifecycle.deps.runtime, "config", config)
+    assert not lifecycle.invited_room_ids()
+
+
+@pytest.mark.asyncio
 async def test_authoritative_departure_revokes_current_invite_before_join(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

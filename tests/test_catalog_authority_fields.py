@@ -147,7 +147,6 @@ _NON_CATALOG_EDITS: dict[str, Callable[[Config], object]] = {
         "tool_trace_preview",
         ToolTracePreviewConfig(max_result_chars=256),
     ),
-    "agent.accept_invites": lambda c: setattr(c.agents["helper"], "accept_invites", False),
     "agent.automations": lambda c: setattr(c.agents["helper"], "automations", [DreamingAutomation()]),
     "agent.cold_cache": lambda c: setattr(c.agents["helper"], "cold_cache", ColdCacheConfig(enabled=True)),
     "agent.max_tool_calls_from_history": lambda c: setattr(c.agents["helper"], "max_tool_calls_from_history", 4),
@@ -225,6 +224,7 @@ _AUTHORITY_EDITS: dict[str, Callable[[Config], object]] = {
     ),
     "defaults.worker_scope": lambda c: setattr(c.defaults, "worker_scope", "user"),
     "defaults.worker_tools": lambda c: setattr(c.defaults, "worker_tools", ["shell"]),
+    "agent.accept_invites": lambda c: setattr(c.agents["helper"], "accept_invites", False),
     "agent.access": lambda c: setattr(
         c.agents["helper"],
         "access",
@@ -314,7 +314,6 @@ def test_non_catalog_field_exclusions_match_model_schemas_and_fail_closed() -> N
 @pytest.mark.parametrize("edit_name", _NON_CATALOG_EDITS)
 def test_non_catalog_config_edits_preserve_catalog_authority(tmp_path: Path, edit_name: str) -> None:
     runtime = _runtime_context(test_runtime_paths(tmp_path))
-    runtime.config.agents["helper"].rooms = [runtime.room_id]  # Disabling invites preserves configured turns only.
     current = runtime.config.model_copy(deep=True)
     _NON_CATALOG_EDITS[edit_name](current)
     assert current.model_dump() != runtime.config.model_dump()

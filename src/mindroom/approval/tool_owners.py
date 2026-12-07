@@ -108,7 +108,6 @@ _NON_CATALOG_DEFAULTS_FIELDS = frozenset(
 # any added later, stays included in `_catalog_authority` (fail-closed).
 _NON_CATALOG_AGENT_FIELDS = frozenset(
     {
-        "accept_invites",
         "automations",
         "cheap_model",
         "cold_cache",
@@ -326,8 +325,8 @@ def _catalog_authority(config: Config, agent_name: str) -> dict[str, Any] | None
 
     ``agents`` keeps only this agent's own entry (with room removals checked against the active room),
     ``personal_agents`` keeps this agent's template metadata: its ``agent`` fields and ``users`` overrides are
-    already reflected in the expanded agent entry. ``teams`` is re-checked live in ``_prepared_requester_allowed``,
-    and ``tool_approval`` is checked per called key in ``_call_approval_authority``.
+    already reflected in the expanded agent entry. The transport team's invite policy and the requester's team
+    access are checked separately, and ``tool_approval`` is checked per called key in ``_call_approval_authority``.
     Tools that consult excluded fields (``debug.log_llm_requests``, ``triggers``, ``judgments``, ``timezone``,
     ``tool_trace_preview``) read ``current_config`` live; ``thread_mode`` and ``room_thread_modes`` shape Matrix
     reply threading rather than tool permissions.
@@ -374,16 +373,10 @@ def _call_approval_authority(
     )
 
 
-def _active_room_not_removed(
-    old_rooms: list[str],
-    new_rooms: list[str],
-    context: ToolRuntimeContext,
-    *,
-    invites_disabled: bool = False,
-) -> bool:
-    """Keep the active room eligible after room removals, requiring a configured room when invites turn off."""
+def _active_room_not_removed(old_rooms: list[str], new_rooms: list[str], context: ToolRuntimeContext) -> bool:
+    """Allow dropping only known room IDs that the new list keeps or that are outside this turn."""
     dropped = set(old_rooms).difference(new_rooms)
-    if not dropped and not invites_disabled:
+    if not dropped:
         return True
 
     def is_room_id(room: str) -> bool:
@@ -392,9 +385,7 @@ def _active_room_not_removed(
     retained = set(resolve_room_aliases(new_rooms, context.runtime_paths))
     active = resolve_room_id(context.room_id, context.runtime_paths)
     active_resolved = is_room_id(active)
-    if invites_disabled and not (active_resolved and active in retained):
-        return False
-    return not dropped or all(
+    return all(
         is_room_id(room) and (room in retained or (active_resolved and room != active))
         for room in resolve_room_aliases(list(dropped), context.runtime_paths)
     )
@@ -422,6 +413,11 @@ def check_prepared_catalog_authority(catalog: PreparedAgentToolCatalog, *, key: 
             else config_plugins(current, context.runtime_paths)
         ).tools
     else:
+        recipient = context.recipient
+        if (original_team := context.config.teams.get(recipient)) is not None:
+            current_team = current.teams.get(recipient)
+            if current_team is None or current_team.accept_invites != original_team.accept_invites:
+                raise PermissionError(msg)
         old_tools = context.plugins.tools
         current_tools = config_plugins(current, context.runtime_paths).tools
     old_agent, current_agent = context.config.agents.get(actor), current.agents.get(actor)
@@ -430,12 +426,7 @@ def check_prepared_catalog_authority(catalog: PreparedAgentToolCatalog, *, key: 
         or current_agent is None
         or (
             not isinstance(context, DetachedToolRuntime)
-            and not _active_room_not_removed(
-                old_agent.rooms,
-                current_agent.rooms,
-                context,
-                invites_disabled=bool(old_agent.accept_invites) and not current_agent.accept_invites,
-            )
+            and not _active_room_not_removed(old_agent.rooms, current_agent.rooms, context)
         )
         or _call_approval_authority(current, current_tools, key, catalog)
         != _call_approval_authority(context.config, old_tools, key, catalog)
@@ -461,12 +452,7 @@ def _prepared_requester_allowed(catalog: PreparedAgentToolCatalog, config: Confi
                     team is None
                     or actor not in original_team.agents
                     or actor not in team.agents
-                    or not _active_room_not_removed(
-                        original_team.rooms,
-                        team.rooms,
-                        context,
-                        invites_disabled=bool(original_team.accept_invites) and not team.accept_invites,
-                    )
+                    or not _active_room_not_removed(original_team.rooms, team.rooms, context)
                 ):
                     return False
             # Use the original relationship: a newly configured team cannot grant access to a prepared call.

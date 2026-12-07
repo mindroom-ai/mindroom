@@ -816,11 +816,15 @@ class BotRoomLifecycle:
                 return
             sender = allowed_sender
 
-            if not joined and not await self._join_current_invitation(room.room_id, sender):
-                # The invitation was withdrawn or replaced before the join; a
-                # replacement keeps its own entry for its own handler.
-                await self._forget_pending_room_invite(room.room_id, expected_sender=sender)
-                return
+            if not joined:
+                if not await self._join_current_invitation(room.room_id, sender):
+                    # The invitation was withdrawn or replaced before the join; a
+                    # replacement keeps its own entry for its own handler.
+                    await self._forget_pending_room_invite(room.room_id, expected_sender=sender)
+                    return
+                if not (self._should_accept_invite() and self._inviter_allowed(sender)):
+                    await self._finish_revoked_invite_join(room.room_id, sender)
+                    return
 
             self._logger().info("Joined room", room_id=room.room_id)
             await self._remember_invited_room(room.room_id)
@@ -828,6 +832,15 @@ class BotRoomLifecycle:
                 await self._send_managed_room_notice(room, sender)
             await self._room_joined(room.room_id)
             await self._forget_pending_room_invite(room.room_id, expected_sender=sender)
+
+    async def _finish_revoked_invite_join(self, room_id: str, sender: str) -> None:
+        """Undo a join that lost its invite grant unless the room can stay independently."""
+        await self._forget_pending_room_invite(room_id, expected_sender=sender)
+        if room_id in self.deps.get_configured_rooms():
+            await self._room_joined(room_id)
+        elif not await self._is_contact_room(room_id):
+            await self.forget_invited_room(room_id)
+            await self.deps.change_membership(room_id, "leave")
 
     async def _is_contact_room(self, room_id: str) -> bool:
         """Return whether contact handling owns this bot's use of the room, or cannot be ruled out."""
@@ -934,7 +947,8 @@ class BotRoomLifecycle:
                 return
             await self.forget_invited_room(room_id)
             if joined:
-                await self.deps.change_membership(room_id, "leave")
+                if room_id not in self.deps.get_configured_rooms() and not await self._is_contact_room(room_id):
+                    await self.deps.change_membership(room_id, "leave")
             elif not listing_is_allowed():
                 await self._clear_join_decrypt_notice_fence(room_id)
             else:
