@@ -115,7 +115,11 @@ def connect_by_name(path: Path, *, timeout: float = BUSY_TIMEOUT_SECONDS, create
     Links above the sessions directory are followed, as the store follows them.
     """
     expected = _expected_database_path(path)
-    connection = _connect_writable_database(path, timeout=timeout, create=create)
+    connection = (
+        connect_conversation_database(path, timeout=timeout)
+        if create
+        else _connect_writable_database(path, timeout=timeout, create=False)
+    )
     return _verify_database_path(connection, path, expected)
 
 
