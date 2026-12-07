@@ -1986,6 +1986,31 @@ async def test_node_inspection_exports_full_typed_payload(
 
 
 @pytest.mark.asyncio
+async def test_node_inspection_exports_spill_without_padding_past_the_byte_limit(
+    stack: WorkflowStack,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A typed spill that fits the export cap must not be rejected because of indentation."""
+    monkeypatch.setattr(store_module, "_MAX_INLINE_RESULT_BYTES", 1024)
+    result = {"rows": [[index, True, None] for index in range(500)]}
+    node = await _stored_inspection_node(stack, result)
+    max_bytes = 30_000
+    assert node.result_file is not None
+    assert (stack.store.directory / node.result_file).stat().st_size <= max_bytes
+    read = _wrapped_node_reader(stack, ToolOutputFilePolicy(tmp_path, max_bytes=max_bytes))
+
+    with tool_runtime_context(stack.context):
+        receipt = (await read(node_id=f"n{node.seq}", mindroom_output_path="node.json"))["mindroom_tool_output"]
+
+    assert receipt["status"] == "saved_to_file", receipt
+    saved = (tmp_path / "node.json").read_bytes()
+    detail = json.loads(saved)
+    assert detail["result"] == result
+    assert len(saved) <= max_bytes < len(json.dumps(detail, indent=2, ensure_ascii=False).encode())
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("problem", ["missing", "corrupt", "oversized"])
 async def test_node_inspection_refuses_unreadable_or_oversized_spills(
     stack: WorkflowStack,

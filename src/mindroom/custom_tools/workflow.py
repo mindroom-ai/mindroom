@@ -876,7 +876,7 @@ def _serialize_full_node_detail(store: WorkflowRunStore, node: WorkflowNode, max
             raise WorkflowRunStoreError(msg) from None
     else:
         detail["result"] = node.result
-    return json.dumps(detail, indent=2, ensure_ascii=False)
+    return json.dumps(detail, ensure_ascii=False, separators=(",", ":"))
 
 
 def _node_preview(value: object, *, truncated: bool = False) -> tuple[object, bool]:
