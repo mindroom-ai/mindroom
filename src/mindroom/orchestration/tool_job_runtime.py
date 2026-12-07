@@ -64,7 +64,7 @@ from mindroom.tool_jobs.runtime import (
     parent_channel,
     register_background_runtime,
 )
-from mindroom.tool_system.context_scope import get_tool_runtime_context
+from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.settings import ToolConfigOverrideError
@@ -445,6 +445,26 @@ class ToolJobRuntimeCoordinator:
             return  # Every action checks its exact stored owner through the runtime.
 
         config = self.config_provider()
+        if tool.sandboxed and get_tool_runtime_context() is None and (detached := get_detached_requester_context()):
+            if (
+                detached.runtime_paths != self.runtime_paths
+                or detached.requester_id != owner.requester_id
+                or (live := detached.config_provider()) is None
+            ):
+                _refuse_execution(owner, tool, constructed_toolkit=None, reason="detached_authority_unavailable")
+            # The API can publish a save before the coordinator applies it. Neither snapshot may override a denial.
+            if live is not config:
+                self._authorize_execution_for_config(live, owner, tool, arguments)
+        self._authorize_execution_for_config(config, owner, tool, arguments)
+
+    def _authorize_execution_for_config(
+        self,
+        config: Config,
+        owner: ToolExecutionIdentity,
+        tool: JobTool,
+        arguments: Mapping[str, Any] | None,
+    ) -> None:
+        """Check the retained function against one source of live authority."""
         edges = active_delegation_edges(owner)
         construction = tool.authority.get("construction")
         constructed_name = (

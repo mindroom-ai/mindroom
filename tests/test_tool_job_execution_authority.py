@@ -217,12 +217,12 @@ async def test_execution_authorizers_are_scoped_to_runtime(tmp_path: Path) -> No
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("revoke_placement_only", [False, True], ids=["tool-grant", "worker-placement"])
-@pytest.mark.parametrize("detached", [False, True], ids=["matrix", "openai-compat"])
-async def test_sandbox_child_rechecks_shell_grant_after_hooks_with_jobs_disabled(
+@pytest.mark.parametrize("authority", ["matrix", "api-first", "coordinator-first", "api-unavailable", "no-authorizer"])
+async def test_sandbox_child_rechecks_shell_grant_after_hooks_with_jobs_disabled(  # noqa: PLR0915 - exercise real tool hooks and both runtime scopes
     tmp_path: Path,
     *,
     revoke_placement_only: bool,
-    detached: bool,
+    authority: str,
 ) -> None:
     """Revoking a retained worker proxy's grant during its before-call hook blocks entry into its body."""
     config = managed_team_config(tmp_path)
@@ -236,14 +236,21 @@ async def test_sandbox_child_rechecks_shell_grant_after_hooks_with_jobs_disabled
         revoked.agents["worker"].tools = []
     live = config
     coordinator = team_coordinator(tmp_path, config)
-    coordinator.config_provider = lambda: live
+    coordinator.config_provider = lambda: live if authority in {"matrix", "coordinator-first"} else config
     paths = coordinator.runtime_paths
+
+    def api_config() -> Config | None:
+        if authority == "coordinator-first":
+            return config
+        return None if authority == "api-unavailable" and live is revoked else live
 
     @hook(EVENT_TOOL_BEFORE_CALL)
     async def revoke(context: ToolBeforeCallContext) -> None:
         nonlocal live
         if context.arguments["args"] == "echo revoke":
             live = revoked
+            if authority == "no-authorizer":
+                await coordinator.stop()
 
     plugin = SimpleNamespace(
         name="revoke",
@@ -261,7 +268,7 @@ async def test_sandbox_child_rechecks_shell_grant_after_hooks_with_jobs_disabled
         agent_name="worker",
         hook_registry=registry,
     )
-    if detached:
+    if authority != "matrix":
         owner = replace(owner, channel="openai_compat", room_id=None, thread_id=None, resolved_thread_id=None)
         assert owner.requester_id is not None
         scope = detached_authority_scope(
@@ -269,7 +276,7 @@ async def test_sandbox_child_rechecks_shell_grant_after_hooks_with_jobs_disabled
                 requester_id=owner.requester_id,
                 runtime_paths=paths,
                 config=config,
-                config_provider=lambda: live,
+                config_provider=api_config,
                 agent_reply_memberships=coordinator.agent_reply_memberships,
                 budget_monitor=None,
                 hooks=context.hooks,
@@ -306,7 +313,7 @@ async def test_sandbox_child_rechecks_shell_grant_after_hooks_with_jobs_disabled
             result = await run_tool_call(shell, {"args": "echo revoke"}, call, middleware=middleware)
         assert allowed.succeeded, allowed.error
         assert live is revoked
-        assert isinstance(result.error, JobAccessError)
+        assert isinstance(result.error, PermissionError if authority == "no-authorizer" else JobAccessError)
         body.assert_awaited_once_with(args="echo ok")
     finally:
         await coordinator.stop()

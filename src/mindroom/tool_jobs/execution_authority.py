@@ -125,3 +125,10 @@ def check_current_execution_authority(*, arguments: Mapping[str, Any] | None = N
         # Only the entering call is checked with its accepted arguments; an enclosing grant keeps its own call's.
         accepted = arguments if arguments is not None and current.entering else current.call.arguments
         authorize(current.owner, current.call.tool, accepted)
+    elif (
+        current.call.tool.sandboxed
+        and current.owner.channel == "openai_compat"
+        and current.owner.requester_id is not None
+    ):
+        msg = "The sandbox tool grant cannot be revalidated without a live authorizer"
+        raise PermissionError(msg)
