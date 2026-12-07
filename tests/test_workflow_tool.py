@@ -1965,6 +1965,7 @@ async def test_workflow_help_teaches_the_sdk_and_lists_available_agents_models_a
             "tool",
             "phase",
             "log",
+            "status",
             "run",
             "send",
             "inbox",

@@ -67,6 +67,7 @@ def run_source(sdk: ModuleType, tmp_path: Path) -> Callable[[str], None]:
         ("spawn", ("peer",)),
         ("phase", ("work",)),
         ("log", ("ready",)),
+        ("status", ("ready",)),
         ("now", ()),
         ("random", ()),
         ("ask_user", ("Ready?",)),
@@ -395,6 +396,20 @@ def test_log_shows_a_progress_line_and_sends_the_capability(gateway: FakeWorkflo
     assert TOKEN != "another-token"  # noqa: S105
     with pytest.raises(sdk.WorkflowError, match="Workflow run not found"):
         sdk.log("unauthorized")
+
+
+@pytest.mark.usefixtures("in_main")
+def test_status_sends_progress_and_clears_it_without_creating_nodes(
+    gateway: FakeWorkflowGateway,
+    sdk: ModuleType,
+) -> None:
+    """Status is a run-level update, not a replayed call or a log entry."""
+    assert "status" in sdk.__all__
+    sdk.status("  Checking samples. \n")
+    sdk.status(None)
+    sdk.status("")
+    assert gateway.status_updates == ["Checking samples.", None, None]
+    assert gateway.nodes == gateway.logs == []
 
 
 @pytest.mark.usefixtures("in_main")

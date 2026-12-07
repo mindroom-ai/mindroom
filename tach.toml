@@ -3836,6 +3836,7 @@ expose = [
     "sleep_until",
     "spawn",
     "state",
+    "status",
     "tool",
 ]
 
@@ -4181,6 +4182,7 @@ expose = [
     "resolve_source",
     "run_info",
     "saved_source",
+    "set_status",
     "settle_from_handle",
     "start_gated",
     "submit_node",
@@ -4265,6 +4267,7 @@ expose = [
     "WORKFLOWS_DIR",
     "list_saved",
     "save_source",
+    "source_description",
     "validate_workflow_name",
 ]
 
@@ -4275,6 +4278,8 @@ depends_on = [
     "mindroom.live_frames.workflow",
     "mindroom.matrix.event_types",
     "mindroom.script_runs.faults",
+    "mindroom.script_runs.models",
+    "mindroom.script_runs.store",
     "mindroom.workflow_runs.answers",
     "mindroom.workflow_runs.graph",
     "mindroom.workflow_runs.interactions",
@@ -20592,6 +20597,7 @@ depends_on = [
     "mindroom.workflow_runs.limits",
     "mindroom.workflow_runs.models",
     "mindroom.workflow_runs.nodes",
+    "mindroom.workflow_runs.saved",
     "mindroom.workflow_runs.store",
     "mindroom.tool_jobs.settings",
     "mindroom.approval.tool_approval",

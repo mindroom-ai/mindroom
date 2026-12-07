@@ -74,13 +74,14 @@ workflow_read(action="help")
 workflow_read(action="list")
 workflow_read(action="get", run_id=..., nodes="active", messages=False, include_source=False)
 workflow_read(action="node", run_id=..., node_id="n4")
-workflow_write(action="start", source=None, path=None, name=None, args=None, title=None, max_concurrent=16, resource_profile=None, max_cost_usd=None)
+workflow_write(action="start", source=None, path=None, name=None, args=None, title=None, description=None, max_concurrent=16, resource_profile=None, max_cost_usd=None)
 workflow_write(action="cancel", run_id=...)
 workflow_write(action="resume", run_id=..., source=None, path=None, rerun=None, max_cost_usd=None)
 workflow_write(action="save", run_id=..., name=..., description=None)
 ```
 
 - `action="start"` takes exactly one of `source` (inline Python), `path` (a file in the agent's workspace), or `name` (a saved workflow under `workflows/<name>.py`) and returns `{job_id, run_id, status, title}` at once.
+  `description` explains the goal on the run card and defaults to the first non-empty line of the script's module docstring.
   The report reaches the agent through the [background job](agent-orchestration.md#background-jobs) of the run, in full; a failed run delivers the last 4 KiB of the script's output and traceback.
   `max_cost_usd` stops the run as `interrupted` at that cost so it can be resumed with a higher limit; see [Cost Limit](#cost-limit).
   Start and edited resume compile the resolved Python before changing a run or launching a worker, reporting syntax errors and obvious `main(args)` mistakes without executing the script.
@@ -164,6 +165,7 @@ def main(args):
 - `sleep_until(when)` pauses only the calling branch until a timezone-aware `datetime` or an ISO 8601 timestamp with a timezone.
   Use a fixed timestamp or derive it from workflow `now()` so the deadline does not move on replay.
 - `phase(title)` groups the calls that follow, and `log(text)` adds a progress line to the run.
+- `status(text)` replaces the progress text on the live run card without adding a log entry; `status(None)` or `status("")` clears it.
 - `run(name, args=None)` executes the saved workflow `workflows/<name>.py` inline inside the current run and returns what its `main(args)` returns; see [Saved Workflows](#saved-workflows).
 - `now()` returns the current UTC time and `random()` a float in `[0, 1)`; both are saved, so a resumed run gets the same values again.
 - `shell(..., cached=False)` and `tool(..., cached=False)` run again on every resume; use it for a check of something outside the run.
@@ -689,11 +691,11 @@ One script process runs for at most 30 days; a run with working time left then c
 ## Saved Workflows
 
 A saved workflow is a Python file at `workflows/<name>.py` in the agent's workspace, where `<name>` matches `[a-z0-9][a-z0-9_-]{0,63}`.
-Its description is the first line of its module docstring, and an optional top-level literal `ARGS = {"base": "Branch to compare against"}` documents its arguments.
+Its description is the first non-empty line of its module docstring, and an optional top-level literal `ARGS = {"base": "Branch to compare against"}` documents its arguments.
 `workflow_read(action="list")` and the `!workflows` command read both with Python's `ast` module and never import or execute the file.
 
 - `workflow_write(action="save", run_id=..., name=..., description=None)` writes an owned run's script to `workflows/<name>.py` through a confined, atomic, no-clobber write.
-  When the script has no module docstring and `description` is given, MindRoom adds one.
+  If the script has no module docstring, MindRoom adds one from the explicit `description` or, when omitted, the run's description.
   Saving the exact same content again succeeds; if the file already exists with different content, it refuses with `workflows/<name>.py already exists with different content. Pick another name or edit the file.`
 - `workflow_write(action="start", name=...)` reads `workflows/<name>.py` through the same confined, no-follow path check as `path=` and snapshots the bytes at start, so later edits do not affect a running attempt.
 - Inside a script, `run(name, args=None)` fetches `workflows/<name>.py` from the workflow gateway, which snapshots the file's bytes and SHA-256 once per attempt.

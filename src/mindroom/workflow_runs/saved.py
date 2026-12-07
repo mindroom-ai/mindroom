@@ -22,6 +22,7 @@ __all__ = [
     "SavedWorkflow",
     "list_saved",
     "save_source",
+    "source_description",
     "validate_workflow_name",
 ]
 
@@ -110,13 +111,28 @@ def save_source(
                 raise ValueError(_EXISTS_MESSAGE.format(name=name)) from None
 
 
-def _parse_metadata(raw: bytes) -> tuple[str, dict[str, str]]:
+def source_description(source: str | bytes) -> str | None:
+    """Read the first non-empty line of a workflow's module docstring without executing the source."""
+    tree = _parse_module(source)
+    return _module_description(tree) if tree is not None else None
+
+
+def _parse_module(source: str | bytes) -> ast.Module | None:
     try:
-        tree = ast.parse(raw.decode("utf-8-sig"))
+        return ast.parse(source.decode("utf-8-sig") if isinstance(source, bytes) else source.removeprefix("\ufeff"))
     except (SyntaxError, UnicodeDecodeError):
-        return "", {}
+        return None
+
+
+def _module_description(tree: ast.Module) -> str | None:
     raw_doc = ast.get_docstring(tree)
-    description = next((line.strip() for line in raw_doc.splitlines() if line.strip()), "") if raw_doc else ""
+    return next((line.strip() for line in raw_doc.splitlines() if line.strip()), None) if raw_doc else None
+
+
+def _parse_metadata(raw: bytes) -> tuple[str, dict[str, str]]:
+    tree = _parse_module(raw)
+    if tree is None:
+        return "", {}
     values: list[ast.expr] = [
         value
         for stmt in tree.body
@@ -134,7 +150,7 @@ def _parse_metadata(raw: bytes) -> tuple[str, dict[str, str]]:
                 isinstance(k, str) and isinstance(v, str) for k, v in evaluated.items()
             ):
                 args = dict(evaluated)
-    return description, args
+    return _module_description(tree) or "", args
 
 
 def _with_docstring(source: str, description: str) -> str:
