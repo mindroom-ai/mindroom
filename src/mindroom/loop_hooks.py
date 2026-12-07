@@ -158,8 +158,7 @@ def agent_loop_hooks(
     """
     jobs = build.tool_jobs
     agent_name = build.spec.id
-    before_compaction: tuple[BeforeRequestHook, ...] = ()
-    before_checkpoint: tuple[BeforeRequestHook, ...] = ()
+    optional_input = None
     after_turn: tuple[AfterTurnHook, ...] = ()
     continue_after_text = (child_steering_continue_hook(),)
     if mail_hooks := peer_mail_hooks(
@@ -169,10 +168,9 @@ def agent_loop_hooks(
         model_name=turn.model_name,
         history_inputs=turn.history_inputs,
         execution_identity=turn.execution_identity,
+        storage=turn.storage,
     ):
-        unstage, stage, acknowledge, continue_for_mail = mail_hooks
-        before_compaction = (unstage,)
-        before_checkpoint = (stage,)
+        optional_input, acknowledge, continue_for_mail = mail_hooks
         after_turn = (acknowledge,)
         continue_after_text = (*continue_after_text, continue_for_mail)
     hooks = _loop_hooks(
@@ -192,14 +190,14 @@ def agent_loop_hooks(
         job_notices_for=jobs.name if jobs is not None and jobs.depth == 0 and not jobs.inline_only else None,
         queued_notices=queued_notices,
         steering=steering,
-        before_compaction=(*before_compaction, child_steering_before_request_hook()),
-        before_checkpoint=before_checkpoint,
+        before_compaction=(child_steering_before_request_hook(),),
         continue_after_text=continue_after_text,
     )
     # First, so a delegated child's usage shows before a compaction the request may wait for.
     hooks = replace(
         hooks,
         before_request=(child_usage_hook(turn.config), *hooks.before_request),
+        optional_input=optional_input,
         after_turn=(*after_turn, *hooks.after_turn),
     )
     memory_copy = turn.memory_copy
@@ -279,7 +277,6 @@ def _loop_hooks(
     tool_hook_registry: HookRegistry | None = None,
     batch_hook_agent_name: str | None = None,
     before_compaction: tuple[BeforeRequestHook, ...] = (),
-    before_checkpoint: tuple[BeforeRequestHook, ...] = (),
     continue_after_text: tuple[ContinueAfterTextHook, ...] = (),
 ) -> LoopHooks:
     """Return the hooks of one run or resume, in the order the loop applies them before each request.
@@ -290,9 +287,8 @@ def _loop_hooks(
     stays silent never compacts or requests; the bound approval receipt then joins the messages of a run that reads
     it, before its first request as a reader; in-turn tool-image pruning next batch-prunes older seen tool images
     unless the route enforces strict thinking prefixes or a fallback already answered in this turn. Parent steering
-    joins before mid-turn compaction sizes the request. After compaction, eligible workflow children stage peer mail
-    within the remaining budget. The checkpoint saves the run's settled input, and saves again before each tool
-    batch runs. Queued-message notices follow every tool batch and a resume's entry when
+    joins before mid-turn compaction sizes the request. The checkpoint then saves the run's settled input and saves
+    again before each tool batch runs. Queued-message notices follow every tool batch and a resume's entry when
     ``queued_notices`` is on. A ``steering`` run can end at such a
     batch or before a model request commits; the run hears of the ended jobs of
     ``job_notices_for`` after each batch.
@@ -346,7 +342,6 @@ def _loop_hooks(
             show_tool_limit=show_tool_limit,
         ),
     )
-    before_request.extend(before_checkpoint)
     checkpoint = checkpoint_hooks(turn.storage, on_saved=acknowledge_saved_run) if turn.checkpoints else None
     if checkpoint is not None:
         before_request.append(checkpoint.before_request)

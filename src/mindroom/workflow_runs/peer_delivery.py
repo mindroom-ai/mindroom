@@ -10,7 +10,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 from mindroom.agent_cli.lifetime import current_cli_lifetime
-from mindroom.agent_loop.model_loop import ContinueText, PassText, SendRequest
+from mindroom.agent_loop.model_loop import ContinueText, PassText
 from mindroom.approval.tool_approval import tool_may_require_approval, toolkit_approval_alias
 from mindroom.approval.tool_owners import agent_rooms_preserved, check_prepared_catalog_authority
 from mindroom.background_tasks import run_coroutine_until_complete
@@ -18,6 +18,7 @@ from mindroom.delegation.lifecycle import running_child_run
 from mindroom.delegation.state import child_execution_identity
 from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.history.request_size import request_sizer
+from mindroom.history.run_checkpoint import save_run_checkpoint
 from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message, is_own_model_message
 from mindroom.tool_jobs.instances import get_background_runtime
@@ -35,9 +36,9 @@ if TYPE_CHECKING:
     from mindroom.agent_loop.build import AgentBuild
     from mindroom.agent_loop.model_loop import (
         AfterTurnHook,
-        BeforeRequestHook,
         ContinueAfterTextHook,
         LoopState,
+        OptionalInputHook,
         TextContinuation,
     )
     from mindroom.config.main import Config
@@ -47,6 +48,9 @@ if TYPE_CHECKING:
     from mindroom.history.types import HistoryPreparationInputs
     from mindroom.llm.provider import ModelRequest, TurnCompleted
     from mindroom.llm.runs import RunRecord
+    from mindroom.run_storage import RunStorage
+    from mindroom.session_storage.store import ConversationStore
+    from mindroom.session_storage.types import ConversationSession
     from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from mindroom.workflow_runs.engine import WorkflowEngine
@@ -55,6 +59,7 @@ if TYPE_CHECKING:
 __all__ = [
     "peer_continuation_answer",
     "peer_mail_hooks",
+    "reconcile_peer_delivery",
     "workflow_peer_engine",
     "workflow_peer_engine_scope",
 ]
@@ -62,6 +67,7 @@ __all__ = [
 _PEER_ENGINE: ContextVar[WorkflowEngine | None] = ContextVar("headless_workflow_peer_engine", default=None)
 _PEER_CONTINUED = "workflow_peer_continued"
 _PEER_CONTINUED_ANSWER = "workflow_peer_continued_answer"
+_PEER_RECEIPT = "workflow_peer_ack_seqs"
 _MAIL_HEADER = "Unread workflow peer messages:\n"
 _PEER_READER = ToolKey("workflow_peers", "read_peer_messages")
 
@@ -201,10 +207,28 @@ def _delivery(
     return _Delivery(inbox, fitted, tuple(seqs)) if fitted is not None else None
 
 
-async def _acknowledge(state: LoopState, delivery: _Delivery) -> None:
-    store, run_id, reader, _names = delivery.inbox
-    await asyncio.to_thread(ack_unread, store, run_id, reader, delivery.seqs)
-    state.staged_message_ids.discard(delivery.message.id)
+async def _commit_delivery(
+    state: LoopState,
+    delivery: _Delivery,
+    transcript: ConversationStore,
+    session: ConversationSession,
+) -> None:
+    """Save the accepted turn and its receipt before committing the cursor in the separate workflow store."""
+    metadata = state.record.metadata = {**(state.record.metadata or {}), _PEER_RECEIPT: list(delivery.seqs)}
+    checkpoint = replace(state.record, messages=list(state.history_messages))
+    if await save_run_checkpoint(transcript, session, checkpoint) == "written":
+        store, run_id, reader, _names = delivery.inbox
+        await asyncio.to_thread(ack_unread, store, run_id, reader, delivery.seqs)
+    metadata.pop(_PEER_RECEIPT)
+
+
+async def reconcile_peer_delivery(child: DelegationChild, record: RunRecord) -> None:
+    """Finish a saved acknowledgement if the primary died before committing the workflow cursor."""
+    seqs = (record.metadata or {}).get(_PEER_RECEIPT)
+    if not seqs or (inbox := await _inbox(child)) is None:
+        return
+    store, run_id, reader, _names = inbox
+    await asyncio.to_thread(ack_unread, store, run_id, reader, seqs)
 
 
 def _live_input_limit(
@@ -232,10 +256,17 @@ def peer_mail_hooks(  # noqa: C901 - Counts branches across the independent hook
     model_name: str,
     history_inputs: HistoryPreparationInputs | None,
     execution_identity: ToolExecutionIdentity | None,
-) -> tuple[BeforeRequestHook, BeforeRequestHook, AfterTurnHook, ContinueAfterTextHook] | None:
+    storage: RunStorage | None,
+) -> tuple[OptionalInputHook, AfterTurnHook, ContinueAfterTextHook] | None:
     """Stage mail when the child offers an ungated read and acknowledge it only once the model answers."""
-    if (reader := _offered_peer_reader(build)) is None:
+    if (
+        storage is None
+        or (transcript := storage.store) is None
+        or storage.usage_kind is not None
+        or (reader := _offered_peer_reader(build)) is None
+    ):
         return None
+    session = storage.session
     initial_inputs = history_inputs or resolve_history_preparation_inputs(
         config=config,
         history_settings=build.history_settings,
@@ -259,6 +290,7 @@ def peer_mail_hooks(  # noqa: C901 - Counts branches across the independent hook
                 runtime_paths,
                 detached_registry=build.tool_hook_registry,
                 live=live,
+                provider_facing=build.surface.mode != "minimal",
             )
             or not _managed_peer_read_allowed(build, runtime_paths)
         ):
@@ -279,43 +311,27 @@ def peer_mail_hooks(  # noqa: C901 - Counts branches across the independent hook
         mask = await given_secret_masker(identity, context.runtime_paths if context is not None else runtime_paths)
         return await asyncio.to_thread(_delivery, inbox, sizer, state.request(), limit, mask, first_only=first_only)
 
-    async def unstage(state: LoopState) -> SendRequest:
-        # Only mail accepted on an earlier step belongs in the next step's compaction input.
-        nonlocal staged
-        if staged is not None:
-            message_id = staged.message.id
-            state.messages[:] = [m for m in state.messages if m.id != message_id]
-            state.staged_message_ids.discard(message_id)
-            staged = None
-        return SendRequest()
-
-    async def stage(state: LoopState) -> SendRequest:
+    async def stage(state: LoopState) -> Message | None:
         nonlocal staged
         # An unacknowledged batch is still in the inbox unless it was withdrawn in the meantime.
         staged = await load_delivery(state)
-        if staged is not None:
-            state.messages.append(staged.message)
-            state.staged_message_ids.add(staged.message.id)
-        return SendRequest()
+        return staged.message if staged is not None else None
 
-    async def acknowledge(state: LoopState, _request: ModelRequest, answer: Message) -> None:
-        nonlocal staged
+    async def acknowledge(state: LoopState, request: ModelRequest, answer: Message) -> None:
         metadata = state.record.metadata
         text = answer.get_content_string()
         has_text = bool(text.strip())
         if metadata is not None and metadata.get(_PEER_CONTINUED) and has_text:
             metadata[_PEER_CONTINUED_ANSWER] = text
-        if staged is None or not (answer.tool_calls or has_text):
-            return
-        # Make the mail replayable along with the accepted turn even if an orderly shutdown interrupts the hook.
-        await run_coroutine_until_complete(_acknowledge(state, staged))
-        staged = None
+        if staged is not None and request.optional_tail_id == staged.message.id and (answer.tool_calls or has_text):
+            await run_coroutine_until_complete(_commit_delivery(state, staged, transcript, session))
 
     async def continue_for_mail(state: LoopState, turn: TurnCompleted) -> TextContinuation:
         metadata = state.record.metadata or {}
         if (
             not state.can_request
             or metadata.get(_PEER_CONTINUED)
+            or turn.omitted_optional_tail
             or not (text := turn.message.get_content_string()).strip()
         ):
             return PassText()
@@ -325,7 +341,7 @@ def peer_mail_hooks(  # noqa: C901 - Counts branches across the independent hook
         state.record.metadata = {**metadata, _PEER_CONTINUED: True, _PEER_CONTINUED_ANSWER: text}
         return ContinueText()
 
-    return unstage, stage, acknowledge, continue_for_mail
+    return stage, acknowledge, continue_for_mail
 
 
 def peer_continuation_answer(record: RunRecord, *, structured: bool) -> str:

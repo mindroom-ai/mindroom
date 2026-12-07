@@ -430,6 +430,7 @@ def implicit_tool_read_allowed(
     *,
     detached_registry: HookRegistry | None,
     live: Config | None,
+    provider_facing: bool = False,
 ) -> bool:
     """Allow a read without a tool call only when no call policy could gate or transform its default result."""
     fallback = HookBindings() if detached_registry is None else HookBindings(registry=detached_registry)
@@ -441,6 +442,8 @@ def implicit_tool_read_allowed(
         origin=None,
     )
     events = (EVENT_TOOL_BEFORE_CALL, EVENT_TOOL_ENVIRONMENT, EVENT_TOOL_RESULT_TRANSFORM)
+    if provider_facing:
+        events = (*events, EVENT_TOOL_BEFORE_BATCH)
     if resolved.restriction_denial(function, {}) is not None or any(map(resolved.hooks.registry.has_hooks, events)):
         return False
     # Without pinned context hooks, also honor policies added since the tools were assembled.

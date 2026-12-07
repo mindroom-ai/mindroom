@@ -185,6 +185,9 @@ async def _sendable(
             to_mode=provider.capabilities.structured_output,
         )
         fits = await asyncio.to_thread(_fits, provider, sent, member.context_window)
+        if not fits and sent.optional_tail_id is not None:
+            sent = sent.without_optional_tail()
+            fits = await asyncio.to_thread(_fits, provider, sent, member.context_window)
     except Exception as error:
         logger.warning(
             "model_fallback_skipped",
@@ -249,6 +252,7 @@ async def fallback_stream(  # noqa: C901 - one linear loop over attempts and the
         if target is None:
             continue
         provider, sent = target
+        omitted_optional_tail = request.optional_tail_id is not None and sent.optional_tail_id is None
         _log_fallback(failure, to_model=member.name)
         committed = False
         usage = ReportedUsage()
@@ -270,7 +274,10 @@ async def fallback_stream(  # noqa: C901 - one linear loop over attempts and the
                             attempt_rewritten=True,
                             fallback_model=member.name,
                         )
-                    yield event
+                    if omitted_optional_tail and isinstance(event, TurnCompleted):
+                        yield replace(event, omitted_optional_tail=True)
+                    else:
+                        yield event
         except ProviderError as error:
             defer_transient = request.overrides.transient_retries == "caller" and error.retryable
             can_fail_over = not pinned and fails_over(error) and not defer_transient

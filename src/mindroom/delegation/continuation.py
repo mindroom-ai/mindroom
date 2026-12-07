@@ -36,6 +36,7 @@ from mindroom.tool_jobs.runtime import waited_for_approval, waited_for_user
 from mindroom.tool_system.events import format_tool_completed_event
 from mindroom.tool_system.runtime_context import live_plugins, require_tool_runtime_context
 from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT
+from mindroom.workflow_runs.peer_delivery import reconcile_peer_delivery
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -94,6 +95,9 @@ async def continued_subagent_job(job: BackgroundJob, runtime: ToolJobRuntime) ->
     if isinstance(sent, str):
         return sent
     prompt, paused, run = sent
+    # The stopped turn's transcript has been recovered, and this context owns its workflow store.
+    if run is not None:
+        await reconcile_peer_delivery(child, run)
     authorized = _authorize_continuation(
         child,
         prompt,

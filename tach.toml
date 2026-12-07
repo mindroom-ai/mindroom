@@ -4095,6 +4095,7 @@ depends_on = [
     "mindroom.approval.tool_owners",
     "mindroom.history.policy",
     "mindroom.history.request_size",
+    "mindroom.history.run_checkpoint",
     "mindroom.tool_jobs.instances",
     "mindroom.tool_jobs.runtime",
     "mindroom.tool_system.plugins",
@@ -4112,6 +4113,7 @@ depends_on = [
 visibility = [
     "mindroom._headless_workflow",
     "mindroom.custom_tools.workflow_peers",
+    "mindroom.delegation.continuation",
     "mindroom.loop_hooks",
     "mindroom.workflow_runs.agent_nodes",
 ]
@@ -4121,6 +4123,7 @@ from = ["mindroom.workflow_runs.peer_delivery"]
 expose = [
     "peer_continuation_answer",
     "peer_mail_hooks",
+    "reconcile_peer_delivery",
     "workflow_peer_engine",
     "workflow_peer_engine_scope",
 ]
@@ -14871,6 +14874,7 @@ depends_on = [
     "mindroom.tool_system.events",
     "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.tool_function",
+    "mindroom.workflow_runs.peer_delivery",
 ]
 visibility = ["mindroom.orchestration.tool_job_runtime"]
 
@@ -16524,6 +16528,7 @@ visibility = [
     "mindroom.delegation.continuation",
     "mindroom.agent_cli.cli_approval_recovery",
     "mindroom.approval.execution",
+    "mindroom.workflow_runs.peer_delivery",
 ]
 
 [[modules]]

@@ -12,6 +12,7 @@ import time
 from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -42,10 +43,13 @@ from mindroom.history.conversation_text import utterances
 from mindroom.history.request_size import request_sizer
 from mindroom.history.summary_message import is_compaction_summary
 from mindroom.hooks.decorators import hook
-from mindroom.hooks.types import EVENT_TOOL_BEFORE_CALL
+from mindroom.hooks.types import EVENT_TOOL_BEFORE_BATCH, EVENT_TOOL_BEFORE_CALL
+from mindroom.llm.errors import ProviderUnavailable
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import TurnCompleted
 from mindroom.orchestration import tool_job_runtime as coordinator_module
+from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
+from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.redaction import REDACTED
 from mindroom.tool_jobs.execution import wait_mode
 from mindroom.tool_jobs.runtime import JobAccessError
@@ -89,7 +93,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
     from pathlib import Path
 
-    from mindroom.hooks.context import ToolBeforeCallContext
+    from mindroom.hooks.context import ToolBeforeBatchContext, ToolBeforeCallContext
     from mindroom.llm.provider import ModelRequest, StreamEvent
     from mindroom.llm.runs import RunRecord
     from mindroom.tool_jobs.runtime import JobGrant
@@ -243,16 +247,24 @@ async def test_approval_gated_peer_read_does_not_deliver_mail_implicitly(stack: 
 
 
 @pytest.mark.asyncio
-async def test_peer_delivery_defers_to_the_matrix_tool_read_hook(stack: WorkflowStack) -> None:
-    """A before-call hook keeps both waiting and newly arrived mail behind the explicit read."""
+@pytest.mark.parametrize("event", [EVENT_TOOL_BEFORE_CALL, EVENT_TOOL_BEFORE_BATCH])
+async def test_peer_delivery_defers_to_the_matrix_tool_read_hook(stack: WorkflowStack, event: str) -> None:
+    """Hooks that can decline the read keep waiting and newly arrived mail behind the explicit tool."""
 
     @hook(EVENT_TOOL_BEFORE_CALL)
     async def decline_read(ctx: ToolBeforeCallContext) -> None:
         if ctx.tool_name == "read_peer_messages":
             ctx.decline("Inbox read declined")
 
+    @hook(EVENT_TOOL_BEFORE_BATCH)
+    async def decline_batch_read(ctx: ToolBeforeBatchContext) -> None:
+        for call in ctx.calls:
+            if call.tool_name == "read_peer_messages":
+                call.decline("Inbox read declined")
+
     context = stack.context
-    plugins = publish_hook_plugin(context.config, context.runtime_paths, "inbox-policy", [decline_read])
+    hooks = [decline_read] if event == EVENT_TOOL_BEFORE_CALL else [decline_batch_read]
+    plugins = publish_hook_plugin(context.config, context.runtime_paths, "inbox-policy", hooks)
     stack.context = replace(context, plugins=plugins, hooks=replace(context.hooks, registry=plugins.hooks))
     await stack.result("@0", "send", {"to": "reviewer", "text": "Review the appendix"})
 
@@ -271,6 +283,57 @@ async def test_peer_delivery_defers_to_the_matrix_tool_read_hook(stack: Workflow
     assert not _delivered_mail(final)
     assert "Inbox read declined" in final.messages[-1].get_content_string()
     assert _unread_texts(stack, "@1", "reviewer") == ["Review the appendix", "Check the references"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fits_fallback", [False, True])
+async def test_failover_acknowledges_peer_mail_only_if_it_fits_the_answering_route(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    fits_fallback: bool,
+) -> None:
+    """Optional mail cannot make an otherwise usable fallback ineligible or enter replay when omitted."""
+    stack.context.config.models["default"] = ModelConfig(provider="openai", id="child-model", context_window=24_000)
+    stack.context.config.defaults.compaction = CompactionConfig(reserve_tokens=0)
+    note = "Supporting detail. " * 2_000
+    await stack.result("@0", "send", {"to": "reviewer", "text": note})
+
+    async def unavailable() -> None:
+        msg = "Primary unavailable"
+        raise ProviderUnavailable(msg, provider="primary")
+
+    primary = stack.child_script([Await(unavailable)])
+    fallback = ScriptedModel([answer("done")])
+    window = 20_000 if fits_fallback else 4_000
+    key = f"workflow-peer-fallback-{stack.run_id}"
+    stack.script_agents(
+        monkeypatch,
+        provider=lambda model: WrappedProvider(
+            model,
+            partial(
+                fallback_stream,
+                model_name="default",
+                chain=(ChainModel("backup", window, lambda: fallback, f"{key}-backup"),),
+                cooldown_key=key,
+            ),
+        ),
+    )
+    args = {"prompt": "Review the draft", "name": "reviewer"}
+    assert await stack.result("@1", "agent", args, {"name": "reviewer"}) == "done"
+
+    (attempted,) = primary.requests
+    (answered,) = fallback.requests
+    assert _delivered_mail(attempted) == [note]
+    assert (fallback.request_tokens(attempted) <= window) is fits_fallback
+    assert fallback.request_tokens(answered) <= window
+    delivered = [note] if fits_fallback else []
+    assert _delivered_mail(answered) == delivered
+    child = delegation_child(stack.node_job("@1"))
+    record = await read_child_run(child, stack.context.config, stack.context.runtime_paths)
+    assert record is not None
+    assert _delivered_mail(record) == delivered
+    assert _unread_texts(stack, "@1", "reviewer") == ([] if fits_fallback else [note])
 
 
 @pytest.mark.asyncio
