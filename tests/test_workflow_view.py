@@ -231,6 +231,35 @@ async def test_card_is_posted_once_across_a_restart(stack: WorkflowStack) -> Non
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("restart", [True, False])
+async def test_view_hides_progress_before_recovery(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    restart: bool,
+) -> None:
+    """An orderly restart or a plugin reload ends the script before the workflow pass retires it."""
+    script_run_id = stack.attempt.run_id
+    async with stack.http() as client:
+        assert (await client.post("status", json={"text": "Checking samples"})).status_code == 200
+    assert (await _shown(stack))["status_text"] == "Checking samples"
+
+    if restart:
+        await stack.restart()
+    else:
+        await stack.scripts.end(script_run_id, ScriptRunState.INTERRUPTED, reason=PLUGIN_TOOLS_CHANGED)
+        stack._open_views()
+    queued = _frames(stack, monkeypatch)
+    assert stack.script_store.get_run(script_run_id).state is ScriptRunState.INTERRUPTED
+    run = stack.store.get_run(stack.run_id)
+    assert (run.state, run.attempt, run.status_text) == (WorkflowRunState.RUNNING, 1, "Checking samples")
+
+    card = await _shown(stack)
+    assert card["attempt"] == queued[-1][3]["attempt"] == 1
+    assert "status_text" not in card
+    assert "status_text" not in queued[-1][3]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("access", ["revoked", "pending"])
 async def test_run_without_its_owners_access_is_shown_nothing(
     stack: WorkflowStack,
@@ -436,15 +465,18 @@ async def test_progress_changes_live_frames_without_editing_the_card(
 ) -> None:
     """A status update is redacted in both views and gets hidden when the run ends."""
     queued = _frames(stack, monkeypatch)
-    text = " Check \n https://sample:fictionalPass123@fixture.test   " + "x" * 510
+    text = " Check samples.\ncurl -u alice:fictionalSecret99 https://fixture.test   " + "x" * 510
     set_run(stack.store, stack.run_id, description=text)
     async with stack.http() as client:
         assert (await client.post("status", json={"text": text})).status_code == 200
         card = await _shown(stack)
         for field, limit in (("description", 300), ("status_text", 200)):
             assert card[field] == queued[-1][3][field]
-            assert card[field].startswith("Check https://***@fixture.test x")
+            assert card[field].startswith("Check samples. curl -u alice:***redacted*** https://fixture.test x")
             assert len(card[field]) == limit
+        body = _room(stack).events[-1][2]["body"]
+        assert body.endswith(f"\n{card['description']}")
+        assert "fictionalSecret99" not in json.dumps((card, queued[-1][3], body))
 
         stack.views.start()
         assert (await client.post("status", json={"text": "Progress changed"})).status_code == 200
@@ -471,7 +503,7 @@ async def test_card_of_a_run_that_works_for_72_hours_is_edited_fewer_than_450_ti
     await stack.views.show(stack.run_id)
     built = stack.views._build(stack.run_id)
     assert built is not None
-    run, nodes, used, graph = built
+    run, nodes, used, graph, _show_status = built
     meta = graph_meta(run, nodes, used, large=False)
     client = _room(stack).client
     for step in range(1, 72 * 12):
@@ -929,7 +961,7 @@ async def test_view_build_scopes_log_and_node_usage_on_rerun_and_includes_previe
 
     built2 = stack.views._build(stack.run_id)
     assert built2 is not None
-    _run, _nodes, usage_totals, graph = built2
+    _run, _nodes, usage_totals, graph, _show_status = built2
     assert graph.log == ["attempt 2 log"]
     assert graph.nodes[0]["preview"] == "xx"
     assert graph.nodes[0]["usage"]["cost_usd"] == pytest.approx(0.25)

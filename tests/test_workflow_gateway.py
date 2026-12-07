@@ -86,14 +86,14 @@ async def test_script_reads_its_run_submits_a_node_logs_and_finishes(
 
 
 @pytest.mark.asyncio
-async def test_status_route_normalizes_bounds_and_clears_progress(
+async def test_status_route_preserves_lines_and_clears_progress(
     stack: WorkflowStack,
     client: httpx.AsyncClient,
 ) -> None:
     """The attempt can overwrite its live status without adding log lines."""
     reply = await client.post("status", json={"text": "  Checked \n\t samples.  " + "x" * 510})
     assert (reply.status_code, reply.json()) == (200, {})
-    assert stack.store.get_run(stack.run_id).status_text == "Checked samples. " + "x" * 483
+    assert stack.store.get_run(stack.run_id).status_text == "Checked \n\t samples.  " + "x" * 510
     assert (await client.post("status", json={"text": 42})).status_code == 422
     assert (await client.post("status", json={"text": None})).status_code == 200
     assert stack.store.get_run(stack.run_id).status_text is None

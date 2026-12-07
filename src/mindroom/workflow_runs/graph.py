@@ -177,8 +177,12 @@ def redacted_title(title: str | None) -> str | None:
 
 def _redacted_text(value: str | None, *, max_length: int) -> str | None:
     """Return room-safe, single-line workflow text."""
-    normalized = " ".join(value.split()) if value else ""
-    return redact_sensitive_text(normalized, max_length=max_length) if normalized else None
+    if not value or not value.strip():
+        return None
+    # Shell credentials and other patterns need their original line boundaries.
+    redacted = redact_sensitive_text(value)
+    single_line = " ".join(redacted.split())
+    return redact_sensitive_text(single_line, max_length=max_length) if single_line else None
 
 
 def projected_cost_usd(turn_costs: Sequence[float], open_agents: int, spent: float) -> float:
@@ -210,6 +214,7 @@ def graph_meta(
     usage: Mapping[str, object],
     *,
     large: bool,
+    show_status: bool = True,
 ) -> dict[str, object]:
     """Return what every frame says about its run; the counts are of every current call, shown or not."""
     calls = [node for node in nodes if not node.stale and node.kind != "group"]
@@ -235,7 +240,8 @@ def graph_meta(
     if (description := _redacted_text(run.description, max_length=_DESCRIPTION_CHARS)) is not None:
         meta["description"] = description
     if (
-        run.state not in TERMINAL_RUN_STATES
+        show_status
+        and run.state not in TERMINAL_RUN_STATES
         and (status_text := _redacted_text(run.status_text, max_length=_TEXT_CHARS)) is not None
     ):
         meta["status_text"] = status_text

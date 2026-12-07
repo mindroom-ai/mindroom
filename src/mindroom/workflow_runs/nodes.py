@@ -141,7 +141,6 @@ _SESSION_BUSY = "Session '{name}' is already in a turn. Wait for it or spawn ano
 _STOPPING = "The agent this call replaces is stopping. Try again in a moment."
 _NOT_CONTINUED_YET = "The agent of this call has not been continued yet after a restart. Try again in a moment."
 _NOT_ANSWERED = "The run ended before the question was answered."
-_MAX_STATUS_CHARS = 500
 # How long a tool call above its attempt's calls per minute waits before it asks for room again.
 _RATE_WAIT_SECONDS = 1.0
 # How long after its report a script's exit is looked for, before the script runtime's own pass finds it.
@@ -1301,9 +1300,9 @@ async def append_log(engine: WorkflowEngine, attempt: ScriptRunRecord, text: str
 
 
 async def set_status(engine: WorkflowEngine, attempt: ScriptRunRecord, text: str | None) -> None:
-    """Set or clear a single line of live progress for the attempt's run."""
+    """Set or clear live progress, preserving line boundaries for display redaction."""
     run = await _current_run(engine, attempt)
-    normalized = None if text is None else " ".join(text.split())[:_MAX_STATUS_CHARS] or None
+    normalized = None if text is None else text.strip() or None
     await asyncio.to_thread(engine.store.set_status, run.run_id, run.epoch, normalized)
 
 

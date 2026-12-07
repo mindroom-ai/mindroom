@@ -1227,7 +1227,7 @@ def _add_run_turn_restrictions(connection: sqlite3.Connection) -> None:
 
 # LEGACY_COMPAT: Workflow schema v4 and earlier before run descriptions and live progress text.
 # Legacy format: No description or status_text columns.
-# Last legacy release: v2026.12.220; unreleased schema v5 writes both columns.
+# Last legacy release: v2026.12.222; unreleased schema v5 writes both columns.
 # Handling: Add nullable columns in place, leaving existing runs without a description or live progress text.
 # Coverage: tests/test_workflow_run_store.py::test_v4_migration_adds_run_description_and_status.
 def _add_run_description_and_status(connection: sqlite3.Connection) -> None:

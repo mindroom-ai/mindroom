@@ -537,6 +537,13 @@ def main(args):
         {"name": "audit", "description": "Audit a repository.", "args": {"branch": "Branch name"}},
     ]
 
+    tool_stack.run_id = own["run_id"]
+    await tool_stack.finish_attempt(result="Done")
+    ended = json.loads(await tool_stack.call("workflow_read", action="get", run_id=own["run_id"]))
+    assert (ended["description"], ended["status_text"]) == ("Check samples.", None)
+    listing = json.loads(await tool_stack.call("workflow_read", action="list"))
+    assert listing["runs"][0]["status_text"] is None
+
 
 @pytest.mark.asyncio
 async def test_workflows_command_is_parsed_and_listed_in_help() -> None:
