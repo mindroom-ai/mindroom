@@ -1898,7 +1898,7 @@ def test_output_buffer_matches_naive_reference_trimming(
         pytest.param("API key: \rAPI_KEY: example-only-value", REDACTED, id="redrawn-api-key-label"),
         pytest.param(
             "fetching\n-----BEGIN PRIVATE KEY-----\rredrawn\nsecret body\n-----END PRIVATE KEY-----\nready",
-            f"fetching\n{REDACTED}\nready",
+            REDACTED,
             id="pem-opener-before-redraw",
         ),
     ],

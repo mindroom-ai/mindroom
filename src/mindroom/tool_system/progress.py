@@ -104,7 +104,9 @@ def _collapse_carriage_returns(text: str) -> str:
 def shown_progress(text: str, *, limit: int = _SHOWN_PROGRESS_CHARS) -> str:
     """Mask intact output and resolve carriage-return redraws before keeping the visible tail."""
     redacted = redact_sensitive_text(text)
-    if "\r" in redacted:
+    if redacted == REDACTION_FAILED:
+        return redacted
+    if "\r" in text:
         collapsed = _collapse_carriage_returns(redacted)
         if collapsed != redact_sensitive_text(_collapse_carriage_returns(text)):
             return REDACTED
