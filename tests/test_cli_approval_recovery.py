@@ -38,13 +38,13 @@ from mindroom.ai import stream_agent_response as ai_stream_agent_response
 from mindroom.ai_run_metadata import with_prior_usage
 from mindroom.approval import execution as approval_execution
 from mindroom.approval import tool_owners as approval_tools
-from mindroom.approval.auto_approve_windows import start_auto_approve
+from mindroom.approval.auto_approve_windows import end_auto_approve, start_auto_approve
 from mindroom.approval.receipt_readers import approval_receipt_context
 from mindroom.approval.response import plan_approval_calls, require_ordered_pause_presentation, timed_grant_operation
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.models import CompactionConfig, ModelConfig
-from mindroom.constants import AI_RUN_METADATA_KEY
+from mindroom.constants import AI_RUN_METADATA_KEY, MATRIX_SOURCE_EVENT_IDS_METADATA_KEY
 from mindroom.delegation.cost import SubagentCost
 from mindroom.dispatch_source import ScheduledHistoryBudget
 from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, CallKey, approval_arguments_digest
@@ -275,21 +275,38 @@ def _approval_execution(tmp_path: Path, runtime: ToolRuntimeContext, monkeypatch
 @pytest.mark.usefixtures("agent_cli_api")
 @pytest.mark.parametrize("mode", ["standard", "minimal"])
 @pytest.mark.parametrize("decision", ["approve", "deny", "restart"])
-async def test_native_goal_proposal_resume(
+async def test_native_goal_proposal_resume(  # noqa: C901 - follow one reply across its proposal and later approval
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     mode: Literal["standard", "minimal"],
     decision: str,
 ) -> None:
     """Explicit approval changes the same reply's tool surface; denial still has a working native wire."""
-    runtime = _helper_runtime(tmp_path, cli_registry=TurnToolRegistry(), tools=["shell"])
+    registry = TurnToolRegistry()
+    runtime = _helper_runtime(tmp_path, cli_registry=registry, tools=["shell", "calculator"])
     config, paths, identity = runtime.config, runtime.runtime_paths, runtime.execution_identity
     config.background_tool_jobs.enabled = False
+    config.tool_approval = ToolApprovalConfig(rules=[ApprovalRuleConfig(match="calculate", action="require_approval")])
     objective = "Verify the deployment."
     shell_calls: list[str] = []
+    later_approvals: list[str] = []
+    calculation = {"action": "add", "a": 2, "b": 3}
 
     async def shell(args: str, kill_after: int = 120, tail: int = 100) -> str:  # noqa: ARG001
         shell_calls.append(args)
+        if decision == "approve" and mode == "minimal":
+            owner = shell_cli_owner(registry)
+            pending = await owner.operation(
+                window=cli_window(),
+                operation=ToolCallOperation(
+                    operation="tools.call",
+                    call_id=uuid4(),
+                    toolkit="calculator",
+                    function="calculate",
+                    arguments=calculation,
+                ),
+            )
+            assert (await settled_receipt(owner, pending["call_id"]))["status"] == "completed"
         return "Scripted shell result."
 
     install_scripted_shell(monkeypatch, shell)
@@ -308,6 +325,11 @@ async def test_native_goal_proposal_resume(
         else [
             answer("Checking."),
             calls(bash),
+            *(
+                [calls(tool_call("calculate", "check", **calculation))]
+                if decision == "approve" and mode == "standard"
+                else []
+            ),
             calls(tool_call("complete_goal", "receipt")),
             answer("Done."),
         ]
@@ -322,6 +344,7 @@ async def test_native_goal_proposal_resume(
         supports_native_tool_approval=True,
         execution_identity=identity,
         goal_start_invocation=sources.delivery_id,
+        matrix_run_metadata={MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: list(sources.logical_source_event_ids)},
     )
     with tool_runtime_context(runtime), pytest.raises(ResponsePausedForApproval) as raised:
         await ai.ai_response(ctx, paths, config)
@@ -350,6 +373,29 @@ async def test_native_goal_proposal_resume(
     assert call.decision is None
     assert call.human_approval_required is True
     assert timed_grant_operation(config, tool, call, runtime_paths=paths) is None
+    end_auto_approve(paths, room_id=runtime.room_id, thread_id=ctx.thread_id, requester_id=runtime.requester_id)
+
+    def approve_check(pause: PausedAttempt) -> ApprovalCall:
+        [check] = pause.tools
+        later_approvals.append(check.tool_name)
+        assert check.tool_name == "calculate"
+        assert check.requires_confirmation
+        return ApprovalCall(
+            check.tool_call_id,
+            check.tool_name,
+            "helper",
+            call.expires_at_ns,
+            decision=ApprovalDecision.APPROVED,
+            human_approval_required=True,
+            toolkit_name="calculator",
+            arguments_digest=approval_arguments_digest(calculation),
+        )
+
+    async def approve_cli(pause: PausedAttempt) -> tuple[RunRequirement, ...]:
+        assert pause.cli_call is not None
+        return tuple(apply_exact_approval_decisions(pause.requirements, (approve_check(pause),)))
+
+    runtime = replace(runtime, cli_approval_handler=approve_cli)
     continuation = approval_continuation(
         entity_name="helper",
         execution_identity=identity,
@@ -414,10 +460,23 @@ async def test_native_goal_proposal_resume(
             system_enrichment_items=(),
             quiet=False,
         )
+        if decision == "approve" and mode == "standard":
+            assert isinstance(result, PausedAttempt)
+            assert result.continuation_count == 1
+            result = await execution.continue_run(
+                replace(continuation, run_id=result.run_id, calls=(approve_check(result),), continuation_count=1),
+                paused_answer=PausedAnswer(text=result.response_text),
+                tool_context=runtime,
+                tool_trace_collector=[],
+                progress=None,
+                system_enrichment_items=(),
+                quiet=False,
+            )
         assert isinstance(result, CompletedApprovalRun)
         assert result.response_text.endswith("Done.")
     assert not model.turns
     assert shell_calls == ["printf ready"]
+    assert later_approvals == (["calculate"] if decision == "approve" else [])
     after = model.requests[1:]
     assert all(("complete_goal" in offered_tools(request)) is (decision != "deny") for request in after)
     assert all((objective in system_text(request.messages)) is (decision != "deny") for request in after)
@@ -443,12 +502,14 @@ async def test_native_goal_proposal_resume(
         link_response_event(store, paused.session_id, final_run.run_id, "$reply")
         session = store.load_session(paused.session_id)
         assert session is not None
+        deleted = "$source" if mode == "standard" else "$reply"
 
         async def redacted(ids: tuple[str, ...]) -> dict[str, None]:
-            return {"$reply": None} if "$reply" in ids else {}
+            return {deleted: None} if deleted in ids else {}
 
-        assert await remove_history_of_redacted_events(store, session, redacted) == ["$reply"]
+        assert await remove_history_of_redacted_events(store, session, redacted) == [deleted]
         assert store.get_run(paused.run_id) is None
+        assert store.get_run(final_run.run_id) is None
 
 
 @pytest.mark.asyncio
