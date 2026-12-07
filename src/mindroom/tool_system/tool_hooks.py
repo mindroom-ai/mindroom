@@ -1165,33 +1165,34 @@ async def dispatch_external_tool_hooks(
         origin=None,
     )
     hook_registry = resolved.hooks.registry
-    if before:
-        declined = None
-        if hook_registry.has_hooks(EVENT_TOOL_BEFORE_CALL):
-            declined = await _run_before_hooks(
+    with detached_custom_event_scope(resolved.hooks, resolved.custom_event_context_kwargs):
+        if before:
+            declined = None
+            if hook_registry.has_hooks(EVENT_TOOL_BEFORE_CALL):
+                declined = await _run_before_hooks(
+                    resolved_context=resolved,
+                    arguments=deepcopy(arguments),
+                    tool_name=tool_name,
+                )
+            if declined is None and registered_toolkit is not None and hook_registry.has_hooks(EVENT_TOOL_ENVIRONMENT):
+                _, declined = await _collect_environment(
+                    resolved_context=resolved,
+                    arguments=deepcopy(arguments),
+                    tool_name=tool_name,
+                    registered_toolkit=registered_toolkit,
+                    timing=_ToolBridgeTiming(started_at=time.perf_counter()),
+                )
+            return declined
+        if hook_registry.has_hooks(EVENT_TOOL_AFTER_CALL):
+            await _emit_after_call(
                 resolved_context=resolved,
                 arguments=deepcopy(arguments),
                 tool_name=tool_name,
+                result=result,
+                error=error,
+                blocked=blocked,
+                duration_ms=duration_ms,
             )
-        if declined is None and registered_toolkit is not None and hook_registry.has_hooks(EVENT_TOOL_ENVIRONMENT):
-            _, declined = await _collect_environment(
-                resolved_context=resolved,
-                arguments=deepcopy(arguments),
-                tool_name=tool_name,
-                registered_toolkit=registered_toolkit,
-                timing=_ToolBridgeTiming(started_at=time.perf_counter()),
-            )
-        return declined
-    if hook_registry.has_hooks(EVENT_TOOL_AFTER_CALL):
-        await _emit_after_call(
-            resolved_context=resolved,
-            arguments=deepcopy(arguments),
-            tool_name=tool_name,
-            result=result,
-            error=error,
-            blocked=blocked,
-            duration_ms=duration_ms,
-        )
     return None
 
 

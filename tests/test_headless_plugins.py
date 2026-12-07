@@ -21,6 +21,7 @@ from mindroom.shell.supervisor import background_script_supervision_supported
 from mindroom.tool_system import plugin_imports, plugins
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.plugin_imports import PluginValidationError
+from mindroom.tool_system.runtime_context import emit_custom_event
 from mindroom.workflow_runs.models import WorkflowRunState
 from tests.conftest import install_model_providers
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
@@ -35,7 +36,13 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.hooks.context import ToolEnvironmentContext, ToolResultTransformContext
+    from mindroom.hooks.context import (
+        CustomEventContext,
+        ToolAfterCallContext,
+        ToolBeforeCallContext,
+        ToolEnvironmentContext,
+        ToolResultTransformContext,
+    )
     from mindroom.mcp.manager import MCPServerManager
     from mindroom.tool_system.registry import ToolRegistry
 
@@ -231,6 +238,49 @@ async def active(ctx):
     assert all(entry.plugin_name == "greet" for entry in base.hooks_for("tool:result_transform"))
 
 
+async def test_task_inheriting_tool_hook_scope_cannot_emit_after_headless_turn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A task started by a tool hook loses its ability to emit when the tool call exits."""
+    ScriptedProvider([[("greet", {})]]).install(monkeypatch)
+    release = asyncio.Event()
+    seen: list[bool] = []
+    rejected: list[RuntimeError] = []
+
+    @hook("greet:late_event")
+    async def observe(ctx: CustomEventContext) -> None:
+        seen.append(ctx.is_active())
+
+    async def emit_later() -> None:
+        await release.wait()
+        try:
+            await emit_custom_event("greet", "greet:late_event", {})
+        except RuntimeError as error:
+            rejected.append(error)
+
+    async with asyncio.TaskGroup() as tasks:
+
+        @hook("tool:after_call")
+        async def spawn(ctx: ToolAfterCallContext) -> None:
+            if ctx.tool_name == "greet":
+                tasks.create_task(emit_later())
+
+        result = await run_turn(
+            _config_for(_plugin(tmp_path / "greet")),
+            agent="coder",
+            prompt="go",
+            storage=tmp_path / "state",
+            hooks=[spawn, observe],
+        )
+        assert result.completed
+        release.set()
+
+    assert not seen
+    [error] = rejected
+    assert "requires an active tool runtime context" in str(error)
+
+
 @pytest.mark.skipif(not background_script_supervision_supported(), reason="Requires process supervision.")
 async def test_workflow_tool_veto_and_agent_nodes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Workflow hooks can veto script tools before effects and also run in both kinds of agent node."""
@@ -238,11 +288,28 @@ async def test_workflow_tool_veto_and_agent_nodes(tmp_path: Path, monkeypatch: p
     provider = ScriptedProvider([[("greet", {})], "standard done", _bash_call(), "minimal done"])
     provider.install(monkeypatch)
     marker = tmp_path / "blocked"
+    events: list[tuple[object, str | None]] = []
+
+    @hook("greet:workflow_tool")
+    async def observe(ctx: CustomEventContext) -> None:
+        events.append((ctx.payload["phase"], ctx.room_id))
+
+    @hook("tool:before_call")
+    async def before(ctx: ToolBeforeCallContext) -> None:
+        if ctx.tool_name == "run_subagent":
+            await emit_custom_event("greet", "greet:workflow_tool", {"phase": "before"})
+
+    @hook("tool:after_call")
+    async def after(ctx: ToolAfterCallContext) -> None:
+        if ctx.tool_name == "run_subagent":
+            await emit_custom_event("greet", "greet:workflow_tool", {"phase": "after"})
+
     result = await run_workflow(
         _config_for(_plugin(tmp_path / "greet"), "workflow", "shell"),
         agent="coder",
         storage=tmp_path / "state",
         args={"marker": str(marker)},
+        hooks=[before, after, observe],
         source="""\
 from mindroom.workflow import ToolError, agent, tool
 
@@ -259,6 +326,7 @@ def main(args):
     assert isinstance(result.result, list)
     assert "marker writes are blocked" in str(result.result[0])
     assert result.result[1:] == ["greet:hello", "standard done", "minimal done"]
+    assert events == [("before", None), ("after", None)] * 2
     assert all("greet:hello" in _last_tool_result(provider.requests[i]) for i in (1, 3))
     for request in provider.requests[::2]:
         assert any("sample-skill" in str(message.content) for message in request.messages)
