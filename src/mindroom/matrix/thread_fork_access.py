@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from functools import partial
+from itertools import batched
 from typing import TYPE_CHECKING
 
 import nio
@@ -34,8 +35,7 @@ if TYPE_CHECKING:
 __all__ = ["authorize_cross_room_fork_access"]
 
 _SAFE_OUTPUT_HISTORY_VISIBILITIES = frozenset({"shared", "invited", "joined"})
-# Context reads fetch historical room state, so don't issue one for every event in a very long prefix.
-_MAX_EVENT_CONTEXT_READS = 100
+_EVENT_CONTEXT_BATCH_SIZE = 32
 _DENIED = CrossRoomForkAuthorization(CrossRoomForkDecision.DENIED)
 _DEFERRED = CrossRoomForkAuthorization(CrossRoomForkDecision.DEFERRED)
 _ALLOWED = CrossRoomForkAuthorization(CrossRoomForkDecision.ALLOWED)
@@ -119,34 +119,87 @@ async def _read_fork_room_state(client: nio.AsyncClient, room_id: str) -> _ForkR
     return _ForkRoomState(history, frozenset(members), encrypted)
 
 
-async def _joined_at_parent_event(client: nio.AsyncClient, room_id: str, event_id: str) -> Collection[str]:
-    """Read membership at the event, not state as of a later event or the current room."""
-    path = nio.Api._build_path(
-        ["rooms", room_id, "context", event_id],
-        {"limit": 0, "filter": json.dumps({"types": ["m.room.member"]})},
-    )
+async def _read_json_object(client: nio.AsyncClient, path: str) -> dict[str, object]:
     try:
         response = await client.send("GET", path, headers={"Authorization": f"Bearer {client.access_token}"})
         async with response:
             if response.status != 200:
-                return ()
-            snapshot = await response.json()
-        if (
-            not isinstance(snapshot, dict)
-            or snapshot.get("events_after", []) != []  # State is for the last event in the response.
-            or not isinstance(event := snapshot.get("event"), dict)
-            or event.get("event_id") != event_id
-            or event.get("room_id", room_id) != room_id
-            # Some homeservers fall back to current state for a backfilled event. Require evidence
-            # that they know the bot's membership at the event itself (MSC4115), not just a state list.
-            or not isinstance(unsigned := event.get("unsigned"), dict)
-            or unsigned.get("membership") != "join"
-            or not isinstance(state := snapshot.get("state"), list)
-        ):
-            return ()
-        return RoomHistoryState.from_events(state).joined_members.keys()
+                return {}
+            payload = await response.json()
+            return payload if isinstance(payload, dict) else {}
     except Exception:
+        return {}
+
+
+async def _uses_tuwunel_member_tokens(client: nio.AsyncClient) -> bool:
+    """Only interpret opaque pagination tokens for the known Tuwunel dialect."""
+    versions = await _read_json_object(client, "/_matrix/client/versions")
+    server = versions.get("net.zemos.msc4383.server")
+    return (
+        isinstance(server, dict)
+        and server.get("name") == "Tuwunel"
+        and isinstance(version := server.get("version"), str)
+        and version.startswith("2.1.")
+    )
+
+
+async def _tuwunel_members_at_anchor(
+    client: nio.AsyncClient,
+    room_id: str,
+    context: dict[str, object],
+) -> object:
+    # Tuwunel 2.1's zero-limit context starts at the anchor's count. /members?at reads the state
+    # recorded before the next event after `at`, so request exactly one count before the anchor.
+    # Unlike /context, this returns an error if that event has no recorded state.
+    start = context.get("start")
+    if not isinstance(start, str) or not start.isascii() or not start.isdecimal() or len(start) > 19:
+        return None
+    count = int(start)
+    if not 1 < count < 2**63 - 1 or context.get("end") != str(count + 1):
+        return None
+    path = nio.Api._build_path(["rooms", room_id, "members"], {"at": count - 1, "membership": "join"})
+    return (await _read_json_object(client, path)).get("chunk")
+
+
+async def _joined_at_parent_event(
+    client: nio.AsyncClient,
+    room_id: str,
+    event_id: str,
+    *,
+    tuwunel_member_tokens: bool,
+) -> Collection[str]:
+    """Read membership at the event, not state as of a later event or the current room."""
+    state_filter = {"lazy_load_members": True} if tuwunel_member_tokens else {"types": ["m.room.member"]}
+    path = nio.Api._build_path(
+        ["rooms", room_id, "context", event_id],
+        {"limit": 0, "filter": json.dumps(state_filter)},
+    )
+    snapshot = await _read_json_object(client, path)
+    event = snapshot.get("event")
+    if (
+        snapshot.get("events_after", []) != []  # State is for the last event in the response.
+        or not isinstance(event, dict)
+        or event.get("event_id") != event_id
+        or event.get("room_id", room_id) != room_id
+    ):
         return ()
+    if tuwunel_member_tokens:
+        # Clear rooms do not get MSC4115 membership, and context state can be current state.
+        if snapshot.get("events_before", []) != []:
+            return ()
+        state = await _tuwunel_members_at_anchor(client, room_id, snapshot)
+    elif isinstance(unsigned := event.get("unsigned"), dict) and unsigned.get("membership") == "join":
+        state = snapshot.get("state")
+    else:
+        return ()
+    if not isinstance(state, list):
+        return ()
+    try:
+        joined = RoomHistoryState.from_events(state).joined_members.keys()
+    except ValueError:
+        return ()
+    # A departed reader can receive membership as of their departure instead of the requested position.
+    return joined if not tuwunel_member_tokens or client.user_id in joined else ()
 
 
 async def _allow_parent_segment_for_audience(
@@ -157,16 +210,27 @@ async def _allow_parent_segment_for_audience(
     audience_parent_id_groups: tuple[frozenset[str], ...],
 ) -> CrossRoomForkDecision:
     """Require join evidence for every original and visible revision; timestamps cannot order either."""
-    event_ids = {event_id for message in segment for event_id in (message.event_id, message.visible_event_id)}
-    if len(event_ids) > _MAX_EVENT_CONTEXT_READS:
-        return CrossRoomForkDecision.DENIED
+    if not segment:
+        return CrossRoomForkDecision.ALLOWED
+    event_ids = dict.fromkeys(
+        event_id for message in segment for event_id in (message.event_id, message.visible_event_id)
+    )
+    tuwunel_member_tokens = await _uses_tuwunel_member_tokens(client)
 
     async def allows_event(event_id: str) -> bool:
-        joined = await _joined_at_parent_event(client, parent_room_id, event_id)
+        joined = await _joined_at_parent_event(
+            client,
+            parent_room_id,
+            event_id,
+            tuwunel_member_tokens=tuwunel_member_tokens,
+        )
         return all(any(user_id in joined for user_id in group) for group in audience_parent_id_groups)
 
-    allowed = await filter_event_ids(event_ids, allows_event)
-    return CrossRoomForkDecision.ALLOWED if allowed == event_ids else CrossRoomForkDecision.DENIED
+    # Stop dispatching new reads once any event fails; filter_event_ids bounds concurrency within a batch.
+    for batch in batched(event_ids, _EVENT_CONTEXT_BATCH_SIZE, strict=False):
+        if len(await filter_event_ids(batch, allows_event)) != len(batch):
+            return CrossRoomForkDecision.DENIED
+    return CrossRoomForkDecision.ALLOWED
 
 
 def _required_parent_humans(

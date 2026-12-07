@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, call
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -862,16 +864,20 @@ async def test_initial_shared_visibility_is_the_only_full_history_fast_path(tmp_
 @pytest.mark.asyncio
 @pytest.mark.parametrize("visibility", ["shared", "invited", "joined"])
 @pytest.mark.parametrize("join_timestamp", [1400, 1500])
-async def test_parent_membership_is_checked_at_each_original_and_edit(
+@pytest.mark.parametrize("tuwunel", [False, True])
+async def test_parent_membership_is_checked_at_each_original_and_edit(  # noqa: PLR0915 - exercise the whole fork path
     tmp_path: Path,
     visibility: str,
     join_timestamp: int,
+    tuwunel: bool,
 ) -> None:
     """A later join does not authorize a message with a tied or apparently later timestamp."""
     config, paths = _setup(tmp_path)
     client = _client({key: _room(key, joined=(_AGENT, _ALICE, _BOB)) for key in (_SOURCE, _TARGET)})
+    agent = _member_state_event(_AGENT, membership="join", origin_server_ts=0)
     alice = _member_state_event(_ALICE, membership="join", origin_server_ts=1000)
     bob = _member_state_event(_BOB, membership="join", origin_server_ts=join_timestamp)
+    current = [agent, alice, bob]
     _serve_room_state(
         client,
         _SOURCE,
@@ -883,9 +889,7 @@ async def test_parent_membership_is_checked_at_each_original_and_edit(
                     "origin_server_ts": 500,
                     "content": {"history_visibility": visibility},
                 },
-                _member_state_event(_AGENT, membership="join", origin_server_ts=0),
-                alice,
-                bob,
+                *current,
             ],
             _SOURCE,
         ),
@@ -921,42 +925,62 @@ async def test_parent_membership_is_checked_at_each_original_and_edit(
         assert not is_thread_history_degraded(result)
         return [message.event_id for message in result]
 
-    historical = {event_id: [alice, bob] for event_id in ("$p1", "$p2", "$edit")}
+    anchors = {"$p1": 20, "$p2": 21, "$edit": 22}
+    historical = dict.fromkeys(anchors, current)
     later_events: list[dict[str, object]] = []
     membership_at_event = "join"
 
-    async def read_context(method: str, path: str, **_kwargs: object) -> MagicMock:
+    async def read(method: str, path: str, **_kwargs: object) -> MagicMock:
         uri = urlsplit(path)
+        query = parse_qs(uri.query)
         assert method == "GET"
-        assert parse_qs(uri.query)["limit"] == ["0"]
+        if path == "/_matrix/client/versions":
+            return _json_response(
+                {"net.zemos.msc4383.server": {"name": "Tuwunel", "version": "2.1.0-mindroom.9"}} if tuwunel else {},
+            )
+        if uri.path == nio.Api._build_path(["rooms", _SOURCE, "members"]):
+            assert tuwunel
+            assert query["membership"] == ["join"]
+            count = int(query["at"][0]) + 1
+            anchor = next(key for key, value in anchors.items() if value == count)
+            if membership_at_event == "leave":
+                return _json_response({}, status=404)  # No historical state at the anchor.
+            return _json_response({"chunk": historical[anchor]})
+        assert query["limit"] == ["0"]
+        if tuwunel:
+            assert json.loads(query["filter"][0]) == {"lazy_load_members": True}
         event_id = unquote(uri.path.rsplit("/", 1)[-1])
         assert uri.path.startswith(nio.Api._build_path(["rooms", _SOURCE, "context"]) + "/")
-        response = MagicMock(status=200)
-        response.__aenter__.return_value = response
         snapshot: dict[str, object] = {
-            "event": {"event_id": event_id, "unsigned": {"membership": membership_at_event}},
-            "state": historical[event_id],
+            "event": {"event_id": event_id},
+            "state": current if tuwunel else historical[event_id],
         }
+        if tuwunel:
+            snapshot.update(start=str(anchors[event_id]), end=str(anchors[event_id] + 1))
+        else:
+            snapshot["event"] = {"event_id": event_id, "unsigned": {"membership": membership_at_event}}
         if later_events:
             snapshot["events_after"] = later_events
-        response.json = AsyncMock(return_value=snapshot)
-        return response
+        return _json_response(snapshot)
 
     client.access_token = ""
-    client.send = AsyncMock(side_effect=read_context)
+    client.send = AsyncMock(side_effect=read)
 
     historical["$p1"] = [alice, _member_state_event(_BOB, membership="invite", origin_server_ts=1000)]
     assert await read_fork() == ["$fork"]
     assert client.room_get_state.await_args_list == [call(_SOURCE), call(_TARGET)]
 
     historical["$p1"] = [alice, bob]
+    if tuwunel:
+        assert await read_fork() == ["$fork"]  # The reader was not joined in the members snapshot.
+    historical["$p1"] = current
     assert await read_fork() == ["$p1", "$p2", "$fork"]
 
     # Having read the original does not authorize a replacement sent while someone was absent.
-    historical["$edit"] = [alice]
+    historical["$edit"] = [agent, alice]
     assert await read_fork() == ["$fork"]
 
-    historical["$edit"] = [alice, bob]
+    historical["$edit"] = current
     later_events.append({"event_id": "$later"})
     assert await read_fork() == ["$fork"]
 
@@ -967,6 +991,69 @@ async def test_parent_membership_is_checked_at_each_original_and_edit(
 
     client.send.side_effect = OSError("historical state unavailable")
     assert await read_fork() == ["$fork"]
+
+
+def _json_response(payload: dict[str, object], *, status: int = 200) -> MagicMock:
+    response = MagicMock(status=status)
+    response.__aenter__.return_value = response
+    response.json = AsyncMock(return_value=payload)
+    return response
+
+
+@pytest.mark.asyncio
+async def test_authorized_parent_segment_above_100_event_checks(tmp_path: Path) -> None:
+    """Large authorized segments are checked with bounded concurrency, not refused based on size."""
+    config, paths = _setup(tmp_path)
+    client = _client({key: _room(key, joined=(_AGENT, _ALICE)) for key in (_SOURCE, _TARGET)})
+    members = [_member_state_event(user, membership="join", origin_server_ts=1000) for user in (_AGENT, _ALICE)]
+    _serve_room_state(
+        client,
+        _SOURCE,
+        nio.RoomGetStateResponse(
+            [
+                {
+                    "type": "m.room.history_visibility",
+                    "state_key": "",
+                    "origin_server_ts": 500,
+                    "content": {"history_visibility": "joined"},
+                },
+                *members,
+            ],
+            _SOURCE,
+        ),
+    )
+    auth = await authorize_cross_room_fork_access(
+        client=client,
+        config=config,
+        runtime_paths=paths,
+        hop=_hop(),
+        requester_id=_ALICE,
+        nonblocking=False,
+    )
+    assert auth.allow_segment is not None
+
+    in_flight = peak = 0
+    checked: set[str] = set()
+
+    async def read(_method: str, path: str, **_kwargs: object) -> MagicMock:
+        nonlocal in_flight, peak
+        if path == "/_matrix/client/versions":
+            return _json_response({})
+        event_id = unquote(urlsplit(path).path.rsplit("/", 1)[-1])
+        in_flight += 1
+        peak = max(peak, in_flight)
+        await asyncio.sleep(0)
+        in_flight -= 1
+        checked.add(event_id)
+        return _json_response({"event": {"event_id": event_id, "unsigned": {"membership": "join"}}, "state": members})
+
+    client.access_token = ""
+    client.send = AsyncMock(side_effect=read)
+    parent = [make_visible_message(event_id=f"$p{i}", sender=_ALICE) for i in range(100)]
+    parent[-1].latest_event_id = "$last_edit"
+    assert await auth.allow_segment(parent) is CrossRoomForkDecision.ALLOWED
+    assert checked == {message.event_id for message in parent} | {"$last_edit"}
+    assert 1 < peak <= 8
 
 
 @pytest.mark.asyncio
