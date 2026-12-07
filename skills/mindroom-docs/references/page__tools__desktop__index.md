@@ -319,7 +319,8 @@ In extension mode, `tabs` lists open tabs without attaching the debugger, while 
 An agent does not need you to attach an eligible tab first.
 Mutating browser actions (`browser_control`) require an active local control lease.
 **Pause** in the extension toolbar detaches debugger sessions and blocks agents from closing or activating tabs, even during disconnect cleanup.
-Agent-owned tabs stay open and can continue running without the debugger request guards, which resume when the debugger reattaches.
+Agent-owned tabs stay open and can continue running without the debugger request guards while detached.
+When the debugger reattaches, MindRoom restores the guards only on agent-owned tabs it can verify are safe to resume.
 While paused, agents can list tabs only if the helper already has an active browser connection.
 **Disconnect** in the desktop app begins browser-session teardown, but pending browser work can delay detachment.
 A timeout in the desktop app does not confirm that detachment has completed.
@@ -327,9 +328,17 @@ A timeout in the desktop app does not confirm that detachment has completed.
 MindRoom validates the URLs explicitly passed to `open` and `navigate` regardless of tab ownership. The default policy blocks private-network and loopback destinations. Allowing private networks on the bridge does not enable loopback; `browser.allow_loopback` governs that separately.
 In **Browser extension** and **Local CDP** modes, MindRoom also applies that policy to intercepted HTTP requests and WebSocket connections in agent-owned tabs.
 That includes HTTP redirect hops, except hops inside cross-site iframes in **Local CDP** mode, and service-worker and shared-worker registration is blocked in those tabs.
-If `open` or `navigate` still ends on a blocked destination, MindRoom blanks the tab and returns an error instead of its title or content.
-A popup's first load, including every redirect it follows, can run before the popup's request checks are active in either mode, and opening it with `noopener` does not change that.
-When MindRoom adopts an agent-owned popup that has landed on a blocked destination, it blanks the tab, though its requests have already been sent.
+In **Local CDP** mode, MindRoom refuses and closes popups that Chromium identifies as coming from an agent-owned tab.
+Chromium can omit the opener for tabs opened by Ctrl-clicking a link, so those tabs can appear as user tabs.
+If `open` or `navigate` still ends on a blocked destination, MindRoom returns an error instead of its title or content.
+It attempts to blank the tab and hides it from later reads if that fails.
+If the driver times out before confirming a commit, MindRoom hides the tab rather than navigating it again.
+MindRoom refuses newly observed agent-owned popups, even on allowed destinations, without exposing their documents or reopening their URLs.
+Refusing popups created while their opener is detached, including during **Pause**, requires extension 1.3.5 or later.
+Older extensions may report those popups as user tabs, making them visible to MindRoom.
+In either mode, a popup's initial requests and redirects may already have been sent before MindRoom can refuse it, even with `noopener`.
+A refused popup may remain open if MindRoom cannot close it.
+Use `open` for a fresh guarded tab if a previous tab cannot safely resume or a popup was refused.
 Existing user tabs do not get those request guards and keep the profile's normal network access.
 These checks do not cover all browser traffic and are not a network sandbox.
 

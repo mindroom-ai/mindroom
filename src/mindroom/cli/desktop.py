@@ -1219,11 +1219,15 @@ def desktop_install_browser_extension(
     """Install the MindRoom browser extension and native host."""
     from mindroom.desktop.browser_extension_install import install_browser_extension  # noqa: PLC0415
 
-    result = install_browser_extension(
-        extension_dir=extension_dir,
-        host_executable=host_executable,
-        include_missing_browsers=all_browsers,
-    )
+    try:
+        result = install_browser_extension(
+            extension_dir=extension_dir,
+            host_executable=host_executable,
+            include_missing_browsers=all_browsers,
+        )
+    except (ValueError, OSError) as exc:
+        print_literal("Could not install browser extension: ", exc, console=_error_console)
+        raise typer.Exit(1) from exc
     print_literal("Extension directory: ", result.extension_dir, console=_console)
     _print_plain(f"Extension ID: {result.extension_id}")
     print_literal("Native Messaging host: ", result.host_executable, console=_console)

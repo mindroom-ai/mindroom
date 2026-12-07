@@ -29,6 +29,7 @@ from mindroom.browser import cdp_targeting, page_act, page_snapshot
 from mindroom.browser.input_authority import mark_browser_dispatch
 from mindroom.browser.page_snapshot import BrowserTabState, record_active_dialog
 from mindroom.desktop import bridge as desktop_bridge_module
+from mindroom.desktop import local_browser as local_browser_module
 from mindroom.desktop.accessibility import (
     AccessibilityActionOutcomeUnknownError,
     AccessibilityElement,
@@ -2235,14 +2236,14 @@ async def _escape_during_browser_start(bridge: DesktopBridge, entered: asyncio.E
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("inventory", ["failed", "offline", "stopped", "empty", "populated"])
+@pytest.mark.parametrize("inventory", ["failed", "offline", "stopped", "empty", "populated", "hidden"])
 async def test_browser_escape_recovery_requires_an_authoritative_empty_inventory(
     transport: AsyncMock,
     browser_bridge: partial[DesktopBridge],
     monkeypatch: pytest.MonkeyPatch,
     inventory: str,
 ) -> None:
-    """A failed, offline, or populated catalogue cannot clear the gate without a successful snapshot."""
+    """An empty public listing cannot clear Esc unless the provider confirmed no live tabs."""
     entered, release = asyncio.Event(), asyncio.Event()
     browser = FakeBrowserProvider()
 
@@ -2260,6 +2261,7 @@ async def test_browser_escape_recovery_requires_an_authoritative_empty_inventory
                 "running": inventory not in {"offline", "stopped"},
                 "tabs": [{"targetId": "a"}] if inventory == "populated" else [],
             },
+            authoritative_empty_tabs=inventory in {"empty", "stopped"},
         )
 
     monkeypatch.setattr(browser, "execute", execute)
@@ -2272,10 +2274,107 @@ async def test_browser_escape_recovery_requires_an_authoritative_empty_inventory
         assert bridge.local_status()["interrupted_by_user"] is True
     await _handle(bridge, _event(_browser_action("tabs", 4)))
     assert _response(transport).ok is (inventory != "failed")
+    if inventory == "hidden":
+        assert _response(transport).result["tabs"] == []
+        assert bridge.local_status()["interrupted_by_user"] is True
     await _handle(bridge, _event(_browser_action("start", 5)))
     recovered = inventory in {"empty", "stopped"}
     assert _response(transport).ok is recovered
     assert _response(transport).result.get("requires_requery") is (None if recovered else True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("user_tab", [False, True], ids=["empty-browser", "user-tab"])
+async def test_escape_recovers_stopped_local_cdp_by_observing_chrome(
+    transport: AsyncMock,
+    browser_bridge: partial[DesktopBridge],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    user_tab: bool,
+) -> None:
+    """Esc permits CDP observation after Stop without creating a context or taking a new control grant."""
+    page = _FakePage(url="https://example.org/kept") if user_tab else None
+    browser, manager = _fake_playwright_browser(monkeypatch, tmp_path, page, mode="cdp")
+    contexts = manager.cdp_browser.contexts if user_tab else []
+    entered, release = asyncio.Event(), asyncio.Event()
+    start_driver = manager.start
+
+    async def start() -> object:
+        entered.set()
+        await release.wait()
+        return await start_driver()
+
+    monkeypatch.setattr(manager, "start", start)
+    bridge = browser_bridge(browser)
+    await _escape_during_browser_start(bridge, entered, release)
+    assert _response(transport).result["interrupted_by_user"] is True
+    await _handle(bridge, _event(_browser_action("stop", 2)))
+    assert _response(transport).ok
+    assert not browser.running
+    manager.cdp_browser = _FakeBrowser(contexts)
+
+    await _handle(bridge, _event(_browser_action("tabs", 3)))
+    result = _response(transport)
+    assert result.ok
+    assert result.result["running"] is True
+    assert len(manager.cdp_browser.contexts) == int(user_tab)
+    if user_tab:
+        assert page is not None
+        assert not page.is_closed()
+        assert bridge.local_status()["interrupted_by_user"] is True
+        [entry] = result.result["tabs"]
+        await _handle(bridge, _event(_browser_command("snapshot", 4, entry["targetId"])))
+        assert _response(transport).ok
+    else:
+        assert result.result["tabs"] == []
+    assert not bridge._user_interrupted
+    await _handle(bridge, _event(_browser_action("start", 5)))
+    assert _response(transport).ok
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("landing", ["allowed", "blocked", "uncommitted"])
+async def test_esc_checks_committed_redirect_without_navigating_again(
+    transport: AsyncMock,
+    browser_bridge: partial[DesktopBridge],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    landing: str,
+) -> None:
+    """A committed blocked redirect cannot serve the snapshot that clears the Esc latch."""
+    page = _FakePage(url="https://example.org/user")
+    browser, _manager = _fake_playwright_browser(monkeypatch, tmp_path, page, mode="cdp")
+    bridge = browser_bridge(browser)
+    [entry] = (await browser.execute("start", {})).payload["tabs"]
+    target = entry["targetId"]
+    requested = "https://93.184.216.34/start"
+    committed = asyncio.Event()
+
+    async def commit_redirect(_url: str, **_kwargs: object) -> None:
+        if landing != "uncommitted":
+            page.url = "http://127.0.0.1/landing" if landing == "blocked" else "https://93.184.216.34/landing"
+        committed.set()
+        await asyncio.Future()
+
+    goto = AsyncMock(side_effect=commit_redirect)
+    monkeypatch.setattr(page, "goto", goto)
+    async with asyncio.timeout(3), asyncio.TaskGroup() as group:
+        navigate = _browser_action("navigate", targetId=target, targetUrl=requested, settleMs=0)
+        group.create_task(_handle(bridge, _event(navigate)))
+        await committed.wait()
+        await asyncio.to_thread(bridge._on_physical_escape)
+    interrupted = _response(transport)
+    assert interrupted.result["interrupted_by_user"] is True
+    assert interrupted.result["action_outcome"] == "unknown"
+    if landing == "uncommitted":
+        # Chrome can commit after its Playwright waiter was cancelled.
+        page.url = "http://127.0.0.1/landing"
+    await _handle(bridge, _event(_browser_command("snapshot", 2, target)))
+    assert _response(transport).ok is (landing == "allowed")
+    assert bridge._user_interrupted is (landing != "allowed")
+    goto.assert_awaited_once_with(requested, wait_until="domcontentloaded", timeout=page_snapshot.DEFAULT_TIMEOUT_MS)
+    assert not page.is_closed()
 
 
 @pytest.mark.asyncio
@@ -2412,12 +2511,14 @@ async def test_stop_access_fences_input_while_bounded_browser_setup_drains(  # n
     elif phase == "proxy":
         monkeypatch.setattr("mindroom.desktop.local_browser.BrowserDestinationProxy", lambda **_kw: proxy)
     else:
-        owner, method = (manager, "start") if phase == "manager" else (browser, "_install_page_guards")
+        owner, method = (
+            (manager, "start") if phase == "manager" else (local_browser_module, "install_browser_page_guards")
+        )
         original = getattr(owner, method)
 
-        async def paused(*args: object) -> object:
+        async def paused(*args: object, **kwargs: object) -> object:
             await stall()
-            return await original(*args)
+            return await original(*args, **kwargs)
 
         monkeypatch.setattr(owner, method, paused)
     command = (
@@ -2655,10 +2756,11 @@ async def test_browser_capture_during_prompt_is_a_failed_bridge_call(
     route: str,
 ) -> None:
     """A known pre-dispatch refusal must not become ok=True or an unknown outcome on the wire."""
-    page = SimpleNamespace(screenshot=AsyncMock(), pdf=AsyncMock())
+    page = SimpleNamespace(is_closed=lambda: False, screenshot=AsyncMock(), pdf=AsyncMock())
     tab = BrowserTabState(target_id="tab-1", page=page)
     record_active_dialog(tab, SimpleNamespace(type="prompt", message="Continue?", default_value=""))
     browser = _LocalPlaywrightDesktopBrowser(mode="profile", output_dir=tmp_path)
+    browser.registry.tabs[tab.target_id] = tab
     monkeypatch.setattr(browser, "require_bound_tab", AsyncMock(return_value=(tab.target_id, tab)))
     upload = AsyncMock()
     monkeypatch.setattr("mindroom.desktop.bridge.upload_encrypted_media", upload)

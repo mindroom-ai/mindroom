@@ -69,9 +69,10 @@ function render(status) {
   els.activateBtn.disabled = !online || activeBrowser;
   els.activateBtn.textContent = activeBrowser ? "Active Browser" : "Use This Browser";
   const active = status.activeTab;
-  els.attachBtn.disabled = !online || status.paused || !active || !active.attachable || active.attached;
+  els.attachBtn.disabled = !online || status.paused || !active || active.agentPopup || !active.attachable || active.attached;
   const restricted = online && !status.paused && active && !active.attachable;
-  els.attachBtn.textContent = restricted ? "Restricted Page" : active?.attached ? "Active Tab Attached" : "Attach Active Tab";
+  els.attachBtn.textContent = active?.agentPopup ? "Refused Popup"
+    : restricted ? "Restricted Page" : active?.attached ? "Active Tab Attached" : "Attach Active Tab";
 
   const attached = status.attachedTabs || [];
   const agentCount =
