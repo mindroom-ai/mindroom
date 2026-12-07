@@ -1808,6 +1808,16 @@ async def test_an_earlier_turn_of_only_thinking_is_left_out_whole(tmp_path: Path
             id="thinking-setting-omitted",
         ),
         pytest.param("claude-opus-5", {}, RequestOverrides(), None, id="unchecked-model"),
+        *(
+            pytest.param(
+                model_id,
+                {"thinking": {"type": "adaptive"}},
+                RequestOverrides(),
+                {"type": "adaptive"},
+                id=model_id,
+            )
+            for model_id in ("anthropic/claude-opus-5-20260723", "anthropic/claude-opus-5-20260723:nitro")
+        ),
     ],
 )
 async def test_the_thinking_binding_rides_on_adaptive_thinking_of_checked_models(

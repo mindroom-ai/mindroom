@@ -3822,6 +3822,10 @@ async def test_a_temperature_override_is_sent_as_the_models_temperature(
             id="claude-5.5-through-openrouter",
         ),
         pytest.param(
+            {"provider": "openrouter", "id": "anthropic/claude-fable-5.2@preset/review", "api_key": "test-key"},
+            id="claude-fable-through-openrouter-preset",
+        ),
+        pytest.param(
             {
                 "provider": "openrouter",
                 "id": "openai/gpt-6.2-sol",

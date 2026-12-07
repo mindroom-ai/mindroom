@@ -4229,6 +4229,7 @@ class TestGenerateSummary:
                     "openai/gpt-5-mini",
                     "openai/gpt-5.5",
                     "anthropic/claude-fable-5.1",
+                    "anthropic/claude-fable-5.2@preset/review",
                     "anthropic/claude-fable-5",
                     "anthropic/claude-opus-5.5",
                     "anthropic/claude-sonnet-5.5",

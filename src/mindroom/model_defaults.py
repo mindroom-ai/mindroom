@@ -120,6 +120,8 @@ _CLAUDE_SAMPLING_MIN_VERSION = {"opus": (4, 7), "haiku": (5, 5)}
 
 def claude_rejects_sampling_controls(model_id: str) -> bool:
     """Return whether this Claude release rejects non-default sampling on OpenAI-compatible routes."""
+    # Use the named model as a sampling fallback even if a preset can reroute the request.
+    model_id = model_id.lower().split("@preset/", 1)[0]
     if (model := parse_claude_model(model_id)) is None:
         return False
     floor = _CLAUDE_SAMPLING_MIN_VERSION.get(model.tier or "", (5, 0))
@@ -128,6 +130,7 @@ def claude_rejects_sampling_controls(model_id: str) -> bool:
 
 def openai_rejects_sampling_controls(model_id: str) -> bool:
     """Return whether the GPT release mostly rejects non-default sampling values."""
+    model_id = model_id.lower().split("@preset/", 1)[0]
     # Sampling also recognizes deployment IDs behind other gateways, e.g. azure/gpt-5_mini.
     version = parse_openai_gpt_version(model_id.rsplit("/", 1)[-1].replace("_", "-"))
     return version is not None and version >= (5, 0)

@@ -63,7 +63,8 @@ def parse_claude_model(model_id: str) -> ClaudeModel | None:
     """Read a Claude release behind a gateway path, Bedrock revision, or dated snapshot."""
     if (name := _claude_name(model_id)) is None:
         return None
-    core_id = _CLAUDE_DATE.sub("", _CLAUDE_REVISION.sub("", name.split("@", 1)[0]))
+    base = _CLAUDE_REVISION.sub("", name.split("@", 1)[0])
+    core_id = _CLAUDE_DATE.sub("", base.split(":", 1)[0])
     if core_id == "claude-mythos-preview":
         return ClaudeModel("mythos", None, is_mythos_preview=True)
     if core_id == "claude-instant":
