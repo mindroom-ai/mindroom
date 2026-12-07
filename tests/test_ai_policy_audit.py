@@ -143,7 +143,11 @@ def mixed_trust() -> Config:
                 "default": {"provider": "llm", "model": "default@high"},
                 "probability": {"provider": "typesafe", "tags": ["local"]},
             },
-            "defaults": {"thread_summary_model": "onbox", "compaction": {"enabled": True, "model": "default"}},
+            "defaults": {
+                "thread_summary_model": "onbox",
+                "composer_edit_model": "default@high",
+                "compaction": {"enabled": True, "model": "default"},
+            },
             "memory": {
                 "backend": "mem0",
                 "embedder": {"provider": "ollama", "tags": ["local"], "config": {"host": "http://embed.test/v1"}},
@@ -189,6 +193,8 @@ def test_audit_mixed_trust(mixed_trust: Config) -> None:
         "calls.profiles.live",
         "agents.mind.tools.openai",
     }
+    assert entries["defaults.composer_edit_model"]["destination"] == "models.default@high"
+    assert entries["defaults.composer_edit_model"]["purpose"] == "chat"
     assert "calls.profiles.unused" not in entries
     assert not any(site.startswith("judgments.") for site in entries)
     assert {
@@ -581,9 +587,13 @@ def test_ai_policy_cli(tmp_path: Path, primary_blocked: bool) -> None:
     assert result.exit_code == int(primary_blocked), result.output
     report = json.loads(result.stdout)
     assert report["blocked_primary_count"] == int(primary_blocked)
-    assert report["degraded_fallback_count"] == (1 if primary_blocked else 2)
+    assert report["degraded_fallback_count"] == (2 if primary_blocked else 3)
     assert report["ungoverned_egress"]["agents.mind.tools.shell"] == "tool"
-    assert {entry["site"] for entry in report["entries"]} == {"agents.mind", "router.model"}
+    assert {entry["site"] for entry in report["entries"]} == {
+        "agents.mind",
+        "router.model",
+        "defaults.composer_edit_model",
+    }
     assert {row["verdict"] for row in report["entries"]} == ({"EXCLUDED", "BLOCK"} if primary_blocked else {"EXCLUDED"})
     if primary_blocked:
         full = runner.invoke(app, ["config", "ai-policy", "-p", str(path), "--json"])

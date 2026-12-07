@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from mindroom.agent_reply_membership import AgentReplyMembershipIndex
     from mindroom.api.auth import ApiAuthState
     from mindroom.api.client_sessions import ClientSessionStore
+    from mindroom.api.composer import ComposerLimiter
     from mindroom.api.computers import ComputerRuntime
     from mindroom.api.config_lifecycle import ApiState
     from mindroom.api.dictation import DictationLimiter
@@ -129,6 +130,7 @@ class _MindroomAppState:
     usage_export_runner: UsageExportRunner | None = None
     dictation_http_client: httpx.AsyncClient | None = None
     dictation_limiter: DictationLimiter | None = None
+    composer_limiter: ComposerLimiter | None = None
 
     @property
     def runtime(self) -> EmbeddedRuntime:
