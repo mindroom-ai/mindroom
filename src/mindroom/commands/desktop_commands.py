@@ -320,14 +320,15 @@ def _confirm_response(scope: DesktopCommandScope, token: str, verification: str)
     complete_desktop_pairing(scope.runtime_paths, token=token)
     return (
         f"✅ Desktop paired for you and agent `{scope.agent_name}`.\n\n"
-        "Start the terminal bridge with `mindroom desktop run`. "
-        "If you prefer to pair in MindRoom Chat for macOS, stop the terminal bridge "
+        "To pair in MindRoom Chat for macOS instead, stop any running Desktop bridge "
         "and choose **Give Mac Access** in the agent's room.\n\n"
-        "To override app access for one terminal run, use:\n\n"
+        "For a first terminal run with no saved access, use this command to allow an app for this run:\n\n"
         f"```bash\n{run_command}\n```\n\n"
         "Replace `APPLICATION_ID` with one exact local application ID and repeat `--allow-app` as needed. "
         "Add `--allow-control` for a short local control lease; otherwise the bridge is observe-only. "
-        "If setup used `--config` or `--storage-path`, add the same option to this command."
+        "If setup used `--config` or `--storage-path`, add the same option to this command.\n\n"
+        "If you pasted the legacy JSON into an older MindRoom.app, return there and click **I've Confirmed in Chat**. "
+        "Do not run the old app's bridge and `mindroom desktop run` at the same time."
     )
 
 

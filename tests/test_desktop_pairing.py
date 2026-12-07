@@ -627,9 +627,15 @@ def test_chat_confirmation_saves_only_the_initiating_requester_agent_scope(
     assert "--controller-ed25519 cloud-fingerprint" in confirmation
     assert "--allow-requester @alice:example.org" in confirmation
     assert "--allow-agent computer" in confirmation
-    assert "--allow-app APPLICATION_ID" in confirmation
     assert "--allow-control" in confirmation
     assert "add the same option" in confirmation
+    for instruction in (
+        "For a first terminal run with no saved access, use this command",
+        "--allow-app APPLICATION_ID",
+        "older MindRoom.app, return there and click **I've Confirmed in Chat**",
+        "Do not run the old app's bridge and `mindroom desktop run` at the same time",
+    ):
+        assert instruction in confirmation
     assert "Desktop is configured" in handle_desktop_command("", scope=alice_scope)
     assert "Desktop is configured" in handle_desktop_command("status", scope=alice_scope)
     assert "setup is required" in handle_desktop_command("status", scope=bob_scope)
@@ -1273,7 +1279,6 @@ async def test_slash_desktop_setup_named_agent_in_multi_agent_room_and_rejects_o
     assert "Desktop paired" in confirm_reply
     assert "MindRoom Chat for macOS" in confirm_reply
     assert "**Give Mac Access**" in confirm_reply
-    assert "Start the terminal bridge with `mindroom desktop run`" in confirm_reply
     assert "Desktop is configured" in await run_cmd("status dev")
 
     _record_created_desktop_owner(config, runtime_paths, "dev", "@bob:localhost")
