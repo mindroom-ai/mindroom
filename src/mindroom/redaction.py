@@ -542,11 +542,7 @@ class _YamlTagContext:
         # A fence-looking line cannot end a YAML continuation, even inside a tracked Markdown fence.
         if self.flow or self.quote or key_indent is None or indent > key_indent:
             return False
-        return (
-            not (marks := match["fence"])
-            or not self.fence
-            or (indent <= 3 and match["indent"] == " " * indent and marks.startswith(self.fence))
-        )
+        return not (marks := match["fence"]) or (bool(self.fence) and indent == 0 and marks.startswith(self.fence))
 
 
 def _yaml_decorated_span(
