@@ -159,6 +159,14 @@ def validate_storage_format_config() -> None:
     ):
         msg = "Expected CURRENT >= 1 and 0 <= MIN <= CURRENT for the storage format"
         raise ValueError(msg)
+    for version, hop in BRIDGE_RELEASES.items():
+        release = hop.release
+        if not release or release != release.strip() or release.startswith(("v", "V")):
+            msg = (
+                f"Invalid storage format bridge release for v{version}: {release!r}. "
+                "Expected a non-empty version without surrounding whitespace or a leading v/V."
+            )
+            raise ValueError(msg)
     for version in range(MIN_SUPPORTED_STORAGE_FORMAT_VERSION):
         hops = resolve_upgrade_path(version)
         if not hops or hops[-1].target_version > CURRENT_STORAGE_FORMAT_VERSION:
@@ -319,10 +327,14 @@ def _format_failure(volume: VolumeFormatStatus) -> str:
             "  1. Back up the storage directory.",
         ]
         hops = resolve_upgrade_path(found) if found is not None else ()
+        # PyPI uses bare CalVer; GHCR keeps the release tag's leading v.
         for step, hop in enumerate(hops, start=2):
             instructions.append(
-                f"  {step}. Start MindRoom v{hop.release} (stamps storage format v{hop.target_version}) "
-                "and wait for startup to finish cleanly. Confirm the expected stamp on each volume before proceeding.",
+                f"  {step}. Start MindRoom v{hop.release} with your usual config and environment "
+                f"(for example: uvx mindroom=={hop.release} run ... or container image tag v{hop.release}), "
+                "wait for startup and any background conversions noted in the upgrade guide to finish cleanly, "
+                f"confirm tracking/{STORAGE_FORMAT_FILENAME} is at v{hop.target_version} on each volume, "
+                "then stop it before proceeding.",
             )
         if hops:
             instructions.append(f"  {len(hops) + 2}. Upgrade back to MindRoom v{__version__} and start normally.")

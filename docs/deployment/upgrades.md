@@ -30,12 +30,51 @@ MindRoom records each storage volume's format in `tracking/storage_format.json`.
 
 - **Fresh storage** has no MindRoom runtime state. Logs, configuration and agent workspaces alone do not make a primary volume an existing install. MindRoom stamps fresh storage after startup migrations and the journal import finish without blockers.
 - **Existing storage without a stamp** is pre-v1 (v0). The v1 bridge still accepts it and stamps it after the startup migrations converge. If a conversion is skipped or pending, `storage_format_stamp_withheld` lists the blockers. Resolve them and restart before proceeding with the upgrade. Background Chroma knowledge conversion is separate and does not delay the stamp.
-- **Storage older than the release supports** stops startup before migration. Stop all writers and back up the volumes. Start each bridge release named in the error, in order, with the same configuration and volumes. Wait for startup to finish and confirm the expected format stamp on each volume before moving to the next release. Then start the desired release. Use the same hops for restored backups.
+- **Storage older than the release supports** stops startup before migration. Stop all writers and back up the volumes. Follow the [bridge steps below](#running-a-bridge-release) for both upgrades and restored backups.
 - **Storage newer than the release supports** also stops startup. Install a release that supports the stored version or restore the coordinated backup from before the upgrade. Downgrading in place is unsupported, even if the older binary predates the format check.
 
 The format gate protects `mindroom run`; offline utilities such as `mindroom journal adopt` are not covered. A storage root configured as a broken symlink is reported as corrupt rather than silently recreated.
 
 Run `mindroom doctor` to see each volume's format and any needed upgrade hops. It does not write format stamps and skips checks that could modify storage when a volume is incompatible or corrupt. Do not delete or edit a stamp to bypass a refusal. Fix inaccessible paths or invalid symlinks, or restore a known-good backup.
+
+### Running a bridge release
+
+Run the bridge releases named in the error in order, using the same configuration and storage volumes.
+Replace the example version `2026.12.300` below with the release named for each hop.
+PyPI uses bare CalVer; GHCR image tags have a leading `v`.
+
+**CLI (`uvx`):** Stop the current process, keep your usual `.env` beside `config.yaml`, and use the existing storage path and `MINDROOM_SESSION_STORAGE_PATH` if you have a separate session volume.
+
+```bash
+uvx mindroom==2026.12.300 run --config /path/to/config.yaml --storage-path /path/to/mindroom_data
+```
+
+For optional extras such as `postgres`, use `uvx --from 'mindroom[postgres]==2026.12.300' mindroom run ...` with the same flags.
+
+**Docker / Docker Compose:** Stop the existing container before starting the bridge with the same volumes, env file, and other options.
+For example, if you use the default bind mounts:
+
+```bash
+docker stop mindroom
+docker run --rm -d --name mindroom-bridge -p 8765:8765 \
+  -v ./config.yaml:/app/config.yaml:ro -v ./mindroom_data:/app/mindroom_data \
+  --env-file .env ghcr.io/mindroom-ai/mindroom:v2026.12.300
+```
+
+Follow `docker logs -f mindroom-bridge` to verify that startup and any background conversions finish cleanly before running `docker stop mindroom-bridge`.
+
+For Compose, run `docker compose stop mindroom`, change the service's `image` to `ghcr.io/mindroom-ai/mindroom:v2026.12.300` without changing its volumes or `env_file`, then run `docker compose up -d mindroom`.
+
+**Kubernetes / Helm:** Upgrade the existing `mindroom-runtime` release using the chart from the bridge release (or a compatible chart) with your existing values, pinning `image.tag` and clearing any pinned `image.digest`:
+
+```bash
+helm upgrade mindroom-runtime ./cluster/k8s/runtime --namespace mindroom -f runtime-values.yaml \
+  --set-string image.tag=v2026.12.300 --set-string image.digest= --wait --timeout 10m
+```
+
+For each hop, wait for startup and any release-specific background conversions noted [above](#automatic-startup-migrations-and-upgrade-hops) (such as `knowledge_refresh` for vector-store conversion) to finish cleanly.
+Confirm the expected `format_version` in `tracking/storage_format.json` on every volume before stopping or replacing the bridge.
+Only then proceed to the next hop or upgrade to the target release.
 
 ## Upgrading to the top-level `judgments` registry
 
