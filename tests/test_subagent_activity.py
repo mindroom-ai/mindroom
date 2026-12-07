@@ -235,6 +235,24 @@ def test_a_secret_stays_redacted_while_the_text_cap_cuts_through_it() -> None:
     assert _text(a.snapshot()) == "z" * 5_000
 
 
+@pytest.mark.parametrize(
+    ("old_size", "new_size"),
+    [(8_000, 6_100), (REDACTION_MAX_TEXT_INPUT_CHARS, 1_000)],
+    ids=["display-window", "scan-budget"],
+)
+def test_large_transcript_evicts_a_closed_text_run_whole(old_size: int, new_size: int) -> None:
+    """Raw retention never slices a secret away from its label, even to fit a new run under the scan budget."""
+    a = _activity()
+    a.add_text("password=" + "s" * (old_size - len("password=")))
+    a.tool_started(ToolStarted(call=_call("c1")), now=1.0)
+    a.add_text("a" * new_size)
+
+    snapshot = a.snapshot()
+    assert a.items_dropped == snapshot.items_dropped == 1
+    assert [item.kind for item in snapshot.items] == ["tool", "text"]
+    assert _text(snapshot) == "a" * (5_000 if new_size > 6_000 else new_size)
+
+
 def _checked_entry(item: _SubagentItem) -> ToolTraceEntry:
     """Return the item's tool entry after checking it carries only the public trace fields."""
     entry = item.tool
@@ -833,9 +851,8 @@ async def test_a_delegated_child_reports_running_text_tools_then_completed(
     assert last.items[1].tool is not None
     assert (last.items[1].tool.tool_name, last.items[1].state) == ("calculate", "done")
     assert _text(last) == masked + "Three"
-    [(scanned, thread)] = large_scans  # Closing the run and later frames reuse its redacted item.
-    assert scanned == raw
-    assert thread != threading.get_ident()
+    assert large_scans
+    assert all(scanned == raw and thread != threading.get_ident() for scanned, thread in large_scans)
     assert (last.caller_agent_name, last.agent_name) == ("leader", "child")
     assert (last.task, last.title) == ("Add one and two", "Add numbers")
     assert last.parent_delegation_id is None

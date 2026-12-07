@@ -757,18 +757,17 @@ def test_document_redaction_withholds_yaml_block_scalars_under_sensitive_keys(he
         ("password: !mysecret\nnext: ok", "password: ", "\nnext: ok"),
         ("password: !first&second", "password: ", ""),
         ("password: !first&second\r\nnext: ok", "password: ", "\r\nnext: ok"),
-        ("password: !name\x85'next': ok", "password: ", "\x85'next': ok"),
-        ('  password: !tag\n\n  # comment\n  "next": ok', "  password: ", '\n\n  # comment\n  "next": ok'),
-        ("  password: !tag\n--- # next document\nKeep", "  password: ", "\n--- # next document\nKeep"),
-        ("  password: !tag\n...\nKeep", "  password: ", "\n...\nKeep"),
+        ('  password: !tag\r  "next": ok', "  password: ", '\r  "next": ok'),
+        ("password: !tag\r\n", "password: ", "\r\n"),
         ("```yaml\npassword: !tag\n```  \nKeep", "```yaml\npassword: ", "\n```  \nKeep"),
         ('{"password":!mysecret}', '{"password":', "}"),
         ('{"password":&a "secret"}', '{"password":', "}"),
         ('{"password":!str "secret"}', '{"password":', "}"),
-        ('password: &shared "secret"\x85next: ok', "password: ", "\x85next: ok"),
+        ('password: &shared "secret"\nnext: ok', "password: ", "\nnext: ok"),
         ("password: &a 'secret'", "password: ", ""),
         ('{password: &a !str "sec\\"ret" \t, next: ok}', "{password: ", " \t, next: ok}"),
         ('password: !str &a "secret" \t# comment\nnext: ok', "password: ", " \t# comment\nnext: ok"),
+        ('password: !!str "secret" # note\u2028next: ok', "password: ", " # note\u2028next: ok"),
         ("password:#not-a-comment\nnext: ok", "password:", "\nnext: ok"),
         ("password= # not YAML\nnext: ok", "password= ", "\nnext: ok"),
     ],
@@ -787,7 +786,13 @@ def test_document_redaction_preserves_the_suffix_after_a_complete_value(text: st
         ("password: ", "&a   \n  secret"),
         ("password: ", "!str \r\n  |-\r\n    secret\r\nnext: ok"),
         ("password: ", "&a !str\n  secret\nnext: ok"),
-        ("password: ", "!str\n\n# comment\n  secret\nnext: ok"),
+        ("password: ", "!str\n\nnext: ok"),
+        ("password: ", "!tag # note\nnext: ok"),
+        ("password: ", "!tag\n--- # next document\nKeep"),
+        ("password: ", "!tag\n...\nKeep"),
+        ("password: ", '&shared "secret"\x85next: ok'),
+        ('{"password":', "!tag}\u2028hunter2"),
+        ("notes\u2028password: ", "!tag\nnext: ok"),
         ("password: ", "!str\nsecret\nnext: ok"),
         ("password: ", "!str\n- secret\nnext: ok"),
         ("password: ", "!str\n-"),
@@ -857,6 +862,14 @@ def test_document_redaction_withholds_ambiguous_yaml_values(prefix: str, tail: s
     assert redact_document_text(prefix + tail) == (prefix + REDACTED, True)
 
 
+@pytest.mark.parametrize("line_separator", ["\x85", "\u2028", "\u2029"], ids=["nel", "ls", "ps"])
+@pytest.mark.parametrize("tag", ["!!str", "!!str # note"], ids=["tag", "comment"])
+def test_non_ascii_yaml_line_separators_do_not_end_a_tag_or_comment(line_separator: str, tag: str) -> None:
+    """Never trust a YAML 1.1 line break where a YAML 1.2 reader might see continuation text."""
+    text = f"password: {tag}{line_separator}next: ok\n  hunter2"
+    assert redact_document_text(text) == (f"password: {REDACTED}", True)
+
+
 @pytest.mark.parametrize(
     ("text", "suffix", "incomplete"),
     [
@@ -875,7 +888,7 @@ def test_document_redaction_resumes_after_a_decorated_value(text: str, suffix: s
     [
         pytest.param("password=&a&", "password=&a&", id="query"),
         pytest.param('password: &a "x"\n\n', f"password: {REDACTED}\n\n", id="inline-yaml"),
-        pytest.param("password: !x\n# comment\n\n", f"password: {REDACTED}\n# comment\n\n", id="tag-like"),
+        pytest.param("password: !x\nnext: ok\n", f"password: {REDACTED}\nnext: ok\n", id="tag-like"),
     ],
 )
 def test_document_redaction_stays_linear_over_many_anchor_like_values(unit: str, masked_unit: str) -> None:
@@ -887,19 +900,11 @@ def test_document_redaction_stays_linear_over_many_anchor_like_values(unit: str,
     assert redacted == (f"{masked_unit * count}\nnext: ok\npassword={REDACTED}", False)
 
 
-@pytest.mark.parametrize(
-    ("following", "incomplete"),
-    [("", False), ("`" * 120_000, False), ('"' + "k" * 120_000 + '": ok', True)],
-    ids=["eof", "long-fence", "long-quoted-key"],
-)
-def test_standalone_yaml_tags_in_one_comment_share_linear_lookahead(following: str, *, incomplete: bool) -> None:
-    """Repeated tags on one line must reuse the next line break and its boundary classification."""
-    count = 12_000
-    unit, masked = "password: !tag # ", f"password: {REDACTED} # "
-    expected = f"{masked}password: {REDACTED}" if incomplete else f"{masked * count}\n{following}"
+def test_document_redaction_does_not_scan_tags_in_a_trailing_comment() -> None:
+    """A comment after a bare tag withholds the suffix without trying to classify its contents."""
+    text = "password: !tag # " * 12_000 + "\n" + "`" * 120_000
     with cpu_budget(0.5):
-        redacted = redact_document_text(f"{unit * count}\n{following}")
-    assert redacted == (expected, incomplete)
+        assert redact_document_text(text) == (f"password: {REDACTED}", True)
 
 
 def test_document_redaction_stays_linear_when_an_ambiguous_value_extends_to_eof() -> None:

@@ -38,7 +38,6 @@ from mindroom.shell.output import (
     ShellOutputProgress,
     SpoolStream,
     _pace_capped_stream,
-    _progress_lines,
     drain_text_stream,
     format_auto_background_message,
 )
@@ -1265,6 +1264,22 @@ def test_progress_keeps_whole_streams_within_the_redaction_budget(size: str, *, 
         assert report == (f"{out}\nStderr:\n{err}" if stderr_last else f"Stderr:\n{err}\nStdout:\n{out}")
 
 
+@pytest.mark.parametrize("stderr_only", [False, True], ids=["stdout-only", "stderr-only"])
+def test_newlines_alone_do_not_add_a_stream_to_progress(*, stderr_only: bool) -> None:
+    """A blank stream by itself emits nothing and does not add a heading to its intact sibling."""
+    stdout, stderr = ShellOutputBuffer(), ShellOutputBuffer()
+    reports: list[str] = []
+    with patch("mindroom.shell.output._PROGRESS_INTERVAL_SECONDS", 0):
+        progress = ShellOutputProgress(reports.append, stdout, stderr)
+        stdout.append("\n")
+        stderr.append("\n")
+        progress.poll()
+        assert reports == []
+        (stderr if stderr_only else stdout).append("ready\n")
+        progress.poll()
+    assert reports == ["Stderr:\n\nready" if stderr_only else "\nready"]
+
+
 def test_a_quiet_commands_unchanged_output_is_not_read_again() -> None:
     """A command that prints nothing new, such as a dev server waiting for requests, costs its progress checks nothing."""
     reports: list[str] = []
@@ -1273,7 +1288,7 @@ def test_a_quiet_commands_unchanged_output_is_not_read_again() -> None:
 
     with (
         patch("mindroom.shell.output._PROGRESS_INTERVAL_SECONDS", 0),
-        patch("mindroom.shell.output._progress_lines", wraps=_progress_lines) as read,
+        patch.object(ShellOutputBuffer, "text", autospec=True, side_effect=ShellOutputBuffer.text) as read,
     ):
         progress = ShellOutputProgress(reports.append, stdout, stderr)
         for _ in range(5):

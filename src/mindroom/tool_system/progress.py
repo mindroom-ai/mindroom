@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterator
 
 __all__ = [
+    "MAX_PROGRESS_REPORT_CHARS",
     "OUTPUT_WRITE_STARTED",
     "OUTPUT_WRITE_TRACKING_HEADER",
     "LatestProgress",
@@ -39,6 +40,8 @@ __all__ = [
     "tool_progress_through",
     "track_tool_output_writes",
 ]
+
+MAX_PROGRESS_REPORT_CHARS = REDACTION_MAX_TEXT_INPUT_CHARS
 
 # A live reply shows this much of a running call's output.
 _SHOWN_PROGRESS_CHARS = 1000
@@ -88,13 +91,13 @@ def note_tool_output_write() -> None:
 
 def append_bounded_text(previous: str | None, delta: str) -> str | None:
     """Append intact text within the scan budget; None withholds this run and all its later deltas."""
-    if previous is None or len(previous) + len(delta) > REDACTION_MAX_TEXT_INPUT_CHARS:
+    if previous is None or len(previous) + len(delta) > MAX_PROGRESS_REPORT_CHARS:
         return None
     return previous + delta
 
 
 def _bounded_report(text: str) -> str:
-    return text if len(text) <= REDACTION_MAX_TEXT_INPUT_CHARS else REDACTION_FAILED
+    return text if len(text) <= MAX_PROGRESS_REPORT_CHARS else REDACTION_FAILED
 
 
 def _collapse_carriage_returns(text: str) -> str:

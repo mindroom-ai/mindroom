@@ -19,7 +19,7 @@ from mindroom.delegation.state import (
 from mindroom.logging_config import get_logger
 from mindroom.redaction import REDACTION_FAILED, redact_sensitive_text
 from mindroom.tool_system.events import ToolTraceEntry, format_tool_completed_event, format_tool_started_event
-from mindroom.tool_system.progress import append_bounded_text, shown_progress
+from mindroom.tool_system.progress import MAX_PROGRESS_REPORT_CHARS, append_bounded_text, shown_progress
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -146,27 +146,6 @@ def _cut_oldest_text(items: list[_SubagentItem], excess: int) -> int:
     return removed
 
 
-def _visible_items(
-    items: list[_SubagentItem],
-    open_item: _SubagentItem | None,
-    hidden: int | None,
-) -> tuple[int, int]:
-    """Apply the cut cursor to a view in place, returning its new cursor and number of missing rows."""
-    if open_item is not None:
-        items.append(open_item)
-    total = _text_length(items)
-    if hidden is None or hidden > total or total - hidden > _MAX_TEXT_CHARACTERS:
-        hidden = max(0, total - _CUT_TEXT_CHARACTERS)
-    return hidden, _cut_oldest_text(items, hidden)
-
-
-def _render_open_text(text: str | None) -> _SubagentItem | None:
-    """Redact an immutable text run, mapping withheld input to its own display item."""
-    if text is None:
-        return _SubagentItem(kind="text", text=REDACTION_FAILED)
-    return _SubagentItem(kind="text", text=redact_sensitive_text(text)) if text else None
-
-
 def _public_entry(entry: ToolTraceEntry) -> ToolTraceEntry:
     """Return a new entry with only the public fields a shown tool trace carries, with previews cut to 300 characters."""
     args_preview, args_cut = _cut_preview(entry.args_preview)
@@ -209,11 +188,10 @@ class _SubagentActivity:
     input_tokens: int = 0
     output_tokens: int = 0
     cost_usd: float | None = None
-    # Finalized text is redacted; raw text is retained only in the open run.
+    # Text runs stay raw and whole until the sender renders a snapshot.
     _items: list[_SubagentItem] = field(default_factory=list)
-    _open_text: str | None = ""  # None withholds this run until a new tool row.
-    _open_render: asyncio.Task[_SubagentItem | None] | None = None
-    # Appends leave the cut cursor valid; closing or withholding the run invalidates captured cursors.
+    _withheld_open_text: bool = False
+    # Evicting or withholding a text run invalidates captured cut cursors.
     _rebase: int = 0
     # The IDs of the calls that started and have not completed, whether or not the cap kept their rows.
     _running_calls: set[str] = field(default_factory=set)
@@ -253,37 +231,32 @@ class _SubagentActivity:
         )
 
     def add_text(self, text: str) -> None:
-        """Keep the open text run whole for redaction, or withhold it if it exceeds the scan budget."""
-        if not text or self._open_text is None:
+        """Keep each raw text run whole for redaction within the shared scan budget."""
+        if not text or self._withheld_open_text:
             return
-        self._open_text = append_bounded_text(self._open_text, text)
-        self._open_render = None
-        if self._open_text is None:
+        previous = self._items.pop().text if self._items and self._items[-1].kind == "text" else ""
+        appended = append_bounded_text(previous, text)
+        self._withheld_open_text = appended is None
+        self._items.append(_SubagentItem(kind="text", text=REDACTION_FAILED if appended is None else appended))
+
+        total = _text_length(self._items)
+        index = dropped = 0
+        while total > _MAX_TEXT_CHARACTERS + _REDACTION_MARGIN and index < len(self._items) - 1:
+            if self._items[index].kind == "tool":
+                index += 1
+                continue
+            remaining = total - len(self._items[index].text)
+            if total <= MAX_PROGRESS_REPORT_CHARS and remaining < _MAX_TEXT_CHARACTERS:
+                break
+            del self._items[index]
+            total = remaining
+            dropped += 1
+        if dropped or self._withheld_open_text:
+            self.items_dropped += dropped
             self._hidden = None
-            self._rebase += 1
+            self._rebase += dropped + self._withheld_open_text
 
-    async def _prepare_open_text(self) -> _SubagentItem | None:
-        """Share the render of this version between the sender and a new tool row."""
-        text = self._open_text
-        if not text:
-            return _render_open_text(text)
-        if self._open_render is None:
-            self._open_render = create_background_task(
-                asyncio.to_thread(_render_open_text, text),
-                name="subagent-activity-redaction",
-            )
-        return await asyncio.shield(self._open_render)
-
-    def _close_open_text(self, open_item: _SubagentItem | None) -> None:
-        """Materialize the same view as the sender before appending a new tool row."""
-        if open_item is None and (open_item := _render_open_text(self._open_text)) is None:
-            return
-        _, dropped = _visible_items(self._items, open_item, self._hidden)
-        self.items_dropped += dropped
-        self._open_text, self._open_render, self._hidden = "", None, 0
-        self._rebase += 1
-
-    def tool_started(self, event: ToolStarted, *, now: float, open_item: _SubagentItem | None = None) -> None:
+    def tool_started(self, event: ToolStarted, *, now: float) -> None:
         """Add a running tool row started at ``now``; a call announced again as it resumes keeps its row and start.
 
         Every other start counts as a call the run made, one under an ID a completed call had too.
@@ -293,7 +266,7 @@ class _SubagentActivity:
         if call_id not in self._running_calls:
             self._running_calls.add(call_id)
             self.tool_calls += 1
-        self._set_tool(call_id, _public_entry(entry), "running", started_at=now, open_item=open_item)
+        self._set_tool(call_id, _public_entry(entry), "running", started_at=now)
 
     def _tool_index(self, tool_call_id: str) -> int | None:
         """Return the index of the newest tool row for ``tool_call_id``, or None."""
@@ -303,7 +276,7 @@ class _SubagentActivity:
                 return index
         return None
 
-    def tool_completed(self, event: ToolCompleted, *, now: float, open_item: _SubagentItem | None = None) -> None:
+    def tool_completed(self, event: ToolCompleted, *, now: float) -> None:
         """Finish the row with the same call id at ``now``, or append a finished row when none matches."""
         entry = _public_entry(format_tool_completed_event(event.call))
         self._running_calls.discard(event.call.tool_call_id)
@@ -313,7 +286,6 @@ class _SubagentActivity:
             "error" if event.call.is_error else "done",
             started_at=None,
             ended_at=now,
-            open_item=open_item,
         )
 
     def tool_progress(self, tool_call_id: str, text: str) -> bool:
@@ -335,7 +307,6 @@ class _SubagentActivity:
         *,
         started_at: float | None,
         ended_at: float | None = None,
-        open_item: _SubagentItem | None,
     ) -> None:
         """Update the call's newest row, else append one; past the cap, drop the oldest tool row.
 
@@ -354,7 +325,7 @@ class _SubagentActivity:
                 progress=item.progress if state == "running" and item.state == "running" else None,
             )
             return
-        self._close_open_text(open_item)
+        self._withheld_open_text = False
         self._items.append(
             _SubagentItem(
                 kind="tool",
@@ -407,11 +378,17 @@ class _SubagentActivity:
 
     def snapshot(self) -> SubagentSnapshot:
         """Render the activity synchronously for non-live reducers."""
-        return self._snapshot(_render_open_text(self._open_text), self._items.copy())
+        return self._snapshot(self._items.copy())
 
-    def _snapshot(self, open_item: _SubagentItem | None, items: list[_SubagentItem]) -> SubagentSnapshot:
-        """Combine the captured state and rendered open run, updating this view's cut cursor."""
-        self._hidden, dropped = _visible_items(items, open_item, self._hidden)
+    def _snapshot(self, items: list[_SubagentItem]) -> SubagentSnapshot:
+        """Render the captured text runs before applying the display cut."""
+        for index, item in enumerate(items):
+            if item.kind == "text" and item.text != REDACTION_FAILED:
+                items[index] = replace(item, text=redact_sensitive_text(item.text))
+        total = _text_length(items)
+        if self._hidden is None or self._hidden > total or total - self._hidden > _MAX_TEXT_CHARACTERS:
+            self._hidden = max(0, total - _CUT_TEXT_CHARACTERS)
+        dropped = _cut_oldest_text(items, self._hidden)
         return SubagentSnapshot(
             delegation_id=self.delegation_id,
             subagent_id=self.subagent_id,
@@ -449,9 +426,8 @@ _OPEN: dict[str, ActivityFeed] = {}
 class ActivityFeed:
     """Deliver one child's snapshots off its event path and contain feed failures.
 
-    Changes update the activity and mark it dirty; a new tool row first prepares any open text to finalize.
-    One sender task per feed hands the sink the latest snapshot at
-    most once per 250 ms window, or at once after a status change. A child that pauses keeps its feed, so every attempt
+    Changes update the activity and mark it dirty. One sender task renders and publishes the latest snapshot at most
+    once per 250 ms window, or at once after a status change. A child that pauses keeps its feed, so every attempt
     of one delegation publishes through one sender, in order.
     """
 
@@ -503,22 +479,14 @@ class ActivityFeed:
             self._activity.add_text(text)
             self._mark()
 
-    async def tool_started(self, event: ToolStarted, *, now: float) -> None:
+    def tool_started(self, event: ToolStarted, *, now: float) -> None:
         """Add a running tool row started at ``now``; it goes out with the next window's snapshot."""
-        activity = self._activity
-        open_item = (
-            await activity._prepare_open_text() if activity._tool_index(event.call.tool_call_id) is None else None
-        )
-        activity.tool_started(event, now=now, open_item=open_item)
+        self._activity.tool_started(event, now=now)
         self._mark()
 
-    async def tool_completed(self, event: ToolCompleted) -> None:
+    def tool_completed(self, event: ToolCompleted) -> None:
         """Finish a tool row; it goes out with the next window's snapshot."""
-        activity = self._activity
-        open_item = (
-            await activity._prepare_open_text() if activity._tool_index(event.call.tool_call_id) is None else None
-        )
-        activity.tool_completed(event, now=time.time(), open_item=open_item)
+        self._activity.tool_completed(event, now=time.time())
         self._mark()
 
     def tool_progress(self, tool_call_id: str, text: str) -> None:
@@ -578,8 +546,7 @@ class ActivityFeed:
             try:
                 activity = self._activity
                 captured, items, sink = replace(activity), activity._items.copy(), self._sink
-                open_item = await activity._prepare_open_text()
-                snapshot = captured._snapshot(open_item, items)
+                snapshot = await asyncio.to_thread(captured._snapshot, items)
                 if activity._rebase == captured._rebase:
                     activity._hidden = captured._hidden
                 sink(snapshot)

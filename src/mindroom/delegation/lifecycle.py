@@ -74,7 +74,7 @@ from mindroom.turn_model import ModelScope, TurnBudget, resolve_turn_model
 from mindroom.workers.placements import dedicated_worker_placement
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
+    from collections.abc import AsyncIterator, Callable, Iterator, Sequence
     from typing import TypeGuard
 
     import nio
@@ -733,15 +733,6 @@ def _report_child_activity(observation: ChildRunObservation, text: str) -> None:
     report_tool_progress(REDACTION_FAILED if observation.activity is None else observation.activity)
 
 
-async def _publish_tool_row(delegation_id: str, update: Callable[[ActivityFeed], Awaitable[None]]) -> None:
-    """Prepare and commit a row in observer order, containing feed failures as for synchronous updates."""
-    if (feed := ActivityFeed.find(delegation_id)) is not None:
-        try:
-            await update(feed)
-        except Exception:
-            logger.exception("Sub-agent activity update failed", delegation_id=delegation_id)
-
-
 async def observe_child_event(event: RunEvent) -> None:
     """Retain execution evidence and report the child's activity, to its caller and its feed, before auditing the event.
 
@@ -762,7 +753,7 @@ async def observe_child_event(event: RunEvent) -> None:
         started_at = observation.child.tool_started_at.setdefault(event.call.tool_call_id, time.time())
         started = datetime.fromtimestamp(started_at, UTC).strftime("%H:%M:%S")
         _report_child_activity(observation, f"\nCalling {event.call.tool_name} (started {started} UTC)\n")
-        await _publish_tool_row(delegation_id, lambda feed: feed.tool_started(event, now=started_at))
+        _publish(delegation_id, lambda feed: feed.tool_started(event, now=started_at))
     elif isinstance(event, ToolProgress):
         _publish(delegation_id, lambda feed: feed.tool_progress(event.tool_call_id, event.text))
         return
@@ -772,7 +763,7 @@ async def observe_child_event(event: RunEvent) -> None:
         observation.response = record
     elif isinstance(event, ToolCompleted):
         observation.child.tool_started_at.pop(event.call.tool_call_id, None)
-        await _publish_tool_row(delegation_id, lambda feed: feed.tool_completed(event))
+        _publish(delegation_id, lambda feed: feed.tool_completed(event))
     else:
         return
     await record_child_event(observation.audit, event)

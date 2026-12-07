@@ -220,16 +220,7 @@ class ShellOutputBuffer:
 
 
 def _byte_count_report(buffer: ShellOutputBuffer, stream: str) -> str:
-    return f"[{stream}: {buffer.printed_bytes} bytes printed]"
-
-
-def _progress_lines(buffer: ShellOutputBuffer, *, stream: str, heading: str = "") -> tuple[str, bool]:
-    """Return intact output or a byte count, with whether the count replaced the stream."""
-    if not buffer.capped:
-        raw = buffer.text().rstrip("\n")
-        if len(heading) + len(raw) <= _MAX_PROGRESS_REPORT_CHARS:
-            return (heading + raw if raw else ""), False
-    return _byte_count_report(buffer, stream), True
+    return f"[{stream}: {buffer.printed_bytes} bytes printed]" if buffer.printed_bytes else ""
 
 
 class ShellOutputProgress:
@@ -256,20 +247,20 @@ class ShellOutputProgress:
             return
         self._due = now + _PROGRESS_INTERVAL_SECONDS
         self._last_appends = last_appends
-        text, stdout_count = _progress_lines(self._stdout_buf, stream="stdout")
-        errors, stderr_count = _progress_lines(self._stderr_buf, stream="stderr", heading="Stderr:\n")
-        if not text:
-            text = errors
-        elif errors:
-            # The stream that printed last ends the report, where the live view shows its tail.
-            stderr_last = last_appends[1] > last_appends[0]
-            combined = f"{text}\n{errors}" if stderr_last else f"{errors}\nStdout:\n{text}"
-            if stdout_count or stderr_count or len(combined) > _MAX_PROGRESS_REPORT_CHARS:
-                # A discarded stream could have printed the credential label for the other stream.
-                out_count = _byte_count_report(self._stdout_buf, "stdout")
-                err_count = _byte_count_report(self._stderr_buf, "stderr")
-                combined = f"{out_count}\n{err_count}" if stderr_last else f"{err_count}\n{out_count}"
-            text = combined
+        stdout, stderr = self._stdout_buf, self._stderr_buf
+        stderr_last = last_appends[1] > last_appends[0]
+        text = None
+        if not (stdout.capped or stderr.capped):
+            out, err = stdout.text().rstrip("\n"), stderr.text().rstrip("\n")
+            if err:
+                err = f"Stderr:\n{err}"
+                if out and not stderr_last:
+                    out = f"Stdout:\n{out}"
+            text = "\n".join(filter(None, (out, err) if stderr_last else (err, out)))
+        if text is None or len(text) > _MAX_PROGRESS_REPORT_CHARS:
+            # A withheld stream could have printed the credential label for the other stream.
+            out, err = _byte_count_report(stdout, "stdout"), _byte_count_report(stderr, "stderr")
+            text = "\n".join(filter(None, (out, err) if stderr_last else (err, out)))
         if text and text != self._sent:
             self._sent = text
             self._report(text)
