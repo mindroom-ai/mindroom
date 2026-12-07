@@ -12,8 +12,9 @@ from sys import float_info
 from typing import TYPE_CHECKING, Any
 
 from mindroom.delegation.state import SubagentPersona
-from mindroom.workflow_runs.graph import redacted_title
+from mindroom.workflow_runs.graph import AGENT_KINDS, redacted_title
 from mindroom.workflow_runs.models import LIVE_NODE_STATES, TERMINAL_RUN_STATES, WorkflowRunState
+from mindroom.workflow_runs.replay import nested_key
 from mindroom.workflow_runs.store import WorkflowRunStoreError, sum_usage
 
 if TYPE_CHECKING:
@@ -198,6 +199,35 @@ class _PhaseBucket:
         }
 
 
+def _owns_child_group(parent: WorkflowNode, group: WorkflowNode, child: WorkflowRun) -> bool:
+    if (parent_gen := group.links.get("parent_generation")) is not None:
+        return parent_gen == str(parent.generation)
+    # Older groups have no stamp, but the original nested identity included the caller's generation.
+    if child.origin_job_id is not None and child.origin_job_id.startswith("nested:"):
+        expected = nested_key((parent.run_id, parent.key, parent.generation), child.source.encode(), child.args)
+        return expected in (child.owner, child.origin_job_id)
+    return True
+
+
+def _add_child_to_phase(
+    group: WorkflowNode,
+    child_usage: _ChildUsage,
+    calls_by_key: Mapping[str, WorkflowNode],
+    phase_buckets: defaultdict[str | None, _PhaseBucket],
+) -> bool:
+    child, inner = child_usage
+    key = child.parent_node_key
+    parent = calls_by_key.get(key) if key is not None else None
+    if parent is not None and not _owns_child_group(parent, group, child):
+        # Its group can still be visible after a failed edit; leave its usage for earlier attempts.
+        return False
+    phase = parent.phase if group.phase is None and parent is not None else group.phase
+    bucket = phase_buckets[phase]
+    bucket.nested.append((group, child))
+    bucket.usage.append(inner)
+    return True
+
+
 def _breakdown(
     by_generation: Mapping[tuple[str, int], UsageTotals],
     listed: Sequence[WorkflowNode],
@@ -211,20 +241,15 @@ def _breakdown(
     children_by_group = {f"{child.parent_node_key}/{child.run_id}": (child, used) for child, used in children}
     for node in listed:
         if node.kind == "group":
-            if (child_usage := children_by_group.pop(node.key, None)) is not None:
-                child, inner = child_usage
-                key = child.parent_node_key
-                parent = calls_by_key.get(key) if key is not None else None
-                phase = parent.phase if node.phase is None and parent is not None else node.phase
-                bucket = phase_buckets[phase]
-                bucket.nested.append((node, child))
-                bucket.usage.append(inner)
+            child_usage = children_by_group.get(node.key)
+            if child_usage is not None and _add_child_to_phase(node, child_usage, calls_by_key, phase_buckets):
+                del children_by_group[node.key]
             continue
         bucket = phase_buckets[node.phase]
         bucket.calls.append(node)
         used = residual.pop((node.key, node.generation), None)
         model = node.links.get("model")
-        if model is not None or used is not None:
+        if used is not None or (model is not None and node.kind in AGENT_KINDS):
             model_usage[model].append(used)
         if used is not None:
             bucket.usage.append(used)

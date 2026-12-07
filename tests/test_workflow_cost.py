@@ -26,7 +26,7 @@ from mindroom.workflow_runs.models import WorkflowNode, WorkflowNodeState, Workf
 from mindroom.workflow_runs.store import SupersededAttemptError
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.tool_job_helpers import wait_for_status
-from tests.workflow_helpers import NodeFailed, WorkflowStack, workflow_stack
+from tests.workflow_helpers import NodeFailed, WorkflowStack, tool_args, workflow_stack
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -491,6 +491,79 @@ async def test_breakdown_keeps_nested_and_stale_usage_after_edited_resume(stack:
         ("earlier attempts", 0),
         ("default", 1),
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy", [False, True], ids=["parent-generation-link", "legacy-group"])
+async def test_breakdown_keeps_visible_child_out_of_replacement_phase(stack: WorkflowStack, legacy: bool) -> None:
+    """An edited attempt that fails can leave the old generation's group visible without owning it."""
+    parent = stack.run_id
+    start = tool_call("workflow_write", "c1", action="start", source="def main(args): return args", args={"n": 1})
+    stack.child_script(calls(start, metrics=_usd(0)), answer("inside", _usd(0.30)), answer("outside", _usd(0)))
+    receipt = await stack.submit("@0", "agent", _PROMPT, {"phase": "Research"})
+    await stack.until(lambda: [run.state for run in stack.store.child_runs(parent)] == [WorkflowRunState.RUNNING])
+    [child] = stack.store.child_runs(parent)
+    assert child.origin_job_id is not None
+    assert child.origin_job_id.startswith("nested:")
+    stack.run_id = child.run_id
+    assert await stack.result("@0", "agent", _PROMPT) == "inside"
+    await stack.finish_attempt("nested report")
+    stack.run_id = parent
+    assert (await stack.settled(receipt)).result == "outside"
+
+    group_key = f"@0/{child.run_id}"
+    group = stack.store.get_node(parent, group_key)
+    assert group is not None
+    assert group.links["parent_generation"] == "1"
+    if legacy:
+        epoch = stack.store.get_run(parent).epoch
+        assert stack.store.update_node(parent, group.key, group.generation, epoch, links={"child_run_id": child.run_id})
+    [research] = (await _read(stack))["breakdown"]["by_phase"]
+    assert (research["phase"], research["cost_usd"]) == ("Research", 0.30)
+
+    await stack.end_attempt(ScriptRunState.FAILED)
+    await stack.resume(parent, source="def main(args): return 'edited'")
+    verify_tool = tool_args("counter", "append", line="verify")
+    assert await stack.result("@0", "tool", verify_tool, {"phase": "Verify"}) == "appended"
+    await stack.end_attempt(ScriptRunState.FAILED)
+
+    replacement = stack.store.get_node(parent, "@0")
+    assert replacement is not None
+    assert replacement.generation == 2
+    assert group.started_at is not None
+    assert replacement.started_at is not None
+    assert replacement.ended_at is not None
+    assert datetime.fromisoformat(group.started_at) < datetime.fromisoformat(replacement.started_at)
+    status = await _read(stack, "all")
+    assert any(node["kind"] == "group" and node["links"]["child_run_id"] == child.run_id for node in status["nodes"])
+    _assert_breakdown_sums(status)
+    breakdown = status["breakdown"]
+    phases = {row["phase"]: row for row in breakdown["by_phase"]}
+    assert phases.keys() == {"Verify", "earlier attempts"}
+    verify, earlier = phases["Verify"], phases["earlier attempts"]
+    assert (verify["calls"], verify["cost_usd"]) == (1, 0.0)
+    assert (verify["started_at"], verify["ended_at"]) == (replacement.started_at, replacement.ended_at)
+    assert (earlier["calls"], earlier["cost_usd"], earlier["started_at"], earlier["ended_at"]) == (0, 0.30, None, None)
+    [nested] = [row for row in breakdown["by_model"] if row["model"] == "nested"]
+    assert (nested["calls"], nested["cost_usd"]) == (1, 0.30)
+
+
+@pytest.mark.asyncio
+async def test_breakdown_counts_ask_turns_but_not_spawn_session_as_model_calls(stack: WorkflowStack) -> None:
+    """A session's model link is display metadata; only its turns count as model calls."""
+    stack.child_script(answer("first", _usd(0.10)), answer("second", _usd(0.20)))
+    await stack.result("@0", "session", {"name": "dev"})
+    assert (await _read(stack))["breakdown"]["by_model"] == []
+    assert await stack.result("@1", "turn", {"session": "@0", "turn": 1, "message": "Step one"}) == "first"
+    assert await stack.result("@2", "turn", {"session": "@0", "turn": 2, "message": "Step two"}) == "second"
+
+    session = stack.store.get_node(stack.run_id, "@0")
+    assert session is not None
+    assert session.links["model"] == "default"
+    status = await _read(stack)
+    _assert_breakdown_sums(status)
+    [model] = status["breakdown"]["by_model"]
+    assert (model["model"], model["calls"], model["cost_usd"]) == ("default", 2, pytest.approx(0.30))
 
 
 @pytest.mark.asyncio
