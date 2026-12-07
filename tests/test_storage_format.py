@@ -87,8 +87,15 @@ def test_bridge_config_and_two_hop_floor(tmp_path: Path, monkeypatch: pytest.Mon
     message = str(caught.value)
     for text in (str(paths.storage_root), "unstamped pre-v1 (v0)", "requires at least v2", UPGRADE_GUIDE_URL):
         assert text in message
-    steps = ["1. Back up", "2. Start MindRoom v2026.12.300", "3. Start MindRoom v2027.1.20", "4. Upgrade back"]
-    assert [message.index(step) for step in steps] == sorted(message.index(step) for step in steps)
+    backup, first_hop, second_hop, upgrade = [line.strip() for line in message.splitlines() if line.startswith("  ")]
+    assert backup.startswith("1. Back up")
+    for step, line, hop in ((2, first_hop, first), (3, second_hop, second)):
+        assert line.startswith(f"{step}. Start MindRoom v{hop.release} with your usual config and environment")
+        assert f"uvx mindroom=={hop.release} run ..." in line
+        assert f"container image tag v{hop.release}" in line
+        assert f"tracking/storage_format.json is at v{hop.target_version} on each volume" in line
+        assert "`" not in line
+    assert upgrade.startswith("4. Upgrade back")
     assert not (paths.storage_root / _STAMP).exists()
     paths = _paths(tmp_path / "new")
     assert finalize_storage_format(paths)[0].format_version == 2
@@ -104,6 +111,15 @@ def test_invalid_bridge_config(monkeypatch: pytest.MonkeyPatch, hops: dict[int, 
         {v: FormatBridge("2026.12.300", hop) for v, hop in hops.items()},
     )
     with pytest.raises(ValueError, match="No valid storage format bridge"):
+        validate_storage_format_config()
+
+
+@pytest.mark.parametrize("release", ["", " ", " 2026.12.300", "2026.12.300 ", "v2026.12.300", "V2026.12.300"])
+def test_invalid_bridge_release_at_zero_floor(monkeypatch: pytest.MonkeyPatch, release: str) -> None:
+    """Even bridges that are not needed yet must use a bare release version."""
+    _set_floor(monkeypatch, 0)
+    monkeypatch.setattr(storage_format, "BRIDGE_RELEASES", {0: FormatBridge(release, 1)})
+    with pytest.raises(ValueError, match="Invalid storage format bridge release for v0"):
         validate_storage_format_config()
 
 
