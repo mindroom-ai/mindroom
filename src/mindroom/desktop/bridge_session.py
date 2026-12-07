@@ -140,6 +140,7 @@ async def start_desktop_bridge_session(
     http_headers: Mapping[str, str] | None,
     control_lease_seconds: int | None = None,
     shell_auto_approve_seconds: int | None = None,
+    preserved_controller_keys: frozenset[str] = frozenset(),
     extension_hub: BrowserExtensionHub | None = None,
     approval_interlock: DesktopApprovalInterlock | None = None,
     deps: DesktopBridgeSessionDeps | None = None,
@@ -167,6 +168,7 @@ async def start_desktop_bridge_session(
             runtime_paths=runtime_paths,
             resources=resources,
             control_lease_expires_at_ms=lease_expires_at_ms,
+            preserved_controller_keys=preserved_controller_keys,
             extension_hub=extension_hub,
             approval_interlock=approval_interlock,
         )
@@ -218,6 +220,7 @@ async def _build_bridge(
     runtime_paths: RuntimePaths,
     resources: AsyncExitStack,
     control_lease_expires_at_ms: int | None,
+    preserved_controller_keys: frozenset[str] = frozenset(),
     extension_hub: BrowserExtensionHub | None = None,
     approval_interlock: DesktopApprovalInterlock | None = None,
 ) -> tuple[DesktopBridge, BrowserProvider | None]:
@@ -306,6 +309,7 @@ async def _build_bridge(
         filesystem=filesystem,
         shell=shell,
         approval_interlock=approval_interlock,
+        preserved_controller_keys=preserved_controller_keys,
         journal_path=desktop_journal_path(runtime_paths.storage_root),
         legacy_journal_path=runtime_paths.storage_root / "desktop_bridge" / "command_journal.json",
     )

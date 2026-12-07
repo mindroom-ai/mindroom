@@ -265,6 +265,7 @@ class DesktopCommandJournal:
         *,
         controller_key: str | None = None,
         all_controllers: bool = False,
+        exclude_controllers: frozenset[str] = frozenset(),
     ) -> list[DesktopCommandJournalEntry]:
         if all_controllers and controller_key is not None:
             msg = "Cannot combine controller_key with all_controllers=True."
@@ -284,25 +285,37 @@ class DesktopCommandJournal:
                 "WHERE c.controller_key=? AND c.state=? AND c.command IS NOT NULL ORDER BY c.ordinal",
                 (key, state),
             )
-        return [_entry_from_row(row) for row in rows]
+        return [_entry_from_row(row) for row in rows if row[0] not in exclude_controllers]
 
     def queued(
         self,
         controller_key: str | None = None,
         *,
         all_controllers: bool = False,
+        exclude_controllers: frozenset[str] = frozenset(),
     ) -> list[DesktopCommandJournalEntry]:
         """Read admitted commands in admission order."""
-        return self._commands_in_state("queued", controller_key=controller_key, all_controllers=all_controllers)
+        return self._commands_in_state(
+            "queued",
+            controller_key=controller_key,
+            all_controllers=all_controllers,
+            exclude_controllers=exclude_controllers,
+        )
 
     def started(
         self,
         controller_key: str | None = None,
         *,
         all_controllers: bool = False,
+        exclude_controllers: frozenset[str] = frozenset(),
     ) -> list[DesktopCommandJournalEntry]:
         """Read started commands with bodies available for recovery."""
-        return self._commands_in_state("started", controller_key=controller_key, all_controllers=all_controllers)
+        return self._commands_in_state(
+            "started",
+            controller_key=controller_key,
+            all_controllers=all_controllers,
+            exclude_controllers=exclude_controllers,
+        )
 
     def sequence_error(self, command: DesktopCommand, controller_key: str | None = None) -> str | None:
         """Reject non-increasing sequences for new work."""
@@ -462,9 +475,12 @@ class DesktopCommandJournal:
         query = "SELECT 1 FROM responses WHERE delivery_id=? AND delivered=0"
         return self._database.execute(query, (delivery_id,)).fetchone() is not None
 
-    def has_pending_responses(self) -> bool:
+    def has_pending_responses(self, *, exclude_controllers: frozenset[str] = frozenset()) -> bool:
         """Check whether the delivery worker has more work, without loading receipts."""
-        return self._database.execute("SELECT 1 FROM responses WHERE delivered=0 LIMIT 1").fetchone() is not None
+        # In SQLite, NOT IN () is true for every row. Controller keys are always bound parameters.
+        placeholders = ",".join("?" for _ in exclude_controllers)
+        query = f"SELECT 1 FROM responses WHERE delivered=0 AND controller_key NOT IN ({placeholders}) LIMIT 1"  # noqa: S608
+        return self._database.execute(query, tuple(exclude_controllers)).fetchone() is not None
 
     def retire_controller(self, controller_key: str, *, settle_started: bool = False) -> None:
         """Retire delivery and settle unsent work (and interrupted work if no executor owns it)."""

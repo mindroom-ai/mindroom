@@ -396,6 +396,7 @@ class DesktopBridge:
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
     journal_path: Path | None = None
     legacy_journal_path: Path | None = None
+    preserved_controller_keys: frozenset[str] = frozenset()  # Saved pins excluded for this temporary run.
     display_sleep_assertion: DisplaySleepAssertion = field(default_factory=DisplaySleepAssertion)
     escape_monitor_factory: Callable[[Callable[[], None]], EscapeInterruptMonitor] | None = None
     _journal: DesktopCommandJournal = field(init=False)
@@ -501,7 +502,7 @@ class DesktopBridge:
                 return
             self._escape_pending = False
         try:
-            for entry in self._journal.queued(all_controllers=True):
+            for entry in self._queued_commands():
                 command = entry.command
                 assert command is not None
                 if (domain := _interruption_domain(command)) is not None:
@@ -714,11 +715,14 @@ class DesktopBridge:
 
     def _recover_interrupted(self) -> None:
         """Record uncertain outcomes for started work without an active executor."""
-        for entry in self._journal.started(all_controllers=True):
+        for entry in self._journal.started(all_controllers=True, exclude_controllers=self.preserved_controller_keys):
             command = entry.command
             if command is not None and (entry.controller_key, command.request_id) not in self._in_flight:
                 response = self._interrupted_response(command)
                 self._remember_response(command, entry.command_fingerprint, response, entry.controller_key)
+
+    def _queued_commands(self) -> list[DesktopCommandJournalEntry]:
+        return self._journal.queued(all_controllers=True, exclude_controllers=self.preserved_controller_keys)
 
     async def _execute_pending(self, *, shell_starts: bool) -> None:
         """Drain admitted work, with shell approval independent of the desktop executor."""
@@ -727,7 +731,7 @@ class DesktopBridge:
             return
         async with lock:
             if shell_starts:
-                for entry in self._journal.queued(all_controllers=True):
+                for entry in self._queued_commands():
                     if not self._accepting:
                         break
                     if entry.command is not None and entry.command.action == "run_shell":
@@ -750,7 +754,7 @@ class DesktopBridge:
             while True:
                 self._work_available.clear()
                 self._settle_pending_escape()
-                for entry in self._journal.queued(all_controllers=True):
+                for entry in self._queued_commands():
                     if not self._accepting:
                         break
                     command = entry.command
@@ -825,7 +829,11 @@ class DesktopBridge:
         failed_controllers = set() if failed_controllers is None else failed_controllers
         async with self._delivery_lock:
             for delivery_id, controller_key, response in self._journal.pending_responses_with_controller():
-                if controller_key in failed_controllers or not self._journal.response_is_pending(delivery_id):
+                if (
+                    controller_key in self.preserved_controller_keys
+                    or controller_key in failed_controllers
+                    or not self._journal.response_is_pending(delivery_id)
+                ):
                     continue
                 if (entry := self._controllers.get(controller_key)) is not None:
                     # An explicit replay after acknowledgment or removal needs a fresh wire transaction.
@@ -888,7 +896,7 @@ class DesktopBridge:
             await self._response_available.wait()
             self._response_available.clear()
             await self._deliver_pending()
-            if self._journal.has_pending_responses():
+            if self._journal.has_pending_responses(exclude_controllers=self.preserved_controller_keys):
                 await asyncio.sleep(1)
                 self._response_available.set()
 
