@@ -84,7 +84,7 @@ def workflow_peer_engine() -> WorkflowEngine | None:
     """Resolve the peer service shared by automatic delivery and explicit tool calls."""
     context = get_tool_runtime_context()
     if context is not None and context.orchestrator is not None:
-        return context.orchestrator.workflow_engine
+        return getattr(context.orchestrator, "workflow_engine", None)
     return _PEER_ENGINE.get()
 
 
