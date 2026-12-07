@@ -91,6 +91,7 @@ def _reissue(error: ProviderError, *, request: ModelRequest, budget: _RetryBudge
         budget.stalls += 1
         _log_retry(
             error,
+            log_payloads=request.log_payloads,
             model_id=model_id,
             reason=STREAM_STALLED,
             attempt=budget.stalls,
@@ -107,6 +108,7 @@ def _reissue(error: ProviderError, *, request: ModelRequest, budget: _RetryBudge
     budget.transient += 1
     _log_retry(
         error,
+        log_payloads=request.log_payloads,
         model_id=model_id,
         reason="transient_error",
         attempt=budget.transient,
@@ -124,6 +126,7 @@ def _log_retry(
     attempt: int,
     max_retries: int,
     delay_seconds: float,
+    log_payloads: bool,
 ) -> None:
     """Log one reissued request as the documented operator event, the same fields for either reason."""
     logger.warning(
@@ -132,7 +135,7 @@ def _log_retry(
         reason=reason,
         error_type=type(error).__name__,
         status_code=error.status_code,
-        error=redact_sensitive_text(str(error), max_length=500),
+        error=redact_sensitive_text(str(error), max_length=500) if log_payloads else None,
         attempt=attempt,
         max_retries=max_retries,
         delay_seconds=delay_seconds,
@@ -191,7 +194,7 @@ def retrying_stream(
             model_id=identity.id,
             error_type=type(error).__name__,
             status_code=error.status_code,
-            error=redact_sensitive_text(str(error), max_length=500),
+            error=redact_sensitive_text(str(error), max_length=500) if request.log_payloads else None,
         )
         return Retry(recovered)
 

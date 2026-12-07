@@ -44,18 +44,27 @@ async def remote_media_stream(inner: ModelProvider, request: ModelRequest) -> As
     """
     url_media = inner.capabilities.url_media
     provider = inner.identity.provider
-    messages = [await _with_downloads(message, url_media, provider) for message in request.messages]
+    messages = [
+        await _with_downloads(message, url_media, provider, log_payloads=request.log_payloads)
+        for message in request.messages
+    ]
     events = inner.stream(replace(request, messages=messages))
     async with closing_async_stream(events):
         async for event in events:
             yield event
 
 
-async def _with_downloads(message: Message, url_media: frozenset[MediaKind], provider: str) -> Message:
-    images = await _downloaded_all(message.images, "image", url_media, provider)
-    audio = await _downloaded_all(message.audio, "audio", url_media, provider)
-    videos = await _downloaded_all(message.videos, "video", url_media, provider)
-    files = await _downloaded_all(message.files, "file", url_media, provider)
+async def _with_downloads(
+    message: Message,
+    url_media: frozenset[MediaKind],
+    provider: str,
+    *,
+    log_payloads: bool,
+) -> Message:
+    images = await _downloaded_all(message.images, "image", url_media, provider, log_payloads=log_payloads)
+    audio = await _downloaded_all(message.audio, "audio", url_media, provider, log_payloads=log_payloads)
+    videos = await _downloaded_all(message.videos, "video", url_media, provider, log_payloads=log_payloads)
+    files = await _downloaded_all(message.files, "file", url_media, provider, log_payloads=log_payloads)
     if images is message.images and audio is message.audio and videos is message.videos and files is message.files:
         return message
     return replace(message, images=images, audio=audio, videos=videos, files=files)
@@ -66,23 +75,38 @@ async def _downloaded_all[T: (Image, Audio, Video, File)](
     kind: MediaKind,
     url_media: frozenset[MediaKind],
     provider: str,
+    *,
+    log_payloads: bool,
 ) -> Sequence[T] | None:
     """Return ``items``, or a list with every URL among them downloaded unless the route sends ``kind`` by URL."""
     if not items or kind in url_media or all(item.url is None for item in items):
         return items
-    return [await _downloaded(item, kind, provider) for item in items]
+    return [await _downloaded(item, kind, provider, log_payloads=log_payloads) for item in items]
 
 
-async def _downloaded[T: (Image, Audio, Video, File)](item: T, kind: MediaKind, provider: str) -> T:
+async def _downloaded[T: (Image, Audio, Video, File)](
+    item: T,
+    kind: MediaKind,
+    provider: str,
+    *,
+    log_payloads: bool,
+) -> T:
     """Return ``item`` with the bytes at its URL in place of the URL, keeping the type the URL named for it."""
     url = item.url
     if url is None:
         return item
-    data, declared = await _download(url, kind, provider, item.id)
+    data, declared = await _download(url, kind, provider, item.id, log_payloads=log_payloads)
     return replace(named_by_resource(item, url_file_name(url), declared), url=None, content=data)
 
 
-async def _download(url: str, kind: MediaKind, provider: str, media_id: str) -> tuple[bytes, str | None]:
+async def _download(
+    url: str,
+    kind: MediaKind,
+    provider: str,
+    media_id: str,
+    *,
+    log_payloads: bool,
+) -> tuple[bytes, str | None]:
     """Return the bytes at ``url`` and the MIME type the server declared, reading at most the download limit.
 
     The download goes through the model requests' client, so it trusts the same certificates, uses the same proxies,
@@ -94,7 +118,10 @@ async def _download(url: str, kind: MediaKind, provider: str, media_id: str) -> 
             data = await collect_bounded_bytes(response.aiter_bytes(), max_bytes=_DOWNLOAD_LIMIT_BYTES)
             declared = canonical_mime_type(response.headers.get("content-type"))
     except (httpx2.HTTPError, httpx2.InvalidURL, ByteLimitExceededError) as error:
-        _log_unavailable(url, kind, error)
+        if log_payloads:
+            _log_unavailable(url, kind, error)
+        else:
+            logger.warning("remote_media_unavailable", kind=kind, error_type=type(error).__name__)
         msg = f"The {kind} at a remote URL could not be downloaded for the model"
         raise InvalidRequest(msg, provider=provider, rejected_media=frozenset({media_id})) from error
     if not data:

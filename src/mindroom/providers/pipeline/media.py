@@ -388,7 +388,7 @@ async def media_fallback_stream(
             provider=identity.provider,
             model_id=identity.id,
             status_code=error.status_code,
-            error=redact_sensitive_text(str(error), max_length=500),
+            error=redact_sensitive_text(str(error), max_length=500) if request.log_payloads else None,
         )
         if (
             not state.checked_webp

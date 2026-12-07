@@ -142,7 +142,7 @@ def _clear_cooldown(key: str, seen_until: float | None) -> None:
         _COOLDOWN_UNTIL.pop(key, None)
 
 
-def _log_fallback(failure: tuple[str, ProviderError] | None, *, to_model: str) -> None:
+def _log_fallback(failure: tuple[str, ProviderError] | None, *, to_model: str, log_payloads: bool) -> None:
     if failure is None:
         return
     from_model, error = failure
@@ -154,7 +154,7 @@ def _log_fallback(failure: tuple[str, ProviderError] | None, *, to_model: str) -
         error_code=error.code,
         status_code=error.status_code,
         provider=error.provider,
-        error=redact_sensitive_text(str(error), max_length=500),
+        error=redact_sensitive_text(str(error), max_length=500) if log_payloads else None,
     )
 
 
@@ -197,7 +197,7 @@ async def _sendable(
             model=member.name,
             reason="unavailable",
             error_type=type(error).__name__,
-            error=redact_sensitive_text(str(error), max_length=500),
+            error=redact_sensitive_text(str(error), max_length=500) if request.log_payloads else None,
         )
         return None
     if not fits:
@@ -274,7 +274,7 @@ async def fallback_stream(  # noqa: C901 - one linear loop over attempts and the
             excluded_by_size |= target == "context_window"
             continue
         provider, sent = target
-        _log_fallback(failure, to_model=member.name)
+        _log_fallback(failure, to_model=member.name, log_payloads=request.log_payloads)
         committed = False
         usage = ReportedUsage()
         try:
