@@ -48,7 +48,12 @@ from mindroom.providers.openai.build import OPENAI_FAMILY_PROVIDERS, accepted_ex
 from mindroom.providers.openai.chat import ChatAdapter
 from mindroom.providers.openai.responses import ResponsesAdapter
 from mindroom.providers.pipeline.guidance_retry import _MALFORMED_FUNCTION_CALL_GUIDANCE
-from mindroom.providers.registry import _stream_idle_timeout_seconds, build_model_provider, check_extra_kwargs
+from mindroom.providers.registry import (
+    _stream_idle_timeout_seconds,
+    build_model_provider,
+    check_extra_kwargs,
+    supports_tool_free_requests,
+)
 from mindroom.providers.synthetic_adapter import SyntheticProvider
 from tests.agno_parity.golden_files import render
 from tests.providers.bare_adapter import bare_adapter, drain_into
@@ -1338,6 +1343,38 @@ async def test_a_second_malformed_tool_call_fails_the_request(runtime_paths: Run
     assert raised.value.code == MALFORMED_TOOL_CALL
     assert [_texts(wire.body(index)).count(_MALFORMED_FUNCTION_CALL_GUIDANCE) for index in range(2)] == [0, 1]
     assert len(wire.requests) == 2
+
+
+@pytest.mark.parametrize("api", ["chat_completions", "responses"])
+@pytest.mark.parametrize("provider", ["openrouter", "openai"])
+@pytest.mark.parametrize(
+    ("model_id", "params", "supported"),
+    [
+        ("openai/gpt-5", {}, True),
+        ("openai/gpt-5", {"preset": "writer"}, False),
+        ("openai/gpt-5", {"extra_body": {"preset": "writer"}}, False),
+        ("@preset/writer", {}, False),
+        ("openai/gpt-5@preset/writer", {}, False),
+        ("perplexity/sonar", {}, False),
+        ("perplexity/sonar-pro", {"plugins": [{"id": "web", "enabled": False}]}, False),
+        ("openai/gpt-5", {"extra_body": {"models": ["perplexity/sonar-pro"]}}, False),
+    ],
+)
+def test_tool_free_readiness_rejects_openrouter_presets_and_sonar(
+    runtime_paths: RuntimePaths,
+    provider: str,
+    api: str,
+    model_id: str,
+    params: dict[str, object],
+    *,
+    supported: bool,
+) -> None:
+    """Tool-free edits must not route to an opaque preset or Sonar's integrated search."""
+    extra: dict[str, object] = {"request_params": params}
+    if provider == "openai":
+        extra["base_url"] = "https://openrouter.ai/api/v1"
+    model = ModelConfig.model_validate({"id": model_id, "provider": provider, "api": api, "extra_kwargs": extra})
+    assert supports_tool_free_requests(model, runtime_paths) is supported
 
 
 def test_source_modules_build_models_through_the_registry_module() -> None:

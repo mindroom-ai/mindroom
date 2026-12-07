@@ -809,14 +809,15 @@ def supports_tool_free_requests(model_config: ModelConfig, paths: RuntimePaths) 
     """Tell whether a configured OpenAI-family route can disable its hosted tools without dispatching a request."""
     route = provider_route(model_config.provider)
     extra_kwargs = model_config.extra_kwargs or {}
-    if (responses_route := _responses_route(model_config, paths)) is not None:
+    responses_route = _responses_route(model_config, paths)
+    if responses_route == "codex":
+        return True
+    endpoint = _route_base_url(route, extra_kwargs.get("client_params"), extra_kwargs.get("base_url"), paths)
+    openrouter = route == "openrouter" or (urlsplit(endpoint).hostname or "").rstrip(".") == "openrouter.ai"
+    if responses_route is not None:
         # Responses tool declarations have an explicit off switch; OpenRouter can also opt into implicit search.
-        if responses_route == "codex":
+        if not openrouter:
             return True
-        if responses_route == "openai":
-            endpoint = _route_base_url(route, extra_kwargs.get("client_params"), extra_kwargs.get("base_url"), paths)
-            if (urlsplit(endpoint).hostname or "").rstrip(".") != "openrouter.ai":
-                return True
         settings = settings_from_extra_kwargs(
             ResponsesSettings,
             extra_kwargs,
@@ -824,14 +825,14 @@ def supports_tool_free_requests(model_config: ModelConfig, paths: RuntimePaths) 
             accepted=_RESPONSES_ACCEPTED[responses_route],
         )
         params = {**settings.request_fields(), **(settings.request_params or {})}
-        return native_tool_kind(params, model_config.id) is None
+        return native_tool_kind(params, model_config.id, openrouter=True) is None
     chat = settings_from_extra_kwargs(
         ChatSettings,
         extra_kwargs,
         provider=model_config.provider,
         accepted=_CHAT_ROUTES[route].accepted,
     )
-    return configured_chat_native_tool_kind(model_config.id, chat, route=route) is None
+    return configured_chat_native_tool_kind(model_config.id, chat, route=route, openrouter=openrouter) is None
 
 
 def build_provider(model_config: ModelConfig, runtime: ProviderRuntime) -> ChatAdapter | ResponsesAdapter:

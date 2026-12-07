@@ -160,7 +160,7 @@ class RequestOverrides:
     ``omit_thinking_setting`` sends a Claude request no thinking setting, neither the authored one nor
     the default ``drop_block`` binding, so a model that thinks by default, such as every Claude 5 model, still thinks;
     every other route keeps its authored setting. ``plain_text`` suppresses Gemini's automatic JSON mode on
-    requests that disable tool selection, and removes JSON format settings for Ollama.
+    requests that disable tool selection, and removes structured output settings for Ollama and OpenAI-family routes.
     """
 
     temperature: float | None = None

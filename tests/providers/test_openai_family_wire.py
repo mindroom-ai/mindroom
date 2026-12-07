@@ -3878,6 +3878,37 @@ def _decision_reply(kind: str) -> dict[str, Any]:
     return _chat_reply(_chunk({"content": "{}"}, finish_reason="stop"))
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("api", ["chat", "responses"])
+@pytest.mark.parametrize("in_extra_body", [False, True], ids=["request-params", "extra-body"])
+async def test_plain_text_strips_authored_structured_output_from_the_wire(
+    tmp_path: Path,
+    api: str,
+    *,
+    in_extra_body: bool,
+) -> None:
+    """Explicit plain-text requests override both ways of configuring a wire format, but not verbosity."""
+    fmt = {"type": "json_object"}
+    if api == "chat":
+        config = _OPENAI_CHAT
+        fields = {"response_format": fmt}
+    else:
+        config = _OPENAI_RESPONSES
+        fields = {"text": {"format": fmt, "verbosity": "low"}}
+    params = {"extra_body": fields} if in_extra_body else fields
+    built = _Built(tmp_path, {**config, "extra_kwargs": {"request_params": params}}, _decision_reply(api))
+    request = ModelRequest(messages=[_user()])
+    await _turn(built, replace(request, overrides=RequestOverrides(plain_text=True)))
+    await _turn(built, request)
+    plain, regular = built.body(0), built.body(1)
+    if api == "chat":
+        assert "response_format" not in plain
+        assert regular["response_format"] == fmt
+    else:
+        assert plain["text"] == {"verbosity": "low"}
+        assert regular["text"] == fields["text"]
+
+
 async def _regular_and_decision_bodies(
     tmp_path: Path,
     model_config: dict[str, Any],

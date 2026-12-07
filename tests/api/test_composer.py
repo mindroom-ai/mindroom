@@ -403,14 +403,21 @@ async def test_rate_limit_uses_a_rolling_per_user_window(api: _Api) -> None:
 async def test_concurrency_limit_releases_slots(api: _Api) -> None:
     """A user can start two rewrites at once without blocking other users."""
     gate = api.provider.gate = asyncio.Event()
+
+    async def wait_for_arrival(label: str) -> None:
+        try:
+            await asyncio.wait_for(api.provider.arrived.get(), timeout=5.0)
+        except TimeoutError:
+            pytest.fail(f"{label} did not reach the rewrite provider")
+
     async with asyncio.TaskGroup() as group:
         requests = [group.create_task(api.request("POST")) for _ in range(2)]
         try:
-            await api.provider.arrived.get()
-            await api.provider.arrived.get()
+            await wait_for_arrival("First Alice rewrite")
+            await wait_for_arrival("Second Alice rewrite")
             assert (await api.request("POST")).status_code == 429
             other = group.create_task(api.request("POST", _BOB))
-            await api.provider.arrived.get()
+            await wait_for_arrival("Bob's rewrite")
         finally:
             gate.set()
     assert all(request.result().status_code == 200 for request in [*requests, other])

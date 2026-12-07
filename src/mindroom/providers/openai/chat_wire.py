@@ -428,7 +428,7 @@ def _deepseek_thinking(params: dict[str, Any], settings: ChatSettings) -> None:
     params["extra_body"] = {"thinking": switch, **(params.get("extra_body") or {})}
 
 
-def native_tool_kind(params: Mapping[str, Any], model_id: str) -> str | None:
+def native_tool_kind(params: Mapping[str, Any], model_id: str, *, openrouter: bool = False) -> str | None:
     """Name the hosted search or tools a Chat request can run regardless of ``tool_choice``."""
     extra_body = params.get("extra_body")
     sources = [params, extra_body] if isinstance(extra_body, Mapping) else [params]
@@ -442,6 +442,14 @@ def native_tool_kind(params: Mapping[str, Any], model_id: str) -> str | None:
         marker in candidate.casefold() for candidate in model_ids for marker in ("-search-api", "-search-preview")
     ):
         return "Chat Completions search"
+    if openrouter:
+        if any(source.get("preset") for source in sources) or any(
+            "@preset/" in model.casefold() for model in model_ids
+        ):
+            return "OpenRouter presets"
+        # Disabling the web plugin doesn't disable search performed by the Sonar model itself.
+        if any(model.casefold().startswith("perplexity/sonar") for model in model_ids):
+            return "OpenRouter Sonar search"
     plugins = (
         extra_body.get("plugins", params.get("plugins")) if isinstance(extra_body, Mapping) else params.get("plugins")
     )
@@ -477,11 +485,17 @@ def _authored_body(params: dict[str, Any], settings: ChatSettings, route: str) -
         params["extra_body"] = {**(params.get("extra_body") or {}), "models": settings.models}
 
 
-def configured_chat_native_tool_kind(model_id: str, settings: ChatSettings, *, route: str) -> str | None:
+def configured_chat_native_tool_kind(
+    model_id: str,
+    settings: ChatSettings,
+    *,
+    route: str,
+    openrouter: bool = False,
+) -> str | None:
     """Detect hosted tools from authored Chat settings without building an adapter or sending a request."""
     params = {key: value for key, value in settings.request_fields().items() if value is not None}
     _authored_body(params, settings, route)
-    return native_tool_kind(params, model_id)
+    return native_tool_kind(params, model_id, openrouter=openrouter)
 
 
 def _add_route_params(params: dict[str, Any], settings: ChatSettings, wire: ChatWire) -> None:
@@ -538,12 +552,15 @@ def chat_request_kwargs(
     wire: ChatWire,
     provider: str,
     fallback_model: str | None = None,
+    plain_text: bool = False,
 ) -> dict[str, Any]:
     """Return the ``chat.completions.create`` keyword arguments for one streamed request.
 
     Fields the SDK names are its keywords and the rest travel in ``extra_body`` (``sdk_call_kwargs``). ``provider``
     names the adapter in the error for an attachment file that cannot be read.
     """
+    if plain_text:
+        output_schema = None
     response_format = _response_format(output_schema, structured_output, strict=settings.strict_output)
     fields = {**settings.request_fields(), "response_format": response_format}
     params = {key: value for key, value in fields.items() if value is not None}
@@ -558,7 +575,14 @@ def chat_request_kwargs(
     if output_tool:
         params["tool_choice"] = {"type": "function", "function": {"name": STRUCTURED_OUTPUT_TOOL}}
     _add_route_params(params, settings, wire)
-    if disables_tools(tool_choice) and (native := native_tool_kind(params, model_id)) is not None:
+    if plain_text:
+        params.pop("response_format", None)
+        if isinstance(body := params.get("extra_body"), Mapping):
+            params["extra_body"] = {key: value for key, value in body.items() if key != "response_format"}
+    if (
+        disables_tools(tool_choice)
+        and (native := native_tool_kind(params, model_id, openrouter=wire.route == "openrouter")) is not None
+    ):
         msg = f"Participation decisions cannot disable native {native}"
         raise ValueError(msg)
     wrap_gemini_tool_results = wraps_openrouter_gemini_tool_results(wire, params, model_id)

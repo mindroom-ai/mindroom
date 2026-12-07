@@ -303,7 +303,7 @@ _SIGNATURES = {
     "FinalResponseDraft": "(response_text, response_kind, envelope)",
     "FinalResponseTransformContext": f"({_HOOK}, draft, *, {_HOOK_HELPERS})",
     "GoogleWorkspaceConfig": "(*, name, display_name, client_config_service, allowed_hosted_domains, services)",
-    "HelperResult": "(*, content, usage)",
+    "HelperResult": "(*, content, usage, stop_reason, fallback_model)",
     "HookBindings": (
         "(registry, registry_state, message_sender, matrix_admin, room_state_querier, room_state_putter, "
         "agent_message_snapshot_reader, runtime_started_at)"
@@ -433,9 +433,9 @@ _SIGNATURES = {
     "atlassian_connection_oauth_provider": "(connection)",
     "automation": "(name, *, requires_file_memory)",
     "automation_threads": "(runtime_paths)",
-    "build_model_provider": "(config, runtime_paths, model_name, *, execution_identity, purpose)",
+    "build_model_provider": "(config, runtime_paths, model_name, *, execution_identity, purpose, budget_monitor, fallback_models)",
     "build_oauth_connect_instruction": "(provider, connect_url)",
-    "complete_prompt": "(provider, prompt, *, instructions, schema, overrides, run_id)",
+    "complete_prompt": "(provider, prompt, *, instructions, schema, overrides, tool_choice, run_id)",
     "config_plugins": "(config, runtime_paths)",
     "current_call": "()",
     "current_execution_identity": "()",
@@ -825,7 +825,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 56), "5605ef41a0c2d5fecbe88c0a01f3b4467398fca8cc74d673a6c654f408077972")
+_PINNED_VERSION = ((1, 57), "4162c1c90639eea4e547d864429fadcefb406ae586fd2419639392cc0ea26547")
 
 
 def _is_enum(obj: object) -> bool:

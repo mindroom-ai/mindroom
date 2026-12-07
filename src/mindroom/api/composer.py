@@ -44,7 +44,15 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
-__all__ = ["ComposerLimiter", "ComposerRewriteRequest", "ComposerRewriteResponse", "router"]
+__all__ = [
+    "ComposerLimiter",
+    "ComposerRewriteRequest",
+    "ComposerRewriteResponse",
+    "ComposerStatus",
+    "composer_status",
+    "rewrite_composer_text",
+    "router",
+]
 
 logger = get_logger(__name__)
 router = APIRouter(prefix="/api/composer/v1", tags=["composer"])
