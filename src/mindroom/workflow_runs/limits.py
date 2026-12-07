@@ -199,6 +199,8 @@ class _PhaseBucket:
 
 
 def _owns_child_group(parent: WorkflowNode, group: WorkflowNode) -> bool:
+    if parent.kind == "group":
+        return False
     if (parent_gen := group.links.get("parent_generation")) is not None:
         return parent_gen == str(parent.generation)
     if parent.generation == 1:
@@ -211,12 +213,12 @@ def _owns_child_group(parent: WorkflowNode, group: WorkflowNode) -> bool:
 def _add_child_to_phase(
     group: WorkflowNode,
     child_usage: _ChildUsage,
-    calls_by_key: Mapping[str, WorkflowNode],
+    nodes_by_key: Mapping[str, WorkflowNode],
     phase_buckets: defaultdict[str | None, _PhaseBucket],
 ) -> bool:
     child, inner = child_usage
     key = child.parent_node_key
-    parent = calls_by_key.get(key) if key is not None else None
+    parent = nodes_by_key.get(key) if key is not None else None
     if parent is not None and not _owns_child_group(parent, group):
         # Its group can still be visible after a failed edit; leave its usage for earlier attempts.
         return False
@@ -236,12 +238,12 @@ def _breakdown(
     model_usage: defaultdict[str | None, list[UsageTotals | None]] = defaultdict(list)
     top: list[tuple[WorkflowNode, UsageTotals]] = []
     residual = dict(by_generation)
-    calls_by_key = {node.key: node for node in listed if node.kind != "group"}
+    nodes_by_key = {node.key: node for node in listed}
     children_by_group = {f"{child.parent_node_key}/{child.run_id}": (child, used) for child, used in children}
     for node in listed:
         if node.kind == "group":
             child_usage = children_by_group.get(node.key)
-            if child_usage is not None and _add_child_to_phase(node, child_usage, calls_by_key, phase_buckets):
+            if child_usage is not None and _add_child_to_phase(node, child_usage, nodes_by_key, phase_buckets):
                 del children_by_group[node.key]
             continue
         bucket = phase_buckets[node.phase]

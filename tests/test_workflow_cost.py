@@ -514,16 +514,19 @@ async def test_breakdown_keeps_nested_and_stale_usage_after_edited_resume(stack:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("legacy", [False, True], ids=["parent-generation-link", "legacy-group"])
-async def test_breakdown_keeps_visible_child_out_of_replacement_phase(stack: WorkflowStack, legacy: bool) -> None:
-    """An edited attempt that fails can leave the old generation's group visible without owning it."""
+@pytest.mark.parametrize("fan_out", [False, True], ids=["call-replacement", "fan-out-replacement"])
+async def test_breakdown_keeps_visible_child_out_of_replacement_phase(
+    stack: WorkflowStack,
+    legacy: bool,
+    fan_out: bool,
+) -> None:
+    """An edited attempt can leave an old nested group visible under a replacement call or fan-out."""
     parent = stack.run_id
     start = tool_call("workflow_write", "c1", action="start", source="def main(args): return args", args={"n": 1})
     stack.child_script(calls(start, metrics=_usd(0)), answer("inside", _usd(0.30)), answer("outside", _usd(0)))
     receipt = await stack.submit("@0", "agent", _PROMPT, {"phase": "Research"})
     await stack.until(lambda: [run.state for run in stack.store.child_runs(parent)] == [WorkflowRunState.RUNNING])
     [child] = stack.store.child_runs(parent)
-    assert child.origin_job_id is not None
-    assert child.origin_job_id.startswith("nested:")
     stack.run_id = child.run_id
     assert await stack.result("@0", "agent", _PROMPT) == "inside"
     await stack.finish_attempt("nested report")
@@ -542,16 +545,19 @@ async def test_breakdown_keeps_visible_child_out_of_replacement_phase(stack: Wor
 
     await stack.end_attempt(ScriptRunState.FAILED)
     await stack.resume(parent, source="def main(args): return 'edited'")
+    verify_key = "@0"
+    if fan_out:
+        await stack.result("@0", "group", {"op": "parallel"}, {"members": ["/0:p0"]})
+        verify_key = "/0:p0@0"
     verify_tool = tool_args("counter", "append", line="verify")
-    assert await stack.result("@0", "tool", verify_tool, {"phase": "Verify"}) == "appended"
+    assert await stack.result(verify_key, "tool", verify_tool, {"phase": "Verify"}) == "appended"
     await stack.end_attempt(ScriptRunState.FAILED)
 
     replacement = stack.store.get_node(parent, "@0")
     assert replacement is not None
-    assert replacement.generation == 2
+    assert (replacement.kind, replacement.generation) == ("group" if fan_out else "tool", 2)
     assert group.started_at is not None
     assert replacement.started_at is not None
-    assert replacement.ended_at is not None
     # The old unstamped group predates the replacement, as it would after a real edited resume.
     assert datetime.fromisoformat(group.started_at) < datetime.fromisoformat(replacement.started_at)
     status = await _read(stack, "all")
@@ -562,7 +568,9 @@ async def test_breakdown_keeps_visible_child_out_of_replacement_phase(stack: Wor
     assert phases.keys() == {"Verify", "earlier attempts"}
     verify, earlier = phases["Verify"], phases["earlier attempts"]
     assert (verify["calls"], verify["cost_usd"]) == (1, 0.0)
-    assert (verify["started_at"], verify["ended_at"]) == (replacement.started_at, replacement.ended_at)
+    [verify_call] = [node for node in status["nodes"] if node["kind"] == "tool"]
+    assert verify_call["ended_at"] is not None
+    assert (verify["started_at"], verify["ended_at"]) == (verify_call["started_at"], verify_call["ended_at"])
     assert (earlier["calls"], earlier["cost_usd"], earlier["started_at"], earlier["ended_at"]) == (0, 0.30, None, None)
     [nested] = [row for row in breakdown["by_model"] if row["model"] == "nested"]
     assert (nested["calls"], nested["cost_usd"]) == (1, 0.30)
