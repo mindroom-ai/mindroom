@@ -2042,11 +2042,15 @@ class TestStreamingCompletion:
         await asyncio.create_task(body_iterator.aclose(), context=Context())
         assert observed_final_identities == [execution_identity]
 
-    def test_streaming_first_event_failure_returns_500(self, app_client: TestClient) -> None:
-        """A stream that starts with a failed turn's reply is HTTP 500 instead of SSE, whatever the reply's wording."""
+    @pytest.mark.parametrize("raises", [False, True], ids=["failed-reply", "exception"])
+    def test_streaming_first_event_failure_returns_500(self, app_client: TestClient, raises: bool) -> None:
+        """Both a failed first event and an exception on the first pull return HTTP 500 JSON instead of SSE."""
 
         async def mock_stream(*_args: object, **_kw: object) -> AsyncIterator[FailedReply]:
-            yield FailedReply("The run could not finish.", RuntimeError("boom"))
+            error = RuntimeError("boom")
+            if raises:
+                raise error
+            yield FailedReply("The run could not finish.", error)
 
         with (
             patch("mindroom.api.openai_compat.stream_agent_response", side_effect=mock_stream),
@@ -2066,8 +2070,9 @@ class TestStreamingCompletion:
         assert error["type"] == "server_error"
         assert error["message"] == "Agent execution failed"
         # The warning names why the turn failed, as a blocking completion's does.
-        [warning] = [log for log in logs if log["event"] == "Stream returned error"]
-        assert warning["error"] == "boom"
+        if not raises:
+            [warning] = [log for log in logs if log["event"] == "Stream returned error"]
+            assert warning["error"] == "boom"
 
     def test_a_streamed_answer_that_starts_like_an_error_is_the_answer(self, app_client: TestClient) -> None:
         """An answer's wording never makes it a failure: only a failed turn's reply is one."""
@@ -2143,42 +2148,50 @@ class TestStreamingCompletion:
         [warning] = [log for log in logs if log["event"] == "Stream emitted terminal failure"]
         assert warning["error"] == "provider connection lost"
 
-    def test_streaming_tool_events(self, app_client: TestClient) -> None:
-        """Streaming emits start/done tool blocks with a stable per-stream tool id."""
-        tool_started = ToolExecution(
-            tool_name="search",
-            tool_args={"query": "X"},
-            tool_call_id="tc-stream-1",
-        )
-        tool_completed = ToolExecution(
-            tool_name="search",
-            tool_args={"query": "X"},
-            tool_call_id="tc-stream-1",
-            result="3 results",
-        )
+    @pytest.mark.parametrize(
+        ("ending", "failure"),
+        [("failed-reply", "Connection lost."), ("exception", "Agent execution failed."), ("eof", None)],
+    )
+    def test_agent_stream_closes_only_pending_tools_on_interruption(
+        self,
+        app_client: TestClient,
+        ending: str,
+        failure: str | None,
+    ) -> None:
+        """After SSE starts, unfinished tools close once before failure text or the terminator."""
+        completed = ToolExecution(tool_name="search", tool_args={"query": "X"}, tool_call_id="call_1", result="ok").call
+        pending = ToolExecution(tool_name="fetch", tool_args={}, tool_call_id="call_2").call
 
-        async def mock_stream(*_args: object, **_kw: object) -> AsyncIterator[object]:
+        async def run(
+            *_args: object,
+            **_kwargs: object,
+        ) -> AsyncIterator[TextDelta | ToolStarted | ToolCompleted | FailedReply]:
             yield TextDelta("Let me search. ")
-            yield ToolStarted(tool_started.call)
-            yield ToolCompleted(tool_completed.call)
-            yield TextDelta("Found it!")
+            yield ToolStarted(completed)
+            yield ToolCompleted(completed)
+            yield ToolStarted(pending)
+            if ending == "failed-reply":
+                yield FailedReply("Connection lost.", RuntimeError("boom"))
+            elif ending == "exception":
+                msg = "boom"
+                raise RuntimeError(msg)
 
-        with patch("mindroom.api.openai_compat.stream_agent_response", side_effect=mock_stream):
+        with patch("mindroom.api.openai_compat.stream_agent_response", new=run):
             response = app_client.post(
                 "/v1/chat/completions",
-                json={
-                    "model": "general",
-                    "messages": [{"role": "user", "content": "Search for X"}],
-                    "stream": True,
-                },
+                json={"model": "general", "messages": [{"role": "user", "content": "Search"}], "stream": True},
             )
 
         assert response.status_code == 200
-        full_content = "".join(_sse_contents(response.text))
-        assert "Let me search. " in full_content
-        assert '<tool id="1" state="start">search(query=X)</tool>' in full_content
-        assert '<tool id="1" state="done">search(query=X)\n3 results</tool>' in full_content
-        assert "Result:" not in full_content
+        assert _sse_contents(response.text) == [
+            "Let me search. ",
+            '<tool id="1" state="start">search(query=X)</tool>',
+            '<tool id="1" state="done">search(query=X)\nok</tool>',
+            '<tool id="2" state="start">fetch()</tool>',
+            '<tool id="2" state="done">(interrupted)</tool>',
+            *([failure] if failure is not None else []),
+        ]
+        assert response.text.endswith("data: [DONE]\n\n")
 
     def test_streaming_tool_events_escape_payload_and_truncate_result(
         self,
@@ -4815,44 +4828,36 @@ class TestTeamCompletion:
         assert member.requests == []
         assert leader.requests[1].messages[-1].content == _CUT_OFF_TOOL_CALL_RESULT
 
-    def test_team_streaming_shows_the_tool_calls_of_the_leader_and_its_members_but_only_the_leader_s_text(
+    def test_team_streaming_scopes_tool_calls_by_run_and_omits_member_text(
         self,
         team_app_client: TestClient,
     ) -> None:
-        """Every tool call streams as a block with an id its start and completion share; member text stays out."""
-
-        def delegation(result: str | None = None) -> ToolExecution:
-            return ToolExecution(
-                tool_name="delegate_task_to_member",
-                tool_args={"member_id": "general"},
-                tool_call_id="call-team",
-                result=result,
-            )
-
-        def search(result: str | None = None) -> ToolExecution:
-            return ToolExecution(
-                tool_name="search",
-                tool_args={"query": "X"},
-                tool_call_id="call-member",
-                result=result,
-            )
-
-        def member(event: TextDelta | ToolStarted | ToolCompleted) -> MemberEvent:
-            return MemberEvent("general", "GeneralAgent", "member-run", event)
+        """The leader and two parallel members can use the same call ID without sharing wire IDs."""
+        delegation = ToolExecution(
+            tool_name="delegate_task_to_members",
+            tool_args={},
+            tool_call_id="call_1",
+            result="Found 3",
+        ).call
+        search = ToolExecution(tool_name="search", tool_args={}, tool_call_id="call_1", result="3 results").call
+        fetch = ToolExecution(tool_name="fetch", tool_args={}, tool_call_id="call_1", result="ok").call
+        team = _scripted_team(
+            members=[("a", "AgentA", ScriptedModel([])), ("b", "AgentB", ScriptedModel([]))],
+            mode=TeamMode.COLLABORATE,
+        )
 
         with (
-            patch(
-                "mindroom.api.openai_compat._build_team",
-                return_value=_scripted_team(members=[("general", "GeneralAgent", ScriptedModel([]))]),
-            ),
+            patch("mindroom.api.openai_compat._build_team", return_value=team),
             patch(
                 "mindroom.teams.leader.run_team",
                 new=_team_events(
-                    ToolStarted(delegation().call),
-                    member(TextDelta("member noise")),
-                    member(ToolStarted(search().call)),
-                    member(ToolCompleted(search("3 results").call)),
-                    ToolCompleted(delegation("Found 3").call),
+                    ToolStarted(delegation),
+                    MemberEvent("a", "AgentA", "run-a", ToolStarted(search)),
+                    MemberEvent("b", "AgentB", "run-b", ToolStarted(fetch)),
+                    MemberEvent("a", "AgentA", "run-a", TextDelta("member noise")),
+                    MemberEvent("b", "AgentB", "run-b", ToolCompleted(fetch)),
+                    MemberEvent("a", "AgentA", "run-a", ToolCompleted(search)),
+                    ToolCompleted(delegation),
                     TextDelta("Final answer"),
                     _finished("Final answer"),
                 ),
@@ -4865,10 +4870,12 @@ class TestTeamCompletion:
 
         assert response.status_code == 200
         assert _sse_contents(response.text) == [
-            '<tool id="1" state="start">delegate_task_to_member(member_id=general)</tool>',
-            '<tool id="2" state="start">search(query=X)</tool>',
-            '<tool id="2" state="done">search(query=X)\n3 results</tool>',
-            '<tool id="1" state="done">delegate_task_to_member(member_id=general)\nFound 3</tool>',
+            '<tool id="1" state="start">delegate_task_to_members()</tool>',
+            '<tool id="2" state="start">search()</tool>',
+            '<tool id="3" state="start">fetch()</tool>',
+            '<tool id="3" state="done">fetch()\nok</tool>',
+            '<tool id="2" state="done">search()\n3 results</tool>',
+            '<tool id="1" state="done">delegate_task_to_members()\nFound 3</tool>',
             "Final answer",
         ]
 
