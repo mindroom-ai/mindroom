@@ -467,8 +467,8 @@ async def test_completed_requests_from_many_devices_share_one_rate_window(
         await callback(device_request(USER, name, name))
 
     assert admitted == [USER] * _MAX_USER_REQUESTS
-    assert not receivers[0].active
-    assert list(receivers[0].rates) == [USER]
+    assert not receivers[0].admission.active
+    assert list(receivers[0].admission.rates) == [USER]
     await callback(device_request(other, "OTHER", "other"))
     assert admitted[-1] == other
 

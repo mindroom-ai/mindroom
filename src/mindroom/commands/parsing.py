@@ -15,7 +15,6 @@ if TYPE_CHECKING:
 
 __all__ = [
     "BUILTIN_HELP_TOPICS",
-    "COMMAND_TYPES_AN_ENTITY_MAY_RUN_FOR_A_HUMAN",
     "COMMAND_TYPES_WITH_SIDE_EFFECTS",
     "BuiltinCommandSpec",
     "Command",
@@ -23,6 +22,7 @@ __all__ = [
     "builtin_command_specs",
     "command_input",
     "command_parser",
+    "format_command_entry",
     "get_command_help",
     "get_compact_command_entries",
     "goal_has_task",
@@ -135,8 +135,10 @@ _COMPACT_COMMAND_DOC_OVERRIDES = {
 }
 
 
-def _format_command_entry(syntax: str, description: str, *, bullet: str) -> str:
-    return f"{bullet} `{syntax}` - {description}"
+def format_command_entry(syntax: str, description: str, *, bullet: str = "") -> str:
+    """Format one command for either a help topic or a command list."""
+    entry = f"`{syntax}` - {description}"
+    return f"{bullet} {entry}" if bullet else entry
 
 
 @dataclass(frozen=True, slots=True)
@@ -166,7 +168,7 @@ def builtin_command_specs() -> Iterator[BuiltinCommandSpec]:
 def get_compact_command_entries(command_types: tuple[CommandType, ...] | None = None) -> list[str]:
     """Get compact command entries for welcome and other short command lists."""
     return [
-        _format_command_entry(
+        format_command_entry(
             *_COMPACT_COMMAND_DOC_OVERRIDES.get(cmd_type, _COMMAND_DOCS[cmd_type]),
             bullet="\u2022",
         )
@@ -189,19 +191,6 @@ COMMAND_TYPES_WITH_SIDE_EFFECTS = frozenset(
         CommandType.REPLY_MODE,
         CommandType.AUTO_APPROVE,
         CommandType.ENCRYPT,
-    },
-)
-
-
-# Commands an agent may post for a human; Desktop pairing, confirmations, and admin changes need the human in person.
-COMMAND_TYPES_AN_ENTITY_MAY_RUN_FOR_A_HUMAN = frozenset(
-    {
-        CommandType.HELP,
-        CommandType.MODE,
-        CommandType.MODEL,
-        CommandType.UNKNOWN,
-        CommandType.LIST_SCHEDULES,
-        CommandType.CANCEL_SCHEDULE,
     },
 )
 
@@ -590,8 +579,8 @@ def get_command_help(topic: str | None = None, *, plugin_entries: Sequence[str] 
         return help_text
 
     *commands, goal = builtin_command_specs()
-    commands_text = "\n".join(_format_command_entry(cmd.syntax, cmd.description, bullet="-") for cmd in commands)
-    goal_text = _format_command_entry(goal.syntax, goal.description, bullet="-")
+    commands_text = "\n".join(format_command_entry(cmd.syntax, cmd.description, bullet="-") for cmd in commands)
+    goal_text = format_command_entry(goal.syntax, goal.description, bullet="-")
     plugin_section = "\n\n**Plugin commands**\n" + "\n".join(plugin_entries) if plugin_entries else ""
 
     return f"""**Available Commands**

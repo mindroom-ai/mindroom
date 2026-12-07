@@ -53,6 +53,7 @@ __all__ = [
     "get_last_thread_responder",
     "has_multiple_non_agent_users_in_thread",
     "history_mentioned_user_ids",
+    "local_thread_history",
     "mentions_another_participant",
     "mentions_owner_alone",
     "merge_mention_analyses",
@@ -354,7 +355,7 @@ def mentions_another_participant(
     return None
 
 
-def _local_thread_history(
+def local_thread_history(
     history: Iterable[ResolvedVisibleMessage],
     room_id: str | None,
 ) -> Iterator[ResolvedVisibleMessage]:
@@ -370,7 +371,7 @@ def thread_participation_messages(
     room_id: str | None = None,
 ) -> Iterator[tuple[ResolvedVisibleMessage, str | None, tuple[str, ...] | None]]:
     """Yield local conversation messages with their managed sender and, only for ad hoc replies, member names."""
-    for msg in _local_thread_history(history, room_id):
+    for msg in local_thread_history(history, room_id):
         sender = registry.current_entity_name_for_user_id(msg.sender, include_router=True)
         if sender is None:
             yield msg, None, None
@@ -501,7 +502,7 @@ def has_multiple_non_agent_users_in_thread(
     non_agent_senders: set[str] = set()
     if current_sender_id is not None and (current_human := canonical_human_id(current_sender_id)) is not None:
         non_agent_senders.add(current_human)
-    for msg in _local_thread_history(thread_history, room_id):
+    for msg in local_thread_history(thread_history, room_id):
         canonical_id = canonical_human_id(msg.sender)
         if (
             canonical_id is None

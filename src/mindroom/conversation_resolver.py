@@ -42,7 +42,7 @@ from mindroom.matrix.thread_membership import (
 )
 from mindroom.message_target import MessageTarget
 from mindroom.runtime_protocols import SupportsClientConfig  # noqa: TC001
-from mindroom.thread_utils import analyze_message_mentions, merge_mention_analyses
+from mindroom.thread_utils import analyze_message_mentions, local_thread_history, merge_mention_analyses
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
@@ -521,7 +521,7 @@ class ConversationResolver:
             # Command claims are room-wide in the journal, unlike per-bot turn records. This also covers silent replies.
             command_event_ids = await self.deps.claimed_command_events(
                 room.room_id,
-                tuple(msg.event_id for msg in thread_history if msg.room_id in (None, room.room_id)),
+                tuple(msg.event_id for msg in local_thread_history(thread_history, room.room_id)),
             )
         return MessageContext(
             am_i_mentioned=mentions.am_i_mentioned,

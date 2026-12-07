@@ -109,7 +109,15 @@ def test_request_validation_rejects_non_v1_content(raw: object) -> None:
     event = _request()
     event.source["content"] = raw
     assert _parse(event) is None
+
+
+def test_request_validation_rejects_other_event_kinds() -> None:
+    """Valid content in a different to-device event is not a catalog request."""
     assert _parse(_request(kind="io.mindroom.models.request")) is None
+
+
+def test_request_validation_accepts_max_length_identifiers() -> None:
+    """Both identifier limits are inclusive."""
     assert _parse(_request(request_id="x" * 128, room_id="y" * 1024)) is not None
 
 
@@ -193,12 +201,13 @@ async def test_catalog_is_encrypted_to_the_requesting_device_and_tracks_live_rel
     )
     registry = config_plugins(harness.config, harness.paths).commands
     entry = {"name": "hello", "syntax": "/hello", "description": "Say hello", "builtin": False, "aliases": ["greet"]}
+    entries = [*BUILTIN_COMMAND_REGISTRY.catalog_entries(), entry]
     assert message.content == {
         "version": 1,
         "request_id": "r1",
         "room_id": ROOM,
-        "revision": registry.catalog_revision(),
-        "commands": [*BUILTIN_COMMAND_REGISTRY.catalog_entries(), entry],
+        "revision": registry.catalog_revision(entries),
+        "commands": entries,
     }
 
     module.write_text("from mindroom.plugin_api import command\n" + source.format(description="Welcome the room"))
@@ -244,7 +253,9 @@ async def test_bounds_apply_before_queueing_and_expired_work_releases_slots(
     """Devices share a user's four slots; all users share eight; queued work keeps its original deadline."""
     queued: deque[tuple[_Callback, nio.AuthenticatedToDeviceEvent]] = deque()
     now = [20.0]
-    monkeypatch.setattr("mindroom.command_catalog_receiver.time", SimpleNamespace(monotonic=lambda: now[0]))
+    clock = SimpleNamespace(monotonic=lambda: now[0])
+    monkeypatch.setattr("mindroom.command_catalog_receiver.time", clock)
+    monkeypatch.setattr("mindroom.matrix.olm_to_device.time", clock)
 
     def wrap(callback: _Callback) -> _Callback:
         async def enqueue(event: nio.AuthenticatedToDeviceEvent) -> None:
@@ -277,14 +288,22 @@ async def test_completed_requests_share_a_rate_window_and_tracked_users_expire(
 ) -> None:
     """Completed lookups still count; inactive users leave the bounded tracking map at window expiry."""
     now = [20.0]
-    monkeypatch.setattr("mindroom.command_catalog_receiver.time", SimpleNamespace(monotonic=lambda: now[0]))
+    clock = SimpleNamespace(monotonic=lambda: now[0])
+    monkeypatch.setattr("mindroom.command_catalog_receiver.time", clock)
+    monkeypatch.setattr("mindroom.matrix.olm_to_device.time", clock)
     monkeypatch.setattr("mindroom.command_catalog_receiver._MAX_RATE_USERS", 1)
     harness = _setup(tmp_path)
     other = "@other:localhost"
     harness.client.olm = known_devices({USER: ["A", "B"], other: ["A"]})
-    for idx in range(9):
+    for idx in range(8):
         await harness.callback(_request(device="A" if idx % 2 else "B", request_id=str(idx)))
-    await harness.callback(_request(sender=other, device="A"))
+    with capture_logs() as logs:
+        await harness.callback(_request(device="B", request_id="8"))
+        await harness.callback(_request(sender=other, device="A"))
+    assert [(log["sender"], log["reason"]) for log in logs if log["event"] == "command_catalog_dropped"] == [
+        (USER, "rate_limited_window"),
+        (other, "rate_limited_window"),
+    ]
     assert harness.client.joined_members.await_count == 8
     now[0] += 12.0
     await harness.callback(_request(sender=other, device="A"))

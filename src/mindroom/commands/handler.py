@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 from contextlib import suppress
 from dataclasses import dataclass
-from functools import cached_property
 from typing import TYPE_CHECKING, Any, Protocol
 
 from mindroom.authorization import (
@@ -23,12 +22,7 @@ from mindroom.commands.desktop_commands import (
 from mindroom.commands.encryption_commands import handle_e2ee_command, handle_encrypt_command
 from mindroom.commands.mode_commands import handle_mode_command
 from mindroom.commands.model_commands import handle_model_command, handle_structured_model_command
-from mindroom.commands.parsing import (
-    COMMAND_TYPES_AN_ENTITY_MAY_RUN_FOR_A_HUMAN,
-    Command,
-    CommandType,
-    get_compact_command_entries,
-)
+from mindroom.commands.parsing import Command, CommandType, get_compact_command_entries
 from mindroom.commands.registry import CommandContext, command_has_side_effects
 from mindroom.commands.reply_mode_commands import handle_reply_mode_command
 from mindroom.commands.room_model_commands import handle_room_model_command
@@ -77,7 +71,6 @@ if TYPE_CHECKING:
     from mindroom.agent_reply_membership import AgentReplyMembershipIndex
     from mindroom.budgets.monitor import BudgetMonitor
     from mindroom.commands.compact_commands import AdmitCompaction
-    from mindroom.commands.registry import CommandRegistry
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.desktop.identity import DesktopControllerIdentity
@@ -95,6 +88,13 @@ __all__ = ["CommandHandlerContext", "generate_welcome_message_for_room", "handle
 logger = get_logger(__name__)
 
 _SCHEDULE_COMMAND_TYPES = frozenset({CommandType.LIST_SCHEDULES, CommandType.CANCEL_SCHEDULE})
+# Desktop pairing, confirmations, and admin changes need the human in person.
+_COMMAND_TYPES_AN_ENTITY_MAY_RUN_FOR_A_HUMAN = _SCHEDULE_COMMAND_TYPES | {
+    CommandType.HELP,
+    CommandType.MODE,
+    CommandType.MODEL,
+    CommandType.UNKNOWN,
+}
 _PLUGIN_COMMAND_TIMEOUT_SECONDS = 30.0
 
 
@@ -261,23 +261,13 @@ class CommandHandlerContext:
     room_state_response: Callable[..., Awaitable[nio.RoomPutStateResponse | nio.RoomPutStateError | None]]
     # Whether the room's steward holds the power to write one state event type: (room_id, event_type).
     steward_may_write_state: Callable[[str, str], bool]
+    plugins: ConfigPlugins
     budget_monitor: BudgetMonitor | None = None
     # Takes `!answer` for the questions of workflow runs.
     workflow_engine: WorkflowEngine | None = None
     admit_compaction: AdmitCompaction | None = None
-    plugins: ConfigPlugins | None = None
     current_config: Callable[[], Config] | None = None
     agent_name: str = ""
-
-    @cached_property
-    def command_plugins(self) -> ConfigPlugins:
-        """Return the plugin snapshot captured for this command."""
-        return self.plugins if self.plugins is not None else config_plugins(self.config, self.runtime_paths)
-
-    @property
-    def command_registry(self) -> CommandRegistry:
-        """Return the command registry for the same snapshot as the plugin context."""
-        return self.command_plugins.commands
 
 
 def _format_agent_description(agent_name: str, config: Config, tools: ToolRegistry) -> str:
@@ -426,7 +416,7 @@ async def _run_schedule_command(
     )
 
 
-async def _run_plugin_command(
+async def _run_plugin_command(  # noqa: PLR0911
     context: CommandHandlerContext,
     room: nio.MatrixRoom,
     event: _CommandEvent,
@@ -436,7 +426,7 @@ async def _run_plugin_command(
     acts_for_requester: bool,
 ) -> str:
     unavailable = "❌ This plugin command is no longer available."
-    registered = context.command_registry.match_plugin_command(command.args["name"])
+    registered = context.plugins.commands.match_plugin_command(command.args["name"])
     if registered is None:
         return unavailable
     metadata = registered.metadata
@@ -454,7 +444,7 @@ async def _run_plugin_command(
             context.config,
             context.runtime_paths,
             context.current_config or (lambda: context.config),
-            plugins=context.command_plugins,
+            plugins=context.plugins,
         )
         if not plugin_context.is_active():
             return unavailable
@@ -475,10 +465,10 @@ async def _run_plugin_command(
         async with asyncio.timeout(_PLUGIN_COMMAND_TIMEOUT_SECONDS):
             result = await registered.handler(invocation)
     except PluginInactiveError:
-        result = unavailable
+        return unavailable
     except Exception:
         log.warning("plugin_command_failed", exc_info=True)
-        result = "❌ The plugin command failed."
+        return "❌ The plugin command failed."
     if result is None or isinstance(result, str):
         return result or ""
     log.warning("plugin_command_invalid_result")
@@ -522,12 +512,12 @@ async def handle_command(  # noqa: C901, PLR0912, PLR0915
                 acts_for_requester=acts_for_requester,
             )
 
-    elif acts_for_requester and command.type not in COMMAND_TYPES_AN_ENTITY_MAY_RUN_FOR_A_HUMAN:
+    elif acts_for_requester and command.type not in _COMMAND_TYPES_AN_ENTITY_MAY_RUN_FOR_A_HUMAN:
         response_text = "❌ Agents cannot run this command for you. Send it yourself."
 
     elif command.type == CommandType.HELP:
         topic = command.args.get("topic")
-        response_text = context.command_registry.format_help(topic)
+        response_text = context.plugins.commands.format_help(topic)
 
     elif command.type == CommandType.RELOAD_PLUGINS:
         if not is_platform_administrator(requester_user_id, context.config, context.runtime_paths):
@@ -773,7 +763,7 @@ async def handle_command(  # noqa: C901, PLR0912, PLR0915
         response_text = "❌ Unknown command. Try `/help` (or `!help`) for available commands."
 
     if response_text:
-        if command_has_side_effects(command, context.command_registry):
+        if command_has_side_effects(command, context.plugins.commands):
             await context.record_command_result(response_text, extra_content=result_extra_content)
         raw_response_event_id = await context.send_response(response_text)
         response_event_id = _require_response_event_id(raw_response_event_id)

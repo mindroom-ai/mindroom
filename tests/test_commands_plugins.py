@@ -26,7 +26,7 @@ from mindroom.plugin_api import CommandContext, command
 from mindroom.reply_lifecycle import WriteStage
 from mindroom.routing_judgment import ResponderSelection
 from mindroom.tool_system.plugin_imports import PluginValidationError
-from mindroom.tool_system.plugins import config_plugins, prepare_plugins, publish_plugins
+from mindroom.tool_system.plugins import ConfigPlugins, config_plugins, prepare_plugins, publish_plugins
 from mindroom.turn_record import TurnRecord
 from mindroom.turn_restrictions import SLACK_WRITE_CAPABILITY
 from tests.bot_helpers import make_test_agent_bot
@@ -168,7 +168,8 @@ def test_registry_drives_alias_parsing_help_and_catalog() -> None:
         for alias in spec.aliases:
             suffix = " id" if spec.type in {CommandType.CANCEL_JOB, CommandType.CANCEL_SCHEDULE} else ""
             assert command_parser.parse(f"/{alias}{suffix}").type is spec.type
-    entry = registry.catalog_entries()[-1]
+    entries = registry.catalog_entries()
+    entry = entries[-1]
     assert entry == {
         "name": "say-hello",
         "syntax": "/say-hello",
@@ -176,11 +177,12 @@ def test_registry_drives_alias_parsing_help_and_catalog() -> None:
         "builtin": False,
         "aliases": ["greet"],
     }
-    revision = registry.catalog_revision()
-    assert revision != BUILTIN_COMMAND_REGISTRY.catalog_revision()
-    assert revision == CommandRegistry(plugins).catalog_revision()
+    assert tuple(entry) == ("name", "syntax", "description", "builtin", "aliases")
+    revision = registry.catalog_revision(entries)
+    assert revision != registry.catalog_revision(builtins)
+    assert revision == registry.catalog_revision(CommandRegistry(plugins).catalog_entries())
     entry["name"] = "changed"
-    assert registry.catalog_revision() == revision
+    assert registry.catalog_revision(registry.catalog_entries()) == revision
     with pytest.raises(FrozenInstanceError):
         plugins[0].metadata.name = "changed"
 
@@ -201,8 +203,9 @@ def test_collision_during_staging_preserves_published_commands(
     generation = prepare_plugins(config, paths)
     publish_plugins(generation)
     previous = config_plugins(config, paths)
-    assert previous.commands is generation.command_registry
-    assert previous.commands.match_plugin_command("pong") is not None
+    commands = previous.commands
+    assert commands.catalog_entries() == ConfigPlugins.of(generation, config, paths).commands.catalog_entries()
+    assert commands.match_plugin_command("pong") is not None
 
     second.write_text("from mindroom.plugin_api import command\n" + template.format(name="pong", aliases=(alias,)))
     with pytest.raises(PluginValidationError) as error:
@@ -210,6 +213,7 @@ def test_collision_during_staging_preserves_published_commands(
     assert "plugin 'second' /pong" in str(error.value)
     assert other in str(error.value)
     assert config_plugins(config, paths) is previous
+    assert previous.commands is commands
 
 
 @pytest.mark.parametrize(
@@ -304,7 +308,7 @@ def test_packaged_plugin_validates_and_loads_one_imported_command(
     assert bundle_name not in sys.modules
     generation = prepare_plugins(commit.config, paths)
     assert generation.skipped == ()
-    assert generation.command_registry.match_plugin_command("ping") is not None
+    assert ConfigPlugins.of(generation, commit.config, paths).commands.match_plugin_command("ping") is not None
 
     # Re-exporting is not a collision, but an independent declaration under the same spelling still is.
     (package / "tools.py").write_text(

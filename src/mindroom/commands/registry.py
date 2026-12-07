@@ -12,22 +12,21 @@ from typing import TYPE_CHECKING, cast
 
 from mindroom.commands.parsing import (
     BUILTIN_HELP_TOPICS,
-    COMMAND_TYPES_AN_ENTITY_MAY_RUN_FOR_A_HUMAN,
     COMMAND_TYPES_WITH_SIDE_EFFECTS,
     CommandType,
     builtin_command_specs,
+    format_command_entry,
     get_command_help,
 )
 from mindroom.tool_system.plugin_imports import PluginValidationError
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
-    from collections.abc import Set as AbstractSet
     from types import ModuleType
 
     import structlog
 
-    from mindroom.commands.parsing import Command
+    from mindroom.commands.parsing import BuiltinCommandSpec, Command
     from mindroom.plugin_context import PluginContext
 
     type _Handler = Callable[[CommandContext], Awaitable[str | None]]
@@ -58,7 +57,6 @@ class CommandMetadata:
     syntax: str
     description: str
     aliases: tuple[str, ...]
-    builtin: bool
     side_effects: bool
     admin_only: bool
     allow_entity_for_human: bool
@@ -134,7 +132,6 @@ def command(
         syntax,
         description.strip(),
         alias_names,
-        False,
         side_effects,
         admin_only,
         allow_entity_for_human,
@@ -169,28 +166,27 @@ def iter_module_commands(*modules: ModuleType, plugin_name: str | None = None) -
     return tuple(found.values())
 
 
-_BUILTINS = tuple(
-    CommandMetadata(
-        spec.name,
-        spec.syntax,
-        spec.description,
-        spec.aliases,
-        True,
-        spec.type in COMMAND_TYPES_WITH_SIDE_EFFECTS,
-        spec.type in {CommandType.RELOAD_PLUGINS, CommandType.CONFIG},
-        spec.type in COMMAND_TYPES_AN_ENTITY_MAY_RUN_FOR_A_HUMAN,
-        None,
-    )
-    for spec in builtin_command_specs()
-)
+_BUILTINS = tuple(builtin_command_specs())
 
 
 def _collision_key(spelling: str) -> str:
     return spelling.lower().replace("-", "").replace("_", "")
 
 
-def _owner(metadata: CommandMetadata) -> str:
-    return f"built-in /{metadata.name}" if metadata.builtin else f"plugin {metadata.plugin_name!r} /{metadata.name}"
+_BUILTIN_OWNERS = {_collision_key(topic): f"built-in help topic /{topic}" for topic in sorted(BUILTIN_HELP_TOPICS)}
+_BUILTIN_OWNERS.update(
+    (_collision_key(token), f"built-in /{spec.name}") for spec in _BUILTINS for token in (spec.name, *spec.aliases)
+)
+
+
+def _catalog_entry(item: BuiltinCommandSpec | CommandMetadata, *, builtin: bool) -> dict[str, object]:
+    return {
+        "name": item.name,
+        "syntax": item.syntax,
+        "description": item.description,
+        "builtin": builtin,
+        "aliases": list(item.aliases),
+    }
 
 
 @dataclass(frozen=True, slots=True, init=False, eq=False)
@@ -202,14 +198,11 @@ class CommandRegistry:
 
     def __init__(self, plugins: Iterable[RegisteredPluginCommand] = ()) -> None:
         ordered = tuple(sorted(plugins, key=lambda item: item.metadata.name))
-        owners = {_collision_key(topic): f"built-in help topic /{topic}" for topic in sorted(BUILTIN_HELP_TOPICS)}
-        owners.update(
-            (_collision_key(token), _owner(item)) for item in _BUILTINS for token in (item.name, *item.aliases)
-        )
+        owners = _BUILTIN_OWNERS.copy()
         by_spelling: dict[str, RegisteredPluginCommand] = {}
         for item in ordered:
             metadata = item.metadata
-            owner = _owner(metadata)
+            owner = f"plugin {metadata.plugin_name!r} /{metadata.name}"
             spellings = (metadata.name, *metadata.aliases)
             for spelling in spellings:
                 if (other := owners.get(_collision_key(spelling))) is not None:
@@ -219,11 +212,6 @@ class CommandRegistry:
             by_spelling.update((token, item) for token in spellings)
         object.__setattr__(self, "_plugins", ordered)
         object.__setattr__(self, "_by_spelling", MappingProxyType(by_spelling))
-
-    def for_plugins(self, plugin_names: AbstractSet[str]) -> CommandRegistry:
-        """Limit the catalog to the loaded plugins an invocation's config enables."""
-        selected = tuple(item for item in self._plugins if item.metadata.plugin_name in plugin_names)
-        return self if selected == self._plugins else CommandRegistry(selected)
 
     def match_plugin_command(self, command_token: str) -> RegisteredPluginCommand | None:
         """Look up a canonical name or declared alias (without a '/' or '!' prefix)."""
@@ -237,36 +225,33 @@ class CommandRegistry:
     def format_help(self, topic: str | None = None) -> str:
         """Format built-in help, including the plugin index or an individual plugin command's help."""
         topic = topic.strip().lstrip("/!").lower() if topic else None
-        if topic in BUILTIN_HELP_TOPICS:
-            return get_command_help(topic)
         if topic and (item := self.match_plugin_command(topic)) is not None:
             metadata = item.metadata
-            text = f"`{metadata.syntax}` - {metadata.description}"
+            text = format_command_entry(metadata.syntax, metadata.description)
             if metadata.aliases:
                 text += "\n\nAliases: " + ", ".join(f"`/{alias}`" for alias in metadata.aliases)
             if metadata.admin_only:
                 text += "\n\nPlatform administrators only."
             return text
         return get_command_help(
-            plugin_entries=tuple(f"- `{item.metadata.syntax}` - {item.metadata.description}" for item in self._plugins),
+            topic,
+            plugin_entries=tuple(
+                format_command_entry(item.metadata.syntax, item.metadata.description, bullet="-")
+                for item in self._plugins
+            ),
         )
 
     def catalog_entries(self) -> tuple[dict[str, object], ...]:
         """Copy the public v1 discovery entries in deterministic help order."""
-        return tuple(
-            {
-                "name": item.name,
-                "syntax": item.syntax,
-                "description": item.description,
-                "builtin": item.builtin,
-                "aliases": list(item.aliases),
-            }
-            for item in (*_BUILTINS, *(plugin.metadata for plugin in self._plugins))
+        return (
+            *(_catalog_entry(spec, builtin=True) for spec in _BUILTINS),
+            *(_catalog_entry(plugin.metadata, builtin=False) for plugin in self._plugins),
         )
 
-    def catalog_revision(self) -> str:
-        """Identify this catalog by its canonical wire content, not by callback identities."""
-        content = json.dumps(self.catalog_entries(), sort_keys=True, separators=(",", ":")).encode()
+    @staticmethod
+    def catalog_revision(entries: Sequence[dict[str, object]]) -> str:
+        """Identify the entries snapshot by its canonical wire content."""
+        content = json.dumps(entries, sort_keys=True, separators=(",", ":")).encode()
         return hashlib.sha256(content).hexdigest()[:16]
 
 

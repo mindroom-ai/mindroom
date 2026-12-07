@@ -1955,12 +1955,17 @@ class AgentBot:
                 nio.PowerLevelsEvent,
             )
             await self._register_call_manager_callbacks(client)
+            callback_wrapper = partial(_create_best_effort_task_wrapper, owner=self._runtime_view)
+
+            def answers_in_room(room_id: str) -> bool:
+                return self.orchestrator.room_poster(room_id) is self
+
             register_desktop_pairing_receiver(
                 self.config,
                 client=client,
                 agent_name=self.agent_name,
                 runtime_paths=self.runtime_paths,
-                callback_wrapper=partial(_create_best_effort_task_wrapper, owner=self._runtime_view),
+                callback_wrapper=callback_wrapper,
                 config_getter=lambda: self.config,
                 membership_index=self._runtime_view.agent_reply_memberships,
             )
@@ -1969,30 +1974,30 @@ class AgentBot:
                 runtime_paths=self.runtime_paths,
                 config_getter=lambda: self.config,
                 membership_index=self._runtime_view.agent_reply_memberships,
-                answers_in_room=lambda room_id: self.orchestrator.room_poster(room_id) is self,
-                callback_wrapper=partial(_create_best_effort_task_wrapper, owner=self._runtime_view),
+                answers_in_room=answers_in_room,
+                callback_wrapper=callback_wrapper,
             )
             register_command_catalog_receiver(
                 client=client,
                 runtime_paths=self.runtime_paths,
                 config_getter=lambda: self.config,
                 membership_index=self._runtime_view.agent_reply_memberships,
-                answers_in_room=lambda room_id: self.orchestrator.room_poster(room_id) is self,
-                callback_wrapper=partial(_create_best_effort_task_wrapper, owner=self._runtime_view),
+                answers_in_room=answers_in_room,
+                callback_wrapper=callback_wrapper,
             )
             register_provider_usage_receiver(
                 client=client,
                 runtime_paths=self.runtime_paths,
                 config_getter=lambda: self.config,
-                answers_in_room=lambda room_id: self.orchestrator.room_poster(room_id) is self,
-                callback_wrapper=partial(_create_best_effort_task_wrapper, owner=self._runtime_view),
+                answers_in_room=answers_in_room,
+                callback_wrapper=callback_wrapper,
             )
             await register_email_invite_receiver(
                 client=client,
                 agent_name=self.agent_name,
                 runtime_paths=self.runtime_paths,
                 config_getter=lambda: self.config,
-                callback_wrapper=partial(_create_best_effort_task_wrapper, owner=self._runtime_view),
+                callback_wrapper=callback_wrapper,
             )
             await self.refresh_presence()
             self.running = True

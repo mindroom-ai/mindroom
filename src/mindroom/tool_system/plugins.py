@@ -168,7 +168,6 @@ class PluginGeneration:
     modules: Mapping[str, ModuleType] = field(default_factory=lambda: MappingProxyType({}))
     module_cache: Mapping[str, plugin_imports.ModuleCacheEntry] = field(default_factory=lambda: MappingProxyType({}))
     primary_owned: bool = False
-    command_registry: CommandRegistry = BUILTIN_COMMAND_REGISTRY
     _hooks: weakref.WeakValueDictionary[_HookKey, HookRegistry] = field(
         default_factory=weakref.WeakValueDictionary,
         repr=False,
@@ -301,12 +300,7 @@ class ConfigPlugins:
     def commands(self) -> CommandRegistry:
         """Return the command catalog for the plugins this config actually loaded."""
         loaded = self.loaded_plugins
-        if not loaded:
-            return BUILTIN_COMMAND_REGISTRY
-        if self.generation.primary_owned:
-            return self.generation.command_registry.for_plugins({plugin.name for plugin in loaded})
-        # Worker/headless generations cache modules for several configs at once. Only one config's commands coexist.
-        return _compile_commands(loaded)
+        return _compile_commands(loaded) if loaded else BUILTIN_COMMAND_REGISTRY
 
     @cached_property
     def tools(self) -> ToolRegistry:
@@ -584,7 +578,6 @@ def _reinstate_modules(modules: Mapping[str, ModuleType]) -> None:
 
 def _installed_generation(
     plugins: Mapping[Path, _LoadedPlugin],
-    command_registry: CommandRegistry,
     skipped: tuple[SkippedPlugin, ...] = (),
     *,
     primary_owned: bool = False,
@@ -596,7 +589,6 @@ def _installed_generation(
         modules=MappingProxyType(_canonical_plugin_modules()),
         module_cache=MappingProxyType(dict(plugin_imports.MODULE_IMPORT_CACHE)),
         primary_owned=primary_owned,
-        command_registry=command_registry,
     )
 
 
@@ -648,14 +640,14 @@ def staged_plugins(config: Config, runtime_paths: RuntimePaths) -> Iterator[Plug
         try:
             _install_canonical_modules({}, {})
             plugin_imports.PLUGIN_CACHE.clear()
-            plugins, skipped, _, command_registry = _load_plugins(
+            plugins, skipped, _ = _load_plugins(
                 config,
                 runtime_paths,
                 previous=None,
                 primary_modules=True,
                 raise_on_required_skipped=True,
             )
-            generation = _installed_generation(plugins, command_registry, skipped, primary_owned=True)
+            generation = _installed_generation(plugins, skipped, primary_owned=True)
             _log_loaded_plugins(generation)
             yield generation
         finally:
@@ -743,7 +735,7 @@ def _refresh_plugins_locked(
     raise_on_required_skipped: bool = False,
 ) -> ConfigPlugins:
     published = _PUBLISHED
-    plugins, skipped, replaced, command_registry = _load_plugins(
+    plugins, skipped, replaced = _load_plugins(
         config,
         runtime_paths,
         previous=published,
@@ -758,7 +750,6 @@ def _refresh_plugins_locked(
                 **{root: plugin for root, plugin in published.plugins.items() if root not in failed_roots},
                 **plugins,
             },
-            command_registry,
         )
         if changed:
             _log_loaded_plugins(generation)
@@ -798,14 +789,14 @@ def preload_plugins(config: Config, runtime_paths: RuntimePaths) -> bool:
     Returns False when one of them did not load, which leaves this process unfit to fork from.
     """
     with _PLUGIN_LOCK:
-        plugins, skipped, _, command_registry = _load_plugins(
+        plugins, skipped, _ = _load_plugins(
             config,
             runtime_paths,
             previous=None,
             primary_modules=False,
         )
         if not skipped:
-            publish_plugins(_installed_generation(plugins, command_registry))
+            publish_plugins(_installed_generation(plugins))
     return not skipped
 
 
@@ -816,8 +807,9 @@ def candidate_tool_registry(
     """Return the tools a candidate config can build and the plugins that failed to load, changing nothing live.
 
     A plugin the published generation loaded from unchanged source is not executed again. A new or changed one
-    executes under a separate module namespace, which is removed afterwards with any task it started. The check holds
-    the plugin lock, so no live load publishes plugins or imports their modules meanwhile.
+    executes in fresh module instances under the package's import name or a temporary path-plugin namespace.
+    Those instances are removed and their tasks cancelled afterwards. The check holds the plugin lock so that no
+    other plugin load runs meanwhile.
     """
     import mindroom.tools  # noqa: F401, PLC0415 - built-ins register before any plugin may collide with them.
 
@@ -882,9 +874,9 @@ def _execute_candidate_plugin(
     resolved_files: dict[str, str],
     dir_cache: dict[str, str],
 ) -> tuple[RegisteredPluginCommand, ...]:
-    """Execute a plugin in a fresh namespace, registering its tools and discovering its commands.
+    """Execute fresh module instances, registering the plugin's tools and discovering its commands.
 
-    Set aside the plugin's installed absolute-name modules so their imports see each other as in a primary load.
+    Package plugins use their normal import names, setting aside installed modules; path plugins get a temporary prefix.
     Afterwards remove the candidate modules, cancel their tasks, and restore the installed modules.
     Modules under the canonical prefix that another thread imports meanwhile stay.
     """
@@ -1006,7 +998,7 @@ def _load_plugins(
     previous: PluginGeneration | None,
     primary_modules: bool,
     raise_on_required_skipped: bool = False,
-) -> tuple[dict[Path, _LoadedPlugin], tuple[SkippedPlugin, ...], dict[str, ModuleType], CommandRegistry]:
+) -> tuple[dict[Path, _LoadedPlugin], tuple[SkippedPlugin, ...], dict[str, ModuleType]]:
     """Load ``config``'s enabled plugins through the canonical module cache, skipping each one that fails.
 
     Their routes, origin, and lifecycle modules are imported only with ``primary_modules``. Also returns the modules
@@ -1024,7 +1016,7 @@ def _load_plugins(
             previous=previous,
             primary_modules=primary_modules,
         )
-        command_registry = _compile_commands(plugins.values())
+        _compile_commands(plugins.values())
         if raise_on_required_skipped:
             raise_if_required_plugin_skipped(config, skipped)
     except BaseException:
@@ -1033,7 +1025,7 @@ def _load_plugins(
         _install_canonical_modules(installed_modules, installed_cache)
         raise
     else:
-        return plugins, skipped, replaced, command_registry
+        return plugins, skipped, replaced
 
 
 def _load_each_plugin(
