@@ -18,13 +18,13 @@ jobs:
   test:
     # The 3.13 full suite is split by test file into three shards so a lost runner loses only a third of the run.
     name: test (${{ matrix.python-version }}${{ matrix.shard && format(', shard {0}', matrix.shard) || '' }})
-    # Trusted upstream runs use ephemeral AWS runners: 16 vCPUs per 3.13 shard and 4 vCPUs for 3.14.
+    # Trusted upstream runs use Blacksmith runners: 16 vCPUs per 3.13 shard and 4 vCPUs for 3.14.
     # Fork repositories and fork PRs use GitHub-hosted ubuntu-latest for both versions.
     runs-on: >-
       ${{
         github.repository == 'mindroom-ai/mindroom'
         && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-        && (matrix.python-version == '3.13' && fromJSON('["self-hosted", "linux", "x64", "aws-16vcpu"]') || fromJSON('["self-hosted", "linux", "x64", "aws-4vcpu"]'))
+        && (matrix.python-version == '3.13' && 'blacksmith-16vcpu-ubuntu-2404' || 'blacksmith-4vcpu-ubuntu-2404')
         || 'ubuntu-latest'
       }}
     timeout-minutes: 60
