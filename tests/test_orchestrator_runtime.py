@@ -6570,6 +6570,61 @@ async def test_service_ready_waits_for_first_sync_without_delaying_runtime_ready
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("refresh", [False, True], ids=["no-grant-refresh", "grant-refresh"])
+async def test_service_ready_waits_for_a_replacement_bots_first_sync(tmp_path: Path, refresh: bool) -> None:
+    """A reload can end the original wait, but service readiness still needs the live fleet's room list."""
+    orchestrator, _config, original = _startup_waiting_for_first_sync(tmp_path)
+    original.client.rooms = {}
+    replacement = _startable_bot("general", synced=False)
+    replacement.client.rooms = {}
+    waits: asyncio.Queue[tuple[list[AgentBot], float | None]] = asyncio.Queue()
+    emitted = asyncio.Event()
+    joined: list[tuple[str, ...]] = []
+    wait_for_sync = orchestrator._wait_for_bot_first_syncs
+
+    @hook(EVENT_BOT_READY, scope="service")
+    async def on_ready(ctx: AgentLifecycleContext) -> None:
+        joined.append(ctx.joined_room_ids)
+        emitted.set()
+
+    async def track_wait(shutdown: asyncio.Event, bots: list[AgentBot], *, deadline: float | None = None) -> bool:
+        waits.put_nowait((bots, deadline))
+        return await wait_for_sync(shutdown, bots, deadline=deadline)
+
+    async def replace_bot() -> None:
+        original.running = False
+        swap_fleet_bot(orchestrator, "general", replacement)
+
+    orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([_hook_plugin("test-plugin", [on_ready])])
+    with (
+        _matrix_free_startup(orchestrator),
+        patch.object(orchestrator.agent_reply_memberships, "needs_refresh", return_value=refresh),
+        patch.object(orchestrator, "_wait_for_bot_first_syncs", side_effect=track_wait),
+    ):
+        runtime = asyncio.create_task(orchestrator.start())
+        try:
+            bots, deadline = await asyncio.wait_for(waits.get(), SETTLE_TIMEOUT_SECONDS)
+            assert bots == [original]
+            await orchestrator.config_reload.apply_with_response_admission(
+                replace_bot,
+                operation_name="test config reload",
+                request_is_current=lambda: True,
+            )
+            await asyncio.wait_for(orchestrator.wait_until_runtime_ready(), SETTLE_TIMEOUT_SECONDS)
+            assert await asyncio.wait_for(waits.get(), SETTLE_TIMEOUT_SECONDS) == ([replacement], deadline)
+            assert not emitted.is_set()
+
+            room_id = "!replacement:localhost"
+            replacement.client.rooms = {room_id: nio.MatrixRoom(room_id, "@mindroom_general:localhost")}
+            replacement.first_sync_complete = True
+            await asyncio.wait_for(emitted.wait(), SETTLE_TIMEOUT_SECONDS)
+            assert joined == [(room_id,)]
+        finally:
+            await orchestrator.stop()
+            await asyncio.wait_for(runtime, SETTLE_TIMEOUT_SECONDS)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("replaced_during_wait", [False, True])
 async def test_unsynced_bot_shares_one_first_sync_deadline_between_readiness_and_maintenance(
     tmp_path: Path,

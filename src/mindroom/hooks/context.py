@@ -279,7 +279,7 @@ class HookContextSupport:
             return steward
         return chain_hook_room_state_queriers(client, steward)
 
-    def room_state_events_querier(self) -> HookRoomStateEventsQuerier:  # privata: ignore — hook binding API
+    def _room_state_events_querier(self) -> HookRoomStateEventsQuerier:
         """Read state events as this bot first, then as the room's steward if needed."""
         client = self.runtime.client
         steward = _steward_state_events_querier(self.runtime.orchestrator)
@@ -313,7 +313,7 @@ class HookContextSupport:
             message_sender=self._message_sender(),
             matrix_admin=self.matrix_admin(),
             room_state_querier=self._room_state_querier(),
-            room_state_events_querier=self.room_state_events_querier(),
+            room_state_events_querier=self._room_state_events_querier(),
             room_state_putter=self._room_state_putter(),
             agent_message_snapshot_reader=self._agent_message_snapshot,
             runtime_started_at=self.runtime.runtime_started_at,
@@ -1229,20 +1229,25 @@ def _check_env_name(name: str) -> None:
         raise ValueError(msg)
 
 
+def _intrinsic_hook_requester_id(context: HookContext) -> str | None:
+    """Read the requester carried by the hook's triggering event, if any."""
+    envelope = message_envelope_for_hook_context(context)
+    if envelope is not None:
+        return envelope.requester_id
+    if isinstance(context, ScheduleFiredContext):
+        return context.created_by
+    if isinstance(context, ReactionReceivedContext | CustomEventContext):
+        return context.sender_id
+    if isinstance(context, CallHookContext | CompactionHookContext):
+        return context.requester_id
+    if isinstance(context, ApprovalRequestedContext):
+        return context.approval.requester_id
+    return context.decision.decided_by if isinstance(context, ApprovalDecidedContext) else None
+
+
 def _requester_id_for_hook_send(context: HookContext, requester_id: str | None) -> str | None:
     """Preserve the intrinsic requester or validate an explicit requester on a context without one."""
-    envelope = message_envelope_for_hook_context(context)
-    context_requester: str | None
-    if envelope is not None:
-        context_requester = envelope.requester_id
-    elif isinstance(context, ScheduleFiredContext):
-        context_requester = context.created_by
-    elif isinstance(context, ReactionReceivedContext | CustomEventContext):
-        context_requester = context.sender_id
-    elif isinstance(context, CallHookContext):
-        context_requester = context.requester_id
-    else:
-        context_requester = None
+    context_requester = _intrinsic_hook_requester_id(context)
     if context_requester is not None:
         if requester_id is not None and requester_id != context_requester:
             msg = "Cannot override hook context requester_id"

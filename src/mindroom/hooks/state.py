@@ -22,19 +22,25 @@ __all__ = [
 ]
 
 
+async def _fetch_room_state(client: nio.AsyncClient, room_id: str) -> list[dict[str, Any]] | None:
+    """Keep the raw state available for both views, with None distinguishing Matrix errors from empty state."""
+    import nio  # noqa: PLC0415 - keep nio out of the plugin API import chain
+
+    resp = await client.room_get_state(room_id)
+    return None if isinstance(resp, nio.RoomGetStateError) else resp.events
+
+
 async def _query_hook_room_state_events(
     client: nio.AsyncClient,
     room_id: str,
     event_type: str,
 ) -> dict[str, RoomStateEvent] | None:
     """Read matching state events and keep metadata separate from plugin-writable content."""
-    import nio  # noqa: PLC0415 - keep nio out of the plugin API import chain
-
-    resp = await client.room_get_state(room_id)
-    if isinstance(resp, nio.RoomGetStateError):
+    raw_events = await _fetch_room_state(client, room_id)
+    if raw_events is None:
         return None
     events = {}
-    for ev in resp.events:
+    for ev in raw_events:
         if (
             isinstance(ev, dict)
             and ev.get("type") == event_type
@@ -82,20 +88,18 @@ async def _query_hook_room_state(
     state_key: str | None = None,
 ) -> dict[str, Any] | None:
     """Query Matrix room state with hook adapter semantics."""
-    # Imported when a live client queries state so the tool-registry import
-    # chain stays free of the nio matrix-client import (#1436).
-    import nio  # noqa: PLC0415
-
     if state_key is not None:
+        import nio  # noqa: PLC0415 - keep nio out of the plugin API import chain
+
         resp = await client.room_get_state_event(room_id, event_type, state_key)
         if isinstance(resp, nio.RoomGetStateEventError):
             return None
         return resp.content
 
-    resp = await client.room_get_state(room_id)
-    if isinstance(resp, nio.RoomGetStateError):
+    events = await _fetch_room_state(client, room_id)
+    if events is None:
         return None
-    return {ev["state_key"]: ev["content"] for ev in resp.events if ev.get("type") == event_type}
+    return {ev["state_key"]: ev["content"] for ev in events if ev.get("type") == event_type}
 
 
 def build_hook_room_state_querier(

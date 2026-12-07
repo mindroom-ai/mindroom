@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import replace
-from typing import TYPE_CHECKING, cast
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import nio
@@ -27,10 +28,16 @@ from mindroom.conversation_resolver import MessageContext
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.dispatch_handoff import PreparedIngress
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
+from mindroom.history.types import HistoryScope
 from mindroom.hooks.context import (
     AfterResponseContext,
     AgentLifecycleContext,
+    ApprovalDecidedContext,
+    ApprovalDecisionInfo,
+    ApprovalRequestedContext,
+    ApprovalRequestInfo,
     BeforeResponseContext,
+    CompactionHookContext,
     HookContext,
     MessageEnrichContext,
     MessageEnvelope,
@@ -46,10 +53,14 @@ from mindroom.hooks.registry import HookRegistry
 from mindroom.hooks.sender import build_hook_message_sender, send_hook_message
 from mindroom.hooks.types import (
     EVENT_AGENT_STARTED,
+    EVENT_APPROVAL_DECIDED,
+    EVENT_APPROVAL_REQUESTED,
+    EVENT_COMPACTION_AFTER,
     EVENT_MESSAGE_ENRICH,
     EVENT_MESSAGE_RECEIVED,
     EVENT_SCHEDULE_FIRED,
     EVENT_SYSTEM_ENRICH,
+    ApprovalOutcome,
     EnrichmentItem,
     HookMessageSender,
 )
@@ -477,6 +488,72 @@ async def test_hook_send_cannot_override_context_requester(tmp_path: Path) -> No
     assert await ctx.send_message(room_id, "continue", requester_id=requester, extra_content=extra) == "$hook"
     assert sender.await_args.args[4][ORIGINAL_SENDER_KEY] == requester
     assert extra == {ORIGINAL_SENDER_KEY: "@different:localhost"}
+
+
+@pytest.mark.asyncio
+async def test_compaction_and_approval_hooks_preserve_their_intrinsic_requesters(tmp_path: Path) -> None:
+    """Compaction carries the turn requester; approvals carry the requester or decision actor."""
+    config = _config(tmp_path)
+    room_id, requester = "!room:localhost", "@requester:localhost"
+    common: dict[str, Any] = {
+        "config": config,
+        "runtime_paths": runtime_paths_for(config),
+        "correlation_id": "hook-send",
+        "agent_name": "code",
+        "room_id": room_id,
+        "thread_id": None,
+    }
+    contexts = (
+        CompactionHookContext(
+            event_name=EVENT_COMPACTION_AFTER,
+            scope=HistoryScope(kind="agent", scope_id="code"),
+            transcript=(),
+            session_id="session",
+            token_count_before=500,
+            token_count_after=120,
+            compaction_summary="Summary",
+            requester_id=requester,
+            **common,
+        ),
+        ApprovalRequestedContext(
+            event_name=EVENT_APPROVAL_REQUESTED,
+            approval=ApprovalRequestInfo(
+                approval_id="approval",
+                card_event_id="$card",
+                tool_name="test_tool",
+                requester_id=requester,
+                arguments_preview="{}",
+                arguments_truncated=False,
+                approvable=True,
+                auto_approve_minutes=(),
+                expires_at=datetime(2030, 1, 1, tzinfo=UTC),
+            ),
+            **common,
+        ),
+        ApprovalDecidedContext(
+            event_name=EVENT_APPROVAL_DECIDED,
+            decision=ApprovalDecisionInfo(
+                approval_id="approval",
+                card_event_id="$card",
+                tool_name="test_tool",
+                outcome=ApprovalOutcome.APPROVED,
+                reason=None,
+                decided_by=requester,
+                created_timed_grant=False,
+            ),
+            **common,
+        ),
+    )
+
+    for ctx in contexts:
+        sender = AsyncMock(return_value="$hook")
+        ctx.message_sender = sender
+        with pytest.raises(ValueError, match="Cannot override hook context requester_id"):
+            await ctx.send_message(room_id, "continue", requester_id="@different:localhost")
+        sender.assert_not_awaited()
+        for override in (None, requester):
+            assert await ctx.send_message(room_id, "continue", requester_id=override) == "$hook"
+            assert sender.await_args.args[4][ORIGINAL_SENDER_KEY] == requester
 
 
 @pytest.mark.asyncio

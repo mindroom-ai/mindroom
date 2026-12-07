@@ -1255,7 +1255,7 @@ class _MultiAgentOrchestrator:
         results.permanently_failed_entities.extend(deferred_results.permanently_failed_entities)
         return results
 
-    async def _start_runtime(self) -> None:  # noqa: C901, PLR0915 - one ordered startup sequence
+    async def _start_runtime(self) -> None:  # noqa: PLR0915 - one ordered startup sequence
         """Run the startup sequence before handing off to the sync loops."""
         self._stopping = False
         runtime_shutdown_event = self._reset_runtime_shutdown_event()
@@ -1313,8 +1313,7 @@ class _MultiAgentOrchestrator:
             # refreshes the grants.
             # Scheduled before the wait, which a reload may run in: replacing a bot ends its retry.
             self.fleet.schedule_retries(start_results.retryable_entities)
-            needs_membership_refresh = self.agent_reply_memberships.needs_refresh(config)
-            if needs_membership_refresh:
+            if self.agent_reply_memberships.needs_refresh(config):
                 set_runtime_starting("Waiting for the first Matrix sync")
                 if not await self._wait_for_first_syncs(
                     runtime_shutdown_event,
@@ -1343,23 +1342,20 @@ class _MultiAgentOrchestrator:
                 set_runtime_ready()
                 self._runtime_ready_event.set()
                 self.turn_recovery.schedule()
-                emit_service_bot_ready = service_bot_ready_emission(self) if needs_membership_refresh else None
-                defer_service_bot_ready = not needs_membership_refresh and has_service_bot_ready_hooks(
-                    self.hook_registry,
+                defer_service_bot_ready = (
+                    has_service_bot_ready_hooks(self.hook_registry)
+                    and time.monotonic() < first_sync_deadline
+                    and any(not bot.first_sync_complete for bot in maintenance_bots)
                 )
+                emit_service_bot_ready = None if defer_service_bot_ready else service_bot_ready_emission(self)
 
         if defer_service_bot_ready:
             # Readiness and recovery need not wait for the room list service hooks receive.
-            if not await self._wait_for_bot_first_syncs(
+            emit_service_bot_ready = await self._capture_service_bot_ready_after_first_syncs(
                 runtime_shutdown_event,
-                started_bots,
+                apply_lock,
                 deadline=first_sync_deadline,
-            ):
-                return
-            async with apply_lock:
-                if runtime_shutdown_event.is_set():
-                    return
-                emit_service_bot_ready = service_bot_ready_emission(self)
+            )
 
         # Stay alive until explicit shutdown. Hot reload replaces the fleet's sync
         # tasks, so awaiting the initial task generation would let a
@@ -1367,6 +1363,26 @@ class _MultiAgentOrchestrator:
         if emit_service_bot_ready is not None and not runtime_shutdown_event.is_set():
             await emit_service_bot_ready()
         await runtime_shutdown_event.wait()
+
+    async def _capture_service_bot_ready_after_first_syncs(
+        self,
+        runtime_shutdown_event: asyncio.Event,
+        apply_lock: asyncio.Lock,
+        *,
+        deadline: float,
+    ) -> Callable[[], Awaitable[None]] | None:
+        """Capture service readiness for the live fleet, rechecking for replacements within the startup deadline."""
+        while True:
+            async with apply_lock:
+                if runtime_shutdown_event.is_set() or not has_service_bot_ready_hooks(self.hook_registry):
+                    return None
+                unsynced = [
+                    bot for bot in self._running_bots_for_entities(self.agent_bots) if not bot.first_sync_complete
+                ]
+                if not unsynced or time.monotonic() >= deadline:
+                    return service_bot_ready_emission(self)
+            if not await self._wait_for_bot_first_syncs(runtime_shutdown_event, unsynced, deadline=deadline):
+                return None
 
     def _first_sync_deadline(self) -> float:
         return time.monotonic() + matrix_sync_startup_timeout_seconds(self.runtime_paths)
