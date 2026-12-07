@@ -2020,12 +2020,11 @@ def _verify_paste_change(
             check_observation_access()
         except AccessibilityError as exc:
             raise AccessibilityActionOutcomeUnknownError(exc.refusal or msg) from exc
-        now = time.monotonic()
-        if now >= poll_deadline or after == "focus_changed" or (after is not None and after[0] != before[0]):
+        if after == "focus_changed" or (after is not None and after[0] != before[0]):
             break
         if after is not None and after[1] != before[1]:
             return
-        delay = backoff.next_delay(now, hard_deadline=deadline_monotonic)
+        delay = backoff.next_delay(time.monotonic(), hard_deadline=deadline_monotonic)
         if delay is None:
             break
         time.sleep(delay)

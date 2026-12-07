@@ -8,6 +8,7 @@ import io
 import sys
 import time
 from collections import OrderedDict, UserList
+from contextlib import nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -2501,31 +2502,44 @@ def test_markdown_paste_reports_escape_during_verification_as_input_sent(
     assert services.performed_actions == [("paste", "AXPress")]
 
 
-@pytest.mark.parametrize(("slow_read", "expected_sleeps"), [(False, [0.05, 0.025]), (True, [])])
+@pytest.mark.parametrize(
+    ("slow_read", "editor_value", "expected_sleeps"),
+    [
+        pytest.param(False, "", [0.05, 0.025], id="clipped-sleep"),
+        pytest.param(True, "", [], id="late-unchanged"),
+        pytest.param(True, "body\n", [], id="late-changed"),
+    ],
+)
 def test_markdown_paste_respects_verification_deadline(
     monkeypatch: pytest.MonkeyPatch,
     inactive_editor: tuple[_MacAccessibilityBackend, _BatchedMacServices, FakeWorkspace, _FakePasteboard],
     paste_clock: _PasteClock,
     slow_read: bool,
+    editor_value: str,
     expected_sleeps: list[float],
 ) -> None:
-    """Clip the last sleep, and never retry after a blocking AX read uses up the budget."""
+    """Accept a late edit from an in-flight read, but do not sleep or retry past the deadline."""
     backend, services, _, _ = inactive_editor
     copy_attribute = services.AXUIElementCopyAttributeValue
     post_paste_reads = 0
 
-    def read_unchanged(ref: object, attr: str, unused: object) -> tuple[int, object | None]:
+    def read_editor(ref: object, attr: str, unused: object) -> tuple[int, object | None]:
         nonlocal post_paste_reads
         if services.performed_actions and (ref, attr) == ("button", services.kAXValueAttribute):
             post_paste_reads += 1
             if slow_read:
                 paste_clock.now += 0.1
+            services.attributes["button"]["value"] = editor_value
         return copy_attribute(ref, attr, unused)
 
-    monkeypatch.setattr(services, "AXUIElementCopyAttributeValue", read_unchanged)
+    monkeypatch.setattr(services, "AXUIElementCopyAttributeValue", read_editor)
     state = backend.get_app_state(APP_ID)
     provider = PyAutoGuiDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
-    with pytest.raises(AccessibilityActionOutcomeUnknownError, match="Could not verify"):
+    with (
+        nullcontext()
+        if editor_value
+        else pytest.raises(AccessibilityActionOutcomeUnknownError, match="Could not verify")
+    ):
         provider.paste(
             destination=InputDestination(APP_ID, state.state_id),
             text="**body**",
