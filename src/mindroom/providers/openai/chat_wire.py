@@ -18,7 +18,7 @@ from functools import cache
 from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.llm.errors import MALFORMED_TOOL_CALL, ProviderError, ProviderUnavailable
-from mindroom.llm.messages import tool_result_view, with_joined_system
+from mindroom.llm.messages import is_context_gauge_message, tool_result_view, with_joined_system
 from mindroom.llm.provider import (
     STRUCTURED_OUTPUT_TOOL,
     ReasoningDelta,
@@ -33,7 +33,11 @@ from mindroom.llm.provider import (
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.providers.assistant_turn import ThinkTagSplitter
 from mindroom.providers.errors import GEMINI_FILTERED_FINISH_REASONS, MALFORMED_FUNCTION_CALL_FINISH_REASON
-from mindroom.providers.names import is_openrouter_gemini_model
+from mindroom.providers.names import (
+    is_openrouter_anthropic_model,
+    is_openrouter_gemini_model,
+    is_unpinned_openrouter_route,
+)
 from mindroom.providers.openai.media import chat_audio_part, chat_file_part, chat_image_part, chat_video_part
 from mindroom.providers.openai.schema import strict_response_schema
 from mindroom.providers.openai.tool_ids import chat_call_id, reformat_tool_call_ids
@@ -61,6 +65,7 @@ __all__ = [
     "chat_stop_reason",
     "chat_turn_error",
     "deepseek_request_thinks",
+    "folds_chat_tool_context_gauge",
     "function_definition",
     "native_tool_kind",
     "sdk_call_kwargs",
@@ -214,17 +219,26 @@ def _wrap_gemini_tool_result(result: ToolResultView) -> str | list[Any]:
     return [first, *other_parts]
 
 
-def wraps_openrouter_gemini_tool_results(wire: ChatWire, params: Mapping[str, Any], model_id: str) -> bool:
-    """Return whether OpenRouter routes this request's requested ``model`` through its Gemini converter.
+def wraps_openrouter_gemini_tool_results(wire: ChatWire, body: Mapping[str, Any], model_id: str) -> bool:
+    """Return whether the effective body names an OpenRouter model that uses its Gemini converter."""
+    model = body.get("model", model_id)
+    return wire.route == "openrouter" and isinstance(model, str) and is_openrouter_gemini_model(model)
 
-    The requested model is the one the SDK sends (``sdk_request_body``): an authored ``extra_body`` ``model``, even
-    a null or empty one, then a ``request_params`` one, then ``model_id``. Server-selected fallback entries in
-    OpenRouter's ``models`` list are not inspected.
-    """
+
+def folds_chat_tool_context_gauge(wire: ChatWire, body: Mapping[str, Any], model_id: str) -> bool:
+    """Return whether the effective body can fold meters, independently of the history it carries."""
     if wire.route != "openrouter":
+        return True
+    model = body.get("model", model_id)
+    # An unpinned route can reach Gemini (which parses tool JSON) or Claude (whose ladder omits the meter).
+    if not isinstance(model, str) or not model or is_unpinned_openrouter_route(model, body):
         return False
-    effective_model = merge_body_layers(params, params.get("extra_body")).get("model", model_id)
-    return isinstance(effective_model, str) and is_openrouter_gemini_model(effective_model)
+    # The ladder follows the configured ID even when the requested model overrides it.
+    return (
+        not is_openrouter_gemini_model(model)
+        and not is_openrouter_anthropic_model(model)
+        and not is_openrouter_anthropic_model(model_id)
+    )
 
 
 def _message_content(message: Message, *, wrap_gemini_tool_results: bool = False) -> str | list[Any] | None:
@@ -328,21 +342,41 @@ def _chat_messages(
     wire: ChatWire,
     provider: str,
     *,
+    fold_tool_context_gauge: bool,
     wrap_gemini_tool_results: bool = False,
     fallback_model: str | None = None,
 ) -> list[dict[str, Any]]:
     """Return the request's messages: the system prompt joined, in the wire's ``system_role``, and foreign ids fitted."""
     canonical = reformat_tool_call_ids(with_joined_system(messages), "chat")
-    return [
-        _chat_message(
-            message,
-            wire,
-            provider,
-            wrap_gemini_tool_results=wrap_gemini_tool_results,
-            fallback_model=fallback_model,
+    sent: list[dict[str, Any]] = []
+    for message in canonical:
+        if (
+            fold_tool_context_gauge
+            and sent
+            and sent[-1]["role"] == "tool"
+            and not (message.images or message.audio or message.videos or message.files)
+            and is_context_gauge_message(message)
+        ):
+            # A user boundary can make the chat template discard earlier assistant reasoning.
+            if not (meter_text := message.get_content_string()):
+                continue
+            content = sent[-1]["content"]
+            if isinstance(content, str):
+                sent[-1]["content"] = f"{content}\n\n{meter_text}" if content else meter_text
+                continue
+            if isinstance(content, list):
+                sent[-1]["content"] = [*content, {"type": "text", "text": meter_text}]
+                continue
+        sent.append(
+            _chat_message(
+                message,
+                wire,
+                provider,
+                wrap_gemini_tool_results=wrap_gemini_tool_results,
+                fallback_model=fallback_model,
+            ),
         )
-        for message in canonical
-    ]
+    return sent
 
 
 def function_definition(tool: ToolSpec) -> dict[str, Any]:
@@ -551,14 +585,16 @@ def chat_request_kwargs(
     if output_tool:
         params["tool_choice"] = {"type": "function", "function": {"name": STRUCTURED_OUTPUT_TOOL}}
     _add_route_params(params, settings=settings, wire=wire)
-    wrap_gemini_tool_results = wraps_openrouter_gemini_tool_results(wire, params, model_id)
+    # Inspect the same routing fields as the final body, including SDK extra_body overrides.
+    body = merge_body_layers(params, params.get("extra_body")) if wire.route == "openrouter" else params
     params = {
         "model": model_id,
         "messages": _chat_messages(
             messages,
             wire,
             provider,
-            wrap_gemini_tool_results=wrap_gemini_tool_results,
+            fold_tool_context_gauge=folds_chat_tool_context_gauge(wire, body, model_id),
+            wrap_gemini_tool_results=wraps_openrouter_gemini_tool_results(wire, body, model_id),
             fallback_model=fallback_model,
         ),
         **disable_tool_selection(params, tool_choice),
@@ -573,12 +609,13 @@ def chat_body_parts(body: Mapping[str, Any], messages: Sequence[Message], parts:
     """Add what a Chat request body gives its model to ``parts``.
 
     ``body`` is the body ``chat_request_kwargs`` built from ``messages`` with ``extra_body`` merged
-    (``sdk_request_body``), so its messages are ``with_joined_system(messages)`` one for one. Message text, reasoning
-    text, and tool-result text count as text, and tool calls and, with ``static``, tool definitions as JSON; encrypted
-    reasoning details count the reasoning tokens their answer reported.
+    (``sdk_request_body``). Message text, reasoning text, and tool-result text count as text, and tool calls and, with
+    ``static``, tool definitions as JSON; encrypted reasoning details count the reasoning tokens their answer reported.
     """
-    sent = body.get("messages") or []
-    for formatted, source in zip(sent, with_joined_system(messages), strict=True):
+    # Tool results absorb some notices, but the assistant messages still correspond one for one.
+    answers = (message for message in messages if message.role == "assistant" and not message.meta.prompt_update)
+    for formatted in body.get("messages") or ():
+        answer = next(answers) if formatted["role"] == "assistant" else None
         content = formatted.get("content")
         if isinstance(content, str):
             parts.text(content)
@@ -594,8 +631,8 @@ def chat_body_parts(body: Mapping[str, Any], messages: Sequence[Message], parts:
             for name in _REASONING_DETAIL_TEXT.values():
                 if isinstance(text := detail.get(name), str):
                     parts.text(text)
-        if any(detail.get("data") for detail in details):
-            parts.cost(source.metrics.tokens.reasoning_tokens)
+        if answer is not None and any(detail.get("data") for detail in details):
+            parts.cost(answer.metrics.tokens.reasoning_tokens)
         parts.value(formatted.get("tool_calls"))
     if static:
         parts.value(body.get("tools"))

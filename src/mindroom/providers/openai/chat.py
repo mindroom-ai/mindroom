@@ -37,6 +37,7 @@ from mindroom.providers.openai.chat_wire import (
     chat_request_kwargs,
     chat_stop_reason,
     chat_turn_error,
+    folds_chat_tool_context_gauge,
     native_tool_kind,
     wraps_openrouter_gemini_tool_results,
 )
@@ -212,16 +213,19 @@ class ChatAdapter:
             if wraps_openrouter_gemini_tool_results(self.wire, body, self.identity.id)
             else ()
         )
+        # Folding changes the wire prefix of stored meters without changing the canonical history.
+        folding = (
+            ("fold_tool_context_gauge",) if folds_chat_tool_context_gauge(self.wire, body, self.identity.id) else ()
+        )
         return wire_context_key(
             cache_route_key=self.cache_route_key,
             body={key: value for key, value in body.items() if key not in _NON_CONTEXT_FIELDS},
             request=request,
-            flags=(*wrapping, self._cache_control(request)),
+            flags=(*wrapping, *folding, self._cache_control(request)),
         )
 
     def _parts(self, request: ModelRequest, start: int, parts: RequestParts) -> None:
-        # Each message renders alone, so the answer at ``start`` and what follows it render without the messages before
-        # them and count only themselves: the tools, authored ones included, went with the request before them too.
+        # A suffix starts at an assistant, so it renders in isolation. Count tool definitions only for the full request.
         rendered = replace(request, messages=request.messages[start:]) if start else request
         body = sdk_request_body(self._request_kwargs(rendered), SDK_OPTION_KEYS)
         chat_body_parts(body, rendered.messages, parts, static=not start)

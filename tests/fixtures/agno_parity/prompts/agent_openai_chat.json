@@ -260,7 +260,7 @@
               },
               "model": {
                 "type": "string",
-                "description": "Model name or name@level override. Available models: default."
+                "description": "Model name or name@level override. Available models: default (gpt-6.1-sol)."
               },
               "title": {
                 "type": "string",

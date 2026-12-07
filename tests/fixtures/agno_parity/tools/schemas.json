@@ -3704,7 +3704,7 @@
             },
             "model": {
               "type": "string",
-              "description": "Model name or name@level override. Available models: default."
+              "description": "Model name or name@level override. Available models: default (golden-model)."
             },
             "title": {
               "type": "string",
@@ -14681,7 +14681,7 @@
       },
       {
         "name": "workflow_write",
-        "description": "Run durable Python. `start` with one of `source`, `path`, or saved `name` (optional `args`, `title`, `description`, `max_concurrent`, `resource_profile`, `max_cost_usd`); `resume` (optional `source`/`path`/`rerun`), `cancel`, or `save` by `run_id`.\n\n    from mindroom.workflow import agent, foreach, parallel, spawn, shell, tool, PartialFailure\n    def main(args):\n        try: notes = foreach(args[\"items\"], lambda x: agent(f\"Review {x}\", agent_name=args.get(\"agent\")))\n        except PartialFailure as e: notes = e.ok\n        checks = parallel([lambda: agent(\"Review\", title=\"Review changes\"), lambda: shell(\"pytest\").output])\n        return spawn(\"editor\", system_prompt=\"Edit the report\").ask(str([notes, checks]))\n\nagent(task, *, agent_name=None, title=None, name=None, model=None, system_prompt=None, schema=None, minimal=False, output_path=None, ...): fresh copy by default; title only labels, name addresses peers. shell(cmd) -> .ok, .exit_code, .output. tool(\"kit.fn\", **kwargs) calls tools. status(text) updates live run progress. Return text or JSON; MindRoom calls main(args). Resume replays Python and reuses saved calls: write via shell/tool/agent; check indeterminate effects before rerun.\nCall workflow_read(action=\"help\") only for advanced features (peers, shared state, schemas, saved workflows) or the model/agent catalog.\n",
+        "description": "Run durable Python. `start` with one of `source`, `path`, or saved `name` (optional `args`, `title`, `description`, `max_concurrent`, `resource_profile`, `max_cost_usd`); `resume` (optional `source`/`path`/`rerun`), `cancel`, or `save` by `run_id`.\n\n    from mindroom.workflow import agent, foreach, parallel, spawn, shell, tool, PartialFailure\n    def main(args):\n        try: notes = foreach(args[\"items\"], lambda x: agent(f\"Review {x}\", agent_name=args.get(\"agent\")))\n        except PartialFailure as e: notes = e.ok\n        checks = parallel([lambda: agent(\"Review\", title=\"Review changes\"), lambda: shell(\"pytest\").output])\n        return spawn(\"editor\", system_prompt=\"Edit the report\").ask(str([notes, checks]))\n\nagent(task, *, agent_name=None, title=None, name=None, model=None, system_prompt=None, schema=None, minimal=False, output_path=None, ...): fresh copy by default; title only labels, name addresses peers. shell(cmd) -> .ok, .exit_code, .output. tool(\"kit.fn\", **kwargs) calls tools. status(text) updates live run progress. Return text or JSON; MindRoom calls main(args). Resume replays Python and reuses saved calls: write via shell/tool/agent; check indeterminate effects before rerun.\nCall workflow_read(action=\"help\") for advanced features (peers, shared state, schemas), saved workflows, and available agents and models.\n",
         "parameters": {
           "type": "object",
           "properties": {
@@ -14698,7 +14698,8 @@
               "type": "string"
             },
             "source": {
-              "type": "string"
+              "type": "string",
+              "description": "For agent(..., model=...), use a configured name or name@level, not the ID in parentheses.\nAvailable models: default (golden-model)."
             },
             "path": {
               "type": "string"

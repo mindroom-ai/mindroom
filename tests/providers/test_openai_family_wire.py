@@ -41,6 +41,7 @@ from mindroom.credentials.manager import get_runtime_shared_credentials_manager
 from mindroom.error_handling import describe_reply_error
 from mindroom.history.request_size import RequestSizer
 from mindroom.history.summary_call import generate_compaction_summary
+from mindroom.hooks.enrichment import continuation_notice_message, runtime_enrichment_message
 from mindroom.llm.errors import (
     MALFORMED_TOOL_CALL,
     AuthenticationFailed,
@@ -56,7 +57,7 @@ from mindroom.llm.errors import (
 )
 from mindroom.llm.media import Audio, File, Image, Video
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
-from mindroom.llm.messages import Message
+from mindroom.llm.messages import CONTEXT_GAUGE_KEY, MEDIA_FOLLOW_UP_TEXT, Message
 from mindroom.llm.prompt_cache import (
     ELASTIC_PROMPT_CACHE,
     EXTENDED_PROMPT_CACHE,
@@ -5399,14 +5400,211 @@ def _calls(*call_ids: str) -> list[dict[str, Any]]:
     return [{**_CALL, "id": call_id} for call_id in call_ids]
 
 
-def _openrouter_tool_context(built: _Built, request: ModelRequest, *, wrapped: bool) -> str:
+def _context_meter() -> Message:
+    return runtime_enrichment_message(CONTEXT_GAUGE_KEY, "[meter] ctx ~2k | step 4", event="notice")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        ("Rain.", f"Rain.\n\n{_context_meter().content}"),
+        ("", _context_meter().content),
+        (
+            [{"type": "text", "text": "Rain."}],
+            [{"type": "text", "text": "Rain."}, {"type": "text", "text": _context_meter().content}],
+        ),
+    ],
+    ids=["text", "empty", "parts"],
+)
+async def test_chat_merges_a_context_meter_into_the_last_tool_result(
+    tmp_path: Path,
+    content: str | list[Any],
+    expected: str | list[Any],
+) -> None:
+    built = _Built(tmp_path, _OPENAI_CHAT, _chat_reply())
+    assistant = Message(role="assistant", tool_calls=_calls("call_1", "call_2"))
+    earlier = Message(role="tool", tool_call_id="call_1", content="Wind.")
+    result = Message(role="tool", tool_call_id="call_2", content=deepcopy(content))
+    meter = _context_meter()
+
+    await _adapter_turn(built, ModelRequest(messages=[_user(), assistant, earlier, result, meter]))
+
+    assert built.body()["messages"][2:] == [
+        {"role": "tool", "tool_call_id": "call_1", "content": "Wind."},
+        {"role": "tool", "tool_call_id": "call_2", "content": expected},
+    ]
+    assert result.content == content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "follow_up",
+    [
+        _user(_context_meter().get_content_string()),  # A real user can write the same text as a meter.
+        Message(role="user", content="Queued input.", meta=MessageMeta(queued_message_notice=True)),
+        continuation_notice_message("Keep going."),
+        Message(role="user", content=MEDIA_FOLLOW_UP_TEXT, images=[Image(url="https://example.com/forecast.png")]),
+        replace(_context_meter(), images=[Image(url="https://example.com/forecast.png")]),
+    ],
+    ids=["user", "queued", "continuation", "media-follow-up", "meter-with-media"],
+)
+async def test_chat_preserves_user_messages_after_a_tool_and_a_meter_after_a_user(
+    tmp_path: Path,
+    follow_up: Message,
+) -> None:
+    built = _Built(tmp_path, _OPENAI_CHAT, _chat_reply())
+    assistant = Message(role="assistant", tool_calls=_calls(_CALL_ID))
+    result = Message(role="tool", tool_call_id=_CALL_ID, content="Rain.")
+    meter = _context_meter()
+
+    await _adapter_turn(built, ModelRequest(messages=[_user(), assistant, result, follow_up, meter]))
+
+    content = follow_up.content
+    if follow_up.images:
+        content = [
+            {"type": "text", "text": content},
+            {"type": "image_url", "image_url": {"url": "https://example.com/forecast.png"}},
+        ]
+    assert built.body()["messages"][2:] == [
+        {"role": "tool", "tool_call_id": _CALL_ID, "content": "Rain."},
+        {"role": "user", "content": content},
+        {"role": "user", "content": meter.content},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_chat_keeps_the_metered_tool_prefix_on_later_steps(tmp_path: Path) -> None:
+    built = _Built(
+        tmp_path,
+        {"provider": "openrouter", "id": "deepseek/deepseek-v4.1-flash-1017", "api_key": "k"},
+        _chat_reply(),
+    )
+    assistant = Message(role="assistant", tool_calls=_calls(_CALL_ID))
+    result = Message(role="tool", tool_call_id=_CALL_ID, content="Rain.")
+    meter = _context_meter()
+    prefix = [_user(), assistant, result, meter]
+    answer = Message(
+        role="assistant",
+        tool_calls=_calls("call_2"),
+        provider_data={"reasoning_details": [{"type": "reasoning.encrypted", "data": "ZW5j"}]},
+        metrics=MessageMetrics(tokens=TokenCounts(reasoning_tokens=37)),
+    )
+    next_result = Message(role="tool", tool_call_id="call_2", content="Sun.")
+    later = ModelRequest(messages=[*prefix, answer, next_result])
+
+    await _adapter_turn(built, ModelRequest(messages=prefix))
+    await _adapter_turn(built, later)
+
+    first = built.body()["messages"]
+    assert first[-1] == {"role": "tool", "tool_call_id": _CALL_ID, "content": f"Rain.\n\n{meter.content}"}
+    assert json.dumps(built.body(1)["messages"][: len(first)]) == json.dumps(first)
+    # The same rendered text and encrypted reasoning cost must be counted, including after a merged meter.
+    merged = replace(result, content=first[-1]["content"])
+    equivalent = replace(later, messages=[prefix[0], assistant, merged, answer, next_result])
+    without_cost = replace(later, messages=[*prefix, replace(answer, metrics=MessageMetrics()), next_result])
+    for start in (0, 1):
+        tokens = built.adapter.request_tokens(later, start=start)
+        assert tokens == built.adapter.request_tokens(equivalent, start=start)
+        assert tokens - built.adapter.request_tokens(without_cost, start=start) == 37
+
+
+def _openrouter_tool_context(built: _Built, request: ModelRequest, *, wrapped: bool, folded: bool = False) -> str:
     wrapping = ("openrouter_gemini_tool_results",) if wrapped else ()
+    folding = ("fold_tool_context_gauge",) if folded else ()
     return wire_context_key(
         cache_route_key=built.adapter.cache_route_key,
         body={"model": built.body()["model"]},
         request=request,
-        flags=(*wrapping, None),
+        flags=(*wrapping, *folding, None),
     )
+
+
+@pytest.mark.asyncio
+async def test_chat_meter_folding_retires_old_anchors_but_preserves_new_ones(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    built = _Built(tmp_path, _OPENAI_CHAT, _chat_reply())
+    assert isinstance(built.adapter, ChatAdapter)
+    adapter = built.adapter
+    before_meter = ModelRequest(
+        messages=[
+            _user(),
+            Message(role="assistant", tool_calls=[_CALL]),
+            Message(role="tool", content="Rain.", tool_call_id=_CALL_ID),
+        ],
+    )
+    request = replace(before_meter, messages=[*before_meter.messages, _context_meter()])
+    await _adapter_turn(built, request)
+    # Before folding, plain Chat requests stamped their key with only the cache-control flag.
+    old_key = wire_context_key(
+        cache_route_key=adapter.cache_route_key,
+        body={"model": built.body()["model"]},
+        request=request,
+        flags=(None,),
+    )
+    answer = Message(
+        role="assistant",
+        content="Bring a coat.",
+        metrics=MessageMetrics(tokens=TokenCounts(input_tokens=1_000, output_tokens=5)),
+        meta=MessageMeta(model=ModelProvenance(adapter.identity.id, adapter.identity.provider)),
+    )
+    old_answer = replace(answer)
+    with monkeypatch.context() as patch:
+        patch.setattr(ChatAdapter, "context_key", lambda _adapter, _request: old_key)
+        stamp_request_identity(old_answer, adapter, request)
+    stamp_request_identity(answer, adapter, request)
+
+    sizer = RequestSizer(adapter, None)
+    old_extension = replace(request, messages=[*request.messages, old_answer, _user("And tomorrow?")])
+    fresh_extension = replace(request, messages=[*request.messages, answer, _user("And tomorrow?")])
+    assert sizer.size_from_anchor(old_extension) is None
+    assert sizer.size(fresh_extension).anchor_index == len(request.messages)
+    assert adapter.context_key(before_meter) == adapter.context_key(request)
+    before = request_prefixes(adapter, before_meter)
+    assert request_prefixes(adapter, request)[: len(before)] == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model_id", "extra_kwargs"),
+    [
+        ("@preset/forecast", {}),
+        ("openrouter/auto", {}),
+        ("openrouter/free", {}),
+        ("openrouter/auto-code", {}),
+        (
+            "deepseek/deepseek-v4.1-flash-1017",
+            {"models": ["deepseek/deepseek-v4.1-flash-1017", "google/gemini-4-neon"]},
+        ),
+        ("deepseek/deepseek-v4.1-flash-1017", {"extra_body": {"fallbacks": ["google/gemini-4-neon"]}}),
+        ("deepseek/deepseek-v4.1-flash-1017", {"request_params": {"route": "fallback"}}),
+        ("deepseek/deepseek-v4.1-flash-1017", {"extra_body": {"preset": "forecast"}}),
+    ],
+    ids=["preset-model", "auto", "free", "auto-code", "model-list", "fallbacks", "authored-route", "authored-preset"],
+)
+async def test_openrouter_unpinned_chat_keeps_a_meter_separate_from_json_tool_output(
+    tmp_path: Path,
+    model_id: str,
+    extra_kwargs: dict[str, Any],
+) -> None:
+    built = _Built(
+        tmp_path,
+        {"provider": "openrouter", "id": model_id, "api_key": "k", "extra_kwargs": extra_kwargs},
+        _chat_reply(),
+    )
+    json_result = '{"forecast":"rain"}'
+    assistant = Message(role="assistant", tool_calls=[_CALL])
+    result = Message(role="tool", tool_call_id=_CALL_ID, content=json_result)
+    meter = _context_meter()
+
+    await _adapter_turn(built, ModelRequest(messages=[_user(), assistant, result, meter]))
+
+    assert built.body()["messages"][2:] == [
+        {"role": "tool", "tool_call_id": _CALL_ID, "content": json_result},
+        {"role": "user", "content": meter.content},
+    ]
 
 
 @pytest.mark.asyncio
@@ -5433,13 +5631,15 @@ async def test_openrouter_gemini_wraps_tool_results_as_json_objects(tmp_path: Pa
         tool_call_error=True,
     )
     empty_err = Message(role="tool", content="", tool_call_id="call_3", tool_name="get_weather", tool_call_error=True)
+    meter = _context_meter()
 
-    await _turn(built, ModelRequest(messages=[_user(), assistant, ok_result, err_result, empty_err]))
+    await _turn(built, ModelRequest(messages=[_user(), assistant, ok_result, err_result, empty_err, meter]))
 
     sent = built.body()["messages"]
     assert json.loads(sent[2]["content"]) == {"result": text}
     assert json.loads(sent[3]["content"]) == {"error": "Failed with {code: 500}"}
     assert json.loads(sent[4]["content"]) == {"error": "The tool call failed without an error message."}
+    assert sent[5:] == [{"role": "user", "content": meter.content}]
     # Wrapping happens only on the wire; stored messages stay plain text for cross-provider replay.
     assert ok_result.content == text
 
@@ -5493,7 +5693,12 @@ async def test_openrouter_gemini_tool_wrapping_follows_authored_model_override(
         assert json.loads(sent_content) == {"result": text}
     else:
         assert sent_content == text
-    assert built.adapter.context_key(request) == _openrouter_tool_context(built, request, wrapped=expect_wrapped)
+    assert built.adapter.context_key(request) == _openrouter_tool_context(
+        built,
+        request,
+        wrapped=expect_wrapped,
+        folded=not expect_wrapped,
+    )
 
 
 @pytest.mark.asyncio
