@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import secrets
 import webbrowser
+from contextlib import suppress
+from functools import partial
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from threading import Thread
 from typing import TYPE_CHECKING, cast
 from urllib.parse import parse_qs, quote, urlencode, urlsplit
 
@@ -103,6 +106,30 @@ def _matrix_sso_login_url(
     )
 
 
+def _open_and_announce(
+    login_url: str,
+    *,
+    opener: Callable[[str], bool] | None,
+    announce: Callable[[str], None],
+    stop: Event | None,
+) -> None:
+    if stop is not None and stop.is_set():
+        return
+    opened = False
+    if opener is not None:
+        with suppress(OSError, webbrowser.Error):
+            opened = opener(login_url)
+    if stop is not None and stop.is_set():
+        return
+    if opened:
+        announce(
+            "Browser opened for Matrix SSO. Complete sign-in there; this command will continue automatically. "
+            "Press Ctrl-C to cancel.",
+        )
+    else:
+        announce(f"Waiting for Matrix SSO. Press Ctrl-C to cancel.\nOpen this URL in a browser:\n{login_url}")
+
+
 def receive_sso_login_token(
     homeserver: str,
     *,
@@ -119,20 +146,13 @@ def receive_sso_login_token(
         redirect_url = f"http://{host}:{port}{callback_path}"
         login_url = _matrix_sso_login_url(homeserver, redirect_url=redirect_url, idp_id=idp_id)
 
-        opened = False
-        if open_browser:
-            opener = browser_opener or webbrowser.open
-            try:
-                opened = opener(login_url)
-            except (OSError, webbrowser.Error):
-                opened = False
-        if opened:
-            announce(
-                "Browser opened for Matrix SSO. Complete sign-in there; this command will continue automatically. "
-                "Press Ctrl-C to cancel.",
-            )
+        opener = (browser_opener or webbrowser.open) if open_browser else None
+        announce_login = partial(_open_and_announce, login_url, opener=opener, announce=announce, stop=stop)
+        if opener is not None and stop is not None:
+            # The bound listener must be cancellable even if the system browser launcher hangs.
+            Thread(target=announce_login, name="desktop-sso-browser", daemon=True).start()
         else:
-            announce(f"Waiting for Matrix SSO. Press Ctrl-C to cancel.\nOpen this URL in a browser:\n{login_url}")
+            announce_login()
 
         while server.login_token is None and server.callback_error is None and not (stop and stop.is_set()):
             server.handle_request()

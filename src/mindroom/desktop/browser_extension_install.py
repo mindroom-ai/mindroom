@@ -480,6 +480,7 @@ def install_browser_extension(
     extension_dir: Path | None = None,
     host_executable: Path | None = None,
     include_missing_browsers: bool = False,
+    applications_dir: Path | None = None,
 ) -> BrowserExtensionInstallResult:
     """Sync the unpacked MV3 extension and register its Native Messaging host manifests."""
     target_ext_dir = (
@@ -502,6 +503,7 @@ def install_browser_extension(
         home=home,
         platform=platform,
         include_missing=include_missing_browsers,
+        applications_dir=applications_dir,
     ):
         if path not in writes:
             try:

@@ -501,7 +501,8 @@ def test_desktop_setup_asks_for_access_while_only_a_browser_is_saved(
 
     assert result.exit_code == 0, result.output
     assert load_native_config(native_config_path(tmp_path)).shell.enabled is shell_enabled
-    assert ("open Computer access" in result.output) is not shell_enabled
+    assert ("In MindRoom Chat, open Computer access" in result.output) is not shell_enabled
+    assert ("mindroom desktop run --allow-app APPLICATION_ID" in result.output) is not shell_enabled
 
 
 @pytest.mark.parametrize(

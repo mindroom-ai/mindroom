@@ -561,13 +561,14 @@ def desktop_setup(
     except (DesktopCommandJournalError, DesktopSessionError, ValueError) as exc:
         print_literal("[red]Desktop setup failed:[/red] ", exc, console=_error_console)
         raise typer.Exit(1) from None
-    _console.print("Setup saved for both the terminal and MindRoom app.")
+    _console.print("Desktop connection saved.")
     if not config.has_local_capability:
         _console.print(
-            "In MindRoom, open Computer access and choose apps, folders, or shell access, "
-            "or run `mindroom desktop access`.",
+            "In MindRoom Chat, open Computer access to choose what to share. For CLI-only setup, use "
+            "`mindroom desktop run --allow-app APPLICATION_ID` for one run, or save folder or shell access with "
+            "`mindroom desktop access` before running `mindroom desktop run`.",
         )
-    _console.print("After confirming in chat, start access in the app or run `mindroom desktop run`.")
+    _console.print("After confirming in chat, start access in MindRoom Chat or run `mindroom desktop run`.")
 
 
 def _build_setup_config(
@@ -1044,8 +1045,9 @@ def _resolve_run_config(
     )
     if not config.has_local_capability:
         msg = (
-            "Choose and save apps, folders, or shell access in MindRoom > Computer access, run "
-            "`mindroom desktop access`, or pass --allow-app APPLICATION_ID for this run."
+            "Choose and save apps, folders, or shell access in MindRoom Chat > Computer access, use "
+            "`mindroom desktop run --allow-app APPLICATION_ID` for one run, or save folder or shell access with "
+            "`mindroom desktop access` before running `mindroom desktop run`."
         )
         raise NativeConfigError("configuration_missing", msg)
     return config

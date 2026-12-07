@@ -2471,7 +2471,7 @@ async def test_dashboard_owner_lookup_does_not_block_stop_admission(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("end", ["abandoned", "shutdown", "deadline"])
+@pytest.mark.parametrize("end", ["abandoned", "shutdown", "deadline", "stalled_opener"])
 async def test_cancel_native_sso_closes_loopback_listener(  # noqa: PLR0915 - assert the complete worker lifecycle
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2481,11 +2481,12 @@ async def test_cancel_native_sso_closes_loopback_listener(  # noqa: PLR0915 - as
     callback_url: asyncio.Future[str] = loop.create_future()
     listener_closed = asyncio.Event()
     release_worker = Event()
+    release_opener = Event()
     fallback_stop = Event()
 
     def capture_redirect(url: str) -> bool:
         loop.call_soon_threadsafe(callback_url.set_result, parse_qs(urlsplit(url).query)["redirectUrl"][0])
-        return True
+        return end != "stalled_opener" or release_opener.wait(timeout=5)
 
     def receive(
         homeserver: str,
@@ -2513,7 +2514,7 @@ async def test_cancel_native_sso_closes_loopback_listener(  # noqa: PLR0915 - as
         "mindroom.desktop.session.resolve_desktop_login_method",
         AsyncMock(return_value=DesktopLoginMethod.SSO),
     )
-    if end == "deadline":
+    if end in {"deadline", "stalled_opener"}:
         monkeypatch.setattr("mindroom.desktop.native_host._SSO_CALLBACK_TIMEOUT_SECONDS", 0.2)
     host = _host(tmp_path)
     login = asyncio.create_task(host.handle(_request("login", homeserver="https://example.org", method="sso")))
@@ -2536,7 +2537,7 @@ async def test_cancel_native_sso_closes_loopback_listener(  # noqa: PLR0915 - as
                 with pytest.raises(ConnectionRefusedError):
                     socket.create_connection(address, timeout=1).close()
                 release_worker.set()
-                if end == "deadline":
+                if end in {"deadline", "stalled_opener"}:
                     with pytest.raises(NativeProtocolError, match="sign-in timed out") as caught:
                         await login
                     assert caught.value.code == "login_failed"
@@ -2549,6 +2550,7 @@ async def test_cancel_native_sso_closes_loopback_listener(  # noqa: PLR0915 - as
                 await shutdown
             assert not host._setup_lock.locked()
     finally:
+        release_opener.set()
         release_worker.set()
         fallback_stop.set()
         if not login.done():

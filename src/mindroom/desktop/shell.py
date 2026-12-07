@@ -92,14 +92,22 @@ class DesktopApprovalInterlock:
                 self._input_ended_at = self._clock()
                 self._input_idle.set()
 
+    async def _settle_input(self) -> None:
+        await self._input_idle.wait()
+        settle = self._input_ended_at + _AGENT_INPUT_SETTLE_SECONDS - self._clock()
+        await asyncio.sleep(max(0.0, settle))
+
     @asynccontextmanager
-    async def approval(self) -> AsyncIterator[None]:
-        """Block new input and let in-flight events settle before showing an approval."""
+    async def approval(self, cancel: asyncio.Event) -> AsyncIterator[None]:
+        """Block new input until approval ends, racing the settle wait against cancellation."""
         self._approvals += 1
         try:
-            await self._input_idle.wait()
-            settle = self._input_ended_at + _AGENT_INPUT_SETTLE_SECONDS - self._clock()
-            await asyncio.sleep(max(0.0, settle))
+            async with asyncio.TaskGroup() as group:
+                settling = group.create_task(self._settle_input())
+                cancelled = group.create_task(cancel.wait())
+                _, pending = await asyncio.wait((settling, cancelled), return_when=asyncio.FIRST_COMPLETED)
+                for task in pending:
+                    task.cancel()
             yield
         finally:
             self._approvals -= 1
@@ -471,7 +479,10 @@ class DesktopShell:
         # The interlock may be shared, but cancellation and decisions belong only to this shell.
         deadline = in_flight.deadline
         try:
-            async with self._approval_interlock.approval():
+            async with (
+                asyncio.timeout(max(0, deadline - self._monotonic_clock())),
+                self._approval_interlock.approval(self._cancel_event),
+            ):
                 if self._cancel_event.is_set():
                     return "cancelled"
                 if self._monotonic_clock() >= deadline:
@@ -480,7 +491,7 @@ class DesktopShell:
                 in_flight.phase = "awaiting_approval"
                 in_flight.approval_id = f"approval:{uuid.uuid4().hex}"
                 self._decision = asyncio.get_running_loop().create_future()
-                return await asyncio.wait_for(self._decision, max(0, deadline - self._monotonic_clock()))
+                return await self._decision
         except TimeoutError as exc:
             message = "Shell approval expired."
             raise DesktopShellError(message) from exc

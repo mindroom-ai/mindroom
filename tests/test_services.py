@@ -406,6 +406,23 @@ def test_launchd_service_status_times_out_without_a_verified_pid(tmp_path: Path)
     )
 
 
+def test_launchd_stop_attempts_bootout_after_a_status_timeout(tmp_path: Path) -> None:
+    """A timed-out print is not proof the installed service has stopped."""
+    plist = tmp_path / "installed.plist"
+    plist.touch()
+    bootout = ["launchctl", "bootout", "gui/501", str(plist)]
+    with (
+        patch("mindroom.services.launchd._get_plist_path", return_value=plist),
+        patch("mindroom.services.launchd.os.getuid", return_value=501),
+        patch(
+            "mindroom.services.launchd.subprocess.run",
+            side_effect=[subprocess.TimeoutExpired("launchctl", 5), subprocess.CompletedProcess(bootout, 0)],
+        ) as run,
+    ):
+        assert _stop_launchd_service() == ServiceActionResult(success=True, message="Service stopped")
+    assert [c.args[0] for c in run.call_args_list] == [["launchctl", "print", "gui/501/chat.mindroom.local"], bootout]
+
+
 @patch("mindroom.services.launchd.os.getuid", return_value=501)
 @patch("mindroom.services.launchd.subprocess.run")
 def test_launchd_lifecycle_actions_use_launchctl(

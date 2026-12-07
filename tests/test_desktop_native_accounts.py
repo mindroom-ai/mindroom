@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock
 
@@ -12,6 +13,7 @@ import pytest
 
 from mindroom.constants import RuntimePaths
 from mindroom.desktop.account_key import desktop_account_key, normalize_homeserver_url
+from mindroom.desktop.browser_extension_install import inspect_browser_extension, install_browser_extension
 from mindroom.desktop.native_config import (
     NativeBrowserConfig,
     NativeCaptureConfig,
@@ -534,9 +536,17 @@ async def test_account_scope_rejects_malformed_missing_and_device_keys(tmp_path:
 @pytest.mark.asyncio
 async def test_install_browser_extension_is_device_wide(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Install the bundled extension without selecting or creating an account."""
-    monkeypatch.setattr("mindroom.desktop.browser_extension_install.Path.home", lambda: tmp_path)
+    applications_dir = tmp_path / "Applications"
+    monkeypatch.setattr(
+        "mindroom.desktop.browser_extension_install.install_browser_extension",
+        partial(install_browser_extension, home=tmp_path, applications_dir=applications_dir),
+    )
+    monkeypatch.setattr(
+        "mindroom.desktop.native_host.inspect_browser_extension",
+        partial(inspect_browser_extension, home=tmp_path, applications_dir=applications_dir),
+    )
     host = _NativeDesktopHost(_paths(tmp_path), helper_version="1")
-    assert not (tmp_path / ".local").exists()
+    assert host.status()["device"]["extension_installation"]["installed_version"] is None
     result = await host.handle(_request("install_browser_extension"))
     installation = result["installation"]
     assert isinstance(installation, dict)

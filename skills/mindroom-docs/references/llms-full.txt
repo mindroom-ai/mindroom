@@ -30582,8 +30582,9 @@ See the [Matrix Desktop Bridge](https://docs.mindroom.chat/tools/desktop/) guide
 
 ### desktop setup
 
-Log in when needed, claim the pairing from `!desktop setup`, and save the connection shared with the macOS app.
-Use `--allow-app` to save app choices at the same time.
+Log in when needed and claim the pairing from `!desktop setup`. Use **Computer access** in **MindRoom Chat** for GUI setup.
+For CLI-only setup, use `--allow-app` to save an app when pairing, or run `mindroom desktop run --allow-app APPLICATION_ID`
+to allow an app for one run. To save folder or shell access, run `mindroom desktop access` before `mindroom desktop run`.
 
 <!-- CODE:START -->
 <!-- from mindroom.cli.main import app -->

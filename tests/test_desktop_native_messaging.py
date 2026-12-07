@@ -915,7 +915,12 @@ def test_installer_atomic_sync_manifests_and_cli_command(tmp_path: Path, monkeyp
 
     first_host = tmp_path / "MindRoom Desktop Helper v1"
     first_host.write_text("#!/bin/sh\n", encoding="utf-8")
-    res1 = install_browser_extension(home=mac_home, platform="darwin", host_executable=first_host)
+    res1 = install_browser_extension(
+        home=mac_home,
+        platform="darwin",
+        host_executable=first_host,
+        applications_dir=tmp_path / "isolated-Applications",
+    )
     assert res1.extension_id == MINDROOM_BROWSER_EXTENSION_ID
     assert (res1.extension_dir / "manifest.json").is_file()
     assert (res1.extension_dir / "background.js").is_file()
@@ -933,7 +938,12 @@ def test_installer_atomic_sync_manifests_and_cli_command(tmp_path: Path, monkeyp
     (res1.extension_dir / "stale-file.txt").write_text("stale", encoding="utf-8")
     second_host = tmp_path / "MindRoom Desktop Helper v2"
     second_host.write_text("#!/bin/sh\n", encoding="utf-8")
-    res2 = install_browser_extension(home=mac_home, platform="darwin", host_executable=second_host)
+    res2 = install_browser_extension(
+        home=mac_home,
+        platform="darwin",
+        host_executable=second_host,
+        applications_dir=tmp_path / "isolated-Applications",
+    )
     assert not (res2.extension_dir / "stale-file.txt").exists()
     assert (res2.extension_dir / "manifest.json").is_file()
     for item in res2.manifests:
@@ -1019,7 +1029,12 @@ def test_macos_brave_only_install_writes_chrome_native_messaging_manifest(tmp_pa
     host_exe = tmp_path / "MindRoom Desktop Helper"
     host_exe.write_text("#!/bin/sh\n", encoding="utf-8")
 
-    result = install_browser_extension(home=brave_home, platform="darwin", host_executable=host_exe)
+    result = install_browser_extension(
+        home=brave_home,
+        platform="darwin",
+        host_executable=host_exe,
+        applications_dir=tmp_path / "isolated-Applications",
+    )
     chrome_manifest = (
         brave_home
         / "Library"
