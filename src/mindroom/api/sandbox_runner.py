@@ -2091,7 +2091,7 @@ def _run_subprocess_worker_payload(payload: str, report_progress: Callable[[str]
     with (
         redirect_stdout(captured_out),
         redirect_stderr(captured_err),
-        tool_progress_reporter(report_progress, relay=True),
+        tool_progress_reporter(report_progress),
         job,
         scope_binding,
     ):

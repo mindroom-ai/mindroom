@@ -71,10 +71,7 @@ async def stream_execution(
     progress = _LatestProgress(asyncio.get_running_loop())
 
     async def run() -> BaseModel:
-        with (
-            sandbox_request_cancellation.track_request(request_id),
-            tool_progress_reporter(progress.report, relay=True),
-        ):
+        with sandbox_request_cancellation.track_request(request_id), tool_progress_reporter(progress.report):
             try:
                 return await execute()
             except Exception as error:

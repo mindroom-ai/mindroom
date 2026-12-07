@@ -1,9 +1,9 @@
 """Live progress text that a running tool call reports to whatever owns the call.
 
 A dispatched call and a background job mask the latest report before showing it in live reply frames and job
-summaries, respectively; a sandbox runner forwards it to the primary. Reports reach tool code through the call's
-context, which tool offloading copies into its threads; a thread a tool starts itself must capture
-``report_tool_progress`` from that context.
+summaries, respectively; a sandbox runner forwards it to the primary. Reports are retained whole within the
+redaction scan budget and withheld above it. The listener is bound to the call's context, which tool offloading
+copies into its threads; a thread a tool starts itself must capture ``report_tool_progress`` from that context.
 A call reports structured facts about its result, such as a command's exit status, the same way.
 """
 
@@ -24,7 +24,6 @@ __all__ = [
     "OUTPUT_WRITE_STARTED",
     "OUTPUT_WRITE_TRACKING_HEADER",
     "cap_progress",
-    "cap_report",
     "note_tool_output_write",
     "output_write_tracking_headers",
     "report_tool_metadata",
@@ -41,9 +40,6 @@ __all__ = [
 _MAX_PROGRESS_CHARS = 2000
 # A live reply shows this much of a running call's output.
 _SHOWN_PROGRESS_CHARS = 1000
-# Bound the text listeners retain. A report that needs clipping is redacted before any context is lost.
-_REPORT_WINDOW_CHARS = 8000
-
 _REPORTER: ContextVar[Callable[[str], None] | None] = ContextVar("tool_progress_reporter", default=None)
 _RESULT_METADATA: ContextVar[dict[str, object] | None] = ContextVar("tool_result_metadata", default=None)
 
@@ -94,26 +90,12 @@ def cap_progress(text: str) -> str:
 
 
 def shown_progress(text: str, *, limit: int = _SHOWN_PROGRESS_CHARS) -> str:
-    """Mask credentials in a report and keep the latest characters the caller can show.
-
-    Oversized reports are already masked before they are clipped for listeners.
-    """
+    """Mask credentials in a report and keep the latest characters the caller can show."""
     return redact_sensitive_text(text)[-limit:]
 
 
-def cap_report(text: str) -> str:
-    """Leave reports that fit alone; mask credentials before clipping larger ones."""
-    if len(text) <= _REPORT_WINDOW_CHARS:
-        return text
-    return redact_sensitive_text(text)[-_REPORT_WINDOW_CHARS:]
-
-
 def report_tool_progress(text: str) -> None:
-    """Report the call's latest progress, replacing the previous report; nothing happens when nobody listens.
-
-    Progress filters see the whole report before it is bounded. Oversized reports are masked before the first cut;
-    ``cap_progress`` and ``shown_progress`` mask reports before taking the visible tail.
-    """
+    """Report the call's latest progress, replacing the previous report; nothing happens when nobody listens."""
     reporter = _REPORTER.get()
     if reporter is not None:
         reporter(text)
@@ -138,20 +120,18 @@ def tool_progress_reporter(
     reporter: Callable[[str], None],
     *,
     forward: bool = False,
-    relay: bool = False,
 ) -> Iterator[None]:
     """Receive the progress of tool calls run in this context; the reporter may be called from any thread.
 
-    A worker ``relay`` preserves the full report within the redaction budget for the primary's exact-secret filter.
+    Keep reports whole within the redaction budget so listeners can mask credentials before taking a visible tail.
+    Replace reports over that budget with ``REDACTION_FAILED`` rather than cutting away credential context.
     With ``forward``, the shadowed reporter receives the original report so its own filters can see it intact.
     """
     shadowed = _REPORTER.get() if forward else None
 
     def report(text: str) -> None:
-        if relay:
-            reporter(text if len(text) <= REDACTION_MAX_TEXT_INPUT_CHARS else REDACTION_FAILED)
-        else:
-            reporter(cap_report(text))
+        bounded = text if len(text) <= REDACTION_MAX_TEXT_INPUT_CHARS else REDACTION_FAILED
+        reporter(bounded)
         if shadowed is not None:
             shadowed(text)
 

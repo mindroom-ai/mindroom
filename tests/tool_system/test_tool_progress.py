@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import pytest
 
 from mindroom.constants import REDACTION_MAX_TEXT_INPUT_CHARS
 from mindroom.redaction import REDACTED, REDACTION_FAILED
 from mindroom.tool_system.progress import (
     cap_progress,
-    cap_report,
     report_tool_progress,
     shown_progress,
     tool_progress_reporter,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 def test_a_nested_progress_reporter_keeps_its_reports_from_the_one_it_shadows() -> None:
@@ -57,14 +61,18 @@ def test_job_progress_masks_a_long_private_key_before_capping() -> None:
     assert progress == [REDACTED + tail]
 
 
-@pytest.mark.parametrize(
-    ("report", "expected"),
-    [
-        pytest.param("password=" + "x" * 7991, "password=" + "x" * 7991, id="fits-window"),
-        pytest.param("password=" + "x" * 10_000 + "\nready", f"password={REDACTED}\nready", id="credential"),
-        pytest.param("x" * (REDACTION_MAX_TEXT_INPUT_CHARS + 1), REDACTION_FAILED, id="above-redaction-limit"),
-    ],
-)
-def test_cap_report_masks_oversized_reports_before_clipping(report: str, expected: str) -> None:
-    """The first cut must preserve credential context or withhold an uninspectable report."""
-    assert cap_report(report) == expected
+def test_reporter_preserves_the_whole_report_up_to_the_scan_limit() -> None:
+    """Listeners get the context to redact a report, or a placeholder if it is too large to scan."""
+    label = "password="
+    report = label + "x" * (REDACTION_MAX_TEXT_INPUT_CHARS - len(label))
+    seen: list[str] = []
+    with tool_progress_reporter(seen.append):
+        report_tool_progress(report)
+        report_tool_progress(report + "x")
+    assert seen == [report, REDACTION_FAILED]
+
+
+@pytest.mark.parametrize("display", [cap_progress, shown_progress])
+def test_display_helpers_withhold_uninspectable_reports(display: Callable[[str], str]) -> None:
+    """Direct callers of the display helpers cannot expose a tail from an oversized report either."""
+    assert display("x" * (REDACTION_MAX_TEXT_INPUT_CHARS + 1)) == REDACTION_FAILED

@@ -582,8 +582,17 @@ async def test_a_call_reporting_faster_than_frames_go_out_yields_at_most_ten_eve
 
 
 @pytest.mark.asyncio
-async def test_a_flood_of_progress_reports_costs_a_few_events_and_keeps_the_latest() -> None:
-    """A call that reports far faster than the loop turns, as untrusted worker code can, yields only its newest reports."""
+@pytest.mark.parametrize(
+    ("count", "long_report"),
+    [pytest.param(20_000, False, id="short-reports"), pytest.param(200, True, id="long-reports")],
+)
+async def test_a_flood_of_progress_reports_costs_a_few_events_and_keeps_the_latest(
+    count: int,
+    *,
+    long_report: bool,
+) -> None:
+    """Only the coalesced reports that reach the UI cost a redaction scan, even for long inputs."""
+    lead = "password=" + "x" * 10_000 + "\n" if long_report else ""
 
     def flood(count: int) -> str:
         """Report many times from this thread, then finish.
@@ -593,10 +602,10 @@ async def test_a_flood_of_progress_reports_costs_a_few_events_and_keeps_the_late
 
         """
         for index in range(count):
-            report_tool_progress(f"report {index}")
+            report_tool_progress(f"{lead}report {index}")
         return "done"
 
-    planned = _planned(spec(ScriptedModel([]), toolkit(flood)).functions, tool_call("flood", "c1", count=20000))
+    planned = _planned(spec(ScriptedModel([]), toolkit(flood)).functions, tool_call("flood", "c1", count=count))
 
     loop = asyncio.get_running_loop()
     with (
@@ -609,7 +618,8 @@ async def test_a_flood_of_progress_reports_costs_a_few_events_and_keeps_the_late
     assert 0 < len(reports) < 1000
     assert redact.call_count == len(reports)
     assert hop.call_count < 1000
-    assert reports[-1].text == "report 19999"
+    shown_lead = f"password={REDACTED}\n" if lead else ""
+    assert reports[-1].text == f"{shown_lead}report {count - 1}"
 
 
 @pytest.mark.asyncio

@@ -599,7 +599,7 @@ class _Entry:
     stopped_outcome: BackgroundOutcome | None = None
     # The one in-flight cancellation drain; a cancel and revocation do not await it, so a done callback logs its failure.
     drain: asyncio.Task[BackgroundJob] | None = None
-    # The latest progress its running tool reported, which snapshots of the running job carry.
+    # The running tool's latest bounded raw report; snapshots redact it and terminal outcomes discard it.
     progress: str | None = None
     # Whether the job's approval cards wait for decisions (`set_awaiting_approval`), and how many other human decisions
     # its calls wait for at once (`human_decision_wait`); the job is `awaiting_approval` while either is set.
@@ -980,9 +980,11 @@ class ToolJobRuntime:
     ) -> None:
         previous = entry.job
         entry.job, entry.saved, entry.unsaved_payload = job, saved, payload
-        if saved and job.status in TERMINAL_STATUSES:
-            # A durable terminal outcome ends execution; drop what only running work needed.
-            entry.cancel, entry.task = None, None
+        if job.status in TERMINAL_STATUSES:
+            entry.progress = None
+            if saved:
+                # A durable terminal outcome ends execution; drop what only running work needed.
+                entry.cancel, entry.task = None, None
         if job.job_id in self._entries:
             self._sync_indexes(entry, previous)
         entry.notify_changed()
@@ -1650,7 +1652,7 @@ class ToolJobRuntime:
         def record_progress(text: str) -> None:
             # A thread that outlives the call cannot report for it.
             if not returned:
-                entry.progress = cap_progress(text)
+                entry.progress = text
 
         def report_progress(text: str) -> None:
             loop.call_soon_threadsafe(record_progress, text)
@@ -1703,11 +1705,16 @@ class ToolJobRuntime:
 
     @staticmethod
     async def _snapshot(entry: _Entry) -> BackgroundJob:
-        """Copy a job's metadata, with the latest progress while it runs."""
-        job = await run_blocking_until_complete(deepcopy, entry.job)
-        if entry.progress is None or job.status in TERMINAL_STATUSES:
-            return job
-        return replace(job, progress=entry.progress)
+        """Copy a job's metadata, with its latest redacted progress while it runs."""
+        raw_progress = None if entry.job.status in TERMINAL_STATUSES else entry.progress
+
+        def copy_snapshot() -> BackgroundJob:
+            job = deepcopy(entry.job)
+            if raw_progress is None or job.status in TERMINAL_STATUSES:
+                return job
+            return replace(job, progress=cap_progress(raw_progress))
+
+        return await run_blocking_until_complete(copy_snapshot)
 
     async def _unclaimed_wait(self, entry: _Entry, *, readable: bool) -> _JobWait:
         job = await self._snapshot(entry)
@@ -1804,7 +1811,16 @@ class ToolJobRuntime:
             terminal.sort(key=lambda item: (-item[0], item[1].job_id))
             ordered = [*hot_active, *(job for _, job in terminal)]
         page = ordered[offset:end]
-        return await asyncio.to_thread(lambda: deepcopy(page))
+
+        def copy_page() -> list[BackgroundJob]:
+            return [
+                replace(job, progress=cap_progress(job.progress))
+                if job.status not in TERMINAL_STATUSES and job.progress is not None
+                else job
+                for job in deepcopy(page)
+            ]
+
+        return await asyncio.to_thread(copy_page)
 
     async def wait(
         self,

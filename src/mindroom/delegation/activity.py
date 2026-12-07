@@ -10,6 +10,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal
 
 from mindroom.background_tasks import create_background_task
+from mindroom.constants import REDACTION_MAX_TEXT_INPUT_CHARS
 from mindroom.delegation.state import (
     TERMINAL_CHILD_STATUSES,
     caller_tool_call_id,
@@ -17,7 +18,7 @@ from mindroom.delegation.state import (
     display_title,
 )
 from mindroom.logging_config import get_logger
-from mindroom.redaction import redact_sensitive_text
+from mindroom.redaction import REDACTION_FAILED, redact_sensitive_text
 from mindroom.tool_system.events import ToolTraceEntry, format_tool_completed_event, format_tool_started_event
 from mindroom.tool_system.progress import shown_progress
 
@@ -190,10 +191,12 @@ class _SubagentActivity:
     output_tokens: int = 0
     cost_usd: float | None = None
     _items: list[_SubagentItem] = field(default_factory=list)
+    # Once a text run exceeds the scan budget, withhold it and all its remaining deltas until a new tool row.
+    _tail_withheld: bool = False
     # The IDs of the calls that started and have not completed, whether or not the cap kept their rows.
     _running_calls: set[str] = field(default_factory=set)
-    # How many characters of the redacted text the cap hides, kept from one cut to the next; None after the raw text
-    # was cut, so the next snapshot cuts afresh.
+    # How many characters of redacted text the cap hides, kept from one cut to the next; None when the retained
+    # text was cut or withheld, so the next snapshot cuts afresh.
     _hidden: int | None = 0
 
     @classmethod
@@ -228,18 +231,34 @@ class _SubagentActivity:
         )
 
     def add_text(self, text: str) -> None:
-        """Append the child's raw words, merging into the last item when that is text, keeping the newest raw text.
-
-        The raw text keeps a margin past the text cap, which snapshots apply to the redacted text.
-        """
+        """Keep the open text run whole for redaction, or withhold it if it exceeds the scan budget."""
         if not text:
             return
-        if self._items and self._items[-1].kind == "text":
-            self._items[-1] = replace(self._items[-1], text=self._items[-1].text + text)
+        tail = self._items[-1] if self._items and self._items[-1].kind == "text" else None
+        if tail is not None and self._tail_withheld:
+            return
+        prefix = tail.text if tail is not None else ""
+        if len(prefix) + len(text) > REDACTION_MAX_TEXT_INPUT_CHARS:
+            text = REDACTION_FAILED
+            self._tail_withheld = True
+            self._hidden = None
+        else:
+            text = prefix + text
+        if tail is not None:
+            self._items[-1] = replace(tail, text=text)
         else:
             self._items.append(_SubagentItem(kind="text", text=text))
-        if _text_length(self._items) > _MAX_TEXT_CHARACTERS + _REDACTION_MARGIN:
-            self.items_dropped += _cut_oldest_text(self._items, _CUT_TEXT_CHARACTERS + _REDACTION_MARGIN)
+
+    def _finalize_trailing_text(self) -> None:
+        """Close the trailing text run so it can be kept redacted and trimmed before a new tool row."""
+        if not self._items or self._items[-1].kind != "text":
+            return
+        if not self._tail_withheld:
+            tail = self._items[-1]
+            self._items[-1] = replace(tail, text=redact_sensitive_text(tail.text))
+        self._tail_withheld = False
+        if _text_length(self._items) > _MAX_TEXT_CHARACTERS:
+            self.items_dropped += _cut_oldest_text(self._items, _CUT_TEXT_CHARACTERS)
             self._hidden = None
 
     def tool_started(self, event: ToolStarted, *, now: float) -> None:
@@ -311,6 +330,7 @@ class _SubagentActivity:
                 progress=item.progress if state == "running" and item.state == "running" else None,
             )
             return
+        self._finalize_trailing_text()
         self._items.append(
             _SubagentItem(
                 kind="tool",
@@ -362,16 +382,16 @@ class _SubagentActivity:
         ]
 
     def snapshot(self) -> SubagentSnapshot:
-        """Build the redacted, capped snapshot: whole text items are redacted, then the text cap cuts.
+        """Build the snapshot by redacting the open text run before applying the display cap.
 
         Text past 6,000 characters is cut to its newest 5,000; until the next cut, the text keeps its start.
         """
-        items = [
-            replace(item, text=redact_sensitive_text(item.text)) if item.kind == "text" else item
-            for item in self._items
-        ]
+        items = list(self._items)
+        if items and items[-1].kind == "text" and not self._tail_withheld:
+            tail = items[-1]
+            items[-1] = replace(tail, text=redact_sensitive_text(tail.text))
         total = _text_length(items)
-        if self._hidden is None or total - self._hidden > _MAX_TEXT_CHARACTERS:
+        if self._hidden is None or self._hidden > total or total - self._hidden > _MAX_TEXT_CHARACTERS:
             self._hidden = max(0, total - _CUT_TEXT_CHARACTERS)
         dropped = _cut_oldest_text(items, total - self._hidden)
         return SubagentSnapshot(

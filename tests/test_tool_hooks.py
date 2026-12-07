@@ -1786,11 +1786,11 @@ async def test_primary_shell_masks_the_exact_broker_token(monkeypatch: pytest.Mo
 
 
 @pytest.mark.asyncio
-async def test_tool_progress_masks_a_cli_bearer_before_capping_the_report() -> None:
-    """Neither the primary nor forwarded listener receives a clipped piece of the bearer."""
+async def test_tool_progress_masks_a_cli_bearer_without_clipping_the_report() -> None:
+    """Both listeners receive the whole report after the tool policy masks its bearer."""
     bearer = "mrcli_" + "A" * 43
     lead = "older output\n" * 800
-    tail = "\n" + "x" * 7979  # Capping the raw report would leave 20 characters of the bearer.
+    tail = "\n" + "x" * 10_000
 
     async def noisy_tool() -> str:
         report_tool_progress(lead + bearer + tail)
@@ -1802,18 +1802,15 @@ async def test_tool_progress_masks_a_cli_bearer_before_capping_the_report() -> N
     with tool_progress_reporter(outer.append), tool_progress_reporter(inner.append, forward=True):
         await bridge("noisy_tool", noisy_tool, {})
 
-    expected = [(lead + REDACTED + tail)[-8000:]]
+    expected = [lead + REDACTED + tail]
     assert inner == expected
     assert outer == expected
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("relay", [True, False], ids=["worker-relay", "forwarded-listener"])
 async def test_progress_reaches_primary_exact_secret_filter_intact(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    *,
-    relay: bool,
 ) -> None:
     """Redacting a password assignment first would leave part of the registered secret in the report."""
     credential = "password=demo-first,demo-second"
@@ -1834,18 +1831,12 @@ async def test_progress_reaches_primary_exact_secret_filter_intact(
     mask = await tool_hooks.given_secret_masker(runtime.execution_identity, runtime.runtime_paths)
 
     outer: list[str] = []
-    if relay:
-        wire: list[str] = []
-        with tool_progress_reporter(wire.append, relay=True):
-            report_tool_progress(raw)
-        [raw] = wire
-
-    with tool_progress_reporter(lambda text: outer.append(shown_progress(text))), tool_progress_through(mask):
-        if relay:
-            report_tool_progress(raw)
-        else:
-            with tool_progress_reporter(lambda _text: None, forward=True):
-                report_tool_progress(raw)
+    with (
+        tool_progress_reporter(lambda text: outer.append(shown_progress(text))),
+        tool_progress_through(mask),
+        tool_progress_reporter(lambda _text: None, forward=True),
+    ):
+        report_tool_progress(raw)
 
     [shown] = outer
     assert shown.rsplit("info\n", 1)[-1] == f"{REDACTED}\nready"

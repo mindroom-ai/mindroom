@@ -9,7 +9,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 import pytest_asyncio
@@ -21,6 +21,7 @@ from mindroom.budgets.pricing import model_prices, run_cost_usd
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.config.models import ModelConfig, ModelPricing
+from mindroom.constants import REDACTION_MAX_TEXT_INPUT_CHARS
 from mindroom.custom_tools.calculator import CalculatorTools
 from mindroom.custom_tools.job import JobTools
 from mindroom.delegation import activity as activity_module
@@ -33,7 +34,7 @@ from mindroom.delegation.activity import (
     _SubagentActivity,
     _SubagentItem,
 )
-from mindroom.delegation.audit import record_child_event
+from mindroom.delegation.audit import ChildAudit, record_child_event
 from mindroom.delegation.direct import run_direct_child_turn
 from mindroom.delegation.state import TERMINAL_CHILD_STATUSES, DelegationChild, SubagentPersona
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
@@ -43,7 +44,7 @@ from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import RunMetrics, TokenCounts
 from mindroom.providers.identity import model_identity
-from mindroom.redaction import redact_sensitive_text
+from mindroom.redaction import REDACTED, REDACTION_FAILED, redact_sensitive_text
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
 from mindroom.tool_jobs.runtime import register_background_runtime
 from mindroom.tool_system.events import ToolTraceEntry
@@ -186,6 +187,79 @@ def test_a_secret_split_across_deltas_is_redacted() -> None:
     text = a.snapshot().items[0].text
     assert "v1.secret" not in text
     assert "***redacted***" in text
+
+
+_LONG_PASSWORD_DELTAS = [
+    pytest.param(("password=" + "x" * 10_000 + "\nready",), id="single-delta"),
+    pytest.param(("pass", "word=" + "x" * 5_000, "x" * 5_000 + "\nready"), id="split-deltas"),
+]
+
+
+@pytest.mark.parametrize("deltas", _LONG_PASSWORD_DELTAS)
+def test_long_password_is_masked_before_taking_the_text_tail(deltas: tuple[str, ...]) -> None:
+    """The display cap cannot detach even a long value from the label needed to redact it."""
+    a = _activity()
+    for delta in deltas:
+        a.add_text(delta)
+    assert _text(a.snapshot()) == f"password={REDACTED}\nready"
+
+
+@pytest.mark.parametrize("split", [False, True], ids=["single-delta", "split-deltas"])
+def test_oversized_text_stays_withheld_until_a_new_tool_row_starts(*, split: bool) -> None:
+    """No uninspectable suffix of the same text run shows, but the next run can display text normally."""
+    a = _activity()
+    at_limit = "x" * REDACTION_MAX_TEXT_INPUT_CHARS
+    if split:
+        a.add_text(at_limit)
+        assert _text(a.snapshot()) == "x" * 5_000
+        a.add_text("x")
+    else:
+        a.add_text(at_limit + "x")
+
+    assert _text(a.snapshot()) == REDACTION_FAILED
+    a.add_text("uninspectable suffix")
+    assert _text(a.snapshot()) == REDACTION_FAILED
+
+    a.tool_started(ToolStarted(call=_call("c1")), now=1.0)
+    a.add_text("ready")
+    assert [(item.kind, item.text) for item in a.snapshot().items] == [
+        ("text", REDACTION_FAILED),
+        ("tool", ""),
+        ("text", "ready"),
+    ]
+
+
+def test_updating_an_earlier_tool_row_does_not_finalize_trailing_text() -> None:
+    """A completion that updates a running row leaves the current text run open for credential detection."""
+    a = _activity()
+    a.tool_started(ToolStarted(call=_call("c1")), now=1.0)
+    prefix = "password=" + "x" * 5_000
+    a.add_text(prefix)
+
+    with patch.object(activity_module, "redact_sensitive_text", wraps=redact_sensitive_text) as redact:
+        a.tool_completed(ToolCompleted(call=_call("c1", result="done")), now=2.0)
+    assert all(call.args != (prefix,) for call in redact.call_args_list)
+
+    a.add_text("x" * 5_000 + "\nready")
+    snapshot = a.snapshot()
+    assert snapshot.items[0].state == "done"
+    assert _text(snapshot) == f"password={REDACTED}\nready"
+
+
+def test_snapshots_reuse_redacted_text_closed_by_a_tool_row() -> None:
+    """Once a new tool row closes a text run, snapshots need only redact the open tail."""
+    a = _activity()
+    closed = "password=fixture-secret\n"
+    a.add_text(closed)
+    with patch.object(activity_module, "redact_sensitive_text", wraps=redact_sensitive_text) as redact:
+        a.tool_started(ToolStarted(call=_call("c1")), now=1.0)
+        assert [call.args for call in redact.call_args_list].count((closed,)) == 1
+
+        redact.reset_mock()
+        a.add_text("ready")
+        for _ in range(2):
+            assert _text(a.snapshot()) == f"password={REDACTED}\nready"
+        assert [call.args for call in redact.call_args_list] == [("ready",), ("ready",)]
 
 
 def test_a_secret_stays_redacted_while_the_text_cap_cuts_through_it() -> None:
@@ -578,6 +652,30 @@ async def test_opening_publishes_a_running_snapshot_at_once() -> None:
     snapshot = await seen.wait_for(1)
     assert (snapshot.delegation_id, snapshot.status, snapshot.parent_delegation_id) == ("d1", "running", "p0")
     assert snapshot.items == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("deltas", _LONG_PASSWORD_DELTAS)
+async def test_child_text_events_publish_masked_long_passwords_to_the_live_sink(deltas: tuple[str, ...]) -> None:
+    """The snapshot delivered by ActivityFeed keeps the label needed to redact a long credential."""
+    seen = _Sink()
+    child = _child()
+    feed = ActivityFeed.open(child, parent_delegation_id=None, root_caller_agent_name="lead", sink=seen)
+    observation = lifecycle.ChildRunObservation(child, Mock(spec=ChildAudit))
+    try:
+        await seen.wait_for(1)
+        with (
+            lifecycle.bind_child_run(observation),
+            patch.object(lifecycle, "record_child_event", new_callable=AsyncMock),
+        ):
+            for delta in deltas:
+                await lifecycle.observe_child_event(TextDelta(delta))
+        live = await seen.wait_for(2)
+        assert live.status == "running"
+        assert _text(live) == f"password={REDACTED}\nready"
+    finally:
+        feed.status("completed")
+        await seen.wait_for_status("completed")
 
 
 @pytest.mark.asyncio
