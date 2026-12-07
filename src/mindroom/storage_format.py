@@ -408,3 +408,6 @@ def finalize_storage_format(
         )
         return statuses
     return tuple(_stamp(v, initial=v.root in fresh_roots) if v.status != "current" else v for v in statuses)
+
+
+validate_storage_format_config()

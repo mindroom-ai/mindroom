@@ -25,6 +25,7 @@ from mindroom.matrix.personal_room_store import (
     read_personal_room,
 )
 from mindroom.orchestration import storage_preparation
+from mindroom.path_confinement import read_regular_file_within_root
 from mindroom.storage_format import finalize_storage_format
 
 if TYPE_CHECKING:
@@ -151,7 +152,6 @@ async def test_retryable_state_root_record_error_withholds_receipt_and_stamp(
     receipt = root / "tracking" / "state_root_records_moved.json"
     denied = PermissionError(13, "denied")
     listdir = type(record).iterdir
-    read = legacy_state_root_records.read_regular_file_within_root
 
     blocked_dir = record.parent / "personal_rooms"
 
@@ -163,7 +163,7 @@ async def test_retryable_state_root_record_error_withholds_receipt_and_stamp(
     def fail_read(directory: int, name: str, *, max_bytes: int) -> bytes:
         if name == record.name:
             raise denied
-        return read(directory, name, max_bytes=max_bytes)
+        return read_regular_file_within_root(directory, name, max_bytes=max_bytes)
 
     with monkeypatch.context() as fault:
         if operation == "list":

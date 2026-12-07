@@ -21,6 +21,7 @@ from mindroom.constants import resolve_runtime_paths
 from mindroom.orchestration import storage_preparation
 from mindroom.orchestration.storage_preparation import prepare_configured_storage, prepare_runtime_storage
 from mindroom.orchestrator import main
+from mindroom.private_storage.legacy_private_storage import migrate_private_storage
 from mindroom.startup_errors import PermanentStartupError
 from mindroom.storage_format import (
     STORAGE_FORMAT_FILENAME,
@@ -493,11 +494,10 @@ async def test_fresh_split_startup_does_not_stamp_before_finalization(
     """Neither startup preflight nor private volume validation can create storage stamps."""
     paths = _paths(tmp_path / "data", tmp_path / "sessions")
     initial = check_storage_format(paths)
-    migrate = storage_preparation.migrate_private_storage
 
     async def check_mount_before_migrating(runtime_paths: RuntimePaths) -> None:
         assert not any(v.root.exists() for v in initial)
-        await migrate(runtime_paths)
+        await migrate_private_storage(runtime_paths)
         assert not initial[1].root.exists()
 
     monkeypatch.setattr(storage_preparation, "migrate_private_storage", check_mount_before_migrating)
