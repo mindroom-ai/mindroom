@@ -20,7 +20,8 @@ import mindroom.api.sandbox_runner as sandbox_runner_module
 from mindroom import constants
 from mindroom.api import sandbox_protocol, sandbox_request_cancellation
 from mindroom.api.sandbox_runner_app import app as sandbox_runner_app
-from mindroom.constants import resolve_primary_runtime_paths
+from mindroom.constants import REDACTION_MAX_TEXT_INPUT_CHARS, resolve_primary_runtime_paths
+from mindroom.redaction import REDACTION_FAILED
 from mindroom.tool_jobs.control import job_owns_execution
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.progress import report_tool_progress, tool_progress_reporter
@@ -105,12 +106,19 @@ def test_a_call_streams_its_progress_and_keepalives_before_its_result(
     assert frames[-1] == _result("done")
 
 
+@pytest.mark.parametrize("overflow", [False, True], ids=["fits", "above-redaction-limit"])
+@pytest.mark.parametrize("subprocess", [False, True], ids=["http-stream", "request-child"])
 def test_progress_reaches_the_primary_unmasked_and_uncut(
     runner: TestClient,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    overflow: bool,
+    subprocess: bool,
 ) -> None:
-    """The primary masks a long credential before it cuts what it shows, so the runner keeps the credential's label."""
-    report = "export API_KEY=" + "".join(f"{index:04x}" for index in range(800))
+    """Only the primary can mask a temporary secret; the worker relays intact reports up to the scan budget."""
+    credential = "password=demo-first,demo-second"
+    report = "x" * (REDACTION_MAX_TEXT_INPUT_CHARS - len(credential) - 1 + overflow) + "\n" + credential
+    expected = REDACTION_FAILED if overflow else report
 
     async def entrypoint() -> str:
         report_tool_progress(report)
@@ -118,9 +126,21 @@ def test_progress_reaches_the_primary_unmasked_and_uncut(
         return "done"
 
     _fake_tool(monkeypatch, entrypoint)
-    frames = _stream(runner)
-
-    assert frames[0] == {"progress": report}
+    if subprocess:
+        envelope = sandbox_protocol.serialize_subprocess_envelope(
+            request=sandbox_runner_module.PreparedSandboxRunnerExecuteRequest(
+                tool_name="fake",
+                function_name="call",
+            ).model_dump(mode="json"),
+            runtime_paths=constants.serialize_runtime_paths(resolve_primary_runtime_paths(process_env={})),
+            config_yaml="agents: {}\n",
+        )
+        reports: list[str] = []
+        code, _, _ = sandbox_runner_module._run_subprocess_worker_payload(envelope, reports.append)
+        assert code == 0
+        assert reports == [expected]
+    else:
+        assert _stream(runner)[0] == {"progress": expected}
 
 
 def test_a_synchronous_call_runs_off_the_event_loop_so_keepalives_keep_flowing(

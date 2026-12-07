@@ -67,7 +67,12 @@ from mindroom.tool_system.context_scope import detached_requester_context, get_d
 from mindroom.tool_system.events import format_tool_started_event
 from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call, run_tool_call
 from mindroom.tool_system.plugins import config_plugins
-from mindroom.tool_system.progress import report_tool_progress, tool_progress_reporter
+from mindroom.tool_system.progress import (
+    report_tool_progress,
+    shown_progress,
+    tool_progress_reporter,
+    tool_progress_through,
+)
 from mindroom.tool_system.runtime_context import (
     DetachedRequesterContext,
     ToolRuntimeContext,
@@ -1800,6 +1805,50 @@ async def test_tool_progress_masks_a_cli_bearer_before_capping_the_report() -> N
     expected = [(lead + REDACTED + tail)[-8000:]]
     assert inner == expected
     assert outer == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("relay", [True, False], ids=["worker-relay", "forwarded-listener"])
+async def test_progress_reaches_primary_exact_secret_filter_intact(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    relay: bool,
+) -> None:
+    """Redacting a password assignment first would leave part of the registered secret in the report."""
+    credential = "password=demo-first,demo-second"
+    raw = "info\n" * 1600 + credential + "\nready"
+    runtime = _tool_runtime_context(tmp_path)
+    holder = secret_holder(runtime.execution_identity)
+    assert holder is not None
+    store = _TemporarySecrets()
+    store.give(
+        holder,
+        "PASSPHRASE",
+        credential,
+        keep="memory",
+        now=time.time(),
+        storage_root=runtime.runtime_paths.storage_root,
+    )
+    monkeypatch.setattr(tool_hooks, "temporary_secrets", lambda: store)
+    mask = await tool_hooks.given_secret_masker(runtime.execution_identity, runtime.runtime_paths)
+
+    outer: list[str] = []
+    if relay:
+        wire: list[str] = []
+        with tool_progress_reporter(wire.append, relay=True):
+            report_tool_progress(raw)
+        [raw] = wire
+
+    with tool_progress_reporter(lambda text: outer.append(shown_progress(text))), tool_progress_through(mask):
+        if relay:
+            report_tool_progress(raw)
+        else:
+            with tool_progress_reporter(lambda _text: None, forward=True):
+                report_tool_progress(raw)
+
+    [shown] = outer
+    assert shown.rsplit("info\n", 1)[-1] == f"{REDACTED}\nready"
 
 
 @pytest.mark.asyncio

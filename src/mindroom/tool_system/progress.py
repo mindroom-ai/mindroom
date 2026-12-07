@@ -14,7 +14,8 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from mindroom.redaction import redact_sensitive_text
+from mindroom.constants import REDACTION_MAX_TEXT_INPUT_CHARS
+from mindroom.redaction import REDACTION_FAILED, redact_sensitive_text
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -133,19 +134,26 @@ def tool_progress_through(change: Callable[[str], str]) -> Iterator[None]:
 
 
 @contextmanager
-def tool_progress_reporter(reporter: Callable[[str], None], *, forward: bool = False) -> Iterator[None]:
+def tool_progress_reporter(
+    reporter: Callable[[str], None],
+    *,
+    forward: bool = False,
+    relay: bool = False,
+) -> Iterator[None]:
     """Receive the progress of tool calls run in this context; the reporter may be called from any thread.
 
-    With ``forward``, the reporter this one shadows receives every report too, as the call that starts a job does
-    while it waits for the job.
+    A worker ``relay`` preserves the full report within the redaction budget for the primary's exact-secret filter.
+    With ``forward``, the shadowed reporter receives the original report so its own filters can see it intact.
     """
     shadowed = _REPORTER.get() if forward else None
 
     def report(text: str) -> None:
-        bounded = cap_report(text)
-        reporter(bounded)
+        if relay:
+            reporter(text if len(text) <= REDACTION_MAX_TEXT_INPUT_CHARS else REDACTION_FAILED)
+        else:
+            reporter(cap_report(text))
         if shadowed is not None:
-            shadowed(bounded)
+            shadowed(text)
 
     token = _REPORTER.set(report)
     try:

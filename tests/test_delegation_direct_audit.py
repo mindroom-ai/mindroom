@@ -16,6 +16,7 @@ from mindroom.agent_loop.run import run_agent
 from mindroom.agent_loop.spec import AgentSpec, RunContext, UnstoredSession
 from mindroom.ai import TurnResult, run_delegated_child_response
 from mindroom.config.agent import AgentConfig
+from mindroom.constants import REDACTION_MAX_TEXT_INPUT_CHARS
 from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.delegation.lifecycle import (
     child_run_context,
@@ -30,9 +31,9 @@ from mindroom.llm.events import RunFinished, ToolStarted
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
-from mindroom.redaction import redact_sensitive_text
+from mindroom.redaction import REDACTED, REDACTION_FAILED, redact_sensitive_text
 from mindroom.tool_system.invocation import ToolCall, ToolCallContext, ToolNext, execute_tool_call, run_tool_call
-from mindroom.tool_system.progress import tool_progress_reporter
+from mindroom.tool_system.progress import shown_progress, tool_progress_reporter
 from mindroom.tool_system.runtime_context import current_execution_identity, tool_runtime_context
 from mindroom.tool_system.toolkits import adapt_toolkit
 from mindroom.tool_system.worker_routing import (
@@ -381,6 +382,42 @@ async def test_a_subagent_reports_what_it_says_and_calls_as_progress(tmp_path: P
     assert reports[:2] == ["Reading ", "Reading the logs."]
     assert re.fullmatch(r"Reading the logs\.\nCalling lookup \(started \d\d:\d\d:\d\d UTC\)\n", reports[2])
     assert len(reports) == 3
+
+
+@pytest.mark.asyncio
+async def test_a_subagents_progress_masks_split_credentials_and_latches_at_the_input_limit(tmp_path: Path) -> None:
+    """Progress keeps credential context across text deltas, then withholds output past the scan budget."""
+    tools, config, runtime_paths = _tools(tmp_path)
+    context = _delegate_runtime_context(config, runtime_paths, execution_identity=_identity())
+    reports: list[str] = []
+
+    async def talking_child(
+        ctx: ResponseTurnContext,
+        *_args: object,
+        sinks: TurnSinks,
+        **_kwargs: object,
+    ) -> TurnResult:
+        assert sinks.on_attempt_start is not None
+        sinks.on_attempt_start("child-run", ctx.active_model_name)
+        first = "info\n" * 1600 + "Bearer DEMO_FIRST"
+        second = "SECOND\nready"
+        for text in (first, second, "x" * (REDACTION_MAX_TEXT_INPUT_CHARS - len(first + second) + 1), "later"):
+            await observe_child_event(TextDelta(text))
+        return TurnResult("done")
+
+    with (
+        tool_runtime_context(context),
+        tool_progress_reporter(lambda text: reports.append(shown_progress(text))),
+        patch("mindroom.ai.ai_response", side_effect=talking_child),
+    ):
+        await tools.run_subagent(agent_name="child", task="Inspect the logs")
+
+    assert [report.rsplit("info\n", 1)[-1] for report in reports] == [
+        f"Bearer {REDACTED}",
+        f"Bearer {REDACTED}\nready",
+        REDACTION_FAILED,
+        REDACTION_FAILED,
+    ]
 
 
 @pytest.mark.asyncio
