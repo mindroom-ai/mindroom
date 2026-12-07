@@ -5702,6 +5702,7 @@ depends_on = [
     # Shared hosted-service URL recognition and runtime selection for startup and CLI pairing.
     "mindroom.constants",
     "mindroom.matrix.client_session",
+    "mindroom.runtime_env_policy",
 ]
 
 [[modules]]
@@ -11076,7 +11077,6 @@ depends_on = ["mindroom.origins", "mindroom.providers.key_checks", "mindroom.pro
 path = "mindroom.providers.pipeline"
 depends_on = [
     "mindroom.background_tasks",
-    "mindroom.bounded_bytes",
     "mindroom.constants",
     "mindroom.llm",
     "mindroom.model_usage",
@@ -11086,7 +11086,7 @@ depends_on = [
     "mindroom.tool_system.context_bound_streams",
     "mindroom.file_locks",
     "mindroom.logging_config",
-    "mindroom.providers.model_http_client",
+    "mindroom.public_fetch",
     "mindroom.redaction",
     "mindroom.yaml_io",
 ]
