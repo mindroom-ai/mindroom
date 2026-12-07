@@ -15,7 +15,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import nio
 
 from mindroom.constants import ROUTE_EVENT_TYPE, RuntimePaths
-from mindroom.event_journal.membership_state import claim_membership_epoch
 from mindroom.event_journal.models import (
     ConversationPage,
     VisibleMessage,
@@ -39,19 +38,6 @@ if TYPE_CHECKING:
     from mindroom.event_journal.views import RelationView
     from mindroom.llm.provider import ModelRequest
     from mindroom.streaming import _StreamingResponse
-
-
-async def membership_epoch_is_active(store: PrincipalStore, room_id: str, epoch: int) -> bool:
-    """Probe the journal's row-locked active-membership predicate."""
-    # This is deliberately white-box: production callers use higher-level store guards.
-    return await store._backend.write(
-        lambda transaction: claim_membership_epoch(
-            transaction,
-            store._principal_id,
-            room_id=room_id,
-            expected_membership_epoch=epoch,
-        ),
-    )
 
 
 def _outcome(

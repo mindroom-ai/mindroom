@@ -21,11 +21,10 @@ import mindroom.response_runner as response_runner_module
 from mindroom import ai as mindroom_ai
 from mindroom.active_runs import ActiveRunPublisher
 from mindroom.bot import AgentBot
-from mindroom.coalescing.gate import CoalescingDrainResult
 from mindroom.config.ai_policy import AIPurpose
 from mindroom.config.main import Config
 from mindroom.constants import RuntimePaths
-from mindroom.delivery_gateway import EditTextRequest, FinalDeliveryRequest, SendTextRequest
+from mindroom.delivery_gateway import FinalDeliveryRequest, SendTextRequest
 from mindroom.dispatch_source import ScheduledHistoryBudget
 from mindroom.event_journal import turn_rows
 from mindroom.final_delivery import Completed, Failed, FailureCause, FinalDeliveryOutcome
@@ -196,22 +195,6 @@ def install_personal_room_shutdown_mock(bot: AgentBot) -> None:
     bot._active_runs = ActiveRunPublisher(get_client=lambda: bot.client, user_id="@bot:localhost")
 
 
-def install_shutdown_drain_mocks(
-    bot: RuntimeBot,
-    *,
-    coalescing_drain_result: CoalescingDrainResult,
-    responses_drained: bool,
-    response_recovery_complete: bool,
-) -> None:
-    """Install exact shutdown drain outcomes through stable collaborator seams."""
-    wrap_extracted_collaborators(bot, "_coalescing_gate")
-    bot._coalescing_gate.drain_all = AsyncMock(
-        return_value=coalescing_drain_result,
-    )
-    bot._response_runner.inbox.drain_inbox_responses = AsyncMock(return_value=responses_drained)
-    bot._response_runner.inbox._incomplete_inbox_responses_recoverable = response_recovery_complete
-
-
 def install_send_response_mock(bot: RuntimeBot, send_response: AsyncMock) -> None:
     """Route visible delivery through one target-explicit send-response mock."""
     wrap_extracted_collaborators(bot, "_delivery_gateway")
@@ -313,25 +296,6 @@ def install_generate_response_mock(bot: RuntimeBot, generate_response: AsyncMock
 
     bot._response_runner.generate_response = AsyncMock(side_effect=_generate)
     replace_turn_deps(bot, response_runner=bot._response_runner)
-
-
-def install_edit_message_mock(bot: RuntimeBot, edit_message: AsyncMock) -> None:
-    """Route Matrix edits through one argument-expanded edit-message mock."""
-    wrap_extracted_collaborators(bot, "_delivery_gateway")
-
-    async def _edit_text(request: EditTextRequest) -> bool:
-        return await edit_message(
-            request.target.room_id,
-            request.event_id,
-            request.new_text,
-            request.target.resolved_thread_id,
-            tool_trace=request.tool_trace,
-            extra_content=request.extra_content,
-        )
-
-    bot._delivery_gateway.edit_text = AsyncMock(side_effect=_edit_text)
-    replace_turn_deps(bot, delivery_gateway=bot._delivery_gateway)
-    replace_response_runner_deps(bot, delivery_gateway=bot._delivery_gateway)
 
 
 def install_model_providers(monkeypatch: pytest.MonkeyPatch, providers: Mapping[str, "ModelProvider"]) -> None:

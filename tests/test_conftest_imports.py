@@ -59,7 +59,7 @@ def test_network_guard_uses_the_default_ollama_port() -> None:
     assert urlsplit(OLLAMA_HOST_DEFAULT).port == conftest._OLLAMA_DEFAULT_PORT
 
 
-_CHILD_PYTEST = """
+_RUN_PYTEST = dedent("""
     import sys
     from pathlib import Path
 
@@ -70,10 +70,12 @@ _CHILD_PYTEST = """
         "-n", "0", "-o", "addopts=", "-p", "no:tach", "-p", "tests.conftest",
         "--confcutdir", str(test_path.parent), *sys.argv[1:],
     ])
+""")
+_CHILD_PYTEST = _RUN_PYTEST + dedent("""
     assert result == pytest.ExitCode.OK, result
     from tests import conftest
     assert not any(isinstance(finder, conftest._ImportWatch) for finder in sys.meta_path)
-"""
+""")
 
 
 def test_o200k_loads_only_when_tests_run(tmp_path: Path) -> None:
@@ -247,19 +249,51 @@ def test_cold_imports_get_all_defaults(tmp_path: Path, location: str) -> None:
     )
 
 
+def test_lazy_postgres_import_uses_shared_temp_root(tmp_path: Path) -> None:
+    """A late Postgres import must not pin the owner pipe to a worker's private temp directory."""
+    _run_python(
+        """
+        import os
+        import sys
+        import tempfile
+        from pathlib import Path
+
+        host_temp = Path(tempfile.gettempdir())
+        import tests.conftest
+        assert "tests.support.postgres" not in sys.modules
+        os.environ["TMPDIR"] = tempfile.tempdir = sys.argv[1]
+
+        from tests.support import postgres
+        assert postgres._OWNER_PIPE_ROOT == host_temp
+        assert postgres._OWNER_PIPE_ROOT != Path(tempfile.gettempdir())
+    """,
+        str(tmp_path),
+    )
+
+
 def test_xdist_workers_isolate_ports_and_link_roots(tmp_path: Path) -> None:
-    """Two real workers share neither service ports nor the temporary link directory."""
+    """Two real workers isolate ports and links but see the controller's Postgres pipe."""
     test_file = tmp_path / "test_worker_isolation.py"
     test_file.write_text(
         dedent("""
             import json
             import sys
+            import tempfile
             from pathlib import Path
 
-            def test_lazy_worker_imports(worker_id):
+            def test_lazy_worker_imports(worker_id, testrun_uid):
                 assert "mindroom.api.worker_services" not in sys.modules
                 assert "mindroom.api.sandbox_exec" not in sys.modules
+                assert "tests.support.postgres" not in sys.modules
                 from mindroom.api import sandbox_exec, worker_services
+                from tests import conftest
+                from tests.support import postgres
+
+                assert postgres._OWNER_PIPE_ROOT == conftest._HOST_TEMP_ROOT
+                assert (postgres._owner_pipe_dir(testrun_uid) / postgres._POSTGRES_OWNER_PIPE_NAME).is_fifo()
+                private_temp = Path(tempfile.gettempdir())
+                if private_temp.name == "shm-tmp":
+                    assert postgres._OWNER_PIPE_ROOT != private_temp
 
                 root = sandbox_exec._TMPDIR_LINK_ROOT
                 assert root != Path("/tmp") and root.is_dir()
@@ -271,7 +305,13 @@ def test_xdist_workers_isolate_ports_and_link_roots(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     _run_python(
-        dedent(_CHILD_PYTEST)
+        dedent("""
+            # Don't inherit the parent pytest-shm session's private temp directory.
+            import os
+            for name in ("TMPDIR", "TEMP", "TMP"):
+                os.environ.pop(name, None)
+        """)
+        + _CHILD_PYTEST
         + dedent("""
             import json
 
@@ -352,6 +392,100 @@ def test_test_monkeypatch_undo_preserves_defaults_without_leaking(tmp_path: Path
                 assert inbound.is_sender_allowed_for_responder is real_sender
                 paths = resolve_primary_runtime_paths(config_path=tmp_path / "config.yaml", process_env={})
                 assert shell_access.shell_tool.shell_refuses_commands(paths, allow_without_worker=False)
+        """),
+        encoding="utf-8",
+    )
+    _run_python(_CHILD_PYTEST, str(test_file))
+
+
+def test_interrupted_test_does_not_leave_fake_shell_refusal(tmp_path: Path) -> None:
+    """On pytest.exit(), fixture teardown must still precede undoing the default patches."""
+    test_file = tmp_path / "test_interrupted.py"
+    test_file.write_text(
+        dedent("""
+            import pytest
+            from mindroom.tools import shell
+
+            def test_stop(monkeypatch):
+                assert not shell.shell_refuses_commands(None, allow_without_worker=False)
+                monkeypatch.setattr(shell, "shell_refuses_commands", lambda *_args, **_kwargs: True)
+                pytest.exit("stop")
+        """),
+        encoding="utf-8",
+    )
+    _run_python(
+        dedent("""
+            from mindroom.tools import shell
+            real_refusal = shell.shell_refuses_commands
+        """)
+        + _RUN_PYTEST
+        + dedent("""
+            assert result == pytest.ExitCode.INTERRUPTED, result
+            assert shell.shell_refuses_commands is real_refusal
+        """),
+        str(test_file),
+    )
+
+
+def test_nested_pytest_opt_outs_restore_production_checks(tmp_path: Path) -> None:
+    """Inner opt-outs get production callables without changing the outer test's defaults."""
+    (tmp_path / "test_real_checks.py").write_text(
+        dedent("""
+            import pytest
+
+            @pytest.mark.usefixtures(
+                "real_shell_refusal", "enforce_turn_authorization", "real_embedder_clients", "real_connectivity_probe",
+            )
+            def test_real_checks(real_check_snapshot):
+                current, originals = real_check_snapshot
+                assert current == originals
+        """),
+        encoding="utf-8",
+    )
+    test_file = tmp_path / "test_nested.py"
+    test_file.write_text(
+        dedent("""
+            from pathlib import Path
+
+            import pytest
+            from mindroom import authorization
+            from mindroom.custom_tools import attachment_helpers
+            from mindroom.embeddings.openai_embedder import OpenAIEmbedder
+            from mindroom.providers.pipeline import connectivity
+            from mindroom.tools import shell
+            from mindroom.turn_policy import TurnPolicy
+
+            def checks():
+                return (
+                    shell.shell_refuses_commands,
+                    authorization._responder_reply_authorization,
+                    TurnPolicy.can_reply_to_sender_in_room,
+                    attachment_helpers._requester_joined_status,
+                    OpenAIEmbedder._sdk_client,
+                    OpenAIEmbedder._async_sdk_client,
+                    connectivity._http_probe_homeserver,
+                )
+
+            originals = checks()
+
+            class CheckProbe:
+                @pytest.fixture
+                def real_check_snapshot(self):
+                    return checks(), originals
+
+            def test_outer_bypasses_are_preserved():
+                defaults = checks()
+                assert all(fake is not real for fake, real in zip(defaults, originals, strict=True))
+                cli_test = (
+                    "tests/test_agent_cli_shell_access.py::"
+                    "test_minimal_bash_without_a_worker_needs_the_shell_allowed_there[False]"
+                )
+                result = pytest.main([
+                    "-n", "0", "-o", "addopts=", "-p", "no:tach", "--noconftest", "-p", "tests.conftest",
+                    str(Path(__file__).with_name("test_real_checks.py")), cli_test,
+                ], plugins=[CheckProbe()])
+                assert result == pytest.ExitCode.OK, result
+                assert checks() == defaults
         """),
         encoding="utf-8",
     )

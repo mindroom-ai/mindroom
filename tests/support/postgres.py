@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -236,9 +237,12 @@ def _postgres_container_name(run_id: str, prefix: str) -> str:
 
 
 # The controller creates the pipe and every worker mounts it, so they must agree
-# on its directory. Captured at import, before pytest-shm points each process's
-# temp root into that process's own pytest base directory at session start.
-_OWNER_PIPE_ROOT = Path(tempfile.gettempdir())
+# on its directory. Use the root conftest captured before pytest-shm contains each process's temp files.
+_OWNER_PIPE_ROOT: Path = getattr(
+    sys.modules.get("tests.conftest") or sys.modules.get("conftest"),
+    "_HOST_TEMP_ROOT",
+    None,
+) or Path(tempfile.gettempdir())
 _DOCKER_IMAGE_MIRROR_PREFIXES = ("mirror.gcr.io/library", "public.ecr.aws/docker/library")
 _DOCKER_PULL_MAX_ROUNDS = 3
 _DOCKER_PULL_BASE_DELAY_SECONDS = 1.0
