@@ -251,7 +251,7 @@ class JudgmentClient:
         decode: Callable[[object], JudgmentResponse[T]],
     ) -> JudgmentResponse[T]:
         async with (
-            runtime_http_pool.client(_judgment_http_client)
+            runtime_http_pool.client(_judgment_http_client, trust_env=False)
             if self._transport is None
             else httpx.AsyncClient(transport=self._transport, trust_env=False)
         ) as client:

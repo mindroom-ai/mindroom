@@ -570,6 +570,7 @@ async def test_watch_pr_delivery_mode_validation_limits_and_unreadable_pat(  # n
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("default_httpx_ca")
 async def test_service_reuses_the_pr_client_until_stop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """An ETag poll after another nudge uses the same client; stopping the service releases it."""
     fake = _FakeGitHub()

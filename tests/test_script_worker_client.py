@@ -165,6 +165,7 @@ async def test_a_worker_from_before_workflows_refuses_a_workflow_launch() -> Non
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("default_httpx_ca")
 async def test_default_worker_calls_reuse_tls_and_transport_but_not_cookies(monkeypatch: pytest.MonkeyPatch) -> None:
     """A worker response cannot add cookies to later calls, even though they share a connection pool."""
     load_context = Mock(wraps=ssl.create_default_context)

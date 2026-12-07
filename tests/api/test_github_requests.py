@@ -205,6 +205,7 @@ def ask(
     return client.post("/api/github/request", json={"method": "GET", "path": path, **fields}, headers=auth)
 
 
+@pytest.mark.usefixtures("default_httpx_ca")
 def test_github_pool_lives_for_one_app_lifespan(app: FastAPI, paths: RuntimePaths, github: GitHubPeer) -> None:
     """Proxy requests and token checks share one client, closed before the test server's loop ends."""
     connect(paths, ALICE)

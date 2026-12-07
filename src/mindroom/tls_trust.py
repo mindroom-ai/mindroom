@@ -29,17 +29,18 @@ def verifying_ssl_context(env: Mapping[str, str], *, shared: bool = True) -> ssl
 
 def httpx_ssl_context(env: Mapping[str, str]) -> ssl.SSLContext:
     """Match HTTPX's CA policy; pass an empty mapping when environment trust is disabled."""
-    cafile = env.get("SSL_CERT_FILE") or None
-    capath = None if cafile else env.get("SSL_CERT_DIR") or None
-    return _httpx_context(cafile=cafile, capath=capath)
+    # An operator can replace the trust store in place, so only cache the packaged bundle.
+    if cafile := env.get("SSL_CERT_FILE"):
+        return ssl.create_default_context(cafile=cafile)
+    if capath := env.get("SSL_CERT_DIR"):
+        return ssl.create_default_context(capath=capath)
+    return _default_httpx_context()
 
 
-@functools.lru_cache(maxsize=8)
-def _httpx_context(*, cafile: str | None, capath: str | None) -> ssl.SSLContext:
+@functools.cache
+def _default_httpx_context() -> ssl.SSLContext:
     # httpcore sets ALPN on the supplied context, so never share this with other TLS clients.
-    if cafile is None and capath is None:
-        cafile = certifi.where()
-    return ssl.create_default_context(cafile=cafile, capath=capath)
+    return ssl.create_default_context(cafile=certifi.where())
 
 
 def _new_context(*, operator_trust: bool) -> ssl.SSLContext:

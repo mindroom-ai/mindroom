@@ -62,10 +62,16 @@ class LoopHttpPool:
                 del self._scopes[loop]
                 await asyncio.gather(*(client.aclose() for client in scope.clients.values()))
 
-    def client(self, factory: _ClientFactory) -> AbstractAsyncContextManager[httpx.AsyncClient]:
-        """Borrow a pooled client, or create a client the caller's context will close."""
+    def client(
+        self,
+        factory: _ClientFactory,
+        *,
+        trust_env: bool = True,
+    ) -> AbstractAsyncContextManager[httpx.AsyncClient]:
+        """Borrow a client using the same trust_env setting as its factory."""
         scope = self._scopes.get(asyncio.get_running_loop())
-        if scope is None:
+        # The next request must read current CA roots rather than reuse a connection or transport.
+        if scope is None or (trust_env and (os.environ.get("SSL_CERT_FILE") or os.environ.get("SSL_CERT_DIR"))):
             return factory()
         client = scope.clients.get(factory)
         if client is None:

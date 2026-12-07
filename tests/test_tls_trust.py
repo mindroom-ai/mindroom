@@ -43,7 +43,6 @@ def test_httpx_ca_file_takes_precedence(tmp_path: Path) -> None:
 
     context = tls_trust.httpx_ssl_context(env)
     assert context.get_ca_certs(binary_form=True) == [root]
-    assert context is tls_trust.httpx_ssl_context({"SSL_CERT_FILE": str(ca_file)})
     assert tls_trust.httpx_ssl_context(env | {"SSL_CERT_FILE": ""}).get_ca_certs() == []
 
 

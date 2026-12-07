@@ -109,7 +109,8 @@ async def test_client_posts_exact_contract_and_retains_probability() -> None:
 
 
 async def test_default_judgments_share_connections_not_their_deadlines(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Fresh evaluators reuse a provider connection pool without inheriting each other's HTTP timeout."""
+    """Fresh evaluators share a pool even with a CA override, but keep separate HTTP timeouts."""
+    monkeypatch.setenv("SSL_CERT_FILE", "/unused-judgment-ca.pem")
     seen: list[tuple[httpx.AsyncHTTPTransport, float]] = []
 
     async def respond(transport: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
