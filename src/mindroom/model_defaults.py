@@ -115,8 +115,6 @@ _GOOGLE_GEMINI_HYDROGEN = "gemini-4-hydrogen"
 GOOGLE_IMAGE = "gemini-nano-banana-2.1"
 GOOGLE_VEO = "veo-3.1-generate-001"
 
-_CLAUDE_SAMPLING_MIN_VERSION = {"opus": (4, 7), "haiku": (5, 5)}
-
 
 def claude_rejects_sampling_controls(model_id: str) -> bool:
     """Return whether this Claude release rejects non-default sampling on OpenAI-compatible routes."""
@@ -124,8 +122,7 @@ def claude_rejects_sampling_controls(model_id: str) -> bool:
     model_id = model_id.lower().split("@preset/", 1)[0]
     if (model := parse_claude_model(model_id)) is None:
         return False
-    floor = _CLAUDE_SAMPLING_MIN_VERSION.get(model.tier or "", (5, 0))
-    return model.is_mythos_preview or (model.version is not None and model.version >= floor)
+    return model.is_mythos_preview or model.released_since((5, 0), opus=(4, 7), haiku=(5, 5))
 
 
 def openai_rejects_sampling_controls(model_id: str) -> bool:

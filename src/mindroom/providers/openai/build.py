@@ -7,7 +7,6 @@ usable key, a starter placeholder included, fails at its first request with the 
 
 from __future__ import annotations
 
-import re
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from functools import partial
@@ -99,7 +98,6 @@ logger = get_logger(__name__)
 
 # Routes whose public endpoint and model ids support Responses native compaction.
 _NATIVE_COMPACTION_ENDPOINTS = frozenset({OPENAI_BASE_URL_DEFAULT, CODEX_BASE_URL})
-_GPT_53_CODEX = re.compile(r"gpt-5\.3-codex(?=[-:@]|$)")
 _NATIVE_COMPACTION_AUTHORED_KEYS = frozenset({"context_management", "previous_response_id", "background", "store"})
 # Request fields that let OpenRouter answer with another model than the configured id names.
 _MODEL_REROUTING_KEYS = OPENROUTER_DYNAMIC_ROUTING_KEYS | {"model"}
@@ -493,6 +491,7 @@ def _build_chat(route_key: str, model_config: ModelConfig, runtime: ProviderRunt
     sent_model_id = settings.sent_model_id(
         identity.id,
         openrouter=route_key == "openrouter" or identity.endpoint == OPENROUTER_BASE_URL_DEFAULT,
+        models=settings.models,
     )
     structured_output = route.structured_output
     if route_key == "deepseek" and deepseek_request_thinks(settings):
@@ -552,17 +551,24 @@ def _native_compaction_supported(
     OpenRouter's endpoint serves the same models under ``openai/`` IDs unless a field the request sends lets it
     answer with another model; ``request_params.extra_body`` replaces ``extra_body`` there.
     """
-    version = parse_openai_gpt_version(model_id)
+    if (
+        store is True
+        or (not openrouter and endpoint not in _NATIVE_COMPACTION_ENDPOINTS)
+        or settings.has_body_overrides(_NATIVE_COMPACTION_AUTHORED_KEYS)
+        or (openrouter and settings.has_body_overrides(_MODEL_REROUTING_KEYS))
+    ):
+        return False
     name = model_id.lower()
-    return (
-        store is not True
-        and (openrouter or not name.startswith("openai/"))
-        and not name.removeprefix("openai/").startswith("ft:")
-        and version is not None
-        and (version == (5, 4) or version >= (6, 0) or _GPT_53_CODEX.match(name.removeprefix("openai/")) is not None)
-        and (openrouter or endpoint in _NATIVE_COMPACTION_ENDPOINTS)
-        and not settings.has_body_overrides(_NATIVE_COMPACTION_AUTHORED_KEYS)
-        and not (openrouter and ("@preset/" in model_id or settings.has_body_overrides(_MODEL_REROUTING_KEYS)))
+    if openrouter:
+        name = name.removeprefix("openai/")
+    if not name.startswith("gpt-"):
+        return False
+    version = parse_openai_gpt_version(name)
+    return version is not None and (
+        version == (5, 4)
+        or version >= (6, 0)
+        or name == "gpt-5.3-codex"
+        or name.startswith(("gpt-5.3-codex-", "gpt-5.3-codex:", "gpt-5.3-codex@"))
     )
 
 
@@ -687,13 +693,14 @@ def _build_responses(
     wire_route: Literal["openai", "codex"] = "codex" if route_key == "codex" else "openai"
     openrouter = wire_route == "openai" and endpoint == OPENROUTER_BASE_URL_DEFAULT
     sent_model_id = settings.sent_model_id(model_id, openrouter=openrouter)
+    fixed_model_id = sent_model_id or ""
     if openrouter and store is None:
         # OpenRouter's Responses endpoint stores no response and rejects ``store: true``, which an unset one sends.
         store = False
     # Only OpenRouter binds encrypted replay state to the upstream that created it, so only this route resets it.
     reset_scope = f"{identity.provider}:{model_id}:{endpoint}" if openrouter else None
     native_compaction = _native_compaction_supported(
-        sent_model_id or "",
+        fixed_model_id,
         endpoint,
         store,
         settings,
@@ -709,7 +716,7 @@ def _build_responses(
         structured_output="native",
         omitted_media=frozenset({"audio"}) if openrouter else frozenset({"audio", "video"}),
         url_media=frozenset({"file", "image"}),
-        native_tool_search=openai_native_tool_search_supported(wire_route, sent_model_id or "", base_url=base_url),
+        native_tool_search=openai_native_tool_search_supported(wire_route, fixed_model_id, base_url=base_url),
         native_compaction=native_compaction,
         native_compaction_on_demand=on_demand,
         provider_default_sampling=_provider_default_sampling(sent_model_id or model_id),
@@ -719,7 +726,7 @@ def _build_responses(
     wire = ResponsesWire(
         route=wire_route,
         store=store,
-        explicit_breakpoint=wire_route == "openai" and _supports_explicit_breakpoint(sent_model_id or "", endpoint),
+        explicit_breakpoint=wire_route == "openai" and _supports_explicit_breakpoint(fixed_model_id, endpoint),
         default_instructions=settings.default_instructions or runtime.codex_default_instructions,
         reset_scope=reset_scope,
     )

@@ -40,7 +40,7 @@ from mindroom.llm.message_meta import EMPTY_META, MessageMeta, ModelProvenance
 from mindroom.llm.messages import Message, stable_serialize
 from mindroom.llm.provider import ModelRequest, NativeCompactionReplay
 from mindroom.llm.usage import MessageMetrics, TokenCounts
-from mindroom.providers.openai.replay_estimate import responses_replay_uses_visual_tokens
+from mindroom.providers.openai.replay_estimate import responses_visual_patch_version
 from mindroom.providers.openai.responses_wire import _responses_input, _responses_replay, conversation_digest
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.token_counting.counts import count, opaque_tokens
@@ -176,8 +176,8 @@ def test_a_model_without_a_patch_budget_prices_an_image_as_its_replay_sends_it(
         compress_level=0,
     )
     adapter = responses_adapter(tmp_path, "unrecognized-image-model")
-    assert not responses_replay_uses_visual_tokens(adapter.identity.id)
-    assert responses_replay_uses_visual_tokens(responses_adapter(tmp_path).identity.id)
+    assert responses_visual_patch_version(adapter.identity.id) is None
+    assert responses_visual_patch_version(responses_adapter(tmp_path).identity.id) == (6, 0)
     if representation == "content_block":
         block = {"type": "input_image", "image_url": "data:image/png;base64," + b64encode(buffer.getvalue()).decode()}
         message = Message(role="user", content=[block])

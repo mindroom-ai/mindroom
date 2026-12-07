@@ -79,6 +79,7 @@ from mindroom.providers.anthropic.settings import (
     ENDPOINT_VARIABLES,
     ClaudeRouteKind,
     ClaudeSettings,
+    keeps_legacy_api_version,
     parse_claude_settings,
 )
 from mindroom.providers.anthropic.wire import (
@@ -152,7 +153,6 @@ _STRUCTURED_OUTPUTS_BETA = "structured-outputs-2025-11-13"
 # rejects a beta it does not take, so not on Bedrock; a request without a binding leaves out earlier turns' thinking
 # instead (``_replays_earlier_thinking``).
 _THINKING_BINDING_BETA = "thinking-binding-controls-2026-08-01"
-_THINKING_BINDING_ROUTES: frozenset[ClaudeRouteKind] = frozenset({"anthropic", "vertexai_claude"})
 _VERTEX_ENDPOINTS = {
     "global": "https://aiplatform.googleapis.com/v1",
     "us": "https://aiplatform.us.rep.googleapis.com/v1",
@@ -267,7 +267,7 @@ class ClaudeProvider:
     @property
     def keeps_legacy_api_version(self) -> bool:
         """Return whether the model is a Claude older than 4.7 on Bedrock, which sends API version 2023-06-01."""
-        return self.settings.keeps_legacy_api_version(self.route, self._sent_model_id)
+        return keeps_legacy_api_version(self.route, self._sent_model_id)
 
     @property
     def model_params(self) -> dict[str, Any]:
@@ -483,11 +483,7 @@ class ClaudeProvider:
         other thinking type. An authored ``block_binding`` is kept, a null one counts as none, and a request that
         omits the thinking setting gets none.
         """
-        if (
-            self.route not in _THINKING_BINDING_ROUTES
-            or request.overrides.omit_thinking_setting
-            or not supports_thinking_binding(self._sent_model_id, self.route)
-        ):
+        if request.overrides.omit_thinking_setting or not supports_thinking_binding(self._sent_model_id, self.route):
             return params
         owner = _thinking_owner(params)
         thinking: dict[str, object] = dict(owner.get("thinking") or {"type": "adaptive"})
@@ -1031,7 +1027,7 @@ def _claude_capabilities(
         native_compaction_on_demand=on_demand,
         native_compaction_client_triggered=on_demand,
         # Only a model that keeps API version 2023-06-01 sends sampling controls (``_SAMPLING_CONTROL_NAMES``).
-        provider_default_sampling=not settings.keeps_legacy_api_version(route, sent_model_id),
+        provider_default_sampling=not keeps_legacy_api_version(route, sent_model_id),
         prompt_cache=configured_prompt_cache_policy(model_config),
     )
 

@@ -3830,6 +3830,15 @@ async def test_a_temperature_override_is_sent_as_the_models_temperature(
                 "provider": "openrouter",
                 "id": "openai/gpt-6.2-sol",
                 "api_key": "test-key",
+                "extra_kwargs": {"extra_body": {"model": "openai/gpt-4o@PRESET/review"}},
+            },
+            id="openrouter-uppercase-preset-falls-back-to-configured-sampling",
+        ),
+        pytest.param(
+            {
+                "provider": "openrouter",
+                "id": "openai/gpt-6.2-sol",
+                "api_key": "test-key",
                 "extra_kwargs": {"models": ["openai/gpt-6.2-sol"], "extra_body": {"model": "openai/gpt-4o"}},
             },
             id="openrouter-models-fall-back-to-configured-sampling",

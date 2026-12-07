@@ -9,7 +9,6 @@ credentials file from the config, else ``GOOGLE_CLOUD_PROJECT``, ``GOOGLE_CLOUD_
 
 from __future__ import annotations
 
-import re
 from collections.abc import Mapping
 from contextlib import aclosing
 from dataclasses import dataclass, field, replace
@@ -90,16 +89,17 @@ _NON_CONTEXT_CONFIG_FIELDS = (
 )
 # How the SDK's ``ValueError`` begins when a Gemini API client has no API key at all.
 _NO_API_KEY_ERROR = "No API key was provided."
-# Gemini 3.5 Flash-Lite also requires default sampling, including its dated and preview variants.
-_FLASH_LITE_3_5 = re.compile(r"gemini-3\.5-flash-lite(?:-(?:preview(?:-[\d-]+)?|\d+))?")
 
 
 def _provider_default_sampling(model_id: str) -> bool:
     version = parse_gemini_version(model_id)
     if version is None:
         return False
+    if version >= (3, 6):
+        return True
+    # Gemini 3.5 Flash-Lite also requires default sampling, including its dated and preview variants.
     name = model_id.lower().rsplit("/", 1)[-1]
-    return version >= (3, 6) or _FLASH_LITE_3_5.fullmatch(name) is not None
+    return name == "gemini-3.5-flash-lite" or name.startswith("gemini-3.5-flash-lite-")
 
 
 @dataclass(slots=True, kw_only=True)

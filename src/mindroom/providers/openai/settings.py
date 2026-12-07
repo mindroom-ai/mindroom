@@ -98,12 +98,18 @@ class _WireSettings:
         """Return a body field after raw request parameters and the SDK's extra body override it."""
         return self.effective_extra_body().get(name, self._body_request_params().get(name, authored))
 
-    def sent_model_id(self, configured: str, *, openrouter: bool = False) -> str | None:
+    def sent_model_id(
+        self,
+        configured: str,
+        *,
+        openrouter: bool = False,
+        models: Sequence[str] | None = None,
+    ) -> str | None:
         """Return the effective body model, or None when OpenRouter can choose another."""
-        if openrouter and (getattr(self, "models", None) or self.has_body_overrides(OPENROUTER_DYNAMIC_ROUTING_KEYS)):
+        if openrouter and (models or self.has_body_overrides(OPENROUTER_DYNAMIC_ROUTING_KEYS)):
             return None
         sent = self.effective_body_field("model", configured)
-        if not isinstance(sent, str) or (openrouter and "@preset/" in sent):
+        if not isinstance(sent, str) or (openrouter and "@preset/" in sent.lower()):
             return None
         return sent
 

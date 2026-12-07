@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import pytest
 
-from mindroom.model_defaults import claude_rejects_sampling_controls
 from mindroom.providers.model_families import (
     ClaudeModel,
     has_claude_model_marker,
@@ -22,6 +21,8 @@ __all__ = []
         ("CLAUDE-OPUS-6-0", ClaudeModel("opus", (6, 0))),
         ("claude-sonnet-4-5-20250929", ClaudeModel("sonnet", (4, 5))),
         ("claude-sonnet-4@20250514", ClaudeModel("sonnet", (4, 0))),
+        ("claude-sonnet-4-20250514[1m]", ClaudeModel("sonnet", (4, 0))),
+        ("claude-opus-4-20250514[1m]", ClaudeModel("opus", (4, 0))),
         ("us.anthropic.claude-3-7-sonnet-20250219-v1:0", ClaudeModel("sonnet", (3, 7))),
         ("bedrock/us.anthropic.claude-fable-5-v1:0", ClaudeModel("fable", (5, 0))),
         (
@@ -50,8 +51,11 @@ __all__ = []
         ("@preset/claude-opus-5-5", None),
         ("anthropic/claude-opus-5-20260723", ClaudeModel("opus", (5, 0))),
         ("anthropic/claude-opus-5-20260723:nitro", ClaudeModel("opus", (5, 0))),
+        ("claude-opus-5-20260723[1m]", ClaudeModel("opus", (5, 0))),
+        ("claude-opus-5-20260723-fast", ClaudeModel("opus", (5, 0))),
         ("anthropic/claude-3.7-sonnet:thinking", ClaudeModel("sonnet", (3, 7))),
         ("anthropic/claude-mythos-preview:nitro", ClaudeModel("mythos", None, is_mythos_preview=True)),
+        ("claude-mythos-preview[1m]", ClaudeModel("mythos", None, is_mythos_preview=True)),
         ("vertex_ai/claude-opus-4-7@20260101", ClaudeModel("opus", (4, 7))),
         ("azure_ai/claude-sonnet-5-5", ClaudeModel("sonnet", (5, 5))),
         ("litellm_proxy/claude-sonnet-5-5", ClaudeModel("sonnet", (5, 5))),
@@ -79,11 +83,6 @@ def test_claude_model_id(model_id: str, expected: ClaudeModel | None) -> None:
 
 def test_claude_preset_name_is_not_a_model_marker() -> None:
     assert has_claude_model_marker("@preset/claude-opus-5-5") is False
-
-
-def test_claude_sampling_uses_the_model_before_the_preset() -> None:
-    assert claude_rejects_sampling_controls("anthropic/claude-opus-4.5@preset/claude-opus-5-5") is False
-    assert claude_rejects_sampling_controls("anthropic/claude-fable-5.2@preset/claude-opus-4-5") is True
 
 
 @pytest.mark.parametrize(

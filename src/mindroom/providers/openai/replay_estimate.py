@@ -24,17 +24,17 @@ if TYPE_CHECKING:
     from mindroom.llm.messages import Message
     from mindroom.token_counting.requests import RequestParts
 
-__all__ = ["responses_body_parts", "responses_replay_uses_visual_tokens"]
+__all__ = ["responses_body_parts", "responses_visual_patch_version"]
 
 # Header bytes read from an inline image; longer metadata before the frame falls back to the patch ceiling.
 _HEADER_SCAN_BYTES = 64 * 1024
 _FIRST_PATCH_VERSION = (5, 4)
 
 
-def responses_replay_uses_visual_tokens(model_id: str) -> bool:
-    """Return whether images are priced by their visual patches, which only models with known patch budgets allow."""
+def responses_visual_patch_version(model_id: str) -> tuple[int, int] | None:
+    """Return the model version when it has a known visual patch budget."""
     version = parse_openai_gpt_version(model_id)
-    return version is not None and version >= _FIRST_PATCH_VERSION
+    return version if version is not None and version >= _FIRST_PATCH_VERSION else None
 
 
 def responses_body_parts(
@@ -42,7 +42,7 @@ def responses_body_parts(
     messages: Sequence[Message],
     parts: RequestParts,
     *,
-    model_id: str,
+    patch_version: tuple[int, int] | None,
     chained: bool,
     static: bool,
 ) -> None:
@@ -63,9 +63,8 @@ def responses_body_parts(
     )
     parts.cost(opaque_tokens(ciphertext))
     formatted = [_without_ciphertext(item) for item in items]
-    version = parse_openai_gpt_version(model_id)
-    if version is not None and version >= _FIRST_PATCH_VERSION:
-        formatted, image_tokens = _without_image_transport(formatted, version)
+    if patch_version is not None:
+        formatted, image_tokens = _without_image_transport(formatted, patch_version)
         parts.cost(image_tokens)
     parts.value(formatted)
     replayed = _replayed_reasoning_ids(items)

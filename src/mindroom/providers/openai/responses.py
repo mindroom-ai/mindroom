@@ -37,7 +37,7 @@ from mindroom.providers.openai.codex_auth import (
 from mindroom.providers.openai.errors import provider_error, rejected_media, sdk_failures
 from mindroom.providers.openai.replay_estimate import (
     responses_body_parts,
-    responses_replay_uses_visual_tokens,
+    responses_visual_patch_version,
 )
 from mindroom.providers.openai.responses_wire import (
     ResponsesStream,
@@ -287,6 +287,7 @@ class ResponsesAdapter:
         """
         counter, scope = self.token_counter, self.wire.reset_scope
         encrypted_owner = self._planned_encrypted_owner()
+        patch_version = responses_visual_patch_version(self._effective_model_id() or "")
         media_messages = None
         if self.wire.route == "codex" and request.native_compaction is not None:
             suffix = replace(request, messages=request.messages[start:]) if start else request
@@ -296,12 +297,11 @@ class ResponsesAdapter:
             counter,
             request,
             start,
-            partial(self._parts, encrypted_owner=encrypted_owner),
+            partial(self._parts, encrypted_owner=encrypted_owner, patch_version=patch_version),
             reset_scope=scope,
             media_messages=media_messages,
         )
-        model_id = self._effective_model_id() or ""
-        if not responses_replay_uses_visual_tokens(model_id):
+        if patch_version is None:
             return size()
         try:
             return size(keep_images=True)
@@ -347,7 +347,15 @@ class ResponsesAdapter:
             flags=flags if encrypted_owner is None else (*flags, encrypted_owner),
         )
 
-    def _parts(self, request: ModelRequest, start: int, parts: RequestParts, *, encrypted_owner: str | None) -> None:
+    def _parts(
+        self,
+        request: ModelRequest,
+        start: int,
+        parts: RequestParts,
+        *,
+        encrypted_owner: str | None,
+        patch_version: tuple[int, int] | None,
+    ) -> None:
         # Each message replays as its own items, so the answer at ``start`` and what follows it render alone, and only
         # a whole request counts the instructions, tools, and settings (``static``).
         original = self._possible_replay(request, encrypted_owner=encrypted_owner)
@@ -355,12 +363,11 @@ class ResponsesAdapter:
         if start:
             rendered = replace(rendered, messages=request.messages[start:])
         kwargs, replay = self._request_args(rendered, encrypted_owner=encrypted_owner)
-        model_id = self._effective_model_id() or ""
         responses_body_parts(
             sdk_request_body(kwargs, SDK_OPTION_KEYS),
             replay.history,
             parts,
-            model_id=model_id,
+            patch_version=patch_version,
             chained=original.previous_response_id is not None,
             static=not start,
         )

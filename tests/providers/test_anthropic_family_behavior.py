@@ -69,6 +69,7 @@ from mindroom.providers.anthropic.wire import (
     supports_forced_tool_use,
     supports_prefill,
     supports_structured_outputs,
+    supports_thinking_binding,
 )
 from mindroom.providers.pipeline import fallback as fallback_stage
 from mindroom.providers.pipeline import retry as retry_stage
@@ -1037,6 +1038,7 @@ async def test_documents_ask_for_no_citations(tmp_path: Path, *, structured: boo
         ("bedrock_claude", "anthropic.claude-haiku-4-5"),
         ("bedrock_claude", "anthropic.claude-haiku-5-5"),
         ("vertexai_claude", "claude-opus-4-6"),
+        ("vertexai_claude", "publisher/opaque-model"),
         ("anthropic", "claude-3-5-haiku-latest"),
     ],
 )
@@ -1068,6 +1070,7 @@ async def test_a_route_without_native_structured_output_forces_the_answer_tool(
         ("bedrock_claude", "anthropic.claude-sonnet-5-5", {}),
         ("bedrock_claude", "anthropic.claude-opus-5-5", {}),
         ("vertexai_claude", "claude-fable-5-2", {}),
+        ("vertexai_claude", "claude-fable-latest", {}),
         ("vertexai_claude", "claude-mythos-5-2", {}),
         ("bedrock_claude", "anthropic.claude-fable-5-9-v1:0", {}),
         ("bedrock_claude", "anthropic.claude-haiku-6-0", {}),
@@ -1081,7 +1084,7 @@ def test_a_model_that_rejects_forced_tool_use_answers_in_json_mode(
     model_id: str,
     extra_kwargs: dict[str, Any],
 ) -> None:
-    """Some models reject forced tool use on every request, and manual extended thinking rejects it on every model."""
+    """Avoid forced tools on rejecting or unrecognized Claude models and with manual extended thinking."""
     provider = route_provider(route, tmp_path, Wire(sse_reply([])), id=model_id, extra_kwargs=extra_kwargs)
 
     assert provider.capabilities.structured_output == "json_mode"
@@ -1894,6 +1897,25 @@ def test_the_thinking_prefix_check_reads_the_model_behind_route_decorated_ids(
 
 
 @pytest.mark.parametrize(
+    ("route", "model_id", "binding"),
+    [
+        ("anthropic", "claude-sonnet-5-5", True),
+        ("vertexai_claude", "claude-sonnet-5-5", True),
+        ("bedrock_claude", "anthropic.claude-sonnet-5-5", False),
+        ("anthropic", "claude-opus-4-6", False),
+    ],
+)
+def test_thinking_binding_requires_a_supported_route_and_release(
+    route: ClaudeRouteKind,
+    model_id: str,
+    *,
+    binding: bool,
+) -> None:
+    """Checking a thinking prefix does not imply the route accepts the binding beta."""
+    assert supports_thinking_binding(model_id, route) is binding
+
+
+@pytest.mark.parametrize(
     ("model_id", "forced"),
     [
         ("claude-fable-5-1", False),
@@ -2523,26 +2545,22 @@ def test_null_model_override_keeps_the_configured_checkpoint_id(tmp_path: Path) 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("configured", "sent", "prefill", "compaction", "max_tokens", "output", "search"),
+    ("configured", "sent"),
     [
-        ("claude-opus-4-0", "claude-opus-6-0", False, True, 128_000, "native", True),
-        ("claude-sonnet-6-0", "anthropic/claude-opus-4.0", True, False, 8192, "forced_tool", False),
-        ("claude-sonnet-6-0", "anthropic/claude-opus-4.1", True, False, 8192, "native", False),
+        ("claude-opus-4-0", "claude-opus-6-0"),
+        ("claude-opus-4-0", "claude-opus-4-6"),
+        ("claude-sonnet-6-0", "anthropic/claude-opus-4.0"),
+        ("claude-sonnet-6-0", "anthropic/claude-opus-4.1"),
     ],
 )
 async def test_sent_model_controls_claude_capabilities_and_wire_defaults(
     tmp_path: Path,
     configured: str,
     sent: str,
-    *,
-    prefill: bool,
-    compaction: bool,
-    max_tokens: int,
-    output: str,
-    search: bool,
 ) -> None:
-    """A body-level model change applies the new release's capability and wire rules together."""
-    wire = Wire(sse_reply([{"type": "text", "text": "Hi."}]))
+    """Overriding the model in the body applies the same capabilities and wire defaults as configuring it directly."""
+    reply = sse_reply([{"type": "text", "text": "Hi."}])
+    wire = Wire(reply)
     provider = route_provider(
         "anthropic",
         tmp_path,
@@ -2550,17 +2568,22 @@ async def test_sent_model_controls_claude_capabilities_and_wire_defaults(
         id=configured,
         extra_kwargs={"request_params": {"model": sent}},
     )
+    direct_wire = Wire(reply)
+    direct = route_provider("anthropic", tmp_path, direct_wire, id=sent)
     request = ModelRequest(messages=[*_user(), Message(role="assistant", content="First answer.")])
     await claude_turn(provider, request)
-    body = wire.body()
-    assert body["model"] == sent
-    assert body["max_tokens"] == max_tokens
-    assert body["messages"][-1]["role"] == ("assistant" if prefill else "user")
-    assert (wire.requests[0].headers.get("anthropic-beta") == _THINKING_BINDING_BETA) is compaction
-    assert provider.capabilities.native_compaction is compaction
-    assert provider.capabilities.structured_output == output
-    assert provider.capabilities.native_tool_search is search
-    assert (provider.capabilities.strict_thinking_prefix is not None) is compaction
+    await claude_turn(direct, request)
+
+    body, direct_body = wire.body(), direct_wire.body()
+    assert body["model"] == direct_body["model"] == sent
+    assert body["max_tokens"] == direct_body["max_tokens"]
+    assert body["messages"][-1]["role"] == direct_body["messages"][-1]["role"]
+    assert wire.requests[0].headers.get("anthropic-beta") == direct_wire.requests[0].headers.get("anthropic-beta")
+    caps, direct_caps = provider.capabilities, direct.capabilities
+    assert caps.native_compaction is direct_caps.native_compaction
+    assert caps.structured_output == direct_caps.structured_output
+    assert caps.native_tool_search is direct_caps.native_tool_search
+    assert (caps.strict_thinking_prefix is not None) == (direct_caps.strict_thinking_prefix is not None)
 
 
 @pytest.mark.asyncio
@@ -3405,6 +3428,10 @@ def test_strict_thinking_prefix_capability_matches_route_and_request_binding(tmp
 
     bedrock_unchecked = route_provider("bedrock_claude", tmp_path, wire, id="anthropic.claude-mythos-5-1")
     assert bedrock_unchecked.capabilities.strict_thinking_prefix is None
+
+    opus_4_6 = route_provider("anthropic", tmp_path, wire, id="claude-opus-4-6")
+    assert opus_4_6.capabilities.native_compaction
+    assert opus_4_6.capabilities.strict_thinking_prefix is None
 
     direct = route_provider("anthropic", tmp_path, wire, id="claude-sonnet-5-5")
     assert direct.capabilities.strict_thinking_prefix is not None

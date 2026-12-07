@@ -178,7 +178,7 @@ class ClaudeSettings:
         """Return the effective route and cache settings of the Messages request."""
         client = self.client_params or {}
         sent_model_id = self.sent_model_id(model_id)
-        legacy = self.keeps_legacy_api_version(route, sent_model_id)
+        legacy = keeps_legacy_api_version(route, sent_model_id)
         defaults = self.authored_default_headers(route, legacy_version=legacy)
         config = client.get("config")
         scope = config.get("workspace_id") if isinstance(config, Mapping) else getattr(config, "workspace_id", None)
@@ -220,10 +220,6 @@ class ClaudeSettings:
     def bedrock_region(self) -> str | None:
         """Return the region the Bedrock client gets before any client-parameter override."""
         return self.aws_region if self.session is None else self.aws_region or self.session.region_name
-
-    def keeps_legacy_api_version(self, route: ClaudeRouteKind, sent_model_id: str) -> bool:
-        """Return whether the request goes to an older Bedrock model that needs API version 2023-06-01."""
-        return route == "bedrock_claude" and _predates_bedrock_api_2026(sent_model_id)
 
     def effective_body_field(self, name: str, authored: Any = None) -> Any:  # noqa: ANN401 - raw request body values
         """Return one body field as the SDK merges the body: ``extra_body`` over ``request_params`` over the field."""
@@ -282,10 +278,14 @@ class ClaudeSettings:
         return self.effective_body_field("output_config", self.output_config)
 
 
-def _predates_bedrock_api_2026(model_id: str) -> bool:
-    """Return whether this is known to predate Bedrock's current Messages API version."""
-    model = parse_claude_model(model_id)
-    return model is not None and model.version is not None and model.version < _FIRST_API_2026_BEDROCK_VERSION
+def keeps_legacy_api_version(route: ClaudeRouteKind, model_id: str) -> bool:
+    """Return whether the request goes to an older Bedrock model that needs API version 2023-06-01."""
+    return (
+        route == "bedrock_claude"
+        and (model := parse_claude_model(model_id)) is not None
+        and model.version is not None
+        and model.version < _FIRST_API_2026_BEDROCK_VERSION
+    )
 
 
 def _default_max_tokens(route: ClaudeRouteKind, model_id: str) -> int:
@@ -320,5 +320,6 @@ __all__ = [
     "ENDPOINT_VARIABLES",
     "ClaudeRouteKind",
     "ClaudeSettings",
+    "keeps_legacy_api_version",
     "parse_claude_settings",
 ]

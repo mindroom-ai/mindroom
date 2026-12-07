@@ -47,7 +47,7 @@ logger = get_logger(__name__)
 # Prefill was deprecated in Claude 4.6. Only known legacy releases still take it.
 _PREFILL_V4_RELEASES = frozenset({(4, 0), (4, 1), (4, 2), (4, 5)})
 _STANDARD_TIERS = frozenset({"opus", "sonnet", "haiku"})
-_FORCED_TOOL_REJECTION_MIN = {"opus": (5, 5), "sonnet": (5, 5), "haiku": (6, 0)}
+_THINKING_BINDING_ROUTES: frozenset[ClaudeRouteKind] = frozenset({"anthropic", "vertexai_claude"})
 
 _TRAILING_USER_MESSAGE = "continue"
 _THINKING_BLOCK_TYPES = frozenset({"thinking", "redacted_thinking"})
@@ -94,19 +94,15 @@ def supports_forced_tool_use(model_id: str, *, manual_thinking: bool) -> bool:
     """Return whether the model accepts a forced tool call; manual extended thinking never does."""
     if manual_thinking:
         return False
-    model = parse_claude_model(model_id)
-    if model is None:
-        return not is_bedrock_arn(model_id)
-    if model.version is None:
-        return True
-    return model.version < _FORCED_TOOL_REJECTION_MIN.get(model.tier or "", (5, 1))
+    if (model := parse_claude_model(model_id)) is None:
+        return not (is_bedrock_arn(model_id) or has_claude_model_marker(model_id))
+    return not model.released_since((5, 1), opus=(5, 5), sonnet=(5, 5), haiku=(6, 0))
 
 
 def _parsed_checks_thinking_prefix(model: ClaudeModel, route: ClaudeRouteKind) -> bool:
     if route == "bedrock_claude" and model.tier == "mythos" and model.version == (5, 1):
         return False
-    floor = (5, 5) if model.tier in _STANDARD_TIERS else (5, 1)
-    return model.version is not None and model.version >= floor
+    return model.released_since((5, 1), opus=(5, 5), sonnet=(5, 5), haiku=(5, 5))
 
 
 def checks_thinking_prefix(model_id: str, route: ClaudeRouteKind) -> bool:
@@ -117,9 +113,12 @@ def checks_thinking_prefix(model_id: str, route: ClaudeRouteKind) -> bool:
 
 
 def supports_thinking_binding(model_id: str, route: ClaudeRouteKind) -> bool:
-    """Only infer support for adaptive thinking binding on versioned releases that check the prefix."""
-    model = parse_claude_model(model_id)
-    return model is not None and _parsed_checks_thinking_prefix(model, route)
+    """Return whether the route and versioned release support adaptive thinking binding."""
+    return (
+        route in _THINKING_BINDING_ROUTES
+        and (model := parse_claude_model(model_id)) is not None
+        and _parsed_checks_thinking_prefix(model, route)
+    )
 
 
 def stop_reason_of(raw: str | None) -> StopReason | None:

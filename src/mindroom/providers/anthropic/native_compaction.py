@@ -36,7 +36,6 @@ _COMPACTION_EDIT_TYPE = "compact_20260112"
 # Claude requires at least this many input tokens before it compacts.
 MIN_COMPACTION_THRESHOLD = 50_000
 _NATIVE_COMPACTION_ROUTES: frozenset[ClaudeRouteKind] = frozenset({"anthropic", "vertexai_claude"})
-_NATIVE_COMPACTION_MIN_VERSION = {"opus": (4, 6), "sonnet": (4, 6), "haiku": (5, 5)}
 _COMPACTION_INSTRUCTIONS = (
     "Summarize the conversation for continuation inside <summary></summary> tags. "
     "Preserve user requests, decisions, constraints, completed work, and next steps. "
@@ -57,8 +56,7 @@ def authored_native_compaction_supported(*, route: ClaudeRouteKind, settings: Cl
 def _supports_native_compaction(model_id: str) -> bool:
     if (model := parse_claude_model(model_id)) is None:
         return False
-    floor = _NATIVE_COMPACTION_MIN_VERSION.get(model.tier or "", (5, 0))
-    return model.is_mythos_preview or (model.version is not None and model.version >= floor)
+    return model.is_mythos_preview or model.released_since((5, 0), opus=(4, 6), sonnet=(4, 6), haiku=(5, 5))
 
 
 def managed_native_compaction_protocol(

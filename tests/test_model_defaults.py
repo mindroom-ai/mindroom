@@ -500,6 +500,8 @@ def test_config_init_openrouter_alternatives_cover_saas_openrouter_models() -> N
         ("anthropic.claude-opus-5-5", True),
         ("anthropic/claude-fable-5.1", True),
         ("anthropic/claude-fable-5.2@preset/review", True),
+        ("anthropic/claude-opus-4.5@preset/claude-opus-5-5", False),
+        ("anthropic/claude-fable-5.2@preset/claude-opus-4-5", True),
         ("@preset/review", False),
         ("Claude-Opus-5-5", True),
         ("claude-sonnet-4-5", False),
