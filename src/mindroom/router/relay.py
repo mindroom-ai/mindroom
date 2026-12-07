@@ -121,6 +121,7 @@ async def _select_responder(
     requester_user_id: str,
     *,
     fixed_reply: bool,
+    command_event_ids: frozenset[str],
 ) -> ResponderSelection:
     """Return the solo responder or thread team selected to answer one turn."""
     if not responder_candidates:
@@ -134,6 +135,7 @@ async def _select_responder(
             paths,
             current_sender_id=requester_user_id,
             room_id=room.room_id,
+            command_event_ids=command_event_ids,
         ):
             eligible = set(responder_candidates)
             participants = get_agents_in_thread(thread_history, config, paths, room_id=room.room_id)
@@ -383,6 +385,7 @@ async def execute_router_relay(  # noqa: PLR0911
     *,
     requester_user_id: str,
     restrictions: TurnRestrictions,
+    command_event_ids: frozenset[str] = frozenset(),
     extra_content: dict[str, Any] | None = None,
     media_events: list[MediaDispatchEvent] | None = None,
     handled_turn: TurnRecord | None = None,
@@ -413,6 +416,7 @@ async def execute_router_relay(  # noqa: PLR0911
         message,
         requester_user_id,
         fixed_reply=disposition is not None and disposition.fixed_reply is not None,
+        command_event_ids=command_event_ids,
     )
     selected_team = _selected_team(deps, selection.team_members, responder_pool) if selection.team_members else None
     if selected_team is not None:

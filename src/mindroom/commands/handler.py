@@ -61,7 +61,7 @@ from mindroom.tool_jobs.client_cancel import (
 )
 from mindroom.tool_jobs.instances import get_background_runtime
 from mindroom.tool_system.agent_tools import resolve_agent_tools
-from mindroom.tool_system.plugins import config_plugins
+from mindroom.tool_system.plugins import PluginInactiveError, config_plugins
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
 from mindroom.workflow_runs.answers import answer_command
 from mindroom.workflow_runs.graph import redacted_title
@@ -435,9 +435,10 @@ async def _run_plugin_command(
     *,
     acts_for_requester: bool,
 ) -> str:
+    unavailable = "❌ This plugin command is no longer available."
     registered = context.command_registry.match_plugin_command(command.args["name"])
     if registered is None:
-        return "❌ This plugin command is no longer available."
+        return unavailable
     metadata = registered.metadata
     if acts_for_requester and not metadata.allow_entity_for_human:
         return "❌ Agents cannot run this command for you. Send it yourself."
@@ -456,7 +457,7 @@ async def _run_plugin_command(
             plugins=context.command_plugins,
         )
         if not plugin_context.is_active():
-            return "❌ This plugin command is no longer available."
+            return unavailable
         invocation = CommandContext(
             room_id=room.room_id,
             thread_id=context.stable_target.resolved_thread_id,
@@ -473,12 +474,14 @@ async def _run_plugin_command(
         )
         async with asyncio.timeout(_PLUGIN_COMMAND_TIMEOUT_SECONDS):
             result = await registered.handler(invocation)
+    except PluginInactiveError:
+        result = unavailable
     except Exception:
         log.warning("plugin_command_failed", exc_info=True)
-    else:
-        if result is None or isinstance(result, str):
-            return result or ""
-        log.warning("plugin_command_invalid_result")
+        result = "❌ The plugin command failed."
+    if result is None or isinstance(result, str):
+        return result or ""
+    log.warning("plugin_command_invalid_result")
     return "❌ The plugin command failed."
 
 
@@ -490,6 +493,8 @@ async def handle_command(  # noqa: C901, PLR0912, PLR0915
     command: Command,
     requester_user_id: str,
     acts_for_requester: bool = False,
+    contact_owner_substituted: bool = False,
+    has_turn_restrictions: bool = False,
 ) -> bool:
     """Dispatch a chat command; return whether it delivered a visible response."""
     context.logger.info("Handling command", command_type=command.type.value)
@@ -500,14 +505,20 @@ async def handle_command(  # noqa: C901, PLR0912, PLR0915
     result_extra_content = None
 
     if command.type is CommandType.PLUGIN:
-        response_text = await _run_plugin_command(
-            context,
-            room,
-            event,
-            command,
-            requester_user_id,
-            acts_for_requester=acts_for_requester,
-        )
+        if contact_owner_substituted:
+            response_text = "❌ Contact counterparties cannot run plugin commands for the owner."
+        elif has_turn_restrictions:
+            # Plugin handlers run outside the capability checks of the tool path.
+            response_text = "❌ Plugin commands are not available on restricted turns."
+        else:
+            response_text = await _run_plugin_command(
+                context,
+                room,
+                event,
+                command,
+                requester_user_id,
+                acts_for_requester=acts_for_requester,
+            )
 
     elif acts_for_requester and command.type not in COMMAND_TYPES_AN_ENTITY_MAY_RUN_FOR_A_HUMAN:
         response_text = "❌ Agents cannot run this command for you. Send it yourself."

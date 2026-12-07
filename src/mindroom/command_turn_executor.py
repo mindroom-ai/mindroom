@@ -93,10 +93,12 @@ class CommandTurnExecutor:
         handled_turn: TurnRecord,
         acts_for_requester: bool,
         plugins: ConfigPlugins | None = None,
+        contact_owner_substituted: bool = False,
+        has_turn_restrictions: bool = False,
     ) -> None:
         """Run one explicit command under its durable turn journal.
 
-        ``acts_for_requester`` says an entity wrote the command for ``requester_user_id``.
+        ``acts_for_requester`` says the requester differs from the sender. Contact owner substitution is not delegation.
         """
         lock: asyncio.Lock | nullcontext[None] = nullcontext()
         if command.type is CommandType.MODEL:
@@ -113,6 +115,8 @@ class CommandTurnExecutor:
                 handled_turn=handled_turn,
                 acts_for_requester=acts_for_requester,
                 plugins=plugins,
+                contact_owner_substituted=contact_owner_substituted,
+                has_turn_restrictions=has_turn_restrictions,
             )
 
     async def _execute(
@@ -126,6 +130,8 @@ class CommandTurnExecutor:
         handled_turn: TurnRecord,
         acts_for_requester: bool,
         plugins: ConfigPlugins | None,
+        contact_owner_substituted: bool,
+        has_turn_restrictions: bool,
     ) -> None:
         """Execute after target ownership and any model command ordering barrier."""
         event = await self.deps.normalizer.resolve_text_event(
@@ -220,6 +226,8 @@ class CommandTurnExecutor:
             command=command,
             requester_user_id=requester_user_id,
             acts_for_requester=acts_for_requester,
+            contact_owner_substituted=contact_owner_substituted,
+            has_turn_restrictions=has_turn_restrictions,
         )
         if not delivered:
             await self.deps.turn_store.record_turn(canonicalize_turn_record(active_command_turn, completed=True))
@@ -321,6 +329,8 @@ class CommandTurnExecutor:
         dispatch: PreparedDispatch,
         handled_turn: TurnRecord,
         acts_for_requester: bool,
+        contact_owner_substituted: bool,
+        has_turn_restrictions: bool,
         plugins: ConfigPlugins | None = None,
     ) -> bool:
         """Execute only on the bot that owns this command response."""
@@ -349,5 +359,7 @@ class CommandTurnExecutor:
             handled_turn=handled_turn,
             acts_for_requester=acts_for_requester,
             plugins=plugins,
+            contact_owner_substituted=contact_owner_substituted,
+            has_turn_restrictions=has_turn_restrictions,
         )
         return True

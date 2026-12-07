@@ -159,16 +159,17 @@ class _Receiver:
         if not authenticated_sender_matches(self.client, event, target):
             raise _DroppedError(reason="sender_device_changed")
         config = self.config_getter()
-        room = await read_joined_room(self.client, request.room_id)
-        if room is None or not {event.sender, self.client.user_id}.issubset(room.users):
+        after = await read_joined_room(self.client, request.room_id)
+        if after is None or not {event.sender, self.client.user_id}.issubset(after.users):
             raise _DroppedError(reason="not_joined")
-        if not responder_candidate_entities_from_cached_room(
-            room,
+        candidates = responder_candidate_entities_from_cached_room(
+            after,
             event.sender,
             config,
             self.paths,
             self.membership_index,
-        ):
+        )
+        if not any(candidate.full_id in after.users for candidate in candidates):
             raise _DroppedError(reason="no_addressable_entity")
 
         registry = config_plugins(config, self.paths).commands
@@ -213,6 +214,9 @@ class _Receiver:
             _drop(event, request, exc.reason)
         except TimeoutError:
             _drop(event, request, "timeout")
+        except asyncio.CancelledError:
+            _drop(event, request, "cancelled")
+            raise
         except Exception as exc:
             logger.warning("command_catalog_failed", sender=event.sender, error_type=type(exc).__name__)
         finally:

@@ -187,10 +187,12 @@ class IngressValidator:
                 and not source_kind_allows_self_authored_ingress(resolved_source_kind)
             ),
         )
+        contact_owner_substituted = False
         if contact is not None and contact.requester_id is not None:
             # Every turn of an agent party in its contact room runs as its owner; anyone else stays the speaker.
             lane_requester_id = contact.requester_id
-            acting_requester_id = None if self._resolve_alias(sender) == contact.requester_id else contact.requester_id
+            contact_owner_substituted = self._resolve_alias(sender) != contact.requester_id
+            acting_requester_id = contact.requester_id if contact_owner_substituted else None
         original_sender_is_human = original_sender is not None and is_human_requester_id(
             original_sender,
             self.deps.runtime.config,
@@ -249,6 +251,7 @@ class IngressValidator:
             mention_names=self._mention_names(content),
             aimed_at_owner=mentions_owner_alone(content, self.deps.runtime.config, self.deps.runtime_paths),
             contact_refused=contact is not None and contact.requester_id is None,
+            contact_owner_substituted=contact_owner_substituted,
             restrictions=restrictions,
             command_plugins=(
                 config_plugins(self.deps.runtime.config, self.deps.runtime_paths)

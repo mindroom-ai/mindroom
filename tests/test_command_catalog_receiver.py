@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 import nio
 import pytest
 from nio.crypto import OlmDevice
+from structlog.testing import capture_logs
 
 from mindroom.command_catalog_receiver import _parse, register_command_catalog_receiver
 from mindroom.commands.registry import BUILTIN_COMMAND_REGISTRY
@@ -138,11 +139,14 @@ async def test_membership_and_responder_authorization_required(tmp_path: Path) -
     harness.client.joined_members.return_value = joined_response(harness.poster_id, harness.agent_id)
     await harness.callback(_request())
     harness.client.encrypted_to_device.assert_not_awaited()
-    harness.client.joined_members.return_value = joined_response(harness.poster_id, USER, harness.agent_id)
-    harness.config.agents["helper"].access = ResponderAccessConfig(users=["@somebody-else:localhost"])
+    harness.client.joined_members.return_value = joined_response(harness.poster_id, USER)
     await harness.callback(_request(request_id="r2"))
     harness.client.encrypted_to_device.assert_not_awaited()
-    assert harness.client.joined_members.await_count == 2
+    harness.client.joined_members.return_value = joined_response(harness.poster_id, USER, harness.agent_id)
+    harness.config.agents["helper"].access = ResponderAccessConfig(users=["@somebody-else:localhost"])
+    await harness.callback(_request(request_id="r3"))
+    harness.client.encrypted_to_device.assert_not_awaited()
+    assert harness.client.joined_members.await_count == 3
 
 
 @pytest.mark.parametrize("changed", ["device", "poster"])
@@ -301,4 +305,18 @@ async def test_deadline_cancels_membership_work(tmp_path: Path, monkeypatch: pyt
     harness.client.encrypted_to_device.assert_not_awaited()
     harness.client.joined_members.side_effect = None
     await harness.callback(_request())  # Same request can now be admitted again.
+    harness.client.encrypted_to_device.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_catalog_request_releases_its_slot_and_logs_drop(tmp_path: Path) -> None:
+    """Cancellation is observable, propagates, and does not strand a request slot."""
+    harness = _setup(tmp_path)
+    harness.client.joined_members.side_effect = asyncio.CancelledError
+    with capture_logs() as logs, pytest.raises(asyncio.CancelledError):
+        await harness.callback(_request())
+    assert [entry["reason"] for entry in logs if entry["event"] == "command_catalog_dropped"] == ["cancelled"]
+    harness.client.encrypted_to_device.assert_not_awaited()
+    harness.client.joined_members.side_effect = None
+    await harness.callback(_request())
     harness.client.encrypted_to_device.assert_awaited_once()

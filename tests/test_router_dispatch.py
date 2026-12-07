@@ -196,6 +196,7 @@ class TestAgentBot(AgentBotTestBase):
             "$img_route",
             message="[Attached image]",
             requester_user_id="@user:localhost",
+            command_event_ids=frozenset(),
             extra_content={"com.mindroom.original_sender": "@user:localhost"},
             media_events=[event],
             handled_turn=ANY,

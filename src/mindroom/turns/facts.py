@@ -76,6 +76,8 @@ class IngressFacts:
     aimed_at_owner: bool = False
     # Whether contact admission refused the event; only an active contact's agents can take turns in its room.
     contact_refused: bool = False
+    # The contact room assigned its local owner as requester, not an authenticated managed reply delegating to them.
+    contact_owner_substituted: bool = False
     physical_sender_is_human: bool = False
     restrictions: TurnRestrictions = field(default_factory=TurnRestrictions)
     silent: bool = False
@@ -95,7 +97,7 @@ class IngressFacts:
 
     @property
     def run_requester_id(self) -> str:
-        """Return who the turn runs as: the acting requester when an entity wrote it for one, else the lane requester."""
+        """Return who the turn runs as, including a delegate's requester or the contact room's owner."""
         return self.acting_requester_id or self.lane_requester_id
 
     @property

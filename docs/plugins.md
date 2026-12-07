@@ -2321,6 +2321,7 @@ Names and aliases are case-insensitive and cannot shadow another command or buil
 Return text to reply in the same conversation, or `None` to finish without sending a reply.
 Use `ctx.plugin_context` for this plugin's settings and state directory.
 Set `admin_only=True` to require a platform administrator and `allow_entity_for_human=True` to let an agent run the command on a person's behalf.
+A contact counterparty cannot invoke a plugin command as the room's local owner, and a turn carrying capability denials cannot invoke one at all.
 Set `side_effects=True` for a command that changes state so recovery does not repeat an interrupted invocation.
 
 ## Automations

@@ -883,9 +883,9 @@ def _execute_candidate_plugin(
 ) -> tuple[RegisteredPluginCommand, ...]:
     """Execute a plugin in a fresh namespace, registering its tools and discovering its commands.
 
-    Set aside the plugin's installed absolute-name modules so their imports register tools afresh. Afterwards remove
-    the candidate modules, cancel their tasks, and restore the installed modules. Modules under the canonical prefix
-    that another thread imports meanwhile stay.
+    Set aside the plugin's installed absolute-name modules so their imports see each other as in a primary load.
+    Afterwards remove the candidate modules, cancel their tasks, and restore the installed modules.
+    Modules under the canonical prefix that another thread imports meanwhile stay.
     """
     prefix = f"{CANDIDATE_PLUGIN_MODULE_PREFIX}{next(_CANDIDATE_NAMESPACES)}_"
     existing = _imported_from_root(plugin.root, set(), resolved_files, dir_cache)
@@ -911,8 +911,18 @@ def _execute_candidate_plugin(
             completed.append(kind)
         return iter_module_commands(*command_modules, plugin_name=plugin.name)
     finally:
+        # Absolute imports of a nested plugin may have introduced its package ancestors outside plugin.root.
+        # Remove the newly imported package tree as well, without evicting any already live ancestor.
+        packages = ()
+        if plugin.package is not None:
+            parts = plugin.package.split(".")
+            for depth in range(1, len(parts) + 1):
+                package = ".".join(parts[:depth])
+                if package not in loaded_before:
+                    packages = (package,)
+                    break
         candidate_modules = {
-            **_modules_named((), prefix),
+            **{name: module for name, module in _modules_named(packages, prefix).items() if name not in loaded_before},
             **_imported_from_root(plugin.root, loaded_before, resolved_files, dir_cache),
         }
         _remove_modules(candidate_modules)
@@ -1405,14 +1415,13 @@ def _load_plugin_module(
     """Execute one plugin module once per load, or return the instance this load already has.
 
     Another of the plugin's modules may have imported it already, and executing it again would leave that importer a
-    copy of its own. The canonical ``prefix`` installs the module and caches it, under the name Python's import system
-    gives a package plugin's module, so importing it by that name whenever returns it; another prefix executes it
-    under a separate namespace, with its relative imports, and caches nothing.
+    copy of its own. Use Python's import name for package plugins, including when a candidate load has set aside
+    the installed package. For path plugins use the supplied namespace. Only canonical loads cache modules.
     """
     if module_path is None:
         return None
     canonical = prefix == PLUGIN_MODULE_PREFIX
-    import_name = plugin_imports.import_name(plugin, module_path) if canonical else None
+    import_name = plugin_imports.import_name(plugin, module_path)
     module_name = import_name or plugin_imports.module_name(plugin.name, plugin.root, module_path, prefix)
     if (loaded := _loaded_module(module_name, canonical=canonical)) is not None:
         return loaded

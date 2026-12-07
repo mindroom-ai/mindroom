@@ -477,6 +477,7 @@ def has_multiple_non_agent_users_in_thread(
     *,
     current_sender_id: str | None = None,
     room_id: str | None = None,
+    command_event_ids: frozenset[str] = frozenset(),
 ) -> bool:
     """Return True when more than one human has contributed to the conversation in the thread.
 
@@ -485,7 +486,8 @@ def has_multiple_non_agent_users_in_thread(
     identity, without changing the original message sender. Cross-room fork
     prefix messages (whose ``room_id`` differs from ``room_id``) are ignored so
     destination-local participation governs routing. MindRoom commands and
-    bare ``/goal`` usage do not count as conversational participation.
+    bare ``/goal`` usage do not count as conversational participation, including
+    commands already claimed by a responder whose spelling no longer parses.
     Each distinct sender is classified once: long threads repeat a few
     senders, and classifying one is far costlier than reading a message.
     """
@@ -501,7 +503,12 @@ def has_multiple_non_agent_users_in_thread(
         non_agent_senders.add(current_human)
     for msg in _local_thread_history(thread_history, room_id):
         canonical_id = canonical_human_id(msg.sender)
-        if canonical_id is None or canonical_id in non_agent_senders or _is_command_message(msg, config, runtime_paths):
+        if (
+            canonical_id is None
+            or canonical_id in non_agent_senders
+            or msg.event_id in command_event_ids
+            or _is_command_message(msg, config, runtime_paths)
+        ):
             continue
         non_agent_senders.add(canonical_id)
         if len(non_agent_senders) > 1:
@@ -518,6 +525,7 @@ def thread_requires_explicit_agent_targeting(
     membership_index: AgentReplyMembershipIndex,
     available_responders_in_room: Sequence[MatrixID] | None = None,
     room_id: str | None = None,
+    command_event_ids: frozenset[str] = frozenset(),
 ) -> bool:
     """Block steward routing when one agent already owns the thread or multiple humans are talking."""
     sender_visible_responders = _filter_thread_agents_for_sender(
@@ -536,6 +544,7 @@ def thread_requires_explicit_agent_targeting(
         runtime_paths,
         current_sender_id=sender_id,
         room_id=room_id,
+        command_event_ids=command_event_ids,
     )
 
 
@@ -573,6 +582,7 @@ def _decide_thread_agent_response(
     available_responders: Sequence[MatrixID],
     agents_in_thread: Sequence[MatrixID] | None,
     room_id: str,
+    command_event_ids: frozenset[str],
 ) -> AgentResponseDecision:
     """Decide unmentioned thread continuation for an available agent."""
     if has_multiple_non_agent_users_in_thread(
@@ -581,6 +591,7 @@ def _decide_thread_agent_response(
         runtime_paths,
         current_sender_id=sender_id,
         room_id=room_id,
+        command_event_ids=command_event_ids,
     ):
         return AgentResponseDecision(False, "multiple_non_agent_users_in_thread")
 
@@ -631,6 +642,7 @@ def decide_agent_response(
     available_responders_in_room: list[MatrixID] | None = None,
     agents_in_thread: Sequence[MatrixID] | None = None,
     require_resolved_membership: bool = False,
+    command_event_ids: frozenset[str] = frozenset(),
 ) -> AgentResponseDecision:
     """Decide if an agent should respond to a message individually.
 
@@ -651,6 +663,7 @@ def decide_agent_response(
         available_responders_in_room: Optional precomputed sender-visible responders for the room
         agents_in_thread: Optional precomputed agents that have participated in the thread
         require_resolved_membership: Retain durable work when this responder has an unresolved grant
+        command_event_ids: Commands already claimed in this room, including removed plugin commands
 
     """
     if not authorization.is_sender_allowed_for_agent_reply_in_room(
@@ -704,4 +717,5 @@ def decide_agent_response(
         available_responders=available_responders,
         agents_in_thread=agents_in_thread,
         room_id=room.room_id,
+        command_event_ids=command_event_ids,
     )

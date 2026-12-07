@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import json
+import sys
 from dataclasses import FrozenInstanceError
 from functools import partial
 from types import ModuleType
 from typing import TYPE_CHECKING
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from mindroom import constants
 from mindroom.commands.parsing import CommandType, builtin_command_specs, command_parser, get_command_help
 from mindroom.commands.registry import BUILTIN_COMMAND_REGISTRY, CommandRegistry, iter_module_commands
 from mindroom.config.commit import ConfigCommit
@@ -20,23 +22,30 @@ from mindroom.dispatch_recovery_context import turn_dispatch_recovery_scope
 from mindroom.event_journal.models import EventClass, EventKind
 from mindroom.matrix.journal_ingress import _inbound_event
 from mindroom.plugin_api import CommandContext, command
+from mindroom.routing_judgment import ResponderSelection
 from mindroom.tool_system.plugin_imports import PluginValidationError
 from mindroom.tool_system.plugins import config_plugins, prepare_plugins, publish_plugins
 from mindroom.turn_record import TurnRecord
+from mindroom.turn_restrictions import SLACK_WRITE_CAPABILITY
 from tests.conftest import make_visible_message, runtime_paths_for
 from tests.test_turns_focused import (
     _SENDER,
     _THREAD_ROOT,
     _build_harness,
+    _entity_user_id,
+    _joined_room,
     _room_with_members,
     _serve_conversation,
     _serve_degraded_history,
     _text_event,
 )
 from tests.test_turns_focused import config as config  # noqa: PLC0414
+from tests.test_turns_focused import contact_voice as contact_voice  # noqa: PLC0414
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    import nio
 
     from mindroom.config.main import Config
     from mindroom.delivery_gateway import SendTextRequest
@@ -256,6 +265,43 @@ def test_config_save_refuses_invalid_plugin_commands(
         build_commit()
 
 
+def test_packaged_plugin_validates_and_loads_one_imported_command(
+    config: Config,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A decorator imported from the package's hooks is the same declaration in both entry modules."""
+    package = tmp_path / "command_bundle" / "demo_commands"
+    _write_command_plugin(
+        package,
+        "demo",
+        "@command('ping', description='Ping')\nasync def ping(ctx): return 'pong'\n",
+        hooks=True,
+    )
+    (package / "__init__.py").touch()
+    (package.parent / "__init__.py").touch()
+    (package / "tools.py").write_text("from command_bundle.demo_commands.hooks import ping\n")
+    manifest = package / "mindroom.plugin.json"
+    manifest.write_text(json.dumps({**json.loads(manifest.read_text()), "tools_module": "tools.py"}))
+    monkeypatch.syspath_prepend(str(tmp_path))
+    paths = runtime_paths_for(config)
+    payload = {"plugins": ["python:command_bundle.demo_commands"]}
+
+    commit = ConfigCommit.from_payload(payload, paths)
+    assert "command_bundle" not in sys.modules
+    generation = prepare_plugins(commit.config, paths)
+    assert generation.skipped == ()
+    assert generation.command_registry.match_plugin_command("ping") is not None
+
+    # Re-exporting is not a collision, but an independent declaration under the same spelling still is.
+    (package / "tools.py").write_text(
+        "from mindroom.plugin_api import command\n"
+        "@command('ping', description='Another ping')\nasync def another(ctx): return 'other'\n",
+    )
+    with pytest.raises(ConfigRuntimeValidationError, match="collides with plugin 'demo' /ping"):
+        ConfigCommit.from_payload(payload, paths)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("history_degraded", [False, True], ids=["history", "journal-fallback"])
 async def test_replay_keeps_older_prompt_when_claimed_command_is_removed(
@@ -361,6 +407,8 @@ async def test_admin_entity_and_error_policies_and_silent_completion(
         """
 import asyncio
 
+from mindroom.tool_system.plugins import PluginInactiveError
+
 @command("admin-act", description="Privileged command", admin_only=True)
 async def admin_act(ctx: CommandContext) -> str:
     return f"{ctx.is_admin}:{ctx.agent_name}:{ctx.room_id}:{ctx.thread_id}:{ctx.event_id}:{ctx.raw_text}"
@@ -372,6 +420,10 @@ async def quiet(ctx: CommandContext) -> None:
 @command("fails", description="Raises an error")
 async def fails(ctx: CommandContext) -> str:
     raise ValueError("secret details")
+
+@command("inactive", description="Loses access to its plugin context")
+async def inactive(ctx: CommandContext) -> str:
+    raise PluginInactiveError("policies")
 
 @command("slow", description="Waits forever")
 async def slow(ctx: CommandContext) -> None:
@@ -432,3 +484,131 @@ async def slow(ctx: CommandContext) -> None:
     for label in ("fails", "slow"):
         await harness.deliver(room, _text_event(f"/{label}", event_id=f"${label}:localhost"))
         assert harness.gateway.sent[-1].response_text == "❌ The plugin command failed."
+
+    await harness.deliver(room, _text_event("/inactive", event_id="$inactive:localhost"))
+    assert harness.gateway.sent[-1].response_text == "❌ This plugin command is no longer available."
+
+
+def _install_privileged_command(config: Config, root: Path, admin: str) -> Path:
+    _write_command_plugin(
+        root,
+        "privileged",
+        """
+@command("admin-act", description="Privileged", admin_only=True, allow_entity_for_human=True)
+async def admin_act(ctx: CommandContext) -> str:
+    (ctx.plugin_context.state_root / "called").touch()
+    return "ran"
+""",
+    )
+    config.administrators = [admin]
+    config.plugins = [PluginEntryConfig(path=str(root))]
+    paths = runtime_paths_for(config)
+    publish_plugins(prepare_plugins(config, paths))
+    return paths.storage_root / "plugins" / "privileged" / "called"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+async def test_contact_cannot_run_a_plugin_command_as_the_admin_owner(
+    contact_voice: tuple[Config, nio.MatrixRoom, nio.RoomMessageAudio],
+    tmp_path: Path,
+) -> None:
+    """Contact turns may run conversation as the owner but never plugin commands as that owner."""
+    config, room, contact_message = contact_voice
+    owner = "@owner:localhost"
+    called = _install_privileged_command(config, tmp_path / "privileged", owner)
+    harness = _build_harness(config, tmp_path, agent_name="mind_owner")
+    room.add_member(owner, None, None)
+    event = _text_event("/admin-act", sender=contact_message.sender)
+    event.source["content"]["m.mentions"] = {"user_ids": [_entity_user_id(config, "mind_owner")]}
+
+    await harness.deliver(room, event)
+
+    assert not called.exists()
+    assert [response.response_text for response in harness.gateway.sent] == [
+        "❌ Contact counterparties cannot run plugin commands for the owner.",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_delegated_plugin_command_requires_an_unrestricted_turn(config: Config, tmp_path: Path) -> None:
+    """A trusted delegation from a managed reply is insufficient when its turn carried a denial."""
+    called = _install_privileged_command(config, tmp_path / "privileged", _SENDER)
+    harness = _build_harness(config, tmp_path)
+    room = _joined_room(config, "general", "research", requester=_SENDER)
+    sender = _entity_user_id(config, "research")
+    delegated = {
+        "m.mentions": {"user_ids": [room.own_user_id]},
+        constants.ACTING_REQUESTER_KEY: _SENDER,
+    }
+    event = _text_event("/admin-act", sender=sender)
+    event.source["content"].update(delegated)
+    event.source["content"][constants.TURN_RESTRICTIONS_KEY] = {"denied": [SLACK_WRITE_CAPABILITY]}
+    await harness.deliver(room, event)
+    assert not called.exists()
+    assert [response.response_text for response in harness.gateway.sent] == [
+        "❌ Plugin commands are not available on restricted turns.",
+    ]
+
+    allowed = _text_event("/admin-act", sender=sender, event_id="$unrestricted:localhost")
+    allowed.source["content"].update(delegated)
+    await harness.deliver(room, allowed)
+    assert called.exists()
+    assert harness.gateway.sent[-1].response_text == "ran"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("steward", [False, True], ids=["agent-continuation", "steward-relay"])
+async def test_removed_plugin_command_does_not_add_a_thread_participant(
+    config: Config,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    steward: bool,
+) -> None:
+    """Both routing paths use journal claims even when a silent command has no reply in Matrix history."""
+    root = tmp_path / "demo"
+    _write_command_plugin(root, "demo", "@command('status-check', description='Check')\nasync def check(ctx): pass\n")
+    config.plugins = [PluginEntryConfig(path=str(root))]
+    paths = runtime_paths_for(config)
+    publish_plugins(prepare_plugins(config, paths))
+    room = _room_with_members(config, "general")
+    bob = "@bob:localhost"
+    room.add_member(bob, None, None)
+    command_event = _text_event("/status-check", event_id="$check:localhost", thread_id=_THREAD_ROOT, sender=bob)
+    first = _build_harness(config, tmp_path)
+    first.runtime.orchestrator.journal_store = first.journal_store
+    await first.deliver(room, command_event)
+    assert not first.gateway.sent
+    assert await first.turn_store.is_handled(room.room_id, command_event.event_id)
+    await first.journal_store.close()
+
+    config.plugins = []
+    publish_plugins(prepare_plugins(config, paths))
+    responder = constants.ROUTER_AGENT_NAME if steward else "research"
+    for name in ("research", responder):
+        user_id = _entity_user_id(config, name)
+        room.add_member(user_id, None, None)
+    history = [
+        make_visible_message(sender=_SENDER, body="Start here", event_id=_THREAD_ROOT),
+        make_visible_message(sender=bob, body=command_event.body, event_id=command_event.event_id),
+        make_visible_message(sender=_entity_user_id(config, "research"), body="Here's my answer"),
+    ]
+    if steward:
+        history.append(make_visible_message(sender=room.own_user_id, body="Here's another answer"))
+    second = _build_harness(config, tmp_path, agent_name=responder)
+    second.runtime.orchestrator.journal_store = second.journal_store
+    if steward:
+        second.runtime.orchestrator.steward = responder
+    _serve_conversation(second, history)
+    judge = AsyncMock(return_value=ResponderSelection("research"))
+    monkeypatch.setattr("mindroom.router.relay.judge_thread_responder", judge)
+    await second.deliver(room, _text_event("What about this?", thread_id=_THREAD_ROOT))
+
+    if steward:
+        judge.assert_awaited_once()
+        [route] = second.gateway.routes
+        assert route[constants.ROUTE_EVENT_TYPE]["entity"] == _entity_user_id(config, "research")
+    else:
+        [request] = second.runner.requests
+        assert request.user_id == _SENDER
