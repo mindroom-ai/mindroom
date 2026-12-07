@@ -5,6 +5,8 @@ from __future__ import annotations
 import errno
 import json
 import os
+import shutil
+import stat
 import sys
 from contextlib import suppress
 from pathlib import Path
@@ -12,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from mindroom.desktop.browser_extension_install import (
+    _bundled_browser_extension_dir,
     _read_inspection_file,
     inspect_browser_extension,
     install_browser_extension,
@@ -40,6 +43,21 @@ def test_inspection_detects_system_and_user_macos_apps_before_first_launch(tmp_p
     ]
     assert status["browsers"][0]["manifest_path"] == status["browsers"][1]["manifest_path"]
     assert sorted(home.rglob("*")) == before
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Requires POSIX directory permissions")
+def test_install_stages_update_from_read_only_bundle(tmp_path: Path) -> None:
+    """A bundle in a read-only package can be staged without changing its permissions."""
+    source = shutil.copytree(_bundled_browser_extension_dir(), tmp_path / "bundle")
+    source.chmod(0o555)
+    try:
+        installed = install_browser_extension(home=tmp_path / "home", platform="linux", source_dir=source)
+        stamp = (installed.extension_dir / "mindroom-install-stamp.txt").read_text(encoding="ascii")
+        assert stamp.startswith(f"{installed.inspection['bundled_version']}:")
+        assert installed.extension_dir.stat().st_mode & stat.S_IWUSR
+        assert stat.S_IMODE(source.stat().st_mode) == 0o555
+    finally:
+        source.chmod(0o755)
 
 
 def test_install_reports_partial_failure_and_read_only_inspection_checks_registration(tmp_path: Path) -> None:

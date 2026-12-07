@@ -281,6 +281,8 @@ def _sync_browser_extension_dir(
     moved_old = False
     try:
         shutil.copytree(src, staging)
+        # copytree preserves the top-level mode, which can be read-only in packaged builds.
+        staging.chmod(stat.S_IMODE(staging.stat().st_mode) | stat.S_IWUSR)
         # Publish a new proof with the files. The browser can read it only from its own extension directory.
         (staging / _STAGED_UPDATE_FILE).write_text(f"{_manifest_version(manifest)}:{uuid4().hex}", encoding="ascii")
         if target.exists() or target.is_symlink():
