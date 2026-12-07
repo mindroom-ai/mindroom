@@ -114,10 +114,14 @@ def _minimal_peer_read_allowed(state: LoopState, live: Config) -> bool:
         return False
 
 
-def _live_peer_read_allowed(state: LoopState, build: AgentBuild, config: Config, runtime_paths: RuntimePaths) -> bool:
-    live = live_runtime_config()
-    if live is None or live is config:
-        return True
+def _live_peer_read_allowed(
+    state: LoopState,
+    live: Config,
+    *,
+    build: AgentBuild,
+    config: Config,
+    runtime_paths: RuntimePaths,
+) -> bool:
     agent_name = build.spec.id
     if not agent_rooms_preserved(config, live, agent_name):
         return False
@@ -139,7 +143,7 @@ def _live_peer_read_allowed(state: LoopState, build: AgentBuild, config: Config,
     return True
 
 
-async def _inbox(state: LoopState, may_read: Callable[[LoopState], bool]) -> _Inbox | None:
+async def _inbox(state: LoopState) -> _Inbox | None:
     obs = running_child_run()
     if obs is None or not obs.owns(state.record) or obs.child.worker_sandbox is not None:
         return None
@@ -147,12 +151,7 @@ async def _inbox(state: LoopState, may_read: Callable[[LoopState], bool]) -> _In
     if not run_id or not key or (engine := workflow_peer_engine()) is None:
         return None
     node = await asyncio.to_thread(engine.store.get_node, run_id, key)
-    if (
-        node is None
-        or node.stale
-        or obs.child.workflow_generation not in (None, node.generation)
-        or not may_read(state)
-    ):
+    if node is None or node.stale or obs.child.workflow_generation not in (None, node.generation):
         return None
     reader = NodeRef(key, node.generation, node.name or f"n{node.seq}", node.session_key)
     names = (node.name, "*") if node.name else ("*",)
@@ -200,16 +199,23 @@ def _delivery(
 
 async def _load_delivery(
     state: LoopState,
-    sizer: RequestSizer,
-    limit: int | None,
-    may_read: Callable[[LoopState], bool],
     *,
+    sizer: RequestSizer,
+    config: Config,
+    initial_limit: int | None,
+    may_read: Callable[[LoopState, Config], bool],
+    live_input_limit: Callable[[Config], int | None],
     staged: _Delivery | None = None,
     first_only: bool = False,
 ) -> _Delivery | None:
-    inbox = await _inbox(state, may_read)
+    inbox = await _inbox(state)
     if inbox is None:
         return None
+    limit = initial_limit
+    if (live := live_runtime_config()) is not None and live is not config:
+        if not may_read(state, live):
+            return None
+        limit = live_input_limit(live)
     request = state.request()
     return await asyncio.to_thread(_delivery, inbox, sizer, request, limit, staged=staged, first_only=first_only)
 
@@ -218,6 +224,32 @@ async def _acknowledge(state: LoopState, delivery: _Delivery) -> None:
     store, run_id, reader, _names = delivery.inbox
     await asyncio.to_thread(ack_unread, store, run_id, reader, [seq for seq, _ in delivery.entries])
     state.staged_message_ids.discard(delivery.message.id)
+
+
+def _input_limit(inputs: HistoryPreparationInputs) -> int | None:
+    # Delivery follows compaction: protect both its configured replay budget and the model's input window.
+    plan = inputs.execution_plan
+    return min((cap for cap in (plan.limit_tokens, plan.fit_limit_tokens) if cap is not None), default=None)
+
+
+def _live_input_limit(
+    live: Config,
+    *,
+    agent_name: str,
+    model_name: str,
+    initial_inputs: HistoryPreparationInputs,
+) -> int | None:
+    settings = initial_inputs.history_settings
+    if agent_name in live.agents:
+        settings = live.resolve_scope(agent_name).history_settings
+    inputs = resolve_history_preparation_inputs(
+        config=live,
+        history_settings=settings,
+        active_model_name=model_name,
+        active_context_window=initial_inputs.execution_plan.active_context_window,
+        pin_active_context_window=True,
+    )
+    return _input_limit(inputs)
 
 
 def peer_mail_hooks(
@@ -231,17 +263,24 @@ def peer_mail_hooks(
     """Stage mail when the child offers an ungated read and acknowledge it only once the model answers."""
     if not _offers_peer_inbox(build):
         return None
-    inputs = history_inputs or resolve_history_preparation_inputs(
+    initial_inputs = history_inputs or resolve_history_preparation_inputs(
         config=config,
         history_settings=build.history_settings,
         active_model_name=model_name,
     )
-    plan = inputs.execution_plan
-    # Delivery follows compaction: protect both its configured replay budget and the model's input window.
-    limit = min((cap for cap in (plan.limit_tokens, plan.fit_limit_tokens) if cap is not None), default=None)
-    sizer = request_sizer(build.spec.model, config, model_name)
-    may_read = partial(_live_peer_read_allowed, build=build, config=config, runtime_paths=runtime_paths)
-    load_delivery = partial(_load_delivery, sizer=sizer, limit=limit, may_read=may_read)
+    load_delivery = partial(
+        _load_delivery,
+        sizer=request_sizer(build.spec.model, config, model_name),
+        config=config,
+        initial_limit=_input_limit(initial_inputs),
+        may_read=partial(_live_peer_read_allowed, build=build, config=config, runtime_paths=runtime_paths),
+        live_input_limit=partial(
+            _live_input_limit,
+            agent_name=build.spec.id,
+            model_name=model_name,
+            initial_inputs=initial_inputs,
+        ),
+    )
     staged: _Delivery | None = None
 
     async def stage(state: LoopState) -> SendRequest:

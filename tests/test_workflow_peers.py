@@ -22,7 +22,7 @@ from mindroom.api.listener import serve_listener
 from mindroom.approval import manager as approval_manager
 from mindroom.approval.tool_owners import required_approval_tool_names
 from mindroom.config.approval import ToolApprovalConfig
-from mindroom.config.models import CompactionConfig, ModelConfig
+from mindroom.config.models import CompactionConfig, CompactionOverrideConfig, ModelConfig
 from mindroom.custom_tools.workflow import WorkflowTools
 from mindroom.custom_tools.workflow_peers import WorkflowPeerTools
 from mindroom.delegation.background import delegation_child
@@ -312,6 +312,35 @@ async def test_peer_delivery_fits_against_reported_usage_and_the_replay_limit(st
     assert fit.tokens <= 4_000 < overflow.tokens < 12_000
     with peers.peek_unread(stack.store, stack.run_id, _ref(stack, "@0"), ("reviewer", "*")) as unread:
         assert [mail["text"] for _, mail in unread] == notes[1:]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_stop", ["tool", "text"])
+async def test_peer_delivery_rechecks_replay_budget_after_reload(stack: WorkflowStack, first_stop: str) -> None:
+    """A smaller live replay budget leaves oversized mail unread and does not trigger a continuation."""
+    orchestrator = stack.context.orchestrator
+    assert orchestrator is not None
+    config = orchestrator.config
+    config.models["default"] = ModelConfig(provider="openai", id="child-model", context_window=16_000)
+    config.defaults.compaction = CompactionConfig(replay_window_tokens=12_000, reserve_tokens=0)
+    oversized = "Supporting detail. " * 1_600
+
+    async def reload_and_send() -> None:
+        agent = config.agents["watcher"].model_copy(
+            update={"compaction": CompactionOverrideConfig(replay_window_tokens=4_000)},
+        )
+        orchestrator.config = config.model_copy(update={"agents": {**config.agents, "watcher": agent}})
+        await stack.result("@1", "send", {"to": "reviewer", "text": oversized})
+
+    first = calls(tool_call("get_shared_state", "check")) if first_stop == "tool" else answer("done")
+    model = stack.child_script([Await(reload_and_send), *first], answer("done"))
+    args = {"prompt": "Review the draft", "name": "reviewer"}
+    result = await stack.result("@0", "agent", args, {"name": "reviewer"})
+    assert len(model.requests) == (2 if first_stop == "tool" else 1)
+    assert result == "done"
+    assert not _delivered_mail(model.requests[-1])
+    with peers.peek_unread(stack.store, stack.run_id, _ref(stack, "@0"), ("reviewer", "*")) as unread:
+        assert [mail["text"] for _, mail in unread] == [oversized]
 
 
 @pytest.mark.asyncio
