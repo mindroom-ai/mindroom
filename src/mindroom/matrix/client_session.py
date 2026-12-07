@@ -239,7 +239,7 @@ class MindRoomAsyncClient(nio.AsyncClient):
         session._changed.set()
 
     def retire_pending_encrypted_to_device(self) -> None:
-        """Retire a legacy or scoped encrypted reply before desktop startup starts crypto I/O."""
+        """Drop any retained encrypted to-device ciphertext from the desktop store before crypto I/O."""
         if (session := self._durable_session) is not None:
             crypto = session._outbound.crypto
             if (pending := crypto._pending()) is not None and crypto.encrypted_fingerprint() is not None:

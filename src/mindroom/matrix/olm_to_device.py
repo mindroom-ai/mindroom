@@ -119,12 +119,6 @@ async def send_encrypted_to_device(
         raise OlmToDeviceError(msg)
 
 
-def retire_pending_encrypted_to_device(client: nio.AsyncClient) -> None:
-    """Drop obsolete desktop ciphertext before startup verification can replay it."""
-    if isinstance(client, MindRoomAsyncClient):
-        client.retire_pending_encrypted_to_device()
-
-
 def authenticated_sender_is_current(client: nio.AsyncClient, event: nio.ToDeviceEvent) -> bool:
     """Require captured Olm identity to remain active and unblocked in the current store."""
     if not isinstance(event, nio.AuthenticatedToDeviceEvent) or client.olm is None:
@@ -275,6 +269,5 @@ __all__ = [
     "pinned_authenticated_sender",
     "register_admitted_to_device_callback",
     "resolve_pinned_device",
-    "retire_pending_encrypted_to_device",
     "send_encrypted_to_device",
 ]

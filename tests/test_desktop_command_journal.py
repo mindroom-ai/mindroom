@@ -16,6 +16,7 @@ from mindroom.desktop.command_journal import (
     check_controller_binding,
     controller_journal_key,
     desktop_journal_path,
+    retire_offline_controller,
 )
 from mindroom.desktop.protocol import DesktopCommand, DesktopResponse
 from mindroom.matrix.device_identity import PinnedMatrixDevice
@@ -154,6 +155,37 @@ def test_legacy_receipts_import_without_repeating_started_control(tmp_path: Path
     assert entry.response is None
     assert journal.sequence_error(COMMAND) is not None
     journal.close()
+
+
+@pytest.mark.parametrize("existing_sqlite", [False, True])
+def test_offline_removal_does_not_claim_unmigrated_legacy_receipts(tmp_path: Path, existing_sqlite: bool) -> None:
+    """Only normal startup can import legacy receipts under the correct primary controller."""
+    path = desktop_journal_path(tmp_path)
+    if existing_sqlite:
+        DesktopCommandJournal.load(path).close()
+    else:
+        path.parent.mkdir(mode=0o700)
+    legacy = path.with_name("command_journal.json")
+    legacy.write_text(
+        json.dumps(
+            {
+                "v": 1,
+                "entries": [{"request_id": COMMAND.request_id, "command_fingerprint": FINGERPRINT, "response": None}],
+                "sequence_high_watermarks": [{"session_id": COMMAND.session_id, "sequence": COMMAND.sequence}],
+            },
+        ),
+    )
+    legacy.chmod(0o600)
+    assert not retire_offline_controller(tmp_path, "removed-secondary")
+    assert path.exists() is existing_sqlite
+
+    journal = DesktopCommandJournal.load(path, controller_key="primary", legacy_path=legacy)
+    try:
+        assert journal.get(COMMAND.request_id, "removed-secondary") is None
+        assert journal.get(COMMAND.request_id, "primary").command_fingerprint == FINGERPRINT
+        assert journal.sequence_error(COMMAND, "primary") is not None
+    finally:
+        journal.close()
 
 
 def test_dangling_legacy_journal_symlink_is_skipped(tmp_path: Path) -> None:

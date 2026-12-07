@@ -436,6 +436,7 @@ async def _open_owned_session(
             source_store_class=source_store_class,
             config=DurableSyncConfig(to_device_only=True),
         )
+        client.retire_pending_encrypted_to_device()
         _bind_stream(path, binding, source)
     except BaseException:
         try:

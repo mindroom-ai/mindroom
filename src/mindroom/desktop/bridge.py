@@ -16,6 +16,7 @@ from functools import partial
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as package_version
 from typing import TYPE_CHECKING, Literal, cast
+from uuid import uuid4
 
 from mindroom.browser.input_authority import BROWSER_INPUT_GUARD, BrowserInputDeniedError, BrowserInputGuard
 from mindroom.desktop.accessibility import (
@@ -401,6 +402,7 @@ class DesktopBridge:
     _work_available: asyncio.Event = field(default_factory=asyncio.Event, init=False)
     _shell_work_available: asyncio.Event = field(default_factory=asyncio.Event, init=False)
     _response_available: asyncio.Event = field(default_factory=asyncio.Event, init=False)
+    _delivery_keys: dict[str, dict[str, str]] = field(default_factory=dict, init=False, repr=False)
     _capacity_available: asyncio.Event = field(default_factory=asyncio.Event, init=False)
     _stopped: asyncio.Event = field(default_factory=asyncio.Event, init=False)
     _accepting: bool = field(default=True, init=False)
@@ -417,7 +419,7 @@ class DesktopBridge:
         init=False,
         repr=False,
     )
-    _parked_browser_input: dict[asyncio.Task[object], tuple[str, _ControlGrant | None]] = field(
+    _parked_browser_input: dict[asyncio.Task[object], tuple[str, _ControlGrant | None, int]] = field(
         default_factory=dict,
         init=False,
         repr=False,
@@ -538,15 +540,30 @@ class DesktopBridge:
             self.display_sleep_assertion.release(force_all=True)
 
     def _controls_idle(self) -> bool:
-        return not self._active_controls and not any(
-            self._parked_control_active(key, grant) for key, grant in self._parked_browser_input.values()
-        )
+        return not self._active_controls and not self._active_parked_controller_keys()
 
-    def _parked_control_active(self, controller_key: str, expected_grant: _ControlGrant | None) -> bool:
+    def _active_parked_controller_keys(self) -> set[str]:
+        now_ms = round(self.clock() * 1000)
+        return {
+            key
+            for key, grant, deadline in self._parked_browser_input.values()
+            if self._parked_control_active(key, grant, deadline, now_ms)
+        }
+
+    def _parked_control_active(
+        self,
+        controller_key: str,
+        expected_grant: _ControlGrant | None,
+        expires_at_ms: int,
+        now_ms: int,
+    ) -> bool:
         return (
             expected_grant is not None
             and controller_key in self._controllers
             and self._control_grants.get(controller_key) is expected_grant
+            and expires_at_ms > now_ms
+            and (expected_grant.expires_at_ms is None or expected_grant.expires_at_ms > now_ms)
+            and expected_grant.deadline > self.monotonic_clock()
         )
 
     def _stop_idle_escape_monitor(self, *, force: bool = False) -> None:
@@ -579,23 +596,27 @@ class DesktopBridge:
                     self._user_interrupted_event.clear()
                 self._stop_idle_escape_monitor(force=first)
 
+    def _interrupt_active_controls(self) -> None:
+        if self._active_controls:
+            self._user_interrupted_event.set()
+        if (sleeper := self._batch_sleep_task) is not None:
+            sleeper.get_loop().call_soon_threadsafe(sleeper.cancel)
+        for operation, key in self._active_controls.items():
+            if isinstance(operation, asyncio.Task) and self._accepting and key not in self._interrupted_controllers:
+                operation.get_loop().call_soon_threadsafe(operation.cancel, _BROWSER_ESCAPE)
+
     def _on_physical_escape(self) -> None:
         with self._control_lock:
             if not self._escape_kill_switch_armed:
                 return
-            if self._active_controls:
-                self._user_interrupted_event.set()
-            if (sleeper := self._batch_sleep_task) is not None:
-                sleeper.get_loop().call_soon_threadsafe(sleeper.cancel)
+            parked_keys = self._active_parked_controller_keys()
+            if not self._active_controls and not parked_keys:
+                self._stop_idle_escape_monitor()
+                return
             self._escape_pending = True
-            parked_keys = {
-                key for key, grant in self._parked_browser_input.values() if self._parked_control_active(key, grant)
-            }
             # Keep the leases but invalidate dialog consent, even after re-observation clears the latch.
             self._control_grants = {key: replace(grant) for key, grant in self._control_grants.items()}
-            for operation, key in self._active_controls.items():
-                if isinstance(operation, asyncio.Task) and self._accepting and key not in self._interrupted_controllers:
-                    operation.get_loop().call_soon_threadsafe(operation.cancel, _BROWSER_ESCAPE)
+            self._interrupt_active_controls()
             for operation, key in self._active_controls.items():
                 self._interrupted_controllers.setdefault(key, set()).add("native" if operation is None else "browser")
             for key in parked_keys:
@@ -840,6 +861,8 @@ class DesktopBridge:
                         if state_id is not None:
                             self._observations.mark_delivered(state_id, controller_key=controller_key)
                     self._journal.mark_delivered(delivery_id)
+                    if (keys := self._delivery_keys.get(controller_key)) is not None:
+                        keys.pop(delivery_id, None)
                     self._capacity_available.set()
                     progressed = True
                     break
@@ -1046,7 +1069,11 @@ class DesktopBridge:
 
     def update_controllers(self, controllers: tuple[DesktopControllerPolicy, ...]) -> dict[str, object]:
         """Replace live pairings, including clearing them all before unpaired shutdown."""
-        if controllers and not self._accepting:
+        new_map = {controller_journal_key(entry.controller): entry for entry in controllers}
+        if not self._accepting and any(
+            key not in self._controllers or entry.pairing_id != self._controllers[key].pairing_id
+            for key, entry in new_map.items()
+        ):
             msg = "The desktop bridge is stopping."
             raise ValueError(msg)
         # The policy requires a primary controller; an empty live map is used only before unpaired shutdown.
@@ -1060,13 +1087,17 @@ class DesktopBridge:
                 controllers=controllers,
             )
         # Replay protection follows the pinned device; live grants follow the pairing.
-        new_map = {controller_journal_key(entry.controller): entry for entry in controllers}
         invalidated_keys = [
             key
             for key, old_entry in self._controllers.items()
             if key not in new_map or new_map[key].pairing_id != old_entry.pairing_id
         ]
         with self._interruption_boundary():
+            in_flight_by_key = {
+                key: {request_id for owner, request_id in self._in_flight if owner == key}
+                for key in invalidated_keys
+                if key not in new_map
+            }
             self._controllers = new_map
             self.policy = next_policy
             for key in invalidated_keys:
@@ -1076,12 +1107,11 @@ class DesktopBridge:
                 self._retired_interruptions.add(key)
                 if self._clear_interruption(key):
                     self._retired_interruptions.remove(key)
-                if key not in new_map and self._journal.retire_controller(
-                    key,
-                    exclude_request_ids={request_id for owner, request_id in self._in_flight if owner == key},
-                ):
-                    self._capacity_available.set()
             self._stop_idle_escape_monitor()
+        for key, in_flight in in_flight_by_key.items():
+            if self._journal.retire_controller(key, exclude_request_ids=in_flight):
+                self._capacity_available.set()
+            self._delivery_keys.pop(key, None)
 
         def caller_allowed(request: DesktopShellRequest) -> bool:
             entry = new_map.get(request.controller_key)
@@ -1912,6 +1942,7 @@ class DesktopBridge:
         self,
         controller_key: str,
         expected_grant: _ControlGrant | None,
+        expires_at_ms: int,
         task: asyncio.Task[object],
     ) -> None:
         with self._control_lock:
@@ -1920,7 +1951,7 @@ class DesktopBridge:
             if not self._accepting:
                 task.cancel()
                 return
-            self._parked_browser_input[task] = (controller_key, expected_grant)
+            self._parked_browser_input[task] = (controller_key, expected_grant, expires_at_ms)
             task.add_done_callback(self._browser_input_finished)
 
     def _browser_input_finished(self, task: asyncio.Task[object]) -> None:
@@ -1978,7 +2009,7 @@ class DesktopBridge:
         guard = BrowserInputGuard(
             check_input,
             lambda: not self._accepting,
-            partial(self._park_browser_input, controller_key, expected_grant),
+            partial(self._park_browser_input, controller_key, expected_grant, command.expires_at_ms),
             check_deadline=check_deadline,
         )
 
@@ -3244,13 +3275,16 @@ class DesktopBridge:
                     and self._scope_observation_reply(response, controller_key)[0].to_content() == content
                 )
 
+        # Acknowledged receipts may later be explicitly requeued and need a fresh Matrix transaction.
+        keys = self._delivery_keys.setdefault(controller_key, {})
+        delivery_key = keys.setdefault(delivery_id, uuid4().hex)
         await send_encrypted_to_device(
             self.client,
             entry.controller,
             event_type=DESKTOP_RESPONSE_EVENT_TYPE,
             content=content,
             authorize=authorize,
-            delivery_key=delivery_id,
+            delivery_key=delivery_key,
         )
         return state_id
 

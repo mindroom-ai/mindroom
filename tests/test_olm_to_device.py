@@ -19,14 +19,7 @@ from nio.crypto import OlmDevice
 from nio.durable import DurableSyncConfig, open_durable_sync
 from nio.store import SqliteMemoryStore
 
-from mindroom.desktop.bridge_session import start_desktop_bridge_session
-from mindroom.desktop.native_config import (
-    NativeBrowserConfig,
-    NativeCaptureConfig,
-    NativeDesktopConfig,
-    NativeFilesConfig,
-)
-from mindroom.desktop.session import DesktopMatrixSession
+from mindroom.desktop.session import DesktopMatrixSession, _open_owned_session, open_desktop_client
 from mindroom.matrix.client_session import MindRoomAsyncClient
 from mindroom.matrix.device_identity import PinnedMatrixDevice
 from mindroom.matrix.olm_to_device import (
@@ -36,10 +29,9 @@ from mindroom.matrix.olm_to_device import (
     ToDeviceDroppedError,
     authenticated_sender_matches,
     resolve_pinned_device,
-    retire_pending_encrypted_to_device,
     send_encrypted_to_device,
 )
-from tests.desktop_helpers import FakeMatrixOwner, offline_session_deps, runtime_paths
+from tests.desktop_helpers import runtime_paths
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
@@ -289,7 +281,7 @@ async def test_previous_http_attempt_does_not_wedge_ordinary_sends_after_revocat
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("drain", ["pin-verification", "maintenance", "fresh-send", "legacy-pin", "legacy-startup"])
+@pytest.mark.parametrize("drain", ["pin-verification", "maintenance", "fresh-send"])
 async def test_abandoned_scoped_put_is_retired_when_durable_client_reopens(tmp_path: Path, drain: str) -> None:
     """Startup, live verification and maintenance can drain ciphertext without sending it."""
     path = tmp_path / "crypto"
@@ -311,53 +303,23 @@ async def test_abandoned_scoped_put_is_retired_when_durable_client_reopens(tmp_p
                 target,
                 event_type="io.mindroom.test",
                 content={},
-                authorize=None if drain.startswith("legacy-") else lambda: True,
+                authorize=lambda: True,
             )
         source = client._durable_session
         assert source is not None
         pending = source._crypto._pending()
         assert pending is not None
         old_path = pending[0].path
-        assert ("mindroom-scoped-" not in old_path) is drain.startswith("legacy-")
         await source.close()
 
         restored = MindRoomAsyncClient(client.homeserver, SENDER, "CLOUD")
         restored.user_id, restored.access_token = SENDER, "test-token"
         reopened = open_durable_sync(restored, consumer_id=consumer_id, store_path=path, config=source.config)
-        bridge_session = None
         try:
-            if drain == "legacy-pin":
-                retire_pending_encrypted_to_device(restored)
-            if drain in {"pin-verification", "legacy-pin"}:
+            if drain == "pin-verification":
                 assert (await resolve_pinned_device(restored, target)).ed25519 == target.ed25519
             elif drain == "maintenance":
                 await reopened._outbound.maintain()
-            elif drain == "legacy-startup":
-                config = NativeDesktopConfig(
-                    revision=0,
-                    enabled=True,
-                    controller=target,
-                    allowed_requester_ids=(SENDER,),
-                    allowed_agent_names=("desk",),
-                    allowed_app_ids=(),
-                    capture=NativeCaptureConfig(),
-                    browser=NativeBrowserConfig(),
-                    files=NativeFilesConfig((tmp_path,)),
-                )
-                owner = FakeMatrixOwner()
-                owner.client = restored
-
-                async def verify(client: nio.AsyncClient, pin: PinnedMatrixDevice) -> None:
-                    assert (await resolve_pinned_device(client, pin)).ed25519 == pin.ed25519
-
-                bridge_session = await start_desktop_bridge_session(
-                    config,
-                    DesktopMatrixSession(restored.homeserver, SENDER, "CLOUD", "test-token"),
-                    runtime_paths=runtime_paths(tmp_path),
-                    http_headers=None,
-                    deps=offline_session_deps(owner, prepare_client=verify),
-                )
-                assert reopened._crypto._pending() is None
             await send_encrypted_to_device(
                 restored,
                 target,
@@ -369,10 +331,47 @@ async def test_abandoned_scoped_put_is_retired_when_durable_client_reopens(tmp_p
             assert put["path"] != old_path
             assert reopened._crypto._pending() is None
         finally:
-            if bridge_session is not None:
-                await bridge_session.close()
             await reopened.close()
             await restored.close()
+
+
+@pytest.mark.asyncio
+async def test_open_desktop_client_retires_legacy_ciphertext_before_standalone_pairing(tmp_path: Path) -> None:
+    """Opening the Desktop store must fence legacy ciphertext even without an active bridge."""
+    async with olm_transport() as (client, peer, requests, _):
+        assert peer.olm is not None
+        target = PinnedMatrixDevice(RECIPIENT, "DESKTOP", peer.olm.account.identity_keys["ed25519"])
+        saved = DesktopMatrixSession(client.homeserver, SENDER, "CLOUD", "test-token")
+        paths = runtime_paths(tmp_path)
+        owner = await _open_owned_session(saved, runtime_paths=paths, allow_create=True)
+        send = owner.client.send
+
+        async def stop_before_put(method: str, path: str, *args: object, **kwargs: object) -> ClientResponse:
+            if method == "PUT":
+                raise asyncio.CancelledError
+            return await send(method, path, *args, **kwargs)
+
+        owner.client.send = stop_before_put
+        try:
+            with pytest.raises(asyncio.CancelledError):
+                await send_encrypted_to_device(owner.client, target, event_type="io.mindroom.test", content={})
+            pending = owner.source._crypto._pending()
+            assert pending is not None
+            legacy_tx = pending[0].request_id
+            assert not legacy_tx.startswith("mindroom-scoped-")
+        finally:
+            await owner.close()
+
+        reopened = await open_desktop_client(saved, paths)
+        try:
+            assert reopened.source._crypto._pending() is None
+            assert (await resolve_pinned_device(reopened.client, target)).ed25519 == target.ed25519
+            assert not any("/sendToDevice/" in req["path"] for req in requests)
+            await send_encrypted_to_device(reopened.client, target, event_type="io.mindroom.test", content={"fresh": 1})
+            (put,) = [req for req in requests if "/sendToDevice/" in req["path"]]
+            assert not put["path"].endswith(f"/{legacy_tx}")
+        finally:
+            await reopened.close()
 
 
 @pytest.mark.asyncio

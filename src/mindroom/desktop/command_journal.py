@@ -48,10 +48,10 @@ def controller_journal_key(controller: PinnedMatrixDevice) -> str:
 def retire_offline_controller(storage_root: Path, controller_key: str) -> bool:
     """Retire a removed controller's work even when the desktop bridge is not running."""
     path = desktop_journal_path(storage_root)
-    legacy_path = path.with_name("command_journal.json")
-    if not _existing_private_journal(path) and not _existing_private_journal(legacy_path, allow_dangling_symlink=True):
+    if not _existing_private_journal(path):
         return False
-    with closing(DesktopCommandJournal.load(path, controller_key=controller_key, legacy_path=legacy_path)) as journal:
+    # Unbound legacy receipts belong to the primary controller at ordinary startup, not the removed pin.
+    with closing(DesktopCommandJournal.load(path, controller_key=controller_key)) as journal:
         return journal.retire_controller(controller_key)
 
 
