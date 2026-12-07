@@ -311,6 +311,16 @@ def test_later_yaml_credentials_leave_skill_evidence_incomplete(library: _Librar
     assert "Last rule." not in evidence
 
 
+def test_inline_yaml_credential_is_masked_in_skill_file_excerpt(tmp_path: Path) -> None:
+    """An ordinary anchored password is masked without dropping the rest of the skill file."""
+    (tmp_path / "runbook.md").write_text('password: &shared "example-value"\nLast rule.\n')
+    skill_fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        assert compaction._file_excerpt(skill_fd, "runbook.md", 4_000) == (f"password: {REDACTED}\nLast rule.\n", False)
+    finally:
+        os.close(skill_fd)
+
+
 @pytest.mark.asyncio
 async def test_auto_compaction_fits_multilingual_evidence_by_character_count(
     used_library: _Library,

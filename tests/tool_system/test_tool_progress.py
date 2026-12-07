@@ -2,8 +2,17 @@
 
 from __future__ import annotations
 
-from mindroom.redaction import REDACTED
-from mindroom.tool_system.progress import cap_progress, report_tool_progress, shown_progress, tool_progress_reporter
+import pytest
+
+from mindroom.constants import REDACTION_MAX_TEXT_INPUT_CHARS
+from mindroom.redaction import REDACTED, REDACTION_FAILED
+from mindroom.tool_system.progress import (
+    cap_progress,
+    cap_report,
+    report_tool_progress,
+    shown_progress,
+    tool_progress_reporter,
+)
 
 
 def test_a_nested_progress_reporter_keeps_its_reports_from_the_one_it_shadows() -> None:
@@ -46,3 +55,16 @@ def test_job_progress_masks_a_long_private_key_before_capping() -> None:
         report_tool_progress("setup\n" * 800 + key + tail)
 
     assert progress == [REDACTED + tail]
+
+
+@pytest.mark.parametrize(
+    ("report", "expected"),
+    [
+        pytest.param("password=" + "x" * 7991, "password=" + "x" * 7991, id="fits-window"),
+        pytest.param("password=" + "x" * 10_000 + "\nready", f"password={REDACTED}\nready", id="credential"),
+        pytest.param("x" * (REDACTION_MAX_TEXT_INPUT_CHARS + 1), REDACTION_FAILED, id="above-redaction-limit"),
+    ],
+)
+def test_cap_report_masks_oversized_reports_before_clipping(report: str, expected: str) -> None:
+    """The first cut must preserve credential context or withhold an uninspectable report."""
+    assert cap_report(report) == expected

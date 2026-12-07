@@ -83,6 +83,9 @@ _YAML_LINE_BREAKS = "\r\n\x85\u2028\u2029"
 _YAML_BLOCK_SCALAR_INDICATOR = re.compile(
     rf"[|>](?:[1-9][+-]?|[+-][1-9]?)?[ \t]*+(?=#|[{_YAML_LINE_BREAKS}]|\Z)",
 )
+# Match a scalar boundary from the start of its optional horizontal whitespace (required before a comment).
+# Starting only once per run of spaces keeps an unanchored search linear.
+_YAML_INLINE_SCALAR_BOUNDARY = re.compile(rf"(?<![ \t])[ \t]*+(?=[{_YAML_LINE_BREAKS},\]}}]|\Z|(?<=[ \t])#)")
 # A quoted value runs to its closing quote on its line; a backslash escapes the next character, a line break included.
 _QUOTED_VALUE_PATTERNS = {
     quote: re.compile(rf"{quote}(?P<body>(?:[^{quote}\\\r\n]|\\(?:\r\n|[\s\S]))*+)(?P<close>{quote})?")
@@ -442,29 +445,27 @@ def _forward_match_start(pattern: re.Pattern[str], value: str) -> Callable[[int]
     return lookup
 
 
-def _starts_yaml_multiline_secret(value: str, start: int, *, next_ws: Callable[[int], int]) -> bool:
-    """Recognize YAML syntax that may put the sensitive value on a later line."""
+def _yaml_scalar_start(value: str, start: int, *, next_ws: Callable[[int], int]) -> int | None:
+    """Skip YAML node properties, or return None if the value may not be a single inline scalar."""
     pos = start
-    for _ in range(2):  # YAML permits one anchor and one tag.
-        if pos >= len(value):
-            break
-        marker = value[pos]
-        if marker not in "&!":
-            break
-        end = next_ws(pos)
-        if end < len(value) and value[end] in " \t":
-            pos = end + 1
-            while pos < len(value) and value[pos] in " \t":
-                pos += 1
-            if pos >= len(value) or value[pos] not in _YAML_LINE_BREAKS:
-                continue
-            end = pos
-        if end < len(value) and value[end] in _YAML_LINE_BREAKS:
-            # An anchor would otherwise be skipped as a delimiter; a tag-like password can be redacted on its own.
-            next_line = end + (2 if value.startswith("\r\n", end) else 1)
-            return marker == "&" or (next_line < len(value) and value[next_line] in " \t")
-        break
-    return pos < len(value) and (value[pos] == "#" or _YAML_BLOCK_SCALAR_INDICATOR.match(value, pos) is not None)
+    markers = ""
+    while pos < len(value) and (marker := value[pos]) in "&!":
+        if marker in markers:  # YAML permits one anchor and one tag.
+            return None
+        markers += marker
+        end = pos = next_ws(pos)
+        while pos < len(value) and value[pos] in " \t":
+            pos += 1
+        if pos < len(value) and value[pos] in _YAML_LINE_BREAKS:
+            next_line = pos + (2 if value.startswith("\r\n", pos) else 1)
+            if "&" in markers or value[next_line : next_line + 1] in {" ", "\t"}:
+                return None
+            return start  # A tag-like password can be redacted on its own.
+        if pos == end:
+            return None if "&" in markers else start
+    if pos == len(value) or value[pos] == "#" or _YAML_BLOCK_SCALAR_INDICATOR.match(value, pos):
+        return None
+    return None if pos > start and value[pos] in "[{*?," else pos
 
 
 def _rest_of_text_span(value: str, start: int) -> tuple[int, None, int] | None:
@@ -536,6 +537,7 @@ def _redact_secret_assignments(value: str, *, document: bool) -> tuple[str, bool
     literal_terminator = _forward_match_start(_ASSIGNMENT_VALUE_TERMINATOR_PATTERN, value)
     next_assignment = _forward_match_start(_NEXT_ASSIGNMENT_PATTERN, value)
     next_ws = _forward_match_start(_WHITESPACE_PATTERN, value)
+    yaml_value_end = _forward_match_start(_YAML_INLINE_SCALAR_BOUNDARY, value)
 
     def unquoted_value_end(value_start: int) -> int:
         return min(literal_terminator(value_start), next_assignment(value_start))
@@ -546,24 +548,36 @@ def _redact_secret_assignments(value: str, *, document: bool) -> tuple[str, bool
         classification = _classify_key(prefix_match.group("key"))
         if not classification.is_secret:
             continue
+        scalar_start = search_start
         if (
             document
             and prefix_match.group("sep") == ":"
             and 0 < search_start < len(value)
             and value[search_start - 1] in " \t"
-            and _starts_yaml_multiline_secret(value, search_start, next_ws=next_ws)
         ):
-            # The value may sit in a YAML fragment or a code fence; don't guess where its body ends.
-            spans.append((search_start, len(value)))
-            incomplete = True
-            break
+            scalar_start = _yaml_scalar_start(value, search_start, next_ws=next_ws)
 
-        value_span = _assignment_value_span(
-            value,
-            search_start,
-            key_quote="" if prefix_match.group("close") else prefix_match.group("open"),
-            unquoted_value_end=unquoted_value_end,
-        )
+        yaml_value = scalar_start != search_start
+        value_span = None
+        if scalar_start is not None:
+            value_span = _assignment_value_span(
+                value,
+                scalar_start,
+                key_quote="" if yaml_value or prefix_match.group("close") else prefix_match.group("open"),
+                unquoted_value_end=yaml_value_end if yaml_value else unquoted_value_end,
+            )
+        if yaml_value:
+            _, end, next_search = value_span or (search_start, None, len(value))
+            if end is None or (end != next_search and not _YAML_INLINE_SCALAR_BOUNDARY.match(value, next_search)):
+                # The value may sit in a YAML fragment or a code fence; don't guess where its body ends.
+                spans.append((search_start, len(value)))
+                incomplete = True
+                break
+            # Include the properties and, for a quoted scalar, the closing quote.
+            spans.append((search_start, next_search))
+            search_start = next_search
+            continue
+
         if value_span is None:
             continue
         value_start, end, search_start = value_span

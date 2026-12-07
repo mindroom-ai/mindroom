@@ -30,11 +30,12 @@ from mindroom.agent_loop.tools import (
     plan_tool_batch,
     toolkit_instructions,
 )
+from mindroom.constants import REDACTION_MAX_TEXT_INPUT_CHARS
 from mindroom.llm.events import ToolProgress
 from mindroom.llm.media import Image
 from mindroom.llm.messages import MEDIA_FOLLOW_UP_TEXT
 from mindroom.llm.runs import FailingTool, RunRecord, ToolExecution
-from mindroom.redaction import REDACTION_FAILED, redact_sensitive_text
+from mindroom.redaction import REDACTED, REDACTION_FAILED, redact_sensitive_text
 from mindroom.tool_system.invocation import MISSING_TOOL_ERROR_TEXT, ToolCall, ToolNext
 from mindroom.tool_system.progress import report_tool_progress, tool_progress_reporter
 from mindroom.tool_system.tool_function import ToolValue
@@ -485,9 +486,10 @@ async def test_a_running_calls_output_is_redacted_before_it_leaves_the_call() ->
 
 
 @pytest.mark.asyncio
-async def test_a_credential_longer_than_the_shown_output_stays_masked() -> None:
-    """The output is masked before it is cut to its latest characters, which would drop a long credential's label."""
-    secret = "".join(f"{index:04x}" for index in range(800))
+@pytest.mark.parametrize("parts", [800, 2500], ids=["within-report-window", "beyond-report-window"])
+async def test_a_credential_longer_than_the_shown_output_stays_masked(parts: int) -> None:
+    """The value is masked before either cut can drop its credential label."""
+    secret = "".join(f"{index:04x}" for index in range(parts))
 
     def export(name: str) -> str:
         """Print a long key, then finish.
@@ -504,34 +506,28 @@ async def test_a_credential_longer_than_the_shown_output_stays_masked() -> None:
     items = [item async for item in dispatch_tool_calls(planned, run=context(), middleware=())]
 
     [progress] = [item for item in items if isinstance(item, ToolProgress)]
-    assert secret[-40:] not in progress.text
-    assert progress.text.endswith("\nready")
+    assert progress.text == f"export API_KEY={REDACTED}\nready"
 
 
 @pytest.mark.asyncio
-async def test_output_longer_than_redaction_accepts_still_shows_its_latest_characters() -> None:
-    """Huge output, such as long compile lines and template errors together, shows its tail rather than a failure."""
+@pytest.mark.parametrize("inspectable", [True, False], ids=["inspectable", "above-redaction-limit"])
+async def test_large_progress_shows_a_tail_only_if_redaction_can_inspect_it(*, inspectable: bool) -> None:
+    """A long build log stays useful unless it exceeds the redactor's input limit."""
+    line = "g++ -c a.cpp "
+    output = line * (4000 if inspectable else REDACTION_MAX_TEXT_INPUT_CHARS // len(line) + 1)
+    output += "\nerror: no matching call"
 
-    def compile_all(unit: str) -> str:
-        """Compile everything.
-
-        Args:
-            unit: The unit to compile.
-
-        """
-        report_tool_progress(f"g++ -c {unit} " * 6000 + "\nerror: no matching call")
+    def compile_all() -> str:
+        """Compile everything."""
+        report_tool_progress(output)
         return "failed"
 
-    planned = _planned(
-        spec(ScriptedModel([]), toolkit(compile_all)).functions,
-        tool_call("compile_all", "c1", unit="a.cpp"),
-    )
+    planned = _planned(spec(ScriptedModel([]), toolkit(compile_all)).functions, tool_call("compile_all", "c1"))
 
     items = [item async for item in dispatch_tool_calls(planned, run=context(), middleware=())]
 
     [progress] = [item for item in items if isinstance(item, ToolProgress)]
-    assert progress.text != REDACTION_FAILED
-    assert progress.text.endswith("\nerror: no matching call")
+    assert progress.text == (output[-1000:] if inspectable else REDACTION_FAILED)
 
 
 @pytest.mark.asyncio

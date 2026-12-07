@@ -9,7 +9,9 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from mindroom.constants import REDACTION_MAX_TEXT_INPUT_CHARS
 from mindroom.egress_broker.tokens import TokenSigner, WorkerClaims
+from mindroom.redaction import REDACTED, REDACTION_FAILED
 from mindroom.tool_jobs.runtime import BackgroundOutcome, format_job_handle, job_summary
 from mindroom.tool_system.events import _format_tool_result_preview
 from mindroom.tool_system.progress import report_tool_progress, tool_progress_reporter
@@ -111,22 +113,32 @@ async def test_a_wait_that_times_out_returns_the_running_jobs_progress(tmp_path:
 
 
 @pytest.mark.asyncio
-async def test_progress_keeps_only_its_latest_characters(tmp_path: Path) -> None:
-    """Progress is capped to its last characters wherever it comes from."""
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        pytest.param("x" * 2000 + "tail", "x" * 1996 + "tail", id="job-tail"),
+        pytest.param("password=" + "x" * 10_000 + "\nready", f"password={REDACTED}\nready", id="credential"),
+        pytest.param("x" * (REDACTION_MAX_TEXT_INPUT_CHARS + 1), REDACTION_FAILED, id="above-redaction-limit"),
+    ],
+)
+async def test_running_job_keeps_only_a_safe_progress_tail(tmp_path: Path, text: str, expected: str) -> None:
+    """A running job must not display uninspectable text or a credential detached from its label."""
     runtime = await tool_job_runtime(tmp_path)
     owner = job_owner()
     finish = asyncio.Event()
-    text = "x" * 2000 + "tail"
+    reported = asyncio.Event()
 
     async def operation() -> BackgroundOutcome:
         report_tool_progress(text)
+        asyncio.get_running_loop().call_soon(reported.set)
         await finish.wait()
         return BackgroundOutcome("completed", "done")
 
     try:
         await runtime.start("job-1", tool_name="make", depth=0, adapter={}, owner=owner, operation=operation)
-        summary = await _until_progress(runtime, owner, text[-2000:])
-        assert str(summary["progress"]).endswith("tail")
+        await asyncio.wait_for(reported.wait(), timeout=5)
+        [job] = await runtime.list_jobs(owner=owner, depth=0)
+        assert job.progress == job_summary(job)["progress"] == expected
     finally:
         finish.set()
         await runtime.shutdown()

@@ -40,8 +40,7 @@ __all__ = [
 _MAX_PROGRESS_CHARS = 2000
 # A live reply shows this much of a running call's output.
 _SHOWN_PROGRESS_CHARS = 1000
-# Leave 6,000 characters of lookbehind for job progress and 7,000 for live replies.
-# Keep the window bounded: a secret name that ends its line hides everything after it until it scrolls out.
+# Bound the text listeners retain. A report that needs clipping is redacted before any context is lost.
 _REPORT_WINDOW_CHARS = 8000
 
 _REPORTER: ContextVar[Callable[[str], None] | None] = ContextVar("tool_progress_reporter", default=None)
@@ -96,21 +95,23 @@ def cap_progress(text: str) -> str:
 def shown_progress(text: str, *, limit: int = _SHOWN_PROGRESS_CHARS) -> str:
     """Mask credentials in a report and keep the latest characters the caller can show.
 
-    Masking sees the whole report, so a long credential keeps the label that identifies it.
+    Oversized reports are already masked before they are clipped for listeners.
     """
     return redact_sensitive_text(text)[-limit:]
 
 
 def cap_report(text: str) -> str:
-    """Keep the unmasked report's latest characters, with lookbehind for credential redaction."""
-    return text[-_REPORT_WINDOW_CHARS:]
+    """Leave reports that fit alone; mask credentials before clipping larger ones."""
+    if len(text) <= _REPORT_WINDOW_CHARS:
+        return text
+    return redact_sensitive_text(text)[-_REPORT_WINDOW_CHARS:]
 
 
 def report_tool_progress(text: str) -> None:
     """Report the call's latest progress, replacing the previous report; nothing happens when nobody listens.
 
-    Progress filters see the whole report before listeners receive its bounded tail. ``cap_progress`` and
-    ``shown_progress`` mask it before taking the visible tail.
+    Progress filters see the whole report before it is bounded. Oversized reports are masked before the first cut;
+    ``cap_progress`` and ``shown_progress`` mask reports before taking the visible tail.
     """
     reporter = _REPORTER.get()
     if reporter is not None:
