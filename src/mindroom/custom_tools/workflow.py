@@ -7,6 +7,7 @@ import hashlib
 import json
 from collections import Counter
 from contextlib import closing, contextmanager
+from datetime import datetime
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import uuid4
@@ -105,6 +106,7 @@ Advanced workflow reference
 
 - Fresh copies from agent(task, ...) do not inherit the conversation. Supply context in task. system_prompt replaces the role; tools/skills/knowledge narrow access (require system_prompt). A saved subagents/<profile>.md provides persona options. timeout is seconds; worker/sandbox options match run_subagent. spawn(name, **agent_opts) creates a conversation; use sequential s.ask(message, *, schema=None, timeout=None). Use separate sessions for concurrent asks.
 - agent and ask return parsed JSON with schema (JSON Schema dict); up to 5 turns to match, then AgentError kind "schema", or "indeterminate" if the agent used tools. schema excludes output_path, which saves the answer in the caller workspace.
+  To persist validated JSON, get the value first, then call tool("filesystem.write_file", path=..., content=json.dumps(value, indent=2)). Avoid script-level open() for writes, which repeat on replay. Check for a "Wrote ..." confirmation: errors are returned as text. This requires the owner's filesystem toolkit (use shell() if unavailable), and the node request must fit within 1 MiB. Resume reuses the cached write receipt; rerun the node to recreate a manually deleted file.
 - foreach(items, fn) and parallel([fn1, fn2]) return in input order and wait for siblings before raising PartialFailure (.ok, .results, .errors, .items). max_concurrent caps parallelism; name labels the group; foreach item_label should return room-safe display text. parallel(fn1, fn2) also works; pass callables, not results. shell(cmd, timeout=3600, tail=2000, ...) returns .ok, .exit_code, .output (last 50 KiB); sandbox=True or mount_dir=... selects a sandbox; worker reuses a run-scoped pod; name labels the command; workdir=None uses the default starting directory (an override affects only that command). tool("kit.fn", **kwargs) calls an owner's tool.
 - Unsandboxed children have send_peer_message(to, text), read_peer_messages(wait_seconds=0), list_peers(), get_shared_state(key=None), set_shared_state(key, value), and ask_user(question, options=None). Name peers in the prompts; use "*" for unfinished agents or "script" for the parent. Mail to unstarted peers queues. Reads return unread {messages: [{from, text, sent_at}], note?}; waits free a lane until mail or timeout. Use bounded loops of short waits (10-30s). Example: ask be to propose via send_peer_message, fe to reply via send_peer_message after read_peer_messages, and be alone to call set_shared_state("contract", agreed_value).
 - Script equivalents: send(to, text), inbox(wait_seconds=0), state.get(key, default=None), state.set(key, value). Store raw JSON (not json.dumps); last write wins, so use one writer per key. get_shared_state(key) returns {key, found, value}, or the full dict with no key. state.get returns the value directly. ask_user(question, options=None) waits in the room (buttons or free text) without blocking other lanes. Headless runs cannot request input or tool approval.
@@ -795,6 +797,19 @@ async def _workflow_job_outcome(engine: WorkflowEngine, run: WorkflowRun) -> Bac
     return BackgroundOutcome(status, text, encode_result_payload(ToolResultPayload(value=text)))
 
 
+def _duration_seconds(started_at: str | None, ended_at: str | None) -> float | None:
+    """Return elapsed wall-clock seconds from the stored timestamps, if both are usable."""
+    if started_at is None or ended_at is None:
+        return None
+    try:
+        start = datetime.fromisoformat(started_at)
+        end = datetime.fromisoformat(ended_at)
+        delta = (end - start).total_seconds()
+    except (TypeError, ValueError):
+        return None
+    return round(max(0.0, delta), 3)
+
+
 def _node_metadata(node: WorkflowNode) -> dict[str, object]:
     return {
         "id": f"n{node.seq}",
@@ -804,6 +819,9 @@ def _node_metadata(node: WorkflowNode) -> dict[str, object]:
         "attempt": node.attempt,
         "generation": node.generation,
         "cached": node.cached,
+        "started_at": node.started_at,
+        "ended_at": node.ended_at,
+        "duration_seconds": _duration_seconds(node.started_at, node.ended_at),
     }
 
 
