@@ -504,6 +504,31 @@ async def test_reads_without_a_joined_bot_find_no_snooze(tmp_path: Path) -> None
 
 
 @pytest.mark.asyncio
+async def test_due_snooze_notifies_after_draft_only_reopen(tmp_path: Path) -> None:
+    """A provenance-only removal is not a resolved tag and must not suppress the wake notice."""
+    router = _bot(ROOM)
+    coordinator = _coordinator(_config(tmp_path), {"router": router})
+    coordinator.observe_state_event(ROOM, _snooze_source())
+    runtime = coordinator._runtime
+    runtime._clock = lambda: UNTIL
+
+    removal = {TURN_RESTRICTIONS_KEY: TurnRestrictions(no_tools=True).to_dict()}
+    with (
+        patch(f"{_MODULE}.get_thread_tag_content", new=AsyncMock(side_effect=[_snooze_source()["content"], removal])),
+        patch(f"{_MODULE}.get_thread_tags", new=AsyncMock(return_value=_tag_state())),
+        patch(
+            f"{_MODULE}.remove_thread_tag",
+            new=AsyncMock(return_value=ThreadTagsState(room_id=ROOM, thread_root_id=ROOT)),
+        ) as remove,
+    ):
+        await runtime._wake_due()
+
+    remove.assert_awaited_once()
+    router.hook_context.send_message.assert_awaited_once()
+    assert _tracked(coordinator) == {}
+
+
+@pytest.mark.asyncio
 async def test_due_snooze_in_a_room_every_bot_left_is_dropped_after_one_pass(tmp_path: Path) -> None:
     """A due snooze in a room no bot is joined to is dropped at once: no retry, no clear, no message."""
     router = _bot()
