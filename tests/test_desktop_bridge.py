@@ -3325,7 +3325,32 @@ async def test_no_new_observation_starts_once_the_app_left_the_scope(
     assert ("state" in result, _response(transport).screenshot is not None) == (observed, observed)
     assert ("warning" in result) is not observed
     assert [name for name, _ in provider.calls[calls:]] == ["click", *(["get_app_state", "screenshot"] * observed)]
-    assert provider.all_apps is False
+
+
+@pytest.mark.asyncio
+async def test_batch_stop_of_computer_control_keeps_partial_receipt_and_resume_message(transport: AsyncMock) -> None:
+    """HUD Stop does not cancel a posted step, but blocks the next step and new observation."""
+    provider = _EndingProvider()
+    bridge = provider.bridge = _granting_bridge(provider, [NOW_SECONDS])
+    bridge.grant_local_control(computer=True)
+    assert await _app_error(bridge, transport, "get_app_state", OTHER_APP_ID, 1) is None
+    state_id = _response(transport).result["state"]["state_id"]
+    provider.calls.clear()
+
+    step = {"action": "click", "x": 10, "y": 10, "button": "left"}
+    await _send(bridge, "batch", 2, app=OTHER_APP_ID, state_id=state_id, steps=[step, step])
+
+    response = _response(transport)
+    assert response.ok
+    assert response.result["action_outcome"] == "partial"
+    assert response.result["completed_steps"] == 1
+    assert response.result["failed_step"]["error"] == (
+        "Whole-computer control is no longer active. Ask the user to resume control."
+    )
+    assert "state" not in response.result
+    assert response.screenshot is None
+    assert [name for name, _ in provider.calls] == ["click"]
+    bridge.close()
 
 
 @pytest.mark.asyncio
@@ -3348,7 +3373,6 @@ async def test_computer_scope_targets_every_app_but_mindroom(transport: AsyncMoc
     await _handle(bridge, _event(_command("status", request_id="r20", sequence=20)))
     assert _response(transport).result["bridge"]["control_scope"] == "computer"
     assert "control_lease_expires_at_ms" not in _response(transport).result["bridge"]
-    assert provider.all_apps is True
     assert "chat.mindroom.menubar" not in repr(provider.calls)
 
 
@@ -3378,7 +3402,6 @@ async def test_computer_scope_ends_with_its_grant(transport: AsyncMock, ending: 
     assert provider.calls == calls
     await _handle(bridge, _event(_command("list_apps", request_id="r3", sequence=3)))
     assert _response(transport).result["apps"] == [DesktopApp(APP_ID, "Editor", True).to_result()]
-    assert provider.all_apps is False
 
 
 @pytest.mark.asyncio
@@ -6241,7 +6264,7 @@ async def test_batch_wait_for_does_not_repoll_after_computer_scope_revoke(
     )
     response = _response(transport)
     assert not response.ok
-    assert "Access to this application ended" in (response.error or "")
+    assert response.error == "Whole-computer control is no longer active. Ask the user to resume control."
     assert provider.calls == [("get_app_state", OTHER_APP_ID)]
     bridge.close()
 

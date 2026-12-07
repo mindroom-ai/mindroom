@@ -10,8 +10,9 @@ import unicodedata
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Protocol
 
-from mindroom.desktop import macos_capture, macos_imageio, macos_input, macos_paste, os_safety
+from mindroom.desktop import macos_capture, macos_imageio, macos_input, macos_paste
 from mindroom.desktop.accessibility import (
+    PRIMARY_SCREEN_APP_ID,
     AccessibilityActionOutcomeUnknownError,
     AccessibilityBackend,
     AccessibilityCapture,
@@ -23,6 +24,7 @@ from mindroom.desktop.accessibility import (
     DesktopApp,
     DesktopRect,
     KeyboardTarget,
+    app_access_refusal,
     create_accessibility_backend,
     rect_inside,
 )
@@ -34,7 +36,7 @@ from mindroom.desktop.input import (
     normalize_key_chord,
 )
 from mindroom.desktop.native_config import MAX_JPEG_QUALITY, MIN_JPEG_QUALITY
-from mindroom.desktop.os_safety import UserInterruptedError, protected_security_app_error, tag_macos_synthetic_event
+from mindroom.desktop.os_safety import DesktopGUIError, UserInterruptedError, tag_macos_synthetic_event
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -48,7 +50,7 @@ class BackgroundClickEffectUnverifiedError(AccessibilityActionOutcomeUnknownErro
     """Background click events were posted, but their effect could not be verified."""
 
 
-class DesktopProviderError(RuntimeError):
+class DesktopProviderError(DesktopGUIError):
     """One local desktop operation was rejected or failed."""
 
 
@@ -133,10 +135,6 @@ class DesktopProvider(Protocol):
 
     def status(self) -> dict[str, object]:
         """Return coarse screen, cursor, and accessibility status."""
-        ...
-
-    def set_all_apps(self, enabled: bool) -> None:
-        """Extend app targeting from the saved apps to every app but MindRoom's own, or end that."""
         ...
 
     def list_apps(self) -> list[DesktopApp]:
@@ -413,10 +411,6 @@ class PyAutoGuiDesktopProvider:
             "displays": displays,
         }
 
-    def set_all_apps(self, enabled: bool) -> None:
-        """Follow the bridge's live control scope: every app but MindRoom's own, or only the saved ones."""
-        self._accessibility.all_apps = enabled
-
     def reset_ax_enablements(self) -> int:
         """Restore any per-app macOS AX enablement attributes flipped during this session."""
         reset = getattr(self._accessibility, "reset_ax_enablements", None)
@@ -504,8 +498,8 @@ class PyAutoGuiDesktopProvider:
         screen_height: int,
     ) -> tuple[macos_imageio.EncodedCapture | None, PillowImage | None]:
         _validate_region(region, screen_width=screen_width, screen_height=screen_height)
-        if (blocked := os_safety.find_visible_protected_security_app()) is not None:
-            raise DesktopProviderError(protected_security_app_error(blocked, via_primary_screen=True))
+        if refusal := app_access_refusal(PRIMARY_SCREEN_APP_ID):
+            raise DesktopProviderError(refusal)
         encoded: macos_imageio.EncodedCapture | None = None
         image: PillowImage | None = None
         if self._capture_screen is _capture_macos_primary_screen:
@@ -524,8 +518,8 @@ class PyAutoGuiDesktopProvider:
             right = round((region.x + region.width) * source_width / screen_width)
             bottom = round((region.y + region.height) * source_height / screen_height)
             image = image.crop((left, top, right, bottom))
-        if (blocked := os_safety.find_visible_protected_security_app()) is not None:
-            raise DesktopProviderError(protected_security_app_error(blocked, via_primary_screen=True))
+        if refusal := app_access_refusal(PRIMARY_SCREEN_APP_ID):
+            raise DesktopProviderError(refusal)
         return encoded, image
 
     def _capture_target_window_region(

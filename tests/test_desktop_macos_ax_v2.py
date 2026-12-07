@@ -2016,7 +2016,6 @@ def test_provider_screenshot_uses_imageio_fast_path_and_falls_back_to_pillow(
     region = DesktopRect(100, 50, 800, 600)
     state = AccessibilityState("s1", APP_ID, "Editor", region, (), False)
     fake_ax = SimpleNamespace(
-        all_apps=False,
         prepare_capture=lambda _app, _sid: SimpleNamespace(
             state=state,
             process_id=42,

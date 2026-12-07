@@ -7,11 +7,11 @@ import time
 from dataclasses import replace
 from typing import TYPE_CHECKING, cast
 
-from mindroom.desktop import os_safety
 from mindroom.desktop.accessibility import (
     PRIMARY_SCREEN_APP_ID,
     AccessibilityError,
     BoundedBackoff,
+    app_access_refusal,
     matches_wait_condition,
 )
 from mindroom.desktop.command_parameters import (
@@ -31,6 +31,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
     from mindroom.desktop.accessibility import AccessibilityState
+    from mindroom.desktop.os_safety import AppAccessRefusal
     from mindroom.desktop.protocol import DesktopAction, DesktopCommand
     from mindroom.desktop.provider import DesktopProvider
 
@@ -154,10 +155,6 @@ def _parse_batch_wait_for_parameters(
     return text, role, absent, resolved_timeout_ms, effective_window_id
 
 
-def _screen_lock_warning() -> str | None:
-    return os_safety.SCREEN_LOCKED_ERROR if os_safety.is_macos_screen_locked() else None
-
-
 async def _execute_batch_wait_for(
     provider: DesktopProvider,
     *,
@@ -168,7 +165,7 @@ async def _execute_batch_wait_for(
     monotonic_clock: Callable[[], float],
     deadline_monotonic: float | None,
     is_interrupted: Callable[[], bool] | None,
-    check_wait: Callable[[], str | None],
+    check_wait: Callable[[], AppAccessRefusal | str | None] | None,
 ) -> None:
     text, role, absent, resolved_timeout_ms, effective_window_id = _parse_batch_wait_for_parameters(
         app_id,
@@ -187,8 +184,9 @@ async def _execute_batch_wait_for(
 
     def check_poll() -> None:
         _raise_if_interrupted(is_interrupted)
-        if (warning := check_wait()) is not None:
-            raise AccessibilityError(warning)
+        error = app_access_refusal(app_id) if check_wait is None else check_wait()
+        if error is not None:
+            raise AccessibilityError(error)
 
     last_state: AccessibilityState | None = None
     while True:
@@ -234,7 +232,7 @@ async def execute_batch_step(
     monotonic_clock: Callable[[], float] = time.monotonic,
     deadline_monotonic: float | None = None,
     pinned_window_id: int | None = None,
-    check_wait: Callable[[], str | None] = _screen_lock_warning,
+    check_wait: Callable[[], AppAccessRefusal | str | None] | None = None,
 ) -> None:
     """Run one pre-validated batch step: semantic action, fallback input, wait_for, or bounded wait."""
     if step_action == "wait":

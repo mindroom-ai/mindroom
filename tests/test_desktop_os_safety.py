@@ -1361,7 +1361,6 @@ def _make_macos_chunked_input_bridge(
 
     class _FakeMacAccessibility:
         def __init__(self) -> None:
-            self.all_apps = False
             self._count = 0
 
         def availability(self) -> dict[str, object]:
@@ -2211,7 +2210,6 @@ def test_provider_paste_aborts_on_escape_and_restores_clipboard(monkeypatch: pyt
         return True
 
     fake_ax = SimpleNamespace(
-        all_apps=False,
         prepare_keyboard=lambda _app, _sid, **_kw: KeyboardTarget(
             guard=lambda: None,
             process_id=42,
@@ -2363,7 +2361,6 @@ def test_primary_screen_fast_capture_enforces_pre_and_post_protected_app_guards(
         False,
     )
     fake_ax = SimpleNamespace(
-        all_apps=False,
         prepare_capture=lambda _app, _sid: AccessibilityCapture(screen_state, None),
     )
     provider = PyAutoGuiDesktopProvider(
@@ -2643,15 +2640,20 @@ async def test_bridge_stop_keeps_escape_monitor_and_sleep_assertion_armed_until_
 
 
 @pytest.mark.asyncio
-async def test_bridge_batch_screen_lock_skips_follow_up_and_observe_fails_closed(
+@pytest.mark.parametrize("block", ["screen_lock", "password_manager"])
+async def test_bridge_batch_access_refusal_skips_follow_up(
     monkeypatch: pytest.MonkeyPatch,
+    block: str,
 ) -> None:
-    """When step 0 mutates and the screen locks before step 1, ZERO follow-up AX or screenshot calls happen."""
+    """After a policy refusal, preserve the partial receipt without any follow-up AX or screenshot."""
     transport = _stub_bridge_transport(monkeypatch)
     locked = False
     monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: locked)
 
-    class _LockingProvider(FakeProvider):
+    blocked_app = "com.1password.1password"
+    backend = _ScreenshotOnlyAccessibilityBackend(frozenset({blocked_app}), lambda: (800, 600))
+
+    class _BlockingProvider(FakeProvider):
         def click_element(
             self,
             *,
@@ -2663,6 +2665,9 @@ async def test_bridge_batch_screen_lock_skips_follow_up_and_observe_fails_closed
             is_interrupted: Callable[[], bool] | None = None,
         ) -> None:
             nonlocal locked
+            if block == "password_manager" and self.calls:
+                # Simulate a lower-layer refusal on the second step; the bridge's own target is still allowed.
+                backend.get_app_state(blocked_app)
             super().click_element(
                 app_id=app_id,
                 state_id=state_id,
@@ -2671,9 +2676,9 @@ async def test_bridge_batch_screen_lock_skips_follow_up_and_observe_fails_closed
                 modifiers=modifiers,
                 is_interrupted=is_interrupted,
             )
-            locked = True
+            locked = block == "screen_lock"
 
-    provider = _LockingProvider()
+    provider = _BlockingProvider()
     bridge = DesktopBridge(
         client=object(),
         provider=provider,
@@ -2719,17 +2724,20 @@ async def test_bridge_batch_screen_lock_skips_follow_up_and_observe_fails_closed
         assert resp.result["completed_steps"] == 1
         assert resp.result["total_steps"] == 2
         assert resp.result["failed_step"]["index"] == 1
-        assert resp.result["failed_step"]["error"] == SCREEN_LOCKED_ERROR
         assert resp.result["follow_up_state"] == "skipped"
+        assert resp.result["failed_step"]["error"] == (
+            SCREEN_LOCKED_ERROR if block == "screen_lock" else protected_security_app_error(blocked_app)
+        )
         assert "state" not in resp.result
         assert resp.screenshot is None
         assert [call[0] for call in provider.calls] == ["click_element"]
 
-        # Direct _observe_follow_up_state also fails closed without touching provider.get_app_state.
-        provider.calls.clear()
-        with pytest.raises(DesktopProviderError, match="Screen is locked"):
-            await bridge._observe_follow_up_state(APP_ID, include_elements=True, pinned_window_id=None)
-        assert provider.calls == []
+        if block == "screen_lock":
+            # A follow-up guard must also fail closed without touching provider.get_app_state.
+            provider.calls.clear()
+            with pytest.raises(DesktopProviderError, match="Screen is locked"):
+                await bridge._observe_follow_up_state(APP_ID, include_elements=True, pinned_window_id=None)
+            assert provider.calls == []
     finally:
         bridge.close()
 

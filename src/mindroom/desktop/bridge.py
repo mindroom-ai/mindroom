@@ -17,7 +17,6 @@ from importlib.metadata import version as package_version
 from typing import TYPE_CHECKING, Literal, cast
 
 from mindroom.browser.input_authority import BROWSER_INPUT_GUARD, BrowserInputDeniedError, BrowserInputGuard
-from mindroom.desktop import os_safety
 from mindroom.desktop.accessibility import (
     PRIMARY_SCREEN_APP_ID,
     AccessibilityActionOutcomeUnknownError,
@@ -26,7 +25,9 @@ from mindroom.desktop.accessibility import (
     AccessibilityScrollPartialError,
     AccessibilityWindowChangedError,
     BoundedBackoff,
+    app_access_refusal,
     app_targetable,
+    desktop_app_scope,
     matches_wait_condition,
     state_fingerprint,
 )
@@ -63,14 +64,13 @@ from mindroom.desktop.observations import (
     redact_accessibility_state,
 )
 from mindroom.desktop.os_safety import (
-    SCREEN_LOCKED_ERROR,
     USER_INTERRUPTED_ERROR,
+    AppAccessRefusal,
+    DesktopGUIError,
     DisplaySleepAssertion,
     EscapeInterruptMonitor,
     UserInterruptedError,
-    is_protected_app,
     per_app_guidance_hint,
-    protected_security_app_error,
 )
 from mindroom.desktop.protocol import (
     DESKTOP_APP_ACTIONS,
@@ -1103,15 +1103,21 @@ class DesktopBridge:
                 if key not in {"observation", "settle_ms"}
             },
         )
-        execution = await self._execute_safely(replace(prepared, command=execution_command), controller_key)
-        return await self._execution_response(
-            command,
-            execution,
-            prepared.mode,
-            controller_key,
-            settle_ms=prepared.settle_ms,
-            settle_ms_supplied=prepared.settle_ms_supplied,
+        scope = (
+            desktop_app_scope(lambda: self._computer_scope(controller_key))
+            if command.action in DESKTOP_APP_ACTIONS or command.action == "list_apps"
+            else nullcontext()
         )
+        with scope:
+            execution = await self._execute_safely(replace(prepared, command=execution_command), controller_key)
+            return await self._execution_response(
+                command,
+                execution,
+                prepared.mode,
+                controller_key,
+                settle_ms=prepared.settle_ms,
+                settle_ms_supplied=prepared.settle_ms_supplied,
+            )
 
     def _shell_start_queued(self, command: DesktopCommand, controller_key: str) -> bool:
         entry = self._journal.get(command.request_id, controller_key)
@@ -1323,8 +1329,7 @@ class DesktopBridge:
                 self._invalidate_app_diff_bases_for_command(command)
             return self._unknown_control_response(command, reason=str(exc))
         except (
-            AccessibilityError,
-            DesktopProviderError,
+            DesktopGUIError,
             DesktopProtocolError,
             PlaywrightBrowserError,
             DesktopFilesystemError,
@@ -1469,13 +1474,10 @@ class DesktopBridge:
             allow_diff=execution.allow_diff and obs.warning is None,
         )
 
-    def _require_safe_observation(self, app_id: str) -> None:
-        if os_safety.is_macos_screen_locked():
-            raise DesktopProviderError(SCREEN_LOCKED_ERROR)
-        if is_protected_app(app_id):
-            raise DesktopProviderError(protected_security_app_error(app_id))
-        if app_id == PRIMARY_SCREEN_APP_ID and (blocked := os_safety.find_visible_protected_security_app()) is not None:
-            raise DesktopProviderError(protected_security_app_error(blocked, via_primary_screen=True))
+    @staticmethod
+    def _require_safe_observation(app_id: str) -> None:
+        if refusal := app_access_refusal(app_id):
+            raise DesktopProviderError(refusal)
 
     async def _observe_follow_up_state(
         self,
@@ -1489,45 +1491,32 @@ class DesktopBridge:
     ) -> _FollowUpObservation:
         self._require_safe_observation(app_id)
         provider = self._required_gui_provider()
-        if pinned_window_id is not None:
-            try:
-                state = await asyncio.to_thread(
-                    provider.get_app_state,
-                    app_id,
-                    include_elements=include_elements,
-                    window_id=pinned_window_id,
-                    previous_fingerprint=previous_fingerprint,
-                    wait_budget_ms=wait_budget_ms,
-                    deadline_monotonic=deadline_monotonic,
-                )
-            except AccessibilityError:
-                self._require_safe_observation(app_id)
-                fallback_state = await asyncio.to_thread(
-                    provider.get_app_state,
-                    app_id,
-                    include_elements=include_elements,
-                    window_id=None,
-                    deadline_monotonic=deadline_monotonic,
-                )
-                self._require_safe_observation(app_id)
-                return _FollowUpObservation(
-                    fallback_state,
-                    None,
-                    warning=f"Pinned window {pinned_window_id} closed; follow-up fell back to the active window.",
-                )
+        warning = None
+        try:
+            state = await asyncio.to_thread(
+                provider.get_app_state,
+                app_id,
+                include_elements=include_elements,
+                window_id=pinned_window_id,
+                previous_fingerprint=previous_fingerprint,
+                wait_budget_ms=wait_budget_ms,
+                deadline_monotonic=deadline_monotonic,
+            )
+        except AccessibilityError as exc:
+            if pinned_window_id is None or exc.refusal is not None:
+                raise
             self._require_safe_observation(app_id)
-            return _FollowUpObservation(state, pinned_window_id)
-        state = await asyncio.to_thread(
-            provider.get_app_state,
-            app_id,
-            include_elements=include_elements,
-            window_id=None,
-            previous_fingerprint=previous_fingerprint,
-            wait_budget_ms=wait_budget_ms,
-            deadline_monotonic=deadline_monotonic,
-        )
+            state = await asyncio.to_thread(
+                provider.get_app_state,
+                app_id,
+                include_elements=include_elements,
+                window_id=None,
+                deadline_monotonic=deadline_monotonic,
+            )
+            warning = f"Pinned window {pinned_window_id} closed; follow-up fell back to the active window."
+            pinned_window_id = None
         self._require_safe_observation(app_id)
-        return _FollowUpObservation(state, None)
+        return _FollowUpObservation(state, pinned_window_id, warning=warning)
 
     async def _retry_follow_up_capture(
         self,
@@ -1691,9 +1680,7 @@ class DesktopBridge:
 
     def _policy_error(self, command: DesktopCommand, controller_key: str) -> str | None:
         now_ms = round(self.clock() * 1000)
-        app_id = command.parameters.get("app")
         controller_entry = self._controllers.get(controller_key)
-        error: str | None
         if command.issued_at_ms > now_ms + _MAX_FUTURE_SKEW_MS:
             error = "Desktop command was issued too far in the future."
         elif command.expires_at_ms <= now_ms:
@@ -1704,24 +1691,16 @@ class DesktopBridge:
             error = self._local_capability_error(command.action)
         elif command.action in DESKTOP_BROWSER_ACTIONS:
             error = self._browser_policy_error(command, controller_key)
-        elif command.action in DESKTOP_APP_ACTIONS and isinstance(app_id, str) and is_protected_app(app_id):
-            error = protected_security_app_error(app_id)
-        elif command.action in DESKTOP_APP_ACTIONS and not (
-            isinstance(app_id, str)
-            and app_targetable(app_id, self.policy.allowed_app_ids, all_apps=self._computer_scope(controller_key))
-        ):
-            if (
-                isinstance(app_id, str)
-                and self._computer_control_ended(controller_key)
-                and app_targetable(app_id, self.policy.allowed_app_ids, all_apps=True)
-            ):
-                error = "Whole-computer control is no longer active. Ask the user to resume control."
-            else:
-                error = "Desktop command must target an application in the local allowlist."
-        elif command.action in DESKTOP_CONTROL_ACTIONS:
-            error = self._control_policy_error(controller_key)
         else:
-            error = None
+            if command.action in DESKTOP_APP_ACTIONS:
+                app_id = command.parameters.get("app")
+                if refusal := self._app_access_refusal(
+                    app_id if isinstance(app_id, str) else None,
+                    controller_key,
+                    check_screen=False,
+                ):
+                    return refusal.message
+            error = self._control_policy_error(controller_key) if command.action in DESKTOP_CONTROL_ACTIONS else None
         return error
 
     def _control_policy_error(self, controller_key: str | None = None, *, esc_interruptible: bool = True) -> str | None:
@@ -1775,7 +1754,6 @@ class DesktopBridge:
         with self._agent_input() if command.action in DESKTOP_CONTROL_ACTIONS else nullcontext():
             if command.action in DESKTOP_BROWSER_ACTIONS:
                 return await self._execute_browser(command, controller_key)
-            self._live_scope(controller_key)
             return await self._execute_desktop(prepared, controller_key)
 
     def _cancel_queued_shell_start(self, kill: DesktopCommand, controller_key: str, request_id: str) -> bool:
@@ -1982,7 +1960,7 @@ class DesktopBridge:
             apps = await asyncio.to_thread(self.provider.list_apps) if self.provider is not None else []
             # Computer scope lists every running Dock app, so the reply keeps the prefix that fits, primary screen first.
             listed = sorted(
-                (app.to_result() for app in apps if not is_protected_app(app.app_id)),
+                (app.to_result() for app in apps if self._observation_allowed(app.app_id, controller_key)),
                 key=lambda app: app["id"] != PRIMARY_SCREEN_APP_ID,
             )
 
@@ -1990,16 +1968,12 @@ class DesktopBridge:
                 return {"apps": listed[: len(listed) - dropped], "apps_truncated": dropped > 0}
 
             return _Execution(reply(leftmost_fitting(command, 0, len(listed), reply)))
-        provider = self._gui_provider_for_action(command, mode=mode)
-        return await self._execute_gui_action(provider, prepared, controller_key)
-
-    async def _execute_gui_action(
-        self,
-        provider: DesktopProvider,
-        prepared: _PreparedCommand,
-        controller_key: str,
-    ) -> _Execution | DesktopResponse:
-        command = prepared.command
+        provider = self._required_gui_provider()
+        if permission_error := self._gui_permission_error(command, mode=mode):
+            # Keep the lock refusal first, but report missing TCC before probing primary-screen visibility.
+            raise DesktopProviderError(app_access_refusal() or permission_error)
+        if refusal := self._app_access_refusal(required_str_parameter(parameters, "app"), controller_key):
+            raise DesktopProviderError(refusal)
         if command.action == "launch_app":
             return await self._launch_app(provider, command, command.parameters, controller_key)
         if command.action in _READ_STATE_PARAMETERS:
@@ -2184,6 +2158,7 @@ class DesktopBridge:
                 if pre_error is not None:
                     return self._batch_safe_failure(
                         command,
+                        controller_key,
                         app_id=app_id,
                         completed_steps=completed_steps,
                         had_side_effect=had_side_effect,
@@ -2296,7 +2271,7 @@ class DesktopBridge:
                 monotonic_clock=self.monotonic_clock,
                 deadline_monotonic=deadline_monotonic,
                 pinned_window_id=pinned_window_id,
-                check_wait=lambda: self._wait_for_blocked_warning(app_id, command, controller_key),
+                check_wait=lambda: self._wait_for_blocked_error(app_id, command, controller_key),
             )
         except (UserInterruptedError, AccessibilityActionOutcomeUnknownError) as exc:
             if isinstance(exc, UserInterruptedError) or (
@@ -2321,19 +2296,20 @@ class DesktopBridge:
                 total_steps=total_steps,
                 failed_step={"index": index, "action": step.action},
             )
-        except (AccessibilityError, DesktopProviderError, DesktopProtocolError) as exc:
+        except (DesktopGUIError, DesktopProtocolError) as exc:
             if isinstance(exc, AccessibilityError):
                 self._observations.invalidate_diff_bases(app_id)
             partial_scroll = isinstance(exc, AccessibilityScrollPartialError)
             return self._batch_safe_failure(
                 command,
+                controller_key,
                 app_id=app_id,
                 completed_steps=completed_steps,
                 had_side_effect=had_side_effect or partial_scroll,
                 total_steps=total_steps,
                 failed_index=index,
                 failed_action=step.action,
-                error=str(exc),
+                error=(exc.refusal if isinstance(exc, DesktopGUIError) else None) or str(exc),
                 pinned_window_id=step.pinned_window_id if partial_scroll else pinned_window_id,
                 blocking_sheet=exc if isinstance(exc, AccessibilityBlockingSheetError) else None,
             )
@@ -2381,26 +2357,12 @@ class DesktopBridge:
         *,
         app_id: str,
         step: ResolvedBatchStep,
-    ) -> str | None:
+    ) -> AppAccessRefusal | str | None:
         error = self._control_policy_error(controller_key)
-        if error is None and is_protected_app(app_id):
-            error = protected_security_app_error(app_id)
-        elif error is None and os_safety.is_macos_screen_locked():
-            error = SCREEN_LOCKED_ERROR
-        elif (
-            error is None
-            and app_id == PRIMARY_SCREEN_APP_ID
-            and (blocked := os_safety.find_visible_protected_security_app()) is not None
-        ):
-            error = protected_security_app_error(blocked, via_primary_screen=True)
-        elif error is None and not app_targetable(
-            app_id,
-            self.policy.allowed_app_ids,
-            all_apps=self._live_scope(controller_key),
-        ):
-            error = "Desktop command must target an application in the local allowlist."
-        if error is not None:
+        if error == USER_INTERRUPTED_ERROR:
             return error
+        if blocked := self._app_access_refusal(app_id, controller_key) or error:
+            return blocked
         now_ms = round(self.clock() * 1000)
         if now_ms >= command.expires_at_ms:
             return "Desktop command expired before local execution."
@@ -2437,6 +2399,7 @@ class DesktopBridge:
     def _batch_safe_failure(
         self,
         command: DesktopCommand,
+        controller_key: str,
         *,
         app_id: str,
         completed_steps: int,
@@ -2444,7 +2407,7 @@ class DesktopBridge:
         total_steps: int,
         failed_index: int,
         failed_action: str,
-        error: str,
+        error: AppAccessRefusal | str,
         pinned_window_id: int | None = None,
         blocking_sheet: AccessibilityBlockingSheetError | None = None,
     ) -> _Execution | DesktopResponse:
@@ -2456,7 +2419,7 @@ class DesktopBridge:
                 total_steps=total_steps,
                 action_outcome="partial" if had_side_effect else "not_sent",
             )
-        error_text = self._with_shell_hint(error)
+        error_text = self._with_shell_hint(str(error))
         result: dict[str, object] = {"refusal_reason": "blocking_sheet"} if blocking_sheet is not None else {}
         if not had_side_effect and not (blocking_sheet is not None and blocking_sheet.input_sent):
             if blocking_sheet is not None:
@@ -2473,29 +2436,15 @@ class DesktopBridge:
             total_steps=total_steps,
             failed_step={"index": failed_index, "action": failed_action, "error": error_text},
         )
-        skip_follow_up = (
-            _is_security_block_error(error)
-            or is_protected_app(app_id)
-            or os_safety.is_macos_screen_locked()
-            or (app_id == PRIMARY_SCREEN_APP_ID and os_safety.find_visible_protected_security_app() is not None)
-        )
-        if skip_follow_up:
-            warning = (
-                f"Desktop batch completed {completed_steps} of {total_steps} steps before step {failed_index} "
-                f"({failed_action}) failed: {error_text} Do not repeat the completed steps automatically; "
-                "no follow-up observation was taken. Request get_app_state once access is safe before deciding the next step."
-            )
-            return success_response(
-                command,
-                result={**result, "follow_up_state": "skipped", "warning": warning},
-            )
         warning = (
             f"Desktop batch completed {completed_steps} of {total_steps} steps before step {failed_index} "
             f"({failed_action}) failed: {error_text} Do not repeat the completed steps automatically; "
-            f"{_BATCH_FOLLOW_UP_ADVICE}"
         )
+        if isinstance(error, AppAccessRefusal) or self._app_access_refusal(app_id, controller_key):
+            warning += "no follow-up observation was taken. Request get_app_state once access is safe before deciding the next step."
+            return success_response(command, result={**result, "follow_up_state": "skipped", "warning": warning})
         return _Execution(
-            {**result, "warning": warning},
+            {**result, "warning": warning + _BATCH_FOLLOW_UP_ADVICE},
             follow_up_app=app_id,
             pinned_window_id=pinned_window_id,
             allow_diff=False,
@@ -2545,11 +2494,11 @@ class DesktopBridge:
             deadline=wait_deadline,
         )
         matched = False
-        blocked_warning: str | None = None
+        blocked_error: AppAccessRefusal | str | None = None
         last_state: AccessibilityState | None = None
         while True:
-            blocked_warning = self._wait_for_blocked_warning(app_id, command, controller_key)
-            if blocked_warning is not None:
+            blocked_error = self._wait_for_blocked_error(app_id, command, controller_key)
+            if blocked_error is not None:
                 last_state = None
                 break
             poll_deadline = min(wait_deadline, self._poll_deadline_monotonic(command, mode=mode))
@@ -2563,8 +2512,8 @@ class DesktopBridge:
                 deadline_monotonic=poll_deadline,
                 replace_state_id=None if last_state is None else last_state.state_id,
             )
-            blocked_warning = self._wait_for_blocked_warning(app_id, command, controller_key)
-            if blocked_warning is not None:
+            blocked_error = self._wait_for_blocked_error(app_id, command, controller_key)
+            if blocked_error is not None:
                 last_state = None
                 break
             last_state = polled
@@ -2580,10 +2529,13 @@ class DesktopBridge:
             await self.sleep(delay)
         elapsed_ms = max(0, round((self.monotonic_clock() - started_at) * 1000))
         result: dict[str, object] = {"action": command.action, "matched": matched, "elapsed_ms": elapsed_ms}
-        if blocked_warning is not None or last_state is None:
-            result["warning"] = (
-                blocked_warning or "Access to this application ended before a new observation; none was taken."
-            )
+        if blocked_error is not None or last_state is None:
+            warning = blocked_error
+            if isinstance(blocked_error, AppAccessRefusal):
+                warning = (
+                    None if blocked_error.reason in {"allowlist", "computer_control_ended"} else blocked_error.message
+                )
+            result["warning"] = warning or "Access to this application ended before a new observation; none was taken."
             return _Execution(result)
         if not matched and absent and last_state.truncated:
             result["warning"] = "Accessibility tree was truncated; absence could not be confirmed."
@@ -2593,16 +2545,14 @@ class DesktopBridge:
             pinned_window_id=pinned_window_id,
         )
 
-    def _wait_for_blocked_warning(
+    def _wait_for_blocked_error(
         self,
         app_id: str,
         command: DesktopCommand,
         controller_key: str,
-    ) -> str | None:
-        if os_safety.is_macos_screen_locked():
-            return SCREEN_LOCKED_ERROR
-        if not app_targetable(app_id, self.policy.allowed_app_ids, all_apps=self._live_scope(controller_key)):
-            return "Access to this application ended before a new observation; none was taken."
+    ) -> AppAccessRefusal | str | None:
+        if refusal := self._app_access_refusal(app_id, controller_key):
+            return refusal
         if round(self.clock() * 1000) >= command.expires_at_ms:
             return "The desktop command expired before wait_for could finish; no observation was retained."
         return None
@@ -2618,25 +2568,6 @@ class DesktopBridge:
         if provider is None:
             msg = "Desktop GUI is unavailable."
             raise DesktopProtocolError(msg)
-        return provider
-
-    def _gui_provider_for_action(
-        self,
-        command: DesktopCommand,
-        *,
-        mode: DesktopObservationMode,
-    ) -> DesktopProvider:
-        provider = self._required_gui_provider()
-        if os_safety.is_macos_screen_locked():
-            raise DesktopProviderError(SCREEN_LOCKED_ERROR)
-        permission_error = self._gui_permission_error(command, mode=mode)
-        if permission_error is not None:
-            raise DesktopProviderError(permission_error)
-        if (
-            command.parameters.get("app") == PRIMARY_SCREEN_APP_ID
-            and (blocked := os_safety.find_visible_protected_security_app()) is not None
-        ):
-            raise DesktopProviderError(protected_security_app_error(blocked, via_primary_screen=True))
         return provider
 
     async def _status_execution(self, command: DesktopCommand, controller_key: str) -> _Execution:
@@ -2842,16 +2773,23 @@ class DesktopBridge:
             items = list(self._control_grants.items())
         return any(grant.computer and self._grant_active(grant) for key, grant in items if key in self._controllers)
 
-    def _computer_control_ended(self, controller_key: str) -> bool:
+    def _app_access_refusal(
+        self,
+        app_id: str | None,
+        controller_key: str,
+        *,
+        check_screen: bool = True,
+    ) -> AppAccessRefusal | None:
         with self._control_lock:
-            return controller_key in self._revoked_computer_controllers
-
-    def _live_scope(self, controller_key: str) -> bool:
-        """Give the provider, which checks every target itself, the scope live control has right now."""
-        all_apps = self._computer_scope(controller_key)
-        if self.provider is not None:
-            self.provider.set_all_apps(all_apps)
-        return all_apps
+            all_apps = self._computer_scope(controller_key)
+            computer_control_ended = controller_key in self._revoked_computer_controllers
+        return app_access_refusal(
+            app_id,
+            allowed_app_ids=self.policy.allowed_app_ids,
+            all_apps=all_apps,
+            computer_control_ended=computer_control_ended,
+            check_screen=check_screen,
+        )
 
     def _observation_allowed(self, app_id: str, controller_key: str) -> bool:
         return app_targetable(app_id, self.policy.allowed_app_ids, all_apps=self._computer_scope(controller_key))
@@ -3084,7 +3022,7 @@ class DesktopBridge:
         controller_key: str,
     ) -> DesktopResponse | None:
         """Return the receipt alone if the app is no longer in scope."""
-        if app_targetable(app_id, self.policy.allowed_app_ids, all_apps=self._live_scope(controller_key)):
+        if self._observation_allowed(app_id, controller_key):
             return None
         return success_response(command, result=_without_app_observation(result))
 
@@ -3261,14 +3199,6 @@ class DesktopBridge:
             error=error,
             result=result or {},
         )
-
-
-def _is_security_block_error(error: str) -> bool:
-    return (
-        error == SCREEN_LOCKED_ERROR
-        or "protected macOS security app" in error
-        or "whether a protected security app is visible" in error
-    )
 
 
 def _focus_preserving_drop_order(state: AccessibilityState) -> list[int]:
