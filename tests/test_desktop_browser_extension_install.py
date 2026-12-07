@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
+
+import pytest
 
 from mindroom.desktop.browser_extension_install import inspect_browser_extension, install_browser_extension
 
@@ -70,3 +73,40 @@ def test_install_reports_partial_failure_and_read_only_inspection_checks_registr
     }
     assert json.loads(registration.read_text(encoding="utf-8")) == wrong_origins
     assert chrome.is_file()
+
+
+@pytest.mark.parametrize("custom_dir", [False, True])
+def test_inspection_rejects_a_managed_launcher_with_missing_python(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    custom_dir: bool,
+) -> None:
+    """An executable wrapper cannot launch the host if the venv it names disappears."""
+    (tmp_path / ".config" / "chromium").mkdir(parents=True)
+    interpreter = tmp_path / "venv with 'quotes'" / "bin" / "python"
+    interpreter.parent.mkdir(parents=True)
+    interpreter.symlink_to(sys.executable)
+    monkeypatch.setattr(sys, "executable", str(interpreter))
+
+    extension_dir = tmp_path / "custom" / "extension" if custom_dir else None
+    installed = install_browser_extension(home=tmp_path, platform="linux", extension_dir=extension_dir)
+    assert installed.inspection["browsers"][0]["state"] == "ready"
+    interpreter.unlink()
+
+    assert installed.host_executable.is_file()
+    browser = inspect_browser_extension(home=tmp_path, platform="linux")["browsers"][0]
+    assert browser["state"] == "invalid"
+    assert browser["error"] is not None
+    assert browser["error"]["code"] == "invalid_host"
+
+
+def test_inspection_does_not_claim_readiness_for_custom_hosts(tmp_path: Path) -> None:
+    """An executable custom host can be registered, but its launcher is not verified."""
+    (tmp_path / ".config" / "chromium").mkdir(parents=True)
+    custom = tmp_path / "custom-host"
+    custom.symlink_to(sys.executable)
+    installed = install_browser_extension(home=tmp_path, platform="linux", host_executable=custom)
+    browser = inspect_browser_extension(home=tmp_path, platform="linux")["browsers"][0]
+    assert browser == installed.inspection["browsers"][0]
+    assert browser["state"] == "unverified"
+    assert browser["error"] is None

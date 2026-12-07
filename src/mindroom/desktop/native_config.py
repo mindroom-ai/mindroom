@@ -58,7 +58,11 @@ _BROWSER_EDIT_KEYS = frozenset(
     {"enabled", "executable_path", "mode", "cdp_url", "profile_dir", "allow_private_networks", "allow_loopback"},
 )
 _BROWSER_REQUIRED_KEYS = frozenset({"enabled", "executable_path", "timeout_seconds"})
-# LEGACY_COMPAT: Accept the old, unused user_data_dir on disk and on wire edits, but never use or re-save it.
+# LEGACY_COMPAT: Deprecated browser user_data_dir.
+# Legacy format: An optional path value under browser, required as a key in disk schemas v1/v2.
+# Last legacy release: v2026.12.217 still models the path; the disk schemas are unchanged.
+# Handling: Ignore the value on load and wire edits; write null so older readers can still load new saves.
+# Coverage: tests/test_desktop_native_config.py::test_legacy_browser_user_data_dir_is_ignored_on_load_and_edit
 _LEGACY_BROWSER_KEYS = frozenset({"user_data_dir"})
 _CDP_SCHEMES = frozenset({"http", "https", "ws", "wss"})
 _LOCAL_CDP_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
@@ -825,6 +829,7 @@ def _browser_to_payload(browser: NativeBrowserConfig) -> dict[str, object]:
     payload: dict[str, object] = {
         "enabled": browser.enabled,
         "executable_path": str(browser.executable_path) if browser.executable_path else None,
+        "user_data_dir": None,  # Required by older v1/v2 readers.
         "timeout_seconds": browser.timeout_seconds,
     }
     if browser.mode != "extension":

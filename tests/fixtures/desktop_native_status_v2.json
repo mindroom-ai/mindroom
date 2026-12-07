@@ -196,20 +196,6 @@
         }
       },
       "device": {
-        "extension_installation": {
-          "browsers": [],
-          "bundled_version": "1.2.3",
-          "extension_dir": "/fixture-home/Library/Application Support/MindRoom/browser-extension",
-          "extension_error": {
-            "code": "extension_missing",
-            "message": "The unpacked extension is not installed."
-          },
-          "extension_id": "jihdpbhkelcipolllkdcioljjlipmjfo",
-          "id_matches": false,
-          "installed_extension_id": null,
-          "installed_version": null,
-          "update_available": false
-        },
         "extension_peer": {
           "attached_tab_count": 0,
           "browser_name": null,
@@ -446,20 +432,6 @@
         }
       },
       "device": {
-        "extension_installation": {
-          "browsers": [],
-          "bundled_version": "1.2.3",
-          "extension_dir": "/fixture-home/Library/Application Support/MindRoom/browser-extension",
-          "extension_error": {
-            "code": "extension_missing",
-            "message": "The unpacked extension is not installed."
-          },
-          "extension_id": "jihdpbhkelcipolllkdcioljjlipmjfo",
-          "id_matches": false,
-          "installed_extension_id": null,
-          "installed_version": null,
-          "update_available": false
-        },
         "extension_peer": {
           "attached_tab_count": 0,
           "browser_name": null,
@@ -492,20 +464,6 @@
     "zero_accounts": {
       "accounts": {},
       "device": {
-        "extension_installation": {
-          "browsers": [],
-          "bundled_version": "1.2.3",
-          "extension_dir": "/fixture-home/Library/Application Support/MindRoom/browser-extension",
-          "extension_error": {
-            "code": "extension_missing",
-            "message": "The unpacked extension is not installed."
-          },
-          "extension_id": "jihdpbhkelcipolllkdcioljjlipmjfo",
-          "id_matches": false,
-          "installed_extension_id": null,
-          "installed_version": null,
-          "update_available": false
-        },
         "extension_peer": {
           "attached_tab_count": 0,
           "browser_name": null,

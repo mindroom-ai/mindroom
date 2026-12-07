@@ -132,7 +132,7 @@ class DesktopShellRequest:
 class _InFlightRequest:
     request: DesktopShellRequest
     deadline: float
-    phase: Literal["waiting_to_settle", "awaiting_approval", "running"] = "waiting_to_settle"
+    running: bool = False
     approval_id: str | None = None
 
 
@@ -354,7 +354,7 @@ class DesktopShell:
                     "cwd": request.cwd,
                     "expires_at_ms": request.expires_at_ms,
                 }
-            if in_flight.phase == "running" and (
+            if in_flight.running and (
                 caller is None
                 or (
                     caller == (request.requester_id, request.agent_name)
@@ -488,7 +488,6 @@ class DesktopShell:
                 if self._monotonic_clock() >= deadline:
                     message = "Shell approval expired."
                     raise DesktopShellError(message)
-                in_flight.phase = "awaiting_approval"
                 in_flight.approval_id = f"approval:{uuid.uuid4().hex}"
                 self._decision = asyncio.get_running_loop().create_future()
                 return await self._decision
@@ -566,7 +565,7 @@ class DesktopShell:
             if not is_directory:
                 raise DesktopShellError(message)
             self._reserve_handle_capacity()
-            in_flight.phase = "running"
+            in_flight.running = True
             # Reply before the remote caller stops waiting; a longer command continues as a handle.
             remaining = deadline - self._monotonic_clock() - _INLINE_WAIT_SAFETY_SECONDS
             return await self._run(request, max(0.0, min(request.timeout_seconds, remaining)))
@@ -713,7 +712,7 @@ class DesktopShell:
     def cancel_disallowed_pending(self, allowed: Callable[[DesktopShellRequest], bool]) -> None:
         """Withdraw any now-disallowed approval, including one held behind agent input."""
         in_flight = self._in_flight
-        if in_flight is not None and in_flight.phase != "running" and not allowed(in_flight.request):
+        if in_flight is not None and not in_flight.running and not allowed(in_flight.request):
             self._cancel_current_request()
 
     def cancel_request(
@@ -738,7 +737,7 @@ class DesktopShell:
             request = in_flight.request
             if _matches(request.request_id, request.requester_id, request.agent_name, request.controller_key):
                 self._cancel_current_request()
-                return "killed" if in_flight.phase == "running" else "cancelled"
+                return "killed" if in_flight.running else "cancelled"
         self._sync_all_handles()
         for handle, entry in self._handles.items():
             if _matches(entry.request_id, entry.requester_id, entry.agent_name, entry.controller_key):

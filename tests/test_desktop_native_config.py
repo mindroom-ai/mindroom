@@ -45,6 +45,7 @@ def _payload(**updates: object) -> dict[str, object]:
         "browser": {
             "enabled": False,
             "executable_path": None,
+            "user_data_dir": None,
             "timeout_seconds": 90,
         },
     }
@@ -62,12 +63,18 @@ def test_native_config_round_trip_and_owner_only_mode(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("legacy_path", [None, "relative/path", "/existing/profile", {"unexpected": True}])
-def test_legacy_browser_user_data_dir_is_ignored_on_load_and_edit(tmp_path: Path, legacy_path: object) -> None:
+@pytest.mark.parametrize("version", [1, 2])
+def test_legacy_browser_user_data_dir_is_ignored_on_load_and_edit(
+    tmp_path: Path,
+    legacy_path: object,
+    version: int,
+) -> None:
     """An old user-data setting does not authorize a launch, even after selecting profile mode."""
     path = native_config_path(tmp_path)
     path.parent.mkdir(mode=0o700)
     browser = {"enabled": True, "executable_path": None, "timeout_seconds": 90, "user_data_dir": legacy_path}
-    path.write_text(json.dumps(_payload(browser=browser)), encoding="utf-8")
+    payload = _payload(browser=browser) if version == 1 else _v2_payload([], enabled=False, browser=browser)
+    path.write_text(json.dumps(payload), encoding="utf-8")
     path.chmod(0o600)
 
     loaded = load_native_config(path)
@@ -75,7 +82,9 @@ def test_legacy_browser_user_data_dir_is_ignored_on_load_and_edit(tmp_path: Path
     assert edited.browser.profile_dir is None
     assert edited.browser.mode == "profile"
     saved = save_native_config(path, edited, expected_revision=0)
-    assert "user_data_dir" not in saved.to_payload()["browser"]
+    written = json.loads(path.read_text(encoding="utf-8"))
+    assert written["v"] == version
+    assert written["browser"]["user_data_dir"] is None
     assert load_native_config(path) == saved
 
 

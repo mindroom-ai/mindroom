@@ -14,14 +14,12 @@ import sys
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
-from threading import Event
 from typing import TYPE_CHECKING, BinaryIO, Protocol, cast
 
 from yarl import URL
 
 from mindroom.desktop.account_key import desktop_account_key, is_desktop_account_key, normalize_homeserver_url
 from mindroom.desktop.browser_extension_hub import BrowserExtensionHub
-from mindroom.desktop.browser_extension_install import inspect_browser_extension
 from mindroom.desktop.command_journal import (
     DesktopCommandJournalError,
     check_controller_binding,
@@ -72,7 +70,15 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _CAPABILITIES = ("observe", "control", "browser", "files", "shell", "multi_account")
-_DEVICE_ACTIONS = frozenset({"status", "dashboard_configuration", "request_permission", "install_browser_extension"})
+_DEVICE_ACTIONS = frozenset(
+    {
+        "status",
+        "dashboard_configuration",
+        "request_permission",
+        "inspect_browser_extension",
+        "install_browser_extension",
+    },
+)
 _MAX_REGULAR_NATIVE_REQUESTS = 4
 _MAX_STOP_NATIVE_REQUESTS = 1
 # Allow the bounded launchctl (5s) and lsof (10s) checks to finish, including on stdin EOF.
@@ -185,7 +191,6 @@ class _NativeDesktopHost:
                 "helper": {"state": state, "version": self._helper_version},
                 "permissions": _permission_status(),
                 "extension_peer": self._extension_hub.status_summary(),
-                "extension_installation": inspect_browser_extension(),
             },
             "accounts": {key: self._account_status(slot) for key, slot in sorted(self._slots.accounts.items())},
         }
@@ -303,6 +308,7 @@ class _NativeDesktopHost:
             "start",
             "stop",
             "dashboard_configuration",
+            "inspect_browser_extension",
         }:
             return await self._handle_guarded(request)
         async with self._setup_lock:
@@ -368,6 +374,11 @@ class _NativeDesktopHost:
                     "The local dashboard lookup timed out.",
                     retryable=True,
                 ) from exc
+        if action == "inspect_browser_extension":
+            from mindroom.desktop.browser_extension_install import inspect_browser_extension
+
+            _expect_keys(parameters, set())
+            return {"installation": await asyncio.to_thread(inspect_browser_extension)}
         if action == "install_browser_extension":
             from mindroom.desktop.browser_extension_install import install_browser_extension
 
@@ -1266,41 +1277,41 @@ async def _login(
 
 
 async def _wait_for_sso_callback(homeserver: str, *, idp_id: str | None) -> str:
-    from mindroom.desktop.sso import receive_sso_login_token
+    from mindroom.desktop.sso import SsoCallbackReceiver
 
-    stop = Event()
-    worker = asyncio.create_task(
-        asyncio.to_thread(
-            receive_sso_login_token,
-            homeserver,
-            open_browser=True,
-            announce=lambda message: print(message, file=sys.stderr, flush=True),
-            idp_id=idp_id,
-            stop=stop,
-        ),
-    )
-    try:
-        async with asyncio.timeout(_SSO_CALLBACK_TIMEOUT_SECONDS):
-            return await asyncio.shield(worker)
-    except TimeoutError as exc:
-        raise NativeProtocolError(
-            "login_failed",
-            "Matrix SSO sign-in timed out.",
-            recovery="Start a new sign-in and finish it in your browser.",
-            retryable=True,
-        ) from exc
-    finally:
-        # Do not unlock setup until the worker has closed its listener, even on repeated cancellation.
-        stop.set()
-        drained = asyncio.gather(worker, return_exceptions=True)
-        cancelled = False
-        while not drained.done():
-            try:
-                await asyncio.shield(drained)
-            except asyncio.CancelledError:
-                cancelled = True
-        if cancelled:
-            raise asyncio.CancelledError
+    with SsoCallbackReceiver() as receiver:
+        worker = asyncio.create_task(
+            asyncio.to_thread(
+                receiver.receive_login_token,
+                homeserver,
+                open_browser=True,
+                announce=lambda message: print(message, file=sys.stderr, flush=True),
+                idp_id=idp_id,
+                background_browser=True,
+            ),
+        )
+        try:
+            async with asyncio.timeout(_SSO_CALLBACK_TIMEOUT_SECONDS):
+                return await asyncio.shield(worker)
+        except TimeoutError as exc:
+            raise NativeProtocolError(
+                "login_failed",
+                "Matrix SSO sign-in timed out.",
+                recovery="Start a new sign-in and finish it in your browser.",
+                retryable=True,
+            ) from exc
+        finally:
+            # Do not close the listener or unlock setup until the worker releases its accepted socket.
+            receiver.cancel()
+            drained = asyncio.gather(worker, return_exceptions=True)
+            cancelled = False
+            while not drained.done():
+                try:
+                    await asyncio.shield(drained)
+                except asyncio.CancelledError:
+                    cancelled = True
+            if cancelled:
+                raise asyncio.CancelledError
 
 
 async def _pair(

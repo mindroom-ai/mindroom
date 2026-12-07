@@ -66,12 +66,15 @@ class _InspectionError(TypedDict):
     message: str
 
 
+type _BrowserManifestState = Literal["ready", "unverified", "missing", "invalid", "write_failed"]
+
+
 class _BrowserManifestStatus(TypedDict):
-    """Per-browser state of MindRoom's Native Messaging registration."""
+    """Registration state; ``ready`` means the managed launcher passed static checks."""
 
     browser_name: str
     manifest_path: str
-    state: Literal["ready", "missing", "invalid", "write_failed"]
+    state: _BrowserManifestState
     error: _InspectionError | None
 
 
@@ -122,18 +125,22 @@ def _bundled_browser_extension_dir() -> Path:
     raise FileNotFoundError(msg)
 
 
-def _read_manifest(path: Path) -> dict[str, object]:
-    # Status polls these user-owned paths; never block on a FIFO or read unbounded input.
+def _read_inspection_file(path: Path) -> bytes:
+    # These paths are user-owned; never block on a FIFO or read unbounded input.
     limit = 65_536
     with os.fdopen(os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)), "rb") as source:
         if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
-            msg = "Manifest is not a regular file."
+            msg = "Not a regular file."
             raise ValueError(msg)
         raw = source.read(limit + 1)
     if len(raw) > limit:
-        msg = "Manifest exceeds the size limit."
+        msg = "File exceeds the size limit."
         raise ValueError(msg)
-    manifest = json.loads(raw)
+    return raw
+
+
+def _read_manifest(path: Path) -> dict[str, object]:
+    manifest = json.loads(_read_inspection_file(path))
     if not isinstance(manifest, dict):
         msg = "Manifest is not a JSON object."
         raise ValueError(msg)  # noqa: TRY004 - malformed file contents, not the caller's type
@@ -308,13 +315,9 @@ def sync_installed_browser_extension() -> None:
         logger.warning("Failed to sync installed browser extension", exc_info=True)
 
 
-def _native_messaging_host_path(extension_parent: Path, host_executable: Path | None) -> Path:
-    """Resolve the expected host path without writing a launcher."""
-    if host_executable is not None:
-        return Path(os.path.abspath(host_executable.expanduser()))  # noqa: PTH100 - preserve symlinks
-    if getattr(sys, "frozen", False):
-        return Path(sys.executable).resolve()
-    return extension_parent.resolve() / "mindroom-browser-host"
+_LAUNCHER_NAME = "mindroom-browser-host"
+_LAUNCHER_PREFIX = "#!/bin/sh\nexec "
+_LAUNCHER_SUFFIX = ' -m mindroom.desktop.native_entry "$@"\n'
 
 
 def _is_directory(path: Path) -> bool:
@@ -373,11 +376,37 @@ def _build_native_messaging_manifest(host_executable: Path) -> dict[str, object]
     }
 
 
-def _is_executable(raw: object) -> bool:
-    if not isinstance(raw, str):
-        return False
-    path = Path(raw)
+def _is_executable(path: Path) -> bool:
     return path.is_absolute() and path.is_file() and os.access(path, os.X_OK)
+
+
+def _launcher_interpreter(path: Path) -> Path | None:
+    """Recognize the exact wrapper we write, without interpreting arbitrary shell syntax."""
+    try:
+        script = _read_inspection_file(path).decode()
+        if script.startswith(_LAUNCHER_PREFIX) and script.endswith(_LAUNCHER_SUFFIX):
+            quoted_python = script.removeprefix(_LAUNCHER_PREFIX).removesuffix(_LAUNCHER_SUFFIX)
+            args = shlex.split(quoted_python)
+            if len(args) == 1 and shlex.quote(args[0]) == quoted_python:
+                return Path(args[0])
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _inspect_registered_host(raw: object) -> tuple[_BrowserManifestState, _InspectionError | None]:
+    if not isinstance(raw, str) or not _is_executable(host := Path(raw)):
+        return "invalid", {"code": "invalid_host", "message": "The registered helper is stale or not executable."}
+    if host.name == _LAUNCHER_NAME and (python := _launcher_interpreter(host)) is not None:
+        if not _is_executable(python):
+            return "invalid", {
+                "code": "invalid_host",
+                "message": "The registered helper's Python is missing or not executable. Reinstall the browser host.",
+            }
+        return "ready", None
+    if getattr(sys, "frozen", False) and host == Path(sys.executable).resolve():
+        return "ready", None
+    return "unverified", None
 
 
 def _inspect_browser_manifest(
@@ -385,7 +414,7 @@ def _inspect_browser_manifest(
     path: Path,
     write_error: _InspectionError | None = None,
 ) -> _BrowserManifestStatus:
-    state: Literal["ready", "missing", "invalid", "write_failed"] = "ready"
+    state: _BrowserManifestState
     error: _InspectionError | None = write_error
     if error is not None:
         state = "write_failed"
@@ -402,9 +431,8 @@ def _inspect_browser_manifest(
             ):
                 state = "invalid"
                 error = {"code": "invalid_registration", "message": "Unexpected name, type or origins."}
-            elif not _is_executable(manifest.get("path")):
-                state = "invalid"
-                error = {"code": "invalid_host", "message": "The registered helper is stale or not executable."}
+            else:
+                state, error = _inspect_registered_host(manifest.get("path"))
         except FileNotFoundError:
             state = "missing"
             error = {"code": "manifest_missing", "message": "The Native Messaging manifest is not installed."}
@@ -487,11 +515,15 @@ def install_browser_extension(
         _default_user_extension_dir(home=home, platform=platform) if extension_dir is None else extension_dir
     )
     synced_dir = _sync_browser_extension_dir(target_ext_dir, source_dir=source_dir)
-    resolved_host = _native_messaging_host_path(synced_dir.parent, host_executable)
-    if host_executable is None and not getattr(sys, "frozen", False):
+    if host_executable is not None:
+        resolved_host = Path(os.path.abspath(host_executable.expanduser()))  # noqa: PTH100 - preserve symlinks
+    elif getattr(sys, "frozen", False):
+        resolved_host = Path(sys.executable).resolve()
+    else:
+        resolved_host = synced_dir.parent / _LAUNCHER_NAME
         # Keep sys.executable unresolved so venv/uv symlinks retain pyvenv.cfg site-packages discovery.
         python_bin = shlex.quote(os.path.abspath(sys.executable))  # noqa: PTH100 - preserve venv symlinks
-        script = f'#!/bin/sh\nexec {python_bin} -m mindroom.desktop.native_entry "$@"\n'
+        script = f"{_LAUNCHER_PREFIX}{python_bin}{_LAUNCHER_SUFFIX}"
         _atomic_write_bytes(resolved_host, script.encode(), mode=0o755)
 
     manifest = _build_native_messaging_manifest(resolved_host)

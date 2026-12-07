@@ -41,6 +41,10 @@ def test_parse_native_request_accepts_strict_record(version: int) -> None:
     )
 
 
+def test_parse_native_request_accepts_browser_extension_inspection() -> None:
+    assert parse_native_request(_request(action="inspect_browser_extension")).action == "inspect_browser_extension"
+
+
 def test_parse_native_request_accepts_app_selection_update() -> None:
     request = parse_native_request(
         _request(action="set_allowed_apps", parameters={"expected_revision": 1, "allowed_app_ids": []}),

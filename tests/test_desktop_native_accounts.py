@@ -501,13 +501,18 @@ async def test_account_scope_rejects_malformed_missing_and_device_keys(tmp_path:
     """Only device actions and identity-discovering login can omit account_key."""
     host = _NativeDesktopHost(_paths(tmp_path), helper_version="1")
     key = desktop_account_key(_HOME, _ALICE)
-    device_actions = {"status", "dashboard_configuration", "request_permission", "install_browser_extension"}
+    device_actions = {
+        "status",
+        "dashboard_configuration",
+        "request_permission",
+        "inspect_browser_extension",
+        "install_browser_extension",
+    }
     assert set(host.status()) == {"device", "accounts"}
     assert set(cast("dict[str, object]", host.status()["device"])) == {
         "helper",
         "permissions",
         "extension_peer",
-        "extension_installation",
     }
     for action in device_actions:
         with pytest.raises(NativeProtocolError) as invalid:
@@ -534,26 +539,32 @@ async def test_account_scope_rejects_malformed_missing_and_device_keys(tmp_path:
 
 
 @pytest.mark.asyncio
-async def test_install_browser_extension_is_device_wide(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Install the bundled extension without selecting or creating an account."""
+async def test_browser_extension_install_and_inspection_are_device_wide(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Inspect and install the bundled extension without selecting or creating an account."""
     applications_dir = tmp_path / "Applications"
     monkeypatch.setattr(
         "mindroom.desktop.browser_extension_install.install_browser_extension",
         partial(install_browser_extension, home=tmp_path, applications_dir=applications_dir),
     )
     monkeypatch.setattr(
-        "mindroom.desktop.native_host.inspect_browser_extension",
+        "mindroom.desktop.browser_extension_install.inspect_browser_extension",
         partial(inspect_browser_extension, home=tmp_path, applications_dir=applications_dir),
     )
     host = _NativeDesktopHost(_paths(tmp_path), helper_version="1")
-    assert host.status()["device"]["extension_installation"]["installed_version"] is None
+    before = list(tmp_path.rglob("*"))
+    missing = await host.handle(_request("inspect_browser_extension"))
+    assert missing["installation"]["installed_version"] is None
+    assert list(tmp_path.rglob("*")) == before
     result = await host.handle(_request("install_browser_extension"))
     installation = result["installation"]
     assert isinstance(installation, dict)
     assert installation["installed_version"] == installation["bundled_version"]
     assert installation["id_matches"] is True
     assert result["status"] == host.status()
-    assert installation == result["status"]["device"]["extension_installation"]
+    assert await host.handle(_request("inspect_browser_extension")) == {"installation": installation}
     assert _accounts(host) == {}
 
 
@@ -664,6 +675,7 @@ async def test_shell_approval_blocks_input_on_a_gui_only_sibling(
     login_environment: AsyncMock,  # noqa: ARG001 - portable login shell
 ) -> None:
     """A GUI-only runtime participates in the same interlock but has no shell authority."""
+    monkeypatch.setattr("mindroom.desktop.shell._AGENT_INPUT_SETTLE_SECONDS", 0.0)
     _enable_primary_screen_offline(monkeypatch)
     runtimes: dict[str, _NativeBridgeRuntime] = {}
 

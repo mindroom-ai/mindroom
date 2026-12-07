@@ -37,7 +37,6 @@ from mindroom.constants import RuntimePaths
 from mindroom.desktop.account_key import desktop_account_key
 from mindroom.desktop.bridge import DesktopBridge
 from mindroom.desktop.bridge_session import DesktopBridgeSessionDeps
-from mindroom.desktop.browser_extension_install import inspect_browser_extension
 from mindroom.desktop.cloudflare_access import CloudflareAccessHeaders
 from mindroom.desktop.command_journal import DesktopCommandJournal, DesktopCommandJournalError, controller_journal_key
 from mindroom.desktop.filesystem import DesktopFilesystem, DesktopFilesystemError
@@ -80,7 +79,7 @@ from mindroom.desktop.session import (
     save_desktop_session,
 )
 from mindroom.desktop.shell import DesktopShell, DesktopShellError, DesktopShellRequest
-from mindroom.desktop.sso import receive_sso_login_token
+from mindroom.desktop.sso import _SsoCallbackHandler
 from mindroom.file_locks import advisory_file_lock, file_lock_is_held
 from mindroom.matrix.device_identity import PinnedMatrixDevice
 from mindroom.matrix.olm_to_device import OlmToDeviceError
@@ -831,16 +830,7 @@ async def test_native_status_matches_v2_golden(
     offline_runtime_session: _OfflineMatrix,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    fixture_home = Path("/fixture-home")
     monkeypatch.setattr("mindroom.desktop.browser_extension_hub.bundled_browser_extension_version", lambda: "1.2.3")
-    monkeypatch.setattr(
-        "mindroom.desktop.browser_extension_install.bundled_browser_extension_version",
-        lambda _: "1.2.3",
-    )
-    monkeypatch.setattr(
-        "mindroom.desktop.native_host.inspect_browser_extension",
-        partial(inspect_browser_extension, home=fixture_home, platform="darwin", applications_dir=fixture_home),
-    )
     monkeypatch.setattr("mindroom.desktop.native_host._browser_runtime_available", lambda _: True)
     perms = _mock_macos_permissions(monkeypatch)
     perms["ax"] = True
@@ -1959,6 +1949,7 @@ def test_app_only_save_preserves_browser_config_when_paths_disappear(tmp_path: P
         "executable_path": str(executable),
         "profile_dir": str(profile),
         "timeout_seconds": 45,
+        "user_data_dir": None,
     }
     _seed_config(tmp_path, payload)
     executable.unlink()
@@ -2176,7 +2167,7 @@ def test_browser_save_preserves_disabled_setup_and_all_unedited_settings(tmp_pat
 
     assert load_native_config(path).to_payload() == original | {
         "revision": 2,
-        "browser": browser | {"timeout_seconds": 45},
+        "browser": browser | {"timeout_seconds": 45, "user_data_dir": None},
     }
     assert _result_account(result)["config"]["enabled"] is False
 
@@ -2472,87 +2463,70 @@ async def test_dashboard_owner_lookup_does_not_block_stop_admission(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("end", ["abandoned", "shutdown", "deadline", "stalled_opener"])
-async def test_cancel_native_sso_closes_loopback_listener(  # noqa: PLR0915 - assert the complete worker lifecycle
+async def test_cancel_native_sso_closes_loopback_listener(  # noqa: PLR0915 - exercise real sockets across deadline and shutdown
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     end: str,
 ) -> None:
     loop = asyncio.get_running_loop()
     callback_url: asyncio.Future[str] = loop.create_future()
-    listener_closed = asyncio.Event()
-    release_worker = Event()
+    reading_headers = asyncio.Event()
     release_opener = Event()
-    fallback_stop = Event()
+    parse_request = _SsoCallbackHandler.parse_request
 
     def capture_redirect(url: str) -> bool:
         loop.call_soon_threadsafe(callback_url.set_result, parse_qs(urlsplit(url).query)["redirectUrl"][0])
-        return end != "stalled_opener" or release_opener.wait(timeout=5)
+        return end != "stalled_opener" or release_opener.wait(timeout=10)
 
-    def receive(
-        homeserver: str,
-        *,
-        open_browser: bool,
-        announce: Callable[[str], None],
-        idp_id: str | None,
-        stop: Event = fallback_stop,
-    ) -> str:
-        try:
-            return receive_sso_login_token(
-                homeserver,
-                open_browser=open_browser,
-                announce=announce,
-                idp_id=idp_id,
-                stop=stop,
-                browser_opener=capture_redirect,
-            )
-        finally:
-            loop.call_soon_threadsafe(listener_closed.set)
-            assert release_worker.wait(timeout=3)
+    def read_partial_request(handler: _SsoCallbackHandler) -> bool:
+        # A per-read timeout must not be what releases this incomplete request.
+        handler.connection.settimeout(10)
+        loop.call_soon_threadsafe(reading_headers.set)
+        return parse_request(handler)
 
-    monkeypatch.setattr("mindroom.desktop.sso.receive_sso_login_token", receive)
+    monkeypatch.setattr("mindroom.desktop.sso.webbrowser.open", capture_redirect)
+    monkeypatch.setattr(_SsoCallbackHandler, "parse_request", read_partial_request)
     monkeypatch.setattr(
         "mindroom.desktop.session.resolve_desktop_login_method",
         AsyncMock(return_value=DesktopLoginMethod.SSO),
     )
-    if end in {"deadline", "stalled_opener"}:
-        monkeypatch.setattr("mindroom.desktop.native_host._SSO_CALLBACK_TIMEOUT_SECONDS", 0.2)
+    deadline = end in {"deadline", "stalled_opener"}
+    if deadline:
+        monkeypatch.setattr("mindroom.desktop.native_host._SSO_CALLBACK_TIMEOUT_SECONDS", 1)
     host = _host(tmp_path)
     login = asyncio.create_task(host.handle(_request("login", homeserver="https://example.org", method="sso")))
     shutdown = None
     try:
-        async with asyncio.timeout(3):
+        async with asyncio.timeout(4):
             callback = urlsplit(await callback_url)
             assert callback.hostname is not None
             assert callback.port is not None
             address = (callback.hostname, callback.port)
-            # An already-accepted but idle connection must not pin the callback thread either.
-            with socket.create_connection(address, timeout=1):
+            with socket.create_connection(address, timeout=1) as connection:
+                connection.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\nUser-Agent: incomplete")
+                await reading_headers.wait()
+                assert host._setup_lock.locked()
                 if end == "shutdown":
                     shutdown = asyncio.create_task(host.shutdown())
                 elif end == "abandoned":
                     login.cancel()
-                await listener_closed.wait()
-                assert host._setup_lock.locked()
-                assert not login.done()
-                with pytest.raises(ConnectionRefusedError):
-                    socket.create_connection(address, timeout=1).close()
-                release_worker.set()
-                if end in {"deadline", "stalled_opener"}:
+                await asyncio.wait((login,))
+                if deadline:
                     with pytest.raises(NativeProtocolError, match="sign-in timed out") as caught:
-                        await login
+                        login.result()
                     assert caught.value.code == "login_failed"
                     controller = PinnedMatrixDevice("@controller:example.org", "DEVICE", "key")
                     await host.handle(_upsert_request(0, controller))
                 else:
-                    with pytest.raises(asyncio.CancelledError):
-                        await login
+                    assert login.cancelled()
+                assert connection.recv(1) == b""
+                with pytest.raises(ConnectionRefusedError):
+                    socket.create_connection(address, timeout=1).close()
             if shutdown is not None:
                 await shutdown
             assert not host._setup_lock.locked()
     finally:
         release_opener.set()
-        release_worker.set()
-        fallback_stop.set()
         if not login.done():
             login.cancel()
         await asyncio.gather(login, return_exceptions=True)

@@ -39,6 +39,7 @@ _NATIVE_ACTIONS = frozenset(
         "revoke_shell",
         "kill_shell_handle",
         "request_permission",
+        "inspect_browser_extension",
         "install_browser_extension",
         "browser_connect",
         "browser_disconnect",
