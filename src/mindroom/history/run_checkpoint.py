@@ -275,7 +275,7 @@ class InterruptedTurn(NamedTuple):
     usage: dict[str, RunMetrics]
     ran: dict[str, dict[str, Any] | None]
     prompt_folded: bool = False
-    owner_run_fulfilled: bool = False
+    owner_run: OwnerRun | None = None
     model_calls: int = 0
 
 
@@ -306,7 +306,7 @@ def recover_interrupted_turn(
     event_ids: Collection[str],
     *,
     natively: bool,
-    owner_run: OwnerRun | None = None,
+    owner_run_invocation: str | None = None,
 ) -> InterruptedTurn:
     """Recover the runs of ``scope`` cut short while they answered ``event_ids``; return the attempts their replay continues.
 
@@ -327,7 +327,7 @@ def recover_interrupted_turn(
     attempts: list[str] = []
     usage: list[Mapping[str, RunMetrics]] = []
     ran: dict[str, dict[str, Any] | None] = {}
-    owner_run_fulfilled = False
+    owner_run = None
     model_calls = 0
     prompt_folded = has_folded_wake(store, session_id=session_id, scope_key=scope.key, event_ids=event_ids)
     # The loaded session leaves out the runs a summary covers, so the turn's attempts are read from every stored run.
@@ -335,16 +335,21 @@ def recover_interrupted_turn(
     for run in runs:
         if run.parent_run_id is not None or not run_in_scope(run, scope):
             continue
-        restored = restore_owner_run(run) if owner_run is not None else None
-        # A reaction rerun's rows retain the original sources for redaction, not its synthetic source.
-        if (
-            restored is not None
-            and owner_run is not None
-            and restored.option is owner_run.option
-            and restored.invocation == owner_run.invocation
-        ):
-            owner_run_fulfilled |= restored.fulfilled
-        elif not source_event_ids(run.metadata).intersection(event_ids):
+        restored = restore_owner_run(run) if owner_run_invocation is not None else None
+        matches_invocation = restored is not None and restored.invocation == owner_run_invocation
+        if matches_invocation:
+            assert restored is not None
+            owner_run = (
+                restored
+                if owner_run is None
+                else replace(
+                    owner_run,
+                    fulfilled=owner_run.fulfilled or restored.fulfilled,
+                    objective=owner_run.objective or restored.objective,
+                )
+            )
+        # Reruns can have only the original sources in storage. Source overlap can recover history, not consent.
+        if not matches_invocation and not source_event_ids(run.metadata).intersection(event_ids):
             continue
         recovered = _recover_interrupted_attempt(store, session, run, natively=natively)
         was_recovered = is_recovered_run(run)
@@ -352,8 +357,9 @@ def recover_interrupted_turn(
             store.save_interrupted_record(session, replace(run, status=RunStatus.error, error=_CRASH_LOOP_ERROR))
         if MATRIX_RESPONSE_EVENT_ID_METADATA_KEY not in (run.metadata or {}):
             attempts.append(run.run_id)
-            # An unfinished attempt spends its requests even if it left nothing to recover into history.
-            if recovered or was_recovered or run.status is not RunStatus.completed:
+            # An unfinished attempt spends its requests even if it left nothing to recover into history. A goal's
+            # stopped proposal is completed, but that invocation still spends its requests before its next attempt.
+            if matches_invocation or recovered or was_recovered or run.status is not RunStatus.completed:
                 # Current counts include earlier attempts; legacy rows only tell us their own spend.
                 if run.model_calls is None:
                     model_calls += run.model_calls_before_resume
@@ -366,7 +372,7 @@ def recover_interrupted_turn(
             usage += [prior_usage_by_run(run.metadata), {} if own is None else {run.run_id: own}]
             ran.update({record.run_id: record.metadata for record in (run, *members)})
     spent = {run_id: used for run_id, used in merge_usage(*usage).items() if run_id != LEGACY_COST_ID}
-    return InterruptedTurn(attempts, spent, ran, prompt_folded, owner_run_fulfilled, model_calls)
+    return InterruptedTurn(attempts, spent, ran, prompt_folded, owner_run, model_calls)
 
 
 def link_response_event(store: ConversationStore, session_id: str, run_id: str, response_event_id: str) -> None:

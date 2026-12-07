@@ -523,15 +523,6 @@ class HeadlessSession:
         budget = ModelCallBudget(limit) if limit is not None else None
         effective_headers = self._request_headers if request_headers is None else request_headers
         headers = partial(_headers_scope, agent, effective_headers)
-        if not workflow_problems(config, paths):
-            authority = replace(
-                authority,
-                workflow_host=HeadlessWorkflowHost(
-                    lead=identity,
-                    execute=partial(execute_tool_workflow, workdir=opened.workdir, mcp=opened.mcp, headers=headers),
-                    recover=recover_tool_workflows,
-                ),
-            )
         task = asyncio.current_task()
         assert task is not None
         control = _TurnControl(task)
@@ -545,6 +536,16 @@ class HeadlessSession:
                 model_name=model.model_name,
                 prompt=prompt,
             )
+            if not workflow_problems(config, paths):
+                authority = replace(
+                    authority,
+                    workflow_host=HeadlessWorkflowHost(
+                        lead=identity,
+                        correlation_id=turn.correlation_id,
+                        execute=partial(execute_tool_workflow, workdir=opened.workdir, mcp=opened.mcp, headers=headers),
+                        recover=recover_tool_workflows,
+                    ),
+                )
             async with agent_cli_scope(config, paths, identity, minimal=self._minimal, tools=opened.tools):
                 with (
                     mcp_server_manager_scope(opened.mcp),

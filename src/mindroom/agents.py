@@ -59,6 +59,7 @@ from mindroom.egress_broker.env import egress_broker_serves_workers
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.error_handling import MinimalModeUnavailableError, minimal_mode_failure_message
 from mindroom.failure_text import failure_text
+from mindroom.goal_mode import START_GOAL_TOOL_OFFER
 from mindroom.hooks.context import HookBindings
 from mindroom.knowledge.search import KNOWLEDGE_SEARCH_TOOL_NAME
 from mindroom.llm.provider import (
@@ -1591,6 +1592,8 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
     # A delegated run can still look up its own scoped history, never its parent's owner-option tools.
     if owns_run_tools and (built or deferred_configs):
         owner_tool_offers = (*owner_tool_offers, tool_output_offer())
+    else:
+        owner_tool_offers = tuple(offer for offer in owner_tool_offers if offer is not START_GOAL_TOOL_OFFER)
     if tool_function_filter is not None:
         owner_tool_offers = tuple(
             replace(offer, toolkit=_keep_functions(offer.toolkit, tool_function_filter)) for offer in owner_tool_offers

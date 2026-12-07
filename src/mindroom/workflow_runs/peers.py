@@ -256,14 +256,16 @@ def read_call(
 
 
 def get_state(store: WorkflowRunStore, run_id: str, *, op_id: str, key: str | None = None) -> dict[str, object]:
-    """Read one key (`{found, value}`) or all shared-state keys (`{k: v}`) in one transaction keyed by *op_id*."""
+    """Read one key (`{found, value, version}`) or all keys (`{k: v}`) in a transaction keyed by *op_id*."""
 
     def _effect(conn: sqlite3.Connection) -> dict[str, object]:
         if key is None:
             return _all_state_rows(conn, run_id)
-        q = "SELECT value_json FROM workflow_state WHERE run_id = ? AND key = ?"
+        q = "SELECT version, value_json FROM workflow_state WHERE run_id = ? AND key = ?"
         row = conn.execute(q, (run_id, key)).fetchone()
-        return {"found": row is not None, "value": None if row is None else json.loads(row["value_json"])}
+        if row is None:
+            return {"found": False, "value": None, "version": 0}
+        return {"found": True, "value": json.loads(row["value_json"]), "version": row["version"]}
 
     return cast("dict[str, object]", _once(store, run_id, op_id, _effect))
 
@@ -275,18 +277,32 @@ def set_state(
     op_id: str,
     key: str,
     value: object,
+    expected_version: int | None = None,
 ) -> dict[str, object]:
-    """Write one shared-state key in one transaction keyed by *op_id*; last write wins."""
+    """Write one key if its version matches (0 for absent, None for unconditional), or return the conflict."""
+    if expected_version is not None and (
+        isinstance(expected_version, bool) or not isinstance(expected_version, int) or expected_version < 0
+    ):
+        msg = "expected_version must be a non-negative integer or None."
+        raise WorkflowRunStoreError(msg)
     encoded = json.dumps(value, allow_nan=False, separators=(",", ":"))
     _check_size(encoded.encode("utf-8"))
 
     def _effect(conn: sqlite3.Connection) -> dict[str, object]:
+        # _once holds BEGIN IMMEDIATE across the comparison, write, and recording of the outcome.
+        if expected_version is not None:
+            # A child can be allowed to write without being allowed to read the value.
+            q = "SELECT version FROM workflow_state WHERE run_id = ? AND key = ?"
+            row = conn.execute(q, (run_id, key)).fetchone()
+            version = 0 if row is None else row["version"]
+            if expected_version != version:
+                return {"key": key, "saved": False, "conflict": True, "version": version}
         q = (
-            "INSERT INTO workflow_state VALUES (?, ?, ?) ON CONFLICT(run_id, key) "
-            "DO UPDATE SET value_json = excluded.value_json"
+            "INSERT INTO workflow_state (run_id, key, value_json) VALUES (?, ?, ?) ON CONFLICT(run_id, key) "
+            "DO UPDATE SET value_json = excluded.value_json, version = workflow_state.version + 1 RETURNING version"
         )
-        conn.execute(q, (run_id, key, encoded))
-        return {"key": key, "saved": True}
+        version = conn.execute(q, (run_id, key, encoded)).fetchone()["version"]
+        return {"key": key, "saved": True, "version": version}
 
     return cast("dict[str, object]", _once(store, run_id, op_id, _effect))
 
@@ -304,30 +320,43 @@ def valid_wait_seconds(value: object) -> float:
     return wait
 
 
-def script_op(
-    store: WorkflowRunStore,
-    run_id: str,
-    key: str,
-    gen: int,
-    kind: str,
-    args: dict[str, object],
-) -> tuple[bool, object]:
+def script_op(store: WorkflowRunStore, node: WorkflowNode) -> tuple[bool, object]:
     """Run one script `send`, `state`, or immediate `inbox` node; return `(completed, result)`."""
-    op_id = f"{key}:{gen}"
-    if kind == "send":
+    # LEGACY_COMPAT: Replay original script peer calls after an upgrade.
+    # Legacy format: Receipts keyed by node key and generation can outlive a crash before the node is saved.
+    # Last legacy release: v2026.12.223; schema v6 adds version-aware calls.
+    # Handling: Keep IDs for original calls; suffix new calls with their request digest to avoid collisions.
+    # Coverage: tests/test_workflow_peers.py::test_resume_after_migration_separates_versioned_calls_from_orphaned_receipts.
+    run_id, args = node.run_id, node.request
+    op_id = f"{node.key}:{node.generation}"
+    if node.kind == "send":
         to, text = str(args.get("to") or ""), str(args.get("text") or "")
-        return True, send(store, run_id, op_id=op_id, sender=NodeRef(key, gen, "script"), to=to, text=text)
-    if kind == "inbox":
+        sender = NodeRef(node.key, node.generation, "script")
+        return True, send(store, run_id, op_id=op_id, sender=sender, to=to, text=text)
+    if node.kind == "inbox":
         raw = args.get("wait_seconds")
         wait = 0.0 if raw is None else valid_wait_seconds(raw)
         reader = NodeRef("script", 1, "script")
         got = read_call(store, run_id, op_id=op_id, reader=reader, names=("script",), record_empty=wait <= 0)
         return (True, got) if got is not None else (False, wait)
     op, state_key = args.get("op"), str(args.get("key") or "")
-    if op == "get":
+    expected_version = cast("int | None", args.get("expected_version"))
+    if op in ("get_versioned", "set_versioned") or (op == "set" and expected_version is not None):
+        op_id = f"{op_id}:{node.digest}"
+    if op in ("get", "get_versioned"):
         return True, get_state(store, run_id, op_id=op_id, key=state_key)
-    if op == "set":
-        return True, set_state(store, run_id, op_id=op_id, key=state_key, value=args.get("value"))
+    if op in ("set", "set_versioned"):
+        if op == "set_versioned" and expected_version is None:
+            msg = "expected_version is required for set_versioned."
+            raise WorkflowRunStoreError(msg)
+        return True, set_state(
+            store,
+            run_id,
+            op_id=op_id,
+            key=state_key,
+            value=args.get("value"),
+            expected_version=expected_version,
+        )
     msg = f"Unknown state operation '{op}'."
     raise WorkflowRunStoreError(msg)
 

@@ -25,7 +25,7 @@ from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.agents import _apply_tool_approval_capability
 from mindroom.config.agent import AgentConfig
 from mindroom.config.models import BackgroundToolJobsConfig, ModelConfig
-from mindroom.custom_tools.workflow import WorkflowTools, _duration_seconds
+from mindroom.custom_tools.workflow import WorkflowTools
 from mindroom.delegation import lifecycle
 from mindroom.delegation.state import SubagentPersona
 from mindroom.hooks.decorators import hook
@@ -43,12 +43,14 @@ from mindroom.tool_jobs.publication import _job_state
 from mindroom.tool_jobs.resources import execution_resources
 from mindroom.tool_jobs.runtime import BackgroundJob
 from mindroom.tool_system.metadata import get_tool_by_name
+from mindroom.tool_system.output_files import ToolOutputFilePolicy, with_output_files
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import ToolGate
 from mindroom.tool_system.toolkits import adapt_toolkit, toolkit_function_names
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY, TurnRestrictions
-from mindroom.workflow_runs.limits import WorkflowLimits, ceiling
-from mindroom.workflow_runs.models import WorkflowRunState
+from mindroom.workflow_runs import store as store_module
+from mindroom.workflow_runs.limits import WorkflowLimits, ceiling, duration_seconds
+from mindroom.workflow_runs.models import WorkflowNode, WorkflowNodeState, WorkflowRunState
 from mindroom.workflow_runs.start import reserve_workflow
 from tests.access_schema_support import with_responder_access
 from tests.conftest import SETTLE_TIMEOUT_SECONDS
@@ -1788,7 +1790,7 @@ async def test_node_timing_agrees_in_list_and_detail_views(stack: WorkflowStack)
 )
 def test_duration_seconds(started_at: str | None, ended_at: str | None, expected: float | None) -> None:
     """Elapsed time is rounded, nonnegative, and absent when the timestamps cannot yield a duration."""
-    assert _duration_seconds(started_at, ended_at) == expected
+    assert duration_seconds(started_at, ended_at) == expected
 
 
 @pytest.mark.asyncio
@@ -1838,6 +1840,12 @@ async def test_node_inspection_returns_request_result_and_error(stack: WorkflowS
     )
     assert (completed["attempt"], completed["generation"], completed["cached"]) == (1, 1, False)
     assert (completed["request"], completed["result"], completed["links"]) == (asked, "xxx", {})
+    assert "truncated_fields" not in completed
+    assert "hint" not in completed
+    workspace = stack.context.agent_workspace_root(create=True)
+    read = _wrapped_node_reader(stack, ToolOutputFilePolicy(workspace))
+    with tool_runtime_context(stack.context):
+        assert json.loads(await read(node_id="n1")) == completed
     failed = json.loads(await node(node_id="n2"))
     assert failed["state"] == failed["error"]["kind"] == "indeterminate"
     assert "The counter failed" in failed["error"]["message"]
@@ -1845,6 +1853,8 @@ async def test_node_inspection_returns_request_result_and_error(stack: WorkflowS
     large = json.loads(await node(node_id="n3"))
     assert large["result"].startswith("xxx")
     assert large["request"].startswith('{"toolkit":"counter"')
+    assert large["truncated_fields"] == ["request", "result"]
+    assert "hint" not in large
     for preview in (large["request"], large["result"]):
         assert preview.endswith("... [truncated]")
         assert len(preview) == 8_192
@@ -1866,6 +1876,7 @@ async def test_node_inspection_clips_long_error_messages_without_losing_the_kind
     assert error["message"].startswith("ValueError: xxx")
     assert error["message"].endswith("... [truncated]")
     assert len(error["message"]) == 8_192
+    assert result["truncated_fields"] == ["request", "error.message"]
 
 
 @pytest.mark.asyncio
@@ -1881,8 +1892,154 @@ async def test_node_inspection_preserves_null_when_there_is_no_inline_preview(st
 
     text = await stack.call("workflow_read", action="node", run_id=stack.run_id, node_id="n1")
 
-    assert json.loads(text)["result"] is None
+    preview = json.loads(text)
+    assert preview["result"] is None
+    assert preview["truncated_fields"] == ["result"]
+    assert "hint" not in preview
     assert text.startswith('{\n  "id": "n1",')
+
+    workspace = stack.context.agent_workspace_root(create=True)
+    read = _wrapped_node_reader(stack, ToolOutputFilePolicy(workspace, auto_save_threshold_bytes=1))
+    with tool_runtime_context(stack.context):
+        receipt = (await read(node_id="n1"))["mindroom_tool_output"]
+    assert receipt["auto_saved"] is True
+    saved = json.loads((workspace / receipt["path"]).read_text(encoding="utf-8"))
+    assert saved == preview | {
+        "hint": 'Pass mindroom_output_path="..." to save the full untruncated node payload as JSON.',
+    }
+
+
+def _wrapped_node_reader(stack: WorkflowStack, policy: ToolOutputFilePolicy) -> partial[Any]:
+    toolkit = adapt_toolkit(WorkflowTools(stack.context.config), key="workflow")
+    read = next(fn for fn in toolkit.functions if fn.name == "workflow_read")
+    return partial(with_output_files(read, policy).entrypoint, action="node", run_id=stack.run_id)
+
+
+async def _stored_inspection_node(
+    stack: WorkflowStack,
+    result: object,
+    error: dict[str, object] | None = None,
+) -> WorkflowNode:
+    await _started(stack)
+    run = stack.store.get_run(stack.run_id)
+    node = WorkflowNode(
+        run_id=run.run_id,
+        attempt=run.attempt,
+        key="@0",
+        kind="tool",
+        lane="",
+        idx=0,
+        digest="digest",
+        request=tool_args("sample", "inspect", items=[{"text": "é" * 9_000, "count": 2}]),
+        state=WorkflowNodeState.COMPLETED if error is None else WorkflowNodeState.FAILED,
+        result=result,
+        error=error,
+        links={"job_id": "job-1"},
+    )
+    return stack.store.put_node(node, run.epoch)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("result", "error"),
+    [
+        ({"items": [True, None, "é" * 9_000]}, None),
+        (42, None),
+        ("null", None),
+        (None, None),
+        (None, {"kind": "error", "message": "é" * 9_000}),
+    ],
+    ids=["spill", "number", "string", "null", "error"],
+)
+async def test_node_inspection_exports_full_typed_payload(
+    stack: WorkflowStack,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    result: object,
+    error: dict[str, object] | None,
+) -> None:
+    """An explicit path exports the full stored request and result or error, not their previews."""
+    monkeypatch.setattr(store_module, "_MAX_INLINE_RESULT_BYTES", 1024)
+    node = await _stored_inspection_node(stack, result, error)
+    assert (node.result_file is not None) == isinstance(result, dict)
+    read = _wrapped_node_reader(stack, ToolOutputFilePolicy(tmp_path))
+
+    with tool_runtime_context(stack.context):
+        receipt = (await read(node_id=f"n{node.seq}", mindroom_output_path="node.json"))["mindroom_tool_output"]
+
+    assert (receipt["status"], receipt["path"]) == ("saved_to_file", "node.json")
+    detail = json.loads((tmp_path / receipt["path"]).read_text(encoding="utf-8"))
+    assert (detail["id"], detail["state"], detail["request"], detail["links"]) == (
+        f"n{node.seq}",
+        node.state.value,
+        node.request,
+        node.links,
+    )
+    if error is None:
+        assert detail["result"] == result
+        assert "error" not in detail
+    else:
+        assert detail["error"] == node.error == error
+        assert "result" not in detail
+    assert "truncated_fields" not in detail
+    assert "hint" not in detail
+
+
+@pytest.mark.asyncio
+async def test_node_inspection_exports_spill_without_padding_past_the_byte_limit(
+    stack: WorkflowStack,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A typed spill that fits the export cap must not be rejected because of indentation."""
+    monkeypatch.setattr(store_module, "_MAX_INLINE_RESULT_BYTES", 1024)
+    result = {"rows": [[index, True, None] for index in range(500)]}
+    node = await _stored_inspection_node(stack, result)
+    max_bytes = 30_000
+    assert node.result_file is not None
+    assert (stack.store.directory / node.result_file).stat().st_size <= max_bytes
+    read = _wrapped_node_reader(stack, ToolOutputFilePolicy(tmp_path, max_bytes=max_bytes))
+
+    with tool_runtime_context(stack.context):
+        receipt = (await read(node_id=f"n{node.seq}", mindroom_output_path="node.json"))["mindroom_tool_output"]
+
+    assert receipt["status"] == "saved_to_file", receipt
+    saved = (tmp_path / "node.json").read_bytes()
+    detail = json.loads(saved)
+    assert detail["result"] == result
+    assert len(saved) <= max_bytes < len(json.dumps(detail, indent=2, ensure_ascii=False).encode())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("problem", ["missing", "corrupt", "oversized"])
+async def test_node_inspection_refuses_unreadable_or_oversized_spills(
+    stack: WorkflowStack,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    problem: str,
+) -> None:
+    """A failed spill read does not leak its path or publish a partial export."""
+    monkeypatch.setattr(store_module, "_MAX_INLINE_RESULT_BYTES", 1024)
+    node = await _stored_inspection_node(stack, {"items": ["x" * 20_000]})
+    assert node.result_file is not None
+    spill = stack.store.directory / node.result_file
+    max_bytes = 30_000
+    match = "could not be read"
+    if problem == "missing":
+        spill.unlink()
+    elif problem == "corrupt":
+        spill.write_bytes(b"not JSON")
+    else:
+        max_bytes = 19_000
+        match = "exceeds the output size limit"
+        monkeypatch.setattr(type(stack.store), "whole_result", lambda *_: pytest.fail("oversized spill was read"))
+    read = _wrapped_node_reader(stack, ToolOutputFilePolicy(tmp_path, max_bytes=max_bytes))
+
+    with tool_runtime_context(stack.context), pytest.raises(store_module.WorkflowRunStoreError, match=match) as caught:
+        await read(node_id=f"n{node.seq}", mindroom_output_path="node.json")
+
+    assert node.result_file not in str(caught.value)
+    assert not (tmp_path / "node.json").exists()
 
 
 @pytest.mark.usefixtures("enforce_turn_authorization")
@@ -1970,6 +2127,7 @@ async def test_workflow_help_teaches_the_sdk_and_lists_available_agents_models_a
             "send",
             "inbox",
             "state.get",
+            "state.get_versioned",
             "state.set",
             "now",
             "random",
@@ -1984,6 +2142,7 @@ async def test_workflow_help_teaches_the_sdk_and_lists_available_agents_models_a
             "mount_dir=",
             "name labels the command",
             "workdir=None",
+            "expected_version=...",
         )
     )
     assert "[a-z0-9][a-z0-9_-]{0,63}" in guide

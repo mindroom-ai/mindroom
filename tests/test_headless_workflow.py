@@ -203,6 +203,54 @@ def main(args):
     assert (result.state, result.result, result.error) == (WorkflowRunState.COMPLETED, str(tmp_path.resolve()), None)
 
 
+@pytest.mark.asyncio
+async def test_workflow_sdk_shared_state_versions(tmp_path: Path) -> None:
+    """The real script gateway supports CAS while plain SDK reads and writes keep their return values."""
+    storage = tmp_path / "storage"
+    run = await run_workflow(
+        _config("workflow"),
+        agent="coder",
+        storage=storage,
+        workdir=tmp_path,
+        source="""
+from mindroom.workflow import WorkflowError, state
+
+def main(args):
+    key = "count"
+    assert state.get(key, 42) == 42
+    assert state.get_versioned(key) == {"found": False, "value": None, "version": 0}
+    assert state.set(key, 7, expected_version=3) == {
+        "key": key, "saved": False, "conflict": True, "version": 0,
+    }
+    try:
+        state.set(key, 7, expected_version=True)
+    except WorkflowError as exc:
+        assert "non-negative integer" in str(exc)
+    else:
+        raise AssertionError("bool was accepted")
+    assert state.set(key, None) is None
+    assert state.get(key, 42) is None
+    entry = state.get_versioned(key)
+    assert entry == {"found": True, "value": None, "version": 1}
+    assert state.set(key, 7, expected_version=entry["version"]) == {"key": key, "saved": True, "version": 2}
+    return state.get_versioned(key)
+""",
+    )
+    assert (run.state, run.result, run.error) == (
+        WorkflowRunState.COMPLETED,
+        {"found": True, "value": 7, "version": 2},
+        None,
+    )
+    with closing(WorkflowRunStore(storage / "control_state" / "workflow_runs" / "workflow_runs.sqlite3")) as store:
+        nodes = store.nodes(run.run_id)
+    assert [node.request for node in nodes if node.kind == "state" and "value" in node.request] == [
+        {"op": "set_versioned", "key": "count", "value": 7, "expected_version": 3},
+        {"op": "set_versioned", "key": "count", "value": 7, "expected_version": True},
+        {"op": "set", "key": "count", "value": None},
+        {"op": "set_versioned", "key": "count", "value": 7, "expected_version": 1},
+    ]
+
+
 def _lineage(run: HeadlessRun) -> dict[str, str]:
     assert run.workflow_run_id is not None
     assert run.workflow_node_key is not None
@@ -306,6 +354,31 @@ async def test_detached_workflow_agent_inherits_owner_correlation_and_tool_filte
     names = {tool.name for tool in request.tools}
     assert (correlations, "calculate" in names) == ([correlation_id], False)
     assert "read_file" in names
+
+
+@pytest.mark.asyncio
+async def test_headless_workflow_tool_receives_the_active_send_correlation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Workflow execution gets the current send's correlation through its detached owner context."""
+    correlations: list[tuple[str | None, object]] = []
+
+    async def execute(context: DetachedToolRuntime, *_args: object, **_kwargs: object) -> str:
+        correlations.append((context.correlation_id, current_llm_request_log_context().get("correlation_id")))
+        return "Workflow started"
+
+    monkeypatch.setattr(headless, "execute_tool_workflow", execute)
+    scripted = ScriptedModel(
+        [calls(tool_call("workflow_write", "start", action="start", source="pass")), answer("Done")],
+    )
+    install_model_providers(monkeypatch, {"default": scripted})
+    result = await run_turn(_config("workflow"), agent="coder", storage=tmp_path, prompt="Start a workflow")
+
+    assert result.completed
+    [(owner_id, turn_id)] = correlations
+    assert owner_id
+    assert owner_id == turn_id
 
 
 @pytest.mark.asyncio

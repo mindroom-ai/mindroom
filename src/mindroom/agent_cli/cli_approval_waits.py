@@ -25,6 +25,7 @@ from mindroom.final_delivery import (
     TurnEnding,
     approval_failure,
 )
+from mindroom.reply_scope import current_span
 from mindroom.response_turn import ResponsePausedForApproval, apply_exact_approval_decisions
 
 if TYPE_CHECKING:
@@ -117,7 +118,11 @@ class CliApprovalWaits:
         current = await self.store.approval_continuation_for_source(source)
         if current is None:
             await publish(paused)
-        elif current.state == "claimed" and current.cli_call is not None:
+        elif (
+            current.state == "claimed"
+            and (handle := current_span()) is not None
+            and current.claim_span_id == handle.span_id
+        ):
             await self.advance(current, paused, target)
         else:
             msg = "CLI approval source already has another owner"

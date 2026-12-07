@@ -914,7 +914,7 @@ async def _non_stream_team_completion(
     return OpenAIJSONResponse(content=result.model_dump())
 
 
-async def _stream_team_completion(
+async def _stream_team_completion(  # noqa: C901
     team_name: str,
     model_id: str,
     stream: AsyncGenerator[TeamRunEvent],
@@ -951,22 +951,26 @@ async def _stream_team_completion(
         try:
             yield sse_chunk(state, {"role": "assistant"})
             failed = False
+            saw_leader_text_delta = False
             try:
                 event: TeamRunEvent | None = first_event
                 while event is not None:
                     records.collect(event)
                     if text := _team_stream_text(event, tool_state):
+                        if isinstance(event, TextDelta):
+                            saw_leader_text_delta = True
                         yield sse_chunk(state, {"content": text})
                     event = await anext(stream, None)
             except Exception:
                 logger.exception("Team stream failed during iteration", team=team_name)
                 failed = True
             # Tool calls that started but never completed, such as those a pause left waiting.
-            pending = finalize_pending_tools(tool_state)
-            if pending:
+            if pending := finalize_pending_tools(tool_state):
                 yield sse_chunk(state, {"content": pending})
             if failed:
                 yield sse_chunk(state, {"content": "Team execution failed."})
+            elif not saw_leader_text_delta and records.record is not None and records.record.handover_content:
+                yield sse_chunk(state, {"content": records.record.handover_content})
             logger.info("Team completion sent", team=team_name, stream=True)
             yield sse_chunk(state, {}, finish_reason="stop")
             yield SSE_DONE

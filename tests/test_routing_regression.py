@@ -1996,7 +1996,7 @@ class TestRoutingRegression:
         ]
 
     @pytest.mark.asyncio
-    @patch("mindroom.teams.members.resolve_agent_knowledge_access")
+    @patch("mindroom.teams.members.resolve_agent_knowledge_access_async")
     @patch("mindroom.response_runner.stream_agent_response")
     async def test_multiple_mentions_each_responds_once(
         self,

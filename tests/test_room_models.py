@@ -361,7 +361,8 @@ async def test_runtime_room_override_selects_router_model(tmp_path: Path) -> Non
     assert selected_models == ["large"]
 
 
-def test_runtime_model_precedence_applies_to_materialized_team_members(tmp_path: Path) -> None:
+@pytest.mark.asyncio
+async def test_runtime_model_precedence_applies_to_materialized_team_members(tmp_path: Path) -> None:
     """Team members must use room defaults while retaining higher-priority thread choices."""
     context = _room_model_context(tmp_path, AsyncMock())
     set_room_model_override(
@@ -370,7 +371,7 @@ def test_runtime_model_precedence_applies_to_materialized_team_members(tmp_path:
         model_name="large",
     )
 
-    members = resolve_exact_team_members(
+    members = await resolve_exact_team_members(
         ["assistant"],
         config=context.config,
         runtime_paths=context.runtime_paths,
@@ -403,7 +404,7 @@ def test_runtime_model_precedence_applies_to_materialized_team_members(tmp_path:
         entity_names=("assistant",),
         config=context.config,
     )
-    thread_members = resolve_exact_team_members(
+    thread_members = await resolve_exact_team_members(
         ["assistant"],
         config=context.config,
         runtime_paths=context.runtime_paths,

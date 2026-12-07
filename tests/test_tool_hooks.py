@@ -71,6 +71,7 @@ from mindroom.tool_system.progress import report_tool_progress, tool_progress_re
 from mindroom.tool_system.runtime_context import (
     DetachedRequesterContext,
     ToolRuntimeContext,
+    custom_event_scope,
     detached_tool_scope,
     emit_custom_event,
     tool_runtime_context,
@@ -2319,11 +2320,48 @@ async def test_emit_custom_event_carries_the_turn_correlation_id(
     registry = HookRegistry.from_plugins([_plugin("tool-policy", [on_custom_event])])
     runtime_context = replace(_tool_runtime_context(tmp_path, hook_registry=registry), correlation_id=correlation_id)
 
-    with tool_runtime_context(runtime_context):
+    with tool_runtime_context(runtime_context), custom_event_scope():
         await emit_custom_event("tool-policy", "demo:tool_custom_event", {})
 
     [seen_id] = seen
     assert seen_id.startswith(expected_prefix)
+
+
+@pytest.mark.asyncio
+async def test_copied_matrix_tool_task_cannot_emit_after_the_call_returns(tmp_path: Path) -> None:
+    """A copied Matrix context is not enough to emit after the tool middleware exits."""
+    event_name = "demo:late_event"
+    seen: list[object] = []
+    returned = asyncio.Event()
+
+    @hook(event_name)
+    async def observe(ctx: CustomEventContext) -> None:
+        seen.append(ctx.payload["phase"])
+
+    async def emit_late() -> None:
+        await returned.wait()
+        with pytest.raises(RuntimeError, match="requires an active tool call"):
+            await emit_custom_event("tool-policy", event_name, {"phase": "late"})
+
+    registry = HookRegistry.from_plugins([_plugin("tool-policy", [observe])])
+    context = _tool_runtime_context(tmp_path, hook_registry=registry)
+    async with asyncio.TaskGroup() as tasks:
+
+        async def publish() -> None:
+            await emit_custom_event("tool-policy", event_name, {"phase": "active"})
+            tasks.create_task(emit_late())
+
+        with tool_runtime_context(context):
+            result = await run_tool_call(
+                adapt_callable(publish),
+                {},
+                ToolCallContext(run_id="run", session_id=_SESSION_ID, user_id=None),
+                middleware=(detached_policy(registry),),
+            )
+            assert result.succeeded, result.failure_text
+            returned.set()
+
+    assert seen == ["active"]
 
 
 @pytest.mark.asyncio
@@ -2349,7 +2387,7 @@ async def test_emit_custom_event_from_detached_tool_call_uses_captured_bindings(
             ToolCallContext(run_id="run", session_id="session", user_id=None),
             middleware=(detached_policy(registry, runtime_paths=test_runtime_paths(tmp_path)),),
         )
-        with pytest.raises(RuntimeError, match="requires an active tool runtime context"):
+        with pytest.raises(RuntimeError, match="requires an active tool call or external tool-hook phase"):
             await publish()
 
     assert result.succeeded, result.failure_text
@@ -2438,7 +2476,7 @@ async def test_emit_custom_event_preserves_message_received_depth_and_bound_room
         ),
     )
 
-    with tool_runtime_context(runtime_context):
+    with tool_runtime_context(runtime_context), custom_event_scope():
         await emit_custom_event("tool-policy", custom_event_name, {"item_id": "123"})
 
     assert seen == [({"name": "Lobby"}, True)]
@@ -2480,7 +2518,7 @@ async def test_emit_custom_event_ignores_raw_room_mode_thread_id(tmp_path: Path)
         ),
     )
 
-    with tool_runtime_context(runtime_context):
+    with tool_runtime_context(runtime_context), custom_event_scope():
         await emit_custom_event("tool-policy", custom_event_name, {"item_id": "123"})
 
     assert seen_thread_ids == [None]

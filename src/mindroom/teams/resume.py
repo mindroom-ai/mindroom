@@ -436,8 +436,7 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
                 )
                 for name in member_names
             }
-        members = await asyncio.to_thread(
-            resolve_exact_team_members,
+        members = await resolve_exact_team_members(
             list(member_names),
             config=config,
             runtime_paths=runtime_paths,

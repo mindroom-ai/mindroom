@@ -52,6 +52,7 @@ from mindroom.tool_system.toolkits import adapt_callable, adapt_toolkit
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, TurnRestrictions, default_capability_denial_message
 from mindroom.workers.placements import DedicatedWorkerPlacement, dedicated_worker_placement
+from tests.access_schema_support import with_responder_access
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.conftest import gc_paused, make_conversation_reader_mock, make_relation_lookup, test_runtime_paths
 
@@ -193,6 +194,56 @@ def test_detached_catalog_keeps_its_session_placement(tmp_path: Path) -> None:
     with dedicated_worker_placement(session.session_id, placement):
         assert catalog.worker_target().placement == placement
     assert catalog.worker_target().placement is None
+
+
+@pytest.mark.asyncio
+async def test_detached_authorizer_enforces_the_prepared_catalog_filter(tmp_path: Path) -> None:
+    """A roomless requester with access still cannot invoke a filtered prepared function."""
+    requester = "@alice:test"
+    config = with_responder_access(
+        Config(agents={"helper": AgentConfig(display_name="Helper")}),
+        "helper",
+        users=[requester],
+    )
+    session = ConversationSession(session_id="session", kind="agent", owner_id="helper")
+    identity = ToolExecutionIdentity("headless", "helper", requester, None, None, None, session.session_id)
+    authority = DetachedRequesterContext(
+        requester,
+        config,
+        test_runtime_paths(tmp_path),
+        AgentReplyMembershipIndex(),
+        lambda: config,
+        None,
+    )
+    catalog = agent_tool_calls.PreparedAgentToolCatalog(
+        run=RunContext(run_id="run", user_id=requester, session=session),
+        authority=DetachedToolRuntime(
+            authority,
+            identity,
+            tool_function_filter=lambda function: function.name == "keep",
+        ),
+        store=None,
+        middleware=(),
+        max_tool_calls_per_turn=None,
+    )
+
+    def keep() -> str:
+        return "kept"
+
+    def drop() -> str:
+        return "dropped"
+
+    await catalog.prepare(_authored([_toolkit("actions", keep, drop)], {}))
+    target = catalog.worker_target()
+    await approval_tools.authorize_prepared_tool_call(
+        await catalog.bind(ToolKey("agent", "keep")),
+        expected_worker_target=target,
+    )
+    with pytest.raises(PermissionError, match="no longer permits this prepared CLI call"):
+        await approval_tools.authorize_prepared_tool_call(
+            await catalog.bind(ToolKey("agent", "drop")),
+            expected_worker_target=target,
+        )
 
 
 @pytest.mark.asyncio

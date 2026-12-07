@@ -7,6 +7,8 @@ import json
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
+from pydantic import StrictInt  # noqa: TC002 - resolved at runtime by tool argument validation
+
 from mindroom.delegation.lifecycle import running_child_run
 from mindroom.delegation.state import child_execution_identity
 from mindroom.tool_system.authoring import Toolkit
@@ -60,8 +62,9 @@ class WorkflowPeerTools(Toolkit):
             "you have not received. Prefer short waits (10 to 30 s) in a bounded loop. Use send_peer_message(to, text) "
             "to talk with peers by name ('*' for all live peers, "
             "'script' for the script), list_peers() to inspect peers, get_shared_state()/set_shared_state() "
-            "for shared JSON values (pass the value directly; don't json.dumps it; last write wins, so pick one writer per key), "
-            "to coordinate with peers."
+            "for shared JSON values (pass values directly; don't json.dumps them). If peers can write the same key, "
+            "read its version and pass it as expected_version when writing. On conflict, read it again with "
+            "get_shared_state(key) before retrying."
         )
         if human_questions:
             instructions += " Use ask_user(question, options=None) to ask the requester."
@@ -122,15 +125,33 @@ class WorkflowPeerTools(Toolkit):
         return json.dumps({"peers": await asyncio.to_thread(list_peers, engine.store, run_id)})
 
     async def get_shared_state(self, key: str | None = None) -> str:
-        """Read one shared-state key (`{"key", "found", "value"}`) or all keys (`{key: value, ...}`) when `key` is omitted."""
+        """Read one key as {key, found, value, version} (version 0 if absent), or all keys as {key: value} if omitted."""
         engine, run_id, _, _, op_id = self._bound("get_shared_state", {"key": key})
         val = await asyncio.to_thread(get_state, engine.store, run_id, op_id=op_id, key=key)
         return json.dumps(val if key is None else {"key": key, **val})
 
-    async def set_shared_state(self, key: str, value: Any) -> str:  # noqa: ANN401 - arbitrary JSON value
-        """Write any JSON value (dict, list, or primitive; pass the value directly, don't json.dumps it; up to 1 MiB) under `key`. Last write wins, so pick one writer per key."""
-        engine, run_id, _, _, op_id = self._bound("set_shared_state", {"key": key, "value": value})
-        return json.dumps(await asyncio.to_thread(set_state, engine.store, run_id, op_id=op_id, key=key, value=value))
+    async def set_shared_state(self, key: str, value: Any, expected_version: StrictInt | None = None) -> str:  # noqa: ANN401 - arbitrary JSON value
+        """Write a JSON value directly (up to 1 MiB); return {key, saved: true, version} on success.
+
+        Use expected_version=0 to create only if absent, a positive version to update only on a match,
+        or omit it for last-write-wins. On conflict returns {key, saved: false, conflict: true, version};
+        read the key again with get_shared_state(key) before retrying.
+        """
+        args = {"key": key, "value": value}
+        # Keep the same operation ID for retries of unconditional writes recorded before versioning.
+        if expected_version is not None:
+            args["expected_version"] = expected_version
+        engine, run_id, _, _, op_id = self._bound("set_shared_state", args)
+        result = await asyncio.to_thread(
+            set_state,
+            engine.store,
+            run_id,
+            op_id=op_id,
+            key=key,
+            value=value,
+            expected_version=expected_version,
+        )
+        return json.dumps(result)
 
     async def ask_user(self, question: str, options: list[str] | None = None) -> str:
         """Ask the workflow requester a question in the thread and wait for their answer."""

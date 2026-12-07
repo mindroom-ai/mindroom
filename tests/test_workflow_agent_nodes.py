@@ -657,16 +657,18 @@ async def test_job_that_was_started_and_is_gone_leaves_its_call_indeterminate(
 async def test_edited_prompt_at_the_same_key_starts_a_new_job_and_stops_the_old_one(stack: WorkflowStack) -> None:
     """A call that changed replaces its node: the job of the old generation is cancelled, and its late end changes nothing."""
     gate = _hanging(stack, "old answer")
+    old_model = stack.models["watcher"]
     await stack.submit("@0", "agent", {"prompt": "old"})
     old = stack.node_job("@0").job_id
+    await stack.until(lambda: bool(old_model.requests))
     await _replayed(stack)
-    stack.child_script(answer("new answer"))
 
     # Nothing waits for the old job under the run's lock: the call is asked again, as the script's SDK does.
     with pytest.raises(ScriptRuntimeUnavailableError, match="is stopping"):
         await stack.submit("@0", "agent", {"prompt": "new"})
     assert not stack.engine.condition(stack.run_id).locked()
     await wait_for_status(stack.jobs, old, "cancelled")
+    stack.child_script(answer("new answer"))
     assert await stack.result("@0", "agent", {"prompt": "new"}) == "new answer"
     gate.set()
 
