@@ -15,19 +15,22 @@ from mindroom.matrix.event_types import WORKFLOW_QUESTION_CONTENT_KEY, WORKFLOW_
 from mindroom.script_runs import manager as manager_module
 from mindroom.script_runs.models import ScriptRunState
 from mindroom.script_runs.reasons import PLUGIN_TOOLS_CHANGED
+from mindroom.shell.supervisor import background_script_supervision_supported
 from mindroom.workflow_runs import agent_nodes
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs import nodes as nodes_module
 from mindroom.workflow_runs.limits import WorkflowLimits, run_usage
 from mindroom.workflow_runs.models import WorkflowNodeState, WorkflowRunState
-from tests.fakes.scripted_model import Await, answer, usage
-from tests.workflow_helpers import CallFailed, WorkflowStack, tool_args, workflow_stack
+from tests.fakes.scripted_model import Await, answer, calls, tool_call, usage
+from tests.test_workflow_local_integration import local_stack  # noqa: F401 - pytest fixture
+from tests.workflow_helpers import CallFailed, NodeFailed, WorkflowStack, tool_args, workflow_stack
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
     from pathlib import Path
 
     from mindroom.llm.usage import MessageMetrics
+    from tests.test_workflow_local_integration import LocalWorkflowStack
 
 _LIMIT = {"max_cost_usd": 1.0, "max_concurrent": 2}
 
@@ -93,6 +96,123 @@ async def _over_the_limit(stack: WorkflowStack, later: asyncio.Event | None = No
     await stack.until(lambda: "completed" in _states(stack).values() and len(model.requests) >= 2)
     assert len(model.requests) == 2
     return gate
+
+
+@pytest.mark.skipif(not background_script_supervision_supported(), reason="Local scripts require process supervision.")
+@pytest.mark.asyncio
+async def test_final_agent_over_budget_can_return_a_report(
+    local_stack: LocalWorkflowStack,  # noqa: F811 - pytest fixture
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The real SDK can format a report and send finish after its last agent crosses the cap."""
+    local_stack.context.config.models["default"].pricing = ModelPricing(input=1, output=2)
+    local_stack.show()
+    local_stack.engine.agents = local_stack._agents
+    local_stack.script_agents(monkeypatch)
+    model = local_stack.child_script(_turn(1.2))
+    run = await local_stack.start(
+        """\
+from mindroom.workflow import agent
+
+def main(args):
+    answer = agent("Make a finding.")
+    return {"report": f"Finding: {answer.upper()}"}
+""",
+        **_LIMIT,
+    )
+
+    done = await local_stack.engine.wait(run.run_id)
+    assert (done.state, done.result) == (WorkflowRunState.COMPLETED, {"report": "Finding: DONE"}), done.error
+    assert len(model.requests) == 1
+    assert run_usage(local_stack.store, run.run_id)["cost_usd"] == pytest.approx(1.2)
+
+
+@pytest.mark.parametrize(
+    ("kind", "args"),
+    [
+        ("agent", {"prompt": "More work"}),
+        ("tool", tool_args("counter", "append", line="not run")),
+        ("tool", tool_args("delegate", "run_subagent", agent_name="helper", task="More work")),
+        ("sleep", {"seconds": 60}),
+        ("ask", {"question": "More input?"}),
+        ("inbox", {"wait_seconds": 60}),
+    ],
+    ids=["agent", "tool", "gated-agent", "sleep", "ask", "inbox"],
+)
+@pytest.mark.asyncio
+async def test_call_after_clean_over_budget_drain_is_refused(
+    stack: WorkflowStack,
+    kind: str,
+    args: dict[str, object],
+) -> None:
+    """Finish grace is not permission to start more work or begin a blocking wait."""
+    await stack.start(**_LIMIT)
+    model = stack.child_script(_turn(1.2))
+    assert await stack.result("@0", "agent", {"prompt": "Final work"}) == "done"
+
+    assert (await stack.submit("@1", kind, args)).state == "queued"
+    await stack.until(lambda: stack.store.get_run(stack.run_id).state is WorkflowRunState.INTERRUPTED)
+    refused = stack.store.get_node(stack.run_id, "@1")
+    assert refused is not None
+    assert (refused.state, refused.handle, refused.waiting_on) == (WorkflowNodeState.CANCELLED, None, None)
+    assert len(model.requests) == 1
+    assert stack.counting_tool.lines == []
+    assert _questions(stack) == []
+
+
+@pytest.mark.asyncio
+async def test_completed_final_agent_does_not_excuse_a_failed_node_in_the_attempt(stack: WorkflowStack) -> None:
+    """A completed last node does not make an unsuccessful drain clean."""
+    await stack.start(**_LIMIT)
+    stack.child_script(_turn(1.2))
+    with pytest.raises(NodeFailed):
+        await stack.result("@0", "tool", tool_args("counter", "fail"))
+    assert await stack.result("@1", "agent", {"prompt": "Final work"}) == "done"
+    await stack.until(lambda: stack.store.get_run(stack.run_id).state is WorkflowRunState.INTERRUPTED)
+
+
+@pytest.mark.asyncio
+async def test_budget_does_not_stop_an_agent_waiting_for_peer_mail(stack: WorkflowStack) -> None:
+    """A yielded slot does not make an in-flight agent idle, even when a new call is refused."""
+    await stack.start(max_cost_usd=1.0, max_concurrent=1)
+    read = calls(tool_call("read_peer_messages", "read", wait_seconds=600))
+    model = stack.child_script(read, _turn(1.2), answer("received mail"))
+    reader = await stack.submit("@0", "agent", {"prompt": "Wait for mail", "name": "reader"}, meta={"name": "reader"})
+    await stack.until(lambda: stack.store.get_node(stack.run_id, "@0").waiting_on == "peer")
+
+    assert await stack.result("@1", "agent", {"prompt": "Go over the cap"}) == "done"
+    assert await _agent(stack, 2) == "queued"
+    assert _states(stack)["@0"] == "waiting"
+    await stack.result("@3", "send", {"to": "reader", "text": "Continue"})
+
+    done = await stack.settled(reader)
+    assert (done.state, done.result) == ("completed", "received mail")
+    await stack.until(lambda: stack.store.get_run(stack.run_id).state is WorkflowRunState.INTERRUPTED)
+    assert len(model.requests) == 3
+
+
+@pytest.mark.asyncio
+async def test_nested_run_can_report_over_ancestor_cap_but_parent_cannot_start_more_work(stack: WorkflowStack) -> None:
+    """The child report settles the parent node; the parent's next agent is refused at its own cap."""
+    await stack.start(max_cost_usd=1.0, max_concurrent=1)
+    parent = stack.run_id
+    model = stack.child_script(_turn(1.2))
+    launch = tool_args("workflow", "workflow_write", action="start", source="def main(args): return 'inner'")
+    receipt = await stack.submit("@0", "tool", launch)
+    await stack.until(lambda: [run.state for run in stack.store.child_runs(parent)] == [WorkflowRunState.RUNNING])
+    [child] = stack.store.child_runs(parent)
+
+    stack.run_id = child.run_id
+    result = await stack.result("@0", "agent", {"prompt": "Final work"})
+    await stack.finish_attempt(result=f"Inner: {result}")
+    assert stack.store.get_run(child.run_id).state is WorkflowRunState.COMPLETED
+
+    stack.run_id = parent
+    done = await stack.settled(receipt)
+    assert (done.state, done.result) == ("completed", "Inner: done")
+    assert await _agent(stack, 1) == "queued"
+    await stack.until(lambda: stack.store.get_run(parent).state is WorkflowRunState.INTERRUPTED)
+    assert len(model.requests) == 1
 
 
 @pytest.mark.asyncio
@@ -198,8 +318,9 @@ async def test_resume_with_higher_limit_continues_and_reuses_completed_nodes(sta
     assert len(stack.models["watcher"].requests) == 3
     assert stack.store.get_run(stack.run_id).state is WorkflowRunState.RUNNING
 
-    # @3 spends 0.60 -> 3.00 >= 2.50, so the run stops interrupted at the new limit.
+    # @3 spends 0.60 -> 3.00 >= 2.50, so the next call is refused at the new limit.
     assert await stack.result("@3", "agent", {"prompt": "Look into part 3."}) == "done"
+    assert await _agent(stack, 4) == "queued"
     await stack.until(lambda: stack.store.get_run(stack.run_id).state is WorkflowRunState.INTERRUPTED)
     run = stack.store.get_run(stack.run_id)
     assert run.error == "Stopped at the cost limit ($3.00 of $2.50)."
@@ -269,6 +390,7 @@ async def test_budget_counts_rerun_turns_and_cached_nodes_do_not_move_it(stack: 
 
     await stack.resume(stack.run_id, rerun=["n1"])
     assert await stack.result("@0", "agent", {"prompt": "Look into it."}) == "done"
+    assert await _agent(stack, 1) == "queued"
     await stack.until(lambda: stack.store.get_run(stack.run_id).state is WorkflowRunState.INTERRUPTED)
     assert stack.store.get_run(stack.run_id).error == "Stopped at the cost limit ($1.20 of $1.00)."
 
@@ -292,6 +414,7 @@ async def test_cost_limit_under_a_cent_formats_amounts(stack: WorkflowStack) -> 
     await stack.start(max_cost_usd=0.000001, max_concurrent=1)
     stack.child_script(_turn(0.00042))
     assert await stack.result("@0", "agent", {"prompt": "Look into part 0."}) == "done"
+    assert await _agent(stack, 1) == "queued"
     await stack.until(lambda: stack.store.get_run(stack.run_id).state is WorkflowRunState.INTERRUPTED)
 
     assert stack.store.get_run(stack.run_id).error == "Stopped at the cost limit ($0.00042 of $0.000001)."
@@ -405,6 +528,7 @@ async def test_nested_run_with_lower_own_limit_stops_without_stopping_parent(sta
 
     stack.run_id = inner.run_id
     assert await stack.result("@0", "agent", {"prompt": "First inner agent."}) == "done"
+    assert await _agent(stack, 1) == "queued"
     await stack.until(lambda: stack.store.get_run(inner.run_id).state is WorkflowRunState.INTERRUPTED)
     assert stack.store.get_run(inner.run_id).error == "Stopped at the cost limit ($0.20 of $0.10)."
 
@@ -436,6 +560,7 @@ async def test_raising_parent_limit_continues_stopped_nested_child(stack: Workfl
 
     stack.run_id = child.run_id
     assert await stack.result("@0", "agent", {"prompt": "First"}) == "first"
+    assert await _agent(stack, 1) == "queued"
     await stack.until(lambda: stack.store.get_run(child.run_id).state is WorkflowRunState.INTERRUPTED)
 
     stack.run_id = parent
@@ -539,6 +664,7 @@ async def test_edited_resume_replacing_interrupted_nested_launch_does_not_repeat
 
     stack.run_id = child.run_id
     assert await stack.result("@0", "agent", {"prompt": "First"}) == "first"
+    assert await _agent(stack, 1) == "queued"
     await stack.until(lambda: stack.store.get_run(child.run_id).state is WorkflowRunState.INTERRUPTED)
 
     stack.run_id = parent
@@ -589,6 +715,7 @@ async def test_resuming_nested_launch_with_boolean_instead_of_int_starts_new_chi
 
     stack.run_id = old_child.run_id
     assert await stack.result("@0", "agent", {"prompt": "First"}) == "first"
+    assert await _agent(stack, 1) == "queued"
     await stack.until(lambda: stack.store.get_run(old_child.run_id).state is WorkflowRunState.INTERRUPTED)
 
     stack.run_id = parent

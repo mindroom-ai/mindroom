@@ -761,6 +761,9 @@ async def _save_immediate(
             node = replace(node, state=WorkflowNodeState.FAILED, error={"kind": "failed", "message": str(exc)})
         else:
             if not done:
+                if await engine.check_budget(run):
+                    queued = replace(node, state=WorkflowNodeState.QUEUED, waiting_on=None)
+                    return receipt(await asyncio.to_thread(engine.store.put_node, queued, epoch, dirty_after=True))
                 waiting = replace(node, state=WorkflowNodeState.WAITING, waiting_on="peer", ended_at=None)
                 wait_node = await asyncio.to_thread(engine.store.put_node, waiting, epoch, dirty_after=True)
                 engine.spawn(run.run_id, wait_inbox(engine, run, wait_node, epoch, valid_wait_seconds(value)))
@@ -1229,7 +1232,7 @@ async def reconcile(  # noqa: C901
     try:
         await settle_agent(engine, run, node, epoch, block=False)
         if not stop:
-            await engine.check_budget(engine.store.get_run(run.run_id))
+            await engine.check_budget(engine.store.get_run(run.run_id), settled_key=node.key)
     except ScriptRuntimeUnavailableError:
         if not stop:
             # The lock is not held while access resolves: the script's SDK asks again, and a Stop gets in.

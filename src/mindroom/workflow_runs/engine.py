@@ -369,7 +369,7 @@ class WorkflowEngine:
             if (state := self._runs.get(run_id)) is not None and state.places is not None:
                 state.places.working.discard(key)
             with suppress(WorkflowRunNotFoundError):
-                await self.check_budget(self.store.get_run(run_id))
+                await self.check_budget(self.store.get_run(run_id), settled_key=key)
             self.drop_slot(run_id, None)
             await self.restate(run_id)
             cond.notify_all()
@@ -451,8 +451,8 @@ class WorkflowEngine:
             raise
         await self.notify(run_id)
 
-    async def check_budget(self, run: WorkflowRun) -> bool:
-        """Return whether *run* or an ancestor reached `max_cost_usd`; clear queued work and stop once idle."""
+    async def check_budget(self, run: WorkflowRun, *, settled_key: str | None = None) -> bool:
+        """Refuse new work at the run's or an ancestor's cap; let in-flight work and clean reports finish."""
         if run.state not in SERVED_RUN_STATES or (run.max_cost_usd is None and run.parent_run_id is None):
             return False
         if (reason := await asyncio.to_thread(budget_exceeded, self.store, run)) is None:
@@ -462,8 +462,40 @@ class WorkflowEngine:
         if places is not None:
             places.queued.clear()
         if (places is None or (not places.working and not places.waking)) and not self.is_stopping(run.run_id):
+            if settled_key is not None and await asyncio.to_thread(
+                self._can_report_over_budget,
+                run.run_id,
+                run.attempt,
+                settled_key,
+            ):
+                return True
+            if await self._has_in_flight_agents(run.run_id):
+                return True
             self.cancel_as_task(run.run_id, reason=reason, state=WorkflowRunState.INTERRUPTED, epoch=run.epoch)
         return True
+
+    def _can_report_over_budget(self, run_id: str, attempt: int, settled_key: str) -> bool:
+        """Check that settlement completed, with no live nodes or current-attempt failures left."""
+        # Unlike node_states(), nodes() also sees calls waiting on peers.
+        nodes = self.store.nodes(run_id, light=True)
+        return any(node.key == settled_key and node.state is WorkflowNodeState.COMPLETED for node in nodes) and all(
+            node.state not in LIVE_NODE_STATES
+            and (node.attempt != attempt or node.state is WorkflowNodeState.COMPLETED)
+            for node in nodes
+        )
+
+    async def _has_in_flight_agents(self, run_id: str) -> bool:
+        """An empty slot pool can still have active agent jobs that yielded their places."""
+        if (runtime := self.agents()) is None:
+            return False
+        nodes = await asyncio.to_thread(self.store.nodes, run_id, include_stale=True, light=True)
+        return any(
+            node.state in LIVE_NODE_STATES
+            and (handle := node.handle) is not None
+            and handle.kind == "job"
+            and works(runtime, handle.ref)
+            for node in nodes
+        )
 
     async def restate(self, run_id: str) -> None:
         """Show the run as waiting while a call waits for a person or timer and none runs, and as running otherwise.
