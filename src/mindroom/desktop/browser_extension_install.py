@@ -8,11 +8,13 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import sys
 import tempfile
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
+from typing import Literal, TypedDict
 from uuid import uuid4
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
@@ -25,9 +27,12 @@ from mindroom.desktop.native_messaging_framing import (
 
 logger = logging.getLogger(__name__)
 
+_LEGACY_INSTALL_STAMP_FILE = "mindroom-install-stamp.txt"
+
+_MACOS_CHROME_HOST_DIR_PARTS = ("Library", "Application Support", "Google", "Chrome", "NativeMessagingHosts")
 _MACOS_BROWSER_HOST_DIRS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("Chrome", _MACOS_CHROME_HOST_DIR_PARTS),
     ("Brave", ("Library", "Application Support", "BraveSoftware", "Brave-Browser", "NativeMessagingHosts")),
-    ("Chrome", ("Library", "Application Support", "Google", "Chrome", "NativeMessagingHosts")),
     ("Chrome Beta", ("Library", "Application Support", "Google", "Chrome Beta", "NativeMessagingHosts")),
     ("Chrome Canary", ("Library", "Application Support", "Google", "Chrome Canary", "NativeMessagingHosts")),
     ("Chromium", ("Library", "Application Support", "Chromium", "NativeMessagingHosts")),
@@ -35,6 +40,17 @@ _MACOS_BROWSER_HOST_DIRS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("Arc", ("Library", "Application Support", "Arc", "User Data", "NativeMessagingHosts")),
     ("Vivaldi", ("Library", "Application Support", "Vivaldi", "NativeMessagingHosts")),
 )
+
+_MACOS_BROWSER_BUNDLES = {
+    "Brave": "Brave Browser.app",
+    "Chrome": "Google Chrome.app",
+    "Chrome Beta": "Google Chrome Beta.app",
+    "Chrome Canary": "Google Chrome Canary.app",
+    "Chromium": "Chromium.app",
+    "Edge": "Microsoft Edge.app",
+    "Arc": "Arc.app",
+    "Vivaldi": "Vivaldi.app",
+}
 
 _LINUX_BROWSER_HOST_DIRS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("Brave", (".config", "BraveSoftware", "Brave-Browser", "NativeMessagingHosts")),
@@ -48,6 +64,37 @@ _LINUX_BROWSER_HOST_DIRS: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 
 
+class _InspectionError(TypedDict):
+    code: str
+    message: str
+
+
+type _BrowserManifestState = Literal["ready", "unverified", "missing", "invalid", "write_failed"]
+
+
+class _BrowserManifestStatus(TypedDict):
+    """Registration state; ``ready`` means the managed launcher passed static checks."""
+
+    browser_name: str
+    manifest_path: str
+    state: _BrowserManifestState
+    error: _InspectionError | None
+
+
+class BrowserExtensionInspection(TypedDict):
+    """The helper-managed unpacked copy and browser registrations, not the browser's loaded extension."""
+
+    extension_dir: str
+    extension_id: str
+    installed_extension_id: str | None
+    id_matches: bool
+    installed_version: str | None
+    bundled_version: str | None
+    update_available: bool
+    extension_error: _InspectionError | None
+    browsers: list[_BrowserManifestStatus]
+
+
 @dataclass(frozen=True, slots=True)
 class InstalledNativeMessagingManifest:
     """One browser Native Messaging host manifest installed on disk."""
@@ -58,12 +105,13 @@ class InstalledNativeMessagingManifest:
 
 @dataclass(frozen=True, slots=True)
 class BrowserExtensionInstallResult:
-    """Paths written by ``install_browser_extension``."""
+    """Successful manifest writes and inspection results for every attempted path."""
 
     extension_dir: Path
     extension_id: str
     host_executable: Path
     manifests: tuple[InstalledNativeMessagingManifest, ...]
+    inspection: BrowserExtensionInspection
 
 
 def _bundled_browser_extension_dir() -> Path:
@@ -80,8 +128,39 @@ def _bundled_browser_extension_dir() -> Path:
     raise FileNotFoundError(msg)
 
 
-def _manifest_version(manifest: object) -> str | None:
-    version = manifest.get("version") if isinstance(manifest, dict) else None
+def _read_inspection_file(path: Path) -> bytes:
+    # These paths are user-owned; never block on a FIFO or read unbounded input.
+    limit = 65_536
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            msg = "Not a regular file."
+            raise ValueError(msg)
+        with os.fdopen(fd, "rb", closefd=False) as source:
+            raw = source.read(limit + 1)
+    finally:
+        os.close(fd)
+    if len(raw) > limit:
+        msg = "File exceeds the size limit."
+        raise ValueError(msg)
+    return raw
+
+
+def _read_manifest(path: Path) -> dict[str, object]:
+    manifest = json.loads(_read_inspection_file(path))
+    if not isinstance(manifest, dict):
+        msg = "Manifest is not a JSON object."
+        raise ValueError(msg)  # noqa: TRY004 - malformed file contents, not the caller's type
+    return manifest
+
+
+def _manifest_extension_id(manifest: dict[str, object]) -> str | None:
+    key = manifest.get("key")
+    return compute_extension_id(key) if isinstance(key, str) else None
+
+
+def _manifest_version(manifest: dict[str, object]) -> str | None:
+    version = manifest.get("version")
     return (version.strip() or None) if isinstance(version, str) else None
 
 
@@ -89,18 +168,16 @@ def bundled_browser_extension_version(source_dir: Path | None = None) -> str | N
     """Read the bundled manifest version, if available."""
     try:
         source = _bundled_browser_extension_dir() if source_dir is None else source_dir
-        return _manifest_version(json.loads((source / "manifest.json").read_text(encoding="utf-8")))
-    except (OSError, ValueError):
+        return _manifest_version(_read_manifest(source / "manifest.json"))
+    except (OSError, RecursionError, ValueError):
         return None
 
 
 def _version_tuple(version: str | None) -> tuple[int, ...]:
-    if not isinstance(version, str) or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", version.strip()):
+    if version is None or not re.fullmatch(r"[0-9]{1,5}(?:\.[0-9]{1,5}){0,3}", version.strip()):
         return ()
-    try:
-        return tuple(map(int, version.strip().split(".")))
-    except ValueError:
-        return ()
+    parts = tuple(map(int, version.strip().split(".")))
+    return parts if all(part <= 65_535 for part in parts) else ()
 
 
 def is_extension_version_outdated(running_version: str | None, bundled_version: str | None) -> bool:
@@ -153,7 +230,7 @@ def _build_chrome_web_store_zip(output_path: Path, *, source_dir: Path | None = 
     files = {}
     for file in src.rglob("*"):
         rel = file.relative_to(src)
-        if any(part.startswith(".") for part in rel.parts):
+        if rel.as_posix() == _LEGACY_INSTALL_STAMP_FILE or any(part.startswith(".") for part in rel.parts):
             continue
         if file.is_file() and file.absolute() != output:
             files[rel.as_posix()] = file
@@ -191,9 +268,8 @@ def _sync_browser_extension_dir(
     if not manifest_file.is_file():
         msg = f"Extension source directory is missing manifest.json: {src}"
         raise FileNotFoundError(msg)
-    manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
-    key = manifest.get("key")
-    if not isinstance(key, str) or compute_extension_id(key) != MINDROOM_BROWSER_EXTENSION_ID:
+    manifest = _read_manifest(manifest_file)
+    if _manifest_extension_id(manifest) != MINDROOM_BROWSER_EXTENSION_ID:
         msg = "Bundled extension manifest key does not match MINDROOM_BROWSER_EXTENSION_ID."
         raise ValueError(msg)
 
@@ -205,6 +281,8 @@ def _sync_browser_extension_dir(
     moved_old = False
     try:
         shutil.copytree(src, staging)
+        # copytree preserves the top-level mode, which can be read-only in packaged builds.
+        staging.chmod(stat.S_IMODE(staging.stat().st_mode) | stat.S_IWUSR)
         if target.exists() or target.is_symlink():
             target.rename(backup)
             moved_old = True
@@ -226,19 +304,25 @@ def _sync_browser_extension_dir(
     return target
 
 
+def _installed_browser_extension_version() -> str | None:
+    """Read the version staged in the default unpacked directory, without modifying it."""
+    try:
+        manifest = _read_manifest(_default_user_extension_dir() / "manifest.json")
+        if manifest.get("manifest_version") != 3 or _manifest_extension_id(manifest) != MINDROOM_BROWSER_EXTENSION_ID:
+            return None
+        version = _manifest_version(manifest)
+        return version if _version_tuple(version) else None
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
 def sync_installed_browser_extension() -> None:
     """Refresh an outdated unpacked install, leaving developer symlinks alone."""
     try:
         dest = _default_user_extension_dir()
-        manifest_file = dest / "manifest.json"
-        if dest.is_symlink() or manifest_file.is_symlink() or not manifest_file.is_file():
+        if dest.is_symlink() or (dest / "manifest.json").is_symlink():
             return
-        manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
-        key = manifest.get("key") if isinstance(manifest, dict) else None
-        if not isinstance(key, str) or compute_extension_id(key) != MINDROOM_BROWSER_EXTENSION_ID:
-            return
-        version = _manifest_version(manifest)
-        if not _version_tuple(version):
+        if (version := _installed_browser_extension_version()) is None:
             return
         source = _bundled_browser_extension_dir()
         if is_extension_version_outdated(version, bundled_browser_extension_version(source)):
@@ -247,55 +331,58 @@ def sync_installed_browser_extension() -> None:
         logger.warning("Failed to sync installed browser extension", exc_info=True)
 
 
-def _resolve_native_messaging_host_executable(
-    user_data_dir: Path,
-    *,
-    host_executable: Path | None = None,
-) -> Path:
-    """Return the Native Messaging host binary path, writing a launcher shim when running unfrozen."""
-    if host_executable is not None:
-        return Path(os.path.abspath(host_executable.expanduser()))  # noqa: PTH100 - preserve symlinks
-    if getattr(sys, "frozen", False):
-        return Path(sys.executable).resolve()
-    wrapper_path = user_data_dir / "mindroom-browser-host"
-    # Keep sys.executable unresolved so venv/uv symlinks retain pyvenv.cfg site-packages discovery.
-    python_bin = shlex.quote(os.path.abspath(sys.executable))  # noqa: PTH100 - preserve venv symlinks
-    script = f'#!/bin/sh\nexec {python_bin} -m mindroom.desktop.native_entry "$@"\n'
-    _atomic_write_bytes(wrapper_path, script.encode(), mode=0o755)
-    return wrapper_path
+_LAUNCHER_NAME = "mindroom-browser-host"
+_LAUNCHER_PREFIX = "#!/bin/sh\nexec "
+_LAUNCHER_SUFFIX = ' -m mindroom.desktop.native_entry "$@"\n'
 
 
-_MACOS_CHROME_HOST_DIR_PARTS = ("Library", "Application Support", "Google", "Chrome", "NativeMessagingHosts")
+def _is_directory(path: Path) -> bool:
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
 
 
-def _detect_browser_native_messaging_dirs(
+def _has_browser_profile(path: Path) -> bool:
+    # Pre-registration can create the profile directory without the browser ever being installed.
+    try:
+        return any(child.name != "NativeMessagingHosts" for child in path.iterdir())
+    except OSError:
+        return False
+
+
+def _browser_manifest_paths(
     *,
     home: Path | None = None,
     platform: str | None = None,
     include_missing: bool = False,
     applications_dir: Path | None = None,
-) -> list[tuple[str, Path]]:
-    """Detect installed Chromium-family browser ``NativeMessagingHosts`` directories."""
+) -> list[tuple[str, Path, Path | None]]:
+    """Find each detected browser's primary manifest and optional fallback."""
     base_home = Path.home() if home is None else home
     target_platform = sys.platform if platform is None else platform
     entries = _MACOS_BROWSER_HOST_DIRS if target_platform == "darwin" else _LINUX_BROWSER_HOST_DIRS
-    found: list[tuple[str, Path]] = []
-    seen_dirs: set[Path] = set()
+    apps_dirs = (applications_dir or Path("/Applications"), base_home / "Applications")
+    app_bundles = (
+        {name for name, bundle in _MACOS_BROWSER_BUNDLES.items() if any(_is_directory(d / bundle) for d in apps_dirs)}
+        if target_platform == "darwin"
+        else set()
+    )
+    manifest_name = f"{NATIVE_MESSAGING_HOST_NAME}.json"
+    found: list[tuple[str, Path, Path | None]] = []
     for browser_name, parts in entries:
         host_dir = base_home.joinpath(*parts)
-        if (include_missing or host_dir.parent.is_dir()) and host_dir not in seen_dirs:
-            found.append((browser_name, host_dir))
-            seen_dirs.add(host_dir)
-    if target_platform == "darwin":
-        apps_dir = Path("/Applications") if applications_dir is None and home is None else applications_dir
-        brave_detected = any(name == "Brave" for name, _ in found) or (
-            apps_dir is not None and (apps_dir / "Brave Browser.app").is_dir()
-        )
-        chrome_host_dir = base_home.joinpath(*_MACOS_CHROME_HOST_DIR_PARTS)
-        # Brave on macOS reads Native Messaging manifests from Chrome's NativeMessagingHosts directory.
-        if brave_detected and chrome_host_dir not in seen_dirs:
-            found.append(("Brave (Chrome)", chrome_host_dir))
-            seen_dirs.add(chrome_host_dir)
+        if not (include_missing or browser_name in app_bundles or _has_browser_profile(host_dir.parent)):
+            continue
+        primary, fallback = host_dir / manifest_name, None
+        if target_platform == "darwin" and browser_name == "Brave":
+            shared = base_home.joinpath(*_MACOS_CHROME_HOST_DIR_PARTS, manifest_name)
+            # Avoid creating Brave's profile before first launch, but keep its Chrome fallback registered.
+            if include_missing or _is_directory(host_dir.parent):
+                fallback = shared
+            else:
+                primary = shared
+        found.append((browser_name, primary, fallback))
     return found
 
 
@@ -310,26 +397,133 @@ def _build_native_messaging_manifest(host_executable: Path) -> dict[str, object]
     }
 
 
-def _install_native_messaging_manifests(
-    host_executable: Path,
+def _is_executable(path: Path) -> bool:
+    return path.is_absolute() and path.is_file() and os.access(path, os.X_OK)
+
+
+def _launcher_interpreter(path: Path) -> Path | None:
+    """Recognize the exact wrapper we write, without interpreting arbitrary shell syntax."""
+    try:
+        script = _read_inspection_file(path).decode()
+        if script.startswith(_LAUNCHER_PREFIX) and script.endswith(_LAUNCHER_SUFFIX):
+            quoted_python = script.removeprefix(_LAUNCHER_PREFIX).removesuffix(_LAUNCHER_SUFFIX)
+            args = shlex.split(quoted_python)
+            if len(args) == 1 and shlex.quote(args[0]) == quoted_python:
+                return Path(args[0])
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _inspect_registered_host(raw: object) -> tuple[_BrowserManifestState, _InspectionError | None]:
+    if not isinstance(raw, str) or not _is_executable(host := Path(raw)):
+        return "invalid", {"code": "invalid_host", "message": "The registered helper is stale or not executable."}
+    if host.name == _LAUNCHER_NAME and (python := _launcher_interpreter(host)) is not None:
+        if not _is_executable(python):
+            return "invalid", {
+                "code": "invalid_host",
+                "message": "The registered helper's Python is missing or not executable. Reinstall the browser host.",
+            }
+        return "ready", None
+    if getattr(sys, "frozen", False) and host == Path(sys.executable).resolve():
+        return "ready", None
+    return "unverified", None
+
+
+def _inspect_browser_manifest(
+    name: str,
+    path: Path,
+    write_error: _InspectionError | None = None,
+) -> _BrowserManifestStatus:
+    state: _BrowserManifestState
+    error: _InspectionError | None = write_error
+    if error is not None:
+        state = "write_failed"
+    else:
+        try:
+            manifest = _read_manifest(path)
+            origins = manifest.get("allowed_origins")
+            if (
+                manifest.get("name") != NATIVE_MESSAGING_HOST_NAME
+                or manifest.get("type") != "stdio"
+                or not isinstance(origins, list)
+                or not all(isinstance(origin, str) for origin in origins)
+                or set(origins) != set(allowed_browser_extension_origins())
+            ):
+                state = "invalid"
+                error = {"code": "invalid_registration", "message": "Unexpected name, type or origins."}
+            else:
+                state, error = _inspect_registered_host(manifest.get("path"))
+        except FileNotFoundError:
+            state = "missing"
+            error = {"code": "manifest_missing", "message": "The Native Messaging manifest is not installed."}
+        except (OSError, RecursionError, ValueError):
+            state = "invalid"
+            error = {"code": "manifest_unreadable", "message": "The Native Messaging manifest could not be read."}
+    return {"browser_name": name, "manifest_path": str(path), "state": state, "error": error}
+
+
+def _inspect_extension_copy(extension_dir: Path, source_dir: Path | None) -> BrowserExtensionInspection:
+    bundled_version = bundled_browser_extension_version(source_dir)
+    installed_version = installed_extension_id = None
+    id_matches = False
+    extension_error: _InspectionError | None = None
+    try:
+        manifest = _read_manifest(extension_dir / "manifest.json")
+        raw_version = _manifest_version(manifest)
+        installed_version = raw_version if _version_tuple(raw_version) else None
+        installed_extension_id = _manifest_extension_id(manifest)
+        id_matches = installed_extension_id == MINDROOM_BROWSER_EXTENSION_ID
+        if not id_matches:
+            extension_error = {
+                "code": "extension_id_mismatch",
+                "message": "The unpacked extension ID does not match MindRoom's.",
+            }
+        elif manifest.get("manifest_version") != 3 or installed_version is None:
+            extension_error = {
+                "code": "invalid_extension_manifest",
+                "message": "Expected a versioned Manifest V3 extension.",
+            }
+    except FileNotFoundError:
+        extension_error = {"code": "extension_missing", "message": "The unpacked extension is not installed."}
+    except (OSError, RecursionError, ValueError):
+        extension_error = {
+            "code": "extension_unreadable",
+            "message": "The unpacked extension manifest could not be read.",
+        }
+    return {
+        "extension_dir": str(extension_dir),
+        "extension_id": MINDROOM_BROWSER_EXTENSION_ID,
+        "installed_extension_id": installed_extension_id,
+        "id_matches": id_matches,
+        "installed_version": installed_version,
+        "bundled_version": bundled_version if _version_tuple(bundled_version) else None,
+        "update_available": extension_error is None
+        and is_extension_version_outdated(installed_version, bundled_version),
+        "extension_error": extension_error,
+        "browsers": [],
+    }
+
+
+def inspect_browser_extension(
     *,
     home: Path | None = None,
     platform: str | None = None,
-    include_missing: bool = False,
-) -> tuple[InstalledNativeMessagingManifest, ...]:
-    """Atomically write ``chat.mindroom.browser.json`` for every detected Chromium browser."""
-    manifest = _build_native_messaging_manifest(host_executable)
-    payload = (json.dumps(manifest, indent=2) + "\n").encode()
-    installed: list[InstalledNativeMessagingManifest] = []
-    for browser_name, host_dir in _detect_browser_native_messaging_dirs(
+    applications_dir: Path | None = None,
+) -> BrowserExtensionInspection:
+    """Inspect the default installation and detected browsers without creating files or directories."""
+    dest = _default_user_extension_dir(home=home, platform=platform)
+    inspection = _inspect_extension_copy(dest, None)
+    for name, primary, fallback in _browser_manifest_paths(
         home=home,
         platform=platform,
-        include_missing=include_missing,
+        applications_dir=applications_dir,
     ):
-        manifest_path = host_dir / f"{NATIVE_MESSAGING_HOST_NAME}.json"
-        _atomic_write_bytes(manifest_path, payload, mode=0o644)
-        installed.append(InstalledNativeMessagingManifest(browser_name=browser_name, manifest_path=manifest_path))
-    return tuple(installed)
+        status = _inspect_browser_manifest(name, primary)
+        if status["state"] == "missing" and fallback is not None:
+            status = _inspect_browser_manifest(name, fallback)
+        inspection["browsers"].append(status)
+    return inspection
 
 
 def install_browser_extension(
@@ -340,34 +534,65 @@ def install_browser_extension(
     extension_dir: Path | None = None,
     host_executable: Path | None = None,
     include_missing_browsers: bool = False,
+    applications_dir: Path | None = None,
 ) -> BrowserExtensionInstallResult:
     """Sync the unpacked MV3 extension and register its Native Messaging host manifests."""
     target_ext_dir = (
         _default_user_extension_dir(home=home, platform=platform) if extension_dir is None else extension_dir
     )
     synced_dir = _sync_browser_extension_dir(target_ext_dir, source_dir=source_dir)
-    resolved_host = _resolve_native_messaging_host_executable(
-        synced_dir.parent,
-        host_executable=host_executable,
-    )
-    manifests = _install_native_messaging_manifests(
-        resolved_host,
+    if host_executable is not None:
+        resolved_host = Path(os.path.abspath(host_executable.expanduser()))  # noqa: PTH100 - preserve symlinks
+    elif getattr(sys, "frozen", False):
+        resolved_host = Path(sys.executable).resolve()
+    else:
+        resolved_host = synced_dir.parent / _LAUNCHER_NAME
+        # Keep sys.executable unresolved so venv/uv symlinks retain pyvenv.cfg site-packages discovery.
+        python_bin = shlex.quote(os.path.abspath(sys.executable))  # noqa: PTH100 - preserve venv symlinks
+        script = f"{_LAUNCHER_PREFIX}{python_bin}{_LAUNCHER_SUFFIX}"
+        _atomic_write_bytes(resolved_host, script.encode(), mode=0o755)
+
+    manifest = _build_native_messaging_manifest(resolved_host)
+    payload = (json.dumps(manifest, indent=2) + "\n").encode()
+    installed: list[InstalledNativeMessagingManifest] = []
+    attempted: set[Path] = set()
+    inspection = _inspect_extension_copy(synced_dir, source_dir)
+    for name, primary, fallback in _browser_manifest_paths(
         home=home,
         platform=platform,
         include_missing=include_missing_browsers,
-    )
+        applications_dir=applications_dir,
+    ):
+        for path, label in ((primary, name), (fallback, f"{name} (Chrome compatibility)")):
+            if path is None or path in attempted:
+                continue
+            attempted.add(path)
+            error: _InspectionError | None = None
+            try:
+                _atomic_write_bytes(path, payload, mode=0o644)
+            except OSError as exc:
+                error = {
+                    "code": "manifest_write_failed",
+                    "message": exc.strerror or "Could not write the manifest.",
+                }
+            else:
+                installed.append(InstalledNativeMessagingManifest(label, path))
+            inspection["browsers"].append(_inspect_browser_manifest(label, path, error))
     return BrowserExtensionInstallResult(
         extension_dir=synced_dir,
         extension_id=MINDROOM_BROWSER_EXTENSION_ID,
         host_executable=resolved_host,
-        manifests=manifests,
+        manifests=tuple(installed),
+        inspection=inspection,
     )
 
 
 __all__ = [
+    "BrowserExtensionInspection",
     "BrowserExtensionInstallResult",
     "InstalledNativeMessagingManifest",
     "bundled_browser_extension_version",
+    "inspect_browser_extension",
     "install_browser_extension",
     "is_extension_version_outdated",
     "sync_installed_browser_extension",

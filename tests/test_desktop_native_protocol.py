@@ -11,6 +11,7 @@ import pytest
 
 from mindroom.desktop.native_protocol import (
     MAX_NATIVE_INPUT_BYTES,
+    NATIVE_PROTOCOL_VERSION,
     NativeProtocolError,
     encode_native_message,
     parse_native_request,
@@ -19,7 +20,7 @@ from mindroom.desktop.native_protocol import (
 
 def _request(**updates: object) -> bytes:
     payload: dict[str, object] = {
-        "v": 1,
+        "v": NATIVE_PROTOCOL_VERSION,
         "request_id": str(uuid4()),
         "action": "status",
         "parameters": {},
@@ -28,10 +29,20 @@ def _request(**updates: object) -> bytes:
     return json.dumps(payload).encode()
 
 
-def test_parse_native_request_accepts_strict_record() -> None:
+@pytest.mark.parametrize("version", [1, 2])
+def test_parse_native_request_accepts_strict_record(version: int) -> None:
     request_id = str(uuid4())
-    request = parse_native_request(_request(request_id=request_id))
-    assert (request.request_id, request.action, request.parameters) == (request_id, "status", {})
+    request = parse_native_request(_request(v=version, request_id=request_id))
+    assert (request.request_id, request.action, request.parameters, request.version) == (
+        request_id,
+        "status",
+        {},
+        version,
+    )
+
+
+def test_parse_native_request_accepts_browser_extension_inspection() -> None:
+    assert parse_native_request(_request(action="inspect_browser_extension")).action == "inspect_browser_extension"
 
 
 def test_parse_native_request_accepts_app_selection_update() -> None:
@@ -54,7 +65,6 @@ def test_parse_native_request_accepts_local_access_actions(action: str) -> None:
     [
         (b"{", "invalid_json"),
         (b"[]", "invalid_request"),
-        (_request(v=2), "invalid_request"),
         (_request(v=True), "invalid_request"),
         (_request(request_id="not-a-uuid"), "invalid_request"),
         (_request(action="shell"), "invalid_request"),
@@ -64,7 +74,6 @@ def test_parse_native_request_accepts_local_access_actions(action: str) -> None:
     ids=[
         "invalid-json",
         "non-object",
-        "unsupported-version",
         "boolean-version",
         "invalid-request-id",
         "unknown-action",
@@ -78,6 +87,21 @@ def test_parse_native_request_rejects_invalid_records(line: bytes, code: str) ->
     assert caught.value.code == code
 
 
+@pytest.mark.parametrize("version", [0, 99])
+def test_unsupported_protocol_version_has_correlated_error(version: int) -> None:
+    request_id = str(uuid4())
+    with pytest.raises(NativeProtocolError, match="protocol version is unsupported") as caught:
+        parse_native_request(_request(v=version, request_id=request_id))
+    assert caught.value.request_id == request_id
+    assert caught.value.response_version == NATIVE_PROTOCOL_VERSION
+
+
+@pytest.mark.parametrize("action", ["configure", "import_setup"])
+def test_removed_setup_actions_are_rejected_at_the_wire(action: str) -> None:
+    with pytest.raises(NativeProtocolError, match="action is unsupported"):
+        parse_native_request(_request(action=action))
+
+
 def test_parse_native_request_rejects_oversize_before_decoding() -> None:
     with pytest.raises(NativeProtocolError, match="65,536") as caught:
         parse_native_request(b"{" + b" " * MAX_NATIVE_INPUT_BYTES)
@@ -85,9 +109,9 @@ def test_parse_native_request_rejects_oversize_before_decoding() -> None:
 
 
 def test_encode_native_message_is_bounded_ndjson() -> None:
-    encoded = encode_native_message({"v": 1, "type": "status", "sequence": 1, "status": {}})
+    encoded = encode_native_message({"v": NATIVE_PROTOCOL_VERSION, "type": "status", "sequence": 1, "status": {}})
     assert encoded.endswith(b"\n")
-    assert json.loads(encoded) == {"v": 1, "type": "status", "sequence": 1, "status": {}}
+    assert json.loads(encoded) == {"v": NATIVE_PROTOCOL_VERSION, "type": "status", "sequence": 1, "status": {}}
 
 
 def test_protocol_error_payload_is_stable_and_redacted() -> None:

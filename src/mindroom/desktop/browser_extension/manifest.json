@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "MindRoom Browser Control",
-  "version": "1.3.2",
+  "version": "1.3.4",
   "minimum_chrome_version": "125",
   "homepage_url": "https://mindroom.chat",
   "description": "Connect your browser to MindRoom Desktop for stable, on-demand tab automation.",

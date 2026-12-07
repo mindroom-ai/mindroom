@@ -28,6 +28,12 @@ FINGERPRINT = "a" * 64
 RESPONSE = DesktopResponse("request-1", "session-1", True, result={"ready": True})
 
 
+def test_pinned_controller_key_preserves_persisted_json_bytes() -> None:
+    """The native config/UI key and persisted journal namespace must not change encoding."""
+    controller = PinnedMatrixDevice("@álîce:example.org", 'D"EVICE', "key")
+    assert controller_journal_key(controller) == r'["@\u00e1l\u00eece:example.org", "D\"EVICE", "key"]'
+
+
 def test_queued_command_survives_restart_before_execution(tmp_path: Path) -> None:
     """Admission must survive a process exit before any desktop action starts."""
     path = tmp_path / "commands.sqlite3"

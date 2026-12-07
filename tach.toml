@@ -7593,6 +7593,7 @@ path = "mindroom.desktop.bridge_session"
 depends_on = [
     "mindroom.desktop.bridge",
     "mindroom.desktop.browser_extension_hub",
+    "mindroom.desktop.browser_extension_install",
     "mindroom.desktop.command_journal",
     "mindroom.desktop.filesystem",
     "mindroom.desktop.login_environment",
@@ -14556,7 +14557,6 @@ depends_on = [
     "mindroom.desktop.native_messaging_framing",
     "mindroom.desktop.native_protocol",
     "mindroom.desktop.pairing_client",
-    "mindroom.desktop.protocol",
     "mindroom.desktop.session",
     "mindroom.desktop.shell",
     "mindroom.desktop.sso",

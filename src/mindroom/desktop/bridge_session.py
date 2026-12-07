@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, suppress
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -196,6 +196,21 @@ async def start_desktop_bridge_session(
     return DesktopBridgeSession(bridge, browser, workers, resources, deps)
 
 
+async def _stage_installed_browser_extension() -> None:
+    from mindroom.desktop.browser_extension_install import sync_installed_browser_extension  # noqa: PLC0415
+
+    worker = asyncio.create_task(asyncio.to_thread(sync_installed_browser_extension))
+    try:
+        await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        # The slot and its lock must outlive any write from this cancelled startup.
+        drained = asyncio.gather(worker, return_exceptions=True)
+        while not drained.done():
+            with suppress(asyncio.CancelledError):
+                await asyncio.shield(drained)
+        raise
+
+
 async def _build_bridge(
     config: NativeDesktopConfig,
     *,
@@ -221,8 +236,13 @@ async def _build_bridge(
     if config.browser.enabled:
         from mindroom.desktop.local_browser import build_desktop_browser_provider  # noqa: PLC0415
 
+        extension_mode = config.browser.mode == "extension"
+        if extension_mode:
+            # Starting the relay for status or inspection must not modify the unpacked extension.
+            await _stage_installed_browser_extension()
+
         resolved_hub = extension_hub
-        if config.browser.mode == "extension" and resolved_hub is None:
+        if extension_mode and resolved_hub is None:
             from pathlib import Path  # noqa: PLC0415
 
             from mindroom.desktop.browser_extension_hub import BrowserExtensionHub  # noqa: PLC0415

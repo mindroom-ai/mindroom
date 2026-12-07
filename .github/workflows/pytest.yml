@@ -41,6 +41,8 @@ jobs:
           - python-version: "3.14"
     env:
       UV_PYTHON: ${{ matrix.python-version }}
+      # Desktop tests isolate HOME; the installer and pytest must use the same browser cache.
+      PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/.venv/playwright-browsers
 
     steps:
       - uses: actions/checkout@v5
@@ -92,6 +94,11 @@ jobs:
       # The root-squash cases run the init in an unprivileged user namespace, which Ubuntu's AppArmor blocks by default.
       - name: Allow unprivileged user namespaces for content-bundle script tests
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+
+      # The live unpacked extension test needs full Chromium, not branded Chrome or the headless shell.
+      - name: Install Playwright Chromium for unpacked extension tests
+        if: matrix.python-version == '3.13'
+        run: uv run playwright install --with-deps --no-shell chromium
 
       - name: Run full suite shard ${{ matrix.shard }} on Python 3.13
         if: matrix.python-version == '3.13'

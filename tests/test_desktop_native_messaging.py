@@ -14,9 +14,11 @@ import subprocess
 import sys
 import tempfile
 import threading
-from contextlib import suppress
+from contextlib import AsyncExitStack, suppress
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 from zipfile import ZipFile
 
 import pytest
@@ -25,6 +27,7 @@ from typer.testing import CliRunner
 
 from mindroom.cli.desktop import desktop_app
 from mindroom.desktop import browser_extension_install, native_entry, native_messaging_framing, native_messaging_shim
+from mindroom.desktop.bridge_session import start_desktop_bridge_session
 from mindroom.desktop.browser_extension_hub import (
     BrowserExtensionHub,
     ExtensionRPCError,
@@ -40,6 +43,7 @@ from mindroom.desktop.browser_extension_install import (
     install_browser_extension,
     is_extension_version_outdated,
 )
+from mindroom.desktop.native_config import NativeBrowserConfig, NativeCaptureConfig, NativeDesktopConfig
 from mindroom.desktop.native_host import _NativeDesktopHost, _NativeHostDependencies, _serve_native_stream
 from mindroom.desktop.native_messaging_framing import (
     _CHUNK_THRESHOLD_BYTES,
@@ -58,7 +62,8 @@ from mindroom.desktop.native_messaging_framing import (
     verify_peer_uid,
     write_frame,
 )
-from tests.desktop_helpers import runtime_paths
+from mindroom.matrix.device_identity import PinnedMatrixDevice
+from tests.desktop_helpers import SAVED_SESSION, FakeMatrixOwner, offline_session_deps, runtime_paths
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -138,7 +143,7 @@ def test_extension_manifest_key_permissions_and_icons() -> None:
 
     assert manifest["manifest_version"] == 3
     assert manifest["name"] == "MindRoom Browser Control"
-    assert manifest["version"] == bundled_browser_extension_version() == "1.3.2"
+    assert manifest["version"] == bundled_browser_extension_version() == "1.3.4"
     assert manifest["minimum_chrome_version"] == "125"
     assert manifest["homepage_url"] == "https://mindroom.chat"
     assert manifest["permissions"] == ["debugger", "tabs", "tabGroups", "nativeMessaging", "alarms", "storage"]
@@ -202,6 +207,7 @@ def test_chrome_web_store_archive_is_keyless_and_deterministic(tmp_path: Path) -
     (source / ".DS_Store").touch()
     (source / ".hidden").mkdir()
     (source / ".hidden" / "file.js").touch()
+    (source / "mindroom-install-stamp.txt").touch()
     output = source / "store.zip"
     assert _build_chrome_web_store_zip(output, source_dir=source) == output
     archive_bytes = output.read_bytes()
@@ -210,7 +216,7 @@ def test_chrome_web_store_archive_is_keyless_and_deterministic(tmp_path: Path) -
     manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
     with ZipFile(output) as archive:
         assert archive.namelist() == sorted(archive.namelist())
-        assert {".DS_Store", ".hidden/file.js"}.isdisjoint(archive.namelist())
+        assert {".DS_Store", ".hidden/file.js", "mindroom-install-stamp.txt"}.isdisjoint(archive.namelist())
         assert {info.date_time for info in archive.infolist()} == {(1980, 1, 1, 0, 0, 0)}
         assert json.loads(archive.read("manifest.json")) == {k: v for k, v in manifest.items() if k != "key"}
         assert archive.read("background.js") == (source / "background.js").read_bytes()
@@ -497,8 +503,8 @@ async def test_hub_multi_browser_active_peer_switching_and_failover(short_sock_d
 
     version = bundled_browser_extension_version()
 
-    def hub_info(*, active: bool, outdated: bool) -> dict[str, object]:
-        return {"t": "hub_info", "bundledExtensionVersion": version, "activePeer": active, "outdated": outdated}
+    def hub_info(*, active: bool) -> dict[str, object]:
+        return {"t": "hub_info", "bundledExtensionVersion": version, "activePeer": active, "outdated": False}
 
     try:
         r1, w1 = await _connect_raw_peer(
@@ -507,7 +513,7 @@ async def test_hub_multi_browser_active_peer_switching_and_failover(short_sock_d
             instance_id="chrome-1",
             extension_version="1.2.0",
         )
-        assert await _read_shim_message(r1) == hub_info(active=True, outdated=True)
+        assert await _read_shim_message(r1) == hub_info(active=True)
         chrome_peer = hub.active_peer
         assert chrome_peer is not None
 
@@ -517,8 +523,8 @@ async def test_hub_multi_browser_active_peer_switching_and_failover(short_sock_d
             instance_id="brave-1",
             extension_version=f" {version} ",
         )
-        assert await _read_shim_message(r1) == hub_info(active=True, outdated=True)
-        assert await _read_shim_message(r2) == hub_info(active=False, outdated=False)
+        assert await _read_shim_message(r1) == hub_info(active=True)
+        assert await _read_shim_message(r2) == hub_info(active=False)
         assert hub.active_peer is chrome_peer
         status = hub.status_summary()
         assert status["bundled_extension_version"] == version
@@ -527,8 +533,8 @@ async def test_hub_multi_browser_active_peer_switching_and_failover(short_sock_d
 
         w2.write(_frame_json({"t": "event", "method": "extension.activatePeer", "params": []}))
         await w2.drain()
-        assert await _read_shim_message(r1) == hub_info(active=False, outdated=True)
-        assert await _read_shim_message(r2) == hub_info(active=True, outdated=False)
+        assert await _read_shim_message(r1) == hub_info(active=False)
+        assert await _read_shim_message(r2) == hub_info(active=True)
         brave_peer = hub.active_peer
         assert brave_peer is not None
         assert hub.status_summary()["outdated"] is False
@@ -541,7 +547,7 @@ async def test_hub_multi_browser_active_peer_switching_and_failover(short_sock_d
 
         w2.close()
         await w2.wait_closed()
-        assert await _read_shim_message(r1) == hub_info(active=True, outdated=True)
+        assert await _read_shim_message(r1) == hub_info(active=True)
         assert hub.active_peer is chrome_peer
         w1.close()
         await w1.wait_closed()
@@ -572,7 +578,7 @@ async def test_hub_reconnect_replaces_active_peer_without_transient_failover(sho
             "t": "hub_info",
             "bundledExtensionVersion": "1.2.1",
             "activePeer": True,
-            "outdated": True,
+            "outdated": False,
         }
         assert (await _read_shim_message(r1))["method"] == "tabs.list"
         r3, w3 = await _connect_raw_peer(hub.socket_path, browser_name="Brave", instance_id=" brave-1 ")
@@ -580,7 +586,7 @@ async def test_hub_reconnect_replaces_active_peer_without_transient_failover(sho
             "t": "hub_info",
             "bundledExtensionVersion": "1.2.1",
             "activePeer": True,
-            "outdated": True,
+            "outdated": False,
         }
         replacement = hub.active_peer
         assert replacement is not None
@@ -838,10 +844,65 @@ def test_extension_sync_discards_backup_when_target_reappears(tmp_path: Path, mo
 
 
 @pytest.mark.asyncio
+async def test_cold_native_stdio_inspection_does_not_refresh_extension(
+    tmp_path: Path,
+    short_sock_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Inspecting an unpacked extension through a new helper must not replace its files."""
+    dest = _default_user_extension_dir()
+    assert dest.is_relative_to(tmp_path)
+    dest.mkdir(parents=True)
+    manifest = json.loads((_bundled_browser_extension_dir() / "manifest.json").read_text(encoding="utf-8"))
+    installed = {"manifest.json": json.dumps({**manifest, "version": "0.0.1"}).encode(), "local.js": b"original"}
+    for name, content in installed.items():
+        (dest / name).write_bytes(content)
+    monkeypatch.setenv("MINDROOM_BROWSER_RELAY_SOCKET", str(short_sock_dir / "host" / "relay.sock"))
+    helper = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-m",
+        "mindroom.desktop.native_entry",
+        "--config",
+        str(tmp_path / "config.yaml"),
+        "--storage-path",
+        str(tmp_path / "storage"),
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    assert helper.stdin is not None
+    assert helper.stdout is not None
+    try:
+        async with asyncio.timeout(15):
+            # Keep stdin open: normal EOF can cancel a request in the regular lane.
+            request = {"v": 2, "request_id": str(uuid4()), "action": "inspect_browser_extension", "parameters": {}}
+            helper.stdin.write(json.dumps(request).encode() + b"\n")
+            await helper.stdin.drain()
+            while line := await helper.stdout.readline():
+                response = json.loads(line)
+                if response["type"] == "response":
+                    break
+            else:
+                pytest.fail("Native helper exited without replying to inspection")
+            helper.stdin.close()
+            _, stderr = await helper.communicate()
+        assert helper.returncode == 0, stderr
+        assert response["request_id"] == request["request_id"]
+        assert response["ok"], response
+        assert response["result"]["installation"]["installed_version"] == "0.0.1"
+        assert {path.name: path.read_bytes() for path in dest.iterdir()} == installed
+    finally:
+        if helper.returncode is None:
+            helper.kill()
+            await helper.communicate()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("version", "layout", "updated"),
     [
         ("1.3.0", "copy", True),
+        ("1.3.0", "disabled", False),
         (None, "absent", False),
         ("1.3.1.0", "copy", False),
         ("1.4.0", "copy", False),
@@ -851,7 +912,7 @@ def test_extension_sync_discards_backup_when_target_reappears(tmp_path: Path, mo
         ("1.3.0", "copy-failure", False),
     ],
 )
-async def test_hub_start_autosyncs_only_outdated_installed_extension(
+async def test_browser_session_start_autosyncs_only_outdated_installed_extension(
     tmp_path: Path,
     short_sock_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -861,7 +922,7 @@ async def test_hub_start_autosyncs_only_outdated_installed_extension(
     *,
     updated: bool,
 ) -> None:
-    """Publish fresh unpacked files at startup without changing other installs or failing to start."""
+    """Refresh outdated managed unpacked files without touching other copies."""
     source = shutil.copytree(_bundled_browser_extension_dir(), tmp_path / "bundle")
     manifest_file = source / "manifest.json"
     manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
@@ -886,9 +947,28 @@ async def test_hub_start_autosyncs_only_outdated_installed_extension(
         (source / "broken.js").symlink_to("missing.js")
 
     hub = BrowserExtensionHub(socket_path=short_sock_dir / "run" / "relay.sock")
-    await hub.start()
-    try:
-        assert hub.running
+    config = NativeDesktopConfig(
+        revision=0,
+        enabled=True,
+        allowed_app_ids=(),
+        capture=NativeCaptureConfig(),
+        browser=NativeBrowserConfig(enabled=layout != "disabled"),
+        controller=PinnedMatrixDevice("@controller:example.org", "DEVICE", "key"),
+        allowed_requester_ids=("@requester:example.org",),
+        allowed_agent_names=("assistant",),
+    )
+    async with AsyncExitStack() as resources:
+        await hub.start()
+        resources.push_async_callback(hub.stop)
+        session = await start_desktop_bridge_session(
+            config,
+            SAVED_SESSION,
+            runtime_paths=runtime_paths(tmp_path),
+            http_headers=None,
+            extension_hub=hub,
+            deps=offline_session_deps(FakeMatrixOwner()),
+        )
+        resources.push_async_callback(session.close)
         if version is None:
             assert not dest.parent.exists()
         else:
@@ -899,8 +979,6 @@ async def test_hub_start_autosyncs_only_outdated_installed_extension(
         if layout == "copy-failure":
             assert "Failed to sync installed browser extension" in caplog.text
             assert not list(dest.parent.glob(f".{dest.name}.staging-*"))
-    finally:
-        await hub.stop()
 
 
 def test_installer_atomic_sync_manifests_and_cli_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -911,11 +989,18 @@ def test_installer_atomic_sync_manifests_and_cli_command(tmp_path: Path, monkeyp
         ("Library", "Application Support", "Google", "Chrome"),
         ("Library", "Application Support", "Arc", "User Data"),
     ):
-        mac_home.joinpath(*rel).mkdir(parents=True)
+        profile = mac_home.joinpath(*rel)
+        profile.mkdir(parents=True)
+        (profile / "Local State").touch()
 
     first_host = tmp_path / "MindRoom Desktop Helper v1"
     first_host.write_text("#!/bin/sh\n", encoding="utf-8")
-    res1 = install_browser_extension(home=mac_home, platform="darwin", host_executable=first_host)
+    res1 = install_browser_extension(
+        home=mac_home,
+        platform="darwin",
+        host_executable=first_host,
+        applications_dir=tmp_path / "isolated-Applications",
+    )
     assert res1.extension_id == MINDROOM_BROWSER_EXTENSION_ID
     assert (res1.extension_dir / "manifest.json").is_file()
     assert (res1.extension_dir / "background.js").is_file()
@@ -933,7 +1018,12 @@ def test_installer_atomic_sync_manifests_and_cli_command(tmp_path: Path, monkeyp
     (res1.extension_dir / "stale-file.txt").write_text("stale", encoding="utf-8")
     second_host = tmp_path / "MindRoom Desktop Helper v2"
     second_host.write_text("#!/bin/sh\n", encoding="utf-8")
-    res2 = install_browser_extension(home=mac_home, platform="darwin", host_executable=second_host)
+    res2 = install_browser_extension(
+        home=mac_home,
+        platform="darwin",
+        host_executable=second_host,
+        applications_dir=tmp_path / "isolated-Applications",
+    )
     assert not (res2.extension_dir / "stale-file.txt").exists()
     assert (res2.extension_dir / "manifest.json").is_file()
     for item in res2.manifests:
@@ -942,16 +1032,17 @@ def test_installer_atomic_sync_manifests_and_cli_command(tmp_path: Path, monkeyp
         assert data["allowed_origins"] == list(allowed_browser_extension_origins())
 
     linux_home = tmp_path / "linux-home"
-    (linux_home / ".config" / "chromium").mkdir(parents=True)
-    (linux_home / ".config" / "vivaldi").mkdir(parents=True)
-    (linux_home / ".config" / "google-chrome-unstable").mkdir()
-    (linux_home / ".config" / "google-chrome-canary").mkdir()
+    for browser in ("chromium", "vivaldi", "google-chrome-unstable", "google-chrome-canary"):
+        profile = linux_home / ".config" / browser
+        profile.mkdir(parents=True)
+        (profile / "Local State").touch()
     monkeypatch.setattr(Path, "home", lambda: linux_home)
     monkeypatch.setattr(sys, "platform", "linux")
 
     cli_result = CliRunner().invoke(desktop_app, ["install-browser-extension"])
     assert cli_result.exit_code == 0, cli_result.output
     assert MINDROOM_BROWSER_EXTENSION_ID in cli_result.output
+    assert "reload it once from your browser's extensions page" in " ".join(cli_result.output.split())
     assert f"Chrome Web Store: {MINDROOM_CHROME_WEB_STORE_URL}" in cli_result.output.splitlines()
     assert "Chromium" in cli_result.output
     assert "Vivaldi" in cli_result.output
@@ -979,6 +1070,7 @@ def test_installer_launcher_preserves_venv_symlink_and_executes_cleanly(
     venv_py.symlink_to(Path(sys.executable).resolve())
     symlink_home = tmp_path / "symlink-home"
     (symlink_home / ".config" / "chromium").mkdir(parents=True)
+    (symlink_home / ".config" / "chromium" / "Local State").touch()
     with monkeypatch.context() as mp:
         mp.setattr(sys, "executable", str(venv_py))
         symlink_res = install_browser_extension(home=symlink_home, platform="linux")
@@ -988,6 +1080,7 @@ def test_installer_launcher_preserves_venv_symlink_and_executes_cleanly(
 
     run_home = tmp_path / "exec-home"
     (run_home / ".config" / "chromium").mkdir(parents=True)
+    (run_home / ".config" / "chromium" / "Local State").touch()
     installed = install_browser_extension(home=run_home, platform="linux")
     assert str(Path(sys.executable).absolute()) in installed.host_executable.read_text(encoding="utf-8")
     run_env = {
@@ -1010,42 +1103,64 @@ def test_installer_launcher_preserves_venv_symlink_and_executes_cleanly(
     assert invalid.returncode != 0
 
 
-def test_macos_brave_only_install_writes_chrome_native_messaging_manifest(tmp_path: Path) -> None:
-    """Brave-only macOS installs also write Google/Chrome/NativeMessagingHosts/chat.mindroom.browser.json."""
-    from mindroom.desktop.browser_extension_install import _detect_browser_native_messaging_dirs  # noqa: PLC0415
+def test_macos_brave_only_registration_survives_first_launch(tmp_path: Path) -> None:
+    """A shared Chrome host manifest is not evidence of a Chrome installation."""
+    from mindroom.desktop.browser_extension_install import inspect_browser_extension  # noqa: PLC0415
 
     brave_home = tmp_path / "brave-only-home"
-    (brave_home / "Library" / "Application Support" / "BraveSoftware" / "Brave-Browser").mkdir(parents=True)
-    host_exe = tmp_path / "MindRoom Desktop Helper"
-    host_exe.write_text("#!/bin/sh\n", encoding="utf-8")
+    profiles = brave_home / "Library" / "Application Support"
+    brave_profile = profiles / "BraveSoftware" / "Brave-Browser"
+    chrome_manifest = profiles / "Google" / "Chrome" / "NativeMessagingHosts" / f"{NATIVE_MESSAGING_HOST_NAME}.json"
+    applications = tmp_path / "Applications"
+    (applications / "Brave Browser.app").mkdir(parents=True)
+    result = install_browser_extension(home=brave_home, platform="darwin", applications_dir=applications)
 
-    result = install_browser_extension(home=brave_home, platform="darwin", host_executable=host_exe)
-    chrome_manifest = (
-        brave_home
-        / "Library"
-        / "Application Support"
-        / "Google"
-        / "Chrome"
-        / "NativeMessagingHosts"
-        / f"{NATIVE_MESSAGING_HOST_NAME}.json"
-    )
-    assert chrome_manifest.is_file()
-    manifest_paths = [item.manifest_path for item in result.manifests]
-    assert manifest_paths.count(chrome_manifest) == 1
+    assert [(m.browser_name, m.manifest_path) for m in result.manifests] == [("Brave", chrome_manifest)]
+    assert not brave_profile.exists()
     data = json.loads(chrome_manifest.read_text(encoding="utf-8"))
     assert data["name"] == NATIVE_MESSAGING_HOST_NAME
-    assert data["path"] == str(host_exe.absolute())
+    assert data["path"] == str(result.host_executable)
     assert data["allowed_origins"] == list(allowed_browser_extension_origins())
+    expected = [{"browser_name": "Brave", "manifest_path": str(chrome_manifest), "state": "ready", "error": None}]
+    assert result.inspection["browsers"] == expected
+    inspect = partial(inspect_browser_extension, home=brave_home, platform="darwin", applications_dir=applications)
+    assert inspect()["browsers"] == expected
 
-    # Also detects /Applications/Brave Browser.app even before Brave creates its Application Support profile dir.
-    fresh_home = tmp_path / "fresh-home"
-    apps_dir = tmp_path / "Applications"
-    (apps_dir / "Brave Browser.app").mkdir(parents=True)
-    detected_dirs = _detect_browser_native_messaging_dirs(
-        home=fresh_home,
-        platform="darwin",
-        applications_dir=apps_dir,
-    )
-    assert [path for _, path in detected_dirs] == [
-        fresh_home / "Library" / "Application Support" / "Google" / "Chrome" / "NativeMessagingHosts",
+    brave_profile.mkdir(parents=True)
+    (brave_profile / "Local State").touch()
+
+    assert inspect()["browsers"] == expected
+
+
+def test_macos_brave_install_reports_failed_chrome_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A working Brave registration must not hide a failed compatibility write."""
+    from mindroom.desktop.browser_extension_install import inspect_browser_extension  # noqa: PLC0415
+
+    profiles = tmp_path / "Library" / "Application Support"
+    brave_profile = profiles / "BraveSoftware" / "Brave-Browser"
+    brave_profile.mkdir(parents=True)
+    (brave_profile / "Local State").touch()
+    chrome_hosts = profiles / "Google" / "Chrome" / "NativeMessagingHosts"
+    chrome_hosts.parent.mkdir(parents=True)
+    chrome_hosts.touch()  # A file blocks just the shared registration directory.
+    install = partial(install_browser_extension, home=tmp_path, platform="darwin", applications_dir=tmp_path / "Apps")
+
+    result = install()
+
+    assert [manifest.browser_name for manifest in result.manifests] == ["Brave"]
+    brave, compatibility = result.inspection["browsers"]
+    assert brave["state"] == "ready"
+    assert compatibility["state"] == "write_failed"
+    assert compatibility["manifest_path"] == str(chrome_hosts / f"{NATIVE_MESSAGING_HOST_NAME}.json")
+    assert compatibility["error"] is not None
+    assert compatibility["error"]["code"] == "manifest_write_failed"
+    assert inspect_browser_extension(home=tmp_path, platform="darwin", applications_dir=tmp_path / "Apps")[
+        "browsers"
+    ] == [
+        brave,
     ]
+
+    monkeypatch.setattr("mindroom.desktop.browser_extension_install.install_browser_extension", install)
+    cli = CliRunner().invoke(desktop_app, ["install-browser-extension"])
+    assert cli.exit_code == 1, cli.output
+    assert "Brave (Chrome compatibility)" in cli.stderr

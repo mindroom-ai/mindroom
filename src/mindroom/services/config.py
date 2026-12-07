@@ -36,10 +36,10 @@ _PACKAGE_NAME = "mindroom"
 
 @dataclass(frozen=True)
 class ServiceStatus:
-    """Status of the MindRoom user service."""
+    """Status of the MindRoom user service, with running=None when it could not be determined."""
 
     installed: bool
-    running: bool
+    running: bool | None
     pid: int | None = None
 
 
