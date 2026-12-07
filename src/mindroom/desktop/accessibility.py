@@ -3714,7 +3714,7 @@ class _ScreenshotOnlyAccessibilityBackend:
 def _require_allowed_app(app_id: str, allowed_app_ids: frozenset[str]) -> None:
     scope = _live_app_scope()
     if scope == "stopped":
-        raise AccessibilityError(os_safety.OBSERVATION_STOPPED_ERROR)
+        raise AccessibilityError(AppAccessRefusal("desktop_stopped", os_safety.OBSERVATION_STOPPED_ERROR))
     if refusal := app_access_refusal(
         app_id,
         allowed_app_ids=allowed_app_ids,

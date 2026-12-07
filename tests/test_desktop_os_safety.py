@@ -1713,12 +1713,15 @@ def _assert_element_typing_scope_refusal(
     response: DesktopResponse,
     error: AccessibilityError,
     *,
-    hud_stop: bool,
+    ending: str,
     input_posted: bool,
 ) -> None:
     assert type(error) is (AccessibilityActionOutcomeUnknownError if input_posted else AccessibilityError)
     assert error.refusal is not None
-    if hud_stop:
+    if ending == "stop_access":
+        assert error.refusal.reason == "desktop_stopped"
+        expected = "Desktop access stopped before a new observation could be taken."
+    elif ending == "hud_stop":
         assert error.refusal.reason == "computer_control_ended"
         expected = "Whole-computer control is no longer active. Ask the user to resume control."
     else:
@@ -1730,7 +1733,7 @@ def _assert_element_typing_scope_refusal(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("action", ["type_text", "batch"])
-@pytest.mark.parametrize("ending", ["hud_stop", "scoped_revoke", "narrow_scope"])
+@pytest.mark.parametrize("ending", ["hud_stop", "scoped_revoke", "narrow_scope", "stop_access"])
 @pytest.mark.parametrize("chunks_before_revoke", [0, 1])
 async def test_element_typing_preserves_policy_refusal_when_live_grant_ends(
     monkeypatch: pytest.MonkeyPatch,
@@ -1738,28 +1741,29 @@ async def test_element_typing_preserves_policy_refusal_when_live_grant_ends(
     ending: str,
     chunks_before_revoke: int,
 ) -> None:
-    """Stop typing to an unsaved app and distinguish HUD Stop from a change to the allowlist scope."""
+    """Distinguish shutdown, HUD Stop, and narrower scope before and after text delivery."""
     transport = _stub_bridge_transport(monkeypatch)
     bridge, _ = _make_macos_chunked_input_bridge(monkeypatch)
     assert isinstance(bridge.provider, PyAutoGuiDesktopProvider)
     backend, services, workspace = _fake_mac_backend()
     bridge.provider._accessibility = backend
-    app_id = workspace.applications[0].bundle_id = "com.example.UnsavedEditor"
+    app_id = workspace.applications[0].bundle_id = APP_ID if ending == "stop_access" else "com.example.UnsavedEditor"
     services.attributes["button"].update(role="AXTextField", settable=True)
     chunks = ["A" * 16, "B" * 16]
     posted: list[str] = []
     delivery_errors: list[AccessibilityError] = []
+    end_access = {
+        "stop_access": bridge.fence,
+        "hud_stop": bridge.revoke_local_control,
+        "scoped_revoke": lambda: bridge.revoke_local_control(controller_key=controller_journal_key(_CONTROLLER)),
+        "narrow_scope": lambda: bridge.grant_local_control(60),
+    }[ending]
 
     def type_chunks(_pid: int, _window_id: int | None, text: str, *, before_chunk: Callable[[], None]) -> None:
         assert text == "".join(chunks)
         for chunk in chunks:
             if len(posted) == chunks_before_revoke:
-                if ending == "hud_stop":
-                    bridge.revoke_local_control()
-                elif ending == "scoped_revoke":
-                    bridge.revoke_local_control(controller_key=controller_journal_key(_CONTROLLER))
-                else:
-                    bridge.grant_local_control(60)
+                end_access()
             try:
                 before_chunk()
             except AccessibilityError as exc:
@@ -1788,7 +1792,7 @@ async def test_element_typing_preserves_policy_refusal_when_live_grant_ends(
         _assert_element_typing_scope_refusal(
             response,
             error,
-            hud_stop=ending == "hud_stop",
+            ending=ending,
             input_posted=bool(chunks_before_revoke),
         )
         if action == "batch" and chunks_before_revoke:

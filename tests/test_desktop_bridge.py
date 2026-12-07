@@ -4614,23 +4614,27 @@ async def test_pending_app_inventory_and_recovered_receipt_use_live_scope(transp
         assert entry is not None
         assert entry.response is not None
         assert entry.response.result["apps"] == [saved, unsaved.to_result()]
+        original_size = entry.response.result["metrics"]["structured_bytes"]
 
         bridge.revoke_local_control()
         await bridge._deliver_pending()
         response = _response(transport)
-        assert response.ok
-        assert response.result["apps"] == [saved]
 
         await _send(bridge, "request_status", 2, request_id=command.request_id)
         receipt = DesktopResponse.from_content(_response(transport).result["response"])
-        assert receipt.ok
-        assert receipt.result["apps"] == [saved]
+        for delivered in (response, receipt):
+            assert delivered.ok
+            assert delivered.result["apps"] == [saved]
+            wire_data = {field: value for field, value in delivered.result.items() if field != "metrics"}
+            wire_size = len(json.dumps(wire_data, ensure_ascii=False).encode())
+            assert delivered.result["metrics"]["structured_bytes"] == wire_size
         assert provider.calls == [("list_apps", None)]
 
         retained = bridge._journal.get(command.request_id, key)
         assert retained is not None
         assert retained.response is not None
         assert retained.response.result["apps"] == [saved, unsaved.to_result()]
+        assert retained.response.result["metrics"]["structured_bytes"] == original_size
     finally:
         bridge.close()
 

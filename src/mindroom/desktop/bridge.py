@@ -2832,7 +2832,8 @@ class DesktopBridge:
         nested = receipt if isinstance(receipt, dict) and isinstance(recorded, dict) else None
         payload = recorded if isinstance(recorded, dict) else result
         if isinstance(apps := payload.get("apps"), list):
-            scoped = {**payload, "apps": self._scoped_inventory(apps, controller_key)}
+            visible = self._scoped_inventory(apps, controller_key)
+            scoped = _refresh_scoped_metrics({**payload, "apps": visible})
             wrapped = {**result, "response": {**nested, "result": scoped}} if nested is not None else scoped
             return replace(response, result=wrapped), None
         state = payload.get("state")
@@ -3270,7 +3271,6 @@ def _without_screenshot_scope(result: dict[str, object]) -> dict[str, object]:
 def _without_app_observation(result: dict[str, object]) -> dict[str, object]:
     observation_fields = {
         "state",
-        "metrics",
         "app_hint",
         "browser_hint",
         "screen",
@@ -3284,14 +3284,19 @@ def _without_app_observation(result: dict[str, object]) -> dict[str, object]:
         receipt["matched"] = False
     warning = _OBSERVATION_ACCESS_ENDED
     receipt["warning"] = _follow_up_warning(result, partial=warning, completed=warning)
-    metrics = result.get("metrics")
+    return _refresh_scoped_metrics(receipt)
+
+
+def _refresh_scoped_metrics(result: dict[str, object]) -> dict[str, object]:
+    """Update metrics on a delivery copy whose observation was filtered."""
+    metrics = result.pop("metrics", None)
     if isinstance(metrics, dict) and isinstance(elapsed := metrics.get("elapsed_ms"), int):
-        receipt["metrics"] = response_metrics(
+        result["metrics"] = response_metrics(
             elapsed_ms=elapsed,
-            structured_bytes=len(json.dumps(receipt, ensure_ascii=False).encode()),
+            structured_bytes=len(json.dumps(result, ensure_ascii=False).encode()),
             screenshot_bytes=0,
         )
-    return receipt
+    return result
 
 
 def _follow_up_warning(result: dict[str, object], *, partial: str, completed: str | None = None) -> str:
