@@ -81,7 +81,7 @@ jobs:
         run: |
           set -euo pipefail
           packages=()
-          # Ubuntu 26.04 runners pre-install busybox-static, whose standalone/prefer-applets build ignores PATH overrides.
+          # Some Ubuntu runners pre-install busybox-static, whose standalone/prefer-applets build ignores PATH overrides.
           empty_path="$(mktemp -d)"
           trap 'rmdir "$empty_path" 2>/dev/null || true' EXIT
           if ! busybox_path="$(command -v busybox)" \
@@ -101,8 +101,9 @@ jobs:
           fi
           sorted_packages="$(printf '%s\n' "${packages[@]}" | LC_ALL=C sort | paste -sd ' ' -)"
           . /etc/os-release
-          printf 'packages=%s\ncache_key=apt-tools-%s-%s-%s-%s-%s\n' \
-            "$sorted_packages" "$RUNNER_OS" "$RUNNER_ARCH" "$RUNNER_ENVIRONMENT" "$VERSION_ID" "${sorted_packages// /-}" >> "$GITHUB_OUTPUT"
+          printf 'packages=%s\ncache_key=apt-tools-%s-%s-%s-%s%s-%s\n' \
+            "$sorted_packages" "$RUNNER_OS" "$RUNNER_ARCH" "$RUNNER_ENVIRONMENT" \
+            "$VERSION_ID" "${ImageVersion:+-$ImageVersion}" "${sorted_packages// /-}" >> "$GITHUB_OUTPUT"
 
       - name: Cache APT archives for test tools
         id: apt_tools_cache
@@ -121,10 +122,20 @@ jobs:
           IFS=' ' read -r -a packages <<< "$MISSING_PACKAGES"
           cache_dir="$RUNNER_TEMP/apt-tools-cache"
 
+          # Match the detection step: both BusyBox applets must respect PATH overrides.
+          busybox_usable() (
+            busybox_path="$(command -v busybox)" || return 1
+            empty_path="$(mktemp -d)" || return 1
+            trap 'rmdir "$empty_path" 2>/dev/null || true' EXIT
+            ! PATH="$empty_path" "$busybox_path" sh -c 'command -v find >/dev/null 2>&1' \
+              && ! PATH="$empty_path" "$busybox_path" find "$empty_path" -prune -exec stat {} + >/dev/null 2>&1
+          )
+
           tools_available() {
             local tool
             for tool in "${packages[@]}"; do
               case "$tool" in
+                busybox) busybox_usable || return 1 ;;
                 ripgrep) tool=rg ;;
                 ffmpeg) command -v ffprobe >/dev/null || return 1 ;;
               esac
@@ -135,15 +146,17 @@ jobs:
           shopt -s nullglob
           debs=("$cache_dir"/*.deb)
           if ((${#debs[@]})); then
-            # Never downgrade runner libraries from a cache built on an older image.
-            if sudo dpkg -i --refuse-downgrade "${debs[@]}" && tools_available; then
+            # Resolve conflicts (e.g. removing busybox-static) without refreshing indexes or downloading archives.
+            # With --no-download, APT needs its archive directory to already contain the cached files.
+            if sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-download --no-install-recommends \
+              -o Dir::Cache::Archives="$cache_dir" "${debs[@]}" && tools_available; then
+              sudo rm -rf -- "$cache_dir/partial" "$cache_dir/lock"
               exit 0
             fi
             echo '::warning::Cached APT install failed; retrying with current packages.'
             sudo rm -rf -- "$cache_dir"
             sudo apt-get update
-            # dpkg may have left packages unpacked but not configured.
-            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --fix-broken --no-install-recommends "${packages[@]}"
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${packages[@]}"
           else
             mkdir -p "$cache_dir/partial"
             sudo apt-get update
@@ -161,9 +174,13 @@ jobs:
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
 
       - name: Configure Playwright browser cache
+        id: playwright_config
         if: matrix.python-version == '3.13'
         # Keep the installer and pytest on the same path even when tests isolate HOME or uv replaces .venv.
-        run: printf 'PLAYWRIGHT_BROWSERS_PATH=%s/playwright-browsers\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+        run: |
+          printf 'PLAYWRIGHT_BROWSERS_PATH=%s/playwright-browsers\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+          version="$(uv run --no-sync python -c 'from importlib.metadata import version; print(version("playwright"))')"
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
 
       - name: Cache Playwright Chromium
         id: playwright_cache
@@ -171,7 +188,7 @@ jobs:
         uses: actions/cache@v5
         with:
           path: ${{ env.PLAYWRIGHT_BROWSERS_PATH }}
-          key: playwright-chromium-${{ runner.os }}-${{ runner.arch }}-${{ runner.environment }}-${{ hashFiles('uv.lock') }}
+          key: playwright-chromium-${{ runner.os }}-${{ runner.arch }}-${{ runner.environment }}-${{ steps.playwright_config.outputs.version }}
 
       # The live unpacked extension test needs full Chromium, not branded Chrome or the headless shell.
       # Blacksmith's Ubuntu image already has the Chromium runtime libraries; skip the slow APT pass from --with-deps.
