@@ -364,7 +364,7 @@ async def test_cold_requester_private_knowledge_does_not_schedule_a_cloud_refres
     resolution = (
         await knowledge_utils.resolve_agent_knowledge_access_async("helper", config, paths, scheduler, identity)
         if use_async
-        else knowledge_utils.resolve_agent_knowledge_access("helper", config, paths, scheduler, identity)
+        else knowledge_utils._resolve_agent_knowledge_access("helper", config, paths, scheduler, identity)
     )
 
     assert resolution.unavailable[base_id].availability is KnowledgeAvailability.INITIALIZING

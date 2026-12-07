@@ -39,7 +39,7 @@ from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_sources import Owned, ResponseSources
 from mindroom.response_turn import CompletedApprovalRun
 from mindroom.session_storage.agent_storage import create_session_storage
-from mindroom.teams.envelope import prepare_materialized_team_execution
+from mindroom.teams.envelope import _prepare_materialized_team_execution
 from mindroom.teams.members import BuiltTeam, ResolvedExactTeamMembers, build_team_spec, resolve_exact_team_members
 from mindroom.teams.spec import TeamMode
 from mindroom.tool_jobs.runtime import BackgroundOutcome
@@ -357,10 +357,10 @@ async def test_a_reply_keeps_transient_enrichment_out_of_its_system_message_and_
     assert stored_transient.is_turn_context is True
 
 
-def _team_members(config: Config, monkeypatch: pytest.MonkeyPatch) -> ResolvedExactTeamMembers:
+async def _team_members(config: Config, monkeypatch: pytest.MonkeyPatch) -> ResolvedExactTeamMembers:
     """Materialize the code and research members on scripted providers, as a team reply does."""
     install_model_providers(monkeypatch, {"default": ScriptedModel([])})
-    return resolve_exact_team_members(
+    return await resolve_exact_team_members(
         ["code", "research"],
         config=config,
         runtime_paths=runtime_paths_for(config),
@@ -409,7 +409,7 @@ async def test_a_team_turn_renders_system_enrichment_for_the_leader_and_every_me
     )
     transient_items = (EnrichmentItem(key="location", text="Current location", persist=False),)
     rendered = render_system_enrichment_block(system_items)
-    built = _built_team(config, _team_members(config, monkeypatch), system_enrichment=rendered, owner=owner)
+    built = _built_team(config, await _team_members(config, monkeypatch), system_enrichment=rendered, owner=owner)
     spec = built.spec
 
     leader_prompt = system_text(spec.leader.system_messages)
@@ -422,7 +422,7 @@ async def test_a_team_turn_renders_system_enrichment_for_the_leader_and_every_me
         assert rendered.strip() in member_prompt
         assert GOAL_INSTRUCTIONS not in member_prompt
         assert "complete_goal" not in member_spec.functions
-    prepared = await prepare_materialized_team_execution(
+    prepared = await _prepare_materialized_team_execution(
         replace(
             make_turn_context(
                 room_id="!room:localhost",
@@ -463,9 +463,9 @@ async def test_a_prepared_team_turn_sends_the_prompt_without_unseen_context(
 ) -> None:
     """A team turn without thread history sends its prompt alone, with no unseen context ahead of it."""
     config = _config(tmp_path)
-    built = _built_team(config, _team_members(config, monkeypatch))
+    built = _built_team(config, await _team_members(config, monkeypatch))
 
-    prepared = await prepare_materialized_team_execution(
+    prepared = await _prepare_materialized_team_execution(
         make_turn_context(room_id=None, thread_id=None, requester_id=None, reply_to_event_id="$event"),
         scope_context=unstored_team_scope_context(
             config,
@@ -495,7 +495,7 @@ async def test_a_routed_team_reads_each_message_of_its_batch_once(
 ) -> None:
     """A team a route names gets the route's prompt, and the thread's copies of the messages it holds are left out."""
     config = _config(tmp_path)
-    built = _built_team(config, _team_members(config, monkeypatch))
+    built = _built_team(config, await _team_members(config, monkeypatch))
     turn = make_turn_context(
         room_id="!room:localhost",
         thread_id="$root",
@@ -503,7 +503,7 @@ async def test_a_routed_team_reads_each_message_of_its_batch_once(
         reply_to_event_id="$question",
     )
 
-    prepared = await prepare_materialized_team_execution(
+    prepared = await _prepare_materialized_team_execution(
         # What the runner's shared turn context holds for a routed request: the messages its route names.
         replace(turn, prompt_source_event_ids=("$first", "$question")),
         scope_context=unstored_team_scope_context(

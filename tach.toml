@@ -4330,6 +4330,7 @@ depends_on = [
     "mindroom.tool_jobs.results",
     "mindroom.tool_jobs.runtime",
     "mindroom.tool_system.authoring",
+    "mindroom.tool_system.output_files",
     "mindroom.tool_system.runtime_context",
     "mindroom.tools.native_helpers",
     "mindroom.workflow_runs.answers",
@@ -4941,6 +4942,7 @@ depends_on = [
     "mindroom.history.types",
     "mindroom.llm",
     "mindroom.matrix.client_visible_messages",
+    "mindroom.matrix.event_types",
     "mindroom.prompt_message_tags",
     "mindroom.timestamp_formatting",
     "mindroom.tool_jobs.execution",
@@ -11409,20 +11411,18 @@ from = ["mindroom.routing"]
 [[interfaces]]
 expose = [
     "resume.hydrate_team_member_runs",
-    "envelope.prepare_materialized_team_execution",
-    "envelope.detached_team_cost_usd",
-    "envelope.detached_team_events",
-    "envelope.detached_team_token_counts",
     "envelope.TeamTurnSpec",
     "envelope.team_response_stream",
     "members.BuiltTeam",
-    "members.ResolvedExactTeamMembers",
     "members.allow_direct_private_team_agents",
-    "members.build_team_spec",
-    "members.resolve_exact_team_members",
     "resume.continue_paused_team_run",
 ]
 from = ["mindroom.teams"]
+
+[[interfaces]]
+expose = ["envelope.detached_team_cost_usd", "envelope.detached_team_events", "envelope.detached_team_token_counts"]
+from = ["mindroom.teams"]
+visibility = ["mindroom.api.openai_compat"]
 
 [[interfaces]]
 expose = ["TeamMode"]
@@ -11468,11 +11468,11 @@ from = ["mindroom.teams.presentation"]
 visibility = ["mindroom.teams"]
 
 [[interfaces]]
-expose = ["MemberEvent", "team_usage", "team_usage_runs"]
+expose = ["MemberEvent"]
 from = ["mindroom.teams.runtime"]
 
 [[interfaces]]
-expose = ["TeamDecisions", "TeamUsageHook", "continue_team", "leader_tool_specs", "run_team"]
+expose = ["TeamDecisions", "TeamUsageHook", "continue_team", "leader_tool_specs", "run_team", "team_usage", "team_usage_runs"]
 from = ["mindroom.teams.runtime"]
 visibility = ["mindroom.teams"]
 
@@ -11975,12 +11975,12 @@ visibility = ["mindroom.api.openai_compat"]
 [[interfaces]]
 from = ["mindroom.tool_system.runtime_context"]
 expose = ["DetachedToolRuntime"]
-visibility = ["mindroom._headless_workflow", "mindroom.agent_cli.minimal_agent", "mindroom.agent_cli.response_owner", "mindroom.approval.tool_owners", "mindroom.custom_tools.code_mode", "mindroom.custom_tools.workflow", "mindroom.headless", "mindroom.script_runs.broker", "mindroom.tool_system.agent_tool_calls", "mindroom.workflow_runs.agent_nodes", "mindroom.workflow_runs.engine"]
+visibility = ["mindroom._headless_workflow", "mindroom.agent_cli.minimal_agent", "mindroom.agent_cli.response_owner", "mindroom.approval.tool_owners", "mindroom.custom_tools.code_mode", "mindroom.custom_tools.workflow", "mindroom.headless", "mindroom.script_runs.broker", "mindroom.tool_system.agent_tool_calls", "mindroom.workflow_runs.agent_nodes"]
 
 [[interfaces]]
 from = ["mindroom.tool_system.runtime_context"]
 expose = ["tool_execution_scope"]
-visibility = ["mindroom._headless_workflow", "mindroom.custom_tools.workflow", "mindroom.headless", "mindroom.script_runs.broker", "mindroom.tool_system.agent_tool_calls", "mindroom.workflow_runs.agent_nodes", "mindroom.workflow_runs.engine"]
+visibility = ["mindroom._headless_workflow", "mindroom.script_runs.broker", "mindroom.tool_system.agent_tool_calls", "mindroom.workflow_runs.agent_nodes"]
 
 [[interfaces]]
 from = ["mindroom.tool_system.runtime_context"]
@@ -11993,9 +11993,9 @@ from = ["mindroom.tool_system.runtime_context"]
 visibility = ["mindroom.headless"]
 
 [[interfaces]]
-expose = ["detached_custom_event_scope"]
+expose = ["custom_event_scope"]
 from = ["mindroom.tool_system.runtime_context"]
-visibility = ["mindroom.tool_system.tool_hooks"]
+visibility = ["mindroom.plugin_testing", "mindroom.tool_system.tool_hooks"]
 
 [[interfaces]]
 expose = ["register_tool_runtime_media_attachment"]

@@ -1079,7 +1079,11 @@ async def _prepare_agent_and_prompt(
                 owner_tool_offers=owner_effects.owner_tool_offers,
                 delegation_executor=DelegationExecutor(
                     run_child=run_delegated_child_response,
-                    run_direct_child=run_delegated_child_response,
+                    run_direct_child=partial(
+                        run_delegated_child_response,
+                        correlation_id=ctx.correlation_id,
+                        tool_function_filter=ctx.tool_function_filter,
+                    ),
                     build_job=delegation_call_job,
                 ),
             )

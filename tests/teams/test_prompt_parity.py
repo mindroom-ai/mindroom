@@ -85,7 +85,8 @@ def test_the_leader_prompt_keeps_its_roster_stable_and_its_date_in_the_turn_part
         (False, False, None, MARKDOWN_OUTPUT_FORMAT),
     ],
 )
-def test_team_leader_and_members_use_matrix_markdown_format_only_inside_matrix(
+@pytest.mark.asyncio
+async def test_team_leader_and_members_use_matrix_markdown_format_only_inside_matrix(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     openai_compat: bool,
@@ -114,7 +115,7 @@ def test_team_leader_and_members_use_matrix_markdown_format_only_inside_matrix(
     identity = (
         ToolExecutionIdentity("openai_compat", "general", None, None, None, None, None) if openai_compat else None
     )
-    members = resolve_exact_team_members(
+    members = await resolve_exact_team_members(
         ["general"],
         config=config,
         runtime_paths=runtime_paths,

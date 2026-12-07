@@ -1240,7 +1240,7 @@ class TestAgentBot(AgentBotTestBase):
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("enable_streaming", [True, False])
-    @patch("mindroom.teams.members.resolve_agent_knowledge_access")
+    @patch("mindroom.teams.members.resolve_agent_knowledge_access_async")
     @patch("mindroom.response_runner.stream_agent_response")
     @patch("mindroom.response_runner.should_use_streaming")
     async def test_agent_bot_thread_response(  # noqa: PLR0915

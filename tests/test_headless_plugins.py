@@ -6,12 +6,14 @@ import asyncio
 import json
 import sys
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock
 
 import pytest
 
 from mindroom import headless, logging_config, plugin_worker_services
+from mindroom.ai import ai_response
 from mindroom.constants import resolve_runtime_paths
 from mindroom.headless import HeadlessConfigError, run_turn, run_workflow, validate_config
 from mindroom.hooks.decorators import hook
@@ -34,6 +36,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator
     from pathlib import Path
 
+    from mindroom.ai import TurnResult
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.hooks.context import (
@@ -45,6 +48,7 @@ if TYPE_CHECKING:
         ToolResultTransformContext,
     )
     from mindroom.mcp.manager import MCPServerManager
+    from mindroom.response_turn import ResponseTurnContext, TurnSinks
     from mindroom.tool_system.registry import ToolRegistry
 
 pytestmark = pytest.mark.asyncio
@@ -243,13 +247,25 @@ async def test_headless_subagent_custom_events_require_child_tool_call(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A delegated turn cannot use its parent's scope before a child tool call starts."""
+    """A direct child inherits the turn's attribution and tool filter, but not its emission scope."""
     provider = ScriptedProvider([[("run_subagent", {"agent_name": "coder", "task": "Greet"})], [("greet", {})]])
     provider.install(monkeypatch)
+
+    async def filtered_response(
+        turn: ResponseTurnContext,
+        paths: RuntimePaths,
+        config: Config,
+        *,
+        sinks: TurnSinks,
+    ) -> TurnResult:
+        turn = replace(turn, tool_function_filter=lambda function: function.name != "calculate")
+        return await ai_response(turn, paths, config, sinks=sinks)
+
+    monkeypatch.setattr(headless, "ai_response", filtered_response)
     event = "greet:delegated_tool"
     correlations: dict[str, str] = {}
     events: list[tuple[object, str]] = []
-    rejected: list[str] = []
+    rejected: list[bool] = []
 
     @hook(event)
     async def observe(ctx: CustomEventContext) -> None:
@@ -259,10 +275,9 @@ async def test_headless_subagent_custom_events_require_child_tool_call(
     async def plan(ctx: ToolBeforeBatchContext) -> None:
         if any(call.tool_name == "greet" for call in ctx.calls):
             correlations["child"] = ctx.correlation_id
-            try:
+            with pytest.raises(RuntimeError, match="requires an active tool call or external tool-hook phase"):
                 await emit_custom_event("greet", event, {"phase": "child batch"})
-            except RuntimeError as error:
-                rejected.append(str(error))
+            rejected.append(True)
 
     @hook("tool:before_call")
     async def before(ctx: ToolBeforeCallContext) -> None:
@@ -277,7 +292,7 @@ async def test_headless_subagent_custom_events_require_child_tool_call(
             await emit_custom_event("greet", event, {"phase": "parent call"})
 
     result = await run_turn(
-        _config_for(_plugin(tmp_path / "greet"), delegate_to=["coder"]),
+        _config_for(_plugin(tmp_path / "greet"), "calculator", delegate_to=["coder"]),
         agent="coder",
         prompt="go",
         storage=tmp_path / "state",
@@ -285,9 +300,12 @@ async def test_headless_subagent_custom_events_require_child_tool_call(
     )
 
     assert result.completed
-    assert correlations["child"] != correlations["parent"]
+    assert correlations["child"] == correlations["parent"]
+    child_tools = offered_tools(provider.requests[1])
+    assert "greet" in child_tools
+    assert "calculate" not in child_tools
     assert events == [("child call", correlations["child"]), ("parent call", correlations["parent"])]
-    assert rejected == ["emit_custom_event() requires an active tool runtime context"]
+    assert rejected == [True]
 
 
 async def test_task_inheriting_tool_hook_scope_cannot_emit_after_headless_turn(
@@ -330,7 +348,7 @@ async def test_task_inheriting_tool_hook_scope_cannot_emit_after_headless_turn(
 
     assert not seen
     [error] = rejected
-    assert "requires an active tool runtime context" in str(error)
+    assert "requires an active tool call or external tool-hook phase" in str(error)
 
 
 @pytest.mark.skipif(not background_script_supervision_supported(), reason="Requires process supervision.")

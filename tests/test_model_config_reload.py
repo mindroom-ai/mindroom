@@ -105,7 +105,7 @@ async def _reload(runtime: _MultiAgentOrchestrator, config: Config) -> None:
         assert bot.config is runtime.config
 
 
-def _materialize(runtime: _MultiAgentOrchestrator) -> tuple[AgentBuild, AgentBuild, BuiltTeam, ModelProvider]:
+async def _materialize(runtime: _MultiAgentOrchestrator) -> tuple[AgentBuild, AgentBuild, BuiltTeam, ModelProvider]:
     """Build the next standalone agent, team member, team, and router model."""
     config = runtime.config
     assert config is not None
@@ -118,7 +118,7 @@ def _materialize(runtime: _MultiAgentOrchestrator) -> tuple[AgentBuild, AgentBui
         model=turn_model(config, runtime.runtime_paths, "general"),
         plugins=config_plugins(config, runtime.runtime_paths),
     )
-    members = resolve_exact_team_members(
+    members = await resolve_exact_team_members(
         ["general"],
         config=config,
         runtime_paths=runtime.runtime_paths,
@@ -169,7 +169,7 @@ async def test_model_reload_updates_next_response_without_restarting_bots(
     """Model fields and replay budgets propagate through real YAML reloads and model factories."""
     old = runtime.config
     assert old is not None
-    old_agent, old_member, old_team, old_router = _materialize(runtime)
+    old_agent, old_member, old_team, old_router = await _materialize(runtime)
     assert old_agent.spec.model.identity.id == "default-model"
     before = resolve_history_preparation_inputs(
         history_settings=old_agent.history_settings,
@@ -188,7 +188,7 @@ async def test_model_reload_updates_next_response_without_restarting_bots(
     await _reload(runtime, new)
 
     assert runtime.config is not None
-    agent, member, team, router = _materialize(runtime)
+    agent, member, team, router = await _materialize(runtime)
     assert agent is not old_agent
     assert member is not old_member
     assert team is not old_team
@@ -298,7 +298,7 @@ async def test_agent_and_team_edits_reach_the_next_response_without_restarting_b
     new.teams["team"].mode = "collaborate"
     await _reload(runtime, new)
 
-    agent, _member, _team, _router = _materialize(runtime)
+    agent, _member, _team, _router = await _materialize(runtime)
     assert agent.spec.model.identity.id == "other-model"
     assert "Answer in one sentence." in agent.prompt.instructions
     assert "calculator" in {toolkit.name for toolkit in agent.spec.toolkits}

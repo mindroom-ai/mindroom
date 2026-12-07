@@ -24,7 +24,7 @@ from mindroom.knowledge.indexing_config import (
 )
 from mindroom.knowledge.memory_entries import MEMORY_ENTRIES_STRATEGY_ID
 from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
-from mindroom.knowledge.utils import resolve_agent_knowledge_access, resolve_agent_knowledge_access_async
+from mindroom.knowledge.utils import _resolve_agent_knowledge_access, resolve_agent_knowledge_access_async
 from mindroom.knowledge.vector_store import KnowledgeCollection
 from mindroom.memory.file_backend import FileMemoryBackend
 from mindroom.memory_scope_ids import agent_scope_user_id
@@ -457,7 +457,7 @@ async def test_reply_preparation_gates_owned_overlay_refresh_without_gating_shar
     resolution = (
         await resolve_agent_knowledge_access_async("alpha", config, runtime_paths, refresh_scheduler=scheduler)
         if use_async
-        else resolve_agent_knowledge_access("alpha", config, runtime_paths, refresh_scheduler=scheduler)
+        else _resolve_agent_knowledge_access("alpha", config, runtime_paths, refresh_scheduler=scheduler)
     )
 
     assert resolution.knowledge is None

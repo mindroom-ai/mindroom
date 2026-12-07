@@ -178,7 +178,8 @@ def test_agent_prompt_datetime_stable_within_same_day(monkeypatch: pytest.Monkey
     assert "Current date: Friday, March 20, 2026 (UTC, UTC)." in first_agent.prompt.turn_context
 
 
-def test_team_leader_keeps_date_when_members_have_stable_roles(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.asyncio
+async def test_team_leader_keeps_date_when_members_have_stable_roles(monkeypatch: pytest.MonkeyPatch) -> None:
     """Moving dates out of member roles must not remove the leader's date context."""
     config = _datetime_test_config()
     config.timezone = "UTC"
@@ -186,7 +187,7 @@ def test_team_leader_keeps_date_when_members_have_stable_roles(monkeypatch: pyte
     install_model_providers(monkeypatch, {"default": ScriptedModel([])})
     with patch("mindroom.system_prompt.datetime") as mock_datetime:
         mock_datetime.now.return_value = datetime(2026, 3, 20, 8, 15, tzinfo=ZoneInfo("UTC"))
-        members = resolve_exact_team_members(
+        members = await resolve_exact_team_members(
             ["general"],
             config=config,
             runtime_paths=runtime_paths,

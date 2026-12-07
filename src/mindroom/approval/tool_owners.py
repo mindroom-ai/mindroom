@@ -453,7 +453,7 @@ async def authorize_prepared_tool_call(
     ``required_approval_tool_names`` before rebuilding the agent.
     """
     catalog = binding.catalog
-    context = catalog.runtime_context
+    tool_function_filter = catalog.authority.tool_function_filter
     config = check_prepared_catalog_authority(catalog, key=binding.key)
     # The reserved namespace is assigned only to functions generated for this agent's
     # build. Never accept a binding the catalog does not own or use the namespace to
@@ -474,11 +474,7 @@ async def authorize_prepared_tool_call(
         current_worker_target != expected_worker_target
         or sandbox_placement_changed
         or not _prepared_requester_allowed(catalog, config)
-        or (
-            context is not None
-            and context.tool_function_filter is not None
-            and not context.tool_function_filter(binding.function)
-        )
+        or (tool_function_filter is not None and not tool_function_filter(binding.function))
     ):
         msg = "Current authorization no longer permits this prepared CLI call"
         raise PermissionError(msg)

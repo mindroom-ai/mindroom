@@ -35,7 +35,7 @@ from mindroom.memory.functions import MemoryPromptParts
 from mindroom.post_response_effects import PostResponseEffectsDeps, ResponseOutcome, apply_post_response_effects
 from mindroom.providers import registry as provider_registry
 from mindroom.providers.identity import model_identity
-from mindroom.teams.envelope import PreparedTeamExecution
+from mindroom.teams.envelope import _PreparedTeamExecution
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, agent_workspace_root_path
 from mindroom.turn_model import TeamTurnModelSelection
@@ -468,9 +468,9 @@ def _memberless_team(leader: ScriptedModel | None = None) -> BuiltTeam:
     return built_team(team_spec("super-team", "Super Team", model, "You lead the team.", ()))
 
 
-def _prepared_team_turn() -> PreparedTeamExecution:
+def _prepared_team_turn() -> _PreparedTeamExecution:
     """Return a prepared team turn of one prompt, with no history to replay."""
-    return PreparedTeamExecution(
+    return _PreparedTeamExecution(
         turn=TurnMessages(prompt=Message(role="user", content="Build it"), context=()),
         history=(),
         summary=None,
@@ -486,7 +486,7 @@ def test_openai_compat_team_completion_budgets_priced_models(tmp_path: Path, str
         _openai_client(tmp_path, _openai_config(), authenticated=True) as client,
         patch("mindroom.teams.envelope._build_detached_team", return_value=_memberless_team()) as build,
         patch(
-            "mindroom.teams.envelope.prepare_materialized_team_execution",
+            "mindroom.teams.envelope._prepare_materialized_team_execution",
             new=AsyncMock(return_value=_prepared_team_turn()),
         ) as prepare,
     ):
@@ -520,7 +520,7 @@ def test_openai_compat_completion_adds_its_cost_for_its_requester(
         patch("mindroom.ai.build_memory_prompt_parts", new=AsyncMock(return_value=MemoryPromptParts())),
         patch("mindroom.teams.envelope._build_detached_team", return_value=_memberless_team(luna)),
         patch(
-            "mindroom.teams.envelope.prepare_materialized_team_execution",
+            "mindroom.teams.envelope._prepare_materialized_team_execution",
             new=AsyncMock(return_value=_prepared_team_turn()),
         ),
     ):

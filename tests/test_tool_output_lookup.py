@@ -608,11 +608,12 @@ async def test_lookup_is_discoverable_without_prompt_hint(
     )
 
 
-def test_team_and_not_voice_get_lookup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.asyncio
+async def test_team_and_not_voice_get_lookup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Team members can recall their own folds; calls do not offer the tool."""
     config, paths = _pair_config(tmp_path)
     config.agents["alpha"].tools = ["calculator"]
-    team = _build_pair(config, paths, monkeypatch, configured_team_name=None)
+    team = await _build_pair(config, paths, monkeypatch, configured_team_name=None)
     assert _NAME in team.spec.leader.functions
     member = next(member for member in team.spec.members if member.id == "alpha").build()
     assert "calculate" in member.spec.functions

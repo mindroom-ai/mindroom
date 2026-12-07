@@ -10878,6 +10878,7 @@ workflow_write(action="save", run_id=..., name=..., description=None)
   See [Cost](#cost) for `usage`.
 - `action="node"` inspects a single call by its display ID and returns its state, request, result or error, and links.
   Oversized requests, results, and error messages are returned as text previews ending in `... [truncated]`.
+  Pass `mindroom_output_path` to save the complete, untruncated detail as typed JSON instead of returning a preview.
   Use the request and links to check the effects of an `indeterminate` call before naming it in `rerun`.
 - `action="cancel"` stops the run's script and ends the run `cancelled`; its finished calls stay saved.
   Cancelling the run's job, for example with `!cancel_job`, does the same.
@@ -22321,7 +22322,7 @@ async def greeting(ctx: Annotated[PluginContext, Depends(plugin_context)]) -> di
 
 Each call returns the context of the config MindRoom serves at that moment, so a long-lived websocket calls `plugin_context(websocket)` again to see a later config reload; a reload that changes `plugins:`, such as this plugin's `settings`, closes the websocket instead, and the reconnected client reads the new settings.
 
-A tool calls `current_plugin_context(plugin_name)` from `mindroom.plugin_api` with its plugin's manifest `name`, during a tool call in a Matrix conversation or in an OpenAI-compatible API request whose API key is [mapped to a user](https://docs.mindroom.chat/openai-api/#requester-identities-and-delegation).
+A tool calls `current_plugin_context(plugin_name)` from `mindroom.plugin_api` with its plugin's manifest `name`, during a Matrix conversation, a headless turn, or an OpenAI-compatible API request whose API key is [mapped to a user](https://docs.mindroom.chat/openai-api/#requester-identities-and-delegation).
 Anywhere else, such as in the MCP gateway or a worker, it raises `RuntimeError`, so a tool that uses it sets [`requires_primary_runtime=True`](#decorator-fields).
 A plugin that uses its context states `"mindroom_plugin_api": "1.4"` in its manifest, so an older MindRoom skips it with a clear reason.
 
@@ -23803,8 +23804,8 @@ await emit_custom_event("my-plugin", "todo:item_completed", {"item_id": "123"})
 - Event names must match `^[a-z0-9_.-]+(:[a-z0-9_.-]+)+$`, so they need at least one colon.
 - The namespaces `message`, `system`, `agent`, `bot`, `compaction`, `schedule`, `reaction`, `room`, `config`, `session`, `tool`, `contact`, `judgment`, `turn`, and `approval` are reserved.
 - Custom events run as observers.
-- Only code running during a tool call in the primary MindRoom process can emit them, which includes `tool:before_call` and `tool:after_call` hooks and custom-event hooks triggered by that call.
-- Hooks running outside a tool call and tools running in workers cannot emit them.
+- Code in the primary MindRoom process can emit them during an active tool call or durable external tool-hook phase, including `tool:before_call`, `tool:after_call`, and any custom-event hooks triggered by that call or phase.
+- Code cannot emit them after the call or phase returns or from a worker.
 - Emissions nested more than 3 levels deep are dropped with a warning.
 
 ## Errors and timeouts
