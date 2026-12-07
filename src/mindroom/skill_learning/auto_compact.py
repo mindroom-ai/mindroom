@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import errno
 import os
 from contextlib import ExitStack, suppress
@@ -29,7 +28,7 @@ from mindroom.tool_system.skill_usage import load_skill_usage
 from mindroom.tool_system.skills import SKILL_FILENAME, workspace_entry_names
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Collection
     from pathlib import Path
 
     from mindroom.config.main import Config
@@ -127,6 +126,7 @@ def _prepare_auto_compaction(
     skills_root: Path,
     budget: int,
     now: datetime,
+    excluded_directories: Collection[str] = (),
 ) -> _PreparedSkill | None:
     standing: str | None = None
     with suppress(FileNotFoundError), open_directory_within_root(skills_root.parent, skills_root.name) as root_fd:
@@ -141,7 +141,8 @@ def _prepare_auto_compaction(
         recent = sorted(
             (now - last_used, directory)
             for directory in entries.names
-            if (record := usage.get(directory)) is not None
+            if directory not in excluded_directories
+            and (record := usage.get(directory)) is not None
             and (last_used := record.last_used_at) is not None
             and last_used >= cutoff
         )
@@ -164,7 +165,12 @@ def _prepare_auto_compaction(
                 available = budget - len(standing)
                 evidence, truncated = compact.prepare_skill_evidence(skill_fd, tree, opaque, opaque_bytes, available)
                 if truncated:
-                    logger.info("Automatic skill compaction evidence would be truncated", directory=directory)
+                    logger.info(
+                        "Automatic skill compaction evidence would be truncated",
+                        directory=directory,
+                        total_bytes=tree.total_bytes,
+                        budget=budget,
+                    )
                     continue
                 prompt = compact.compaction_prompt(markdown.name, standing, evidence)
                 dir_stat = os.fstat(skill_fd)
@@ -186,6 +192,7 @@ async def compact_recent_oversized_skill(
     timeout_seconds: float,
     now: datetime | None = None,
     on_applied: Callable[[AutoCompactionOutcome], None] | None = None,
+    excluded_directories: Collection[str] = (),
 ) -> AutoCompactionOutcome:
     """Prepare and rewrite at most one recently used skill without locking the library during inference."""
     outcome = AutoCompactionOutcome("none")
@@ -196,7 +203,15 @@ async def compact_recent_oversized_skill(
         budget = compact.evidence_budget(model.context_window)
         requested_at = now.astimezone(UTC) if now is not None else datetime.now(UTC)
         prepared = await run_blocking_until_complete(
-            partial(_prepare_auto_compaction, config, agent_name, skills_root, budget, requested_at),
+            partial(
+                _prepare_auto_compaction,
+                config,
+                agent_name,
+                skills_root,
+                budget,
+                requested_at,
+                excluded_directories,
+            ),
         )
         if prepared is None:
             return outcome
@@ -204,12 +219,8 @@ async def compact_recent_oversized_skill(
             outcome.status = "cancelled"
             return outcome
         outcome.name, outcome.directory, outcome.before = prepared.markdown.name, prepared.directory, prepared.before
-        answer = await asyncio.wait_for(
-            compact.request_compaction_plan(config, runtime_paths, model_name, prepared.prompt, identity=identity),
-            timeout=timeout_seconds,
-        )
-        await record_helper_usage(
-            answer.usage,
+        on_usage = partial(
+            record_helper_usage,
             owner=HelperUsageOwner(
                 storage_factory=partial(
                     create_session_storage,
@@ -223,12 +234,19 @@ async def compact_recent_oversized_skill(
             kind="skill_learning",
             requester_id=identity.requester_id if identity is not None else None,
         )
-        plan, files, outcome.after = compact.validate_compaction_plan(
-            answer.content,
+        plan, files, outcome.after = await compact.plan_compaction(
+            config,
+            runtime_paths,
+            model_name,
+            prepared.prompt,
             prepared.markdown.name,
             prepared.tree,
             prepared.opaque,
             prepared.opaque_bytes,
+            identity=identity,
+            timeout_seconds=timeout_seconds,
+            may_retry=can_apply,
+            on_usage=on_usage,
         )
         outcome.summary = redact_sensitive_text(plan.summary, max_length=500)
 

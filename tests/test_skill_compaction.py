@@ -117,6 +117,7 @@ def test_compaction_uses_a_strict_openai_output_schema() -> None:
             return sum(map(check, node))
         if not isinstance(node, dict):
             return 0
+        assert not node.keys() & {"maxLength", "minLength", "maxItems"}
         is_object = node.get("type") == "object"
         if is_object:
             assert node["additionalProperties"] is False
@@ -194,25 +195,43 @@ async def test_preview_uses_support_contents_and_standing_context(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("window", "support_count"), [(128_000, 1), (1_000_000, 4)])
 async def test_large_context_reads_long_skill_and_support_files(
     library: _Library,
     monkeypatch: pytest.MonkeyPatch,
+    window: int,
+    support_count: int,
 ) -> None:
-    """Long files below the redaction cap fit in full when the configured context window allows it."""
-    library.config.models["default"].context_window = 128_000
-    markdown = _markdown(body="Legacy instructions.\n" * 2_000 + "Last markdown rule.")
-    support = "Supporting evidence.\n" * 2_000 + "Last support rule.\n"
+    """A 116 KB SKILL.md and up to ~545 KB of evidence fit in one model call."""
+    library.config.models["default"].context_window = window
+    markdown = _markdown(body="Legacy instructions.\n" * 5_500 + "Last markdown rule.")
     skill = _skill(library.root, markdown=markdown)
-    (skill / "support.md").write_text(support)
-    model = _install(monkeypatch)
+    support = [
+        "Supporting evidence.\n" * 5_100 + f"Last rule in support file {index}.\n" for index in range(support_count)
+    ]
+    for index, text in enumerate(support):
+        (skill / f"support-{index}.md").write_text(text)
+    replacement = _plan(_markdown(body="Last markdown rule."))
+    model = _install(monkeypatch, replacement)
 
     [result] = await compact_skills(library.config, library.paths, "helper", apply=True)
 
     assert result.status == "applied", result.error
     assert not result.truncated
-    prompt = model.requests[0].messages[-1].get_content_string()
+    [request] = model.requests
+    prompt = request.messages[-1].get_content_string()
     assert markdown in prompt
-    assert support in prompt
+    assert all(text in prompt for text in support)
+    assert (skill / "SKILL.md").read_text() == replacement.skill_md
+
+
+@pytest.mark.parametrize(
+    ("window", "budget"),
+    [(None, 64_000), (1_000, 8_000), (200_000, 400_000), (300_000, 600_000), (1_000_000, 800_000)],
+)
+def test_evidence_budget_scales_with_context_window(window: int | None, budget: int) -> None:
+    """Keep existing smaller budgets and let large-context models read more in one shot."""
+    assert compaction.evidence_budget(window) == budget
 
 
 @pytest.mark.asyncio
@@ -406,7 +425,7 @@ async def test_support_file_character_cap_is_for_utf8_text(
         (_plan(skill_md=_markdown(body="a" * 12_001)), "character cap"),
         (_plan(support_files={"text.txt": "🪴" * 16_000}), "byte cap"),
         (_plan(support_files={f"{i}.txt": "text" for i in range(7)}), "count cap"),
-        (_plan(support_files={"text.txt": "a" * 16_001}), "oversized support"),
+        (_plan(support_files={"text.txt": "a" * 16_001}), "16001 characters; the character cap is 16000"),
         (_plan(support_files={"text.txt": "-----BEGIN PRIVATE KEY-----"}), "literal credential"),
         (_plan(skill_md=_markdown("wrong-name")), "name must be exactly"),
         (_plan(skill_md=_markdown(flags="")), "learned: true"),
@@ -436,7 +455,8 @@ async def test_invalid_output_never_writes(
     (skill / "link").symlink_to("../outside")
     (skill / "prior.txt").write_text("Keep intact on failure.")
     before = _snapshot(library.root.parent)
-    _install(monkeypatch, plan)
+    model = ScriptedModel([answer(plan.model_dump_json(), chunk=4096) for _ in range(2)])
+    install_model_providers(monkeypatch, {"default": model})
 
     [result] = await compact_skills(library.config, library.paths, "helper", apply=True)
 
@@ -465,12 +485,19 @@ async def test_preserved_opaque_assets_count_toward_caps(
             (skill / f"asset-{index}").write_bytes(b"\xff")
         plan = _plan(support_files={"extra.txt": "one too many"})
     before = _snapshot(library.root)
-    _install(monkeypatch, plan)
+    model = ScriptedModel([answer(plan.model_dump_json()) for _ in range(2)])
+    install_model_providers(monkeypatch, {"default": model})
     [result] = await compact_skills(library.config, library.paths, "helper", apply=apply)
 
     assert result.status == "error"
     assert result.error is not None
     assert f"{cap} cap" in result.error
+    if cap == "byte":
+        assert f"{63_990 + len(plan.skill_md.encode())} bytes" in result.error
+        assert "byte cap is 64000" in result.error
+    else:
+        assert "7 support files" in result.error
+        assert "count cap is 6" in result.error
     assert _snapshot(library.root) == before
 
 
@@ -732,6 +759,95 @@ async def _auto(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("first", ["stub", "overshoot", "credential", "unsafe-draft", "too-large-draft"])
+async def test_cli_repairs_a_validation_refusal(
+    library: _Library,
+    monkeypatch: pytest.MonkeyPatch,
+    first: str,
+) -> None:
+    """Append useful validation feedback, but never echo unchecked, stub or oversize drafts."""
+    skill = _skill(library.root)
+    draft = _plan(_markdown(body="A substantive rule.\n" * 30))
+    credential = "glpat-" + "a1" * 12
+    if first == "stub":
+        draft.skill_md = "# Deploy checks"
+    elif first == "credential":
+        draft.support_files = [CompactedSupportFile(path="details.txt", content=credential)]
+    else:
+        draft.skill_md += "Instructions.\n" * (7_000 if first == "too-large-draft" else 1_000)
+        if first == "unsafe-draft":  # The size error arrives before validation checks the summary or contents.
+            draft.summary = credential
+    valid = _plan()
+    model = ScriptedModel([answer(plan.model_dump_json(), chunk=4096) for plan in (draft, valid)])
+    install_model_providers(monkeypatch, {"default": model})
+
+    [result] = await compact_skills(library.config, library.paths, "helper", apply=True)
+
+    assert result.status == "applied", result.error
+    assert (skill / "SKILL.md").read_text() == valid.skill_md
+    initial, repair = [request.messages[-1].get_content_string() for request in model.requests]
+    assert repair.startswith(initial + "\n\nRepair")
+    feedback = repair[len(initial) :]
+    assert f"{len(draft.skill_md)} SKILL.md characters" in feedback
+    assert (draft.model_dump_json() in feedback) is (first == "overshoot")
+    assert credential not in feedback
+    expected = {"stub": "frontmatter", "credential": "literal credential"}.get(first, "character cap is 12000")
+    assert expected in feedback
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("second", ["invalid", "timeout", "retired", "too-late"])
+async def test_auto_repair_bills_completed_calls_without_publishing_invalid_output(
+    used_library: _Library,
+    monkeypatch: pytest.MonkeyPatch,
+    second: str,
+) -> None:
+    """The repair shares the original time and lifetime fences, but each finished call is billed."""
+    _skill(used_library.root)
+    _use(used_library.root, **{"deploy-checks": 0})
+    before = _snapshot(used_library.root)
+    loop = asyncio.get_running_loop()
+    real_time = loop.time
+    offset = 0
+    retired = False
+    monkeypatch.setattr(loop, "time", lambda: real_time() + offset)
+
+    async def finish_first() -> None:
+        nonlocal offset, retired
+        offset = 31 if second == "too-late" else 20
+        retired = second == "retired"
+
+    async def time_out() -> None:
+        nonlocal offset
+        # Past the whole plan's deadline, but well before a fresh per-attempt timeout would expire.
+        offset = 61
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        pytest.fail("Repair did not share the first attempt's deadline")
+
+    turns = [[Await(finish_first), *answer("unparseable", usage(100, 10))]]
+    if second == "invalid":
+        turns.append(answer(_plan(_markdown("wrong-name")).model_dump_json(), usage(150, 20)))
+    elif second == "timeout":
+        turns.append([Await(time_out)])
+    model = ScriptedModel(turns)
+    install_model_providers(monkeypatch, {"default": model})
+
+    result = await _auto(used_library, timeout_seconds=60, can_apply=lambda: not retired)
+
+    assert result.status == "error"
+    assert result.error is not None
+    expected = {"invalid": "name must be exactly", "timeout": "TimeoutError"}.get(second, "valid compaction plan")
+    assert expected in result.error
+    assert _snapshot(used_library.root) == before
+    assert len(model.requests) == (2 if second in {"timeout", "invalid"} else 1)
+    report = collect_admin_usage(config=used_library.config, runtime_paths=used_library.paths, include_requests=True)
+    assert sorted(row.totals.input_tokens for row in report.request_breakdown) == (
+        [100, 150] if second == "invalid" else [100]
+    )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("auto", [False, True], ids=["cli", "auto"])
 async def test_apply_rolls_back_support_writes_before_publishing_markdown(
     used_library: _Library,
@@ -839,7 +955,8 @@ async def test_auto_skips_incomplete_or_impossible_evidence(
     _skill(root, directory="long", markdown=_markdown("long", "Detailed evidence.\n" * 1000))
     opaque = _skill(root, directory="opaque", markdown=_markdown("opaque"))
     (opaque / "asset.bin").write_bytes(b"\0" * (MAX_LEARNED_SKILL_TOTAL_BYTES + 1))
-    _use(root, long=1, opaque=0)
+    _skill(root, directory="unresolved", markdown=_markdown("unresolved", "x" * 70_000))
+    _use(root, long=2, opaque=1, unresolved=0)
     model = _install(monkeypatch, _plan(_markdown("long")))
     used_library.config.models["default"].context_window = 4_000
     assert (await _auto(used_library)).status == "none"

@@ -38,6 +38,7 @@ __all__ = [
     "redact_private_keys",
     "redact_sensitive_data",
     "redact_sensitive_text",
+    "redact_sensitive_text_chunks",
     "redact_url_credentials",
     "truncate_review_text",
 ]
@@ -268,6 +269,9 @@ _CONTEXT_SECRET_VALUE_KEYS: frozenset[str] = frozenset(
 )
 _WHITESPACE_PATTERN = re.compile(r"\s")
 _LAST_WORD_PATTERN = re.compile(r"(?<!\S)\S*+\Z")
+_CHUNK_NEWLINE_PATTERN = re.compile(r"\r?\n|\Z")
+_CHUNK_QUOTE_PATTERN = re.compile(r"\\(?:\r\n|[\s\S])|(?P<quote>['\"])")
+_CHUNK_TRAILING_PHRASE = re.compile(r"\b(?:bearer(?:\s+token)?|api(?:\s+key(?:\s+provided)?)?):?\Z", re.IGNORECASE)
 
 type _RedactedValue = None | bool | int | float | str | list["_RedactedValue"] | dict[str, "_RedactedValue"]
 
@@ -829,6 +833,87 @@ def redact_sensitive_text(value: str, *, max_length: int | None = None) -> str:
     if read_length > REDACTION_MAX_TEXT_INPUT_CHARS:
         return _truncate_text(REDACTION_FAILED, max_length)
     return _redact_sensitive_text_fail_closed(value, max_length=max_length)
+
+
+def _has_unsafe_chunk_word(line: str, *, shell_option: bool) -> bool:
+    start = 0
+    while match := _CHUNK_QUOTE_PATTERN.search(line, start):
+        start = match.end()
+        if quote := match["quote"]:
+            quoted = cast("re.Match[str]", _QUOTED_VALUE_PATTERNS[quote].match(line, match.start()))
+            if not quoted["close"] or (shell_option and quote == "'" and "\n" in quoted["body"]):
+                return True
+            start = quoted.end()
+        elif match[0].endswith("\n") and match.start() > 0 and not line[match.start() - 1].isspace():
+            # The single-chunk shell matcher can treat a continuation inside an unquoted word as an argument gap.
+            return True
+    return False
+
+
+def _neutral_chunk_end(value: str, start: int, end: int) -> int:
+    safe = line_start = start
+    blank = 0
+    assignment_header = False
+    phrase = ""
+    for newline in _CHUNK_NEWLINE_PATTERN.finditer(value, start, end):
+        if newline.start() == end < len(value):
+            break  # A window edge is not a newline.
+        if newline[0] and value.endswith("\\", line_start, newline.start()):
+            continue  # Scan the whole continued command/assignment together.
+        line = value[line_start : newline.start()].rstrip()
+        line_start = newline.end()
+        if not line:
+            if not (assignment_header or phrase):
+                blank = safe = line_start
+            continue
+        assignments = [
+            match for match in _ASSIGNMENT_PREFIX_PATTERN.finditer(line) if _classify_key_text(match["key"]).is_secret
+        ]
+        if any(line.startswith(("\\\n", "\\\r\n"), match.end()) for match in assignments):
+            return blank or safe  # An unquoted assignment value can start on the continuation line.
+        assignment_header = any(
+            match.end() == len(line)
+            or (match.end() == len(line) - 1 and not match["close"] and line[-1] == match["open"])
+            for match in assignments
+        )
+        shell_option = ("-u" in line or "-p" in line) and any(p in line for p in ("curl", "mysql", "mariadb"))
+        if (assignments or shell_option) and _has_unsafe_chunk_word(line, shell_option=shell_option):
+            # The single-chunk command matcher need not consume a raw newline inside a quote.
+            # Without a proven end to the value, keep the entire unresolved tail out of the output.
+            return blank or safe
+        trailing_phrase = _CHUNK_TRAILING_PHRASE.search(f"{phrase} {line}")
+        phrase = " ".join(trailing_phrase[0].split()) if trailing_phrase else ""
+        if not (assignment_header or phrase):
+            safe = line_start
+    if end == len(value):
+        return end
+    return blank or safe
+
+
+def redact_sensitive_text_chunks(value: str, *, max_input_chars: int = 1_000_000) -> tuple[str, bool]:
+    """Redact bounded document text, reporting when a suffix could not be processed safely."""
+    if len(value) > max_input_chars:
+        return REDACTION_FAILED, True
+    if len(value) <= REDACTION_MAX_TEXT_INPUT_CHARS:
+        redacted = redact_sensitive_text(value)
+        return redacted, redacted == REDACTION_FAILED
+
+    value = redact_private_keys(value)
+    chunks: list[str] = []
+    start = 0
+    while start < len(value):
+        end = _neutral_chunk_end(value, start, min(len(value), start + REDACTION_MAX_TEXT_INPUT_CHARS))
+        if end == start:
+            return "".join(chunks) or REDACTION_FAILED, True
+        redacted = redact_sensitive_text(value[start:end])
+        if redacted == REDACTION_FAILED:
+            return REDACTION_FAILED, True
+        chunks.append(redacted)
+        if end < len(value) and redacted.rstrip().endswith(REDACTED):
+            # A masking rule may have consumed through this chunk's EOF rather than the secret's end.
+            return "".join(chunks), True
+        start = end
+    return "".join(chunks), False
 
 
 def redact_config_text(value: str) -> str:

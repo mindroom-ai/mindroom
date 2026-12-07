@@ -16,7 +16,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Protocol
 
 from mindroom.background_tasks import create_background_task, retry_delay_seconds, run_blocking_until_complete
-from mindroom.constants import SKILL_REVIEW_NOTICE_CONTENT_KEY, SKIP_MENTIONS_KEY
+from mindroom.constants import DEFAULT_COMPACTION_TIMEOUT_SECONDS, SKILL_REVIEW_NOTICE_CONTENT_KEY, SKIP_MENTIONS_KEY
 from mindroom.entity_resolution import persisted_bot_user_ids
 from mindroom.history.run_visibility import is_model_history_visible_run
 from mindroom.llm.request_context import bind_llm_request_log_context
@@ -65,7 +65,8 @@ _NOTICE_FILE_DIFF_CHARS = 4_000
 _NOTICE_DIFF_CHARS = 12_000
 _MAX_PENDING_CONVERSATIONS = 1024
 _MIN_COMPACTION_ERROR_BACKOFF_SECONDS = 300
-_MIN_AUTO_COMPACTION_TIMEOUT_SECONDS = 300
+_MIN_AUTO_COMPACTION_TIMEOUT_SECONDS = int(DEFAULT_COMPACTION_TIMEOUT_SECONDS)
+_INITIAL_SKILL_COMPACTION_BACKOFF_SECONDS = 3_600
 
 
 def _store_recent[K, T](entries: OrderedDict[K, T], key: K, value: T) -> None:
@@ -153,6 +154,7 @@ class _WorkspaceCompactionState:
     agent: str
     next_at: float = float("-inf")
     failures: int = 0
+    skill_backoff: dict[str, tuple[int, float]] = field(default_factory=dict)
 
 
 @dataclass
@@ -300,6 +302,7 @@ class SkillReviewRunner:
                 continue
             state.next_at = float("-inf") if state.failures else state.next_at
             state.failures = 0
+            state.skill_backoff.clear()
 
     def begin_shutdown(self) -> None:
         """Fence new reviews and notice sends before the first shutdown await."""
@@ -387,10 +390,18 @@ class SkillReviewRunner:
         if (running := self._compactions.get(skills_root)) is not None and not running[1].done():
             return
         state = self._compaction_state.get(skills_root) or _WorkspaceCompactionState(scope.agent)
-        if time.monotonic() < state.next_at:
+        now = time.monotonic()
+        if now < state.next_at:
             return
+        # Keep expired counts long enough for repeat failures across reviews to escalate.
+        state.skill_backoff = {
+            directory: (count, next_at)
+            for directory, (count, next_at) in state.skill_backoff.items()
+            if now < next_at + AUTO_COMPACTION_COOLDOWN_SECONDS
+        }
+        excluded = frozenset(directory for directory, (_, next_at) in state.skill_backoff.items() if next_at > now)
         task = create_background_task(
-            self._compact(config, scope, skills_root, correlation_id, lifetime, state),
+            self._compact(config, scope, skills_root, correlation_id, lifetime, state, excluded),
             name=f"skill_compact:{scope.agent}",
             context=contextvars.Context(),
         )
@@ -410,6 +421,7 @@ class SkillReviewRunner:
         correlation_id: str,
         lifetime: object,
         state: _WorkspaceCompactionState,
+        excluded: frozenset[str],
     ) -> None:
         log_context = _review_log_context(scope, correlation_id)
 
@@ -421,6 +433,8 @@ class SkillReviewRunner:
 
         def on_applied(outcome: AutoCompactionOutcome) -> None:
             # Record success before reload can reset failure backoff.
+            if outcome.directory is not None:
+                state.skill_backoff.pop(outcome.directory, None)
             cool_off()
             logger.info(
                 "Automatically compacted learned skill",
@@ -445,6 +459,7 @@ class SkillReviewRunner:
                     can_apply=lambda: self._is_current(scope.agent, lifetime),
                     timeout_seconds=max(settings.timeout_seconds, _MIN_AUTO_COMPACTION_TIMEOUT_SECONDS),
                     on_applied=on_applied,
+                    excluded_directories=excluded,
                 )
             except Exception as exc:
                 outcome = AutoCompactionOutcome(
@@ -464,7 +479,16 @@ class SkillReviewRunner:
                     initial_delay_seconds=_MIN_COMPACTION_ERROR_BACKOFF_SECONDS,
                     max_delay_seconds=AUTO_COMPACTION_COOLDOWN_SECONDS,
                 )
-                state.next_at = time.monotonic() + backoff
+                now = time.monotonic()
+                state.next_at = now + backoff
+                if outcome.directory is not None:
+                    count = state.skill_backoff.get(outcome.directory, (0, 0.0))[0] + 1
+                    delay = retry_delay_seconds(
+                        count,
+                        initial_delay_seconds=_INITIAL_SKILL_COMPACTION_BACKOFF_SECONDS,
+                        max_delay_seconds=AUTO_COMPACTION_COOLDOWN_SECONDS,
+                    )
+                    state.skill_backoff[outcome.directory] = count, now + delay
                 _store_recent(self._compaction_state, skills_root, state)
                 logger.warning(
                     "Automatic skill compaction failed",

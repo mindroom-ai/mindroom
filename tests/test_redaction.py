@@ -16,6 +16,7 @@ import pytest
 from pydantic import BaseModel, ConfigDict
 
 from mindroom import redaction
+from mindroom.constants import REDACTION_MAX_TEXT_INPUT_CHARS
 from mindroom.egress_broker.env import broker_execution_env
 from mindroom.egress_broker.tokens import TokenSigner, WorkerClaims
 from mindroom.redaction import (
@@ -25,6 +26,7 @@ from mindroom.redaction import (
     redact_log_event,
     redact_sensitive_data,
     redact_sensitive_text,
+    redact_sensitive_text_chunks,
     redact_url_credentials,
     truncate_review_text,
 )
@@ -719,6 +721,66 @@ def test_redact_sensitive_text_fails_closed_on_oversized_unbounded_input() -> No
     value = "ordinary diagnostic text " * 100_000
 
     assert redact_sensitive_text(value) == REDACTION_FAILED
+
+
+def test_chunked_redaction_preserves_bounded_documents_without_changing_the_single_call_limit() -> None:
+    """Only bounded documents opt into chunking, and ordinary masking is not truncation."""
+    value = "A plain line.\n\n" * 7_000 + "Last rule."
+    assert redact_sensitive_text_chunks(value) == (value, False)
+    assert redact_sensitive_text_chunks(value, max_input_chars=len(value) - 1) == (REDACTION_FAILED, True)
+    assert redact_sensitive_text(value) == redact_config_text(value) == REDACTION_FAILED
+    assert redact_sensitive_text_chunks("password=hunter2, use a placeholder") == (
+        f"password={REDACTED}, use a placeholder",
+        False,
+    )
+
+
+@pytest.mark.parametrize(
+    ("trigger", "value", "after"),
+    [
+        ("-----BEGIN PRIVATE KEY-----\n", "synthetic-secret\n-----END PRIVATE KEY-----\n", True),
+        ("-----BEGIN PRIVATE KEY-----\n", "synthetic-secret\n", False),
+        ("curl -u \\\n", " admin:synthetic-secret https://example.test\n", True),
+        ("curl -u \\\r\n", " admin:synthetic-secret https://example.test\r\n", True),
+        ('echo "password:" \\\r\n', " synthetic-secret > config\r\n", True),
+        ('mysql -p"first\\\n', 'synthetic-secret" app\n', True),
+        ('mysql -p"first\n', 'synthetic-secret" app\n', False),
+        ("curl -u admin:first\\\n", "synthetic-secret\n", False),
+        ("password= \\\n", "synthetic-secret\n", False),
+        ('password="first\\\n', 'synthetic-secret"\n', True),
+        ("password:\n", "\n  synthetic-secret\n", False),
+        ("Authorization: Bearer\n", "\nsynthetic-secret\n", True),
+        ("invalid API key provided:\n", "synthetic-secret\n", True),
+        ("https://admin:", "synthetic-secret" + "x" * 1_000 + "@example.test\n", True),
+    ],
+)
+def test_chunked_redaction_keeps_boundary_secrets_out_of_evidence(trigger: str, value: str, after: bool) -> None:
+    """A potential credential cannot be separated from the context that identifies it."""
+    # Put the value immediately beyond the first window, or put a candidate newline just after the header.
+    prefix = "Safe.\n".ljust(REDACTION_MAX_TEXT_INPUT_CHARS - len(trigger) - 1, " ") + "\n"
+    redacted, incomplete = redact_sensitive_text_chunks(prefix + trigger + value + "Last rule.\n")
+    assert redacted.startswith("Safe.\n")
+    assert "synthetic-secret" not in redacted
+    assert ("Last rule." in redacted) is after
+    if after:
+        assert not incomplete
+    if trigger.startswith("mysql") and not after:
+        assert incomplete
+
+
+def test_chunked_redaction_does_not_resume_after_a_mask_to_chunk_end() -> None:
+    """Mask-to-EOF in one chunk means later chunks cannot be trusted either."""
+    value = "Safe prefix.\npassword:\nfirst value line\n" + "more secret lines\n" * 5_000
+    redacted, incomplete = redact_sensitive_text_chunks(value)
+    assert incomplete
+    assert redacted == f"Safe prefix.\npassword:\n{REDACTED}"
+
+
+def test_chunked_redaction_never_emits_an_unsplittable_line_or_a_suffix_after_it() -> None:
+    """Never split a token, even if a redacted prefix would appear harmless."""
+    tail = "https://admin:" + "x" * REDACTION_MAX_TEXT_INPUT_CHARS + "@example.test\nLast rule.\n"
+    assert redact_sensitive_text_chunks(tail) == (REDACTION_FAILED, True)
+    assert redact_sensitive_text_chunks("Safe prefix.\n" + tail) == ("Safe prefix.\n", True)
 
 
 @pytest.mark.parametrize(

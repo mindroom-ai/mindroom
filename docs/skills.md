@@ -242,6 +242,7 @@ After a successful skill review, MindRoom can compact one oversized, unpinned le
 Automatic backup timestamps preserve this limit across restarts.
 It considers skills actually used in the past 14 days, newest use first, and skips any skill whose evidence would be truncated.
 Automatic compaction uses the review's editor model, logs its result without posting to chat, and keeps up to five text backups per skill under `skills/.backups/auto/`, separate from CLI backups.
+Automatic compaction allows up to 600 seconds for planning, or longer if `skill_learning.timeout_seconds` is higher.
 
 Use `mindroom skills compact` to review and shrink oversized learner-owned skills without editing pinned, human-owned, or installed skills.
 Start with one skill and inspect the proposed change:
@@ -254,7 +255,7 @@ The default is a dry run: it calls the model and reports proposed sizes without 
 Without `--skill`, the command considers every learner-owned skill in the selected agent's workspace; use `--force` to include skills already within their caps.
 For a private agent, pass `--requester` with the Matrix user ID that owns the workspace.
 Compaction uses `--model`, then `skill_learning.model`, then the agent's configured model, subject to the `memory` [AI policy](configuration/index.md#ai-policy-ai_policy).
-The model reads the skill and its text support files up to its evidence budget, along with the standing context index.
+The evidence budget for the skill, its text support files, and the standing context index scales with the model's context window up to 800,000 characters.
 If the preview warns that evidence was truncated, the model may have missed rules; see [the compaction flags](cli.md#skills-compact) before applying.
 
 To rewrite the skill, stop the instance or ensure nothing else is editing the workspace, then add `--apply`.

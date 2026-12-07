@@ -3241,7 +3241,8 @@ async def test_post_review_compaction_shares_workspace_cooldown_and_clears_backo
             AutoCompactionOutcome("changed"),
             RuntimeError("Unexpected usage storage error"),
             AutoCompactionOutcome("error"),
-            *(AutoCompactionOutcome("error") for _ in range(8)),
+            *(AutoCompactionOutcome("error") for _ in range(7)),
+            AutoCompactionOutcome("error", directory="deploy-checks"),
             AutoCompactionOutcome("none"),
         ],
     )
@@ -3271,7 +3272,6 @@ async def test_post_review_compaction_shares_workspace_cooldown_and_clears_backo
     first_due = 100 + AUTO_COMPACTION_COOLDOWN_SECONDS
     assert state.next_at == first_due
     assert compact.await_args.kwargs["model_name"] == "editor"
-    assert compact.await_args.kwargs["timeout_seconds"] == 300
     await runner.on_config_reload(config, config)
     await review(first_due - 1, "second")
     assert compact.await_count == 1
@@ -3283,16 +3283,84 @@ async def test_post_review_compaction_shares_workspace_cooldown_and_clears_backo
     await review(second_due + 299, "fifth")
     assert compact.await_count == 3
     await review(second_due + 300, "sixth")
-    assert state.failures == 2
-    assert state.next_at == second_due + 900
+    # Workspace-only failures must not exclude a skill.
+    assert (state.failures, state.next_at, state.skill_backoff) == (2, second_due + 900, {})
     for failure in range(3, 11):
         await review(state.next_at, f"failure-{failure}")
     assert state.next_at - clock.monotonic.return_value == AUTO_COMPACTION_COOLDOWN_SECONDS
+    assert state.skill_backoff.keys() == {"deploy-checks"}
     await runner.on_config_reload(config, config)
     await review(clock.monotonic.return_value + 1, "after-reload")
     assert compact.await_count == 13
-    assert state.failures == 0
+    assert (state.failures, state.skill_backoff) == (0, {})
     notice.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_post_review_compaction_backoff_gives_other_skills_a_turn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Failures exclude only their skill, and the next eligible review still remembers the failure count."""
+    config, paths = _learner(tmp_path)
+    runner = _runner(paths)
+    root = _skills_root(config, paths)
+    other = _oversized_recent_skill(root, "weekly-checks")
+    first = _oversized_recent_skill(root)
+    replacement = _compaction_reply()
+    model = ScriptedModel([*(answer("invalid") for _ in range(6)), answer(replacement.model_dump_json())])
+    install_model_providers(monkeypatch, {"default": model})
+    clock = MagicMock()
+    monkeypatch.setattr(runner_module, "time", clock)
+    monkeypatch.setattr(runner_module, "review_conversation", AsyncMock(return_value=True))
+
+    async def review(at: float) -> None:
+        clock.monotonic.return_value = at
+        await _complete_compaction_review(runner, config, str(at))
+        await asyncio.gather(*(task for _, task in runner._compactions.values()))
+
+    await review(100)
+    state = runner._compaction_state[root]
+    assert state.skill_backoff == {"deploy-checks": (1, 3_700)}
+    await review(400)
+    names = [request.messages[-1].get_content_string().splitlines()[0] for request in model.requests]
+    assert names == ["Skill name: 'deploy-checks'"] * 2 + ["Skill name: 'weekly-checks'"] * 2
+
+    other.write_text(_compaction_reply("weekly-checks").skill_md)
+    await review(3_699)
+    assert len(model.requests) == 4  # The only oversized skill is still excluded.
+    spaced_review = 100 + AUTO_COMPACTION_COOLDOWN_SECONDS
+    await review(spaced_review)
+    due = spaced_review + 7_200
+    assert state.skill_backoff["deploy-checks"] == (2, due)
+    await review(due - 1)
+    assert len(model.requests) == 6
+    assert "weekly-checks" not in state.skill_backoff  # Stale counts are pruned.
+    await review(due)
+    assert first.read_text() == replacement.skill_md
+    assert not state.skill_backoff
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("configured", "expected"), [(90, 600), (720, 720)])
+async def test_post_review_compaction_timeout_floor(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    configured: int,
+    expected: int,
+) -> None:
+    """Review timeouts below the compaction floor do not shorten the plan's deadline."""
+    config, paths = _learner(tmp_path)
+    config.agents["mind"].skill_learning.timeout_seconds = configured
+    runner = _runner(paths)
+    monkeypatch.setattr(runner_module, "review_conversation", AsyncMock(return_value=True))
+    compact = AsyncMock(return_value=AutoCompactionOutcome("none"))
+    monkeypatch.setattr(runner_module, "compact_recent_oversized_skill", compact)
+
+    await _complete_compaction_review(runner, config, "first")
+    await asyncio.gather(*(task for _, task in runner._compactions.values()))
+
+    assert compact.await_args.kwargs["timeout_seconds"] == expected
 
 
 @pytest.mark.asyncio
