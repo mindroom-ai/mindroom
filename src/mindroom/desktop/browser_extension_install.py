@@ -27,6 +27,8 @@ from mindroom.desktop.native_messaging_framing import (
 
 logger = logging.getLogger(__name__)
 
+_STAGED_UPDATE_FILE = "mindroom-install-stamp.txt"
+
 _MACOS_CHROME_HOST_DIR_PARTS = ("Library", "Application Support", "Google", "Chrome", "NativeMessagingHosts")
 _MACOS_BROWSER_HOST_DIRS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("Chrome", _MACOS_CHROME_HOST_DIR_PARTS),
@@ -228,7 +230,7 @@ def _build_chrome_web_store_zip(output_path: Path, *, source_dir: Path | None = 
     files = {}
     for file in src.rglob("*"):
         rel = file.relative_to(src)
-        if any(part.startswith(".") for part in rel.parts):
+        if rel.as_posix() == _STAGED_UPDATE_FILE or any(part.startswith(".") for part in rel.parts):
             continue
         if file.is_file() and file.absolute() != output:
             files[rel.as_posix()] = file
@@ -279,6 +281,8 @@ def _sync_browser_extension_dir(
     moved_old = False
     try:
         shutil.copytree(src, staging)
+        # Publish a new proof with the files. The browser can read it only from its own extension directory.
+        (staging / _STAGED_UPDATE_FILE).write_text(f"{_manifest_version(manifest)}:{uuid4().hex}", encoding="ascii")
         if target.exists() or target.is_symlink():
             target.rename(backup)
             moved_old = True
@@ -300,7 +304,20 @@ def _sync_browser_extension_dir(
     return target
 
 
-def installed_browser_extension_version() -> str | None:
+def staged_browser_extension_update() -> tuple[str, str] | None:
+    """Read the version and proof staged together in the default unpacked directory."""
+    try:
+        version, _, stamp = (
+            _read_inspection_file(_default_user_extension_dir() / _STAGED_UPDATE_FILE).decode().partition(":")
+        )
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if _version_tuple(version) and re.fullmatch(r"[0-9a-f]{32}", stamp):
+        return version, stamp
+    return None
+
+
+def _installed_browser_extension_version() -> str | None:
     """Read the version staged in the default unpacked directory, without modifying it."""
     try:
         manifest = _read_manifest(_default_user_extension_dir() / "manifest.json")
@@ -318,7 +335,7 @@ def sync_installed_browser_extension() -> None:
         dest = _default_user_extension_dir()
         if dest.is_symlink() or (dest / "manifest.json").is_symlink():
             return
-        if (version := installed_browser_extension_version()) is None:
+        if (version := _installed_browser_extension_version()) is None:
             return
         source = _bundled_browser_extension_dir()
         if is_extension_version_outdated(version, bundled_browser_extension_version(source)):
@@ -590,7 +607,7 @@ __all__ = [
     "bundled_browser_extension_version",
     "inspect_browser_extension",
     "install_browser_extension",
-    "installed_browser_extension_version",
     "is_extension_version_outdated",
+    "staged_browser_extension_update",
     "sync_installed_browser_extension",
 ]

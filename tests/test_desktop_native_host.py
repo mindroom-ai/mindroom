@@ -43,6 +43,7 @@ from mindroom.desktop.filesystem import DesktopFilesystem, DesktopFilesystemErro
 from mindroom.desktop.login_method import DesktopLoginMethod
 from mindroom.desktop.media import download_encrypted_media
 from mindroom.desktop.native_config import (
+    NativeBrowserConfig,
     NativeDesktopConfig,
     load_native_config,
     native_config_path,
@@ -1859,6 +1860,54 @@ async def test_host_stop_during_real_startup_releases_the_session(
     assert _result_account(await host.handle(_request("start")))["bridge"]["state"] == "observe_only"
     await host.shutdown()
     assert owner.closes == 2
+
+
+@pytest.mark.asyncio
+async def test_host_stop_waits_for_extension_staging_before_releasing_slot(
+    offline_runtime_session: _OfflineMatrix,
+    tmp_path: Path,
+    empty_selected_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A staging worker may still publish files after cancellation is requested."""
+    loop = asyncio.get_running_loop()
+    entered = asyncio.Event()
+    release = Event()
+    published = tmp_path / "published-extension"
+
+    def stage() -> None:
+        loop.call_soon_threadsafe(entered.set)
+        if release.wait(timeout=SETTLE_TIMEOUT_SECONDS):
+            published.touch()
+
+    monkeypatch.setattr("mindroom.desktop.browser_extension_install.sync_installed_browser_extension", stage)
+    config = replace(_folder_config(empty_selected_root), browser=NativeBrowserConfig(enabled=True))
+    _seed_config(tmp_path, config.to_payload())
+    host = _offline_host(tmp_path, offline_runtime_session)
+    starting = asyncio.create_task(host.handle(_request("start")))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
+        stopping = asyncio.create_task(host.handle(_request("stop")))
+        try:
+            done, _ = await asyncio.wait((stopping,), timeout=0.1)
+            assert not done
+            assert offline_runtime_session.owner.closes == 0
+            assert not published.exists()
+            with pytest.raises(NativeProtocolError) as caught:
+                await host.handle(_request("start"))
+            assert caught.value.code == "already_running"
+        finally:
+            release.set()
+            stopped = await stopping
+        assert published.exists()
+        assert _result_account(stopped)["bridge"]["state"] == "stopped"
+        with pytest.raises(NativeProtocolError) as caught:
+            await starting
+        assert caught.value.code == "not_running"
+    finally:
+        release.set()
+        await host.shutdown()
+        await asyncio.gather(starting, return_exceptions=True)
 
 
 @pytest.mark.asyncio

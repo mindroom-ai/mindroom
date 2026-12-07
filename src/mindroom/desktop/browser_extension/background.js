@@ -38,7 +38,7 @@ let port = null;
 let instanceId;
 let relayConnected = false;
 let hubBundledVersion = null;
-let hubOutdated = false;
+let hubStagedUpdate = null;
 let isActivePeer = false;
 let paused = false;
 let browserName = "Chromium";
@@ -616,7 +616,7 @@ async function handleRpc(method, params = {}) {
 
 function updateHubInfo(message = {}) {
   hubBundledVersion = typeof message.bundledExtensionVersion === "string" ? message.bundledExtensionVersion : null;
-  hubOutdated = message.outdated === true;
+  hubStagedUpdate = message.stagedUpdate ?? null;
   isActivePeer = message.activePeer === true;
   chrome.runtime.sendMessage?.({ t: "hubInfoChanged" })?.catch(() => {});
 }
@@ -765,6 +765,19 @@ chrome.tabGroups?.onRemoved?.addListener(async (group) => {
   if (changed) persistTabOwnership();
 });
 
+async function availableReloadVersion() {
+  const update = hubStagedUpdate;
+  if (typeof update?.version !== "string" || typeof update.stamp !== "string") return null;
+  try {
+    // This URL belongs to the running extension, not the helper's shared unpacked directory.
+    const response = await fetch(chrome.runtime.getURL("mindroom-install-stamp.txt"), { cache: "no-store" });
+    if (response.ok && await response.text() === `${update.version}:${update.stamp}` && hubStagedUpdate === update) {
+      return update.version;
+    }
+  } catch { /* Web Store and unmanaged installs need not have a stamp. */ }
+  return null;
+}
+
 async function buildPopupStatus() {
   await ensureOwnershipLoaded();
   const allTabs = await chrome.tabs.query({});
@@ -774,7 +787,7 @@ async function buildPopupStatus() {
   return {
     connected: port !== null, relayConnected, paused, browserName,
     extensionVersion, bundledExtensionVersion: hubBundledVersion,
-    outdated: hubOutdated, isActivePeer,
+    reloadVersion: await availableReloadVersion(), isActivePeer,
     attachedTabs: attachedList,
     agentCreatedCount: agentCreatedTabs.size,
     activeTab: activeTab && typeof activeTab.id === "number" ? tabSummary(activeTab) : null,
@@ -833,6 +846,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         sendMessage({ t: "event", method: "extension.activatePeer", params: [] });
         return await buildPopupStatus();
       case "reloadExtension":
+        if (!await availableReloadVersion()) throw new Error("No update is staged for this extension.");
         if (!localStorageArea) throw new Error("Cannot safely reload without local extension storage.");
         await localStorageArea.set({
           [PAUSED_STORAGE_KEY]: paused,

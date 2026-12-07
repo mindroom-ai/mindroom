@@ -1316,7 +1316,7 @@ _BG_CREATE_ENV_JS = r"""
 const fs = require("fs"), vm = require("vm");
 const assert = require("node:assert/strict");
 
-function createEnv({ withTabGroups = true, existingGroups = [], windowTypes = {}, groupFailModes = [], sharedTabs, sharedGroups, sessionStore, localStore, onWindowsGet, failLocalRemove = false } = {}) {
+function createEnv({ withTabGroups = true, existingGroups = [], windowTypes = {}, groupFailModes = [], sharedTabs, sharedGroups, sessionStore, localStore, onWindowsGet, failLocalRemove = false, readInstallStamp = () => null } = {}) {
   const tabs = sharedTabs || new Map([[1, { id: 1, windowId: 1, active: true, url: "https://user.example", title: "User Tab" }]]);
   let nextTabId = Math.max(9, ...tabs.keys()) + 1;
   const groups = sharedGroups || new Map(existingGroups.map((g) => [g.id, { ...g }]));
@@ -1353,6 +1353,7 @@ function createEnv({ withTabGroups = true, existingGroups = [], windowTypes = {}
     windows: { get: async (id) => { if (onWindowsGet) await onWindowsGet(id); return { id, type: windowTypes[id] || "normal" }; }, update: async () => {} },
     runtime: {
       getManifest: () => ({ version: "1.1" }),
+      getURL: (path) => `chrome-extension://test/${path}`,
       reload: () => { calls.reload++; sessionStore?.clear(); },
       connectNative: () => port,
       onMessage: makeEv(listeners.msg), onStartup: { addListener: noop }, onInstalled: { addListener: noop },
@@ -1410,6 +1411,12 @@ function createEnv({ withTabGroups = true, existingGroups = [], windowTypes = {}
   }
   const sandbox = {
     TextEncoder, TextDecoder, URL, crypto, btoa, atob, clearTimeout,
+    fetch: async (url, options) => {
+      assert.equal(url, "chrome-extension://test/mindroom-install-stamp.txt");
+      assert.equal(options.cache, "no-store");
+      const stamp = readInstallStamp();
+      return { ok: stamp !== null, text: async () => stamp };
+    },
     setTimeout: (fn) => { fn(); return 0; },
     setInterval: () => 0, clearInterval: noop, navigator: { userAgent: "Chrome/135" }, chrome,
   };
@@ -1463,6 +1470,7 @@ _BG_TAB_GROUPS_HARNESS = (
 (async () => {
   const e1 = createEnv({
     localStore: new Map(),
+    readInstallStamp: () => "1.2.0:staged",
     windowTypes: { 1: "normal", 2: "popup" },
     groupFailModes: ["Tabs cannot be edited right now (user may be dragging a tab)."],
   });
@@ -1566,6 +1574,8 @@ _BG_TAB_GROUPS_HARNESS = (
   let popupListener;
   let current = false;
   let attached = false;
+  await e1.api.handleIncomingMessage({ t: "relay_status", connected: true });
+  await e1.api.handleIncomingMessage({ t: "hub_info", stagedUpdate: { version: "1.2.0", stamp: "staged" } });
   const popupSandbox = {
     document: { getElementById: (id) => domIds[id], createElement: (tag) => makeEl(tag) },
     chrome: {
@@ -1580,7 +1590,7 @@ _BG_TAB_GROUPS_HARNESS = (
             ok: true,
             status: {
               connected: true, relayConnected: true, paused: false, browserName: "Chrome",
-              outdated: !current, bundledExtensionVersion: "1.2.0", isActivePeer: !current,
+              reloadVersion: current ? null : "1.2.0", isActivePeer: !current,
               agentCreatedCount: msg.action === "closeAgentTabs" ? 0 : 1,
               attachedTabs: [
                 { tabId: 1, title: "User", url: "https://u.test", agentCreated: false, attachable: true, attached: true },
@@ -2010,7 +2020,9 @@ async def test_extension_reload_preserves_pause_instance_and_live_tab_ownership(
         + r"""
 (async () => {
   const sessionStore = new Map(), localStore = new Map();
-  const first = createEnv({ sessionStore, localStore });
+  const first = createEnv({ sessionStore, localStore, readInstallStamp: () => "1.2.0:staged" });
+  await first.api.handleIncomingMessage({ t: "relay_status", connected: true });
+  await first.api.handleIncomingMessage({ t: "hub_info", stagedUpdate: { version: "1.2.0", stamp: "staged" } });
   const agent = await first.api.handleRpc("tabs.create", { url: "https://agent.example" });
   const kept = await first.api.handleRpc("tabs.create", { url: "https://kept.example" });
   const stale = await first.api.handleRpc("tabs.create", { url: "https://stale.example" });
@@ -2100,7 +2112,7 @@ async def test_extension_uses_hub_info_and_coalesces_debugger_attach() -> None:
   for (const outdated of [false, true]) {
     await e.api.handleIncomingMessage({ t: "hub_info", bundledExtensionVersion: "1.2.0", activePeer: true, outdated });
     const { status } = await e.popupMsg({ action: "getStatus" });
-    assert.equal(status.outdated, outdated);
+    assert.equal(status.reloadVersion, null); // An older helper cannot verify which files would reload.
     assert.equal(status.isActivePeer, true);
     assert.equal(status.bundledExtensionVersion, "1.2.0");
   }
@@ -2127,7 +2139,7 @@ async def test_extension_uses_hub_info_and_coalesces_debugger_attach() -> None:
   await e.api.handleIncomingMessage({ t: "relay_status", connected: false });
   const checkReset = async () => {
     const { status } = await e.popupMsg({ action: "getStatus" });
-    assert(!status.relayConnected && !status.isActivePeer && !status.outdated);
+    assert(!status.relayConnected && !status.isActivePeer && !status.reloadVersion);
     assert.equal(status.bundledExtensionVersion, null);
   };
   await checkReset();
@@ -2135,6 +2147,43 @@ async def test_extension_uses_hub_info_and_coalesces_debugger_attach() -> None:
   await e.api.handleIncomingMessage({ t: "hub_info", bundledExtensionVersion: "1.2.0", activePeer: true, outdated: true });
   e.listeners.portDisc[0]();
   await checkReset();
+  console.log("{}");
+})();
+""",
+    )
+
+
+@pytest.mark.asyncio
+async def test_reload_staging_is_verified_by_each_connected_extension() -> None:
+    """Only the extension whose running directory contains the staged files can reload."""
+    await _run_extension_js_harness(
+        _BG_CREATE_ENV_JS
+        + r"""
+(async () => {
+  let managedStamp = "1.1:old";
+  const managed = createEnv({ localStore: new Map(), readInstallStamp: () => managedStamp });
+  const store = createEnv({ localStore: new Map() });
+  const otherUnpacked = createEnv({ localStore: new Map(), readInstallStamp: () => "1.2.0:other" });
+  const peers = [managed, store, otherUnpacked];
+  for (const peer of peers) {
+    await peer.api.handleIncomingMessage({ t: "relay_status", connected: true });
+    assert.equal((await peer.popupMsg({ action: "getStatus" })).status.reloadVersion, null);
+  }
+
+  managedStamp = "1.2.0:staged";
+  const info = { t: "hub_info", stagedUpdate: { version: "1.2.0", stamp: "staged" } };
+  for (const peer of peers) await peer.api.handleIncomingMessage(info);
+  assert.equal((await managed.popupMsg({ action: "getStatus" })).status.reloadVersion, "1.2.0");
+  for (const peer of [store, otherUnpacked]) {
+    assert.equal((await peer.popupMsg({ action: "getStatus" })).status.reloadVersion, null);
+    assert(!(await peer.popupMsg({ action: "reloadExtension" })).ok);
+    assert.equal(peer.calls.reload, 0);
+  }
+  assert((await managed.popupMsg({ action: "reloadExtension" })).ok);
+  assert.equal(managed.calls.reload, 1);
+  managedStamp = null; // A stale popup may still show the button briefly.
+  assert(!(await managed.popupMsg({ action: "reloadExtension" })).ok);
+  assert.equal(managed.calls.reload, 1);
   console.log("{}");
 })();
 """,

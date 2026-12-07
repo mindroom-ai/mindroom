@@ -143,7 +143,7 @@ def test_extension_manifest_key_permissions_and_icons() -> None:
 
     assert manifest["manifest_version"] == 3
     assert manifest["name"] == "MindRoom Browser Control"
-    assert manifest["version"] == bundled_browser_extension_version() == "1.3.2"
+    assert manifest["version"] == bundled_browser_extension_version() == "1.3.3"
     assert manifest["minimum_chrome_version"] == "125"
     assert manifest["homepage_url"] == "https://mindroom.chat"
     assert manifest["permissions"] == ["debugger", "tabs", "tabGroups", "nativeMessaging", "alarms", "storage"]
@@ -207,6 +207,7 @@ def test_chrome_web_store_archive_is_keyless_and_deterministic(tmp_path: Path) -
     (source / ".DS_Store").touch()
     (source / ".hidden").mkdir()
     (source / ".hidden" / "file.js").touch()
+    (source / "mindroom-install-stamp.txt").touch()
     output = source / "store.zip"
     assert _build_chrome_web_store_zip(output, source_dir=source) == output
     archive_bytes = output.read_bytes()
@@ -215,7 +216,7 @@ def test_chrome_web_store_archive_is_keyless_and_deterministic(tmp_path: Path) -
     manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
     with ZipFile(output) as archive:
         assert archive.namelist() == sorted(archive.namelist())
-        assert {".DS_Store", ".hidden/file.js"}.isdisjoint(archive.namelist())
+        assert {".DS_Store", ".hidden/file.js", "mindroom-install-stamp.txt"}.isdisjoint(archive.namelist())
         assert {info.date_time for info in archive.infolist()} == {(1980, 1, 1, 0, 0, 0)}
         assert json.loads(archive.read("manifest.json")) == {k: v for k, v in manifest.items() if k != "key"}
         assert archive.read("background.js") == (source / "background.js").read_bytes()
@@ -976,12 +977,10 @@ async def test_browser_session_start_autosyncs_only_outdated_installed_extension
         )
         resources.push_async_callback(session.close)
         if reader is not None:
-            assert await _read_shim_message(reader) == {
-                "t": "hub_info",
-                "bundledExtensionVersion": "1.3.1",
-                "activePeer": True,
-                "outdated": True,
-            }
+            candidate = await _read_shim_message(reader)
+            assert candidate["outdated"] is False
+            stamp = (dest / "mindroom-install-stamp.txt").read_text(encoding="ascii")
+            assert stamp == f"1.3.1:{candidate['stagedUpdate']['stamp']}"
         if version is None:
             assert not dest.parent.exists()
         else:
@@ -1010,14 +1009,12 @@ async def test_hub_notifies_connected_peer_when_install_stages_newer_files(
             assert hub.status_summary()["outdated"] is True  # Older than the bundle, but not reloadable yet.
 
             installed = await asyncio.to_thread(install_browser_extension)
-            assert await _read_shim_message(reader) == {
-                "t": "hub_info",
-                "bundledExtensionVersion": installed.inspection["installed_version"],
-                "activePeer": True,
-                "outdated": True,
-            }
+            candidate = await _read_shim_message(reader)
+            assert candidate["bundledExtensionVersion"] == "1.99.0"
+            assert candidate["outdated"] is False
+            assert candidate["stagedUpdate"]["version"] == installed.inspection["installed_version"]
             await asyncio.to_thread(shutil.rmtree, installed.extension_dir)
-            assert (await _read_shim_message(reader))["outdated"] is False
+            assert "stagedUpdate" not in await _read_shim_message(reader)
         finally:
             writer.close()
             await writer.wait_closed()

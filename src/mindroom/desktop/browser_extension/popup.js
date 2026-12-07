@@ -44,8 +44,8 @@ function render(status) {
   els.browser.textContent = status.browserName || "Chromium";
   const version = status.extensionVersion || manifestVersion;
   els.version.textContent = version ? `v${version}` : "";
-  els.update.classList.toggle("hidden", !status.outdated);
-  els.updateText.textContent = status.outdated ? `Extension v${status.bundledExtensionVersion} available` : "";
+  els.update.classList.toggle("hidden", !status.reloadVersion);
+  els.updateText.textContent = status.reloadVersion ? `Extension v${status.reloadVersion} available` : "";
 
   const online = Boolean(status.connected && status.relayConnected);
   els.pill.className = "pill";
