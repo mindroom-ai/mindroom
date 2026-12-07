@@ -96,8 +96,8 @@ def _get_service_environment() -> dict[str, str]:
         return {}
 
 
-def _get_service_status(*, require_known: bool = False) -> ServiceStatus:
-    """Read launchd status; credential checks fail closed when it is unknown."""
+def _get_service_status() -> ServiceStatus:
+    """Read launchd status without assuming a failed query means the job stopped."""
     if not _get_plist_path().exists():
         return ServiceStatus(installed=False, running=False)
 
@@ -110,9 +110,7 @@ def _get_service_status(*, require_known: bool = False) -> ServiceStatus:
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
-        if require_known:
-            raise
-        return ServiceStatus(installed=True, running=False)
+        return ServiceStatus(installed=True, running=None)
     if result.returncode != 0:
         return ServiceStatus(installed=True, running=False)
 
@@ -124,7 +122,7 @@ def _get_service_status(*, require_known: bool = False) -> ServiceStatus:
                 pid = int(raw_pid.strip())
             break
 
-    running = pid is not None and pid != 0
+    running = pid is not None and pid > 0
     return ServiceStatus(installed=True, running=running, pid=pid if running else None)
 
 
@@ -175,6 +173,8 @@ def _start_service() -> ServiceActionResult:
     status = _get_service_status()
     if not status.installed:
         return ServiceActionResult(success=False, message=SERVICE_NOT_INSTALLED_MESSAGE)
+    if status.running is None:
+        return ServiceActionResult(success=False, message="Could not determine whether the service is running. Retry.")
     if status.running:
         return ServiceActionResult(success=True, message="Service already running")
 
@@ -193,16 +193,12 @@ def _start_service() -> ServiceActionResult:
 
 def _stop_service() -> ServiceActionResult:
     """Stop the installed launchd service without removing it."""
-    try:
-        status = _get_service_status(require_known=True)
-    except (OSError, subprocess.TimeoutExpired):
-        # An unknown status is not proof the job stopped. Try to stop the installed job anyway.
-        pass
-    else:
-        if not status.installed:
-            return ServiceActionResult(success=False, message=SERVICE_NOT_INSTALLED_MESSAGE)
-        if not status.running:
-            return ServiceActionResult(success=True, message="Service already stopped")
+    status = _get_service_status()
+    if not status.installed:
+        return ServiceActionResult(success=False, message=SERVICE_NOT_INSTALLED_MESSAGE)
+    if status.running is False:
+        return ServiceActionResult(success=True, message="Service already stopped")
+    # Try bootout even when the query could not determine whether the job is still running.
 
     plist_path = _get_plist_path()
     result = subprocess.run(

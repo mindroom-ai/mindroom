@@ -2,13 +2,20 @@
 
 from __future__ import annotations
 
+import errno
 import json
+import os
 import sys
+from contextlib import suppress
 from pathlib import Path
 
 import pytest
 
-from mindroom.desktop.browser_extension_install import inspect_browser_extension, install_browser_extension
+from mindroom.desktop.browser_extension_install import (
+    _read_inspection_file,
+    inspect_browser_extension,
+    install_browser_extension,
+)
 
 
 def test_inspection_detects_system_and_user_macos_apps_before_first_launch(tmp_path: Path) -> None:
@@ -28,10 +35,10 @@ def test_inspection_detects_system_and_user_macos_apps_before_first_launch(tmp_p
     assert status["extension_error"]["code"] == "extension_missing"
     assert [(b["browser_name"], b["state"]) for b in status["browsers"]] == [
         ("Chrome", "missing"),
+        ("Brave", "missing"),
         ("Edge", "missing"),
-        ("Brave (Chrome)", "missing"),
     ]
-    assert status["browsers"][0]["manifest_path"] == status["browsers"][2]["manifest_path"]
+    assert status["browsers"][0]["manifest_path"] == status["browsers"][1]["manifest_path"]
     assert sorted(home.rglob("*")) == before
 
 
@@ -39,8 +46,10 @@ def test_install_reports_partial_failure_and_read_only_inspection_checks_registr
     """A failed registration does not prevent other browsers from installing or being inspected."""
     chrome = tmp_path / ".config" / "google-chrome" / "NativeMessagingHosts"
     chrome.parent.mkdir(parents=True)
+    (chrome.parent / "Local State").touch()
     chrome.touch()  # Prevent only Chrome's manifest from being written.
     (tmp_path / ".config" / "chromium").mkdir()
+    (tmp_path / ".config" / "chromium" / "Local State").touch()
 
     installed = install_browser_extension(home=tmp_path, platform="linux")
     manifest = installed.extension_dir / "manifest.json"
@@ -83,6 +92,7 @@ def test_inspection_rejects_a_managed_launcher_with_missing_python(
 ) -> None:
     """An executable wrapper cannot launch the host if the venv it names disappears."""
     (tmp_path / ".config" / "chromium").mkdir(parents=True)
+    (tmp_path / ".config" / "chromium" / "Local State").touch()
     interpreter = tmp_path / "venv with 'quotes'" / "bin" / "python"
     interpreter.parent.mkdir(parents=True)
     interpreter.symlink_to(sys.executable)
@@ -103,6 +113,7 @@ def test_inspection_rejects_a_managed_launcher_with_missing_python(
 def test_inspection_does_not_claim_readiness_for_custom_hosts(tmp_path: Path) -> None:
     """An executable custom host can be registered, but its launcher is not verified."""
     (tmp_path / ".config" / "chromium").mkdir(parents=True)
+    (tmp_path / ".config" / "chromium" / "Local State").touch()
     custom = tmp_path / "custom-host"
     custom.symlink_to(sys.executable)
     installed = install_browser_extension(home=tmp_path, platform="linux", host_executable=custom)
@@ -110,3 +121,22 @@ def test_inspection_does_not_claim_readiness_for_custom_hosts(tmp_path: Path) ->
     assert browser == installed.inspection["browsers"][0]
     assert browser["state"] == "unverified"
     assert browser["error"] is None
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Opening a directory descriptor requires POSIX")
+def test_inspection_closes_descriptor_when_manifest_is_a_directory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A non-file encountered during repeated inspection must not leak its descriptor."""
+    fd = os.open(tmp_path, os.O_RDONLY)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "open", lambda *_args: fd)
+            with pytest.raises((ValueError, IsADirectoryError)):
+                _read_inspection_file(tmp_path)
+        with pytest.raises(OSError, match=os.strerror(errno.EBADF)):
+            os.fstat(fd)
+    finally:
+        with suppress(OSError):
+            os.close(fd)

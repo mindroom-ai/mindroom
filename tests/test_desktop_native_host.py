@@ -2260,27 +2260,51 @@ def test_upsert_rejects_unreadable_journal_without_creating_configuration(tmp_pa
         assert not (tmp_path / "missing.sqlite3").exists()
 
 
-@pytest.mark.parametrize("kind", ["malformed", "exposed"])
-def test_upsert_repairs_supported_files_using_reported_revision(tmp_path: Path, kind: str) -> None:
+def test_upsert_repairs_malformed_json_using_reported_revision(tmp_path: Path) -> None:
     path = native_config_path(_account_root(tmp_path))
     path.parent.mkdir(parents=True)
-    revision = 4 if kind == "exposed" else 0
-    payload = _config_payload()
-    payload["revision"] = revision
-    path.write_text(json.dumps(payload) if kind == "exposed" else "{broken json")
-    path.chmod(0o644 if kind == "exposed" else 0o600)
+    path.write_text("{broken json")
+    path.chmod(0o600)
     host = _host(tmp_path)
     status = _account_status(host)
     assert status["config"]["state"] == "invalid"
-    assert status["config"]["revision"] == revision
+    assert status["config"]["revision"] == 0
 
-    result = asyncio.run(
-        host.handle(_upsert_request(revision, PinnedMatrixDevice("@controller:example.org", "DEVICE", "key"))),
-    )
+    controller = PinnedMatrixDevice("@controller:example.org", "DEVICE", "key")
+    result = asyncio.run(host.handle(_upsert_request(0, controller)))
 
     assert _result_account(result)["config"]["state"] == "ready"
-    assert _result_account(result)["config"]["revision"] == revision + 1
-    assert json.loads(path.read_text())["revision"] == revision + 1
+    assert _result_account(result)["config"]["revision"] == 1
+
+
+@pytest.mark.asyncio
+async def test_upsert_preserves_exposed_config_with_multiple_controllers(tmp_path: Path) -> None:
+    _seed_config(tmp_path, _config_payload() | {"files": {"roots": []}, "shell": {"enabled": True}})
+    host = _host(tmp_path)
+    sibling = PinnedMatrixDevice("@sibling:example.org", "SIBLING", "sibling-key")
+    await host.handle(_upsert_request(1, sibling))
+    path = native_config_path(_account_root(tmp_path))
+    before = load_native_config(path)
+    original = path.read_bytes()
+    path.chmod(0o644)
+    status = _account_status(host)["config"]
+    assert status["state"] == "invalid"
+    assert status["revision"] == before.revision
+    request = _upsert_request(status["revision"], before.controller)
+
+    with pytest.raises(NativeProtocolError, match="chmod 600") as caught:
+        await host.handle(request)
+
+    assert caught.value.code == "configuration_permissions"
+    assert path.read_bytes() == original
+    assert stat.S_IMODE(path.stat().st_mode) == 0o644
+    path.chmod(0o600)
+    await host.handle(request)
+    saved = load_native_config(path)
+    assert saved.revision == before.revision + 1
+    assert saved.controllers[1] == before.controllers[1]
+    assert saved.allowed_app_ids == before.allowed_app_ids
+    assert saved.shell.enabled
 
 
 def test_host_login_and_pair_never_echo_secrets(tmp_path: Path) -> None:

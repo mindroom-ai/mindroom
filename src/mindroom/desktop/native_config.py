@@ -502,8 +502,9 @@ def load_native_config(path: Path) -> NativeDesktopConfig:
     config = NativeDesktopConfig.from_payload(payload, validate_browser_paths=False)
     if os.name != "nt" and stat.S_IMODE(opened_stat.st_mode) & 0o077:
         raise NativeConfigError(
-            "configuration_repair_required",
-            "Native desktop configuration must not be readable by group or other users; save settings to repair it.",
+            "configuration_permissions",
+            "Native desktop configuration must not be accessible to group or other users. "
+            "Restore owner-only permissions (chmod 600) on native_config.json and retry.",
             revision=config.revision,
         )
     return config

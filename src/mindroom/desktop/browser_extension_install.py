@@ -27,9 +27,10 @@ from mindroom.desktop.native_messaging_framing import (
 
 logger = logging.getLogger(__name__)
 
+_MACOS_CHROME_HOST_DIR_PARTS = ("Library", "Application Support", "Google", "Chrome", "NativeMessagingHosts")
 _MACOS_BROWSER_HOST_DIRS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("Chrome", _MACOS_CHROME_HOST_DIR_PARTS),
     ("Brave", ("Library", "Application Support", "BraveSoftware", "Brave-Browser", "NativeMessagingHosts")),
-    ("Chrome", ("Library", "Application Support", "Google", "Chrome", "NativeMessagingHosts")),
     ("Chrome Beta", ("Library", "Application Support", "Google", "Chrome Beta", "NativeMessagingHosts")),
     ("Chrome Canary", ("Library", "Application Support", "Google", "Chrome Canary", "NativeMessagingHosts")),
     ("Chromium", ("Library", "Application Support", "Chromium", "NativeMessagingHosts")),
@@ -128,11 +129,15 @@ def _bundled_browser_extension_dir() -> Path:
 def _read_inspection_file(path: Path) -> bytes:
     # These paths are user-owned; never block on a FIFO or read unbounded input.
     limit = 65_536
-    with os.fdopen(os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)), "rb") as source:
-        if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
             msg = "Not a regular file."
             raise ValueError(msg)
-        raw = source.read(limit + 1)
+        with os.fdopen(fd, "rb", closefd=False) as source:
+            raw = source.read(limit + 1)
+    finally:
+        os.close(fd)
     if len(raw) > limit:
         msg = "File exceeds the size limit."
         raise ValueError(msg)
@@ -327,7 +332,12 @@ def _is_directory(path: Path) -> bool:
         return False
 
 
-_MACOS_CHROME_HOST_DIR_PARTS = ("Library", "Application Support", "Google", "Chrome", "NativeMessagingHosts")
+def _has_browser_profile(path: Path) -> bool:
+    # Pre-registration can create the profile directory without the browser ever being installed.
+    try:
+        return any(child.name != "NativeMessagingHosts" for child in path.iterdir())
+    except OSError:
+        return False
 
 
 def _browser_manifest_paths(
@@ -336,8 +346,8 @@ def _browser_manifest_paths(
     platform: str | None = None,
     include_missing: bool = False,
     applications_dir: Path | None = None,
-) -> list[tuple[str, Path]]:
-    """Detect installed Chromium-family browser ``NativeMessagingHosts`` directories."""
+) -> list[tuple[str, Path, Path | None]]:
+    """Find each detected browser's primary manifest and optional fallback."""
     base_home = Path.home() if home is None else home
     target_platform = sys.platform if platform is None else platform
     entries = _MACOS_BROWSER_HOST_DIRS if target_platform == "darwin" else _LINUX_BROWSER_HOST_DIRS
@@ -348,20 +358,20 @@ def _browser_manifest_paths(
         else set()
     )
     manifest_name = f"{NATIVE_MESSAGING_HOST_NAME}.json"
-    found: list[tuple[str, Path]] = []
+    found: list[tuple[str, Path, Path | None]] = []
     for browser_name, parts in entries:
         host_dir = base_home.joinpath(*parts)
-        # Brave's bundle-only registration uses the Chrome directory (below).
-        if (
-            include_missing
-            or _is_directory(host_dir.parent)
-            or (browser_name != "Brave" and browser_name in app_bundles)
-        ):
-            found.append((browser_name, host_dir / manifest_name))
-    if target_platform == "darwin" and ("Brave" in app_bundles or any(name == "Brave" for name, _ in found)):
-        chrome_host_dir = base_home.joinpath(*_MACOS_CHROME_HOST_DIR_PARTS)
-        # Report Brave even if Chrome shares its registration path.
-        found.append(("Brave (Chrome)", chrome_host_dir / manifest_name))
+        if not (include_missing or browser_name in app_bundles or _has_browser_profile(host_dir.parent)):
+            continue
+        primary, fallback = host_dir / manifest_name, None
+        if target_platform == "darwin" and browser_name == "Brave":
+            shared = base_home.joinpath(*_MACOS_CHROME_HOST_DIR_PARTS, manifest_name)
+            # Avoid creating Brave's profile before first launch, but keep its Chrome fallback registered.
+            if include_missing or _is_directory(host_dir.parent):
+                fallback = shared
+            else:
+                primary = shared
+        found.append((browser_name, primary, fallback))
     return found
 
 
@@ -442,6 +452,18 @@ def _inspect_browser_manifest(
     return {"browser_name": name, "manifest_path": str(path), "state": state, "error": error}
 
 
+def _inspect_browser_registration(
+    name: str,
+    primary: Path,
+    fallback: Path | None,
+    writes: dict[Path, _InspectionError | None],
+) -> _BrowserManifestStatus:
+    status = _inspect_browser_manifest(name, primary, writes.get(primary))
+    if status["state"] == "missing" and fallback is not None:
+        return _inspect_browser_manifest(name, fallback, writes.get(fallback))
+    return status
+
+
 def _inspect_extension_copy(extension_dir: Path, source_dir: Path | None) -> BrowserExtensionInspection:
     bundled_version = bundled_browser_extension_version(source_dir)
     installed_version = installed_extension_id = None
@@ -494,8 +516,12 @@ def inspect_browser_extension(
     dest = _default_user_extension_dir(home=home, platform=platform)
     inspection = _inspect_extension_copy(dest, None)
     inspection["browsers"] = [
-        _inspect_browser_manifest(name, path)
-        for name, path in _browser_manifest_paths(home=home, platform=platform, applications_dir=applications_dir)
+        _inspect_browser_registration(name, primary, fallback, {})
+        for name, primary, fallback in _browser_manifest_paths(
+            home=home,
+            platform=platform,
+            applications_dir=applications_dir,
+        )
     ]
     return inspection
 
@@ -531,13 +557,15 @@ def install_browser_extension(
     installed: list[InstalledNativeMessagingManifest] = []
     writes: dict[Path, _InspectionError | None] = {}
     inspection = _inspect_extension_copy(synced_dir, source_dir)
-    for name, path in _browser_manifest_paths(
+    for name, primary, fallback in _browser_manifest_paths(
         home=home,
         platform=platform,
         include_missing=include_missing_browsers,
         applications_dir=applications_dir,
     ):
-        if path not in writes:
+        for path in (primary, fallback):
+            if path is None or path in writes:
+                continue
             try:
                 _atomic_write_bytes(path, payload, mode=0o644)
             except OSError as exc:
@@ -548,7 +576,7 @@ def install_browser_extension(
             else:
                 writes[path] = None
                 installed.append(InstalledNativeMessagingManifest(name, path))
-        inspection["browsers"].append(_inspect_browser_manifest(name, path, writes[path]))
+        inspection["browsers"].append(_inspect_browser_registration(name, primary, fallback, writes))
     return BrowserExtensionInstallResult(
         extension_dir=synced_dir,
         extension_id=MINDROOM_BROWSER_EXTENSION_ID,

@@ -35,6 +35,7 @@ from mindroom.services.launchd import _get_service_status as _get_launchd_servic
 from mindroom.services.launchd import _restart_service as _restart_launchd_service
 from mindroom.services.launchd import _start_service as _start_launchd_service
 from mindroom.services.launchd import _stop_service as _stop_launchd_service
+from mindroom.services.launchd import manager as launchd_manager
 from mindroom.services.manager import get_service_manager
 from mindroom.services.runtime import resolve_service_environment
 from mindroom.services.systemd import _generate_unit_file, _get_unit_name
@@ -396,7 +397,7 @@ def test_launchd_service_status_times_out_without_a_verified_pid(tmp_path: Path)
         patch("mindroom.services.launchd.os.getuid", return_value=501),
         patch("mindroom.services.launchd.subprocess.run", side_effect=subprocess.TimeoutExpired("launchctl", 5)) as run,
     ):
-        assert _get_launchd_service_status() == ServiceStatus(installed=True, running=False)
+        assert _get_launchd_service_status() == ServiceStatus(installed=True, running=None)
     run.assert_called_once_with(
         ["launchctl", "print", "gui/501/chat.mindroom.local"],
         capture_output=True,
@@ -404,6 +405,35 @@ def test_launchd_service_status_times_out_without_a_verified_pid(tmp_path: Path)
         timeout=5,
         check=False,
     )
+
+
+@pytest.mark.parametrize(
+    ("args", "expected_exit", "message"),
+    [
+        (["status", "--logs", "0"], 0, "status unknown"),
+        (["start"], 1, "Could not determine whether the service is running"),
+    ],
+)
+def test_launchd_cli_does_not_treat_a_status_timeout_as_stopped(
+    tmp_path: Path,
+    args: list[str],
+    expected_exit: int,
+    message: str,
+) -> None:
+    """Status reports the failed probe and start never bootstraps an unverified job."""
+    plist = tmp_path / "installed.plist"
+    plist.touch()
+    with (
+        patch("mindroom.cli.service._get_service_manager", return_value=launchd_manager),
+        patch("mindroom.services.launchd._get_plist_path", return_value=plist),
+        patch("mindroom.services.launchd.subprocess.run", side_effect=subprocess.TimeoutExpired("launchctl", 5)) as run,
+    ):
+        result = runner.invoke(app, ["service", *args])
+
+    assert result.exit_code == expected_exit, result.output
+    assert message in result.output
+    run.assert_called_once()
+    assert run.call_args.args[0][:2] == ["launchctl", "print"]
 
 
 def test_launchd_stop_attempts_bootout_after_a_status_timeout(tmp_path: Path) -> None:

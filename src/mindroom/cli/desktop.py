@@ -532,7 +532,7 @@ def desktop_setup(
             previous = load_native_config(path)
             base_revision = previous.revision
         except NativeConfigError as exc:
-            # Setup saves fresh settings, so it also repairs a malformed or exposed file.
+            # Setup can replace malformed JSON but must not overwrite a valid config with unsafe permissions.
             if exc.code not in {"configuration_missing", "configuration_repair_required"}:
                 raise
             previous = None
@@ -570,11 +570,12 @@ def desktop_setup(
     _console.print("Desktop connection saved.")
     if not config.has_local_capability:
         _console.print(
-            "In MindRoom Chat, open Computer access to choose what to share. For CLI-only setup, use "
-            "`mindroom desktop run --allow-app APPLICATION_ID` for one run, or save folder or shell access with "
-            "`mindroom desktop access --allow-folder PATH` or `mindroom desktop access --shell` before `mindroom desktop run`.",
+            "Choose what to share before starting: use `mindroom desktop run --allow-app APPLICATION_ID` for one run, "
+            "or save folder or shell access with `mindroom desktop access --allow-folder PATH` or "
+            "`mindroom desktop access --shell`.",
         )
-    _console.print("After confirming in chat, start access in MindRoom Chat or run `mindroom desktop run`.")
+    _console.print("After confirming in chat, run `mindroom desktop run` to start this connection.")
+    _console.print("To start from MindRoom Chat instead, set up a separate connection under Computer access.")
 
 
 def _build_setup_config(

@@ -13,6 +13,7 @@ import sys
 import threading
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
@@ -107,6 +108,27 @@ async def test_dashboard_key_reaches_only_a_port_that_the_mindroom_service_alone
 
     assert {error.code for error in refused} == {"dashboard_unavailable"}
     assert all("service-only-key" not in str(error) for error in refused)
+
+
+def test_dashboard_withholds_credentials_when_launchctl_times_out(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unknown service state cannot authorize sending a key to a local listener."""
+    plist = tmp_path / "installed.plist"
+    plist.touch()
+    monkeypatch.setattr("mindroom.services.launchd._get_plist_path", lambda: plist)
+    run = Mock(side_effect=subprocess.TimeoutExpired("launchctl", 5))
+    monkeypatch.setattr(subprocess, "run", run)
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", process_env={"MINDROOM_API_KEY": "test-key"})
+
+    with pytest.raises(NativeProtocolError) as caught:
+        local_dashboard.local_dashboard_configuration(paths)
+
+    assert caught.value.code == "dashboard_unavailable"
+    assert "test-key" not in str(caught.value)
+    run.assert_called_once()
+    assert run.call_args.args[0][:2] == ["launchctl", "print"]
 
 
 @pytest.mark.asyncio

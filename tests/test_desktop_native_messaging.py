@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 from contextlib import suppress
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from zipfile import ZipFile
@@ -911,7 +912,9 @@ def test_installer_atomic_sync_manifests_and_cli_command(tmp_path: Path, monkeyp
         ("Library", "Application Support", "Google", "Chrome"),
         ("Library", "Application Support", "Arc", "User Data"),
     ):
-        mac_home.joinpath(*rel).mkdir(parents=True)
+        profile = mac_home.joinpath(*rel)
+        profile.mkdir(parents=True)
+        (profile / "Local State").touch()
 
     first_host = tmp_path / "MindRoom Desktop Helper v1"
     first_host.write_text("#!/bin/sh\n", encoding="utf-8")
@@ -952,10 +955,10 @@ def test_installer_atomic_sync_manifests_and_cli_command(tmp_path: Path, monkeyp
         assert data["allowed_origins"] == list(allowed_browser_extension_origins())
 
     linux_home = tmp_path / "linux-home"
-    (linux_home / ".config" / "chromium").mkdir(parents=True)
-    (linux_home / ".config" / "vivaldi").mkdir(parents=True)
-    (linux_home / ".config" / "google-chrome-unstable").mkdir()
-    (linux_home / ".config" / "google-chrome-canary").mkdir()
+    for browser in ("chromium", "vivaldi", "google-chrome-unstable", "google-chrome-canary"):
+        profile = linux_home / ".config" / browser
+        profile.mkdir(parents=True)
+        (profile / "Local State").touch()
     monkeypatch.setattr(Path, "home", lambda: linux_home)
     monkeypatch.setattr(sys, "platform", "linux")
 
@@ -989,6 +992,7 @@ def test_installer_launcher_preserves_venv_symlink_and_executes_cleanly(
     venv_py.symlink_to(Path(sys.executable).resolve())
     symlink_home = tmp_path / "symlink-home"
     (symlink_home / ".config" / "chromium").mkdir(parents=True)
+    (symlink_home / ".config" / "chromium" / "Local State").touch()
     with monkeypatch.context() as mp:
         mp.setattr(sys, "executable", str(venv_py))
         symlink_res = install_browser_extension(home=symlink_home, platform="linux")
@@ -998,6 +1002,7 @@ def test_installer_launcher_preserves_venv_symlink_and_executes_cleanly(
 
     run_home = tmp_path / "exec-home"
     (run_home / ".config" / "chromium").mkdir(parents=True)
+    (run_home / ".config" / "chromium" / "Local State").touch()
     installed = install_browser_extension(home=run_home, platform="linux")
     assert str(Path(sys.executable).absolute()) in installed.host_executable.read_text(encoding="utf-8")
     run_env = {
@@ -1020,47 +1025,30 @@ def test_installer_launcher_preserves_venv_symlink_and_executes_cleanly(
     assert invalid.returncode != 0
 
 
-def test_macos_brave_only_install_writes_chrome_native_messaging_manifest(tmp_path: Path) -> None:
-    """Brave-only macOS installs also write Google/Chrome/NativeMessagingHosts/chat.mindroom.browser.json."""
+def test_macos_brave_only_registration_survives_first_launch(tmp_path: Path) -> None:
+    """A shared Chrome host manifest is not evidence of a Chrome installation."""
     from mindroom.desktop.browser_extension_install import inspect_browser_extension  # noqa: PLC0415
 
     brave_home = tmp_path / "brave-only-home"
-    (brave_home / "Library" / "Application Support" / "BraveSoftware" / "Brave-Browser").mkdir(parents=True)
-    host_exe = tmp_path / "MindRoom Desktop Helper"
-    host_exe.write_text("#!/bin/sh\n", encoding="utf-8")
+    profiles = brave_home / "Library" / "Application Support"
+    brave_profile = profiles / "BraveSoftware" / "Brave-Browser"
+    chrome_manifest = profiles / "Google" / "Chrome" / "NativeMessagingHosts" / f"{NATIVE_MESSAGING_HOST_NAME}.json"
+    applications = tmp_path / "Applications"
+    (applications / "Brave Browser.app").mkdir(parents=True)
+    result = install_browser_extension(home=brave_home, platform="darwin", applications_dir=applications)
 
-    result = install_browser_extension(
-        home=brave_home,
-        platform="darwin",
-        host_executable=host_exe,
-        applications_dir=tmp_path / "isolated-Applications",
-    )
-    chrome_manifest = (
-        brave_home
-        / "Library"
-        / "Application Support"
-        / "Google"
-        / "Chrome"
-        / "NativeMessagingHosts"
-        / f"{NATIVE_MESSAGING_HOST_NAME}.json"
-    )
-    assert chrome_manifest.is_file()
-    manifest_paths = [item.manifest_path for item in result.manifests]
-    assert manifest_paths.count(chrome_manifest) == 1
+    assert [(m.browser_name, m.manifest_path) for m in result.manifests] == [("Brave", chrome_manifest)]
+    assert not brave_profile.exists()
     data = json.loads(chrome_manifest.read_text(encoding="utf-8"))
     assert data["name"] == NATIVE_MESSAGING_HOST_NAME
-    assert data["path"] == str(host_exe.absolute())
+    assert data["path"] == str(result.host_executable)
     assert data["allowed_origins"] == list(allowed_browser_extension_origins())
+    expected = [{"browser_name": "Brave", "manifest_path": str(chrome_manifest), "state": "ready", "error": None}]
+    assert result.inspection["browsers"] == expected
+    inspect = partial(inspect_browser_extension, home=brave_home, platform="darwin", applications_dir=applications)
+    assert inspect()["browsers"] == expected
 
-    # Also detects /Applications/Brave Browser.app even before Brave creates its Application Support profile dir.
-    fresh_home = tmp_path / "fresh-home"
-    apps_dir = tmp_path / "Applications"
-    (apps_dir / "Brave Browser.app").mkdir(parents=True)
-    inspected = inspect_browser_extension(
-        home=fresh_home,
-        platform="darwin",
-        applications_dir=apps_dir,
-    )
-    assert [browser["manifest_path"] for browser in inspected["browsers"]] == [
-        str(fresh_home / chrome_manifest.relative_to(brave_home)),
-    ]
+    brave_profile.mkdir(parents=True)
+    (brave_profile / "Local State").touch()
+
+    assert inspect()["browsers"] == expected
