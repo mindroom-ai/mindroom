@@ -7385,7 +7385,7 @@ visibility = [
 
 [[modules]]
 path = "mindroom.matrix.room_reconciliation"
-depends_on = ["mindroom.matrix.room_power", "mindroom.logging_config"]
+depends_on = ["mindroom.matrix.room_power", "mindroom.matrix.state_failures", "mindroom.logging_config"]
 visibility = [
     "mindroom.api.matrix_room_policies",
     "mindroom.custom_tools.triggers",

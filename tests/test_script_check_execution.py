@@ -763,7 +763,7 @@ async def test_tick_distinguishes_unreadable_from_missing_membership(
         rule = _create_live_rule(h, "sc_state", "def check():\n    return None\n", runtime="monty")
         client = h.bot.client
         client.room_get_state_event.side_effect = None
-        client.room_get_state_event.return_value = nio.RoomGetStateEventError("Unavailable", errcode, _ROOM)
+        client.room_get_state_event.return_value = nio.RoomGetStateEventError("Unavailable", errcode, room_id=_ROOM)
         checkpoint = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
         outcome = await h.runner(rule, checkpoint, h.ctx.config, time.time())
 

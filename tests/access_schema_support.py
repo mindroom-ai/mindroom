@@ -109,7 +109,7 @@ def joined_member_state_response(
     """Answer a targeted membership lookup against the fake room's joined roster."""
     assert event_type == "m.room.member"
     if user_id not in joined_users:
-        return nio.RoomGetStateEventError("No membership", "M_NOT_FOUND", room_id)
+        return nio.RoomGetStateEventError("No membership", "M_NOT_FOUND", room_id=room_id)
     return nio.RoomGetStateEventResponse({"membership": "join"}, event_type, user_id, room_id)
 
 

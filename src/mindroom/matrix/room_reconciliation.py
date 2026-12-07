@@ -11,6 +11,7 @@ import nio
 
 from mindroom.logging_config import get_logger
 from mindroom.matrix.room_power import create_content_room_version, has_privileged_creators, privileged_creators
+from mindroom.matrix.state_failures import StateFailure, state_failure
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
@@ -72,7 +73,7 @@ async def read_room_member_joined(client: nio.AsyncClient, room_id: str, user_id
                 return None
             if response.content.get("membership") == "join":
                 return True
-        elif not (isinstance(response, nio.RoomGetStateEventError) and response.status_code == "M_NOT_FOUND"):
+        elif not (isinstance(response, nio.RoomGetStateEventError) and state_failure(response) is StateFailure.MISSING):
             logger.warning("room_reconciliation_membership_unavailable", room_id=room_id, error=str(response))
             return None
     return False

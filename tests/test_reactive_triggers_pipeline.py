@@ -832,7 +832,7 @@ async def test_target_membership_reads_only_owner_and_aliases(
     result = owner_result
     if isinstance(owner_result, str):
         result = (
-            nio.RoomGetStateEventError("unavailable", owner_result, _ROOM_B)
+            nio.RoomGetStateEventError("unavailable", owner_result, room_id=_ROOM_B)
             if owner_result.startswith("M_")
             else nio.RoomGetStateEventResponse({"membership": owner_result}, event_type, _OWNER, _ROOM_B)
         )
