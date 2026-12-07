@@ -276,13 +276,7 @@ class ResponsesAdapter:
     def _effective_model_id(self) -> str | None:
         """Return the model sent to Responses when the body does not let OpenRouter choose another."""
         # OpenRouter shares the "openai" wire kind and is the only route with a replay reset scope.
-        openrouter = self.wire.reset_scope is not None
-        if openrouter and self.settings.has_body_overrides(("models", "route", "preset")):
-            return None
-        sent = self.settings.effective_body_field("model", self.identity.id)
-        if not isinstance(sent, str) or (openrouter and "@preset/" in sent):
-            return None
-        return sent
+        return self.settings.sent_model_id(self.identity.id, openrouter=self.wire.reset_scope is not None)
 
     def request_tokens(self, request: ModelRequest, *, start: int = 0) -> int:
         """Estimate the model context ``request`` gives the model, from the body ``stream`` would send to replay it whole.

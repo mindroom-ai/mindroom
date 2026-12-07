@@ -405,6 +405,7 @@ def test_responses_unknown_image_dimensions_use_documented_allowance(
         ("gpt-5.6-sol", (2048, 2048), "auto", 4916),
         ("gpt-5.5", (2048, 2048), "auto", 4916),
         ("gpt-5.4", (2048, 2048), "auto", 3000),
+        ("ft:gpt-5.4-2026-01-01:org::abc", (2048, 2048), "auto", 3000),
     ],
 )
 def test_responses_image_budget_obeys_documented_patch_bounds(

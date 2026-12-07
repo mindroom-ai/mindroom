@@ -92,10 +92,12 @@ def supports_structured_outputs(model_id: str) -> bool:
 
 def supports_forced_tool_use(model_id: str, *, manual_thinking: bool) -> bool:
     """Return whether the model accepts a forced tool call; manual extended thinking never does."""
-    if manual_thinking or model_id.lower().startswith("arn:aws:bedrock:"):
+    if manual_thinking:
         return False
     model = parse_claude_model(model_id)
-    if model is None or model.version is None:
+    if model is None:
+        return not model_id.lower().startswith("arn:aws:bedrock:")
+    if model.version is None:
         return True
     return model.version < _FORCED_TOOL_REJECTION_MIN.get(model.tier or "", (5, 1))
 

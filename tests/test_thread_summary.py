@@ -4210,6 +4210,7 @@ class TestGenerateSummary:
             for model_id in (
                 "gpt-6-astra",
                 "gpt-6.1-sol",
+                "gpt-6.2_sol",
                 "gpt-6-luna",
                 "gpt-5-mini",
                 "gpt-5-nano",

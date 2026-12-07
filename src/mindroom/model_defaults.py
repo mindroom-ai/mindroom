@@ -128,8 +128,8 @@ def claude_rejects_sampling_controls(model_id: str) -> bool:
 
 def openai_rejects_sampling_controls(model_id: str) -> bool:
     """Return whether the GPT release mostly rejects non-default sampling values."""
-    # Sampling also recognizes deployment IDs behind other gateways, e.g. azure/gpt-5.6-terra.
-    version = parse_openai_gpt_version(model_id.rsplit("/", 1)[-1])
+    # Sampling also recognizes deployment IDs behind other gateways, e.g. azure/gpt-5_mini.
+    version = parse_openai_gpt_version(model_id.rsplit("/", 1)[-1].replace("_", "-"))
     return version is not None and version >= (5, 0)
 
 

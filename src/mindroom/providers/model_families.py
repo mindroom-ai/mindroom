@@ -14,13 +14,14 @@ __all__ = [
 ]
 
 _CLAUDE_PREFIX = re.compile(r"(?:(?:[\w-]+\.)?anthropic\.|databricks-)?(?=claude-)")
+_BEDROCK_MODEL_ARN = re.compile(r"arn:aws:bedrock:[^:]+:[^:]*:(?:foundation-model|inference-profile)/([^/]+)")
 _CLAUDE_REVISION = re.compile(r"-v\d+(?::\d+)?$")
 _CLAUDE_DATE = re.compile(r"-\d{8}$")
-_CLAUDE_VERSION = re.compile(r"claude-(?:([a-z]+)-)?(\d+)(?:[.-](\d+))?(?:-(haiku|sonnet|opus))?(?=[-:]|$)")
-_GPT_VERSION = re.compile(r"gpt-(\d+)(?:\.(\d+))?(?=[-:@]|$)")
+_CLAUDE_VERSION = re.compile(r"claude-(?:([a-z]+)-)?(\d+)(?:[.-](\d+))?+(?:-(haiku|sonnet|opus))?+(?=[^a-z0-9.]|$)")
+_GPT_VERSION = re.compile(r"gpt-(\d+)(?:\.(\d+))?+(?=[-:@]|$)")
 _GEMINI_VERSION = re.compile(
     r"(?:(?:projects/[^/]+/locations/[^/]+/)?publishers/google/models/|models/|google/)?"
-    r"gemini-(\d+)(?:\.(\d+))?(?:[.-]|$)",
+    r"gemini-(\d+)(?:\.(\d+))?+(?:[.-]|$)",
 )
 
 
@@ -36,16 +37,15 @@ class ClaudeModel:
 
 def _claude_name(model_id: str) -> str | None:
     folded = model_id.lower()
-    # Even a profile name that looks like a Claude ID does not identify the model it serves.
     if folded.startswith("arn:"):
-        return None
-    namespace, _, name = folded.rpartition("/")
+        # Unlike foundation models and system-defined profiles, application profile names are opaque.
+        if (arn := _BEDROCK_MODEL_ARN.fullmatch(folded)) is None:
+            return None
+        name = arn[1]
+    else:
+        name = folded.rsplit("/", 1)[-1]
     prefix = _CLAUDE_PREFIX.match(name)
-    if prefix is None or (
-        not prefix.end() and namespace and namespace.rsplit("/", 1)[-1] not in {"anthropic", "~anthropic", "models"}
-    ):
-        return None
-    return name[prefix.end() :]
+    return name[prefix.end() :] if prefix is not None else None
 
 
 def has_claude_model_marker(model_id: str) -> bool:
@@ -73,8 +73,8 @@ def _version(match: re.Match[str] | None) -> tuple[int, int] | None:
 
 
 def parse_openai_gpt_version(model_id: str) -> tuple[int, int] | None:
-    """Read the GPT major and minor generation from a direct or OpenRouter model ID."""
-    return _version(_GPT_VERSION.match(model_id.lower().removeprefix("openai/")))
+    """Read the GPT generation from a direct, fine-tuned, or OpenRouter model ID."""
+    return _version(_GPT_VERSION.match(model_id.lower().removeprefix("openai/").removeprefix("ft:")))
 
 
 def parse_gemini_version(model_id: str) -> tuple[int, int] | None:

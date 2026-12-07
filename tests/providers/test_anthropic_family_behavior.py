@@ -871,6 +871,9 @@ async def test_an_assistant_turn_with_nothing_to_replay_is_left_out(tmp_path: Pa
     ("model_id", "prefill"),
     [
         ("us.anthropic.claude-sonnet-4-5-20250929-v1:0", True),
+        ("arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-3-5-sonnet-20241022-v2:0", True),
+        ("arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-sonnet-4-5-20250929-v1:0", True),
+        (_OPAQUE_BEDROCK_ARN, False),
         ("global.anthropic.claude-opus-4-6-v1:0", False),
         ("claude-sonnet-4@20250514", True),
         ("anthropic/claude-opus-4.5", True),
@@ -1096,6 +1099,28 @@ async def test_vertex_route_strips_strict_and_answers_in_json_mode(tmp_path: Pat
     body = wire.body()
     assert "strict" not in body["tools"][0]
     assert "output_config" not in body
+
+
+@pytest.mark.asyncio
+async def test_gateway_claude_binds_thinking_without_prefill_or_a_forced_tool(tmp_path: Path) -> None:
+    """A gateway namespace does not hide the release that enforces the thinking prefix."""
+    model_id = "vertex_ai/claude-fable-5-2"
+    wire = Wire(sse_reply([{"type": "text", "text": '{"city":"Paris"}'}]))
+    provider = route_provider("vertexai_claude", tmp_path, wire, id=model_id)
+    request = ModelRequest(
+        messages=[*_user(), Message(role="assistant", content="First answer.")],
+        output_schema=_Answer,
+    )
+    await claude_turn(provider, request)
+
+    assert checks_thinking_prefix(model_id, "anthropic")  # Not the Vertex route's fallback for unknown models.
+    assert not supports_prefill(model_id)
+    assert provider.capabilities.structured_output == "json_mode"
+    body = wire.body()
+    assert wire.requests[0].headers["anthropic-beta"] == _THINKING_BINDING_BETA
+    assert body["thinking"] == {"type": "adaptive", "block_binding": _DROP_STALE}
+    assert body["messages"][-1]["role"] == "user"
+    assert "tool_choice" not in body
 
 
 @pytest.mark.asyncio
@@ -1862,6 +1887,10 @@ def test_the_thinking_prefix_check_reads_the_model_behind_route_decorated_ids(
         ("claude-fable-5", True),
         ("claude-opus-5", True),
         ("claude-haiku-5-5", True),
+        ("arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-3-5-sonnet-20241022-v2:0", True),
+        ("arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-sonnet-4-5-20250929-v1:0", True),
+        ("arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-opus-5-5-v1:0", False),
+        (_OPAQUE_BEDROCK_ARN, False),
         ("claude-opus-6-0", False),
         ("claude-sonnet-6-0", False),
         ("claude-nova-5-1", False),
