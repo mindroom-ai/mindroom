@@ -75,11 +75,16 @@ async def _membership_cutoffs(
     context: ToolRuntimeContext,
     room_id: str,
     state: RoomHistoryState,
+    *,
+    for_requester: bool = False,
 ) -> tuple[int | None, int | None]:
     config, paths = context.current_config, context.runtime_paths
-    human = is_human_requester_id(context.requester_id, config, paths)
-    if human:
-        members = state.joined_members.keys() & equivalent_requester_ids(context.requester_id, config, paths)
+    requester = context.requester_id
+    requester_scoped = for_requester or is_human_requester_id(requester, config, paths)
+    if requester_scoped:
+        members = (
+            state.joined_members.keys() & equivalent_requester_ids(requester, config, paths) if requester else set()
+        )
     else:
         members = {
             user_id
@@ -95,7 +100,7 @@ async def _membership_cutoffs(
         try:
             history = await state.history_for(context.client, room_id, user_id)
         except Exception:
-            if not human:
+            if not requester_scoped:
                 return None, None  # Every joined human must be able to read an automation's inputs.
             continue  # Another joined equivalent ID can independently prove access.
         assert history is not None
@@ -103,7 +108,7 @@ async def _membership_cutoffs(
             joined.append(since)
         if (since := history.since("invited")) is not None:
             invited.append(since)
-    combine = min if human else max
+    combine = min if requester_scoped else max
     return (combine(joined), combine(invited)) if joined and invited else (None, None)
 
 
@@ -115,6 +120,7 @@ class RoomReadHistoryWindow:
     _room_id: str
     _state: RoomHistoryState | None
     _visibility_ts: int | None
+    _for_requester: bool = field(default=False, kw_only=True)
     _cutoffs: tuple[int | None, int | None] | None = None
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     _event_allowed: dict[str, bool] = field(default_factory=dict)
@@ -152,7 +158,12 @@ class RoomReadHistoryWindow:
             return True
         async with self._lock:
             if self._cutoffs is None:
-                self._cutoffs = await _membership_cutoffs(self._context, self._room_id, self._state)
+                self._cutoffs = await _membership_cutoffs(
+                    self._context,
+                    self._room_id,
+                    self._state,
+                    for_requester=self._for_requester,
+                )
         joined, invited = self._cutoffs
         since = invited if visibility == "invited" else joined
         return since is not None and since <= timestamp
@@ -485,8 +496,9 @@ async def read_room_history_window(
     *,
     state_events: Sequence[Mapping[str, Any]] | None = None,
     state_response: nio.RoomGetStateResponse | None = None,
+    for_requester: bool = False,
 ) -> RoomReadHistoryWindow:
-    """Load history policy (reusing state if available); unreadable policy allows no history."""
+    """Load history policy, optionally using only the requester's own memberships for cutoffs."""
     try:
         if state_response is not None:
             state = RoomHistoryState.from_response(state_response)
@@ -497,15 +509,15 @@ async def read_room_history_window(
             if not isinstance(response, nio.RoomGetStateResponse):
                 return RoomReadHistoryWindow(context, room_id, None, None)
             state = RoomHistoryState.from_response(response)
-        if state.visibility_event is None:
-            return RoomReadHistoryWindow(context, room_id, state, None)
-        timestamp = state.visibility_event.get("origin_server_ts")
-        if not is_valid_history_timestamp(timestamp):
-            return RoomReadHistoryWindow(context, room_id, None, None)
+        timestamp = None
+        if state.visibility_event is not None:
+            timestamp = state.visibility_event.get("origin_server_ts")
+            if not is_valid_history_timestamp(timestamp):
+                return RoomReadHistoryWindow(context, room_id, None, None)
     except Exception:
         logger.warning("Failed to resolve room read history window", room_id=room_id, exc_info=True)
         return RoomReadHistoryWindow(context, room_id, None, None)
-    return RoomReadHistoryWindow(context, room_id, state, timestamp)
+    return RoomReadHistoryWindow(context, room_id, state, timestamp, _for_requester=for_requester)
 
 
 async def read_history_scoped_state_content(

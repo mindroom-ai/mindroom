@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
 from functools import partial
-from itertools import batched
 from typing import TYPE_CHECKING
 
 import nio
@@ -13,7 +11,7 @@ import nio
 from mindroom.constants import ORIGINAL_SENDER_KEY
 from mindroom.contacts.store import is_contact_room
 from mindroom.matrix.client_delivery import cached_room
-from mindroom.matrix.history_visibility import RoomHistoryState, filter_event_ids
+from mindroom.matrix.history_visibility import RoomHistoryState, is_valid_history_timestamp
 from mindroom.matrix.thread_forks import (
     CrossRoomForkAuthorization,
     CrossRoomForkDecision,
@@ -35,7 +33,6 @@ if TYPE_CHECKING:
 __all__ = ["authorize_cross_room_fork_access"]
 
 _SAFE_OUTPUT_HISTORY_VISIBILITIES = frozenset({"shared", "invited", "joined"})
-_EVENT_CONTEXT_BATCH_SIZE = 32
 _DENIED = CrossRoomForkAuthorization(CrossRoomForkDecision.DENIED)
 _DEFERRED = CrossRoomForkAuthorization(CrossRoomForkDecision.DEFERRED)
 _ALLOWED = CrossRoomForkAuthorization(CrossRoomForkDecision.ALLOWED)
@@ -119,116 +116,45 @@ async def _read_fork_room_state(client: nio.AsyncClient, room_id: str) -> _ForkR
     return _ForkRoomState(history, frozenset(members), encrypted)
 
 
-async def _read_json_object(client: nio.AsyncClient, path: str) -> dict[str, object]:
-    try:
-        response = await client.send("GET", path, headers={"Authorization": f"Bearer {client.access_token}"})
-        async with response:
-            if response.status != 200:
-                return {}
-            payload = await response.json()
-            return payload if isinstance(payload, dict) else {}
-    except Exception:
-        return {}
-
-
-async def _uses_tuwunel_member_tokens(client: nio.AsyncClient) -> bool:
-    """Only interpret opaque pagination tokens for the known Tuwunel dialect."""
-    versions = await _read_json_object(client, "/_matrix/client/versions")
-    server = versions.get("net.zemos.msc4383.server")
-    return (
-        isinstance(server, dict)
-        and server.get("name") == "Tuwunel"
-        and isinstance(version := server.get("version"), str)
-        and version.startswith("2.1.")
-    )
-
-
-async def _tuwunel_members_at_anchor(
-    client: nio.AsyncClient,
-    room_id: str,
-    context: dict[str, object],
-) -> object:
-    # Tuwunel 2.1's zero-limit context starts at the anchor's count. /members?at reads the state
-    # recorded before the next event after `at`, so request exactly one count before the anchor.
-    # Unlike /context, this returns an error if that event has no recorded state.
-    start = context.get("start")
-    if not isinstance(start, str) or not start.isascii() or not start.isdecimal() or len(start) > 19:
-        return None
-    count = int(start)
-    if not 1 < count < 2**63 - 1 or context.get("end") != str(count + 1):
-        return None
-    path = nio.Api._build_path(["rooms", room_id, "members"], {"at": count - 1, "membership": "join"})
-    return (await _read_json_object(client, path)).get("chunk")
-
-
-async def _joined_at_parent_event(
-    client: nio.AsyncClient,
-    room_id: str,
-    event_id: str,
-    *,
-    tuwunel_member_tokens: bool,
-) -> Collection[str]:
-    """Read membership at the event, not state as of a later event or the current room."""
-    state_filter = {"lazy_load_members": True} if tuwunel_member_tokens else {"types": ["m.room.member"]}
-    path = nio.Api._build_path(
-        ["rooms", room_id, "context", event_id],
-        {"limit": 0, "filter": json.dumps(state_filter)},
-    )
-    snapshot = await _read_json_object(client, path)
-    event = snapshot.get("event")
-    if (
-        snapshot.get("events_after", []) != []  # State is for the last event in the response.
-        or not isinstance(event, dict)
-        or event.get("event_id") != event_id
-        or event.get("room_id", room_id) != room_id
-    ):
-        return ()
-    if tuwunel_member_tokens:
-        # Clear rooms do not get MSC4115 membership, and context state can be current state.
-        if snapshot.get("events_before", []) != []:
-            return ()
-        state = await _tuwunel_members_at_anchor(client, room_id, snapshot)
-    elif isinstance(unsigned := event.get("unsigned"), dict) and unsigned.get("membership") == "join":
-        state = snapshot.get("state")
-    else:
-        return ()
-    if not isinstance(state, list):
-        return ()
-    try:
-        joined = RoomHistoryState.from_events(state).joined_members.keys()
-    except ValueError:
-        return ()
-    # A departed reader can receive membership as of their departure instead of the requested position.
-    return joined if not tuwunel_member_tokens or client.user_id in joined else ()
-
-
 async def _allow_parent_segment_for_audience(
     client: nio.AsyncClient,
     segment: Sequence[ResolvedVisibleMessage],
     *,
     parent_room_id: str,
+    parent_state: RoomHistoryState,
     audience_parent_id_groups: tuple[frozenset[str], ...],
 ) -> CrossRoomForkDecision:
-    """Require join evidence for every original and visible revision; timestamps cannot order either."""
+    """Require each audience member's join to predate every original message and edit."""
     if not segment:
         return CrossRoomForkDecision.ALLOWED
-    event_ids = dict.fromkeys(
-        event_id for message in segment for event_id in (message.event_id, message.visible_event_id)
-    )
-    tuwunel_member_tokens = await _uses_tuwunel_member_tokens(client)
+    timestamps: list[int] = []
+    for message in segment:
+        edited_timestamp = message.edited_timestamp
+        if (
+            not message.original_timestamp_known
+            or not is_valid_history_timestamp(message.timestamp)
+            or (edited_timestamp is not None and not is_valid_history_timestamp(edited_timestamp))
+        ):
+            return CrossRoomForkDecision.DENIED
+        timestamps.append(message.timestamp)
+        if edited_timestamp is not None:
+            timestamps.append(edited_timestamp)
+    earliest_timestamp = min(timestamps)
 
-    async def allows_event(event_id: str) -> bool:
-        joined = await _joined_at_parent_event(
-            client,
-            parent_room_id,
-            event_id,
-            tuwunel_member_tokens=tuwunel_member_tokens,
-        )
-        return all(any(user_id in joined for user_id in group) for group in audience_parent_id_groups)
-
-    # Stop dispatching new reads once any event fails; filter_event_ids bounds concurrency within a batch.
-    for batch in batched(event_ids, _EVENT_CONTEXT_BATCH_SIZE, strict=False):
-        if len(await filter_event_ids(batch, allows_event)) != len(batch):
+    member_access: dict[str, bool] = {}
+    for parent_ids in audience_parent_id_groups:
+        for member_id in sorted(parent_ids):
+            if member_id not in member_access:
+                try:
+                    room_history = await parent_state.history_for(client, parent_room_id, member_id)
+                except Exception:
+                    return CrossRoomForkDecision.DENIED
+                since = room_history.since("joined") if room_history is not None else None
+                # A same-millisecond join does not prove it came before the original or edit.
+                member_access[member_id] = since is not None and since < earliest_timestamp
+            if member_access[member_id]:
+                break
+        else:
             return CrossRoomForkDecision.DENIED
     return CrossRoomForkDecision.ALLOWED
 
@@ -298,7 +224,7 @@ def _authorize_parent_history_visibility(
     parent_state: RoomHistoryState,
     audience_members: set[str],
 ) -> CrossRoomForkAuthorization:
-    """Verify parent room history visibility, checking membership at each event when needed."""
+    """Verify parent room history visibility, attaching a post-cut membership check when needed."""
     if parent_state.has_initial_visibility:
         return _ALLOWED
 
@@ -314,6 +240,7 @@ def _authorize_parent_history_visibility(
             _allow_parent_segment_for_audience,
             client,
             parent_room_id=parent_room_id,
+            parent_state=parent_state,
             audience_parent_id_groups=audience_parent_id_groups,
         ),
     )

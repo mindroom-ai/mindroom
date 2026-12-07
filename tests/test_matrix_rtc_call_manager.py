@@ -36,6 +36,7 @@ from mindroom.agent_reply_membership_sync import AgentReplyMembershipSync
 from mindroom.ai_policy import AIPolicyError
 from mindroom.api import client_sessions, config_lifecycle
 from mindroom.api.app_state import ensure_app_state
+from mindroom.authorization import is_sender_allowed_for_agent_reply_in_room
 from mindroom.bot import AgentBot
 from mindroom.bot_runtime_view import BotRuntimeState
 from mindroom.config.access import ResponderAccessConfig
@@ -8458,7 +8459,10 @@ async def test_direct_and_rtc_conflicts_span_agent_managers(
 
 @pytest.mark.usefixtures("enforce_turn_authorization")
 @pytest.mark.asyncio
-@pytest.mark.parametrize("refusal", ["gate", "shutdown", "paused", "authorization", "departed", "contact", "backend"])
+@pytest.mark.parametrize(
+    "refusal",
+    ["gate", "shutdown", "paused", "authorization", "bot_account", "departed", "contact", "backend"],
+)
 async def test_direct_admission_does_not_start_a_rejected_provider(
     direct_call: tuple[CallManager, nio.MatrixRoom, AsyncMock],
     refusal: str,
@@ -8466,6 +8470,7 @@ async def test_direct_admission_does_not_start_a_rejected_provider(
 ) -> None:
     """Recheck runtime and agent policy before materializing or opening the voice provider."""
     manager, room, matrix = direct_call
+    caller = "@alice:example.org"
     bridge = AsyncMock(spec=WebSocketVoiceBridge)
     if refusal == "gate":
         manager._response_admission_gate.close()
@@ -8475,18 +8480,28 @@ async def test_direct_admission_does_not_start_a_rejected_provider(
         manager._is_accepting_work = lambda: False
     elif refusal == "authorization":
         _set_helper_access(manager._config, users=["@other:example.org"])
+    elif refusal == "bot_account":
+        manager._config.bot_accounts = [caller]
+        assert is_sender_allowed_for_agent_reply_in_room(
+            caller,
+            "helper",
+            manager._config,
+            room.room_id,
+            manager._runtime_paths,
+            manager._agent_reply_memberships,
+        )
     elif refusal == "departed":
         # The caller was admitted at the handshake but left before sending start; the bot's sync still has them.
         matrix.joined_members.return_value = joined_members_response(room.room_id, BOT_USER)
     elif refusal == "contact":
-        _record_contact_room(manager._runtime_paths, room.room_id, "@alice:example.org")
+        _record_contact_room(manager._runtime_paths, room.room_id, caller)
     else:
         monkeypatch.setattr("mindroom.matrix_rtc.call_manager.resolve_voice_backend", lambda *_, **__: None)
-    denied = {"authorization", "departed", "contact"}
+    denied = {"authorization", "bot_account", "departed", "contact"}
     with pytest.raises(CallUnauthorizedError if refusal in denied else CallUnavailableError):
         async with manager.open_ws_call(
             room_id=room.room_id,
-            requester_id="@alice:example.org",
+            requester_id=caller,
             thread_id=None,
             bridge=bridge,
             end=WsCallEnd(),

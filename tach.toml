@@ -8418,6 +8418,7 @@ depends_on = [
     "mindroom.matrix_rtc.key_transport",
     "mindroom.matrix_rtc.transcript",
     "mindroom.matrix_rtc.voice_agent",
+    "mindroom.requester_identity",
     "mindroom.response_admission",
     "mindroom.tool_system.dependencies",
     "mindroom.matrix.personal_room_store",

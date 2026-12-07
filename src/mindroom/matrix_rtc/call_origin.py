@@ -186,7 +186,7 @@ async def _snapshot_origin_context(origin: CallOrigin, context: ToolRuntimeConte
     if room is None:
         _reject(origin, "agent_not_in_origin")
         return None
-    window = await read_room_history_window(context, origin.room_id)
+    window = await read_room_history_window(context, origin.room_id, for_requester=True)
     if not window.policy_loaded:
         _reject(origin, "origin_history_policy_unavailable")
         return None

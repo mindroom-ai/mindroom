@@ -768,6 +768,59 @@ async def test_call_origin_history_window_hides_older_messages_and_derived_title
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("requester_joined", [True, False])
+async def test_direct_origin_restricted_history_uses_only_the_requester_membership(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    requester_joined: bool,
+) -> None:
+    """A non-human requester never borrows the earlier join of a human or the agent."""
+    room_id = _INTEGRATION_ORIGIN_ROOM_ID
+    bot = "@bridge_bot:example.com"
+    context = replace(
+        await _integration_context(tmp_path, requester_joined=True),
+        target=MessageTarget.resolve(room_id, "$root", None),
+        requester_id=bot,
+    )
+    context.config.bot_accounts = [bot]
+    context.client.room_get_state.return_value = nio.RoomGetStateResponse(
+        [
+            {
+                "type": "m.room.history_visibility",
+                "state_key": "",
+                "origin_server_ts": 0,
+                "content": {"history_visibility": "joined"},
+            },
+            *(
+                {
+                    "type": "m.room.member",
+                    "state_key": user_id,
+                    "origin_server_ts": timestamp,
+                    "content": {"membership": membership},
+                }
+                for user_id, timestamp, membership in (
+                    (context.client.user_id, 100, "join"),
+                    (_REQUESTER_ID, 200, "join"),
+                    (bot, 2_000, "join" if requester_joined else "leave"),
+                )
+            ),
+        ],
+        room_id,
+    )
+    history = _history(
+        _message("$root", _REQUESTER_ID, "Before the bot joined"),
+        replace(_message("$reply", _REQUESTER_ID, "After the bot joined"), timestamp=3_000),
+    )
+    monkeypatch.setattr(call_origin, "complete_thread_history", AsyncMock(return_value=history))
+
+    resolved = await call_origin.resolve_direct_call_origin_context(CallOrigin(room_id, "$root"), context=context)
+
+    assert resolved is not None
+    assert [message.body for message in resolved.messages] == (["After the bot joined"] if requester_joined else [])
+
+
+@pytest.mark.asyncio
 async def test_direct_room_origin_checks_edited_messages_concurrently(tmp_path: Path) -> None:
     """Original-event reads are bounded and parallel, and only verified messages survive in order."""
     room_id = _INTEGRATION_ORIGIN_ROOM_ID
