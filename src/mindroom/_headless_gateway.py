@@ -57,11 +57,12 @@ def cli_reachable(
     *,
     tools: ToolRegistry,
     include_self: bool = False,
+    reachable: frozenset[str] | None = None,
 ) -> bool:
     """Return whether a reachable agent can use a minimal-mode CLI endpoint."""
     delegatees = {
         child
-        for name in config.get_agent_delegation_closure(identity.agent_name)
+        for name in (config.get_agent_delegation_closure(identity.agent_name) if reachable is None else reachable)
         for child in config.agents[name].delegate_to
     }
     return any(
@@ -85,9 +86,10 @@ async def agent_cli_scope(
     *,
     minimal: bool,
     tools: ToolRegistry,
+    reachable: frozenset[str] | None = None,
 ) -> AsyncIterator[None]:
     """Serve the CLI only when a standalone headless turn or a reachable child can use it."""
-    if not minimal and not cli_reachable(config, paths, identity, tools=tools):
+    if not minimal and not cli_reachable(config, paths, identity, tools=tools, reachable=reachable):
         with scoped_agent_cli_endpoint(None):
             yield
         return

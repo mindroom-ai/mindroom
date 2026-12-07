@@ -106,6 +106,7 @@ from mindroom.turn_model import ModelScope, TurnModel, resolve_team_turn_models,
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator, Mapping, Sequence
 
+    from mindroom.agent_loop.build import InlineToolApproval
     from mindroom.agent_loop.model_loop import ContinueAfterTextHook
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -327,6 +328,7 @@ async def _build_detached_team(
     *,
     models: TeamTurnModelSelection,
     correlation_id: str | None = None,
+    inline_tool_approval: InlineToolApproval | None = None,
 ) -> BuiltTeam:
     """Build one configured team, whose members build on their first delegation.
 
@@ -344,6 +346,7 @@ async def _build_detached_team(
         refresh_scheduler=refresh_scheduler,
         active_model_names=models.member_model_names,
         correlation_id=correlation_id,
+        inline_tool_approval=inline_tool_approval,
     )
     return await run_blocking_until_complete(
         partial(
@@ -372,6 +375,9 @@ async def detached_team_events(
     thread_history: Sequence[ResolvedVisibleMessage] | None = None,
     refresh_scheduler: KnowledgeRefreshScheduler | None = None,
     budget: TurnBudget | None = None,
+    model_call_budget: ModelCallBudget | None = None,
+    model_prompt: str | None = None,
+    inline_tool_approval: InlineToolApproval | None = None,
 ) -> AsyncGenerator[TeamRunEvent]:
     """Prepare and stream one configured team's raw events outside Matrix; the caller serializes the session."""
     team_models = resolve_team_turn_models(
@@ -414,6 +420,7 @@ async def detached_team_events(
                 refresh_scheduler,
                 models=team_models,
                 correlation_id=ctx.correlation_id,
+                inline_tool_approval=inline_tool_approval,
             ),
         )
         logger.info(
@@ -423,12 +430,16 @@ async def detached_team_events(
             members=len(built.spec.members),
             session_id=session_id,
         )
-        ctx = replace(ctx, transient_enrichment_items=append_knowledge_availability_enrichment((), unavailable_bases))
+        ctx = replace(
+            ctx,
+            transient_enrichment_items=append_knowledge_availability_enrichment((), unavailable_bases),
+            preserve_raw_prompt=model_prompt is not None,
+        )
         prepared = await _prepare_materialized_team_execution(
             ctx,
             scope_context=scope_context,
             built=built,
-            message=ctx.prompt,
+            message=ctx.prompt if model_prompt is None else model_prompt,
             thread_history=ctx.thread_history,
             config=config,
             runtime_paths=runtime_paths,
@@ -452,8 +463,8 @@ async def detached_team_events(
             requester_id=ctx.requester_id,
             correlation_id=ctx.correlation_id,
         ),
-        prompt=prompt_text,
-        model_prompt=None,
+        prompt=prompt_text if model_prompt is None else prompt,
+        model_prompt=model_prompt,
         full_prompt=prompt_text,
         metadata=prepared.run_metadata,
     )
@@ -480,6 +491,7 @@ async def detached_team_events(
             compaction_lifecycle=None,
             turn_recorder=None,
             wait_for_connectivity=execution_channel(execution_identity) == "matrix",
+            model_call_budget=model_call_budget,
         )
         return leader.start(
             prepared.run_input(),

@@ -8,7 +8,7 @@ conversion still reads. The record is mutable: history replay, compaction, and n
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from time import time
 from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import uuid4
@@ -175,6 +175,14 @@ class Message:
     created_at: int = field(default_factory=_now)
     from_history: bool = False
     is_turn_context: bool = False
+    # An otherwise model-only prompt augmentation should not enter the next turn's history.
+    history_content: str | None = field(default=None, repr=False)
+
+    def for_history(self) -> Message:
+        """Snapshot the caller's message without its optional model-only augmentation."""
+        if self.history_content is None:
+            return self
+        return replace(self, content=self.history_content, history_content=None)
 
     def get_content_string(self) -> str:
         """Return the text of ``content``: the first text block of a block list, else its JSON."""

@@ -185,21 +185,14 @@ class TeamAttempt:
         leader's last request's, since each member's requests held a context of their own.
         """
         record = self.terminal_record()
-        content = build_ai_run_metadata_content(
-            config=config,
-            prices=model_prices(config),
-            model_name=self.runtime_model_name,
-            run_id=record.run_id,
+        content = team_run_metadata_content(
+            config,
+            record,
             session_id=session_id,
             status=status,
-            model=record.model,
-            model_provider=record.model_provider,
-            answering_model_name=record.model_name,
-            metrics=team_usage(record),
-            prior_usage=prior_usage,
-            context_run=record,
-            tool_count=len(run_tool_executions(record)),
+            model_name=self.runtime_model_name,
             prepared_history=self.prepared_history,
+            prior_usage=prior_usage,
             error_info=error_info,
             ended_for_follow_up=ended_for_follow_up,
         )
@@ -208,4 +201,37 @@ class TeamAttempt:
         return content
 
 
-__all__ = ["TeamAttempt"]
+def team_run_metadata_content(
+    config: Config,
+    record: TeamRunRecord,
+    *,
+    session_id: str,
+    status: RunStatus,
+    model_name: str,
+    prepared_history: PreparedHistoryState | None = None,
+    prior_usage: Sequence[RunMetrics] = (),
+    error_info: Mapping[str, Any] | None = None,
+    ended_for_follow_up: bool = False,
+) -> dict[str, Any]:
+    """Report the leader's context and all of the team's usage under their recorded billing identities."""
+    return build_ai_run_metadata_content(
+        config=config,
+        prices=model_prices(config),
+        model_name=model_name,
+        run_id=record.run_id,
+        session_id=session_id,
+        status=status,
+        model=record.model,
+        model_provider=record.model_provider,
+        answering_model_name=record.model_name,
+        metrics=team_usage(record),
+        prior_usage=prior_usage,
+        context_run=record,
+        tool_count=len(run_tool_executions(record)),
+        prepared_history=prepared_history,
+        error_info=error_info,
+        ended_for_follow_up=ended_for_follow_up,
+    )
+
+
+__all__ = ["TeamAttempt", "team_run_metadata_content"]

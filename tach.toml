@@ -1238,7 +1238,6 @@ depends_on = [
     "mindroom.sqlite_utils",
 ]
 visibility = [
-    "mindroom.headless",
     "mindroom.knowledge_graph.legacy_ingestion",
     "mindroom.memory.legacy_auto_flush",
     "mindroom.helper_usage",
@@ -1773,6 +1772,7 @@ visibility = ["mindroom.ai", "mindroom.approval.resume", "mindroom.teams"]
 path = "mindroom.run_storage"
 depends_on = ["mindroom.llm", "mindroom.session_storage.store"]
 visibility = [
+    "mindroom._headless_team",
     "mindroom.ai",
     "mindroom.api.openai_compat",
     "mindroom.approval.execution",
@@ -1962,6 +1962,7 @@ depends_on = [
     "mindroom.agent_cli.shell_contract",
     "mindroom.approval.auto_approve_windows",
     "mindroom.approval.manager",
+    "mindroom.background_tasks",
     "mindroom.config.approval",
     "mindroom.constants",
     "mindroom.tool_system.approval_exemptions",
@@ -1971,6 +1972,7 @@ depends_on = [
 ]
 visibility = [
     "mindroom.owner_run_options",
+    "mindroom._headless_approvals",
     "mindroom.delegation.workers",
     "mindroom.mcp_gateway.tools",
     "mindroom.agents",
@@ -3984,7 +3986,7 @@ expose = [
 [[modules]]
 path = "mindroom.workflow_runs.structured"
 depends_on = ["mindroom.json_utils"]
-visibility = ["mindroom.workflow_runs.agent_nodes"]
+visibility = ["mindroom.headless", "mindroom.workflow_runs.agent_nodes"]
 
 [[interfaces]]
 from = ["mindroom.workflow_runs.structured"]
@@ -6362,6 +6364,7 @@ depends_on = [
     "mindroom.hooks.enrichment",
 ]
 visibility = [
+    "mindroom._headless_team",
     "mindroom.api.openai_compat",
     "mindroom.approval.continuation_runner",
     "mindroom.response_runner",
@@ -6369,7 +6372,7 @@ visibility = [
 
 [[modules]]
 path = "mindroom.teams.spec"
-depends_on = []
+depends_on = ["mindroom.background_tasks"]
 visibility = [
     "mindroom.approval.continuation_runner",
     "mindroom.responder_availability",
@@ -6438,9 +6441,11 @@ depends_on = [
     "mindroom.llm",
     "mindroom.teams.delegate_tools",
     "mindroom.tool_system.context_bound_streams",
+    "mindroom.tool_system.worker_routing",
     "mindroom.logging_config",
 ]
 visibility = [
+    "mindroom._headless_team",
     "mindroom.api.openai_compat",
     "mindroom.teams",
     "mindroom.teams.presentation",
@@ -6950,6 +6955,7 @@ expose = [
     "FILE_MEMORY_ENTRYPOINT_HEADER_TEMPLATE",
     "FILE_MEMORY_ENTRYPOINT_KEPT_COPY_NOTICE",
     "HEADLESS_AGENT_IDENTITY_CONTEXT_TEMPLATE",
+    "HEADLESS_TEAM_LEADER_IDENTITY_CONTEXT_TEMPLATE",
     "HIDDEN_TOOL_CALLS_PROMPT",
     "INLINE_MEDIA_FALLBACK_PROMPT",
     "INTERACTIVE_QUESTION_PROMPT",
@@ -9366,6 +9372,7 @@ visibility = [
 path = "mindroom.tool_system.context_bound_streams"
 depends_on = ["mindroom.background_tasks"]
 visibility = [
+    "mindroom._headless_team",
     "mindroom.custom_tools.code_mode",
     "mindroom.approval.execution",
     "mindroom.history.summary_call",
@@ -11442,7 +11449,12 @@ from = ["mindroom.teams"]
 [[interfaces]]
 expose = ["envelope.detached_team_cost_usd", "envelope.detached_team_events", "envelope.detached_team_token_counts"]
 from = ["mindroom.teams"]
-visibility = ["mindroom.api.openai_compat"]
+visibility = ["mindroom.api.openai_compat", "mindroom._headless_team"]
+
+[[interfaces]]
+expose = ["attempt.team_run_metadata_content"]
+from = ["mindroom.teams"]
+visibility = ["mindroom._headless_team"]
 
 [[interfaces]]
 expose = ["TeamMode"]
@@ -12236,6 +12248,11 @@ expose = [
     "with_stored_calls",
 ]
 from = ["mindroom.tool_system.events"]
+
+[[interfaces]]
+expose = ["StreamInputChunk"]
+from = ["mindroom.tool_system.events"]
+visibility = ["mindroom.response_turn"]
 
 [[interfaces]]
 expose = ["tool_entry_live_started_at", "tool_trace_identity", "tool_traces_match"]
@@ -13390,6 +13407,7 @@ depends_on = [
     "mindroom.background_tasks",
 ]
 visibility = [
+    "mindroom.headless",
     "mindroom.orchestration.idle_compaction_runtime",
     "mindroom.approval.continuation_runner",
     "mindroom.response_runner",
@@ -19974,13 +19992,18 @@ depends_on = ["mindroom.constants"]
 [[modules]]
 path = "mindroom.headless"
 depends_on = [
-    "mindroom.session_storage.agent_storage",
+    "mindroom._headless_approvals",
     "mindroom._headless_config",
     "mindroom._headless_gateway",
+    "mindroom._headless_team",
     "mindroom._headless_workflow",
     "mindroom.agent_loop",
     "mindroom.agent_reply_membership",
     "mindroom.ai",
+    "mindroom.history.session_context",
+    "mindroom.history.types",
+    "mindroom.redaction",
+    "mindroom.workflow_runs.structured",
     "mindroom.ai_run_metadata",
     "mindroom.background_tasks",
     "mindroom.constants",
@@ -20009,6 +20032,32 @@ depends_on = [
 ]
 
 [[modules]]
+path = "mindroom._headless_approvals"
+depends_on = [
+    "mindroom.agent_loop",
+    "mindroom.approval.tool_approval",
+    "mindroom.background_tasks",
+    "mindroom.logging_config",
+    "mindroom.redaction",
+    "mindroom.tool_system.tool_function",
+]
+visibility = ["mindroom.headless"]
+
+[[modules]]
+path = "mindroom._headless_team"
+depends_on = [
+    "mindroom.agent_loop",
+    "mindroom.error_handling",
+    "mindroom.llm",
+    "mindroom.run_storage",
+    "mindroom.teams",
+    "mindroom.teams.runtime",
+    "mindroom.tool_system.context_bound_streams",
+    "mindroom.turn_model",
+]
+visibility = ["mindroom.headless"]
+
+[[modules]]
 path = "mindroom._headless_config"
 depends_on = [
     "mindroom._headless_workflow",
@@ -20033,7 +20082,17 @@ visibility = ["mindroom.headless"]
 [[interfaces]]
 from = ["mindroom.headless"]
 expose = [
+    "ApprovalHandler",
+    "EventHandler",
+    "HeadlessApprovalDecision",
+    "HeadlessApprovalRequest",
     "HeadlessConfigError",
+    "HeadlessEvent",
+    "HeadlessReasoningDelta",
+    "HeadlessTextDelta",
+    "HeadlessToolCompleted",
+    "HeadlessToolProgress",
+    "HeadlessToolStarted",
     "HeadlessError",
     "HeadlessResult",
     "HeadlessRun",
@@ -20043,6 +20102,8 @@ expose = [
     "HeadlessWorkflowResult",
     "HeadlessWorkflowUsage",
     "RequestHeadersSpec",
+    "run_agent",
+    "run_team",
     "run_turn",
     "run_workflow",
     "validate_config",

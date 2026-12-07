@@ -70,6 +70,7 @@ from mindroom.tool_system.events import (
     FailedReply,
     StreamingLifecycleSuspensionError,
     StreamingPresentation,
+    StreamInputChunk,
 )
 from mindroom.tool_system.runtime_context import retained_runtime_attachment_ids
 from mindroom.turn_continuation import TURN_CONTINUATION_LIMIT, continuation_decision_from_tools, stopped_calls
@@ -78,7 +79,7 @@ from mindroom.usage.storage import carry_request_usage
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 
-    from mindroom.agent_loop.build import AgentBuild
+    from mindroom.agent_loop.build import AgentBuild, InlineToolApproval
     from mindroom.agent_loop.model_loop import ModelCallBudget, TurnLoopControl
     from mindroom.agent_modes import AgentMode
     from mindroom.constants import RuntimePaths
@@ -102,7 +103,7 @@ if TYPE_CHECKING:
     from mindroom.providers.login_notices import FallbackLoginNotice
     from mindroom.reply_ai_run_progress import ReplyAiRunProgress
     from mindroom.timing import DispatchPipelineTiming
-    from mindroom.tool_system.events import StreamInputChunk, ToolTraceEntry
+    from mindroom.tool_system.events import ToolTraceEntry
     from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from mindroom.turn_continuation import AttemptContinuation
@@ -420,6 +421,7 @@ class ResponseTurnContext:
     # The current message: what the requester wrote, and the model-facing prompt around it when it differs.
     prompt: str = ""
     model_prompt: str | None = None
+    preserve_raw_prompt: bool = False
     prompt_meta: MessageMeta = EMPTY_META
     current_timestamp_ms: float | None = None
     # Whether the current prompt already carries trusted message tags.
@@ -522,6 +524,7 @@ class TurnSinks:
     live_ai_run: ReplyAiRunProgress | None = None
     model_call_budget: ModelCallBudget | None = None
     loop_control: TurnLoopControl | None = None
+    inline_tool_approval: InlineToolApproval | None = None
 
 
 @dataclass(frozen=True)
@@ -694,11 +697,11 @@ class ResponsePausedForApproval(StreamingLifecycleSuspensionError):  # noqa: N81
         self.paused = paused
 
 
-async def collect_streamed_response_content(
-    response_stream: AsyncIterator[StreamInputChunk],
+async def collect_streamed_response_content[ChunkT: StreamInputChunk](
+    response_stream: AsyncIterator[ChunkT],
     *,
     presentation: CollectedStreamPresentation,
-    on_update: Callable[[], Awaitable[None]] | None = None,
+    on_update: Callable[[ChunkT], Awaitable[None]] | None = None,
 ) -> tuple[str, list[ToolTraceEntry]]:
     """Collect a turn's stream into its presentation owner, retaining pending text and tool state.
 
@@ -710,7 +713,7 @@ async def collect_streamed_response_content(
             async for chunk in response_stream:
                 presentation.apply_chunk(chunk)
                 if on_update is not None:
-                    await on_update()
+                    await on_update(chunk)
     except ResponsePausedForApproval as error:
         # The collected presentation, a team's document state included, is what the approval card shows.
         error.capture_presentation(

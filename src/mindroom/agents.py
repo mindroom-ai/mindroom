@@ -123,6 +123,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
     from contextlib import AbstractContextManager
 
+    from mindroom.agent_loop.build import InlineToolApproval
     from mindroom.agent_modes import AgentMode
     from mindroom.config.agent import AgentConfig
     from mindroom.config.main import Config
@@ -904,12 +905,13 @@ def _apply_tool_approval_capability(
     tools: ToolRegistry,
     registered_tool_name: str,
     resumable: bool,
+    inline_approval: bool = False,
     approvals_as_jobs: bool,
     agent_name: str | None = None,
 ) -> AdaptedToolkit:
     """Apply the approval rules to the functions of ``adapted``, the toolkit ``toolkit`` was adapted to.
 
-    A caller that cannot resume a paused run (``resumable`` False) hides functions whose own rules or native
+    A caller with neither durable resume nor inline approval hides functions whose own rules or native
     confirmation may ask, as well as alias-gated functions unless their approval alias explicitly opts into
     non-resumable passthrough (wrapping those so only calls triggering approval rules are refused). Otherwise each
     function an approval rule gates pauses the run for its approval, or, with ``approvals_as_jobs``, asks for it as
@@ -941,16 +943,16 @@ def _apply_tool_approval_capability(
             agent_name=agent_name,
         )
         may_gate = any(tool_may_require_approval(config, name, agent_name=agent_name) for name in policy_names)
-        if not resumable:
+        if not resumable and not inline_approval:
             return offered_non_resumable(function, own_may_gate=own_may_gate, may_gate=may_gate)
         delegation = is_delegation_function(function)
-        if delegation and not approvals_as_jobs:
+        if delegation and resumable and not approvals_as_jobs:
             return replace(function, gate=ToolGate.DELEGATION)
         # A function that asks for its own confirmation keeps it; a rule may gate any other.
         if function.gate is ToolGate.CONFIRM or not may_gate:
             return function
         # A subagent call pauses the reply for its own approval, so its job only ever waits for its child's.
-        if approvals_as_jobs and not delegation and approval_can_run_as_job(function, toolkit):
+        if resumable and approvals_as_jobs and not delegation and approval_can_run_as_job(function, toolkit):
             return replace(function, gate=ToolGate.JOB)
         return replace(function, gate=ToolGate.POLICY)
 
@@ -1257,6 +1259,7 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
     delegation_depth: int,
     refresh_scheduler: KnowledgeRefreshScheduler | None,
     supports_native_tool_approval: bool,
+    inline_approval: bool,
     wire_deferred_tools: bool,
     portable_deferred_tools: bool,
     eager_deferred_tools: bool,
@@ -1434,6 +1437,7 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
             tools=agent_tools.tools,
             registered_tool_name=tool_name,
             resumable=supports_native_tool_approval,
+            inline_approval=inline_approval,
             approvals_as_jobs=toolkit_calls_as_jobs,
             agent_name=agent_name,
         )
@@ -1554,6 +1558,7 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
             tools=agent_tools.tools,
             registered_tool_name=peer_tools.name,
             resumable=supports_native_tool_approval,
+            inline_approval=inline_approval,
             approvals_as_jobs=False,
             agent_name=agent_name,
         )
@@ -2182,6 +2187,7 @@ def _create_sandbox_agent(
         delegation_depth=delegation_depth,
         refresh_scheduler=None,
         supports_native_tool_approval=supports_native_tool_approval,
+        inline_approval=False,
         wire_deferred_tools=False,
         portable_deferred_tools=False,
         eager_deferred_tools=True,
@@ -2381,6 +2387,7 @@ def create_agent(
     delegation_depth: int = 0,
     refresh_scheduler: KnowledgeRefreshScheduler | None = None,
     supports_native_tool_approval: bool = False,
+    inline_tool_approval: InlineToolApproval | None = None,
     eager_deferred_tools: bool = False,
     required_tool_names: tuple[str, ...] = (),
     agent_mode: AgentMode = "standard",
@@ -2441,6 +2448,7 @@ def create_agent(
             allowlisted prompt and strips ambient context, memory, skills, and knowledge.
         owns_run_tools: Offer built-in lookup beside other tools. Team members own only their run-local folds;
             voice calls and helper runs without recall pass False.
+        inline_tool_approval: A foreground headless batch resolver, with no durable resume authority.
         owner_tool_offers: Additional native or nested tools for this invocation, never inherited by children.
 
     Returns:
@@ -2471,6 +2479,8 @@ def create_agent(
             require_persona_tool_routes=require_persona_tool_routes,
         )
     channel = execution_channel(execution_identity)
+    if channel != "headless" or agent_mode != "standard":
+        inline_tool_approval = None
     outside_matrix = channel in ("openai_compat", "headless")
     with _agent_create_timing("resolve_runtime"):
         agent_runtime = resolve_agent_runtime(
@@ -2552,6 +2562,7 @@ def create_agent(
         delegation_depth=delegation_depth,
         refresh_scheduler=refresh_scheduler,
         supports_native_tool_approval=supports_native_tool_approval,
+        inline_approval=inline_tool_approval is not None,
         wire_deferred_tools=native_deferred_tools or portable_deferred_tools,
         portable_deferred_tools=portable_deferred_tools,
         eager_deferred_tools=eager_deferred_tools,
@@ -2752,6 +2763,7 @@ def create_agent(
         tool_jobs=tool_jobs,
         surface=surface,
         tool_hook_registry=plugins.hooks,
+        inline_tool_approval=inline_tool_approval,
     )
 
 

@@ -38,6 +38,7 @@ from mindroom.llm.usage import team_run_usage
 from mindroom.logging_config import get_logger
 from mindroom.teams.delegate_tools import DELEGATION_TOOLS, answer_delegation, delegate_functions
 from mindroom.tool_system.context_bound_streams import callback_event_stream, closing_async_stream
+from mindroom.tool_system.worker_routing import detached_execution_identity
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
@@ -63,7 +64,7 @@ class MemberEvent:
     member_id: str
     member_name: str
     run_id: str
-    event: TextDelta | ReasoningDelta | ToolStarted | ToolCompleted
+    event: TextDelta | ReasoningDelta | ToolStarted | ToolProgress | ToolCompleted
 
 
 type TeamRunEvent = RunEvent | MemberEvent
@@ -413,18 +414,25 @@ class _MemberRuns:
         if self.on_usage_updated is not None:
             self.on_usage_updated()
 
-    async def _finish(self, member: TeamMember, run_id: str, stream: AsyncIterator[RunEvent]) -> RunRecord:
+    async def _finish(
+        self,
+        member: TeamMember,
+        run_id: str,
+        stream: AsyncIterator[RunEvent],
+    ) -> RunRecord:
         """Forward the member's events and return the terminal record its loop stored however it ended.
 
         A member whose run fails is stored ``ERROR`` by its loop and still reaches the leader, with the reason its
         record carries (``handover_content``), so one member's failure does not fail the team run; only cancellation
         propagates.
         """
+        identity = detached_execution_identity()
+        show_progress = identity is not None and identity.channel == "headless"
         try:
             async with closing_async_stream(stream):
                 async for event in stream:
-                    # A team reply shows no member's live tool output.
-                    if not isinstance(event, RunFinished | ToolProgress):
+                    # Matrix team replies do not show members' live tool output.
+                    if not isinstance(event, RunFinished) and (show_progress or not isinstance(event, ToolProgress)):
                         self.emit(MemberEvent(member.id, member.name, run_id, event))
         except Exception as error:
             logger.warning(

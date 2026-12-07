@@ -474,7 +474,7 @@ def _end(record: AnyRunRecord, messages: Sequence[Message], started: float, stat
     """
     stopped = status is not RunStatus.paused and any(tool.stop_after_call for tool in run_tool_executions(record))
     record.messages = [
-        message
+        message.for_history()
         for message in messages
         if not message.from_history
         and (

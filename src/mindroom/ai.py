@@ -141,11 +141,11 @@ from mindroom.turn_continuation import TURN_CONTINUATION_LIMIT
 from mindroom.turn_model import ModelScope, TurnModel, resolve_turn_model
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator, Mapping, Sequence
+    from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
     from pathlib import Path
 
     from mindroom.agent_cli.turn import ContextDocument
-    from mindroom.agent_loop.build import AgentBuild
+    from mindroom.agent_loop.build import AgentBuild, InlineToolApproval
     from mindroom.agent_loop.model_loop import LoopHooks, LoopState, LoopStopReason, TurnLoopControl, TurnProgressHook
     from mindroom.agent_loop.spec import AgentSpec
     from mindroom.approval.resume import ResumeDecisions
@@ -1033,6 +1033,7 @@ async def _prepare_agent_and_prompt(
     current_event_id: str | None,
     on_model_resolved: Callable[[str], None] | None = None,
     owner_effects: OwnerRunEffects = NO_OWNER_EFFECTS,
+    inline_tool_approval: InlineToolApproval | None = None,
 ) -> _PreparedAgentRun:
     """Prepare the agent build, this turn's system messages (stable, then turn), and its request input.
 
@@ -1069,6 +1070,7 @@ async def _prepare_agent_and_prompt(
                 delegation_depth=ctx.delegation_depth,
                 refresh_scheduler=ctx.refresh_scheduler,
                 supports_native_tool_approval=ctx.supports_native_tool_approval,
+                inline_tool_approval=inline_tool_approval,
                 eager_deferred_tools=ctx.eager_deferred_tools,
                 agent_mode=ctx.agent_mode,
                 agent_cli_in_shell=ctx.agent_cli_in_shell,
@@ -1256,6 +1258,7 @@ async def _prepare_agent_run_context(
     model_call_budget: ModelCallBudget | None = None,
     loop_control: TurnLoopControl | None = None,
     retry_messages: tuple[Message, ...] = (),
+    inline_tool_approval: InlineToolApproval | None = None,
 ) -> _AgentRunContext:
     """Prepare one attempt of an agent response, as its ``continuation`` state asks, through metadata assembly."""
     model_name = continuation.active_model_name or ctx.active_model_name
@@ -1307,6 +1310,7 @@ async def _prepare_agent_run_context(
         current_event_id=continuation.active_current_event_id,
         on_model_resolved=on_model_resolved,
         owner_effects=owner_effects,
+        inline_tool_approval=inline_tool_approval,
     )
     if pipeline_timing is not None:
         pipeline_timing.mark("history_ready", overwrite=True)
@@ -1530,6 +1534,7 @@ async def ai_response(
     *,
     sinks: TurnSinks | None = None,
     resume: TurnResume | None = None,
+    on_update: Callable[[AIStreamChunk], Awaitable[None]] | None = None,
 ) -> TurnResult:
     """Generate one agent response and return how its turn ended, its text collected from the turn's stream.
 
@@ -1552,6 +1557,7 @@ async def ai_response(
     )
     body, _tool_trace = await collect_streamed_response_content(
         stream_agent_response(ctx, runtime_paths, config, sinks=reporting, resume=resume),
+        on_update=on_update,
         # Hidden tool calls still separate the text around them, as a streamed reply shows it.
         presentation=CollectedStreamPresentation(
             show_tool_calls=ctx.show_tool_calls,
@@ -1807,6 +1813,7 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
                 continuation_count=run.continuation_count,
                 loop_control=sinks.loop_control,
                 retry_messages=run.take_retry_messages(),
+                inline_tool_approval=sinks.inline_tool_approval,
             )
         except Exception as e:
             if skipped := skip_unapproved_attempt(ctx.participation, reason="preparation_failed"):
@@ -1951,7 +1958,11 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
 
     adapter = _agent_turn_adapter(
         agent_name=agent_name,
-        user_message=_compose_current_turn_prompt(raw_prompt=ctx.prompt, model_prompt=ctx.model_prompt),
+        user_message=(
+            ctx.prompt
+            if ctx.preserve_raw_prompt
+            else _compose_current_turn_prompt(raw_prompt=ctx.prompt, model_prompt=ctx.model_prompt)
+        ),
         session_id=session_id,
         runtime_paths=runtime_paths,
         config=config,
