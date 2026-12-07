@@ -616,6 +616,21 @@ def _absolute_env_path(value: str, cwd: Path | None) -> Path | None:
     return cwd / path if cwd is not None else None
 
 
+def _venv_bin_stats(bins: set[Path]) -> tuple[set[tuple[int, int]], set[Path]]:
+    bin_ids: set[tuple[int, int]] = set()
+    missing_bins: set[Path] = set()
+    # Do not adopt targets outside bins (e.g. service/Scripts -> the base interpreter's bin).
+    for resolved in bins.intersection(bin_path.resolve() for bin_path in bins):
+        try:
+            info = resolved.stat()
+        except OSError:
+            missing_bins.add(resolved)
+        else:
+            if info.st_ino:
+                bin_ids.add((info.st_dev, info.st_ino))
+    return bin_ids, missing_bins
+
+
 def _without_venv_bins(entries: tuple[str, ...], roots: frozenset[Path], cwd: Path | None) -> tuple[str, ...]:
     if not roots:
         return entries
@@ -629,13 +644,26 @@ def _without_venv_bins(entries: tuple[str, ...], roots: frozenset[Path], cwd: Pa
             if _path_is_in_roots(candidate, roots)
         )
 
+    lexical_bins = {os.path.abspath(bin_path) for bin_path in bins}  # noqa: PTH100 - keep symlink spellings
+    bin_ids, missing_bins = _venv_bin_stats(bins)
+
     # PATH can contain worker-writable aliases. Recheck them on every scrub, only deduplicating within this one.
     @cache
     def keep(entry: str) -> bool:
-        candidate = _absolute_env_path(entry, cwd)
-        return candidate is None or (
-            _normalized_absolute_path(candidate) not in bins and candidate.resolve() not in bins
-        )
+        if not os.path.isabs(entry):  # noqa: PTH117 - keep the hot path in strings
+            if cwd is None:
+                return True
+            entry = os.path.join(cwd, entry)  # noqa: PTH118 - keep the hot path in strings
+        normalized = os.path.abspath(entry)  # noqa: PTH100 - lexical check before stat
+        if normalized in lexical_bins:
+            return False
+        # A parent segment must be traversed after any preceding symlink, not collapsed lexically.
+        target = entry if normalized != entry and os.pardir in Path(entry).parts else normalized
+        try:
+            info = os.stat(target)  # noqa: PTH116 - no Path allocation on the fast path
+        except OSError:
+            return not missing_bins or Path(target).resolve() not in missing_bins
+        return (info.st_dev, info.st_ino) not in bin_ids if info.st_ino else Path(target).resolve() not in bins
 
     return tuple(entry for entry in entries if keep(entry))
 

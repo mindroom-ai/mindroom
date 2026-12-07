@@ -358,6 +358,42 @@ def test_path_scrub_keeps_intentionally_empty_path_entries(service_env: dict[str
     assert scrub_active_service_venv_path(f"{service_bin}{os.pathsep}") == ""
 
 
+def test_path_scrub_stats_existing_entries_without_resolving(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    service_env: dict[str, str],
+) -> None:
+    """Keep existing non-service directories without resolving them and drop live service aliases."""
+    other_bin = tmp_path / "other-bin"
+    other_bin.mkdir()
+    alias = tmp_path / "bin-link"
+    alias.symlink_to(Path(service_env["VIRTUAL_ENV"]) / "bin", target_is_directory=True)
+    resolve = Path.resolve
+
+    def check_resolve(path: Path, *, strict: bool = False) -> Path:
+        assert path not in (other_bin, alias)
+        return resolve(path, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", check_resolve)
+    assert scrub_active_service_venv_path(os.pathsep.join((other_bin.name, alias.name)), cwd=tmp_path) == other_bin.name
+
+
+def test_path_scrub_drops_alias_to_missing_service_bin(tmp_path: Path, service_env: dict[str, str]) -> None:
+    """A dangling alias to a service bin is filtered even before the target is created."""
+    alias = tmp_path / "scripts-link"
+    alias.symlink_to(Path(service_env["VIRTUAL_ENV"]) / "Scripts", target_is_directory=True)
+    assert scrub_active_service_venv_path(os.pathsep.join((alias.name, "other")), cwd=tmp_path) == "other"
+
+
+def test_path_scrub_follows_symlinks_before_parent_segments(tmp_path: Path, service_env: dict[str, str]) -> None:
+    """A parent segment after a symlink is relative to its target, not its lexical parent."""
+    child = Path(service_env["VIRTUAL_ENV"]) / "child"
+    child.mkdir()
+    alias = tmp_path / "link"
+    alias.symlink_to(child, target_is_directory=True)
+    assert scrub_active_service_venv_path(str(alias / ".." / "bin")) == os.defpath
+
+
 def test_path_scrub_rechecks_retargeted_aliases(tmp_path: Path, service_env: dict[str, str]) -> None:
     """Identical PATH text can name a different directory after a symlink changes."""
     alias = tmp_path / "bin-link"
