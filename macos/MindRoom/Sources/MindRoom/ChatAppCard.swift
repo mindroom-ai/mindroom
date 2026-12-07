@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 /// One click installs the chat app on this Mac and opens it.
@@ -9,10 +10,20 @@ struct ChatAppCard: View {
         computerAccessHandoff ? "Computer Access is now built into MindRoom Chat" : "MindRoom Chat"
     }
 
+    private var needsUpdate: Bool { computerAccessHandoff && chatApp.needsComputerAccessUpdate }
+
     var primaryAction: (title: String, perform: () -> Void)? {
         guard chatApp.progress == nil else { return nil }
-        let title = chatApp.installedURL == nil ? "Install MindRoom Chat" : "Open MindRoom Chat"
-        return (title, chatApp.openOrInstall)
+        let title = needsUpdate ? "Update MindRoom Chat…" : chatApp.installedURL == nil ? "Install MindRoom Chat" : "Open MindRoom Chat"
+        return (title, { chatApp.openOrInstall(requiringComputerAccess: computerAccessHandoff) })
+    }
+
+    private var detail: String {
+        if needsUpdate {
+            return "This copy doesn’t include Computer Access. Download a newer release or choose Check for Updates… in MindRoom Chat."
+        }
+        if computerAccessHandoff { return "In MindRoom Chat, choose Give Mac Access in your agent’s room." }
+        return "The chat app for this Mac, with Computer Access, voice messages, and Quick Capture. It installs next to MindRoom and updates itself."
     }
 
     var body: some View {
@@ -20,13 +31,10 @@ struct ChatAppCard: View {
             HStack(alignment: .firstTextBaseline) {
                 Text(title).font(.headline)
                 Spacer()
-                Text(chatApp.installedURL == nil ? "Not installed" : "Installed")
+                Text(needsUpdate ? "Update required" : chatApp.installedURL == nil ? "Not installed" : "Installed")
                     .font(.callout).foregroundStyle(.secondary)
             }
-            Text(computerAccessHandoff
-                 ? "In MindRoom Chat, choose Give Mac Access in your agent’s room."
-                 : "The chat app for this Mac, with Computer Access, voice messages, and Quick Capture. It installs next to MindRoom and updates itself.")
-                .foregroundStyle(.secondary)
+            Text(detail).foregroundStyle(.secondary)
             if let action = primaryAction {
                 Button(action.title, action: action.perform)
             } else if let progress = chatApp.progress {
@@ -41,5 +49,6 @@ struct ChatAppCard: View {
             }
         }
         .onAppear { chatApp.refresh() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in chatApp.refresh() }
     }
 }

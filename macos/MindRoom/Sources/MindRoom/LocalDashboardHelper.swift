@@ -3,40 +3,34 @@ import Darwin
 import Foundation
 
 /// Fetches the dashboard URL and key over the packaged helper's private pipe, without starting a bridge.
-struct LocalDashboardHelper {
+final class LocalDashboardHelper: @unchecked Sendable {
+    static let shared = LocalDashboardHelper()
     private static let protocolVersion = 1
     private static let maximumLineBytes = 262_144
 
-    static func configuration() async throws -> LocalDashboardConfiguration {
+    // The same lock fences process launch against both task cancellation and app termination.
+    private let lock = NSLock()
+    private var children: Set<Process> = []
+    private var shuttingDown = false
+
+    func configuration() async throws -> LocalDashboardConfiguration {
         try await configuration(invocation: MindRoomRuntime().dashboardHelperInvocation())
     }
 
-    static func configuration(
-        invocation: MindRoomCommandInvocation, timeoutMilliseconds: Int = 35_000
-    ) async throws -> LocalDashboardConfiguration {
-        // Pipe I/O is blocking but must neither block the main actor nor outlive the request deadline.
-        try await withCheckedThrowingContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                do {
-                    let config = try requestConfiguration(invocation, timeoutMilliseconds: timeoutMilliseconds)
-                    continuation.resume(returning: config)
-                } catch {
-                    // Never surface subprocess diagnostics or JSON containing dashboard credentials.
-                    continuation.resume(throwing: (error as? LocalDashboardError) ?? .connectionFailed)
-                }
-            }
+    func shutdown() {
+        lock.withLock {
+            shuttingDown = true
+            children.forEach(Self.terminate)
+            children.removeAll()
         }
     }
 
-    private static func requestConfiguration(
-        _ invocation: MindRoomCommandInvocation, timeoutMilliseconds: Int
-    ) throws -> LocalDashboardConfiguration {
+    func configuration(
+        invocation: MindRoomCommandInvocation, timeoutMilliseconds: Int = 35_000
+    ) async throws -> LocalDashboardConfiguration {
         let id = UUID().uuidString.lowercased()
-        let record = #"{"v":\#(protocolVersion),"request_id":"\#(id)","action":"dashboard_configuration","parameters":{}}"#
+        let record = #"{"v":\#(Self.protocolVersion),"request_id":"\#(id)","action":"dashboard_configuration","parameters":{}}"#
         let input = Pipe()
-        // The single small request fits in the pipe before launch. EOF tells the helper to exit after answering it.
-        try input.fileHandleForWriting.write(contentsOf: Data((record + "\n").utf8))
-        try input.fileHandleForWriting.close()
         let output = Pipe()
         let child = Process()
         let exited = DispatchSemaphore(value: 0)
@@ -47,11 +41,60 @@ struct LocalDashboardHelper {
         child.standardOutput = output
         child.standardError = FileHandle.nullDevice
         child.terminationHandler = { _ in exited.signal() }
-        try child.run()
-        defer { if child.isRunning { kill(child.processIdentifier, SIGKILL) } }
+        try lock.withLock {
+            guard !shuttingDown else { throw CancellationError() }
+            _ = children.insert(child)
+        }
 
-        let deadline = DispatchTime.now() + .milliseconds(timeoutMilliseconds)
-        let response = try readResponse(from: output.fileHandleForReading, id: id, deadline: deadline)
+        let result: Result<LocalDashboardConfiguration, Error> = await withTaskCancellationHandler {
+            // Pipe I/O is blocking but must neither block the main actor nor outlive the request deadline.
+            await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let result = Result {
+                        defer { self.stop(child) }
+                        // The single request fits before launch. EOF tells the helper to exit after answering it.
+                        try input.fileHandleForWriting.write(contentsOf: Data((record + "\n").utf8))
+                        try input.fileHandleForWriting.close()
+                        try self.lock.withLock {
+                            guard self.children.contains(child) else { throw CancellationError() }
+                            try child.run()
+                        }
+                        let deadline = DispatchTime.now() + .milliseconds(timeoutMilliseconds)
+                        return try Self.readConfiguration(output.fileHandleForReading, id: id, exited: exited, deadline: deadline)
+                    }
+                    continuation.resume(returning: result)
+                }
+            }
+        } onCancel: {
+            self.stop(child)
+        }
+        try Task.checkCancellation()
+        guard lock.withLock({ !shuttingDown }) else { throw CancellationError() }
+        do {
+            return try result.get()
+        } catch {
+            // Never surface subprocess diagnostics or JSON containing dashboard credentials.
+            throw (error as? LocalDashboardError) ?? LocalDashboardError.connectionFailed
+        }
+    }
+
+    private func stop(_ child: Process) {
+        lock.withLock {
+            if children.remove(child) != nil { Self.terminate(child) }
+        }
+    }
+
+    private static func terminate(_ child: Process) {
+        guard child.isRunning else { return }
+        let pid = child.processIdentifier
+        // Foundation starts the helper in its own process group. Include any stalled launchctl/lsof.
+        kill(getpgid(pid) == pid ? -pid : pid, SIGKILL)
+    }
+
+    private static func readConfiguration(
+        _ pipe: FileHandle, id: String, exited: DispatchSemaphore, deadline: DispatchTime
+    ) throws -> LocalDashboardConfiguration {
+        let response = try readResponse(from: pipe, id: id, deadline: deadline)
         guard exited.wait(timeout: deadline) == .success else { throw LocalDashboardError.connectionFailed }
         if response["ok"] as? Bool == false,
            (response["error"] as? [String: Any])?["code"] as? String == "dashboard_configuration_invalid" {

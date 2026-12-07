@@ -1235,6 +1235,9 @@ async def test_slash_desktop_setup_named_agent_in_multi_agent_room_and_rejects_o
 
     setup_reply = await run_cmd("setup dev")
     assert "Desktop pairing started" in setup_reply
+    assert "MindRoom Chat for macOS, choose **Give Mac Access**" in setup_reply
+    assert "```json" not in setup_reply
+    assert "mindroom desktop setup" in setup_reply
     assert "/desktop confirm dev <code> <verification>" in setup_reply
     token_match = re.search(r"--code ([A-Za-z0-9_-]+)", setup_reply)
     assert token_match is not None
@@ -1248,7 +1251,11 @@ async def test_slash_desktop_setup_named_agent_in_multi_agent_room_and_rejects_o
         device_ed25519="alice-key",
     )
     verification = desktop_pairing_verification(token, "alice-key")
-    assert "Desktop paired" in await run_cmd(f"confirm dev {token} {verification}")
+    confirm_reply = await run_cmd(f"confirm dev {token} {verification}")
+    assert "Desktop paired" in confirm_reply
+    assert "MindRoom Chat for macOS" in confirm_reply
+    assert "**Give Mac Access**" in confirm_reply
+    assert "Start the terminal bridge with `mindroom desktop run`" in confirm_reply
     assert "Desktop is configured" in await run_cmd("status dev")
 
     _record_created_desktop_owner(config, runtime_paths, "dev", "@bob:localhost")

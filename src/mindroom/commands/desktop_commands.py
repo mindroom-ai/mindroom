@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import shlex
 import sqlite3
 from dataclasses import dataclass
@@ -32,7 +31,6 @@ from mindroom.desktop.pairing import (
     confirm_desktop_pairing,
     create_desktop_pairing,
 )
-from mindroom.desktop.protocol import DesktopSetupDescriptor
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.matrix.room_membership import (
     cached_joined_member_ids,
@@ -222,23 +220,12 @@ def _setup_response(scope: DesktopCommandScope, *, explicit_agent: bool = False)
     if cloudflare_access:
         setup_parts.append("--cloudflare-access")
     setup_command = " ".join(setup_parts)
-    descriptor = DesktopSetupDescriptor(
-        homeserver=homeserver,
-        user_id=scope.requester_id,
-        code=pairing.token,
-        controller_user_id=controller.user_id,
-        controller_device_id=controller.device_id,
-        controller_ed25519=controller.ed25519,
-        requester_id=scope.requester_id,
-        agent_name=scope.agent_name,
-        cloudflare_access=cloudflare_access,
-    )
     return (
         "🔐 **Desktop pairing started**\n\n"
-        "In the MindRoom macOS app, open Computer access > Connect and import this setup data. "
-        "Review the controller, requester, and agent, then select Save and Connect:\n\n"
-        f"```json\n{json.dumps(descriptor.to_content(), indent=2)}\n```\n\n"
-        "For terminal setup, run this command on your computer. It logs in if needed, claims the pairing, and saves setup for both the terminal and app:\n\n"
+        "To pair in MindRoom Chat for macOS, choose **Give Mac Access** in the agent's room "
+        "and follow the prompts instead.\n\n"
+        "For terminal setup, run this command on your computer. "
+        "It logs in if needed, claims the pairing, and saves the terminal setup:\n\n"
         f"```bash\n{setup_command}\n```\n\n"
         + (
             f"Then return here and run `/desktop confirm {scope.agent_name} <code> <verification>` "
@@ -312,9 +299,9 @@ def _confirm_response(scope: DesktopCommandScope, token: str, verification: str)
     complete_desktop_pairing(scope.runtime_paths, token=token)
     return (
         f"✅ Desktop paired for you and agent `{scope.agent_name}`.\n\n"
-        "If you connected in the macOS app, select I've Confirmed in Chat. "
-        "Choose and save apps in MindRoom > Computer access > Apps, complete Permissions, then select Start Observe Only or run "
-        "`mindroom desktop run`. Both use the same saved setup. Stop one before starting the other.\n\n"
+        "Start the terminal bridge with `mindroom desktop run`. "
+        "If you prefer to pair in MindRoom Chat for macOS, stop the terminal bridge "
+        "and choose **Give Mac Access** in the agent's room.\n\n"
         "To override app access for one terminal run, use:\n\n"
         f"```bash\n{run_command}\n```\n\n"
         "Replace `APPLICATION_ID` with one exact local application ID and repeat `--allow-app` as needed. "

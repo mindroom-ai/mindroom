@@ -26,7 +26,7 @@ struct MindRoomRuntime {
     private static let bundledUVRelativePath = "Contents/Resources/bin/uv"
     // uv also accepts an existing Intel Python on Apple silicon, which cannot install the runtime's wheels.
     private static let runtimePython = "cpython-3.13-macos-aarch64-none"
-    private static let desktopHelperRelativePath =
+    static let desktopHelperRelativePath =
         "Contents/Helpers/MindRoom Desktop Helper.app/Contents/MacOS/MindRoom Desktop Helper"
     let homeURL: URL
     private let bundleURL: URL

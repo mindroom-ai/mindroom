@@ -79,6 +79,12 @@ final class ChatAppInstallTests: XCTestCase {
         try? String(contentsOf: app.appendingPathComponent("Contents/Resources/marker"))
     }
 
+    private static func addDesktopHelper(to app: URL) throws {
+        let executable = app.appendingPathComponent(MindRoomRuntime.desktopHelperRelativePath)
+        try FileManager.default.createDirectory(at: executable.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.copyItem(at: URL(fileURLWithPath: "/usr/bin/true"), to: executable)
+    }
+
     /// Bundles that claim to be MindRoom Chat: one unsigned, and one with the right identifier and
     /// an intact signature from a signer that is not MindRoom.
     private func impostors() throws -> [URL] {
@@ -130,6 +136,7 @@ final class ChatAppInstallTests: XCTestCase {
         var detached: [String] = []
         var downloadFolder: URL?
         var marker = "chat"
+        var bundlesDesktopHelper = false
         /// Makes the image's app a link to this folder, outside the image.
         var linkTarget: URL?
         var detachFails = false
@@ -144,6 +151,7 @@ final class ChatAppInstallTests: XCTestCase {
                         try files.createSymbolicLink(at: app, withDestinationURL: linkTarget)
                     } else {
                         try ChatAppInstallTests.makeApp(at: app, marker: marker)
+                        if bundlesDesktopHelper { try ChatAppInstallTests.addDesktopHelper(to: app) }
                     }
                     // What hdiutil prints: the whole disk first, then the partition with its mount point.
                     return CommandResult(exitCode: 0, output: "/dev/disk99          \tGUID_partition_scheme          \t\n"
@@ -719,8 +727,10 @@ final class ChatAppInstallTests: XCTestCase {
 
     @MainActor
     func testComputerAccessHandoffInstallsThenOpensChat() async throws {
+        let tools = FakeTools()
+        tools.bundlesDesktopHelper = true
         var opened: [URL] = []
-        let store = ChatAppStore(installer: try installer(FakeTools()), verifyInstalled: { _ in }, open: { app, _ in opened.append(app) })
+        let store = ChatAppStore(installer: try installer(tools), verifyInstalled: { _ in }, open: { app, _ in opened.append(app) })
         let card = ChatAppCard(chatApp: store, computerAccessHandoff: true)
         XCTAssertEqual(card.title, "Computer Access is now built into MindRoom Chat")
 
@@ -736,6 +746,43 @@ final class ChatAppInstallTests: XCTestCase {
         XCTAssertEqual(open.title, "Open MindRoom Chat")
         open.perform()
         XCTAssertEqual(opened.map(\.path), [installed.path, installed.path], "An installed copy is reused")
+    }
+
+    @MainActor
+    func testComputerAccessHandoffRequiresBundledHelper() throws {
+        let app = try Self.makeApp(at: folder.appendingPathComponent("Applications/MindRoom Chat.app"))
+        var opened: [String] = []
+        var updates: [URL] = []
+        let store = ChatAppStore(installer: try installer(FakeTools()), verifyInstalled: { _ in },
+                                 open: { app, _ in opened.append(app.path) }, openReleases: { updates.append($0) })
+        let handoff = ChatAppCard(chatApp: store, computerAccessHandoff: true)
+
+        let update = try XCTUnwrap(handoff.primaryAction)
+        XCTAssertEqual(update.title, "Update MindRoom Chat…")
+        update.perform()
+        XCTAssertEqual(updates, [ChatAppRelease.releasesURL])
+        XCTAssertTrue(opened.isEmpty, "The handoff must not launch a copy without Computer Access")
+
+        store.openOrInstall()
+        XCTAssertEqual(opened, [app.path], "An older signed app still works for general chat")
+
+        try Self.addDesktopHelper(to: app)
+        store.refresh()
+        let open = try XCTUnwrap(handoff.primaryAction)
+        XCTAssertEqual(open.title, "Open MindRoom Chat")
+        open.perform()
+        XCTAssertEqual(opened, [app.path, app.path], "The in-place update makes this same bundle ready")
+    }
+
+    @MainActor
+    func testComputerAccessHandoffDoesNotOpenAnInstallWithoutHelper() async throws {
+        let store = ChatAppStore(installer: try installer(FakeTools()), open: { _, _ in XCTFail("No Computer Access") })
+        let handoff = ChatAppCard(chatApp: store, computerAccessHandoff: true)
+        try XCTUnwrap(handoff.primaryAction).perform()
+        await finished(store)
+
+        XCTAssertNotNil(store.installedURL)
+        XCTAssertEqual(handoff.primaryAction?.title, "Update MindRoom Chat…")
     }
 
     /// Opt-in: the real release, image, copy, and signature check, into a folder standing in for /Applications.

@@ -8958,7 +8958,6 @@ depends_on = [
     "mindroom.desktop.credentials",
     "mindroom.desktop.identity",
     "mindroom.desktop.pairing",
-    "mindroom.desktop.protocol",
     "mindroom.entity_resolution",
     "mindroom.matrix.room_membership",
 ]

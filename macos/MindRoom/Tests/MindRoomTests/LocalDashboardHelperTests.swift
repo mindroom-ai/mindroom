@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import XCTest
 @testable import MindRoom
@@ -51,7 +52,75 @@ final class LocalDashboardHelperTests: XCTestCase {
         }
     }
 
+    func testCancellingLookupKillsHelperAndItsSubprocess() async throws {
+        try await assertLookupStops { _, task in task.cancel() }
+    }
+
+    func testShutdownKillsHelperAndItsSubprocessAndPreventsAnotherLaunch() async throws {
+        try await assertLookupStops { helper, _ in helper.shutdown() }
+        let helper = LocalDashboardHelper()
+        helper.shutdown()
+        do {
+            _ = try await helper.configuration(invocation: invocation("exit 0"))
+            XCTFail("A shut down helper must not start another lookup")
+        } catch is CancellationError {
+            // Shutdown fences new lookups before launch.
+        }
+    }
+
+    private func assertLookupStops(
+        _ stop: (LocalDashboardHelper, Task<LocalDashboardConfiguration, Error>) -> Void
+    ) async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let marker = folder.appendingPathComponent("pids")
+        let helper = LocalDashboardHelper()
+        defer { helper.shutdown() }
+        let request = invocation(#"""
+            /bin/sleep 30 &
+            printf '%s %s\n' "$$" "$!" > "$1"
+            wait
+            """#, arguments: [marker.path])
+        let task = Task { try await helper.configuration(invocation: request, timeoutMilliseconds: 30_000) }
+        defer { task.cancel() }
+        var pids: [Int32] = []
+        try await waitUntil {
+            if let line = try? String(contentsOf: marker), line.hasSuffix("\n") {
+                pids = line.split(whereSeparator: \.isWhitespace).compactMap { Int32($0) }
+            }
+            return pids.count == 2
+        }
+        XCTAssertTrue(pids.allSatisfy { kill($0, 0) == 0 }, "Both processes must be running before cancellation")
+
+        stop(helper, task)
+
+        try await waitUntil { pids.allSatisfy { kill($0, 0) == -1 && errno == ESRCH } }
+        do {
+            _ = try await task.value
+            XCTFail("A stopped lookup must not return a dashboard configuration")
+        } catch is CancellationError {
+            // The request unwinds without waiting for its normal deadline.
+        }
+    }
+
+    private func waitUntil(_ condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !condition() {
+            guard ContinuousClock.now < deadline else {
+                throw FixtureError.timeoutWaitingForHelper
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+    }
+
+    private enum FixtureError: Error { case timeoutWaitingForHelper }
+
     private func request(_ script: String, timeoutMilliseconds: Int = 5_000) async throws -> LocalDashboardConfiguration {
+        try await LocalDashboardHelper().configuration(invocation: invocation(script), timeoutMilliseconds: timeoutMilliseconds)
+    }
+
+    private func invocation(_ script: String, arguments: [String] = []) -> MindRoomCommandInvocation {
         let readRequest = #"""
             IFS= read -r request || exit 1
             IFS= read -r extra && exit 2
@@ -59,8 +128,7 @@ final class LocalDashboardHelperTests: XCTestCase {
             id=${id%%\"*}
             [ "$request" = "{\"v\":1,\"request_id\":\"$id\",\"action\":\"dashboard_configuration\",\"parameters\":{}}" ] || exit 3
             """#
-        let invocation = MindRoomCommandInvocation(executableURL: URL(fileURLWithPath: "/bin/sh"),
-                                                    arguments: ["-c", readRequest + "\n" + script], environment: [:])
-        return try await LocalDashboardHelper.configuration(invocation: invocation, timeoutMilliseconds: timeoutMilliseconds)
+        return MindRoomCommandInvocation(executableURL: URL(fileURLWithPath: "/bin/sh"),
+                                         arguments: ["-c", readRequest + "\n" + script, "fixture"] + arguments, environment: [:])
     }
 }

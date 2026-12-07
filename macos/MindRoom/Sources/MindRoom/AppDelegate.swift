@@ -14,6 +14,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        LocalDashboardHelper.shared.shutdown()
         StatusMenuController.shared.stop()
     }
 

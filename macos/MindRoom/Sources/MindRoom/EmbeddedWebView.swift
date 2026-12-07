@@ -111,11 +111,12 @@ final class EmbeddedWebTabs: NSObject, ObservableObject, WKNavigationDelegate, W
     private var chatLoadedURL: URL?
     private var dashboardLoaded = false
     private var dashboardAttempt = 0
+    private var dashboardTask: Task<Void, Never>?
     private var dashboardPopups: [UUID: DashboardPopupWindow] = [:]
 
     init(
         preferences: ChatWebsitePreferences,
-        loadDashboardConfiguration: @escaping () async throws -> LocalDashboardConfiguration = LocalDashboardHelper.configuration
+        loadDashboardConfiguration: @escaping () async throws -> LocalDashboardConfiguration = LocalDashboardHelper.shared.configuration
     ) {
         self.loadDashboardConfiguration = loadDashboardConfiguration
         self.preferences = preferences
@@ -156,7 +157,7 @@ final class EmbeddedWebTabs: NSObject, ObservableObject, WKNavigationDelegate, W
         dashboardLoading = true
         replaceDashboardWebView()
         let webView = dashboard
-        Task {
+        dashboardTask = Task {
             do {
                 let configuration = try await loadDashboardConfiguration()
                 let cookie = try await configuration.login()
@@ -187,6 +188,8 @@ final class EmbeddedWebTabs: NSObject, ObservableObject, WKNavigationDelegate, W
     }
 
     private func replaceDashboardWebView() {
+        dashboardTask?.cancel()
+        dashboardTask = nil
         for popup in Array(dashboardPopups.values) { popup.close() }
         dashboardPopups.removeAll()
         dashboard.stopLoading()
