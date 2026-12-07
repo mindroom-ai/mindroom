@@ -99,6 +99,11 @@ workflow_write(action="save", run_id=..., name=..., description=None)
 - `action="list"` returns this conversation's recent runs for the calling agent and requester, plus the saved workflows in the agent's workspace (`name`, `description`, `args`).
 - `action="save"` saves an owned run's script to `workflows/<name>.py` so `workflow_write(action="start", name=...)` or `run(name, args)` can run it again; see [Saved Workflows](#saved-workflows).
 
+Each node returned by `get` or `node` includes `started_at`, `ended_at`, and `duration_seconds`.
+The duration is wall-clock submit-to-settle time in seconds, rounded to three decimal places, or `null` while unsettled or if the timestamps are missing or invalid.
+It includes queueing and waits; parallel calls overlap, so do not sum their durations to measure the run.
+Cached nodes keep the timestamps from the attempt that produced them.
+
 A run belongs to the agent and the requester that started it.
 Another requester, or another agent, gets `No workflow run <id> in your runs.` for its ID, exactly as for an ID that does not exist.
 
@@ -261,8 +266,27 @@ It needs no special tool, so it works with every model, in standard and in minim
   A resume runs it again, unless one of its turns started a tool call: then the call is `indeterminate`, as any call that may have written.
   The same holds when a further turn fails, is cancelled, times out or is cut off by a restart: what an earlier turn did still counts.
 - `schema` and `output_path` cannot be used together, since the file would hold an answer before it is checked.
-  Such a call fails with kind `schema` before any agent starts; return the value and write it from the script.
+  Such a call fails with kind `schema` before any agent starts.
 - The schema is part of what the call is, so a resume with another schema runs the call again.
+
+To persist validated JSON, get the value from `agent()` and save it with a separate replay-safe `tool()` call:
+
+```python
+import json
+
+from mindroom.workflow import agent, tool
+
+value = agent("Summarize the report.\n\n" + draft, schema={"type": "string"})
+receipt = tool("filesystem.write_file", path="summary.json", content=json.dumps(value, indent=2))
+if not isinstance(receipt, str) or not receipt.startswith("Wrote "):
+    raise RuntimeError(receipt)
+```
+
+Avoid script-level `open()` for writes: the script runs again on replay.
+Check for the `Wrote …` confirmation because `filesystem.write_file` returns errors as text.
+The write requires the owning agent's `filesystem` toolkit; if it is unavailable, use `shell()` for the write instead.
+The full node request, including the encoded content, must fit within 1 MiB; for larger data, have `shell()` work with workspace files rather than embedding the data in its request.
+Like any cached `tool()` node, a resume reuses the saved receipt rather than rewriting a manually deleted file unless you rerun that node.
 
 ## Sessions
 
