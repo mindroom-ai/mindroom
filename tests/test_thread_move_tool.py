@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import nio
 import pytest
+from aiohttp import ClientConnectionError
 
 import mindroom.tools  # noqa: F401
 from mindroom.config.agent import AgentConfig
@@ -582,12 +583,8 @@ async def test_move_thread_rejects_incomplete_history(tmp_path: Path) -> None:
     mocks.send.assert_not_awaited()
 
 
-@pytest.mark.parametrize("explicit", [False, True], ids=["active-thread", "explicit-pre-join-reply"])
-@pytest.mark.asyncio
-async def test_move_thread_refuses_history_the_requester_cannot_read(tmp_path: Path, *, explicit: bool) -> None:
-    """The bot joined before the thread started; the requester can only see its later replies."""
-    move = _move(tmp_path)
-    client = move.context.client
+def _set_joined_history_visibility(move: _Move) -> None:
+    """Give the mover and requester different cutoffs for source history."""
     move.source_state.events.extend(
         [
             {
@@ -608,6 +605,15 @@ async def test_move_thread_refuses_history_the_requester_cannot_read(tmp_path: P
             ),
         ],
     )
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["active-thread", "explicit-pre-join-reply"])
+@pytest.mark.asyncio
+async def test_move_thread_refuses_history_the_requester_cannot_read(tmp_path: Path, *, explicit: bool) -> None:
+    """The bot joined before the thread started; the requester can only see its later replies."""
+    move = _move(tmp_path)
+    client = move.context.client
+    _set_joined_history_visibility(move)
     history = [replace(message, timestamp=ts) for message, ts in zip(_thread(move), (20, 25, 40, 41, 42), strict=True)]
     history[0] = replace(history[0], sender=move.ids["general"])
     old_reply = history[1]
@@ -642,6 +648,73 @@ async def test_move_thread_refuses_history_the_requester_cannot_read(tmp_path: P
     mocks.send.assert_not_awaited()
     mocks.set_tag.assert_not_awaited()
     put_state.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("root_ts", "redacted", "allowed"),
+    [
+        pytest.param(35, True, True, id="post-join-redaction"),
+        pytest.param(20, True, False, id="pre-join-redaction"),
+        pytest.param(35, False, False, id="unredacted"),
+        pytest.param(None, False, False, id="missing"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_move_thread_verifies_the_absent_root(
+    tmp_path: Path,
+    root_ts: int | None,
+    *,
+    redacted: bool,
+    allowed: bool,
+) -> None:
+    """An absent root permits a move only if Matrix confirms it is redacted and visible to the requester."""
+    move = _move(tmp_path)
+    _set_joined_history_visibility(move)
+    client = move.context.client
+    if root_ts is None:
+        root = nio.RoomGetEventError("Missing", status_code="M_NOT_FOUND")
+    else:
+        root = nio.RoomGetEventResponse.from_dict(
+            {
+                "type": "m.room.message",
+                "event_id": ROOT_ID,
+                "room_id": SOURCE_ROOM_ID,
+                "sender": move.ids["general"],
+                "origin_server_ts": root_ts,
+                "content": {} if redacted else {"msgtype": "m.text", "body": "Original root"},
+                "unsigned": {"redacted_because": {"event_id": "$redaction", "sender": REQUESTER_ID, "content": {}}}
+                if redacted
+                else {},
+            },
+        )
+    client.room_get_event = AsyncMock(return_value=root)
+    replies = [replace(message, timestamp=ts) for message, ts in zip(_thread(move)[1:3], (40, 41), strict=True)]
+
+    with _matrix(move, replies) as mocks:
+        payload = await _run()
+
+    if allowed:
+        assert payload["status"] == "ok", payload
+        assert payload["copied"] == 2
+        first_copy, second_copy, notice = mocks.send.await_args_list
+        assert first_copy.args[1] == second_copy.args[1] == TARGET_ROOM_ID
+        assert first_copy.args[2]["body"].endswith(replies[0].body)
+        assert "m.relates_to" not in first_copy.args[2]
+        assert second_copy.args[2]["m.relates_to"]["event_id"] == payload["thread_id"]
+        assert notice.args[1] == SOURCE_ROOM_ID
+        mocks.set_tag.assert_awaited_once_with(
+            client,
+            SOURCE_ROOM_ID,
+            ROOT_ID,
+            RESOLVED_THREAD_TAG,
+            set_by=REQUESTER_ID,
+        )
+    else:
+        assert payload["status"] == "error"
+        assert payload["message"] == "This thread could not be read in full, so it cannot be moved."
+        mocks.send.assert_not_awaited()
+        mocks.set_tag.assert_not_awaited()
+    client.room_get_event.assert_awaited_once_with(SOURCE_ROOM_ID, ROOT_ID)
 
 
 @pytest.mark.parametrize(
@@ -1019,8 +1092,20 @@ async def test_move_thread_ends_source_snooze_unless_it_was_written_again(tmp_pa
         orchestrator.thread_snooze.unsnoozed.assert_called_once_with(SOURCE_ROOM_ID, ROOT_ID)
 
 
+@pytest.mark.parametrize(
+    ("remove_error", "detail"),
+    [
+        pytest.param(ThreadTagsError("forbidden"), "forbidden", id="state-error"),
+        pytest.param(TimeoutError(), "Matrix request failed.", id="timeout"),
+        pytest.param(ClientConnectionError(), "Matrix request failed.", id="connection-error"),
+    ],
+)
 @pytest.mark.asyncio
-async def test_move_thread_reports_each_follow_up_failure_as_a_warning(tmp_path: Path) -> None:
+async def test_move_thread_reports_each_follow_up_failure_as_a_warning(
+    tmp_path: Path,
+    remove_error: Exception,
+    detail: str,
+) -> None:
     """A failed notice and snooze removal leave a complete copy and the source resolve intact."""
     move = _move(tmp_path)
     orchestrator = MagicMock()
@@ -1035,7 +1120,7 @@ async def test_move_thread_reports_each_follow_up_failure_as_a_warning(tmp_path:
     ) -> DeliveredMatrixEvent | None:
         return None if room_id == SOURCE_ROOM_ID else await sends(client, room_id, content, **kwargs)
 
-    remove = AsyncMock(side_effect=ThreadTagsError("forbidden"))
+    remove = AsyncMock(side_effect=remove_error)
     with (
         _matrix(
             move,
@@ -1049,9 +1134,10 @@ async def test_move_thread_reports_each_follow_up_failure_as_a_warning(tmp_path:
 
     assert payload["status"] == "ok"
     assert payload["copied"] == 3
+    assert payload["link"] == "https://matrix.to/#/%21target%3Alocalhost/%24copy0%3Alocalhost?via=localhost"
     assert payload["warnings"] == [
         "Could not post the move notice in the original thread.",
-        "Could not end the snooze in the original thread: forbidden",
+        f"Could not end the snooze in the original thread: {detail}",
     ]
     assert move.context.resolved_thread_ids == {ROOT_ID}
     remove.assert_awaited_once()

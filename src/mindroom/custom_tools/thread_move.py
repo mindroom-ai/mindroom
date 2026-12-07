@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
+from aiohttp import ClientError
+
 from mindroom.constants import (
     COPIED_MENTIONS_KEY,
     INLINE_MEDIA_CONTENT_KEY,
@@ -272,7 +274,7 @@ async def _prepare_move(  # noqa: PLR0911
     if not await room_access_allowed(context, target_room_id):
         return "Not authorized to access the target room."
     history = await complete_thread_history(context.conversation_reader, context.room_id, root_id)
-    if not history.is_full_history or not await window.allows_thread(root_id, history):
+    if not history.is_full_history or not await window.allows_thread(root_id, history, allow_redacted_root=True):
         return "This thread could not be read in full, so it cannot be moved."
     carry_inline_media = await _check_move_encryption(context.client, context.room_id, target_room_id)
     if isinstance(carry_inline_media, str):
@@ -369,6 +371,9 @@ async def _mark_source_moved(
         )
     except ThreadTagsError as exc:
         warnings.append(f"Could not end the snooze in the original thread: {exc}")
+        return
+    except (ClientError, TimeoutError):
+        warnings.append("Could not end the snooze in the original thread: Matrix request failed.")
         return
     if context.orchestrator is not None and SNOOZED_THREAD_TAG not in removed_state.tags:
         context.orchestrator.thread_snooze.unsnoozed(context.room_id, prepared.root_id)
