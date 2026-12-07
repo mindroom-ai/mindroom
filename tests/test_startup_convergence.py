@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import math
@@ -14,7 +15,7 @@ from unittest.mock import patch
 import pytest
 from structlog.testing import capture_logs
 
-from mindroom.attachments.storage import load_attachment
+from mindroom.attachments.storage import load_attachment, register_local_attachment
 from mindroom.config.agent import AgentConfig
 from mindroom.config.knowledge import KnowledgeBaseConfig, KnowledgeGitConfig
 from mindroom.config.knowledge_graph import KnowledgeGraphConfig
@@ -705,6 +706,49 @@ async def test_startup_adopts_attachments_without_loading_current_records(tmp_pa
     mtimes = [path.stat().st_mtime_ns for path in (good, current, outside)]
     await prepare_runtime_storage(paths)
     assert [path.stat().st_mtime_ns for path in (good, current, outside)] == mtimes
+
+
+async def test_startup_rewrites_retained_attachments_after_storage_is_moved(tmp_path: Path) -> None:
+    """A restored storage root retains attachment IDs, context and bytes regardless of the retained naming scheme."""
+    original_root = tmp_path / "original"
+    paths = _paths(tmp_path)
+    records = []
+    for index, retained_name in enumerate((None, "matrix_event_media.txt")):
+        source = tmp_path / f"source_{index}.txt"
+        source.write_bytes(f"contents {index}".encode())
+        record = await asyncio.to_thread(
+            register_local_attachment,
+            original_root,
+            source,
+            kind="file",
+            filename=f"attachment_{index}.txt",
+            mime_type="text/plain",
+            room_id="!room:example.org",
+            thread_id="$thread",
+            retained_name=retained_name,
+        )
+        assert record is not None
+        records.append((record, source.read_bytes()))
+    assert records[0][0].local_path.name.startswith("att_")
+    assert records[1][0].local_path.name == "matrix_event_media.txt"
+    original_root.rename(paths.storage_root)
+    assert not original_root.exists()
+
+    # Relocation must only rewrite metadata, never recopy or rename retained bytes.
+    with patch("mindroom.attachments.storage.atomic_write_file_at", side_effect=AssertionError):
+        await prepare_runtime_storage(paths)
+
+    media = paths.storage_root / "incoming_media"
+    assert {entry.name for entry in media.iterdir()} == {record.local_path.name for record, _ in records}
+    for original, data in records:
+        relocated = media / original.local_path.name
+        expected = {**original.to_payload(), "local_path": str(relocated)}
+        metadata = paths.storage_root / "attachments" / f"{original.attachment_id}.json"
+        assert json.loads(metadata.read_bytes()) == expected
+        loaded = load_attachment(paths.storage_root, original.attachment_id)
+        assert loaded is not None
+        assert loaded.to_payload() == expected
+        assert loaded.local_path.read_bytes() == data
 
 
 async def test_startup_converts_docker_worker_disk_records_without_a_daemon(tmp_path: Path) -> None:
