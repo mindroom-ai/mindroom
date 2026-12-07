@@ -900,7 +900,7 @@ class ScriptRunManager:
             return await self._complete_cancel_before_spawn(ready)
         socket_path = await asyncio.to_thread(ensure_shell_supervisor)
         inherited_env = {**os.environ, **context.runtime_paths.process_env}
-        environment = scrub_active_service_venv_env(inherited_env, process_env=inherited_env)
+        environment = scrub_active_service_venv_env(inherited_env, process_env=inherited_env, cwd=workspace)
         # Keep our CLI on PATH without also exposing the service interpreter or package installers.
         launcher_bin = await asyncio.to_thread(local_agent_cli_bin_dir, context.runtime_paths.storage_root)
         environment["PATH"] = (

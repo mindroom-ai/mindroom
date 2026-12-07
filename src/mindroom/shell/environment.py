@@ -267,7 +267,9 @@ def shell_subprocess_env(
         # Keep runner state available for validation, and keep runner Python settings out of sandbox commands.
         blocked = _SANDBOX_PYTHON_ENV | sandbox_runner_runtime_state_env(env).keys()
         env = {name: value for name, value in env.items() if name not in blocked}
-    return scrub_active_service_venv_env(env, process_env=environ)
+    # The ambient allowlist and shell passthrough already exclude uv runner settings. Values here
+    # may have come from explicit request or workspace-hook overlays, not the runner's process env.
+    return scrub_active_service_venv_env(env)
 
 
 def _login_bash_command_index(args: list[str]) -> int | None:

@@ -537,11 +537,16 @@ expose = [
 [[modules]]
 path = "mindroom.agent_cli.launchers"
 depends_on = []
-visibility = ["mindroom.agent_cli.shell_access", "mindroom.script_runs.manager"]
+visibility = [
+    "mindroom.agent_cli.shell_access",
+    "mindroom.api.sandbox_runner_scripts",
+    "mindroom.script_runs.manager",
+    "mindroom.tools.shell",
+]
 
 [[interfaces]]
 from = ["mindroom.agent_cli.launchers"]
-expose = ["local_agent_cli_bin_dir"]
+expose = ["append_agent_cli_path", "local_agent_cli_bin_dir"]
 
 [[modules]]
 path = "mindroom.agent_cli.shell_access"
@@ -3753,6 +3758,8 @@ depends_on = [
 [[modules]]
 path = "mindroom.api.sandbox_runner_scripts"
 depends_on = [
+    "mindroom.agent_cli.launchers",
+    "mindroom.runtime_env_policy",
     "mindroom.bounded_bytes",
     "mindroom.path_confinement",
     "mindroom.api.sandbox_env_assembly",
@@ -17201,6 +17208,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.tools.shell"
 depends_on = [
+    "mindroom.agent_cli.launchers",
     "mindroom.shell.local_sandbox",
     "mindroom.shared_directories.tool_roots",
     "mindroom.tool_jobs.control",

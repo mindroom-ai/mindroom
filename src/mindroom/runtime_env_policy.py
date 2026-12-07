@@ -602,7 +602,14 @@ def _path_is_in_roots(path: Path, roots: frozenset[Path]) -> bool:
     return any(path.is_relative_to(root) for root in roots)
 
 
-def _without_venv_bins(path: str, roots: frozenset[Path]) -> str:
+def _absolute_env_path(value: str, cwd: Path | None) -> Path | None:
+    path = Path(value)
+    if path.is_absolute():
+        return path
+    return cwd / path if cwd is not None else None
+
+
+def _without_venv_bins(path: str, roots: frozenset[Path], cwd: Path | None) -> str:
     if not roots:
         return path
     bins = {root / name for root in roots for name in ("bin", "Scripts")}
@@ -614,23 +621,27 @@ def _without_venv_bins(path: str, roots: frozenset[Path]) -> str:
             for candidate in (_normalized_absolute_path(parent), parent.resolve())
             if _path_is_in_roots(candidate, roots)
         )
-    return os.pathsep.join(
-        entry
-        for entry in path.split(os.pathsep)
-        if not entry or (_normalized_absolute_path(entry) not in bins and Path(entry).resolve() not in bins)
-    )
+
+    def keep(entry: str) -> bool:
+        candidate = _absolute_env_path(entry, cwd)
+        return candidate is None or (
+            _normalized_absolute_path(candidate) not in bins and candidate.resolve() not in bins
+        )
+
+    return os.pathsep.join(entry for entry in path.split(os.pathsep) if keep(entry))
 
 
-def scrub_active_service_venv_path(path: str) -> str:
-    """Remove the running service virtualenv's executable directories from PATH."""
-    return _without_venv_bins(path, _active_service_venv_roots())
+def scrub_active_service_venv_path(path: str, *, cwd: Path | None = None) -> str:
+    """Remove the service venv's bin directories from PATH; check relative entries only with a child cwd."""
+    return _without_venv_bins(path, _active_service_venv_roots(), cwd)
 
 
-def _scrub_venv_paths(env: dict[str, str], roots: frozenset[Path]) -> None:
+def _scrub_venv_paths(env: dict[str, str], roots: frozenset[Path], cwd: Path | None) -> None:
     def targets_service_venv(value: str) -> bool:
-        return bool(value) and (
-            _path_is_in_roots(_normalized_absolute_path(value), roots)
-            or _path_is_in_roots(Path(value).resolve(), roots)
+        candidate = _absolute_env_path(value, cwd) if value else None
+        return candidate is not None and (
+            _path_is_in_roots(_normalized_absolute_path(candidate), roots)
+            or _path_is_in_roots(candidate.resolve(), roots)
         )
 
     if targets_service_venv(env.get("VIRTUAL_ENV", "")):
@@ -647,26 +658,27 @@ def _scrub_venv_paths(env: dict[str, str], roots: frozenset[Path]) -> None:
         if python_path:
             env["PYTHONPATH"] = python_path
     if "PATH" in env:
-        env["PATH"] = _without_venv_bins(env["PATH"], roots)
+        env["PATH"] = _without_venv_bins(env["PATH"], roots, cwd)
 
 
 def scrub_active_service_venv_env(
     env: Mapping[str, str],
     *,
     process_env: Mapping[str, str] | None = None,
+    cwd: Path | None = None,
 ) -> dict[str, str]:
     """Remove service Python paths and uv runner state from a child env, leaving unrelated venvs alone.
 
-    Compare uv variables to their inherited values as even a relative runner override can redirect uv in the child.
-    ``process_env`` is the inherited process snapshot when it differs from ``os.environ``.
+    Supply ``process_env`` to drop inherited uv values in an ambient env, before layering explicit overrides.
+    Relative paths can only be checked once the child ``cwd`` is known.
     """
     cleaned = dict(env)
-    source = os.environ if process_env is None else process_env
-    for name in _UV_RUNNER_ENV_NAMES:
-        if cleaned.get(name) == source.get(name):
-            cleaned.pop(name, None)
+    if process_env is not None:
+        for name in _UV_RUNNER_ENV_NAMES:
+            if cleaned.get(name) == process_env.get(name):
+                cleaned.pop(name, None)
     if roots := _active_service_venv_roots():
-        _scrub_venv_paths(cleaned, roots)
+        _scrub_venv_paths(cleaned, roots, cwd)
     if not cleaned.get("VIRTUAL_ENV"):
         cleaned.pop("UV_ACTIVE", None)
     return cleaned

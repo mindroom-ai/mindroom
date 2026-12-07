@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
 import sys
 import venv
 from pathlib import Path
@@ -15,7 +16,7 @@ import pytest
 from mindroom.api import sandbox_exec, sandbox_runner
 from mindroom.constants import RuntimePaths, build_execution_tool_env, shell_extra_env_values
 from mindroom.shell.environment import sandbox_command_environment, shell_subprocess_env
-from mindroom.tool_system.tool_environment import ToolEnvironment
+from mindroom.tool_system.tool_environment import ToolEnvironment, collected_tool_environment
 from mindroom.tools.shell import shell_tools
 from mindroom.workers.backends.local import local_worker_state_paths_for_root
 from mindroom.workers.protocol import WORKER_PROTOCOL_VERSION, ExecuteRequest
@@ -186,6 +187,105 @@ async def test_agent_shell_can_activate_its_own_venv(
     assert inherited == f"unset\nunset\nunset\n{system_path}"
 
 
+@pytest.mark.asyncio
+async def test_agent_shell_resolves_relative_path_from_command_cwd(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A relative PATH entry can select the worktree venv without exposing the service venv."""
+    bash = shutil.which("bash")
+    assert bash is not None
+    worktree = tmp_path / "worktree"
+    worktree_venv = worktree / ".venv"
+    venv.EnvBuilder(symlinks=True).create(worktree_venv)
+    service_env = _activate_service_venv(tmp_path, monkeypatch)
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    (checkout / ".venv").symlink_to(service_env["VIRTUAL_ENV"], target_is_directory=True)
+    monkeypatch.chdir(checkout)
+    runtime_paths = _runtime_paths(tmp_path, service_env)
+    forwarded = build_execution_tool_env(
+        "shell",
+        runtime_paths,
+        shell_process_env=service_env | {"PATH": f".venv/bin{os.pathsep}{service_env['PATH']}"},
+    )
+    assert forwarded["PATH"] == f".venv/bin{os.pathsep}{os.defpath}"
+    tool = shell_tools()(
+        runtime_paths=runtime_paths,
+        base_dir=checkout,
+        shell_path_prepend=".venv/bin",
+        allow_without_worker=True,
+    )
+    run = tool.functions["run_shell_command"]
+
+    # Python may report a relative sys.prefix when discovered via a relative PATH entry.
+    print_prefix = "python -Wignore -c 'import os, sys; print(os.path.abspath(sys.prefix))'"
+    assert await run([bash, "-c", print_prefix], workdir=str(worktree)) == str(worktree_venv)
+    assert await run([bash, "-c", 'printf "%s" "$PATH"']) == os.defpath
+
+
+def test_worker_shell_discovers_cli_without_service_venv(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A worker with no CLI grant can still find the runner's CLI entry points by name."""
+    interpreter = sys.executable
+    service_env = _activate_service_venv(tmp_path, monkeypatch)
+    monkeypatch.setattr(sys, "executable", interpreter)  # Let the launcher actually run.
+    worker = local_worker_state_paths_for_root(tmp_path / "worker")
+    worker.workspace.mkdir(parents=True)
+    process_env = sandbox_exec.worker_subprocess_env(worker)
+    runtime_paths = sandbox_exec.tool_runtime_paths_with_request_env(
+        _runtime_paths(tmp_path, service_env),
+        process_env,
+        include_base_execution_env=False,
+    )
+    tool = shell_tools()(
+        runtime_paths=runtime_paths,
+        base_dir=worker.workspace,
+        allow_without_worker=True,
+        in_sandbox_request=True,
+    )
+    launch, _timeout = tool.command_launch(["mindroom-agent", "--help"], process_environ=process_env)
+
+    assert str(Path(service_env["VIRTUAL_ENV"]) / "bin") not in launch.env["PATH"].split(os.pathsep)
+    assert launch.env["VIRTUAL_ENV"] == str(worker.venv_dir)
+    launcher_bin = runtime_paths.storage_root / "agent_cli_bin"
+    for command in ("mindroom-agent", "apply_patch"):
+        assert shutil.which(command, path=launch.env["PATH"]) == str(launcher_bin / command)
+    result = subprocess.run(launch.argv, cwd=launch.cwd, env=launch.env, capture_output=True, text=True, check=True)
+    assert "mindroom-agent" in result.stdout
+
+
+@pytest.mark.parametrize("source", ["call", "workspace-hook"])
+def test_worker_shell_keeps_explicit_uv_overrides(
+    tmp_path: Path,
+    service_env: dict[str, str],
+    source: str,
+) -> None:
+    """A dispatch snapshot includes explicit overlays; its UV settings are not ambient."""
+    worker = local_worker_state_paths_for_root(tmp_path / "worker")
+    worker.workspace.mkdir(parents=True)
+    uv = {"UV_PROJECT_ENVIRONMENT": ".other-venv", "UV_ACTIVE": "explicit"}
+    process_env = sandbox_exec.worker_subprocess_env(worker) | uv
+    runtime_paths = sandbox_exec.tool_runtime_paths_with_request_env(
+        _runtime_paths(tmp_path, service_env),
+        process_env,
+        include_base_execution_env=False,
+        trusted_env_overlay=uv if source == "workspace-hook" else None,
+    )
+    tool = shell_tools()(
+        runtime_paths=runtime_paths,
+        base_dir=worker.workspace,
+        allow_without_worker=True,
+        in_sandbox_request=True,
+    )
+    with collected_tool_environment(ToolEnvironment(values=uv if source == "call" else {})):
+        launch, _timeout = tool.command_launch(["uv", "run", "python"], process_environ=process_env)
+
+    assert {name: launch.env.get(name) for name in uv} == uv
+
+
 def test_shell_scrubs_service_aliases_but_not_base_bins(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -257,7 +357,8 @@ def test_equal_resolved_prefixes_do_not_identify_a_service_venv(
     base_prefix.symlink_to(sys.prefix, target_is_directory=True)
     monkeypatch.setattr(sys, "base_prefix", str(base_prefix))
     inherited = service_env | {"UV_PROJECT_ENVIRONMENT": ".venv"}
-    env = shell_subprocess_env(inherited, call_environment=ToolEnvironment(), process_environ=inherited)
+    passed = shell_extra_env_values(extra_env_passthrough="*", process_env=inherited)
+    env = shell_subprocess_env(passed, call_environment=ToolEnvironment(), process_environ=inherited)
 
     expected = {name: value for name, value in service_env.items() if not name.startswith("UV_")}
     assert {name: env[name] for name in service_env if name in env} == expected

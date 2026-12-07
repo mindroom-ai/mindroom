@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -1130,6 +1131,45 @@ def test_worker_script_launch_passes_the_entry_to_the_shim_launcher(
 
     assert response.json() == {"ok": True, "error": None}
     assert entries == [entry]
+
+
+def test_worker_script_launch_exposes_cli_without_service_path(
+    runner_client: tuple[TestClient, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The script environment resolves the CLI without inheriting the runner's service bin."""
+    client, workspace = runner_client
+    bash = shutil.which("bash")
+    assert bash is not None
+    service = tmp_path / "service-venv"
+    service_bin = service / "bin"
+    service_bin.mkdir(parents=True)
+    monkeypatch.setattr(sys, "prefix", str(service))
+    monkeypatch.setattr(sys, "base_prefix", str(tmp_path / "base-python"))
+    monkeypatch.setenv("PATH", os.pathsep.join((str(service_bin), str(Path(bash).parent), os.defpath)))
+    payload = _run_payload(workspace, run_id=f"script-{'4' * 32}", source="def main(args): return 1\n")
+    paths: list[str] = []
+
+    async def launch(*_args: object, **kwargs: object) -> None:
+        environment = kwargs["environment"]
+        assert isinstance(environment, dict)
+        paths.append(environment["PATH"])
+
+    monkeypatch.setattr(sandbox_runner_scripts_module, "launch_supervised_script", launch)
+    monkeypatch.setattr(sandbox_runner_scripts_module, "background_script_supervision_supported", lambda: True)
+    # The workspace hook can replace PATH rather than merely prepend to it.
+    hook = workspace / ".mindroom" / "worker-env.sh"
+    hook.parent.mkdir(parents=True, exist_ok=True)
+    hook.write_text(f"export PATH={os.defpath}\n", encoding="utf-8")
+
+    response = client.post("/api/sandbox-runner/scripts/run", headers=_HEADERS, json=payload)
+
+    assert response.json() == {"ok": True, "error": None}
+    (path,) = paths
+    assert str(service_bin) not in path.split(os.pathsep)
+    for command in ("mindroom-agent", "apply_patch"):
+        assert shutil.which(command, path=path) == str(tmp_path / "storage" / "agent_cli_bin" / command)
 
 
 def test_worker_script_launch_rejects_a_state_scope_that_does_not_own_its_worker(

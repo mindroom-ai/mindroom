@@ -8,7 +8,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-__all__ = ["local_agent_cli_bin_dir"]
+__all__ = ["append_agent_cli_path", "local_agent_cli_bin_dir"]
 
 
 def _ensure_launcher(bin_dir: Path, name: str, script: str) -> None:
@@ -49,3 +49,11 @@ def local_agent_cli_bin_dir(storage_root: Path) -> str:
         "import sys; from mindroom.agent_cli.apply_patch import main; sys.exit(main())",
     )
     return str(bin_dir)
+
+
+def append_agent_cli_path(storage_root: Path, path: str) -> str:
+    """Make the runner's CLI available without overriding worker or workspace PATH entries."""
+    launcher_bin = local_agent_cli_bin_dir(storage_root)
+    if launcher_bin in path.split(os.pathsep):
+        return path
+    return f"{path}{os.pathsep}{launcher_bin}" if path else launcher_bin
