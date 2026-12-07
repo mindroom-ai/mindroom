@@ -9,6 +9,7 @@ import asyncio
 import json
 import sqlite3
 from contextlib import closing
+from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -399,6 +400,50 @@ async def test_breakdown_phase_includes_nested_usage_and_timing(stack: WorkflowS
     [phase] = (await _read(stack))["breakdown"]["by_phase"]
     assert phase["ended_at"] == group.ended_at
     assert phase["duration_seconds"] > 1
+
+
+@pytest.mark.asyncio
+async def test_breakdown_phase_tracks_an_independent_nested_resume(stack: WorkflowStack) -> None:
+    """A child resumed as its own job updates phase timing even when its old group stays completed."""
+    start = "2000-01-01T00:00:00Z"
+    _record_used_call(stack, 1, phase="Research", started_at=start, ended_at=start)
+    parent = stack.run_id
+    child = stack.reserve("def main(args): return 'nested'", parent_run_id=parent, parent_node_key="@1")
+    await stack.engine.nest(child)
+    await stack.engine.launch(child.run_id, stack.context)
+    await stack.finish_attempt("First child report")
+    stack.run_id = parent
+    await stack.finish_attempt("Parent report")
+    group_key = f"@1/{child.run_id}"
+    group = stack.store.get_node(parent, group_key)
+    assert group is not None
+    assert group.state is WorkflowNodeState.COMPLETED
+    assert group.ended_at is not None
+
+    await stack.call("workflow_write", action="resume", run_id=child.run_id)
+    await stack.until(lambda: stack.store.get_run(child.run_id).state is WorkflowRunState.RUNNING)
+    assert stack.store.get_node(parent, group_key) == group
+    [phase] = (await _read(stack))["breakdown"]["by_phase"]
+    assert (phase["phase"], phase["started_at"], phase["ended_at"], phase["duration_seconds"]) == (
+        "Research",
+        start,
+        None,
+        None,
+    )
+
+    stack.run_id = child.run_id
+    await stack.finish_attempt("Second child report")
+    stack.run_id = parent
+    assert stack.store.get_node(parent, group_key) == group
+    finished = stack.store.get_run(child.run_id).finished_at
+    assert finished is not None
+    assert datetime.fromisoformat(finished) > datetime.fromisoformat(group.ended_at)
+    [phase] = (await _read(stack))["breakdown"]["by_phase"]
+    assert phase["ended_at"] == finished
+    assert phase["duration_seconds"] == round(
+        (datetime.fromisoformat(finished) - datetime.fromisoformat(start)).total_seconds(),
+        3,
+    )
 
 
 @pytest.mark.asyncio

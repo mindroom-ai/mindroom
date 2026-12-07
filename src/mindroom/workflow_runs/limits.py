@@ -6,13 +6,14 @@ import math
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
+from itertools import chain
 from operator import itemgetter
 from sys import float_info
 from typing import TYPE_CHECKING, Any
 
 from mindroom.delegation.state import SubagentPersona
 from mindroom.workflow_runs.graph import redacted_title
-from mindroom.workflow_runs.models import LIVE_NODE_STATES, WorkflowRunState
+from mindroom.workflow_runs.models import LIVE_NODE_STATES, TERMINAL_RUN_STATES, WorkflowRunState
 from mindroom.workflow_runs.store import WorkflowRunStoreError, sum_usage
 
 if TYPE_CHECKING:
@@ -165,14 +166,27 @@ def run_usage_with_breakdown(
 
 @dataclass(slots=True)
 class _PhaseBucket:
-    nodes: list[WorkflowNode] = field(default_factory=list)
+    calls: list[WorkflowNode] = field(default_factory=list)
+    nested: list[tuple[WorkflowNode, WorkflowRun]] = field(default_factory=list)
     usage: list[UsageTotals] = field(default_factory=list)
 
     def row(self, phase: str | None) -> _UsageRow:
-        states = Counter(node.state.value for node in self.nodes if node.kind != "group")
-        start = _phase_time(node.started_at for node in self.nodes)
-        live = any(node.state in LIVE_NODE_STATES for node in self.nodes)
-        end = None if live else _phase_time((node.ended_at for node in self.nodes), latest=True)
+        states = Counter(node.state.value for node in self.calls)
+        start = _phase_time(
+            chain(
+                (node.started_at for node in self.calls),
+                (group.started_at or child.created_at for group, child in self.nested),
+            ),
+        )
+        # An independent resume can outlast the lifetime recorded on the parent's group.
+        live = any(node.state in LIVE_NODE_STATES for node in self.calls) or any(
+            group.state in LIVE_NODE_STATES or child.state not in TERMINAL_RUN_STATES for group, child in self.nested
+        )
+        ends = chain(
+            (node.ended_at for node in self.calls),
+            (stamp for group, child in self.nested for stamp in (group.ended_at, child.finished_at)),
+        )
+        end = None if live else _phase_time(ends, latest=True)
         return {
             "phase": phase,
             "calls": states.total(),
@@ -194,21 +208,20 @@ def _breakdown(
     top: list[tuple[WorkflowNode, UsageTotals]] = []
     residual = dict(by_generation)
     calls_by_key = {node.key: node for node in listed if node.kind != "group"}
-    children_by_group = {
-        f"{child.parent_node_key}/{child.run_id}": (child.parent_node_key, used) for child, used in children
-    }
+    children_by_group = {f"{child.parent_node_key}/{child.run_id}": (child, used) for child, used in children}
     for node in listed:
         if node.kind == "group":
             if (child_usage := children_by_group.pop(node.key, None)) is not None:
-                key, inner = child_usage
+                child, inner = child_usage
+                key = child.parent_node_key
                 parent = calls_by_key.get(key) if key is not None else None
                 phase = parent.phase if node.phase is None and parent is not None else node.phase
                 bucket = phase_buckets[phase]
-                bucket.nodes.append(node)
+                bucket.nested.append((node, child))
                 bucket.usage.append(inner)
             continue
         bucket = phase_buckets[node.phase]
-        bucket.nodes.append(node)
+        bucket.calls.append(node)
         used = residual.pop((node.key, node.generation), None)
         model = node.links.get("model")
         if model is not None or used is not None:
