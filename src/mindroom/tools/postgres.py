@@ -21,7 +21,8 @@ if TYPE_CHECKING:
 __all__ = ["postgres_tools"]
 
 _QUERY_KEYWORDS = {"SELECT", "WITH", "TABLE", "VALUES"}
-_SQL_PREFIX = re.compile(r"(?:[ \t\n\r\f\v]+|--[^\r\n]*)*+(/\*|[a-zA-Z_][a-zA-Z_0-9$]*)")
+# Skip opening parentheses in query expressions without changing the SQL sent to PostgreSQL.
+_SQL_PREFIX = re.compile(r"(?:[ \t\n\r\f\v(]+|--[^\r\n]*)*+(/\*|[a-zA-Z_][a-zA-Z_0-9$]*)")
 _BLOCK_COMMENT_MARKER = re.compile(r"/\*|\*/")
 
 
@@ -123,8 +124,13 @@ class _PostgresTools(SqlCursorToolkit):
 
     @contextmanager
     def _operation_cursor(self, connection: Any, /) -> Iterator[Any]:  # noqa: ANN401 - psycopg connection
+        from psycopg.pq import TransactionStatus
+
         with self._operation_lock:
-            connection.rollback()  # A supplied connection may already be in a read-write transaction.
+            # A nested psycopg transaction would use a savepoint, not a new read-only transaction.
+            if connection.info.transaction_status != TransactionStatus.IDLE:
+                msg = "PostgreSQL connection is not idle; commit or roll back your transaction before retrying."
+                raise RuntimeError(msg)
             read_only = connection.read_only
             connection.read_only = True
             try:

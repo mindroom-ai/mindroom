@@ -7,6 +7,7 @@ import socket
 import sqlite3
 import sys
 from contextlib import closing, contextmanager
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 import neo4j
@@ -69,6 +70,7 @@ class _FakeCursor:
 class _FakeConnection:
     def __init__(self, responses: list[tuple[list[tuple[str]] | None, list[Any]]]) -> None:
         self.cursor_obj = _FakeCursor(self, responses)
+        self.info = SimpleNamespace(transaction_status=psycopg.pq.TransactionStatus.IDLE)
         self.in_pipeline = False
         self.closed = False
         self.read_only = False
@@ -90,6 +92,7 @@ class _FakeConnection:
     def transaction(self, *, force_rollback: bool) -> Iterator[None]:
         assert force_rollback
         assert self.read_only
+        assert self.info.transaction_status == psycopg.pq.TransactionStatus.IDLE
         try:
             yield
         finally:
@@ -269,17 +272,48 @@ def test_postgres_scoped_credentials_read_only_and_export(
     assert export_conn.closed is False
 
 
-def test_postgres_caller_queries_use_the_extended_protocol() -> None:
-    """Both caller-SQL paths preserve SQL literals and request the extended protocol."""
+@pytest.mark.parametrize(
+    ("query", "rows", "expected"),
+    [
+        ("/* outer /* nested */ comment */ SELECT ';' AS result;", [(";",)], "result\n;"),
+        (
+            "(/* outer /* nested */ comment */ ( -- inner\n SELECT 1 AS result)) UNION ALL (SELECT 2);",
+            [(1,), (2,)],
+            "result\n1\n2",
+        ),
+    ],
+)
+def test_postgres_caller_queries_use_the_extended_protocol(
+    query: str,
+    rows: list[tuple[str | int]],
+    expected: str,
+) -> None:
+    """Both caller-SQL paths preserve literals and parentheses and request the extended protocol."""
     pg_cls = cast("Any", builtin_tool_registry().factory("postgres")())
-    conn = _FakeConnection([([("separator",)], [(";",)]), ([("QUERY PLAN",)], [("Result",)])])
+    conn = _FakeConnection([([("result",)], rows), ([("QUERY PLAN",)], [("Result",)])])
     tool = pg_cls(connection=conn)
-    query = "/* outer /* nested */ comment */ SELECT ';' AS separator;"
 
-    assert tool.postgres_run_query(query) == "separator\n;"
+    assert tool.postgres_run_query(query) == expected
     assert tool.postgres_inspect("inspect_query", query=query) == "QUERY PLAN\nResult"
     assert conn.cursor_obj.executed == [(query, None, True), (f"EXPLAIN {query.rstrip(';')}", None, True)]
     assert not conn.read_only  # The supplied connection's original setting is restored.
+
+
+@pytest.mark.parametrize("status", [psycopg.pq.TransactionStatus.INTRANS, psycopg.pq.TransactionStatus.INERROR])
+def test_postgres_leaves_a_supplied_connections_open_transaction_alone(status: psycopg.pq.TransactionStatus) -> None:
+    """An open transaction belongs to the caller, even if it is already in an error state."""
+    pg_cls = cast("Any", builtin_tool_registry().factory("postgres")())
+    conn = _FakeConnection([])
+    conn.info.transaction_status = status
+    tool = pg_cls(connection=conn)
+
+    assert "commit or roll back" in tool.postgres_run_query("SELECT 1")
+    assert "commit or roll back" in tool.postgres_inspect("inspect_query", query="SELECT 1")
+    assert conn.info.transaction_status == status
+    assert conn.cursor_obj.executed == []
+    assert not conn.rolled_back
+    assert not conn.committed
+    assert not conn.read_only
 
 
 @pytest.mark.parametrize(
@@ -711,6 +745,7 @@ class _StatefulPostgresCursor:
 
 class _StatefulPostgresConnection:
     def __init__(self) -> None:
+        self.info = SimpleNamespace(transaction_status=psycopg.pq.TransactionStatus.IDLE)
         self.read_only = False
         self.closed = False
         self.events: list[str] = []
@@ -780,7 +815,6 @@ def test_postgres_commits_search_path_before_failed_query_rollback(
         'execute:SET search_path TO "analytics"',
         "execute:SET default_transaction_read_only = on",
         "commit",
-        "rollback",
         "begin read only",
         "execute:SELECT broken",
         "rollback",
