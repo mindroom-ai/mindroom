@@ -536,6 +536,18 @@ async def test_signed_out_codex_fails_over_only_to_an_eligible_model(api: _Api, 
             "id": "gemini-3-pro-preview",
             "extra_kwargs": {"generation_config": {"http_options": {"extra_body": {"tools": [{"googleSearch": {}}]}}}},
         },
+        {
+            "provider": "google",
+            "id": "gemini-3-pro-preview",
+            "api_key": "test-key",
+            "extra_kwargs": {"cached_content": "cachedContents/example"},
+        },
+        {
+            "provider": "google",
+            "id": "gemini-3-pro-preview",
+            "api_key": "test-key",
+            "extra_kwargs": {"generative_model_kwargs": {"cachedContent": "cachedContents/example"}},
+        },
     ],
 )
 async def test_models_with_unavoidable_tools_are_neither_advertised_nor_built(

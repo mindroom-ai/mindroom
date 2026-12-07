@@ -120,7 +120,9 @@ def supports_tool_free_requests(model: ModelConfig, paths: RuntimePaths) -> bool
         return openai_supports_tool_free_requests(model, paths)
     if route == "google":
         settings = settings_from_extra_kwargs(GeminiSettings, model.extra_kwargs or {}, provider=model.provider)
-        return not settings.effective_http_extra_body()
+        generation = settings.resolved_generation_config()
+        cached = settings.cached_content if settings.cached_content is not None else generation.get("cached_content")
+        return not (cached or generation.get("cachedContent") or settings.effective_http_extra_body())
     return True
 
 
