@@ -9,6 +9,7 @@ import stat
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar
 from zoneinfo import ZoneInfo
@@ -44,6 +45,7 @@ from .shared import (
     MemoryNotFoundError,
     MemoryResult,
     MemorySearchOutcome,
+    daily_memory_refresh_loop,
     new_memory_id,
 )
 
@@ -340,20 +342,40 @@ def _memory_lines_payload(lines: list[str]) -> bytes:
     return f"{'\n'.join(lines)}\n".encode() if lines else b""
 
 
+def _match_entry_line(snippet: str) -> re.Match[str] | None:
+    return FILE_MEMORY_ENTRY_PATTERN.match(snippet) if snippet.startswith("- [id=") else None
+
+
+def _is_unstructured_candidate(snippet: str) -> bool:
+    return bool(snippet) and not snippet.startswith("#")
+
+
 def _is_unstructured_memory_line(snippet: str) -> bool:
-    return bool(snippet) and not snippet.startswith("#") and FILE_MEMORY_ENTRY_PATTERN.match(snippet) is None
+    return _is_unstructured_candidate(snippet) and _match_entry_line(snippet) is None
 
 
 def _normalize_memory_text_for_dedup(text: str) -> str:
     return " ".join(text.lower().split())
 
 
-def _load_scope_id_entries(scope: MemoryScope) -> tuple[list[MemoryResult], dict[str, _ScopeMemoryFile]]:
-    results: list[MemoryResult] = []
-    id_to_file: dict[str, _ScopeMemoryFile] = {}
+def _iter_scope_id_entries(
+    scope: MemoryScope,
+    *,
+    unmatched_files: dict[str, list[str]] | None = None,
+) -> Iterator[tuple[MemoryResult, _ScopeMemoryFile]]:
     for memory_file in read_scope_memory_files(scope.root):
-        for line_no, raw_line in enumerate(memory_file.text.splitlines(), 1):
-            match = FILE_MEMORY_ENTRY_PATTERN.match(raw_line.strip())
+        relative_path = memory_file.relative_path
+        lines = memory_file.text.splitlines()
+        keep_unmatched = False
+        if unmatched_files is not None and relative_path != FILE_MEMORY_ENTRYPOINT:
+            unmatched_files[relative_path] = lines
+            keep_unmatched = True
+        for line_no, raw_line in enumerate(lines, 1):
+            snippet = raw_line.strip()
+            match = _match_entry_line(snippet)
+            if keep_unmatched:
+                # Reuse the split lines, preserving line numbers without one extra tuple per line.
+                lines[line_no - 1] = "" if match else snippet
             if not match:
                 continue
             memory_id = match.group("id").strip()
@@ -364,11 +386,17 @@ def _load_scope_id_entries(scope: MemoryScope) -> tuple[list[MemoryResult], dict
                 "id": memory_id,
                 "memory": memory_text,
                 "user_id": scope.user_id,
-                "metadata": {"source_file": memory_file.relative_path, "line": line_no},
+                "metadata": {"source_file": relative_path, "line": line_no},
             }
-            results.append(result)
-            id_to_file.setdefault(memory_id, memory_file)
+            yield result, memory_file
 
+
+def _load_scope_id_entries(scope: MemoryScope) -> tuple[list[MemoryResult], dict[str, _ScopeMemoryFile]]:
+    results: list[MemoryResult] = []
+    id_to_file: dict[str, _ScopeMemoryFile] = {}
+    for result, memory_file in _iter_scope_id_entries(scope):
+        results.append(result)
+        id_to_file.setdefault(result["id"], memory_file)
     return results, id_to_file
 
 
@@ -383,22 +411,52 @@ def _iter_scope_unstructured_lines(scope_path: Path) -> Iterator[tuple[str, int,
                 yield memory_file.relative_path, line_no, snippet
 
 
-def _load_scope_unstructured_entries(scope: MemoryScope, existing_memory_text: set[str]) -> list[MemoryResult]:
-    results: list[MemoryResult] = []
-    seen_memory_text = set(existing_memory_text)
-    for relative_path, line_no, snippet in _iter_scope_unstructured_lines(scope.root):
+def _deduplicate_unstructured_entries(
+    scope: MemoryScope,
+    seen_memory_text: set[str],
+    lines: Iterator[tuple[str, int, str]],
+) -> Iterator[MemoryResult]:
+    for relative_path, line_no, snippet in lines:
         normalized_snippet = _normalize_memory_text_for_dedup(snippet)
         if normalized_snippet in seen_memory_text:
             continue
         seen_memory_text.add(normalized_snippet)
-        results.append(
-            {
-                "id": f"file:{relative_path}:{line_no}",
-                "memory": snippet,
-                "user_id": scope.user_id,
-                "metadata": {"source_file": relative_path, "line": line_no},
-            },
-        )
+        yield {
+            "id": f"file:{relative_path}:{line_no}",
+            "memory": snippet,
+            "user_id": scope.user_id,
+            "metadata": {"source_file": relative_path, "line": line_no},
+        }
+
+
+def _load_scope_unstructured_entries(scope: MemoryScope, existing_memory_text: set[str]) -> list[MemoryResult]:
+    lines = _iter_scope_unstructured_lines(scope.root)
+    return list(_deduplicate_unstructured_entries(scope, set(existing_memory_text), lines))
+
+
+def _load_scope_all_entries(scope: MemoryScope, limit: int) -> list[MemoryResult]:
+    if limit <= 0:
+        results, _ = _load_scope_id_entries(scope)
+        return results[:limit]
+
+    unmatched_files: dict[str, list[str]] = {}
+    results: list[MemoryResult] = []
+    for entry, _ in _iter_scope_id_entries(scope, unmatched_files=unmatched_files):
+        results.append(entry)
+        if len(results) == limit:
+            return results
+
+    existing_memory_text = {_normalize_memory_text_for_dedup(entry["memory"]) for entry in results}
+    lines = (
+        (path, line_no, snippet)
+        for path, snippets in unmatched_files.items()
+        for line_no, snippet in enumerate(snippets, 1)
+        if _is_unstructured_candidate(snippet)
+    )
+    for entry in _deduplicate_unstructured_entries(scope, existing_memory_text, lines):
+        results.append(entry)
+        if len(results) == limit:
+            break
     return results
 
 
@@ -620,7 +678,7 @@ def _replace_scope_memory_entry(scope: MemoryScope, memory_id: str, content: str
     new_lines: list[str] = []
     for raw_line in memory_file.text.splitlines():
         stripped = raw_line.strip()
-        match = FILE_MEMORY_ENTRY_PATTERN.match(stripped)
+        match = _match_entry_line(stripped)
         if match is None or match.group("id").strip() != memory_id:
             new_lines.append(raw_line)
             continue
@@ -717,7 +775,11 @@ def append_agent_daily_file_memory(
     scope = _agent_scope(agent_name, config, runtime_paths, execution_identity)
     current_date = datetime.now(ZoneInfo(entity_timezone(config, agent_name))).date().isoformat()
     result = _append_scope_memory_entry(scope, content, f"{FILE_MEMORY_DAILY_DIR}/{current_date}.md")
-    _schedule_semantic_refresh(agent_name, scope, config, runtime_paths, execution_identity)
+    schedule = partial(_schedule_semantic_refresh, agent_name, scope, config, runtime_paths, execution_identity)
+    if (loop := daily_memory_refresh_loop.get()) is not None:
+        loop.call_soon_threadsafe(schedule)
+    else:
+        schedule()
     logger.info("File daily memory added", agent=agent_name, date=current_date)
     return result
 
@@ -950,15 +1012,7 @@ class FileMemoryBackend:
             self.runtime_paths,
             execution_identity,
         )
-        results, _ = await asyncio.to_thread(_load_scope_id_entries, scope)
-        if len(results) >= limit:
-            return results[:limit]
-
-        existing_memory_text = {
-            _normalize_memory_text_for_dedup(memory_text) for entry in results if (memory_text := entry.get("memory"))
-        }
-        unstructured_results = await asyncio.to_thread(_load_scope_unstructured_entries, scope, existing_memory_text)
-        return (results + unstructured_results)[:limit]
+        return await asyncio.to_thread(_load_scope_all_entries, scope, limit)
 
     async def get(
         self,

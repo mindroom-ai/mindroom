@@ -47,6 +47,7 @@ from mindroom.memory.legacy_auto_flush import (
     remove_legacy_flush_queue,
 )
 from mindroom.memory.prompting import redact_memory_text
+from mindroom.memory.shared import daily_memory_refresh_loop
 from mindroom.providers import registry as provider_registry
 from mindroom.requester_identity import agent_instances
 from mindroom.runtime_resolution import resolve_agent_storage
@@ -100,6 +101,26 @@ class _FlushState(TypedDict):
     agents: dict[str, int]
     # Each scope's conversations by session ID.
     scopes: dict[str, dict[str, FlushConversationState]]
+
+
+@dataclass
+class _ScopeMemoryCache:
+    """One lazy read per scope per pass, including reads that fail."""
+
+    _load: asyncio.Task[list[MemoryResult]] | None = None
+
+    async def get(self, scope: FlushScope, config: Config, runtime_paths: RuntimePaths) -> list[MemoryResult]:
+        """Load the scope's memories on first use and share the list with later conversations."""
+        if self._load is None:
+            read = list_all_agent_memories(
+                scope.agent_name,
+                config,
+                runtime_paths,
+                limit=sys.maxsize,
+                execution_identity=scope.execution_identity,
+            )
+            self._load = asyncio.create_task(read)
+        return await self._load
 
 
 def _auto_flush_enabled(config: Config) -> bool:
@@ -436,11 +457,12 @@ class _MemoryAutoFlushWorker:
                     return
                 if changed:
                     await self._persist(state)
+                memory_cache = _ScopeMemoryCache()
                 for conversation in due:
                     # Reload publishes a new Config. Leave the rest of the pass for that generation.
                     if self._superseded(config):
                         return
-                    budget -= await self._flush(config, scope, state, conversation)
+                    budget -= await self._flush(config, scope, state, conversation, memory_cache=memory_cache)
             except Exception:
                 logger.exception("Memory auto-flush failed for an agent", agent=scope.agent_name)
 
@@ -497,6 +519,8 @@ class _MemoryAutoFlushWorker:
         scope: FlushScope,
         state: _FlushState,
         conversation: DueConversation,
+        *,
+        memory_cache: _ScopeMemoryCache | None = None,
     ) -> int:
         """Flush the oldest new turns of one conversation and return how much of the pass budget that spent."""
         settings = config.memory.auto_flush
@@ -527,13 +551,7 @@ class _MemoryAutoFlushWorker:
         batch: list[LoggedRun] = []
         try:
             if pending:
-                memories = await list_all_agent_memories(
-                    scope.agent_name,
-                    config,
-                    self.runtime_paths,
-                    limit=sys.maxsize,
-                    execution_identity=scope.execution_identity,
-                )
+                memories = await (memory_cache or _ScopeMemoryCache()).get(scope, config, self.runtime_paths)
                 if self._superseded(config):
                     return 0
                 # A note written by an attempt whose progress was not saved already covers its turns.
@@ -596,13 +614,21 @@ class _MemoryAutoFlushWorker:
                 execution_identity=scope.execution_identity,
             )
         if summary is not None:
-            append_agent_daily_memory(
-                f"{_flush_tag(session_id, last_turn.seq)} {summary}",
-                agent_name=scope.agent_name,
-                config=config,
-                runtime_paths=self.runtime_paths,
-                execution_identity=scope.execution_identity,
-            )
+            note_text = f"{_flush_tag(session_id, last_turn.seq)} {summary}"
+            token = daily_memory_refresh_loop.set(asyncio.get_running_loop())
+            try:
+                # Finish the append before cancellation so a new pass cannot race the write and repeat the note.
+                await run_blocking_until_complete(
+                    append_agent_daily_memory,
+                    note_text,
+                    scope.agent_name,
+                    config,
+                    self.runtime_paths,
+                    scope.execution_identity,
+                )
+            finally:
+                daily_memory_refresh_loop.reset(token)
+            memories.append({"memory": note_text})
 
     def _state_path(self) -> Path:
         return tracking_dir(self.runtime_paths) / _STATE_FILENAME
