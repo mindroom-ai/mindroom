@@ -501,7 +501,14 @@ class WorkflowEngine:
         """Revisit refused calls when replay could not reach an inherited job to watch it finish."""
         if run.max_cost_usd is None and run.parent_run_id is None:
             return
-        async with self.condition(run.run_id):
+        condition = self.condition(run.run_id)
+        # A live run may hold this lock while posting a question. Leave busy runs to the next pass.
+        try:
+            async with asyncio.timeout(0):
+                await condition.acquire()
+        except TimeoutError:
+            return
+        try:
             current = self.store.get_run(run.run_id)
             if current.epoch != run.epoch or self.is_stopping(run.run_id):
                 return
@@ -512,6 +519,8 @@ class WorkflowEngine:
             # Only queued work in this attempt needs another admission check. A clean drain may report.
             if await asyncio.to_thread(self.store.has_queued_nodes, current.run_id, current.attempt):
                 await self.check_budget(current)
+        finally:
+            condition.release()
 
     async def restate(self, run_id: str) -> None:
         """Show the run as waiting while a call waits for a person or timer and none runs, and as running otherwise.
