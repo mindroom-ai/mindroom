@@ -8,6 +8,7 @@ import asyncio
 import functools
 import json
 import time
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import timedelta
 from types import SimpleNamespace
@@ -19,6 +20,8 @@ import nio
 import pytest
 
 from mindroom import ai
+from mindroom.active_runs import pause_current_active_run
+from mindroom.agent_cli import cli_approval_waits
 from mindroom.agent_cli.protocol import ContextReadOperation, ToolCallOperation
 from mindroom.agent_cli.session import RELOAD_STOPPED, TurnToolRegistry
 from mindroom.agent_modes import resolve_agent_mode, set_agent_mode
@@ -92,7 +95,7 @@ from tests.test_agent_cli_authority import _turn_context
 from tests.test_cli_approval_recovery import _approval_execution, _helper_runtime
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
     from pathlib import Path
 
     from mindroom.bot import AgentBot
@@ -101,6 +104,20 @@ if TYPE_CHECKING:
     from mindroom.hooks.context import SystemEnrichContext, ToolAfterCallContext, ToolBeforeCallContext
     from mindroom.reply_turn.request import ResponseRequest
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
+
+
+def _observe_cli_approval_wait(monkeypatch: pytest.MonkeyPatch) -> asyncio.Event:
+    parked = asyncio.Event()
+
+    @contextmanager
+    def mark_parked() -> Iterator[None]:
+        with pause_current_active_run():
+            # The CLI task reaches its unset waiter without yielding after this signal.
+            parked.set()
+            yield
+
+    monkeypatch.setattr(cli_approval_waits, "pause_current_active_run", mark_parked)
+    return parked
 
 
 async def _accept_published_call(
@@ -376,6 +393,7 @@ async def test_minimal_native_goal_resume_publishes_next_cli_approval(
     )
     bot, ready, _ctx, cards = await _publish_goal_proposal(runtime, model, "minimal", monkeypatch, card_publication)
     runner = unwrap_extracted_collaborator(bot._response_runner)
+    parked = _observe_cli_approval_wait(monkeypatch)
     async with resumed_approval(bot, ready) as claimed:
         request = runner.approvals.approval_response_request(claimed, target=runtime.target)
         async with asyncio.TaskGroup() as group:
@@ -388,6 +406,7 @@ async def test_minimal_native_goal_resume_publishes_next_cli_approval(
                 ),
             )
             generation, card = await asyncio.wait_for(cards.get(), timeout=4)
+            await asyncio.wait_for(parked.wait(), timeout=4)
             assert generation == claimed.generation + 1
             assert card["tool_name"] == "calculate"
             assert card["continuation_id"] == claimed.approval_id
@@ -472,9 +491,11 @@ async def test_live_minimal_cli_approval_can_advance_to_native_goal(
                 progress.ending = outcome.ending
                 return outcome
 
+    parked = _observe_cli_approval_wait(monkeypatch)
     async with asyncio.TaskGroup() as group:
         live = group.create_task(run_live())
         generation, card = await asyncio.wait_for(cards.get(), timeout=5)
+        await asyncio.wait_for(parked.wait(), timeout=5)
         assert card["tool_name"] == "calculate"
         waiting = await approvals.approval_continuation_for_source("$goal-source")
         assert waiting is not None
