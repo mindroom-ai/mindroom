@@ -249,7 +249,7 @@ class ShellOutputProgress:
         self._due = time.monotonic() + _PROGRESS_INTERVAL_SECONDS
 
     def poll(self) -> None:
-        """Emit changed progress at the throttle interval, combining streams only if the report fits."""
+        """Emit changed progress, showing raw combined output only when both streams are inspectable."""
         now = time.monotonic()
         last_appends = (self._stdout_buf.last_append, self._stderr_buf.last_append)
         if now < self._due or last_appends == self._last_appends:
@@ -257,15 +257,14 @@ class ShellOutputProgress:
         self._due = now + _PROGRESS_INTERVAL_SECONDS
         self._last_appends = last_appends
         text, stdout_count = _progress_lines(self._stdout_buf, stream="stdout")
-        errors, _ = _progress_lines(self._stderr_buf, stream="stderr", heading="Stderr:\n")
+        errors, stderr_count = _progress_lines(self._stderr_buf, stream="stderr", heading="Stderr:\n")
         if not text:
             text = errors
         elif errors:
             # The stream that printed last ends the report, where the live view shows its tail.
             stderr_last = last_appends[1] > last_appends[0]
-            heading = "" if stdout_count else "Stdout:\n"
-            combined = f"{text}\n{errors}" if stderr_last else f"{errors}\n{heading}{text}"
-            if len(combined) > _MAX_PROGRESS_REPORT_CHARS:
+            combined = f"{text}\n{errors}" if stderr_last else f"{errors}\nStdout:\n{text}"
+            if stdout_count or stderr_count or len(combined) > _MAX_PROGRESS_REPORT_CHARS:
                 # A discarded stream could have printed the credential label for the other stream.
                 out_count = _byte_count_report(self._stdout_buf, "stdout")
                 err_count = _byte_count_report(self._stderr_buf, "stderr")

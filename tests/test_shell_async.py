@@ -1229,7 +1229,7 @@ async def test_a_running_commands_output_is_reported_whole(tmp_path: Path) -> No
 @pytest.mark.parametrize("size", ["small", "combined-oversized", "newest-oversized"])
 @pytest.mark.parametrize("stderr_last", [False, True], ids=["stdout-last", "stderr-last"])
 def test_progress_keeps_whole_streams_within_the_redaction_budget(size: str, *, stderr_last: bool) -> None:
-    """If the combined report will not fit, neither stream can be inspected safely in isolation."""
+    """Neither stream is safe to show if its sibling or the combined report cannot be inspected."""
     budget = REDACTION_MAX_TEXT_INPUT_CHARS
     assert budget == _MAX_PROGRESS_REPORT_CHARS
     reports: list[str] = []
@@ -1239,10 +1239,12 @@ def test_progress_keeps_whole_streams_within_the_redaction_budget(size: str, *, 
     if size == "combined-oversized":
         out, err = "progress\n" * 4_000 + opaque_value, "warning\n" * 4_300 + "Password:"
     elif size == "newest-oversized":
+        prompt = "\nPassword:"
         if stderr_last:
-            err = "x" * budget  # The Stderr heading alone makes this too large.
+            # The Stderr heading alone makes this too large.
+            out, err = opaque_value, "x" * (budget - len(prompt)) + prompt
         else:
-            out = "x" * (budget + 1)
+            out, err = "x" * budget + prompt, opaque_value
     writes = [(stdout, out), (stderr, err)]
     with patch("mindroom.shell.output._PROGRESS_INTERVAL_SECONDS", 0):
         progress = ShellOutputProgress(reports.append, stdout, stderr)
@@ -1254,17 +1256,11 @@ def test_progress_keeps_whole_streams_within_the_redaction_budget(size: str, *, 
     assert not stderr.capped
     [report] = reports
     assert len(report) <= budget
-    if size == "combined-oversized":
+    if size != "small":
         stdout_count = f"[stdout: {len(out)} bytes printed]"
         stderr_count = f"[stderr: {len(err)} bytes printed]"
         assert report == (f"{stdout_count}\n{stderr_count}" if stderr_last else f"{stderr_count}\n{stdout_count}")
         assert opaque_value not in shown_progress(report)
-    elif size == "newest-oversized":
-        assert report == (
-            f"{out}\n[stderr: {len(err)} bytes printed]"
-            if stderr_last
-            else f"Stderr:\n{err}\n[stdout: {len(out)} bytes printed]"
-        )
     else:
         assert report == (f"{out}\nStderr:\n{err}" if stderr_last else f"Stderr:\n{err}\nStdout:\n{out}")
 
@@ -1916,7 +1912,8 @@ def test_progress_withholds_whole_retained_lines_after_rotation(rotate_by: str) 
     limits = {"max_bytes": len(body)} if rotate_by == "bytes" else {"max_lines": 2}
     stdout, stderr = ShellOutputBuffer(**limits), ShellOutputBuffer()
     stdout.append(opener + body)
-    stderr.append("intact warning\n")
+    sibling = "opaque-example-passphrase\n"
+    stderr.append(sibling)
     assert stdout.capped
     assert not stdout.partial_head
     assert stdout.text() == body
@@ -1929,9 +1926,10 @@ def test_progress_withholds_whole_retained_lines_after_rotation(rotate_by: str) 
         progress.poll()
 
     printed = len(opener + body)
+    stderr_count = f"[stderr: {len(sibling)} bytes printed]"
     assert reports == [
-        f"[stdout: {printed} bytes printed]\nStderr:\nintact warning",
-        f"Stderr:\nintact warning\n[stdout: {printed + len(body)} bytes printed]",
+        f"[stdout: {printed} bytes printed]\n{stderr_count}",
+        f"{stderr_count}\n[stdout: {printed + len(body)} bytes printed]",
     ]
 
 
