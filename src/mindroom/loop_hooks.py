@@ -39,6 +39,7 @@ from mindroom.delegation.lifecycle import (
 from mindroom.history.message_content import has_in_turn_fallback, prune_in_turn_tool_images
 from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
 from mindroom.history.native_compaction_hook import native_compaction_after_turn_hook
+from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.history.run_checkpoint import checkpoint_hooks
 from mindroom.history.tool_pruning import PRUNED_TOOL_OUTPUT_VERSION
 from mindroom.history.types import HistoryScope
@@ -56,7 +57,7 @@ from mindroom.tool_jobs.notices import clear_turn_start_job_notes, job_notice_ho
 from mindroom.tool_system.runtime_context import live_runtime_config
 from mindroom.tool_system.tool_hooks import resolve_tool_batch_hooks
 from mindroom.usage.storage import carry_request_usage
-from mindroom.workflow_runs.peer_delivery import continue_for_peer_mail, deliver_peer_mail
+from mindroom.workflow_runs.peer_delivery import peer_mail_hooks
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -64,6 +65,7 @@ if TYPE_CHECKING:
 
     from mindroom.agent_loop.build import AgentBuild
     from mindroom.agent_loop.model_loop import (
+        AfterTurnHook,
         AnswerToolCalls,
         BeforeRequestHook,
         ContinueAfterTextHook,
@@ -139,6 +141,21 @@ def offered_tool_output_version(spec: AgentSpec) -> int:
     )
 
 
+def _offers_peer_inbox(build: AgentBuild) -> bool:
+    """Use the approved surface, including eager bindings that minimal mode prepares behind Bash."""
+    minimal = build.surface.mode == "minimal"
+    # model_functions also contains wire-deferred tools, whose schemas tool search reveals later.
+    offered = build.spec.functions if minimal else build.spec.model_functions
+    reader = offered.get("read_peer_messages")
+    return (
+        reader is not None
+        and reader.registered_toolkit == "workflow_peers"
+        and reader.gate is None
+        and not reader.require_explicit_approval
+        and not (minimal and reader.direct_only)
+    )
+
+
 def agent_loop_hooks(
     build: AgentBuild,
     turn: HookTurn,
@@ -157,6 +174,20 @@ def agent_loop_hooks(
     """
     jobs = build.tool_jobs
     agent_name = build.spec.id
+    before_checkpoint: tuple[BeforeRequestHook, ...] = ()
+    after_turn: tuple[AfterTurnHook, ...] = ()
+    continue_after_text = (child_steering_continue_hook(),)
+    if _offers_peer_inbox(build):
+        inputs = turn.history_inputs or resolve_history_preparation_inputs(
+            config=turn.config,
+            history_settings=build.history_settings,
+            active_model_name=turn.model_name,
+        )
+        input_limit = inputs.execution_plan.fit_limit_tokens
+        stage, acknowledge, continue_for_mail = peer_mail_hooks(build.spec.model, input_limit)
+        before_checkpoint = (stage,)
+        after_turn = (acknowledge,)
+        continue_after_text = (*continue_after_text, continue_for_mail)
     hooks = _loop_hooks(
         turn,
         model=build.spec.model,
@@ -174,11 +205,16 @@ def agent_loop_hooks(
         job_notices_for=jobs.name if jobs is not None and jobs.depth == 0 and not jobs.inline_only else None,
         queued_notices=queued_notices,
         steering=steering,
-        before_compaction=(child_steering_before_request_hook(), deliver_peer_mail),
-        continue_after_text=(child_steering_continue_hook(), continue_for_peer_mail),
+        before_compaction=(child_steering_before_request_hook(),),
+        before_checkpoint=before_checkpoint,
+        continue_after_text=continue_after_text,
     )
     # First, so a delegated child's usage shows before a compaction the request may wait for.
-    hooks = replace(hooks, before_request=(child_usage_hook(turn.config), *hooks.before_request))
+    hooks = replace(
+        hooks,
+        before_request=(child_usage_hook(turn.config), *hooks.before_request),
+        after_turn=(*after_turn, *hooks.after_turn),
+    )
     memory_copy = turn.memory_copy
     if memory_copy is None:
         return hooks
@@ -256,6 +292,7 @@ def _loop_hooks(
     tool_hook_registry: HookRegistry | None = None,
     batch_hook_agent_name: str | None = None,
     before_compaction: tuple[BeforeRequestHook, ...] = (),
+    before_checkpoint: tuple[BeforeRequestHook, ...] = (),
     continue_after_text: tuple[ContinueAfterTextHook, ...] = (),
 ) -> LoopHooks:
     """Return the hooks of one run or resume, in the order the loop applies them before each request.
@@ -265,10 +302,10 @@ def _loop_hooks(
     compaction's sizing see the definitions the request sends; the participation gate decides next, so a reply that
     stays silent never compacts or requests; the bound approval receipt then joins the messages of a run that reads
     it, before its first request as a reader; in-turn tool-image pruning next batch-prunes older seen tool images
-    unless the route enforces strict thinking prefixes or a fallback already answered in this turn. Parent
-    steering and workflow peer mail join before mid-turn compaction sizes the request, so unread updates count
-    toward the budget but are kept verbatim. The checkpoint then saves the run as that request finds it, and again
-    before each tool batch runs. Queued-message notices follow every tool batch and a resume's entry when
+    unless the route enforces strict thinking prefixes or a fallback already answered in this turn. Parent steering
+    joins before mid-turn compaction sizes the request. After compaction, eligible workflow children stage peer mail
+    within the remaining budget. The checkpoint saves the run's settled input, and saves again before each tool
+    batch runs. Queued-message notices follow every tool batch and a resume's entry when
     ``queued_notices`` is on. A ``steering`` run can end at such a
     batch or before a model request commits; the run hears of the ended jobs of
     ``job_notices_for`` after each batch.
@@ -322,6 +359,7 @@ def _loop_hooks(
             show_tool_limit=show_tool_limit,
         ),
     )
+    before_request.extend(before_checkpoint)
     checkpoint = checkpoint_hooks(turn.storage, on_saved=acknowledge_saved_run) if turn.checkpoints else None
     if checkpoint is not None:
         before_request.append(checkpoint.before_request)

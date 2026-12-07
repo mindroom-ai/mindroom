@@ -142,13 +142,13 @@ class LoopState:
     request_template: ModelRequest
     max_tool_calls_per_turn: int | None = None
     model_call_budget: ModelCallBudget | None = None
-    # Input included in request sizing but not yet observed by a lead request.
+    # Provisional input included in request sizing but not yet accepted for replay.
     staged_message_ids: set[str] = field(default_factory=set)
     started_monotonic: float | None = None
 
     @property
     def history_messages(self) -> Sequence[Message]:
-        """Messages eligible for summaries or checkpoints, without unsent input."""
+        """Messages eligible for summaries or checkpoints, without provisional input."""
         if not self.staged_message_ids:
             return self.messages
         return [message for message in self.messages if message.id not in self.staged_message_ids]
@@ -394,56 +394,68 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
     stop_reason: LoopStopReason | None = None
     earlier_prose = False
     retry_notice: Message | None = None
-    if resumed is not None:
-        async for event in _answer_resumed(resumed, state, progress, hooks, nested_host):
-            yield event
-    while not (progress.stopped or progress.paused):
-        with _stage_retry_notice(state, retry_notice):
-            decision = await _before_request(hooks, state)
-            if isinstance(decision, EndRun):
-                stop_reason = decision.reason
-                break
-            request = state.request()
-            tracker = StreamTracker(identity)
-            turn: TurnCompleted | _SteeredBeforeOutput | _RetryEmptyOutput | None = None
-            started_prose = False
-            steer = (
-                control.stream_steer() if control is not None else hooks.stream_steer() if hooks.stream_steer else None
-            )
-            events = _stream_turn(model, request, state, tracker, hooks, steer=steer, retry_notice=retry_notice)
-            async with closing_async_stream(events):
-                async for streamed in events:
-                    # No await or break between taking the turn and asking for the next event: _stream_turn settles
-                    # the usage of a turn it still holds, and _accept_turn counts a handed-off one.
-                    if isinstance(streamed, TurnCompleted | _SteeredBeforeOutput | _RetryEmptyOutput):
-                        turn = streamed
-                    elif isinstance(streamed, TextDelta) and streamed.text and not started_prose:
-                        started_prose = True
-                        yield replace(streamed, separate=True) if earlier_prose else streamed
-                    else:
-                        yield streamed
-        if isinstance(turn, _SteeredBeforeOutput):
-            break
-        if isinstance(turn, _RetryEmptyOutput):
-            retry_notice = turn.notice
-            continue
-        assert turn is not None
-        retry_notice = None
-        message = turn.message
-        earlier_prose = earlier_prose or started_prose or bool(message.get_content_string().strip())
-        if not await _accept_response(state, progress, tracker, hooks, request, message, steer):
-            break
-        if not message.tool_calls:
-            if not await _continue_after_text(hooks, state, turn):
-                break
-            continue
-        # From here the batch is admitted and settles even if interrupted during its work.
-        batch_events = _run_tool_batch(turn, state, progress, hooks, max_tool_calls_per_turn, nested_host)
-        # A batch yields while some of its calls still run, so a consumer that closes the run closes the batch too,
-        # which stops those calls before the run stores its record.
-        async with closing_async_stream(batch_events):
-            async for event in batch_events:
+    try:
+        if resumed is not None:
+            async for event in _answer_resumed(resumed, state, progress, hooks, nested_host):
                 yield event
+        while not (progress.stopped or progress.paused):
+            with _stage_retry_notice(state, retry_notice):
+                decision = await _before_request(hooks, state)
+                if isinstance(decision, EndRun):
+                    stop_reason = decision.reason
+                    break
+                request = state.request()
+                tracker = StreamTracker(identity)
+                turn: TurnCompleted | _SteeredBeforeOutput | _RetryEmptyOutput | None = None
+                started_prose = False
+                steer = (
+                    control.stream_steer()
+                    if control is not None
+                    else hooks.stream_steer()
+                    if hooks.stream_steer
+                    else None
+                )
+                events = _stream_turn(model, request, state, tracker, hooks, steer=steer, retry_notice=retry_notice)
+                async with closing_async_stream(events):
+                    async for streamed in events:
+                        # No await or break between taking the turn and asking for the next event: _stream_turn settles
+                        # the usage of a turn it still holds, and _accept_turn counts a handed-off one.
+                        if isinstance(streamed, TurnCompleted | _SteeredBeforeOutput | _RetryEmptyOutput):
+                            turn = streamed
+                        elif isinstance(streamed, TextDelta) and streamed.text and not started_prose:
+                            started_prose = True
+                            yield replace(streamed, separate=True) if earlier_prose else streamed
+                        else:
+                            yield streamed
+            if isinstance(turn, _SteeredBeforeOutput):
+                break
+            if isinstance(turn, _RetryEmptyOutput):
+                retry_notice = turn.notice
+                continue
+            assert turn is not None
+            retry_notice = None
+            message = turn.message
+            earlier_prose = earlier_prose or started_prose or bool(message.get_content_string().strip())
+            if not await _accept_response(state, progress, tracker, hooks, request, message, steer):
+                break
+            if not message.tool_calls:
+                if not await _continue_after_text(hooks, state, turn):
+                    break
+                continue
+            # From here the batch is admitted and settles even if interrupted during its work.
+            batch_events = _run_tool_batch(turn, state, progress, hooks, max_tool_calls_per_turn, nested_host)
+            # A batch yields while some of its calls still run, so a consumer that closes the run closes the batch too,
+            # which stops those calls before the run stores its record.
+            async with closing_async_stream(batch_events):
+                async for event in batch_events:
+                    yield event
+    finally:
+        if control is not None:
+            control.discard_unsent()
+        if state.staged_message_ids:
+            # Unaccepted staged inputs still belong to their source, not the aborted turn's replay.
+            state.messages[:] = state.history_messages
+            state.staged_message_ids.clear()
     if not progress.paused and _interrupted(hooks):
         stop_reason = "interrupted"
     if state.model_call_budget is not None:

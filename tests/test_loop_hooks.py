@@ -141,8 +141,8 @@ def test_agent_and_leader_runs_install_their_hooks_in_order(tmp_path: Path) -> N
     """Both runs share one policy; the leader has no gate, job definitions, or tool search.
 
     The job definitions project first, so the participation decision and mid-turn compaction see the definitions the
-    request sends. The approval receipt, parent steering, and peer mail join the request before compaction sizes it.
-    An agent publishes child usage before any of them, and only an agent can continue for unread steering or mail.
+    request sends. The approval receipt and any parent steering join the request before mid-turn compaction sizes it.
+    An agent publishes child usage before any of them, and only an agent can continue for unread parent steering.
     """
     runtime_paths = test_runtime_paths(tmp_path)
     config = bind_runtime_paths(
@@ -167,7 +167,6 @@ def test_agent_and_leader_runs_install_their_hooks_in_order(tmp_path: Path) -> N
         "approval_receipt_hook",
         "_prune_in_turn_tool_images_hook",
         "child_steering_before_request_hook",
-        "deliver_peer_mail",
         "mid_turn_compaction_hook",
     ]
     assert _stages(leader.before_request) == [
@@ -175,10 +174,7 @@ def test_agent_and_leader_runs_install_their_hooks_in_order(tmp_path: Path) -> N
         "_prune_in_turn_tool_images_hook",
         "mid_turn_compaction_hook",
     ]
-    assert _stages(agent.continue_after_text) == [
-        "queued_notice_on_text_continuation",
-        "queued_notice_on_text_continuation",
-    ]
+    assert _stages(agent.continue_after_text) == ["queued_notice_on_text_continuation"]
     assert leader.continue_after_text == ()
     assert agent.answer_tool_calls is not None
     assert leader.answer_tool_calls is not None

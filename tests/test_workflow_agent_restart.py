@@ -153,6 +153,28 @@ async def test_restart_before_the_first_tool_call_continues_with_the_full_prompt
 
 
 @pytest.mark.asyncio
+async def test_restart_during_first_request_keeps_held_peer_mail(stack: WorkflowStack) -> None:
+    """An unanswered first request must not acknowledge mail the restarted child still needs."""
+    args, meta = {"prompt": "Review the draft", "name": "reviewer"}, {"name": "reviewer"}
+    mail = "Review the appendix first"
+    assert (await stack.result("@1", "send", {"to": "reviewer", "text": mail}))["held"]
+    model = stack.child_script([Await(asyncio.Event().wait), *answer("never")])
+    await stack.submit("@0", "agent", args, meta)
+    await stack.until(lambda: len(model.requests) == 1)
+    assert mail in _sent(stack)
+
+    await _restarted(stack, calls(tool_call("read_peer_messages", "inbox")), answer("done"))
+
+    assert await stack.result("@0", "agent", args, meta) == "done"
+    assert mail in _sent(stack, 0)
+    assert [
+        json.loads(str(message.content))
+        for message in stack.models["watcher"].requests[1].messages
+        if message.role == "tool"
+    ] == [{"messages": []}]
+
+
+@pytest.mark.asyncio
 async def test_continuation_after_a_tool_call_is_sent_the_whole_prompt_however_long(stack: WorkflowStack) -> None:
     """What the call asks for may stand at the end of a long prompt: the continued agent is sent all of it."""
     prompt = "Append a line. " + "x" * 9_000 + " Then answer with the word tide."

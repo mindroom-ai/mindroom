@@ -373,8 +373,9 @@ def main(args):
   A message sent to a name that no agent holds yet is held (`held: true`) and delivered when an agent with that name starts, so parallel start order does not matter.
   When multiple agents share a name, each gets its own copy, and `"*"` reaches every unfinished agent other than the sender.
   Sending to a name whose agents have all finished fails with `'<name>' has finished and will not read this. Use spawn() to keep an agent you want to talk to.`
-- **Delivery.** Running agents with the peer toolkit receive unread messages before their next model step without polling.
-  Mail that arrives during a final reply can prompt one extra step if the agent has requests left.
+- **Delivery.** Running agents that can read peer mail without approval receive unread messages before their next model step without polling.
+  Messages are delivered in order and acknowledged when the model answers. Mail that does not fit in the request stays unread.
+  Mail that arrives during a final reply can prompt one extra step if it fits and the agent has requests left.
   `read_peer_messages()` only returns mail the agent has not already received; use `wait_seconds` when it needs to wait for new mail.
 - **Exactly once.** Peer tool calls and script operations are keyed by their operation IDs.
   A provider retry of the same tool call returns the saved result without sending twice or advancing the cursor twice; a reused call ID in a continued turn or with different arguments is a new operation.

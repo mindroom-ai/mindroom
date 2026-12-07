@@ -1730,6 +1730,7 @@ depends_on = [
     "mindroom.history.message_content",
     "mindroom.history.mid_turn_compaction",
     "mindroom.history.native_compaction_hook",
+    "mindroom.history.policy",
     "mindroom.history.run_checkpoint",
     "mindroom.history.types",
     "mindroom.llm",
@@ -4085,9 +4086,8 @@ visibility = [
 [[interfaces]]
 from = ["mindroom.workflow_runs.peer_delivery"]
 expose = [
-    "continue_for_peer_mail",
-    "deliver_peer_mail",
     "peer_continuation_answer",
+    "peer_mail_hooks",
     "workflow_peer_engine",
     "workflow_peer_engine_scope",
 ]
@@ -4109,12 +4109,12 @@ expose = [
     "PeerUnreachableError",
     "all_messages",
     "all_state",
-    "drain_unread",
+    "ack_unread",
     "get_state",
-    "has_unread",
     "is_sandboxed_workflow_request",
     "list_peers",
     "message_edges",
+    "peek_unread",
     "peer_op_id",
     "read_call",
     "script_op",

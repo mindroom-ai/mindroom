@@ -539,7 +539,7 @@ def _before_persist_attempt(
         if record.status is RunStatus.error and record.parent_run_id is None and control is not None:
             control.settle()
         return
-    if budget is None and control is None and run_context.turn.workflow_run_id is None:
+    if budget is None and control is None:
         return
 
     controls = cli_control_calls(record.run_id)
@@ -553,19 +553,16 @@ def _before_persist_attempt(
         tool_executions=record.tools or (),
         control_calls=() if stopped else controls,
     )
-    if followup.retry_empty:
-        # The retry will not replay this run or re-read a mailbox. Keep already delivered updates as input.
-        run.retry_messages = tuple(
-            message
-            for message in record.messages
-            if not message.from_history
-            and (
-                message.meta.runtime_event == "workflow_peer"
-                or (control is not None and is_parent_steering_message(message))
+    if control is not None:
+        if followup.retry_empty:
+            # The retry will not replay this run. Keep the delivered steering as ordinary request input.
+            run.retry_messages = tuple(
+                message
+                for message in record.messages
+                if not message.from_history and is_parent_steering_message(message)
             )
-        )
-    elif control is not None and not followup.will_continue:
-        control.settle()
+        elif not followup.will_continue:
+            control.settle()
     if is_empty and budget is not None and budget.stops_response:
         discard_empty_reply_messages(record)
 
@@ -593,11 +590,7 @@ def _begin_attempt(
         usage_kind=run_context.turn.usage_kind,
     )
     budget = run.model_call_budget
-    if (
-        run_context.loop_control is not None
-        or (budget is not None and budget.limit is not None)
-        or run_context.turn.workflow_run_id is not None
-    ):
+    if run_context.loop_control is not None or (budget is not None and budget.limit is not None):
         storage = replace(
             storage,
             before_persist=partial(_before_persist_attempt, run, run_context, continuation, stream_state),

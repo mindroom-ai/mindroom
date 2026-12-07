@@ -198,6 +198,56 @@ async def test_message_to_a_name_nobody_has_yet_is_held_and_delivered_when_it_st
 
 
 @pytest.mark.asyncio
+async def test_approval_gated_peer_read_does_not_deliver_mail_implicitly(stack: WorkflowStack) -> None:
+    """Offering a gated peer tool does not let its Matrix child skip approval."""
+    stack.context.config.tool_approval = ToolApprovalConfig(
+        rules=[{"match": "read_peer_messages", "action": "require_approval"}],
+    )
+    await stack.result("@0", "send", {"to": "reviewer", "text": "Review the appendix"})
+    model = stack.child_script(answer("done"))
+    args = {"prompt": "Review the draft", "name": "reviewer"}
+    assert await stack.result("@1", "agent", args, {"name": "reviewer"}) == "done"
+    (request,) = model.requests
+    assert "read_peer_messages" in {tool.name for tool in request.tools}
+    assert not _delivered_mail(request)
+    pending = peers.read_call(
+        stack.store,
+        stack.run_id,
+        op_id="pending",
+        reader=_ref(stack, "@1"),
+        names=("reviewer", "*"),
+    )
+    assert pending is not None
+    assert [mail["text"] for mail in pending["messages"]] == ["Review the appendix"]
+
+
+@pytest.mark.asyncio
+async def test_peer_delivery_stops_at_the_first_message_that_does_not_fit(stack: WorkflowStack) -> None:
+    """Leave both the oversized message and later mail for an explicit read."""
+    config = stack.context.config
+    config.models["default"] = ModelConfig(provider="openai", id="child-model", context_window=8_000)
+    config.defaults.compaction = CompactionConfig(reserve_tokens=1_000)
+    oversized = "A long peer message. " * 4_000
+    for i, text in enumerate(("First note", oversized, "Later note")):
+        await stack.result(f"@{i}", "send", {"to": "reviewer", "text": text})
+    model = stack.child_script(answer("done"))
+    args = {"prompt": "Review the draft", "name": "reviewer"}
+    assert await stack.result("@3", "agent", args, {"name": "reviewer"}) == "done"
+    (request,) = model.requests  # No continuation: the next message still does not fit.
+    assert _delivered_mail(request) == ["First note"]
+    assert model.request_tokens(request) <= 7_000
+    pending = peers.read_call(
+        stack.store,
+        stack.run_id,
+        op_id="pending",
+        reader=_ref(stack, "@3"),
+        names=("reviewer", "*"),
+    )
+    assert pending is not None
+    assert [mail["text"] for mail in pending["messages"]] == [oversized, "Later note"]
+
+
+@pytest.mark.asyncio
 async def test_peer_mail_joins_the_request_after_tool_results_and_advances_the_tool_cursor(
     stack: WorkflowStack,
 ) -> None:
@@ -283,7 +333,7 @@ async def test_mail_during_final_text_continues_once_with_the_latest_structured_
 async def test_empty_provider_reply_retries_with_delivered_mail_and_persists_its_provenance(
     stack: WorkflowStack,
 ) -> None:
-    """The retry does not replay an empty attempt or re-read the inbox, but still sees its delivered mail."""
+    """The empty attempt leaves the mail unread for the successful retry, which then owns delivery."""
     await stack.result("@0", "send", {"to": "designer", "text": "Use green"})
     model = stack.child_script(answer(""), calls(tool_call("read_peer_messages", "read")), answer("Green it is"))
     assert await stack.result("@1", "agent", {"prompt": "Pick a color", "name": "designer"}, {"name": "designer"}) == (
@@ -296,7 +346,7 @@ async def test_empty_provider_reply_retries_with_delivered_mail_and_persists_its
         for request in model.requests
     ]
     assert all(len(batch) == 1 for batch in deliveries)
-    assert deliveries[0][0].id == deliveries[1][0].id == deliveries[2][0].id
+    assert deliveries[1][0].id == deliveries[2][0].id
     assert _tool_outputs(model.requests[-1]) == [{"messages": []}]
 
     node = stack.store.get_node(stack.run_id, "@1")
@@ -307,7 +357,28 @@ async def test_empty_provider_reply_retries_with_delivered_mail_and_persists_its
     assert record is not None
     assert [(u.kind, u.unredacted) for u in utterances(record) if "Use green" in u.unredacted] == []
     (mail,) = [u for u in utterances(record, agent_work=True) if "Use green" in u.unredacted]
-    assert (mail.kind, mail.message.id) == ("runtime", deliveries[0][0].id)
+    assert (mail.kind, mail.message.id) == ("runtime", deliveries[1][0].id)
+
+
+@pytest.mark.asyncio
+async def test_output_limit_retry_adds_new_mail_without_duplicating_the_staged_prefix(stack: WorkflowStack) -> None:
+    """A retry within the same loop can add mail, and its successful turn acknowledges both messages."""
+    await stack.result("@0", "send", {"to": "designer", "text": "Use green"})
+
+    async def add_mail() -> None:
+        await stack.result("@2", "send", {"to": "designer", "text": "Use a lighter shade"})
+
+    model = stack.child_script(
+        [Await(add_mail), TurnCompleted(message=Message(role="assistant"), stop_reason="output_limit")],
+        calls(tool_call("read_peer_messages", "read")),
+        answer("Green it is"),
+    )
+    args = {"prompt": "Pick a color", "name": "designer"}
+    assert await stack.result("@1", "agent", args, {"name": "designer"}) == "Green it is"
+    first, retry, followup = model.requests
+    assert _delivered_mail(first) == ["Use green"]
+    assert _delivered_mail(retry) == _delivered_mail(followup) == ["Use green", "Use a lighter shade"]
+    assert _tool_outputs(followup) == [{"messages": []}]
 
 
 @pytest.mark.asyncio
@@ -317,9 +388,9 @@ async def test_peer_mail_survives_compaction_until_a_request_has_seen_it(
 ) -> None:
     """Fold earlier deliveries into a summary but keep the new mail verbatim in the next request."""
     config = stack.context.config
-    config.models["default"] = ModelConfig(provider="openai", id="child-model", context_window=4_000)
+    config.models["default"] = ModelConfig(provider="openai", id="child-model", context_window=12_000)
     config.models["summary"] = ModelConfig(provider="openai", id="summary-model", context_window=16_000)
-    config.defaults.compaction = CompactionConfig(model="summary", reserve_tokens=0)
+    config.defaults.compaction = CompactionConfig(model="summary", replay_window_tokens=4_000, reserve_tokens=0)
     summary = summary_model("Report summary", default=None)
     install_model_providers(monkeypatch, {"summary": summary})
 

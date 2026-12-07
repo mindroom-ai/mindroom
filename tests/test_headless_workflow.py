@@ -50,6 +50,7 @@ from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_
 from mindroom.workflow_runs.engine import WorkflowEngine
 from mindroom.workflow_runs.limits import WorkflowLimits
 from mindroom.workflow_runs.models import TERMINAL_RUN_STATES, WorkflowRunState, new_workflow_run_id
+from mindroom.workflow_runs.peers import NodeRef, peek_unread
 from mindroom.workflow_runs.start import reserve_workflow
 from mindroom.workflow_runs.store import WorkflowRunStore, WorkflowRunStoreError
 from tests.conftest import install_model_providers
@@ -276,6 +277,62 @@ def main(args):
     assert result.usage.input_tokens > 0
     assert result.usage.output_tokens > 0
     assert result.usage.cost_unknown
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("minimal", "withheld"),
+    [(False, True), (True, False), (True, True)],
+    ids=["standard-withheld", "minimal-offered", "minimal-withheld"],
+)
+async def test_headless_peer_delivery_follows_the_offered_read_surface(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    minimal: bool,
+    withheld: bool,
+) -> None:
+    """A CLI-only peer tool can permit delivery; headless approval policy can withhold it in either mode."""
+    config = _config("workflow", "shell")
+    config["models"] = _header_config("chat")["models"]
+    if withheld:
+        config["tool_approval"] = {"rules": [{"match": "read_peer_messages", "action": "require_approval"}]}
+    source = """
+from mindroom.workflow import agent, send
+
+def main(args):
+    send("reviewer", "Review the appendix")
+    return agent("Review the draft", name="reviewer", minimal=args["minimal"])
+"""
+
+    def respond(request: httpx2.Request) -> _Reply:
+        body = json.loads(request.content)
+        tools = {tool["function"]["name"] for tool in body["tools"]}
+        assert "read_peer_messages" not in tools
+        if minimal:
+            assert "bash" in tools
+        assert ("Review the appendix" in json.dumps(body["messages"])) is not withheld
+        return "done"
+
+    wire = _provider(monkeypatch, respond)
+    async with wire.client:
+        result = await run_workflow(
+            config,
+            agent="coder",
+            storage=tmp_path,
+            source=source,
+            args={"minimal": minimal},
+            max_wall_seconds=15,
+        )
+    assert (result.state, result.result) == (WorkflowRunState.COMPLETED, "done"), result.error
+    assert len(wire.requests) == 1
+    (node,) = [node for node in result.nodes if node.name == "reviewer"]
+    reader = NodeRef(node.key, node.generation, "reviewer")
+    with (
+        closing(WorkflowRunStore(tmp_path / "control_state" / "workflow_runs" / "workflow_runs.sqlite3")) as store,
+        peek_unread(store, result.run_id, reader, ("reviewer", "*")) as unread,
+    ):
+        assert [mail["text"] for _, mail in unread] == (["Review the appendix"] if withheld else [])
 
 
 @pytest.mark.asyncio

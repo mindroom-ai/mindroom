@@ -83,7 +83,8 @@ class WorkflowPeerTools(Toolkit):
             *([self.ask_user] if human_questions else []),
         ]
         instructions = (
-            "You are inside a workflow run. Unread peer messages are delivered before your next model step. "
+            "You are inside a workflow run. When peer reads are allowed without approval, unread mail that fits "
+            "is delivered before your next model step. "
             "Use read_peer_messages(wait_seconds=...) when you need to wait for new mail; it returns only mail "
             "you have not received. Prefer short waits (10 to 30 s) in a bounded loop. Use send_peer_message(to, text) "
             "to talk with peers by name ('*' for all live peers, "
