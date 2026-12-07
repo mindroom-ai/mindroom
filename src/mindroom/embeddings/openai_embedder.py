@@ -165,15 +165,17 @@ class OpenAIEmbedder:
         A failing batch fails the whole call instead of retrying per item:
         after a batch-wide auth failure every retry repeats the same rejected
         credential and obscures the root cause.
+        The SDK must not retry under a live dispatch check it cannot call again.
         """
         vectors: list[list[float]] = []
         for batch in self._batches(texts):
             if before_dispatch is not None:
                 before_dispatch()
             try:
-                response = await self._async_sdk_client().embeddings.create(
-                    **self._request_parameters(batch, purpose=purpose),
-                )
+                client = self._async_sdk_client()
+                if before_dispatch is not None and client.max_retries:
+                    client = client.with_options(max_retries=0)
+                response = await client.embeddings.create(**self._request_parameters(batch, purpose=purpose))
             except Exception as exc:
                 raise _classified_request_error(exc, self.health_recorder) from None
             vectors.extend(_validated_embeddings(response, len(batch), self.health_recorder))

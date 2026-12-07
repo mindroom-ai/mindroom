@@ -9502,6 +9502,7 @@ visibility = [
     "mindroom.tool_jobs.execution_scope",
     "mindroom.providers.openai",
     "mindroom.providers.pipeline",
+    "mindroom.providers.registry",
     "mindroom.streaming",
     "mindroom.response_runner",
 ]
@@ -13658,6 +13659,7 @@ depends_on = [
     "mindroom.providers.openai",
     "mindroom.providers.pipeline",
     "mindroom.providers.synthetic_adapter",
+    "mindroom.tool_system.context_bound_streams",
     "mindroom.tool_system.context_scope",
     "mindroom.tool_system.runtime_context",
     "mindroom.budgets.monitor",
@@ -13684,6 +13686,7 @@ depends_on = ["mindroom.llm", "mindroom.logging_config"]
 [[modules]]
 path = "mindroom.providers.gemini"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.providers.prompt_cache_policy",
     "mindroom.constants",
     "mindroom.credentials.environment",

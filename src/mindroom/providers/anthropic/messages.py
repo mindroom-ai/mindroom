@@ -334,8 +334,8 @@ class ClaudeProvider:
         timer = TurnTimer()
         client, body = await asyncio.to_thread(self._prepare, request)
         kwargs, routing = self._dispatch_kwargs(body.kwargs, warm_cache_only=request.overrides.warm_cache_only)
+        await request.on_send(sdk_request_body(kwargs, _SDK_OPTION_KEYS))
         try:
-            await request.on_send(sdk_request_body(kwargs, _SDK_OPTION_KEYS))
             if request.compact_on_demand:
                 # The SDK's streamed accumulator drops signature_delta on compaction blocks. An explicit
                 # timeout also bypasses the SDK's high-max_tokens check for non-streaming requests.

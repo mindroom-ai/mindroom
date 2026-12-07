@@ -9,9 +9,11 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx2
 import pytest
 from google.genai.errors import APIError
 from graphiti_core.prompts.models import Message as GraphitiMessage
+from openai import AsyncOpenAI
 from pydantic import BaseModel
 
 from mindroom.ai_policy import AIPolicyError
@@ -234,6 +236,53 @@ async def test_embedder_sends_an_openai_batch_as_batch_requests() -> None:
     texts = ["x" * (index % 7 + 1) for index in range(150)]
     assert await embedder.create_batch(texts) == [[float(len(text))] for text in texts]
     assert async_client.embeddings.create.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("guarded", [True, False], ids=["live-policy", "sdk-default"])
+async def test_openai_graph_embedding_does_not_retry_below_policy_check(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    guarded: bool,
+) -> None:
+    """The SDK must not resend a guarded episode after a 429; unguarded callers keep SDK retries."""
+    sent: list[httpx2.Request] = []
+    revoked = False
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        sent.append(request)
+        if len(sent) == 1:
+            return httpx2.Response(429, json={"error": {"message": "Rate limited"}})
+        return httpx2.Response(200, json={"data": [{"embedding": [1.0]}]})
+
+    async def backoff(_self: AsyncOpenAI, **_kwargs: object) -> None:
+        nonlocal revoked
+        await asyncio.sleep(0)
+        revoked = True
+
+    def check_policy() -> None:
+        if revoked:
+            denial = AIPolicyError("embedding", "memory.embedder", ["local"], frozenset(), None)
+            raise denial
+
+    monkeypatch.setattr(AsyncOpenAI, "_sleep_for_retry", backoff)
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(respond)) as http_client:
+        sdk = AsyncOpenAI(api_key="test-key", http_client=http_client)
+        embedder = OpenAIEmbedder(
+            model="text-embedding-3-small",
+            async_client=sdk,
+            health_recorder=capture_embedder_health_recorder(),
+        )
+        graph = MindRoomEmbedder(embedder, check_policy=check_policy if guarded else None)
+        if guarded:
+            with pytest.raises(EmbedderRequestError) as limited:
+                await graph.create(["Episode text"])
+            assert limited.value.retryable
+        else:
+            assert await graph.create(["Episode text"]) == [1.0]
+
+    assert revoked is not guarded
+    assert len(sent) == (1 if guarded else 2)
 
 
 @pytest.mark.asyncio

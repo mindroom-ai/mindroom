@@ -20,6 +20,7 @@ from google.genai.errors import APIError
 from pydantic import ValidationError
 from pydantic.alias_generators import to_camel
 
+from mindroom.ai_policy import AIPolicyError
 from mindroom.constants import PROVIDER_ENV_KEYS
 from mindroom.credentials.environment import get_secret_from_env
 from mindroom.llm.errors import QUOTA_EXHAUSTED, InvalidRequest, ProviderError, ToolFreeRequestUnsupported
@@ -257,8 +258,8 @@ class GeminiProvider:
                 async for chunk in responses:
                     for event in timer.chunk(read_chunk(reply, chunk)):
                         yield event
-        except ProviderError:
-            # Media and chunk failures arrive normalized.
+        except (AIPolicyError, ProviderError):
+            # Policy denials, media and chunk failures arrive normalized.
             raise
         except Exception as error:
             failure = _provider_error(error, provider=provider)

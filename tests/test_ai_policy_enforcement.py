@@ -8,6 +8,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, Mock
 
+import httpx2
 import pytest
 from structlog.testing import capture_logs
 
@@ -51,7 +52,9 @@ from mindroom.llm.provider import ModelRequest, ModelSelected, TurnCompleted
 from mindroom.matrix_rtc import call_backends
 from mindroom.memory.shared import MemorySearchOutcome
 from mindroom.message_target import MessageTarget
-from mindroom.providers import registry
+from mindroom.providers import model_http_client, registry
+from mindroom.providers.openai import sdk_client
+from mindroom.providers.openai.adapter_common import SDKClients
 from mindroom.providers.pipeline import remote_media, retry
 from mindroom.reactive_triggers.models import (
     ReactiveTriggerRecord,
@@ -249,6 +252,58 @@ async def test_coordinator_dispatch_rechecks_policy_after_pipeline_wait(
 
     assert live is revoked
     assert len(adapter.requests) == (0 if during == "download" else 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during", ["client", "encoding"])
+async def test_coordinator_openai_dispatch_rechecks_policy_after_adapter_preparation(
+    runtime_paths: RuntimePaths,
+    monkeypatch: pytest.MonkeyPatch,
+    during: str,
+) -> None:
+    """A team policy reload can deny a real OpenAI adapter that has not yet sent the prompt."""
+    config = Config.model_validate(
+        {
+            "models": {
+                "default": {"provider": "openai", "id": "coordinator", "api": "chat_completions", "tags": ["local"]},
+            },
+            "agents": {name: {"display_name": name, "allow_ai_tags": ["local"]} for name in ("writer", "checker")},
+        },
+    )
+    live = config
+    revoked = config.model_copy(deep=True)
+    revoked.agents["checker"].allow_ai_tags = []
+    get_client = SDKClients.client
+    encode_body = sdk_client._encoded_body
+
+    async def client(clients: SDKClients) -> object:
+        nonlocal live
+        acquired = await get_client(clients)
+        await asyncio.sleep(0)
+        if during == "client":
+            live = revoked
+        return acquired
+
+    def encode(body: dict[str, object]) -> bytes:
+        nonlocal live
+        if during == "encoding":
+            live = revoked
+        return encode_body(body)
+
+    encode_mock = Mock(side_effect=encode)
+    wire = Mock(return_value=httpx2.Response(400))
+    monkeypatch.setattr(SDKClients, "client", client)
+    monkeypatch.setattr(sdk_client, "_encoded_body", encode_mock)
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(wire)) as pool:
+        monkeypatch.setattr(model_http_client, "_loop_client", lambda: pool)
+        with team_ai_policy_scope(config, ("writer", "checker")):
+            provider = registry.build_model_provider(config, runtime_paths)
+        with live_config_context(lambda: live), pytest.raises(AIPolicyError, match=r"models\.default"):
+            await drain(provider, ModelRequest(messages=(Message(role="user", content="Only if allowed"),)))
+
+    assert live is revoked
+    wire.assert_not_called()
+    assert encode_mock.call_count == (0 if during == "client" else 1)
 
 
 @pytest.mark.asyncio
