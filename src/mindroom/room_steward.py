@@ -10,6 +10,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from mindroom.constants import ROUTER_AGENT_NAME
+from mindroom.matrix.client_session import MindRoomAsyncClient
 from mindroom.matrix_identifiers import has_agent_username
 from mindroom.matrix_openid import is_eligible_local_matrix_user
 
@@ -57,7 +58,19 @@ def http_room_steward(bots: Mapping[str, AgentBot], room_id: str, runtime_paths:
     return _steward(
         (user_id, bot, room)
         for user_id, bot, room in _joined(bots, room_id)
-        if has_agent_username(user_id) and is_eligible_local_matrix_user(user_id, runtime_paths)
+        if has_agent_username(user_id)
+        and is_eligible_local_matrix_user(user_id, runtime_paths)
+        and _has_cross_signed_device(bot.client)
+    )
+
+
+def _has_cross_signed_device(client: nio.AsyncClient | None) -> bool:
+    # A startup observation is enough for election; Chat still independently verifies the device.
+    return (
+        isinstance(client, MindRoomAsyncClient)
+        and client.olm is not None
+        and bool(client.device_id)
+        and client.device_id == client.cross_signed_device_id
     )
 
 

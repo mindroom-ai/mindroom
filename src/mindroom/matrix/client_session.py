@@ -153,6 +153,7 @@ class MindRoomAsyncClient(nio.AsyncClient):
 
     _process_shutdown_transport_fenced = False
     _transport_failure_logged = False
+    cross_signed_device_id: str | None = None
     on_matrix_http_event: Callable[[nio.AuthenticatedToDeviceEvent], asyncio.Task[None] | None] | None = None
 
     def _iter_to_device(self, response: nio.SyncResponse | nio.SlidingSyncResponse) -> Iterator[_SyncItem]:

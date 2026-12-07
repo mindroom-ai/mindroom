@@ -7539,6 +7539,7 @@ visibility = [
     "mindroom.matrix.user_masquerade",
     "mindroom.matrix.users",
     "mindroom.orchestration.runtime",
+    "mindroom.room_steward",
 ]
 
 [[modules]]
@@ -8465,7 +8466,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.room_steward"
-depends_on = ["mindroom.constants", "mindroom.matrix_identifiers", "mindroom.matrix_openid"]
+depends_on = ["mindroom.constants", "mindroom.matrix.client_session", "mindroom.matrix_identifiers", "mindroom.matrix_openid"]
 
 [[modules]]
 path = "mindroom.matrix.thread_membership"
@@ -11919,6 +11920,7 @@ visibility = [
     "mindroom.desktop.session",
     "mindroom.orchestration.runtime",
     "mindroom.matrix.user_masquerade",
+    "mindroom.room_steward",
 ]
 
 [[interfaces]]
