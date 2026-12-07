@@ -141,6 +141,7 @@ async def start_desktop_bridge_session(
     control_lease_seconds: int | None = None,
     shell_auto_approve_seconds: int | None = None,
     preserved_controller_keys: frozenset[str] = frozenset(),
+    defer_legacy_import: bool = False,
     extension_hub: BrowserExtensionHub | None = None,
     approval_interlock: DesktopApprovalInterlock | None = None,
     deps: DesktopBridgeSessionDeps | None = None,
@@ -169,6 +170,7 @@ async def start_desktop_bridge_session(
             resources=resources,
             control_lease_expires_at_ms=lease_expires_at_ms,
             preserved_controller_keys=preserved_controller_keys,
+            defer_legacy_import=defer_legacy_import,
             extension_hub=extension_hub,
             approval_interlock=approval_interlock,
         )
@@ -221,6 +223,7 @@ async def _build_bridge(
     resources: AsyncExitStack,
     control_lease_expires_at_ms: int | None,
     preserved_controller_keys: frozenset[str] = frozenset(),
+    defer_legacy_import: bool = False,
     extension_hub: BrowserExtensionHub | None = None,
     approval_interlock: DesktopApprovalInterlock | None = None,
 ) -> tuple[DesktopBridge, BrowserProvider | None]:
@@ -290,6 +293,7 @@ async def _build_bridge(
 
         shell = DesktopShell(environment=await capture_login_environment(), approval_interlock=approval_interlock)
         resources.push_async_callback(shell.close)
+    journal_path = desktop_journal_path(runtime_paths.storage_root)
     bridge = DesktopBridge(
         client=client,
         provider=provider,
@@ -310,8 +314,8 @@ async def _build_bridge(
         shell=shell,
         approval_interlock=approval_interlock,
         preserved_controller_keys=preserved_controller_keys,
-        journal_path=desktop_journal_path(runtime_paths.storage_root),
-        legacy_journal_path=runtime_paths.storage_root / "desktop_bridge" / "command_journal.json",
+        journal_path=journal_path,
+        legacy_journal_path=None if defer_legacy_import else journal_path.with_name("command_journal.json"),
     )
     resources.callback(bridge.close)
     return bridge, browser

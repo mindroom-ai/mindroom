@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import stat
 import sys
 import threading
@@ -853,6 +854,55 @@ def _run_offline(
         shell_auto_approve_minutes=shell_auto_approve_minutes,
         deps=deps,
     )
+
+
+@pytest.mark.usefixtures("cli_runtime")
+@pytest.mark.parametrize("select_primary", [True, False], ids=["primary", "secondary"])
+def test_desktop_run_imports_legacy_journal_only_for_saved_primary(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    empty_selected_root: Path,
+    *,
+    select_primary: bool,
+) -> None:
+    """Choosing a saved pin never assigns the primary pin's receipts or watermarks to another pin."""
+    config = replace(_run_config(roots=(empty_selected_root,)), revision=0)
+    primary = config.controllers[0]
+    secondary = replace(primary, controller=replace(primary.controller, device_id="SECONDARY"))
+    config = replace(config, controllers=(primary, secondary))
+    primary_key, secondary_key = (controller_journal_key(entry.controller) for entry in config.controllers)
+    save_native_config(native_config_path(tmp_path), config, expected_revision=0)
+    save_desktop_session(desktop_session_path(runtime_paths(tmp_path)), SAVED_SESSION)
+    journal_path = desktop_journal_path(tmp_path)
+    legacy = journal_path.with_name("command_journal.json")
+    stale = _command("status")
+    receipt = {"request_id": "legacy", "command_fingerprint": "a" * 64, "response": None}
+    watermark = {"session_id": stale.session_id, "sequence": stale.sequence + 1}
+    legacy.write_text(json.dumps({"v": 1, "entries": [receipt], "sequence_high_watermarks": [watermark]}))
+    legacy.chmod(0o600)
+
+    class StopAfterOpen(DesktopBridge):
+        async def run(self) -> None:
+            return
+
+    monkeypatch.setattr("mindroom.desktop.bridge_session.DesktopBridge", StopAfterOpen)
+    monkeypatch.setattr("mindroom.logging_config.setup_logging", lambda **_kwargs: None)
+    run_bridge = desktop_cli._run_bridge
+
+    def imported_keys(args: list[str]) -> set[str]:
+        monkeypatch.setattr(desktop_cli, "_run_bridge", partial(run_bridge, deps=_offline_run_deps(FakeMatrixOwner())))
+        result = runner.invoke(desktop_app, args)
+        assert "A desktop worker stopped unexpectedly" in result.output, (result.output, result.exception)
+        with closing(DesktopCommandJournal.load(journal_path)) as journal:
+            keys = (primary_key, secondary_key)
+            owners = {key for key in keys if journal.get("legacy", key) is not None}
+            assert owners == {key for key in keys if journal.sequence_error(stale, key) is not None}
+            return owners
+
+    args = _RUN_ARGS[:7]
+    args[args.index("--controller-device-id") + 1] = (primary if select_primary else secondary).controller.device_id
+    assert imported_keys(args) == ({primary_key} if select_primary else set())
+    assert imported_keys(["run"]) == {primary_key}
 
 
 @pytest.mark.usefixtures("cli_runtime")

@@ -460,7 +460,7 @@ class DesktopBridge:
         self._journal = DesktopCommandJournal.load(
             self.journal_path,
             controller_key=self._primary_controller_key(),
-            legacy_path=None if self.preserved_controller_keys else self.legacy_journal_path,
+            legacy_path=self.legacy_journal_path,
         )
         if self.policy.control_lease_expires_at_ms is not None:
             remaining_seconds = max(0.0, self.policy.control_lease_expires_at_ms / 1000 - self.clock())

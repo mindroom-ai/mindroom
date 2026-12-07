@@ -10,7 +10,7 @@ import signal
 import sys
 import threading
 from collections import UserDict, UserList
-from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, closing, nullcontext, suppress
+from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from functools import partial
 from importlib.metadata import PackageNotFoundError
@@ -4134,25 +4134,6 @@ def _two_controller_bridge(
         journal_path=journal_path,
     )
     return bridge, ctrl_a, ctrl_b, policy_a, policy_b
-
-
-def test_temporary_primary_leaves_legacy_receipts_for_saved_pin(tmp_path: Path) -> None:
-    """An override cannot claim unowned legacy receipts or sequence watermarks for a different pin."""
-    legacy = tmp_path / "command_journal.json"
-    command = _command("status")
-    receipt = {"request_id": command.request_id, "command_fingerprint": "a" * 64, "response": None}
-    watermark = {"session_id": command.session_id, "sequence": command.sequence}
-    legacy.write_text(json.dumps({"v": 1, "entries": [receipt], "sequence_high_watermarks": [watermark]}))
-    legacy.chmod(0o600)
-    paths = {"journal_path": tmp_path / "commands.sqlite3", "legacy_journal_path": legacy}
-    build = partial(DesktopBridge, object(), FakeProvider(), **paths)
-    temporary = replace(_policy(), controller=replace(CONTROLLER, device_id="TEMP"))
-    with closing(build(temporary, preserved_controller_keys=frozenset({controller_journal_key(CONTROLLER)}))) as bridge:
-        assert bridge._journal.get(command.request_id) is None
-        assert bridge._journal.sequence_error(command) is None
-    with closing(build(_policy())) as bridge:
-        assert bridge._journal.get(command.request_id).command_fingerprint == "a" * 64
-        assert bridge._journal.sequence_error(command) is not None
 
 
 @pytest.mark.asyncio

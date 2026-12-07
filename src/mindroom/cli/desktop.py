@@ -937,7 +937,7 @@ def desktop_run(
     setup_logging(level=log_level.upper(), runtime_paths=runtime_paths)
     try:
         with desktop_host_lock(runtime_paths.storage_root):
-            config, preserved_controller_keys = _resolve_run_config(
+            config, preserved_controller_keys, defer_legacy_import = _resolve_run_config(
                 runtime_paths.storage_root,
                 controller_fields=(controller_user_id, controller_device_id, controller_ed25519),
                 allow_requester=allow_requester,
@@ -969,6 +969,7 @@ def desktop_run(
                     session=session,
                     config=config,
                     preserved_controller_keys=preserved_controller_keys,
+                    defer_legacy_import=defer_legacy_import,
                     allow_control=allow_control,
                     lease_minutes=lease_minutes,
                     shell_auto_approve_minutes=shell_auto_approve_minutes,
@@ -1002,8 +1003,8 @@ def _resolve_run_config(
     browser_extension: bool | None,
     browser_executable: Path | None,
     browser_timeout_seconds: int | None,
-) -> tuple[NativeDesktopConfig, frozenset[str]]:
-    """Resolve a run and identify saved pins excluded by a temporary controller override."""
+) -> tuple[NativeDesktopConfig, frozenset[str], bool]:
+    """Resolve a run, which saved pins to preserve, and whether to defer legacy receipt import."""
     from mindroom.desktop.native_config import (  # noqa: PLC0415
         NativeBrowserConfig,
         NativeCaptureConfig,
@@ -1022,6 +1023,7 @@ def _resolve_run_config(
             raise
         config = None
     saved_keys = _config_controller_keys(config)
+    saved_primary = controller_journal_key(config.controller) if config is not None and config.controllers else None
     if any(field is not None for field in controller_fields):
         user_id, device_id, fingerprint = controller_fields
         if user_id is None or device_id is None or fingerprint is None:
@@ -1090,7 +1092,8 @@ def _resolve_run_config(
             "`mindroom desktop access --allow-folder PATH` or `mindroom desktop access --shell` before `mindroom desktop run`."
         )
         raise NativeConfigError("configuration_missing", msg)
-    return config, saved_keys - _config_controller_keys(config)
+    defer_legacy_import = saved_primary is not None and saved_primary != controller_journal_key(config.controller)
+    return config, saved_keys - _config_controller_keys(config), defer_legacy_import
 
 
 def _require_saved_shell_for_auto_approval(config: NativeDesktopConfig, minutes: int | None) -> None:
@@ -1136,6 +1139,7 @@ async def _run_bridge(
     lease_minutes: int,
     shell_auto_approve_minutes: int | None = None,
     preserved_controller_keys: frozenset[str] = frozenset(),
+    defer_legacy_import: bool = False,
     http_headers: Mapping[str, str] | None = None,
     deps: _BridgeRunDeps = _DEFAULT_BRIDGE_RUN_DEPS,
 ) -> None:
@@ -1151,6 +1155,7 @@ async def _run_bridge(
         runtime_paths=runtime_paths,
         http_headers=http_headers,
         preserved_controller_keys=preserved_controller_keys,
+        defer_legacy_import=defer_legacy_import,
         control_lease_seconds=lease_minutes * 60 if allow_control else None,
         shell_auto_approve_seconds=None if shell_auto_approve_minutes is None else shell_auto_approve_minutes * 60,
         deps=deps.session,
