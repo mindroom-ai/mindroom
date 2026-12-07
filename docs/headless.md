@@ -10,21 +10,32 @@ The agent runs with its configured instructions, model, tools, memory, and subag
 
 ## Example
 
+With `OPENAI_API_KEY` in your environment, run an agent without a config file:
+
 ```python
 import asyncio
-from pathlib import Path
+
+from mindroom.headless import run_agent
+
+print(asyncio.run(run_agent("Explain what a checksum is in one sentence.", model="gpt-6.2-sol")).text)
+```
+
+Use `run_turn()` when you want to run a configured agent:
+
+```python
+import asyncio
 
 from mindroom.headless import run_turn
 
 config = {
     "administrators": ["@me:localhost"],
     "models": {"default": {"provider": "openai", "id": "gpt-6.2-sol"}},
-    "memory": "none",
+    "memory": {"backend": "none"},
     "defaults": {"allow_shell_without_worker": True},
     "agents": {"coder": {"display_name": "Coder", "tools": ["shell", "filesystem"], "delegate_to": ["coder"]}},
 }
 result = asyncio.run(
-    run_turn(config, agent="coder", prompt="Run the tests and fix what fails.", storage=Path("~/.cache/mindroom-runs"), workdir=Path(".")),
+    run_turn(config, agent="coder", prompt="Run the tests and summarize failures.", storage="~/.cache/mindroom-runs", workdir="."),
 )
 print(result.text)
 ```
@@ -79,7 +90,7 @@ It cannot be combined with `minimal=True`: workflow scripts select the mode of e
 
 ## Run an agent without a config
 
-Use `await run_agent(prompt, model="gpt-6.2-sol")` or `async with HeadlessSession.from_agent(model="gpt-6.2-sol") as session:` to build an agent without writing config.
+For multiple turns without a config, use `HeadlessSession.from_agent()` to [keep the conversation open](#keep-a-conversation-open).
 `model` is a provider model ID (passed verbatim, including any colons) with `provider="openai"` by default, or a model config mapping like `{"provider": "anthropic", "id": "..."}`.
 Pass `instructions` as a string or a sequence of strings and grant only the `tools` or in-process `toolkits` the agent needs.
 Memory and default tools are disabled, and local shell execution is not opted in.
@@ -114,14 +125,29 @@ def show(event):
         print(event.text, end="", flush=True)
 
 
-result = await run_agent("Summarize the previous example.", model="gpt-6.2-sol", schema=Summary, on_event=show)
+async def summarize(text: str):
+    return await run_agent(f"Summarize this text:\n\n{text}", model="gpt-6.2-sol", schema=Summary, on_event=show)
 ```
 
 ## Run a configured team
 
-`await run_team(config, team="reviewers", prompt="Review this proposal.")` runs one configured team turn and returns the leader's answer, with member usage included in the metadata.
-Pass the team name in `team=`, not in `run_turn(agent=...)`.
+`run_team()` runs one configured team turn and returns the leader's answer, with member usage included in the metadata.
+Pass a name from `teams` in `team=`, not in `run_turn(agent=...)`.
 In streamed events `member` is the member's configured agent name, or `None` for the leader.
+
+```python
+from mindroom.headless import HeadlessEvent, HeadlessTextDelta, run_team
+
+
+def show(event: HeadlessEvent) -> None:
+    if isinstance(event, HeadlessTextDelta):
+        print(f"{event.member or 'leader'}: {event.text}")
+
+
+async def review(config, proposal: str):
+    return await run_team(config, team="reviewers", prompt=f"Review this proposal:\n\n{proposal}", on_event=show)
+```
+
 The request limit and structured schema apply to the leader, and shared `request_headers` callbacks identify the team, not individual roster members.
 Configured workflow tools are not exposed inside headless team runs.
 Use explicit storage and `session_id` to reopen a team's conversation.
@@ -139,6 +165,29 @@ Set `approval_timeout` in positive seconds to cap the wait; a shorter rule timeo
 Keep sync callbacks short and use async callbacks that respond promptly to cancellation for waits or I/O.
 Denials, timeouts, and callback or policy failures do not execute the gated call, and the model can continue with a refusal.
 Interrupting a pending approval abandons the entire not-yet-dispatched batch.
+
+This example assumes `coder` has the `filesystem` toolkit and a [`tool_approval`](tool-approval.md) rule requires approval for `read_file`.
+
+```python
+from mindroom.headless import HeadlessApprovalDecision, HeadlessApprovalRequest, run_turn
+
+
+def approve(request: HeadlessApprovalRequest) -> bool | HeadlessApprovalDecision:
+    if request.agent == "coder" and request.tool_name == "read_file" and request.arguments.get("path") == "README.md":
+        return True
+    return HeadlessApprovalDecision(False, "Only reading README.md is approved.")
+
+
+async def summarize_readme(config):
+    return await run_turn(
+        config,
+        agent="coder",
+        prompt="Read README.md and summarize it.",
+        workdir=".",
+        on_approval=approve,
+        approval_timeout=30,
+    )
+```
 
 ## Keep a conversation open
 
@@ -194,6 +243,9 @@ Give the owner the `workflow` tool and opt in to local execution (for example, `
 Pass either inline `source` or `name`, which loads `workflows/<name>.py` from the owner's MindRoom workspace, not from `workdir`. `args` is a JSON object with finite numbers and defaults to `{}`. `workdir` changes the base for file and shell tools, not the script's workspace. A node can run the owner or an authorized `delegate_to` agent, and can select minimal mode with `agent(..., minimal=True)`. Peer messages and shared state work without a room; `ask_user`, human approvals, and room-only tools are unavailable.
 
 ```python
+import asyncio
+from pathlib import Path
+
 from mindroom.headless import run_workflow
 
 # Use the config above, with "workflow" added to coder's tools.
