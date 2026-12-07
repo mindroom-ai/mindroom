@@ -60,12 +60,16 @@ from mindroom.llm.request_context import bind_llm_request_log_context
 from mindroom.llm.runs import RunRequirement, RunStatus, ToolExecution
 from mindroom.logging_config import get_logger
 from mindroom.owner_run_options import owner_run_metadata
-from mindroom.streaming import StreamingLifecycleSuspensionError, StreamingPresentation
 from mindroom.tool_jobs.consumption import finalize_consumption, set_consumption_storage
 from mindroom.tool_jobs.execution_scope import owned_tool_execution
 from mindroom.tool_system.context_bound_streams import closing_async_stream, context_bound_async_stream
 from mindroom.tool_system.context_scope import get_tool_runtime_context
-from mindroom.tool_system.events import CollectedStreamPresentation, FailedReply
+from mindroom.tool_system.events import (
+    CollectedStreamPresentation,
+    FailedReply,
+    StreamingLifecycleSuspensionError,
+    StreamingPresentation,
+)
 from mindroom.tool_system.runtime_context import retained_runtime_attachment_ids
 from mindroom.turn_continuation import TURN_CONTINUATION_LIMIT, continuation_decision_from_tools, stopped_calls
 from mindroom.usage.storage import carry_request_usage

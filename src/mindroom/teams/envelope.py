@@ -94,6 +94,7 @@ from mindroom.tool_jobs.notices import turn_start_job_context_messages
 from mindroom.tool_jobs.settings import background_tool_jobs_enabled
 from mindroom.tool_system.context_bound_streams import closing_async_stream, context_bound_async_stream
 from mindroom.tool_system.events import FailedReply, StructuredStreamChunk
+from mindroom.tool_system.worker_routing import execution_channel
 from mindroom.turn_model import ModelScope, TurnModel, resolve_turn_model
 
 if TYPE_CHECKING:
@@ -459,6 +460,7 @@ class _TeamTurn:
         """Build the attempt's team and prepared input, and return its state with the run's event stream."""
         members = self.members_for_attempt(continuation_state)
         config = self.config
+        execution_identity = self.execution_identity
         # Resolve the runtime model once here and hand it down so the team spec and the run metadata cannot disagree.
         runtime_model = resolve_turn_model(
             config,
@@ -482,7 +484,7 @@ class _TeamTurn:
             config=config,
             runtime_paths=self.runtime_paths,
             scope_context=run.scope,
-            execution_identity=self.execution_identity,
+            execution_identity=execution_identity,
             model_name=runtime_model.model_name,
             configured_team_name=self.configured_team_name,
             timezone=self.timezone,
@@ -571,8 +573,7 @@ class _TeamTurn:
             storage=storage,
             compaction_lifecycle=self.ctx.compaction_lifecycle,
             turn_recorder=run.record,
-            wait_for_connectivity=not self.ctx.outside_matrix
-            and (self.ctx.execution_identity is None or self.ctx.execution_identity.channel == "matrix"),
+            wait_for_connectivity=execution_channel(execution_identity) == "matrix",
             on_usage_updated=on_usage_updated,
             continue_after_text=owner_effects.continue_after_text,
             on_login_fallback=attempt.login_fallback.note,
@@ -605,7 +606,7 @@ class _TeamTurn:
             team_name=self.entity_name,
             config=config,
             runtime_paths=self.runtime_paths,
-            execution_identity=self.execution_identity,
+            execution_identity=execution_identity,
             refresh_scheduler=self.spec.orchestrator.knowledge_refresh_scheduler,
         )
         return attempt, stream_with_llm_request_log_context(events, request_context=request_context)

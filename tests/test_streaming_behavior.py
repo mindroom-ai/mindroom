@@ -68,7 +68,6 @@ from mindroom.streaming import (
     PausePresentationError,
     StreamCompletion,
     StreamingDeliveryError,
-    StreamingPresentation,
     _DeliveryRequest,
     _drive_stream_delivery,
     _flush_phase_boundary_if_needed,
@@ -82,6 +81,7 @@ from mindroom.thread_utils import RoomMentionAnalysis
 from mindroom.timing import DispatchPipelineTiming
 from mindroom.tool_system.events import (
     CollectedStreamPresentation,
+    StreamingPresentation,
     StructuredStreamChunk,
     ToolTraceEntry,
     build_tool_trace_content,
