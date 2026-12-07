@@ -1992,7 +1992,7 @@ class AgentBot:
                 runtime_paths=self.runtime_paths,
                 answers_in_room=lambda room_id: self.orchestrator.http_room_steward(room_id) is self,
                 target_getter=lambda: self.orchestrator.matrix_http_target,
-                start_task=partial(create_background_task, owner=self._runtime_view),
+                start_task=partial(self.create_owned_task, name="matrix_http"),
             ).receive
             register_provider_usage_receiver(
                 client=client,

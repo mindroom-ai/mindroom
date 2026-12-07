@@ -150,16 +150,26 @@ async def test_shared_budget_covers_real_encrypted_uploads_in_flight(paths: Runt
         return nio.UploadResponse(uri), None
 
     target = MatrixHttpTarget(app, EPOCH)
-    bots = [make_bot(target, paths), make_bot(target, paths, bot_id="@mindroom_other:example.org")]
+    bots = [
+        make_bot(target, paths),
+        make_bot(target, paths, user="@bob:example.org", bot_id="@mindroom_other:example.org"),
+    ]
+    replied: asyncio.Queue[None] = asyncio.Queue()
     for bot in bots:
         bot.client.upload.side_effect = upload
+        bot.client.encrypted_to_device.side_effect = lambda *_args, **_kwargs: replied.put_nowait(None)
     tasks = [asyncio.create_task(bot.receive({**GET_REQUEST, "request_id": f"held-{i}"})) for i, bot in enumerate(bots)]
     try:
         async with asyncio.timeout(3):
             ciphertexts = dict([await started.get() for _ in bots])
             for i, bot in enumerate(bots):
                 await bot.receive({**GET_REQUEST, "request_id": f"refused-{i}"})
-                assert bot.reply()["error"]["code"] == "internal_error"
+                await replied.get()
+                response = bot.reply()
+                assert response["request_id"] == f"refused-{i}"
+                assert response["error"]["code"] == "overloaded"
+                assert response["error"]["retryable"] is True
+                assert response["error"]["retry_after_ms"] > 0
         assert started.empty()
     finally:
         release.set()
@@ -194,7 +204,9 @@ async def test_quota_exhaustion_after_bodyless_mutation_marks_outcome_unknown(pa
         del request["body_b64"]
         await bot.receive(request)
         assert mutations == ["POST"]
-        assert bot.reply()["error"]["code"] == "internal_error"
+        error = bot.reply()["error"]
+        assert error["code"] == "internal_error"
+        assert "retry_after_ms" not in error
     finally:
         target._release_bytes(32 * 1024 * 1024)
 
@@ -209,7 +221,11 @@ async def test_notice_limit_is_shared_across_devices() -> None:
         await unblock.wait()
 
     for index in range(9):
-        target.send_notice((f"@user{index}:example.org", "DEVICE", "busy"), partial(send, index))
+        target.send_notice(
+            (f"@user{index}:example.org", "DEVICE", "busy"),
+            partial(send, index),
+            start_task=asyncio.create_task,
+        )
     await asyncio.sleep(0)
     assert seen == list(range(8))
     unblock.set()

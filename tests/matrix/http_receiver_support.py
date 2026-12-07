@@ -17,7 +17,7 @@ from tests.matrix.http_wire_fixtures import HELLO_RESPONSE, MXC_BODY, POST_REQUE
 from tests.test_model_catalog_receiver import known_devices
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Coroutine
 
     from mindroom.constants import RuntimePaths
     from mindroom.matrix.http_receiver import MatrixHttpTarget
@@ -82,6 +82,7 @@ def make_bot(
     *,
     user: str = USER_ID,
     bot_id: str = BOT_ID,
+    start_task: Callable[[Coroutine[object, object, None]], asyncio.Task[None]] = asyncio.create_task,
 ) -> ReceiverBot:
     """Register a real receiver on a fake Matrix client."""
     client = AsyncMock(spec=nio.AsyncClient, user_id=bot_id)
@@ -101,7 +102,7 @@ def make_bot(
         runtime_paths=paths,
         answers_in_room=lambda room_id: room_id == ROOM_ID and bot.steward,
         target_getter=lambda: target,
-        start_task=asyncio.create_task,
+        start_task=start_task,
     ).receive
     bot = ReceiverBot(client, callback, user)
     return bot

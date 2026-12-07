@@ -66,6 +66,7 @@ _NOTICE_INTERVAL = 2.0
 _NOTICE_CONCURRENCY = 8
 _RATE_USERS = 1024
 type _Key = tuple[str, str, str]
+type _StartTask = Callable[[Coroutine[object, object, None]], asyncio.Task[None]]
 
 
 @dataclass
@@ -111,8 +112,14 @@ class MatrixHttpTarget:
         """Release a handler's reservations, including on failure and cancellation."""
         self._bytes -= size
 
-    def send_notice(self, key: _Key, send: Callable[[], Coroutine[object, object, None]]) -> None:
-        """Send a bounded refusal without occupying a request slot or flooding one device."""
+    def send_notice(
+        self,
+        key: _Key,
+        send: Callable[[], Coroutine[object, object, None]],
+        *,
+        start_task: _StartTask,
+    ) -> None:
+        """Bound refusals deployment-wide while the sending bot owns each task's lifetime."""
         now = time.monotonic()
         while self._notice_times and next(iter(self._notice_times.values())) <= now - _NOTICE_INTERVAL:
             self._notice_times.popitem(last=False)
@@ -125,7 +132,7 @@ class MatrixHttpTarget:
         ):
             return
         self._notice_times[peer] = now
-        task = asyncio.create_task(send())
+        task = start_task(send())
         self._tasks.add(task)
         self._notices += 1
 
@@ -160,7 +167,7 @@ class MatrixHttpReceiver:
     runtime_paths: RuntimePaths
     answers_in_room: Callable[[str], bool]
     target_getter: Callable[[], MatrixHttpTarget | None]
-    start_task: Callable[[Coroutine[object, object, None]], asyncio.Task[None]]
+    start_task: _StartTask
 
     def receive(self, event: nio.AuthenticatedToDeviceEvent) -> asyncio.Task[None] | None:  # noqa: C901 - trust checks precede scheduling
         """Admit an authenticated local event and schedule it on this bot's task owner."""
@@ -423,7 +430,7 @@ class MatrixHttpReceiver:
             async with asyncio.timeout(5):
                 await self._reply(event, pin, _error(target, key, code, retry_after_ms=2000))
 
-        target.send_notice(key, send)
+        target.send_notice(key, send, start_task=self.start_task)
 
 
 def _error(target: MatrixHttpTarget, key: _Key, code: str, *, retry_after_ms: int | None = None) -> HttpMatrixResponse:
