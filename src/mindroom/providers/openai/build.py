@@ -11,7 +11,6 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal
-from urllib.parse import urlsplit
 from weakref import WeakKeyDictionary
 
 from mindroom.constants import PROVIDER_ENV_KEYS
@@ -49,6 +48,7 @@ from mindroom.providers.openai.chat_wire import (
     ChatWire,
     configured_chat_native_tool_kind,
     deepseek_request_thinks,
+    is_openrouter_endpoint,
     native_tool_kind,
 )
 from mindroom.providers.openai.codex_auth import (
@@ -520,6 +520,7 @@ def _build_chat(route_key: str, model_config: ModelConfig, runtime: ProviderRunt
             route=route_key,
             system_role="developer" if identity.endpoint == OPENAI_BASE_URL_DEFAULT else "system",
             replay_reasoning_content=settings.replay_reasoning_content,
+            endpoint=identity.endpoint,
         ),
         settings=settings,
         clients=SDKClients(
@@ -813,7 +814,7 @@ def supports_tool_free_requests(model_config: ModelConfig, paths: RuntimePaths) 
     if responses_route == "codex":
         return True
     endpoint = _route_base_url(route, extra_kwargs.get("client_params"), extra_kwargs.get("base_url"), paths)
-    openrouter = route == "openrouter" or (urlsplit(endpoint).hostname or "").rstrip(".") == "openrouter.ai"
+    openrouter = is_openrouter_endpoint(route, endpoint)
     if responses_route is not None:
         # Responses tool declarations have an explicit off switch; OpenRouter can also opt into implicit search.
         if not openrouter:

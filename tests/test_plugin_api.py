@@ -433,7 +433,7 @@ _SIGNATURES = {
     "atlassian_connection_oauth_provider": "(connection)",
     "automation": "(name, *, requires_file_memory)",
     "automation_threads": "(runtime_paths)",
-    "build_model_provider": "(config, runtime_paths, model_name, *, execution_identity, purpose, budget_monitor, fallback_models)",
+    "build_model_provider": "(config, runtime_paths, model_name, *, execution_identity, purpose)",
     "build_oauth_connect_instruction": "(provider, connect_url)",
     "complete_prompt": "(provider, prompt, *, instructions, schema, overrides, tool_choice, run_id)",
     "config_plugins": "(config, runtime_paths)",
@@ -825,7 +825,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 57), "4162c1c90639eea4e547d864429fadcefb406ae586fd2419639392cc0ea26547")
+_PINNED_VERSION = ((1, 57), "c60ca72696b2e7ee893aae18e5e00a2cd93994b1a1f8ddfc2141de748f9f1d82")
 
 
 def _is_enum(obj: object) -> bool:

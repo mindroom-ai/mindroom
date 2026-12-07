@@ -4046,6 +4046,20 @@ async def test_decisions_fail_before_sending_on_routes_whose_hosted_search_alway
 
 
 @pytest.mark.asyncio
+async def test_tool_free_chat_rejects_presets_on_an_openai_compatible_openrouter_endpoint(tmp_path: Path) -> None:
+    """The Chat wire guard recognizes the endpoint even when configured as provider openai."""
+    config = {
+        **_OPENAI_CHAT,
+        "id": "openai/gpt-5@preset/writer",
+        "extra_kwargs": {"base_url": "https://openrouter.ai/api/v1/"},
+    }
+    built = _Built(tmp_path, config, _chat_reply())
+    with pytest.raises(ValueError, match="Tool-free requests cannot disable native OpenRouter presets"):
+        await _turn(built, ModelRequest(messages=[_user()], tool_choice="none"))
+    assert not built.requests
+
+
+@pytest.mark.asyncio
 async def test_a_disabled_openrouter_web_plugin_still_lets_decisions_run_without_tools(tmp_path: Path) -> None:
     plugins = [{"id": "web", "enabled": False}, {"id": "response-healing"}]
     model_config = {**_DECISION_ROUTES["openrouter"][0], "extra_kwargs": {"request_params": {"plugins": plugins}}}

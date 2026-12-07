@@ -972,6 +972,36 @@ async def test_authored_output_config_and_stop_sequences_reach_the_request(tmp_p
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["settings", "request_params", "extra_body", "extra_body_format_only"])
+async def test_anthropic_plain_text_strips_only_the_effective_output_format(tmp_path: Path, source: str) -> None:
+    """Plain text removes JSON shaping but keeps the effective effort and other authored fields."""
+    fmt = {"type": "json_schema", "schema": {"type": "object"}}
+    output = {"format": fmt, "effort": "low"} if source != "extra_body_format_only" else {"format": fmt}
+    if source == "settings":
+        kwargs = {"output_config": output}
+    elif source == "request_params":
+        kwargs = {"output_config": {"effort": "high"}, "request_params": {"output_config": output}}
+    else:
+        kwargs = {
+            "output_config": {"effort": "high"},
+            "request_params": {"extra_body": {"output_config": output, "stop_sequences": ["</answer>"]}},
+        }
+    wire = Wire(sse_reply([{"type": "text", "text": "A draft."}]))
+    provider = route_provider("anthropic", tmp_path, wire, extra_kwargs=kwargs)
+    request = ModelRequest(messages=_user())
+    await claude_turn(provider, replace(request, overrides=RequestOverrides(plain_text=True)))
+    plain = wire.body()
+    await claude_turn(provider, request)
+    regular = wire.body()
+    assert regular["output_config"] == output
+    if source == "extra_body_format_only":
+        assert "output_config" not in plain
+    else:
+        assert plain["output_config"] == {"effort": "low"}
+    assert plain.get("stop_sequences") == regular.get("stop_sequences")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("route", "model_id", "extra_kwargs", "max_tokens"),
     [

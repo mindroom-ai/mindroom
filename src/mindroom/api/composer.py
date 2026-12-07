@@ -321,11 +321,10 @@ async def rewrite_composer_text(
         try:
             async with asyncio.timeout(_REWRITE_TIMEOUT_SECONDS):
                 provider = await asyncio.to_thread(
-                    registry.build_model_provider,
+                    registry.build_composer_model_provider,
                     editor.config,
                     editor.paths,
                     model_name=model_name,
-                    purpose="chat",
                     execution_identity=build_requester_execution_identity(
                         agent_name="composer",
                         requester_id=editor.requester_id,

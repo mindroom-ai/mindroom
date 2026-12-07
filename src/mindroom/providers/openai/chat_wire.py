@@ -16,6 +16,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from functools import cache
 from typing import TYPE_CHECKING, Any, Literal
+from urllib.parse import urlsplit
 
 from mindroom.llm.errors import MALFORMED_TOOL_CALL, ProviderError, ProviderUnavailable
 from mindroom.llm.messages import tool_result_view, with_joined_system
@@ -63,6 +64,7 @@ __all__ = [
     "configured_chat_native_tool_kind",
     "deepseek_request_thinks",
     "function_definition",
+    "is_openrouter_endpoint",
     "native_tool_kind",
     "sdk_call_kwargs",
     "wraps_openrouter_gemini_tool_results",
@@ -103,6 +105,7 @@ class ChatWire:
     route: str
     system_role: Literal["system", "developer"]
     replay_reasoning_content: bool | None = None
+    endpoint: str | None = None
 
     @property
     def replays_reasoning_content(self) -> bool:
@@ -428,6 +431,11 @@ def _deepseek_thinking(params: dict[str, Any], settings: ChatSettings) -> None:
     params["extra_body"] = {"thinking": switch, **(params.get("extra_body") or {})}
 
 
+def is_openrouter_endpoint(route: str, endpoint: str | None) -> bool:
+    """Recognize either the named route or an OpenRouter host behind an OpenAI-compatible route."""
+    return route == "openrouter" or (urlsplit(endpoint or "").hostname or "").rstrip(".") == "openrouter.ai"
+
+
 def native_tool_kind(params: Mapping[str, Any], model_id: str, *, openrouter: bool = False) -> str | None:
     """Name the hosted search or tools a Chat request can run regardless of ``tool_choice``."""
     extra_body = params.get("extra_body")
@@ -581,9 +589,10 @@ def chat_request_kwargs(
             params["extra_body"] = {key: value for key, value in body.items() if key != "response_format"}
     if (
         disables_tools(tool_choice)
-        and (native := native_tool_kind(params, model_id, openrouter=wire.route == "openrouter")) is not None
+        and (native := native_tool_kind(params, model_id, openrouter=is_openrouter_endpoint(wire.route, wire.endpoint)))
+        is not None
     ):
-        msg = f"Participation decisions cannot disable native {native}"
+        msg = f"Tool-free requests cannot disable native {native}"
         raise ValueError(msg)
     wrap_gemini_tool_results = wraps_openrouter_gemini_tool_results(wire, params, model_id)
     params = {

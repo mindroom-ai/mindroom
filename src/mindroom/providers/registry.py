@@ -69,6 +69,7 @@ if TYPE_CHECKING:
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 __all__ = [
+    "build_composer_model_provider",
     "build_model_provider",
     "check_extra_kwargs",
     "configured_model",
@@ -212,18 +213,52 @@ def build_model_provider(
     *,
     execution_identity: ToolExecutionIdentity | None = None,
     purpose: AIPurpose = "chat",
+) -> ModelProvider:
+    """Build a configured provider with its full request pipeline and configured fallbacks.
+
+    ``execution_identity`` scopes Codex and Kimi sessions and Claude Code and GitHub Copilot processes.
+    Raises ``ValueError`` for an unknown model, unsupported provider, or unsupported provider settings.
+    """
+    return _build_model_provider(
+        config,
+        runtime_paths,
+        model_name,
+        execution_identity=execution_identity,
+        purpose=purpose,
+    )
+
+
+def build_composer_model_provider(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    model_name: str,
+    *,
+    execution_identity: ToolExecutionIdentity,
+    budget_monitor: BudgetMonitor | None,
+    fallback_models: Sequence[str],
+) -> ModelProvider:
+    """Build a composer provider using its filtered fallback chain and the requester's detached budget monitor."""
+    return _build_model_provider(
+        config,
+        runtime_paths,
+        model_name,
+        execution_identity=execution_identity,
+        purpose="chat",
+        budget_monitor=budget_monitor,
+        fallback_models=fallback_models,
+    )
+
+
+def _build_model_provider(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    model_name: str = "default",
+    *,
+    execution_identity: ToolExecutionIdentity | None = None,
+    purpose: AIPurpose = "chat",
     budget_monitor: BudgetMonitor | None = None,
     fallback_models: Sequence[str] | None = None,
 ) -> ModelProvider:
-    """Return the provider for the model configured as ``model_name``, with the full request pipeline.
-
-    ``execution_identity`` scopes Codex and Kimi prompt-cache and session keys, and Claude Code and GitHub Copilot
-    processes. Detached callers may explicitly supply their budget monitor for fallback admission.
-    Raises ``ValueError`` for an unknown model name, an unsupported provider, or ``extra_kwargs`` its route
-    does not accept. A model with ``fallbacks`` answers through its fallback chain (``_fallback_chain``), whose
-    providers are built on first use. Callers with request-specific constraints can supply the remaining eligible
-    references in order via ``fallback_models``; policy and budget checks still apply at failover.
-    """
     bound_scope = current_ai_policy_scope()
     provider = _build_single_provider(
         config,
