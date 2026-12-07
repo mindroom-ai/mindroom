@@ -101,6 +101,11 @@ async def _wait_for_launch_task(launch_task: asyncio.Task[ScriptRunRecord]) -> N
         logger.debug("script_check launch failed during cleanup", exc_info=True)
 
 
+def _consume_detached_launch_exception(task: asyncio.Task[ScriptRunRecord]) -> None:
+    if not task.cancelled() and (exc := task.exception()) is not None:
+        logger.debug("script_check detached launch failed", exc_info=exc)
+
+
 async def _retire_and_prune(
     manager: ScriptRunManager,
     run_id: str,
@@ -108,9 +113,13 @@ async def _retire_and_prune(
     reason: str | None,
     launch_task: asyncio.Task[ScriptRunRecord] | None = None,
 ) -> None:
+    launch_consumed = False
+
     async def _run() -> None:
+        nonlocal launch_consumed
         if launch_task is not None:
             await _wait_for_launch_task(launch_task)
+            launch_consumed = True
         try:
             if reason is not None:
                 with contextlib.suppress(ScriptRunNotFoundError):
@@ -133,6 +142,13 @@ async def _retire_and_prune(
         if launch_task is not None:
             launch_task.cancel()
         raise
+    finally:
+        # A cancelled cleanup wait can leave the shielded launch running.
+        if launch_task is not None and not launch_consumed:
+            if launch_task.done():
+                _consume_detached_launch_exception(launch_task)
+            else:
+                launch_task.add_done_callback(_consume_detached_launch_exception)
 
 
 def _failed_tick(
@@ -489,7 +505,12 @@ class _ScriptCheckRunner:
                 timeout=min(_PREPARE_TIMEOUT_SECONDS, float(timeout_seconds)),
             )
         except TimeoutError:
-            return _failed_tick("timeout", "Script check preparation timed out.", run_id=run_id)
+            return ScriptCheckTickOutcome(
+                status="deferred",
+                run_id=run_id,
+                error_code="prepare_timeout",
+                error_message="Script check preparation timed out.",
+            )
         if isinstance(prepared, ScriptCheckTickOutcome):
             return prepared
         manager, context, source_spec = prepared

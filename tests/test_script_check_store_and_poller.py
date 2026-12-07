@@ -574,12 +574,14 @@ async def test_script_check_poller_outcomes_and_health_streaks(tmp_path: Path) -
             ),
             ScriptCheckTickOutcome(status="unauthorized", run_id="r5", error_code="owner_not_authorized"),
             ScriptCheckTickOutcome(status="deferred"),
+            ScriptCheckTickOutcome(status="error", error_code="launch_timeout", error_message="Launch timed out."),
             ScriptCheckTickOutcome(
                 status="unauthorized",
                 error_code="owner_not_authorized",
                 error_message="Access denied.",
             ),
             ScriptCheckTickOutcome(status="ok"),
+            ScriptCheckTickOutcome(status="error", error_code="timeout"),
             ScriptCheckTickOutcome(status="error", error_code="timeout"),
         ],
     )
@@ -639,13 +641,9 @@ async def test_script_check_poller_outcomes_and_health_streaks(tmp_path: Path) -
     assert message.startswith("Timed out: api_key=")
     assert "placeholder-secret" not in message
     assert len(message) <= _MAX_SCRIPT_CHECK_ERROR_MESSAGE_CHARS
-    (failure,) = store.list_due_health_notices()
-    assert (failure.streak_id, failure.error_code, failure.error_message) == (
-        cp_err.active_error_streak_id,
-        "timeout",
-        message,
-    )
-    assert enqueued_cb.call_count == 2
+    assert cp_err.active_error_streak_id is None
+    assert store.list_due_health_notices() == []
+    assert enqueued_cb.call_count == 1
     assert {
         "event": "script_check tick failed",
         "log_level": "warning",
@@ -658,28 +656,76 @@ async def test_script_check_poller_outcomes_and_health_streaks(tmp_path: Path) -
 
     assert await poller.poll_due_once(now=5000.0) == 0
     cp_unauth = _req_cp(store, "sc_ok")
-    assert cp_unauth.active_error_streak_id == failure.streak_id
-    assert store.list_due_health_notices() == [failure]
     assert (cp_unauth.consecutive_errors, cp_unauth.last_error_code) == (1, "owner_not_authorized")
     assert cp_unauth.last_error_message is None  # A new code must not inherit the previous message.
     assert await poller.poll_due_once(now=5300.0) == 0
-    assert _req_cp(store, "sc_ok").active_error_streak_id == failure.streak_id
+    cp_def = _req_cp(store, "sc_ok")
+    assert (cp_def.consecutive_errors, cp_def.active_error_streak_id) == (1, None)
+    assert store.list_due_health_notices() == []
+
     assert await poller.poll_due_once(now=5400.0) == 0
-    assert _req_cp(store, "sc_ok").last_error_message == "Access denied."
-    assert await poller.poll_due_once(now=5600.0) == 0
+    cp_err = _req_cp(store, "sc_ok")
+    (failure,) = store.list_due_health_notices()
+    assert (cp_err.consecutive_errors, cp_err.active_error_streak_id) == (2, failure.streak_id)
+    assert enqueued_cb.call_count == 2
+    assert (failure.error_code, failure.error_message) == ("launch_timeout", "Launch timed out.")
+
+    assert await poller.poll_due_once(now=5900.0) == 0
+    cp_unauth = _req_cp(store, "sc_ok")
+    assert (cp_unauth.active_error_streak_id, cp_unauth.last_error_message) == (failure.streak_id, "Access denied.")
+    assert store.list_due_health_notices() == [failure]
+    assert await poller.poll_due_once(now=6100.0) == 0
     recovered = _req_cp(store, "sc_ok")
     assert recovered.consecutive_errors == 0
     assert recovered.last_error_code is recovered.last_error_message is recovered.active_error_streak_id is None
     (recovery,) = store.list_due_health_notices()
-    assert (recovery.id, recovery.recovered_at, enqueued_cb.call_count) == (failure.id, 5600.0, 3)
+    assert (recovery.id, recovery.recovered_at, enqueued_cb.call_count) == (failure.id, 6100.0, 3)
 
-    assert await poller.poll_due_once(now=6000.0) == 0
+    assert await poller.poll_due_once(now=6400.0) == 0
+    assert enqueued_cb.call_count == 3
+    assert await poller.poll_due_once(now=6700.0) == 0
     assert store.list_due_health_notices() == [recovery]
     assert store.delete_health_notice(recovery.id)
     (second,) = store.list_due_health_notices()
     assert second.streak_id != recovery.streak_id
     assert second.recovered_at is None
     assert enqueued_cb.call_count == 4
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("persistent", [False, True], ids=["transient", "persistent"])
+async def test_script_check_failure_notice_threshold_survives_restart(tmp_path: Path, *, persistent: bool) -> None:
+    """An isolated failure is silent; the second failure opens a notice even after restart."""
+    paths = _paths(tmp_path, allow_local=True)
+    cfg = _cfg(paths, allow_local=True)
+    store = ReactiveTriggerStore(paths)
+    store.create_trigger(_sc_rule(), initial_script_check_checkpoint=_sc_cp())
+    error = ScriptCheckTickOutcome(status="error", error_code="launch_timeout")
+    outcomes = iter((error, error if persistent else ScriptCheckTickOutcome(status="ok")))
+
+    async def runner(*_args: object) -> ScriptCheckTickOutcome:
+        return next(outcomes)
+
+    def new_poller(store: ReactiveTriggerStore) -> ScriptCheckPoller:
+        return ScriptCheckPoller(store=store, config_provider=lambda: cfg, runtime_paths=paths, tick_runner=runner)
+
+    assert await new_poller(store).poll_due_once(now=1000.0) == 0
+    first = _req_cp(store, "sc_1")
+    first_notices = store.list_due_health_notices()
+
+    store = ReactiveTriggerStore(paths)
+    assert await new_poller(store).poll_due_once(now=1600.0) == 0
+    second = _req_cp(store, "sc_1")
+    notices = store.list_due_health_notices()
+    if persistent:
+        (failure,) = notices
+        assert (failure.created_at, failure.streak_id) == (1600.0, second.active_error_streak_id)
+        assert failure.recovered_at is None
+        assert second.consecutive_errors == 2
+    else:
+        assert notices == []
+        assert (second.consecutive_errors, second.active_error_streak_id) == (0, None)
+    assert (first.consecutive_errors, first.active_error_streak_id, first_notices) == (1, None, [])
 
 
 @pytest.mark.parametrize("renew", [False, True], ids=["disable-and-reenable", "expiry-renewal"])

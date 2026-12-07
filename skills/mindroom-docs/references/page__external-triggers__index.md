@@ -219,7 +219,8 @@ Set `triggers.script_check_runtime` to choose how new checks run.
 Monty checks cannot access the host filesystem or network directly; use permitted `tool()` calls instead.
 The runtime is saved when the watch is created and never changed during a tick; existing watches without a saved runtime keep using CPython.
 
-`watch_script` and [`watch_pr`](#watching-github-pull-requests-actionwatch_pr) post one passive notice on the first poll failure in a streak and one on the next successful poll.
+`watch_script` posts a passive failure notice on the second consecutive poll failure; [`watch_pr`](#watching-github-pull-requests-actionwatch_pr) posts on the first.
+In either case, the next successful poll triggers one recovery notice.
 Failure details are redacted. Notices go to the configured thread or, with `new_thread=True`, the room timeline.
 They don't wake agents, reopen threads, or count as firings. Deferred checks, access denials, and GitHub rate limits don't start or end a failure streak.
 
