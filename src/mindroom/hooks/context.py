@@ -279,7 +279,7 @@ class HookContextSupport:
             return steward
         return chain_hook_room_state_queriers(client, steward)
 
-    def room_state_events_querier(self) -> HookRoomStateEventsQuerier:
+    def room_state_events_querier(self) -> HookRoomStateEventsQuerier:  # privata: ignore — hook binding API
         """Read state events as this bot first, then as the room's steward if needed."""
         client = self.runtime.client
         steward = _steward_state_events_querier(self.runtime.orchestrator)
