@@ -3582,8 +3582,11 @@ def test_sandbox_runner_applies_shell_path_prepend_override(
     assert response.status_code == 200
     data = response.json()
     assert data["ok"] is True
-    assert data["result"].startswith("/opt/custom/bin:/opt/worker/bin:")
-    assert data["result"].endswith("/usr/local/bin:/usr/bin:/bin")
+    *path_entries, launcher_bin = data["result"].split(os.pathsep)
+    assert path_entries == ["/opt/custom/bin", "/opt/worker/bin", "/usr/local/bin", "/usr/bin", "/bin"]
+    assert (
+        Path(launcher_bin) == sandbox_runner_module.app_runtime_paths(runner_client.app).storage_root / "agent_cli_bin"
+    )
 
 
 @pytest.mark.usefixtures("restored_builtin_tools")

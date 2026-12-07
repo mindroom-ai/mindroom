@@ -12,13 +12,14 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, get_args
 
+from mindroom.agent_cli_launchers import append_agent_cli_path
 from mindroom.constants import (
     RuntimePaths,
     shell_execution_runtime_env_values,
     shell_extra_env_values,
 )
 from mindroom.path_confinement import MAX_READ_BYTES, resolve_path_within_root
-from mindroom.runtime_env_policy import SANDBOX_RUNTIME_ENV_BY_KEY
+from mindroom.runtime_env_policy import SANDBOX_RUNTIME_ENV_BY_KEY, scrub_active_service_venv_env
 from mindroom.shared_directories.tool_roots import no_shared_directory_roots
 from mindroom.shell.background_log import BackgroundLogPolicy
 from mindroom.shell.background_scope import current_shell_background_scope
@@ -220,6 +221,15 @@ def _terminal_cwd(base_dir: Path | None, cwd: str | None) -> str | None:
     if folder is None or not folder.is_dir():
         raise TerminalError(400, "A terminal starts only in a folder inside the workspace.")
     return str(folder)
+
+
+def _launch_env(env: dict[str, str], cwd: str | None, *, launcher_storage_root: Path | None = None) -> dict[str, str]:
+    # Relative entries were left intact when composing the command environment.
+    env = scrub_active_service_venv_env(env, cwd=Path(cwd).resolve() if cwd is not None else Path.cwd())
+    # Append after scrubbing so an exhausted PATH gets its system fallback first.
+    if launcher_storage_root is not None and (path := env.get("PATH")) is not None:
+        env["PATH"] = append_agent_cli_path(launcher_storage_root, path)
+    return env
 
 
 def _shell_directory_writable(directory: Path) -> bool:
@@ -559,10 +569,12 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                 raise TerminalError(400, "A local sandboxed shell cannot start a persistent terminal.")
             env = self._command_env(process_environ, interactive=True)
             env.update(TERM="xterm-256color", PROMPT_COMMAND=PROMPT_COMMAND, INPUTRC="/dev/null")
+            launch_cwd = _terminal_cwd(self.base_dir, cwd)
+            launcher_storage_root = self._runtime_paths.storage_root if self._in_sandbox_request else None
             return TerminalLaunch(
                 argv=("bash", "--noprofile", "--norc", "-i"),
-                env=env,
-                cwd=_terminal_cwd(self.base_dir, cwd),
+                env=_launch_env(env, launch_cwd, launcher_storage_root=launcher_storage_root),
+                cwd=launch_cwd,
             )
 
         def command_launch(
@@ -588,8 +600,11 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                 msg = "workdir must be a string path."
                 raise ValueError(msg)
             env = self._command_env(process_environ)
+            cwd = self._resolve_workdir(workdir, env)
+            launcher_storage_root = self._runtime_paths.storage_root if self._in_sandbox_request else None
+            env = _launch_env(env, cwd, launcher_storage_root=launcher_storage_root)
             argv = shell_subprocess_args(normalize_shell_args(call["args"]), env)
-            launch = TerminalLaunch(argv=tuple(argv), env=env, cwd=self._resolve_workdir(workdir, env))
+            launch = TerminalLaunch(argv=tuple(argv), env=env, cwd=cwd)
             return launch, shell_call_timeout(kill_after)
 
         def _refusal(self, *, named_worker: bool) -> str | None:
@@ -802,10 +817,20 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                 # A sandboxed tilde never selects the host HOME as cwd.
                 cwd_env = {"HOME": str(local_policy.workspace)} if local_policy else subprocess_env
                 cwd = self._resolve_workdir(workdir, cwd_env)
-            except ValueError as exc:
+                subprocess_env = (
+                    await asyncio.to_thread(
+                        _launch_env,
+                        subprocess_env,
+                        cwd,
+                        launcher_storage_root=self._runtime_paths.storage_root,
+                    )
+                    if self._in_sandbox_request and local_policy is None and "PATH" in subprocess_env
+                    else _launch_env(subprocess_env, cwd)
+                )
+            except (OSError, ValueError) as exc:
                 refused = _not_started(f"Error: {exc}")
                 # Structured workflow calls need the not-started metadata in the result.
-                if named_worker and not structured_result_requested():
+                if isinstance(exc, ValueError) and named_worker and not structured_result_requested():
                     raise
                 return refused
             argv = shell_subprocess_args(command_args, subprocess_env)

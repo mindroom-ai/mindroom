@@ -536,8 +536,23 @@ expose = [
 ]
 
 [[modules]]
+path = "mindroom.agent_cli_launchers"
+depends_on = []
+visibility = [
+    "mindroom.agent_cli.shell_access",
+    "mindroom.api.sandbox_runner_scripts",
+    "mindroom.script_runs.manager",
+    "mindroom.tools.shell",
+]
+
+[[interfaces]]
+from = ["mindroom.agent_cli_launchers"]
+expose = ["append_agent_cli_path", "local_agent_cli_bin_dir"]
+
+[[modules]]
 path = "mindroom.agent_cli.shell_access"
 depends_on = [
+    "mindroom.agent_cli_launchers",
     "mindroom.tool_system.settings",
     "mindroom.agent_cli.shell_contract",
     "mindroom.tool_system.agent_tools",
@@ -3753,6 +3768,8 @@ depends_on = [
 [[modules]]
 path = "mindroom.api.sandbox_runner_scripts"
 depends_on = [
+    "mindroom.agent_cli_launchers",
+    "mindroom.runtime_env_policy",
     "mindroom.bounded_bytes",
     "mindroom.path_confinement",
     "mindroom.api.sandbox_env_assembly",
@@ -17263,6 +17280,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.tools.shell"
 depends_on = [
+    "mindroom.agent_cli_launchers",
     "mindroom.shell.local_sandbox",
     "mindroom.shared_directories.tool_roots",
     "mindroom.tool_jobs.control",
@@ -20348,6 +20366,7 @@ expose = ["capture", "hold"]
 [[modules]]
 path = "mindroom.script_runs.manager"
 depends_on = [
+    "mindroom.agent_cli_launchers",
     "mindroom.ai_policy",
     "mindroom.background_tasks",
     "mindroom.config.resolution",
@@ -20357,6 +20376,7 @@ depends_on = [
     "mindroom.logging_config",
     "mindroom.origins",
     "mindroom.path_confinement",
+    "mindroom.runtime_env_policy",
     "mindroom.script_runs.launch_contract",
     "mindroom.script_runs.models",
     "mindroom.script_runs.policy",
