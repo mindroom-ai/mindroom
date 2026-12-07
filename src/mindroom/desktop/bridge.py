@@ -125,7 +125,7 @@ if TYPE_CHECKING:
     import nio
     from nio import AuthenticatedToDeviceEvent
 
-    from mindroom.desktop.accessibility import AccessibilityState
+    from mindroom.desktop.accessibility import AccessibilityState, DesktopAppScope
     from mindroom.desktop.command_journal import DesktopCommandJournalEntry
     from mindroom.desktop.protocol import EncryptedDesktopMedia
     from mindroom.desktop.shell import DesktopApprovalInterlock, DesktopShellRequest
@@ -1105,7 +1105,7 @@ class DesktopBridge:
         )
         scope = (
             desktop_app_scope(
-                lambda: self._computer_scope(controller_key),
+                lambda: self._app_scope(controller_key),
                 input_refusal=lambda app_id: self._app_input_refusal(app_id, controller_key),
             )
             if command.action in DESKTOP_APP_ACTIONS or command.action == "list_apps"
@@ -2643,7 +2643,7 @@ class DesktopBridge:
         status: dict[str, object] = {
             "gui_mode": "control" if control_available else "observe_only",
             "control_available": control_available,
-            "control_scope": "computer" if self._computer_scope(controller_key) else "saved_apps",
+            "control_scope": "computer" if self._app_scope(controller_key) == "computer" else "saved_apps",
             "allowed_app_count": len(self.policy.allowed_app_ids),
             "browser_enabled": self.policy.browser_enabled,
             "gui_available": resolved_gui_available,
@@ -2767,14 +2767,21 @@ class DesktopBridge:
             items = list(self._control_grants.items())
         return any(self._grant_active(grant) for key, grant in items if key in self._controllers)
 
-    def _computer_scope(self, controller_key: str | None = None) -> bool:
-        """Report whether live control reaches every app; expiry, Revoke, and stop all return to the saved apps."""
+    def _app_scope(self, controller_key: str | None) -> DesktopAppScope:
+        """Read the current app scope and distinguish HUD Stop from other returns to saved apps."""
         with self._control_lock:
             if controller_key is not None:
                 grant = self._control_grants.get(controller_key)
-                return grant is not None and grant.computer and self._grant_active(grant)
+                if grant is not None and grant.computer and self._grant_active(grant):
+                    return "computer"
+                return (
+                    "computer_control_ended" if controller_key in self._revoked_computer_controllers else "saved_apps"
+                )
             items = list(self._control_grants.items())
-        return any(grant.computer and self._grant_active(grant) for key, grant in items if key in self._controllers)
+        any_computer = any(
+            grant.computer and self._grant_active(grant) for key, grant in items if key in self._controllers
+        )
+        return "computer" if any_computer else "saved_apps"
 
     def _app_access_refusal(
         self,
@@ -2783,14 +2790,12 @@ class DesktopBridge:
         *,
         check_screen: bool = True,
     ) -> AppAccessRefusal | None:
-        with self._control_lock:
-            all_apps = self._computer_scope(controller_key)
-            computer_control_ended = controller_key in self._revoked_computer_controllers
+        scope = self._app_scope(controller_key)
         return app_access_refusal(
             app_id,
             allowed_app_ids=self.policy.allowed_app_ids,
-            all_apps=all_apps,
-            computer_control_ended=computer_control_ended,
+            all_apps=scope == "computer",
+            computer_control_ended=scope == "computer_control_ended",
             check_screen=check_screen,
         )
 
@@ -2802,7 +2807,8 @@ class DesktopBridge:
             )
 
     def _observation_allowed(self, app_id: str, controller_key: str) -> bool:
-        return app_targetable(app_id, self.policy.allowed_app_ids, all_apps=self._computer_scope(controller_key))
+        all_apps = self._app_scope(controller_key) == "computer"
+        return app_targetable(app_id, self.policy.allowed_app_ids, all_apps=all_apps)
 
     def _scope_observation_reply(
         self,

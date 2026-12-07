@@ -539,9 +539,12 @@ class DesktopApp:
         return {"id": self.app_id, "name": self.name, "running": self.running}
 
 
+type DesktopAppScope = Literal["saved_apps", "computer", "computer_control_ended"]
+
+
 @dataclass(frozen=True, slots=True)
 class _CommandAppScope:
-    computer_scope: Callable[[], bool]
+    query_scope: Callable[[], DesktopAppScope]
     input_refusal: Callable[[str], AppAccessRefusal | str | None] | None
 
 
@@ -550,22 +553,26 @@ _app_scope: ContextVar[_CommandAppScope | None] = ContextVar("desktop_app_scope"
 
 @contextmanager
 def desktop_app_scope(
-    computer_scope: Callable[[], bool],
+    query_scope: Callable[[], DesktopAppScope],
     *,
     input_refusal: Callable[[str], AppAccessRefusal | str | None] | None = None,
 ) -> Iterator[None]:
     """Bind live observation and input policy to this command and its asyncio.to_thread workers."""
-    token = _app_scope.set(_CommandAppScope(computer_scope, input_refusal))
+    token = _app_scope.set(_CommandAppScope(query_scope, input_refusal))
     try:
         yield
     finally:
         _app_scope.reset(token)
 
 
-def _computer_scope_active() -> bool:
+def _live_app_scope() -> DesktopAppScope:
     """Read live scope at the point of use, defaulting to saved apps outside a bridge command."""
     scope = _app_scope.get()
-    return scope is not None and scope.computer_scope()
+    return scope.query_scope() if scope is not None else "saved_apps"
+
+
+def _computer_scope_active() -> bool:
+    return _live_app_scope() == "computer"
 
 
 def app_access_refusal(
@@ -3702,10 +3709,12 @@ class _ScreenshotOnlyAccessibilityBackend:
 
 
 def _require_allowed_app(app_id: str, allowed_app_ids: frozenset[str]) -> None:
+    scope = _live_app_scope()
     if refusal := app_access_refusal(
         app_id,
         allowed_app_ids=allowed_app_ids,
-        all_apps=_computer_scope_active(),
+        all_apps=scope == "computer",
+        computer_control_ended=scope == "computer_control_ended",
         check_screen=False,
     ):
         raise AccessibilityError(refusal)
@@ -4241,6 +4250,7 @@ __all__ = [
     "AttachedSheetCapture",
     "BoundedBackoff",
     "DesktopApp",
+    "DesktopAppScope",
     "DesktopRect",
     "DesktopWindowInfo",
     "ElementActionTarget",

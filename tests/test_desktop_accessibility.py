@@ -1039,7 +1039,7 @@ async def test_all_apps_backend_lists_and_admits_every_running_app_but_mindroom(
     with pytest.raises(AccessibilityError, match="allowlist"):
         backend.get_app_state(PRIMARY_SCREEN_APP_ID)
     live = True
-    with desktop_app_scope(lambda: live):
+    with desktop_app_scope(lambda: "computer" if live else "saved_apps"):
         assert [app.to_result() for app in backend.list_apps()] == [
             {"id": "com.example.Editor", "name": "com.example.Editor", "running": False},
             {"id": "com.example.Terminal", "name": "com.example.Terminal", "running": True},
@@ -1065,7 +1065,7 @@ def test_screenshot_only_backend_reaches_the_primary_screen_only_in_computer_sco
 
     with pytest.raises(AccessibilityError, match="allowlist"):
         backend.get_app_state(PRIMARY_SCREEN_APP_ID)
-    with desktop_app_scope(lambda: True):
+    with desktop_app_scope(lambda: "computer"):
         assert [app.app_id for app in backend.list_apps()] == ["com.example.Editor", PRIMARY_SCREEN_APP_ID]
         assert backend.get_app_state(PRIMARY_SCREEN_APP_ID).app_id == PRIMARY_SCREEN_APP_ID
         with pytest.raises(AccessibilityError, match="only on macOS"):

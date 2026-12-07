@@ -1709,13 +1709,36 @@ async def test_window_typing_stops_at_live_policy_boundary(
         bridge.close()
 
 
+def _assert_element_typing_scope_refusal(
+    response: DesktopResponse,
+    error: AccessibilityError,
+    *,
+    hud_stop: bool,
+    input_posted: bool,
+) -> None:
+    assert type(error) is (AccessibilityActionOutcomeUnknownError if input_posted else AccessibilityError)
+    assert error.refusal is not None
+    if hud_stop:
+        assert error.refusal.reason == "computer_control_ended"
+        expected = "Whole-computer control is no longer active. Ask the user to resume control."
+    else:
+        assert error.refusal.reason == "allowlist"
+        expected = "Desktop command must target an application in the local allowlist."
+    assert "state" not in response.result
+    _assert_typing_blocked(response, expected, input_posted=input_posted)
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["type_text", "batch"])
+@pytest.mark.parametrize("ending", ["hud_stop", "scoped_revoke", "narrow_scope"])
 @pytest.mark.parametrize("chunks_before_revoke", [0, 1])
 async def test_element_typing_preserves_policy_refusal_when_live_grant_ends(
     monkeypatch: pytest.MonkeyPatch,
+    action: str,
+    ending: str,
     chunks_before_revoke: int,
 ) -> None:
-    """Revoking access to an unsaved app denies the next chunk, even if focus did not change."""
+    """Stop typing to an unsaved app and distinguish HUD Stop from a change to the allowlist scope."""
     transport = _stub_bridge_transport(monkeypatch)
     bridge, _ = _make_macos_chunked_input_bridge(monkeypatch)
     assert isinstance(bridge.provider, PyAutoGuiDesktopProvider)
@@ -1731,7 +1754,12 @@ async def test_element_typing_preserves_policy_refusal_when_live_grant_ends(
         assert text == "".join(chunks)
         for chunk in chunks:
             if len(posted) == chunks_before_revoke:
-                bridge.revoke_local_control()
+                if ending == "hud_stop":
+                    bridge.revoke_local_control()
+                elif ending == "scoped_revoke":
+                    bridge.revoke_local_control(controller_key=controller_journal_key(_CONTROLLER))
+                else:
+                    bridge.grant_local_control(60)
             try:
                 before_chunk()
             except AccessibilityError as exc:
@@ -1745,26 +1773,27 @@ async def test_element_typing_preserves_policy_refusal_when_live_grant_ends(
         await _handle(bridge, _event(_command("get_app_state", request_id="app-read", sequence=1, parameters=target)))
         state = _response(transport).result["state"]
         field_ref = next(el["ref"] for el in state["elements"] if el["name"] == "Save")
-        target.update(state_id=state["state_id"], element_ref=field_ref, text="".join(chunks))
-        await _handle(bridge, _event(_command("type_text", request_id="app-type", sequence=2, parameters=target)))
+        target["state_id"] = state["state_id"]
+        typing = {"element_ref": field_ref, "text": "".join(chunks)}
+        if action == "batch":
+            target["steps"] = [{"action": "type_text", **typing}, {"action": "type_text", "text": "later"}]
+        else:
+            target.update(typing)
+        await _handle(bridge, _event(_command(action, request_id="app-type", sequence=2, parameters=target)))
 
         assert posted == chunks[:chunks_before_revoke]
         assert services.focused_element == "button"
         (error,) = delivery_errors
-        assert error.refusal is not None
-        assert error.refusal.reason == "allowlist"
         response = _response(transport)
-        assert "state" not in response.result
-        if chunks_before_revoke:
-            assert isinstance(error, AccessibilityActionOutcomeUnknownError)
-            assert response.ok
-            assert response.result["action_outcome"] == "unknown"
-            assert str(response.result["warning"]).startswith(error.refusal.message)
-        else:
-            assert type(error) is AccessibilityError
-            assert not response.ok
-            assert response.error == error.refusal.message
-            assert "action_outcome" not in response.result
+        _assert_element_typing_scope_refusal(
+            response,
+            error,
+            hud_stop=ending == "hud_stop",
+            input_posted=bool(chunks_before_revoke),
+        )
+        if action == "batch" and chunks_before_revoke:
+            assert response.result["completed_steps"] == 0
+            assert response.result["failed_step"] == {"index": 0, "action": "type_text"}
     finally:
         bridge.close()
 
