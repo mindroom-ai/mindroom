@@ -6615,6 +6615,48 @@ async def test_wait_for_tree_discards_state_on_backoff_revocation_and_ttl_expiry
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("revoked", [True, False], ids=["scope-revoked", "unrelated-ax-error"])
+async def test_wait_for_preserves_no_match_receipt_when_native_ax_poll_is_refused(
+    transport: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    revoked: bool,
+) -> None:
+    """A native scope refusal has the same receipt as revocation between polls, unlike unrelated AX failures."""
+    backend, services, workspace = _fake_mac_backend()
+    workspace.applications[0].bundle_id = OTHER_APP_ID
+    provider = FakeProvider()
+    bridge = DesktopBridge(object(), provider, _policy(), clock=lambda: NOW_SECONDS)
+
+    def interrupt_ax_poll(_count: int) -> None:
+        if not revoked:
+            msg = "No readable AX window."
+            raise AccessibilityError(msg)
+        bridge.revoke_local_control()
+
+    services.collection_hook = interrupt_ax_poll
+    monkeypatch.setattr(provider, "get_app_state", backend.get_app_state)
+    try:
+        bridge.grant_local_control(computer=True)
+        await _send(bridge, "wait_for", 1, app=OTHER_APP_ID, text="Never", timeout_ms=500, observation="tree")
+
+        response = _response(transport)
+        assert services.collection_count == 1
+        assert not bridge._observations._states
+        assert "state" not in response.result
+        if revoked:
+            assert response.ok
+            assert response.result["matched"] is False
+            assert "Access to this application ended" in response.result["warning"]
+        else:
+            assert not response.ok
+            assert response.error == "No readable AX window."
+            assert "matched" not in response.result
+    finally:
+        bridge.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("lock_during", ["collection", "backoff"])
 async def test_wait_for_stops_polling_and_withholds_state_when_screen_locks(
     transport: AsyncMock,

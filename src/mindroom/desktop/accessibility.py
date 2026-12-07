@@ -2611,6 +2611,7 @@ class _MacAccessibilityBackend:
         allow_unlisted_probe: bool = False,
     ) -> bool:
         """Enable AX for Chromium/Electron apps (and sparse unlisted apps), tracking flips for teardown."""
+        self._require_allowed(app_id)
         return self._get_ax_tracker().ensure_enabled(
             self._services,
             application,
@@ -2641,6 +2642,7 @@ class _MacAccessibilityBackend:
         )
         app_element = self._services.AXUIElementCreateApplication(int(resolved.application.processIdentifier()))
         self._ensure_app_ax_enabled(resolved.application, app_id, allow_unlisted_probe=False)
+        self._require_allowed(app_id)
         elements, references, identities, truncated, raw_window_title = self._flatten_tree(
             resolved.window_element,
             app_element=app_element,

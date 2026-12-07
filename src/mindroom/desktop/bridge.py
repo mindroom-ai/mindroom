@@ -2507,27 +2507,27 @@ class DesktopBridge:
             deadline=wait_deadline,
         )
         matched = False
-        blocked_error: AppAccessRefusal | str | None = None
         last_state: AccessibilityState | None = None
-        while True:
-            blocked_error = self._wait_for_blocked_error(app_id, command, controller_key)
-            if blocked_error is not None:
-                last_state = None
-                break
+        while (blocked_error := self._wait_for_blocked_error(app_id, command, controller_key)) is None:
             poll_deadline = min(wait_deadline, self._poll_deadline_monotonic(command, mode=mode))
             if last_state is not None and self.monotonic_clock() >= poll_deadline:
                 break
-            polled = await asyncio.to_thread(
-                provider.get_app_state,
-                app_id,
-                include_elements=True,
-                window_id=pinned_window_id,
-                deadline_monotonic=poll_deadline,
-                replace_state_id=None if last_state is None else last_state.state_id,
-            )
+            try:
+                polled = await asyncio.to_thread(
+                    provider.get_app_state,
+                    app_id,
+                    include_elements=True,
+                    window_id=pinned_window_id,
+                    deadline_monotonic=poll_deadline,
+                    replace_state_id=None if last_state is None else last_state.state_id,
+                )
+            except DesktopGUIError as exc:
+                if exc.refusal is None:
+                    raise
+                blocked_error = exc.refusal
+                break
             blocked_error = self._wait_for_blocked_error(app_id, command, controller_key)
             if blocked_error is not None:
-                last_state = None
                 break
             last_state = polled
             if matches_wait_condition(last_state, text=text, role=role, absent=absent):
@@ -2543,12 +2543,15 @@ class DesktopBridge:
         elapsed_ms = max(0, round((self.monotonic_clock() - started_at) * 1000))
         result: dict[str, object] = {"action": command.action, "matched": matched, "elapsed_ms": elapsed_ms}
         if blocked_error is not None or last_state is None:
-            warning = blocked_error
-            if isinstance(blocked_error, AppAccessRefusal):
-                warning = (
-                    None if blocked_error.reason in {"allowlist", "computer_control_ended"} else blocked_error.message
-                )
-            result["warning"] = warning or "Access to this application ended before a new observation; none was taken."
+            access_ended = isinstance(blocked_error, AppAccessRefusal) and blocked_error.reason in {
+                "allowlist",
+                "computer_control_ended",
+            }
+            result["warning"] = (
+                "Access to this application ended before a new observation; none was taken."
+                if access_ended or blocked_error is None
+                else str(blocked_error)
+            )
             return _Execution(result)
         if not matched and absent and last_state.truncated:
             result["warning"] = "Accessibility tree was truncated; absence could not be confirmed."

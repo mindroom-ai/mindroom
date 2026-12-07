@@ -1529,6 +1529,29 @@ def test_mac_flatten_skips_empty_string_containers_and_keeps_empty_textfields() 
     assert stored.identities[nested_idx].ancestors == ("window-1", "empty-group")
 
 
+def test_mac_stop_during_sparse_tree_walk_prevents_ax_enablement(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stop during the first walk must prevent the write itself, not just the follow-up walk."""
+    backend, services, _ = _fake_mac_backend()
+    services.attributes["window-1"][services.kAXChildrenAttribute] = UserList(["button"])
+    read_attribute = services.AXUIElementCopyAttributeValue
+    stopped = False
+
+    def stop_during_walk(reference: object, attribute: str, unused: object) -> tuple[int, object | None]:
+        nonlocal stopped
+        if reference == "button":
+            stopped = True
+        return read_attribute(reference, attribute, unused)
+
+    monkeypatch.setattr(services, "AXUIElementCopyAttributeValue", stop_during_walk)
+    with desktop_app_scope(lambda: "stopped" if stopped else "saved_apps"), pytest.raises(AccessibilityError) as exc:
+        backend.get_app_state("com.example.Editor")
+
+    assert stopped
+    assert exc.value.refusal is not None
+    assert exc.value.refusal.reason == "desktop_stopped"
+    assert services.app_attribute_calls == []
+
+
 def test_mac_flatten_avoids_duplicate_label_and_action_ipcs() -> None:
     """Flattening fetches each label attribute and action list at most once per node."""
     backend, services, _ = _fake_mac_backend()
