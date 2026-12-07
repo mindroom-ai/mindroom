@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING
 from mindroom.llm.errors import (
     PROVIDER_LOGIN_REQUIRED,
     AuthenticationFailed,
+    ContextWindowExceeded,
     ProviderError,
     ProviderUnavailable,
     RequiredInputUnavailableError,
@@ -234,7 +235,8 @@ async def fallback_stream(  # noqa: C901 - one linear loop over attempts and the
     loop while non-retryable availability errors (quota, credentials) fail over immediately; ``"fallback"`` advances
     immediately on retryable errors too. Warm-cache-only and native compaction requests use only the primary,
     even if the cooldown would put another model first. Fallback turns are marked so later requests never reuse
-    foreign continuation or encrypted replay state.
+    foreign continuation or encrypted replay state. A context rejection before output excludes the route for a
+    continuation whose new input cannot be omitted.
     """
     primary = ChainModel(model_name, None, lambda: inner, cooldown_key)
     pinned = request.overrides.warm_cache_only or request.compact_on_demand
@@ -280,7 +282,8 @@ async def fallback_stream(  # noqa: C901 - one linear loop over attempts and the
                     yield replace(event, omitted_optional_tail=True) if omitted_optional_tail else event
         except ProviderError as error:
             defer_transient = request.overrides.transient_retries == "caller" and error.retryable
-            can_fail_over = not pinned and fails_over(error) and not defer_transient
+            rejects_required_input = request.requires_optional_tail and isinstance(error, ContextWindowExceeded)
+            can_fail_over = not pinned and not defer_transient and (rejects_required_input or fails_over(error))
             if can_fail_over:
                 _remember_reset(member.cooldown_key, error, committed=committed)
             if committed or not can_fail_over:

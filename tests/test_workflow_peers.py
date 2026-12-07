@@ -44,7 +44,7 @@ from mindroom.history.request_size import request_sizer
 from mindroom.history.summary_message import is_compaction_summary
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.types import EVENT_TOOL_BEFORE_BATCH, EVENT_TOOL_BEFORE_CALL
-from mindroom.llm.errors import ProviderUnavailable
+from mindroom.llm.errors import ContextWindowExceeded, ProviderUnavailable
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import TurnCompleted
 from mindroom.orchestration import tool_job_runtime as coordinator_module
@@ -285,13 +285,16 @@ async def test_peer_delivery_defers_to_the_matrix_tool_read_hook(stack: Workflow
     assert _unread_texts(stack, "@1", "reviewer") == ["Review the appendix", "Check the references"]
 
 
-def _script_peer_fallback(
+def _script_peer_fallbacks(
     stack: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
-    fallback: ScriptedModel,
-    window: int,
+    *routes: tuple[ScriptedModel, int | None],
 ) -> None:
     key = f"workflow-peer-fallback-{stack.run_id}"
+    chain = tuple(
+        ChainModel(f"backup-{i}", window, lambda model=model: model, f"{key}-{i}")
+        for i, (model, window) in enumerate(routes)
+    )
     stack.script_agents(
         monkeypatch,
         provider=lambda model: WrappedProvider(
@@ -299,7 +302,7 @@ def _script_peer_fallback(
             partial(
                 fallback_stream,
                 model_name="default",
-                chain=(ChainModel("backup", window, lambda: fallback, f"{key}-backup"),),
+                chain=chain,
                 cooldown_key=key,
             ),
         ),
@@ -328,7 +331,7 @@ async def test_failover_acknowledges_peer_mail_only_if_it_fits_the_answering_rou
     primary = stack.child_script([Await(_primary_unavailable)])
     fallback = ScriptedModel([answer("done")])
     window = 20_000 if fits_fallback else 4_000
-    _script_peer_fallback(stack, monkeypatch, fallback, window)
+    _script_peer_fallbacks(stack, monkeypatch, (fallback, window))
     args = {"prompt": "Review the draft", "name": "reviewer"}
     assert await stack.result("@1", "agent", args, {"name": "reviewer"}) == "done"
 
@@ -366,7 +369,7 @@ async def test_mail_only_continuation_keeps_fallback_answer_if_mail_does_not_fit
     first, *rest = answer('{"color": "blue"}')
     fallback = ScriptedModel([[first, Await(send_mail), *rest], answer('{"color": "green"}')])
     window = 20_000 if fits_fallback else 4_000
-    _script_peer_fallback(stack, monkeypatch, fallback, window)
+    _script_peer_fallbacks(stack, monkeypatch, (fallback, window))
     args = {"prompt": "Pick a color", "name": "designer", "schema": {"type": "object", "required": ["color"]}}
 
     assert await stack.result("@0", "agent", args, {"name": "designer"}) == {
@@ -384,6 +387,47 @@ async def test_mail_only_continuation_keeps_fallback_answer_if_mail_does_not_fit
         assert fallback.request_tokens(attempted.without_optional_tail()) <= window
         assert fallback.request_tokens(attempted) > window
     assert _unread_texts(stack, "@0", "designer") == ([] if fits_fallback else [note])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fallback_count", [0, 1, 2], ids=["single-route", "exhausted", "another-route"])
+async def test_mail_only_continuation_handles_provider_context_rejection(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    fallback_count: int,
+) -> None:
+    """A route that rejects the mail does not invalidate the draft or prevent another route from seeing the update."""
+    note = "Use green. " + "Supporting detail. " * 2_000
+
+    async def send_mail() -> None:
+        await stack.result("@1", "send", {"to": "designer", "text": note})
+
+    async def reject_mail() -> None:
+        msg = "The request exceeds the provider's context window"
+        raise ContextWindowExceeded(msg, provider="scripted", status_code=400)
+
+    first, *rest = answer('{"color": "blue"}')
+    turns = [[first, Await(send_mail), *rest], [Await(reject_mail)]]
+    final_route = ScriptedModel([answer('{"color": "green"}')])
+    if fallback_count:
+        stack.child_script([Await(_primary_unavailable)], [Await(_primary_unavailable)])
+        draft_route = ScriptedModel(turns)
+        routes = [(draft_route, None), (final_route, None)][:fallback_count]
+        _script_peer_fallbacks(stack, monkeypatch, *routes)
+    else:
+        draft_route = stack.child_script(*turns)
+    args = {"prompt": "Pick a color", "name": "designer", "schema": {"type": "object", "required": ["color"]}}
+
+    revised = fallback_count == 2
+    assert await stack.result("@0", "agent", args, {"name": "designer"}) == {"color": "green" if revised else "blue"}
+
+    first_request, rejected_request = draft_route.requests
+    assert not _delivered_mail(first_request)
+    assert _delivered_mail(rejected_request) == [note]
+    if revised:
+        (accepted_request,) = final_route.requests
+        assert _delivered_mail(accepted_request) == [note]
+    assert _unread_texts(stack, "@0", "designer") == ([] if revised else [note])
 
 
 @pytest.mark.asyncio

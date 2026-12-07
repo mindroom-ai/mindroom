@@ -1124,6 +1124,7 @@ async def _stream_turn(  # noqa: C901, PLR0912, PLR0915
     turn: TurnCompleted | None = None
     steered: _StoppedBeforeOutput | None = None
     handed_off = False
+    committed = False
     committed_hosted_work = False
     shown: list[str] = []
     try:
@@ -1134,6 +1135,8 @@ async def _stream_turn(  # noqa: C901, PLR0912, PLR0915
                 if isinstance(event, _StoppedBeforeOutput):
                     steered = event
                     break
+                if request.requires_optional_tail:
+                    committed = committed or commits_attempt(event)
                 tracker.observe(event)
                 if isinstance(event, UsageReported):
                     if (received := tracker.reported.received) is not None and received.reported:
@@ -1183,8 +1186,8 @@ async def _stream_turn(  # noqa: C901, PLR0912, PLR0915
         yield turn
         # The consumer asked for more, so it holds the turn and accepts it before its next suspension point.
         handed_off = True
-    except RequiredInputUnavailableError:
-        if not request.requires_optional_tail:
+    except (ContextWindowExceeded, RequiredInputUnavailableError):
+        if not request.requires_optional_tail or committed:
             raise
         # Keep usage from declined routes without replacing the model that answered the run.
         handed_off = True
