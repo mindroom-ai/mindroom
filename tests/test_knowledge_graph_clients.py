@@ -12,7 +12,9 @@ import pytest
 from graphiti_core.prompts.models import Message as GraphitiMessage
 from pydantic import BaseModel
 
+from mindroom.ai_policy import AIPolicyError
 from mindroom.config.agent import AgentConfig
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.constants import resolve_runtime_paths
@@ -23,8 +25,9 @@ from mindroom.knowledge_graph import clients
 from mindroom.knowledge_graph.async_support import UnusableExtractionError
 from mindroom.knowledge_graph.clients import MindRoomEmbedder, MindRoomLLMClient, UnusedCrossEncoder
 from mindroom.knowledge_graph.usage import UsageTarget, usage_target
-from mindroom.llm.errors import ProviderError
+from mindroom.llm.errors import ProviderError, ProviderUnavailable
 from mindroom.providers import registry as provider_registry
+from mindroom.providers.pipeline import retry
 from tests.conftest import install_model_providers
 from tests.fakes.scripted_model import Await, ScriptedModel, answer
 
@@ -120,6 +123,36 @@ async def test_llm_client_reports_the_providers_error(tmp_path: Path, monkeypatc
             [GraphitiMessage(role="user", content="x")],
             _Entities,
         )
+
+
+@pytest.mark.asyncio
+async def test_extraction_retry_rechecks_live_policy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Revoking the memory grant during an outage keeps the retry from reaching the adapter."""
+    config = _config()
+    config.models["luna"].tags = ["local"]
+    config.ai_policy = AIPolicyConfig(default=["local"])
+    revoked = config.model_copy(update={"ai_policy": AIPolicyConfig(default=["local"], purposes={"memory": []})})
+    live = config
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path)
+
+    async def outage() -> None:
+        nonlocal live
+        live = revoked
+        msg = "Transient outage"
+        raise ProviderUnavailable(msg, provider="openai")
+
+    adapter = ScriptedModel([[Await(outage)], answer('{"names": []}')])
+    monkeypatch.setattr(retry, "_retry_delay_seconds", lambda _attempt: 0.0)
+    with (
+        patch.object(provider_registry, "_build_adapter", return_value=adapter),
+        pytest.raises(AIPolicyError, match=r"models\.luna is blocked for memory"),
+    ):
+        await MindRoomLLMClient(lambda: live, paths, asyncio.get_running_loop())._generate_response(
+            [GraphitiMessage(role="user", content="x")],
+            _Entities,
+        )
+
+    assert len(adapter.requests) == 1
 
 
 @pytest.mark.asyncio

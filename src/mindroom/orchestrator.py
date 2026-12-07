@@ -2255,8 +2255,7 @@ async def _run_runtime(  # noqa: C901, PLR0915
     shutdown_wait_task: asyncio.Task[bool] | None = None
     api_task: asyncio.Task[None] | None = None
     stall_detector: EventLoopStallDetector | None = None
-    # Holds the binding of the applied config as the one source dedicated workers launch from.
-    worker_launch_binding = ExitStack()
+    runtime_bindings = ExitStack()
 
     def request_poisoned_session_shutdown(agent_name: str) -> None:
         nonlocal poisoned_session_agent
@@ -2321,9 +2320,12 @@ async def _run_runtime(  # noqa: C901, PLR0915
         # Bound before the API and the bots start, and kept until the worker manager has shut down; a reload that
         # is still applying, or failed partway, never reaches a worker launch. Until startup records its config as
         # applied, workers launch from the config it loaded, which no older config precedes.
-        worker_launch_binding.enter_context(
+        runtime_bindings.enter_context(
             bind_worker_launch_config_source(lambda: config_reload.fully_applied_config or startup_config),
         )
+        # The API may serve sandboxed calls while startup is still waiting for Matrix.
+        orchestrator._tool_job_runtime.publish_authorizer()
+        runtime_bindings.callback(orchestrator._tool_job_runtime.release_instance)
         set_runtime_starting()
         auxiliary_tasks.extend(
             _start_auxiliary_tasks(orchestrator, runtime_paths, shutdown_requested, journal_lost),
@@ -2394,7 +2396,7 @@ async def _run_runtime(  # noqa: C901, PLR0915
                 shutdown_was_requested=shutdown_was_requested,
             )
         finally:
-            worker_launch_binding.close()
+            runtime_bindings.close()
     if journal_lost.is_set():
         # Exiting with a failure lets a supervisor that restarts only on failure bring the runtime back.
         msg = "MindRoom stopped because it lost its event journal's lock session or one of its database connections"

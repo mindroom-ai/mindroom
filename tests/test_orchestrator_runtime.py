@@ -100,7 +100,7 @@ from mindroom.runtime_state import (
 )
 from mindroom.startup_errors import EventJournalLostError, MatrixSessionPoisonedError, PermanentStartupError
 from mindroom.tailnet_ssh.links import GatewayStatus
-from mindroom.tool_jobs.instances import get_background_runtime
+from mindroom.tool_jobs.instances import get_background_runtime, get_execution_authorizer
 from mindroom.tool_system import plugins as plugins_module
 from mindroom.tool_system.plugins import PluginGeneration, config_plugins
 from mindroom.workers.backend import WorkerBackendError
@@ -537,6 +537,8 @@ async def test_mindroom_run_publishes_its_first_config_load_before_the_api_serve
 
     async def serving_api(*args: object, **_kwargs: object) -> None:
         # The first thing a real server does is serve, so the snapshot it sees now is what requests see.
+        assert get_execution_authorizer(runtime_paths) is not None
+        assert get_background_runtime(runtime_paths) is None
         served_with.append(api_config_lifecycle.require_api_state(api_main.app).snapshot.runtime_config)
         await homeserver_waiting.wait()
         assert api_config_lifecycle.require_api_state(api_main.app).snapshot.runtime_config is served_with[0]
@@ -568,10 +570,16 @@ async def test_mindroom_run_publishes_its_first_config_load_before_the_api_serve
     # The config watcher covers every file the first load read while startup still waits.
     assert startup_config.source_files
     assert watched_at_start == [startup_config.source_files]
+    assert get_execution_authorizer(runtime_paths) is None
 
 
 @pytest.mark.asyncio
-async def test_a_failed_start_lets_the_dashboard_api_finish_its_own_shutdown(tmp_path: Path) -> None:
+@pytest.mark.parametrize("cleanup_fails", [False, True], ids=["orderly-stop", "job-stop-fails"])
+async def test_a_failed_start_lets_the_dashboard_api_finish_its_own_shutdown(
+    tmp_path: Path,
+    *,
+    cleanup_fails: bool,
+) -> None:
     """A startup error stops the served dashboard API as a signal does, so the app's shutdown runs before exit.
 
     Cancelling the server instead skips the app's shutdown, and the process then ends with a traceback after the error.
@@ -583,6 +591,7 @@ async def test_a_failed_start_lets_the_dashboard_api_finish_its_own_shutdown(tmp
 
     async def account_collision(**_kwargs: object) -> None:
         await _await_until(lambda: get_api_server_address() is not None)
+        assert get_execution_authorizer(runtime_paths) is not None
         msg = "Matrix account collision"
         raise PermanentStartupError(msg)
 
@@ -594,6 +603,11 @@ async def test_a_failed_start_lets_the_dashboard_api_finish_its_own_shutdown(tmp
         patch("mindroom.orchestration.storage_preparation.retire_state_root_worker_mounts"),
         patch("mindroom.orchestrator.wait_for_matrix_homeserver", side_effect=account_collision),
         patch("mindroom.orchestrator._run_auxiliary_task_forever", new=blocked_auxiliary_task),
+        (
+            patch("mindroom.orchestrator.ToolJobRuntimeCoordinator.stop", side_effect=RuntimeError("Job stop failed"))
+            if cleanup_fails
+            else nullcontext()
+        ),
         # The app's lifespan calls this last, once uvicorn has delivered its shutdown.
         patch("mindroom.api.main.close_usage_export_runner") as app_shutdown_finished,
         pytest.raises(PermanentStartupError, match="Matrix account collision"),
@@ -604,6 +618,7 @@ async def test_a_failed_start_lets_the_dashboard_api_finish_its_own_shutdown(tmp
         )
 
     app_shutdown_finished.assert_called_once_with(api_main.app)
+    assert get_execution_authorizer(runtime_paths) is None
 
 
 @pytest.mark.asyncio

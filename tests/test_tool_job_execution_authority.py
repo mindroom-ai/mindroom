@@ -6,7 +6,7 @@ import json
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from structlog.testing import capture_logs
@@ -26,7 +26,13 @@ from mindroom.tool_jobs.execution_authority import (
     authorized_tool_call,
     check_current_execution_authority,
 )
-from mindroom.tool_jobs.instances import get_background_runtime, pin_background_tool_jobs, release_background_tool_jobs
+from mindroom.tool_jobs.instances import (
+    get_background_runtime,
+    get_execution_authorizer,
+    pin_background_tool_jobs,
+    release_background_tool_jobs,
+    tool_job_instance,
+)
 from mindroom.tool_jobs.runtime import JobAccessError, register_background_runtime
 from mindroom.tool_system import plugins as plugins_module
 from mindroom.tool_system.invocation import ToolCallContext, run_tool_call
@@ -216,26 +222,27 @@ async def test_execution_authorizers_are_scoped_to_runtime(tmp_path: Path) -> No
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("channel", "jobs_enabled", "revocation"),
+    ("channel", "job_phase", "revocation"),
     [
-        pytest.param("matrix", False, "function", id="matrix-function"),
-        pytest.param("matrix", False, "authorizer", id="matrix-no-authorizer"),
-        pytest.param("openai_compat", False, "placement", id="api-worker-placement"),
-        pytest.param("openai_compat", True, "function", id="api-coordinator-function"),
-        pytest.param("openai_compat", False, "api-unavailable", id="api-config-unavailable"),
-        pytest.param("openai_compat", False, "authorizer", id="api-no-authorizer"),
+        pytest.param("matrix", "disabled", "function", id="matrix-function"),
+        pytest.param("matrix", "disabled", "authorizer", id="matrix-no-authorizer"),
+        pytest.param("openai_compat", "disabled", "placement", id="api-worker-placement"),
+        pytest.param("openai_compat", "running", "function", id="api-coordinator-function"),
+        pytest.param("openai_compat", "disabled", "api-unavailable", id="api-config-unavailable"),
+        pytest.param("openai_compat", "disabled", "authorizer", id="api-no-authorizer"),
+        pytest.param("openai_compat", "published", "function", id="api-before-matrix"),
     ],
 )
 async def test_sandbox_child_rechecks_grant_before_body(  # noqa: PLR0915 - exercise real tool hooks and both runtime scopes
     tmp_path: Path,
     *,
     channel: ExecutionChannel,
-    jobs_enabled: bool,
+    job_phase: str,
     revocation: str,
 ) -> None:
     """Revoking a retained worker proxy's grant during its before-call hook blocks entry into its body."""
     config = managed_team_config(tmp_path)
-    config.background_tool_jobs.enabled = jobs_enabled
+    config.background_tool_jobs.enabled = job_phase != "disabled"
     worker = config.agents["worker"]
     worker.worker_scope = "user_agent"
     worker.tools = worker.worker_tools = ["shell"]
@@ -243,6 +250,8 @@ async def test_sandbox_child_rechecks_grant_before_body(  # noqa: PLR0915 - exer
     api: Config | None = config
     coordinator = team_coordinator(tmp_path, config)
     coordinator.config_provider = lambda: live
+    journal_provider = Mock(wraps=coordinator.journal_provider)
+    coordinator.journal_provider = journal_provider
     paths = coordinator.runtime_paths
 
     @hook(EVENT_TOOL_BEFORE_CALL)
@@ -283,9 +292,14 @@ async def test_sandbox_child_rechecks_grant_before_body(  # noqa: PLR0915 - exer
         )
     else:
         scope = tool_runtime_context(replace(ctx, config_provider=lambda: live, transport_agent_name="lead"))
-    await coordinator.initialize()
     try:
-        if jobs_enabled:
+        published = coordinator.publish_authorizer()
+        journal_provider.assert_not_called()
+        if job_phase != "published":
+            await coordinator.initialize()
+            assert tool_job_instance(paths) is published
+        jobs_running = job_phase == "running"
+        if jobs_running:
             register_background_runtime(paths, coordinator.runtime)
         build = create_agent(
             "worker",
@@ -299,8 +313,8 @@ async def test_sandbox_child_rechecks_grant_before_body(  # noqa: PLR0915 - exer
             delegation_depth=1,
             worker_sandbox=WorkerSandboxConfig(),
         )
-        assert get_background_runtime(paths) is (coordinator.runtime if jobs_enabled else None)
-        assert (build.tool_jobs is None) == (not jobs_enabled)
+        assert get_background_runtime(paths) is (coordinator.runtime if jobs_running else None)
+        assert (build.tool_jobs is None) == (job_phase == "disabled")
         assert build.tool_jobs is None or build.tool_jobs.inline_only
         assert "job" not in build.spec.functions
         shell = build.spec.functions["run_shell_command"]
@@ -322,6 +336,8 @@ async def test_sandbox_child_rechecks_grant_before_body(  # noqa: PLR0915 - exer
         body.assert_awaited_once_with(args="echo ok")
     finally:
         await coordinator.stop()
+    assert get_execution_authorizer(paths) is None
+    assert tool_job_instance(paths) is None
 
 
 def test_mid_turn_plugin_api_version_mismatch_reports_plugin_not_loaded(tmp_path: Path) -> None:

@@ -24,7 +24,7 @@ import pytest_asyncio
 from mindroom.agent_cli.protocol import ToolCallOperation
 from mindroom.approval import manager as approval_manager
 from mindroom.config.models import ModelPricing
-from mindroom.delegation.background import delegation_child
+from mindroom.delegation.background import DELEGATION_VETOED_KEY, delegation_child
 from mindroom.delegation.recovery import read_child_run
 from mindroom.delegation.state import SPENT_RUNS_KEY
 from mindroom.dispatch_source import REACTIVE_TRIGGER_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
@@ -327,12 +327,33 @@ async def test_agent_node_updates_why_it_is_waiting_for_a_person(stack: Workflow
 
 
 @pytest.mark.asyncio
-async def test_failed_node_reruns_on_resume_as_a_new_job(stack: WorkflowStack) -> None:
+@pytest.mark.parametrize("before_run", [False, True], ids=["provider-failure", "startup-failure"])
+async def test_failed_node_reruns_on_resume_as_a_new_job(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    before_run: bool,
+) -> None:
     """A turn that failed is asked again by the next attempt, as the node's next generation with a job of its own."""
-    stack.child_script([raising(ProviderError("The provider is down.", provider="Synthetic"))])
-    with pytest.raises(NodeFailed, match="The provider is down") as failed:
-        await stack.result("@0", "agent", _PROMPT)
+
+    async def fail_start(*_args: object, **_kwargs: object) -> None:
+        msg = "Could not start the child turn."
+        raise OSError(msg)
+
+    model = stack.child_script([raising(ProviderError("The provider is down.", provider="Synthetic"))])
+    with monkeypatch.context() as startup:
+        if before_run:
+            startup.setattr("mindroom.delegation.execution.start_child_turn", fail_start)
+        diagnostic = "Could not start the child turn" if before_run else "The provider is down"
+        with pytest.raises(NodeFailed, match=diagnostic) as failed:
+            await stack.result("@0", "agent", _PROMPT)
     first = stack.node_job("@0")
+    record = await read_child_run(delegation_child(first), stack.context.config, stack.context.runtime_paths)
+    assert (record is None) == before_run
+    if before_run:
+        assert not model.requests
+        assert DELEGATION_VETOED_KEY not in first.adapter
+        assert stack.store.tree_usage_entries(stack.run_id) == [{"cost_usd": None, "cost_unknown": True}]
     await stack.end_attempt(ScriptRunState.FAILED)
     await stack.resume(stack.run_id)
     stack.child_script(answer("ok"))
@@ -614,8 +635,6 @@ async def test_agent_whose_record_cannot_be_read_after_it_wrote_is_not_run_again
     assert (waited.claim is not None, waited.job.consumed) == (True, read == "finds nothing")
     await stack.jobs.release_wait(waited.job.job_id, waited.claim)
     unknown_spend = [{"cost_usd": 0.000014, "cost_unknown": True}]
-    if read == "finds nothing":
-        unknown_spend[0]["mutation_unknown"] = True
     assert stack.store.tree_usage_entries(stack.run_id) == unknown_spend
     await stack.end_attempt(ScriptRunState.FAILED)
     await stack.resume(stack.run_id)
@@ -660,9 +679,11 @@ async def test_continued_agent_with_missing_spent_run_is_not_safe_to_replay(
     (job,) = _node_jobs(stack)
     assert (job.job_id, job.adapter[SPENT_RUNS_KEY]) == (before.job_id, [spent])
     assert await stack.recover() == [stack.run_id]
+    unknown_spent = {"cost_usd": None, "cost_unknown": True, "mutation_unknown": True}
     if valid:
         assert await stack.result("@0", "agent", request) is True
         assert _node(stack).state is WorkflowNodeState.COMPLETED
+        assert unknown_spent in stack.store.tree_usage_entries(stack.run_id)
         return
 
     with pytest.raises(NodeFailed) as failed:
@@ -672,6 +693,7 @@ async def test_continued_agent_with_missing_spent_run_is_not_safe_to_replay(
         WorkflowNodeState.INDETERMINATE,
         SCHEMA_TURNS,
     )
+    assert unknown_spent in stack.store.tree_usage_entries(stack.run_id)
     await stack.end_attempt(ScriptRunState.FAILED)
     await stack.resume(stack.run_id)
     again = await stack.submit("@0", "agent", request)

@@ -775,7 +775,8 @@ async def _job_outcome(
             if not (is_final and vetoed):
                 # Only the final run is the one the retained child snapshot actually describes.
                 cost = child.cost_usd if is_final else None
-                usage.append((key, attempt, {"cost_usd": cost, "cost_unknown": True, "mutation_unknown": True}))
+                mutation = {} if is_final else {"mutation_unknown": True}
+                usage.append((key, attempt, {"cost_usd": cost, "cost_unknown": True, **mutation}))
             continue
         prior = prior_usage_by_run(rec.metadata)
         used = turn_usage(tuple(prior.values()), rec.metrics)

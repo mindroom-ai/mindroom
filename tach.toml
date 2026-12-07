@@ -12122,7 +12122,7 @@ from = ["mindroom.tool_system.runtime_context"]
 [[interfaces]]
 expose = ["live_config_context"]
 from = ["mindroom.tool_system.runtime_context"]
-visibility = ["mindroom.api.openai_compat", "mindroom.teams"]
+visibility = ["mindroom.api.openai_compat", "mindroom.knowledge_graph.clients", "mindroom.teams"]
 
 [[interfaces]]
 from = ["mindroom.tool_system.runtime_context"]
@@ -16439,6 +16439,7 @@ depends_on = [
     "mindroom.providers.registry",
     "mindroom.agent_loop.helper",
     "mindroom.session_storage.agent_storage",
+    "mindroom.tool_system.runtime_context",
 ]
 visibility = ["mindroom.knowledge_graph.store"]
 

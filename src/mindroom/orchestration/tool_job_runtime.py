@@ -291,14 +291,25 @@ class ToolJobRuntimeCoordinator:
     _follow_up_known: dict[ConversationKey, tuple[int, frozenset[str]]] = field(default_factory=dict, init=False)
     _follow_up_known_runtime: ToolJobRuntime | None = field(default=None, init=False)
 
+    def publish_authorizer(self) -> ToolJobInstance:
+        """Publish live execution checks before starting jobs or opening their journal."""
+        if (instance := self._instance) is None:
+            self._instance = instance = pin_background_tool_jobs(self.config_provider(), self.runtime_paths)
+        instance.authorize_execution = self._authorize_execution
+        return instance
+
+    def release_instance(self) -> None:
+        """Withdraw the published instance even if orderly shutdown cannot finish."""
+        if self._instance is not None:
+            release_background_tool_jobs(self.runtime_paths, self._instance)
+            self._instance = None
+
     async def initialize(self) -> None:
-        """Pin execution mode, then build the job runtime when the instance runs jobs, before dispatch can start."""
+        """Build the job runtime when the instance runs jobs, before dispatch can start."""
         if self._initialized:
             return
-        config = self.config_provider()
+        instance = self.publish_authorizer()
         self._journal = journal = self.journal_provider()
-        self._instance = instance = pin_background_tool_jobs(config, self.runtime_paths)
-        instance.authorize_execution = self._authorize_execution
         # With background jobs off, saved jobs wait untouched for the next enabled start, which reports them.
         if instance.settings.enabled:
             store = journal.tool_jobs(uuid4().hex)
@@ -594,9 +605,8 @@ class ToolJobRuntimeCoordinator:
                 if self._runtime is not None:
                     await self._runtime.shutdown()
         finally:
-            if self._instance is not None:
-                release_background_tool_jobs(self.runtime_paths, self._instance)
-            self._instance = self._runtime = self._journal = None
+            self.release_instance()
+            self._runtime = self._journal = None
             self._follow_up_known.clear()
             self._sent_notice_revisions.clear()
             self._follow_up_known_runtime = None
