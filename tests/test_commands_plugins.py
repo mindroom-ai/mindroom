@@ -14,8 +14,8 @@ import pytest
 from nio import RoomSendResponse
 
 from mindroom import constants
+from mindroom.command_registry import BUILTIN_COMMAND_REGISTRY, CommandRegistry, iter_module_commands
 from mindroom.commands.parsing import CommandType, builtin_command_specs, command_parser, get_command_help
-from mindroom.commands.registry import BUILTIN_COMMAND_REGISTRY, CommandRegistry, iter_module_commands
 from mindroom.config.commit import ConfigCommit
 from mindroom.config.main import ConfigRuntimeValidationError
 from mindroom.config.plugin import PluginEntryConfig

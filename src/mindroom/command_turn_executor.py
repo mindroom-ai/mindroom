@@ -9,9 +9,9 @@ from functools import partial
 from typing import TYPE_CHECKING
 from weakref import WeakValueDictionary
 
+from mindroom.command_registry import command_has_side_effects
 from mindroom.commands.handler import CommandHandlerContext, handle_command
 from mindroom.commands.parsing import CommandType
-from mindroom.commands.registry import command_has_side_effects
 from mindroom.inbound_turn_normalizer import TextNormalizationRequest
 from mindroom.matrix.guarded_rooms import send_refused
 from mindroom.model_selection import model_selection_names_runtime, model_selection_targets_other_runtime

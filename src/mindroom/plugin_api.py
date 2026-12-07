@@ -20,7 +20,7 @@ from mindroom.approval.plugin_decisions import (
 from mindroom.automations.registry import automation
 from mindroom.automations.steps import Ask, AutomationContext, Done
 from mindroom.automations.threads import automation_threads
-from mindroom.commands.registry import CommandContext, command
+from mindroom.command_registry import CommandContext, command
 from mindroom.config.main import Config
 from mindroom.constants import ROUTER_AGENT_NAME, VOICE_PREFIX, RuntimePaths, resolve_config_relative_path
 from mindroom.dispatch_source import ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND, TRUSTED_INTERNAL_RELAY_SOURCE_KIND

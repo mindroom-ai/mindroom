@@ -9077,13 +9077,13 @@ depends_on = [
 ]
 
 [[modules]]
-path = "mindroom.commands.registry"
+path = "mindroom.command_registry"
 depends_on = ["mindroom.commands.parsing", "mindroom.tool_system.plugin_imports"]
 
 [[modules]]
 path = "mindroom.commands.handler"
 depends_on = [
-    "mindroom.commands.registry",
+    "mindroom.command_registry",
     "mindroom.matrix.guarded_rooms",
     "mindroom.plugin_context",
     "mindroom.runtime_resolution",
@@ -9460,7 +9460,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.plugin_api"
 depends_on = [
-    "mindroom.commands.registry",
+    "mindroom.command_registry",
     "mindroom.agent_loop.helper",
     "mindroom.config.main",
     "mindroom.constants",
@@ -10246,7 +10246,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.tool_system.plugins"
 depends_on = [
-    "mindroom.commands.registry",
+    "mindroom.command_registry",
     "mindroom.egress_broker.env",
     "mindroom.http_validation",
     "mindroom.automations.registry",
@@ -10608,7 +10608,7 @@ visibility = [
 [[modules]]
 path = "mindroom.command_turn_executor"
 depends_on = [
-    "mindroom.commands.registry",
+    "mindroom.command_registry",
     "mindroom.matrix.guarded_rooms",
     "mindroom.tool_system.plugins",
     "mindroom.model_selection",
@@ -11924,7 +11924,7 @@ expose = [
 ]
 from = ["mindroom.tool_system.plugin_imports"]
 visibility = [
-    "mindroom.commands.registry",
+    "mindroom.command_registry",
     "mindroom.tool_system.plugins",
 ]
 exclusive = true

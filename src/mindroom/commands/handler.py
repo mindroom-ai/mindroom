@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 from mindroom.authorization import (
     is_sender_allowed_for_entity_replies_in_room,
 )
+from mindroom.command_registry import CommandContext, command_has_side_effects
 from mindroom.commands import config_confirmation
 from mindroom.commands.auto_approve_commands import handle_auto_approve_command
 from mindroom.commands.compact_commands import handle_compact_command
@@ -23,7 +24,6 @@ from mindroom.commands.encryption_commands import handle_e2ee_command, handle_en
 from mindroom.commands.mode_commands import handle_mode_command
 from mindroom.commands.model_commands import handle_model_command, handle_structured_model_command
 from mindroom.commands.parsing import Command, CommandType, get_compact_command_entries
-from mindroom.commands.registry import CommandContext, command_has_side_effects
 from mindroom.commands.reply_mode_commands import handle_reply_mode_command
 from mindroom.commands.room_model_commands import handle_room_model_command
 from mindroom.commands.thread_mode_commands import handle_thread_mode_command

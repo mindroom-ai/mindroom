@@ -351,7 +351,7 @@ _.reply_in_effect  # Plugin route API, read by plugins (src/mindroom/plugin_http
 _.relay_messages  # Plugin route API, called by plugins (src/mindroom/plugin_worker_relay.py)
 _.sign_out  # Plugin testing API, called by plugins' tests (src/mindroom/plugin_testing.py)
 _.fire  # Plugin testing API, called by plugins' tests (src/mindroom/plugin_testing.py)
-_.command_name  # Public CommandContext field read by plugin command handlers (src/mindroom/commands/registry.py)
+_.command_name  # Public CommandContext field read by plugin command handlers (src/mindroom/command_registry.py)
 _.get_code  # importlib loader method the import system calls (src/mindroom/tool_system/plugin_imports.py)
 _.create_module  # importlib loader method the import system calls (src/mindroom/tool_system/plugin_imports.py)
 _.parent_subagent_id  # Public HeadlessRun field that request_headers callers read (src/mindroom/headless.py)

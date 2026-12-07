@@ -14,7 +14,7 @@ from nio.crypto import OlmDevice
 from structlog.testing import capture_logs
 
 from mindroom.command_catalog_receiver import _parse, register_command_catalog_receiver
-from mindroom.commands.registry import BUILTIN_COMMAND_REGISTRY
+from mindroom.command_registry import BUILTIN_COMMAND_REGISTRY
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.plugin import PluginEntryConfig
 from mindroom.tool_system.plugins import config_plugins, prepare_plugins, publish_plugins
