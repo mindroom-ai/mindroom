@@ -472,6 +472,11 @@ class ToolJobRuntimeCoordinator:
             if isinstance(construction, dict) and isinstance(construction.get("name"), str)
             else None
         )
+        if tool.sandboxed and edges:
+            # The immediate caller granted this sandbox, not necessarily the transport or root agent.
+            caller = config.agents.get(edges[-1][0])
+            if caller is None or not caller.dedicated_subagent_workers:
+                _refuse_execution(owner, tool, constructed_toolkit=constructed_name, reason="dedicated_worker_revoked")
 
         # Evaluate caller, transport, delegation, and requester access before inspecting tool availability.
         root = edges[0][0] if edges else owner.agent_name

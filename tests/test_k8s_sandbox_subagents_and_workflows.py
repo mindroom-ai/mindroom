@@ -61,6 +61,7 @@ from mindroom.response_turn import ResponseTurnContext
 from mindroom.run_storage import RunStorage
 from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_jobs.execution import agent_tool_middleware, offered_definitions, wait_mode
+from mindroom.tool_jobs.instances import get_background_runtime
 from mindroom.tool_jobs.resources import execution_resources
 from mindroom.tool_jobs.runtime import JobAccessError, register_background_runtime
 from mindroom.tool_system import sandbox_proxy as sandbox_proxy_module
@@ -1961,6 +1962,8 @@ def _record_sandbox_proxy_requests(monkeypatch: pytest.MonkeyPatch) -> list[tupl
 
 async def _start_sandbox_child_job_coordinator(
     tmp_path: Path,
+    *,
+    jobs_enabled: bool = True,
 ) -> tuple[
     RuntimePaths,
     list[Config],
@@ -1970,7 +1973,7 @@ async def _start_sandbox_child_job_coordinator(
     ToolExecutionIdentity,
 ]:
     paths = _paths(tmp_path, _K8S_ENV)
-    cfg = _config(paths, background_tool_jobs=BackgroundToolJobsConfig(enabled=True))
+    cfg = _config(paths, background_tool_jobs=BackgroundToolJobsConfig(enabled=jobs_enabled))
     config_box = [cfg]
     coordinator = ToolJobRuntimeCoordinator(
         runtime_paths=paths,
@@ -1980,7 +1983,8 @@ async def _start_sandbox_child_job_coordinator(
         journal_provider=lambda: tool_job_journal(paths.storage_root),
     )
     await coordinator.initialize()
-    register_background_runtime(paths, coordinator.runtime)
+    if jobs_enabled:
+        register_background_runtime(paths, coordinator.runtime)
     caller_identity = replace(_identity("leader", session_id="parent-sess-1"), transport_agent_name="leader")
     child = prepare_child_turn(
         "leader",
@@ -2109,6 +2113,60 @@ async def test_sandbox_subagent_tool_jobs_enforces_live_revocation_inline(
                 assert still_ok.succeeded, still_ok.error
                 assert still_ok.value == "ran:read_file"
                 assert len(worker_requests) == 3
+    finally:
+        await coordinator.stop()
+
+
+@pytest.mark.asyncio
+async def test_sandbox_child_rechecks_dedicated_worker_grant_with_jobs_disabled(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The caller's dedicated-worker grant must still allow the running sandbox to use its shell."""
+    paths, config_box, coordinator, caller, child, owner = await _start_sandbox_child_job_coordinator(
+        tmp_path,
+        jobs_enabled=False,
+    )
+    config = config_box[0]
+    context = replace(
+        _delegate_runtime_context(config, paths, execution_identity=owner, agent_name=owner.agent_name),
+        transport_agent_name=owner.transport_agent_name,
+    )
+    assert context.execution_identity == owner
+    worker_requests = _record_sandbox_proxy_requests(monkeypatch)
+    try:
+        build = create_agent(
+            owner.agent_name,
+            config,
+            paths,
+            owner,
+            knowledge=None,
+            model=TurnModel("default", "default", None, False),
+            provider=ScriptedModel(answer("ok")),
+            plugins=config_plugins(config, paths),
+            delegation_depth=1,
+            worker_sandbox=child.worker_sandbox,
+        )
+        assert build.tool_jobs is None
+        assert get_background_runtime(paths) is None
+        shell = build.spec.functions["run_shell_command"]
+        call = ToolCallContext(run_id="run", call_id="call-1", session_id=owner.session_id, user_id=None)
+        middleware = agent_tool_middleware(build)
+        async with execution_resources(response=True), child_run_context(child, config=config, runtime_paths=paths):
+            with tool_runtime_context(context):
+                allowed = await run_tool_call(shell, {"args": "echo ok"}, call, middleware=middleware)
+                assert allowed.succeeded, allowed.error
+                revoked = config.model_copy(deep=True)
+                revoked.agents[caller.agent_name].dedicated_subagent_workers = False
+                config_box[0] = revoked
+                refused = await run_tool_call(
+                    shell,
+                    {"args": "echo revoked"},
+                    replace(call, call_id="call-2"),
+                    middleware=middleware,
+                )
+                assert isinstance(refused.error, JobAccessError)
+                assert len(worker_requests) == 1
     finally:
         await coordinator.stop()
 

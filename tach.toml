@@ -13833,6 +13833,7 @@ visibility = ["mindroom.providers.github_copilot.adapter"]
 [[modules]]
 path = "mindroom.providers.github_copilot.session"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.llm",
     "mindroom.logging_config",
     "mindroom.path_confinement",
