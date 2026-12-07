@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING
 import pytest
 from pydantic import BaseModel, ConfigDict
 
-from mindroom import _headless_config, agents, headless, logging_config
+from mindroom import _headless_config, agents, headless
 from mindroom.file_locks import advisory_file_lock
 from mindroom.headless import (
     HeadlessApprovalDecision,
@@ -67,11 +67,6 @@ if TYPE_CHECKING:
     from mindroom.tool_system.tool_function import ToolFunction
 
 pytestmark = pytest.mark.asyncio
-
-
-@pytest.fixture(autouse=True)
-def _restore_logging(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(logging_config, "_library_logging", False)
 
 
 @pytest.fixture

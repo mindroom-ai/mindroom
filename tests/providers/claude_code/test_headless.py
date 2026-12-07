@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from mindroom import _headless_config, logging_config
+from mindroom import _headless_config
 from mindroom.headless import HeadlessSession, run_agent
 from mindroom.providers.claude_code import session as session_module
 from tests.providers.claude_code.support import fake_cli, text_turn
@@ -23,8 +23,7 @@ pytestmark = pytest.mark.asyncio
 
 @pytest.fixture
 def temp_roots(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Expose invocation-owned directories and restore the test runner's logging mode."""
-    monkeypatch.setattr(logging_config, "_library_logging", False)
+    """Expose invocation-owned directories."""
     root = tmp_path / "owned"
     root.mkdir()
     monkeypatch.setattr(_headless_config, "TemporaryDirectory", partial(TemporaryDirectory, dir=root))

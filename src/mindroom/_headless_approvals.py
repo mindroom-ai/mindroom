@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+from collections.abc import Awaitable, Callable
 from copy import deepcopy
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from mindroom.agent_loop.tools import PlannedCall, decline_planned_call
 from mindroom.approval.tool_approval import approval_policy_names, evaluate_tool_approval, toolkit_approval_alias
@@ -20,13 +21,40 @@ if TYPE_CHECKING:
     from mindroom.agent_loop.tools import RefusedCall, ToolBatch
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.headless import ApprovalHandler, HeadlessApprovalDecision, HeadlessApprovalRequest
     from mindroom.tool_system.registry import ToolRegistry
 
-__all__ = ["InlineApprovals"]
+__all__ = ["ApprovalHandler", "HeadlessApprovalDecision", "HeadlessApprovalRequest", "InlineApprovals"]
 
 logger = get_logger(__name__)
 _DECLINED = "Tool approval declined."
+
+
+@dataclass(frozen=True, slots=True)
+class HeadlessApprovalRequest:
+    """One foreground native call awaiting a decision; arguments are detached from the dispatch."""
+
+    tool_call_id: str
+    tool_name: str
+    toolkit_name: str | None
+    arguments: dict[str, Any]
+    agent: str
+    session_id: str
+    run_id: str | None
+    requester: str
+    approval_type: str
+    reason: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class HeadlessApprovalDecision:
+    """Approve or decline this dispatch only, optionally explaining a decline to the model."""
+
+    approved: bool
+    reason: str | None = None
+
+
+type _Approval = bool | HeadlessApprovalDecision
+type ApprovalHandler = Callable[[HeadlessApprovalRequest], _Approval | Awaitable[_Approval]]
 
 
 async def _cancel_and_drain(*tasks: asyncio.Task[object]) -> None:
@@ -46,8 +74,6 @@ class InlineApprovals:
     handler: ApprovalHandler
     timeout: float | None
     interrupted: asyncio.Event | None
-    request_type: type[HeadlessApprovalRequest]
-    decision_type: type[HeadlessApprovalDecision]
 
     async def _decision(self, agent: str, state: LoopState, call: PlannedCall) -> bool | str:
         execution = call.execution
@@ -75,7 +101,7 @@ class InlineApprovals:
         if requester is None:
             return "Tool approval has no requester."
         return await self._ask(
-            self.request_type(
+            HeadlessApprovalRequest(
                 tool_call_id=execution.tool_call_id,
                 tool_name=name,
                 toolkit_name=call.function.toolkit,
@@ -115,7 +141,7 @@ class InlineApprovals:
     def _normalize(self, decision: bool | HeadlessApprovalDecision) -> bool | str:
         if decision is True:
             return True
-        if not isinstance(decision, self.decision_type):
+        if not isinstance(decision, HeadlessApprovalDecision):
             return _DECLINED
         reason = decision.reason
         if reason is not None and not isinstance(reason, str):

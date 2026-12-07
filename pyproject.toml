@@ -753,6 +753,9 @@ exclude_also = [ '^\s*\.\.\.$' ]
 
 [tool.privata.allow-reexports]
 "mindroom.headless" = [
+  "ApprovalHandler",
+  "HeadlessApprovalDecision",
+  "HeadlessApprovalRequest",
   "HeadlessConfigError",
   "validate_config",
 ]

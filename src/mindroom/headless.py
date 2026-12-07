@@ -21,7 +21,12 @@ from uuid import uuid4
 
 from pydantic import BaseModel, PydanticUserError, ValidationError
 
-from mindroom._headless_approvals import InlineApprovals
+from mindroom._headless_approvals import (
+    ApprovalHandler,
+    HeadlessApprovalDecision,
+    HeadlessApprovalRequest,
+    InlineApprovals,
+)
 from mindroom._headless_config import (
     HeadlessConfigError,
     build_ad_hoc_agent_config,
@@ -195,34 +200,6 @@ type HeadlessEvent = (
     HeadlessTextDelta | HeadlessReasoningDelta | HeadlessToolStarted | HeadlessToolProgress | HeadlessToolCompleted
 )
 type EventHandler = Callable[[HeadlessEvent], Awaitable[None] | None]
-
-
-@dataclass(frozen=True, slots=True)
-class HeadlessApprovalRequest:
-    """One foreground native call awaiting a decision; arguments are detached from the dispatch."""
-
-    tool_call_id: str
-    tool_name: str
-    toolkit_name: str | None
-    arguments: dict[str, Any]
-    agent: str
-    session_id: str
-    run_id: str | None
-    requester: str
-    approval_type: str
-    reason: str | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class HeadlessApprovalDecision:
-    """Approve or decline this dispatch only, optionally explaining a decline to the model."""
-
-    approved: bool
-    reason: str | None = None
-
-
-type _Approval = bool | HeadlessApprovalDecision
-type ApprovalHandler = Callable[[HeadlessApprovalRequest], _Approval | Awaitable[_Approval]]
 type _Schema = Mapping[str, Any] | type[BaseModel]
 
 
@@ -554,16 +531,8 @@ class _OpenSession:
     ) -> InlineToolApproval | None:
         if handler is None:
             return None
-        return InlineApprovals(
-            self.authority.config,
-            self.authority.runtime_paths,
-            self.tools,
-            handler,
-            timeout,
-            interrupted,
-            HeadlessApprovalRequest,
-            HeadlessApprovalDecision,
-        ).plan
+        config, paths = self.authority.config, self.authority.runtime_paths
+        return InlineApprovals(config, paths, self.tools, handler, timeout, interrupted).plan
 
 
 @dataclass(slots=True)
@@ -641,13 +610,13 @@ async def _open_session(
     *,
     session_id: str,
     minimal: bool = False,
-    team: bool = False,
 ) -> _OpenSession:
     async with AsyncExitStack() as stack:
         root = Path(stack.enter_context(headless_storage(storage)))
         config, paths, workdir, identity, local = validate(storage=root, temporary_storage=storage is None)
+        name = identity.agent_name
         database = scope_session_database_path(
-            scope=HistoryScope(kind="team" if team else "agent", scope_id=identity.agent_name),
+            scope=HistoryScope(kind="team" if name in config.teams else "agent", scope_id=name),
             config=config,
             runtime_paths=paths,
             execution_identity=identity,
@@ -656,7 +625,7 @@ async def _open_session(
         plugins = load_and_check_plugins(config, paths, identity, local, minimal=minimal)
         persist_offline_entity_accounts(config, paths)
         authority = await stack.enter_async_context(_requester_context(config, paths, identity, plugins=plugins))
-        reachable = reachable_agents(config, identity.agent_name)
+        reachable = reachable_agents(config, name)
         tools = plugins.tools
         mcp = await stack.enter_async_context(_headless_mcp_scope(config, paths, reachable, tools))
         await stack.enter_async_context(_headless_model_connections())
@@ -1330,7 +1299,6 @@ async def run_team(
         ),
         storage,
         session_id=session_id,
-        team=True,
     )
     try:
         observer = None if on_event is None else _Events(on_event, include_reasoning).emit
