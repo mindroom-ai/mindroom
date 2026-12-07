@@ -167,6 +167,8 @@ def _body(module: str = "hello.py", idle_timeout_seconds: float = 600.0) -> dict
 @asynccontextmanager
 async def _runner(tmp_path: Path, *, dedicated: bool = True) -> AsyncIterator[_Runner]:
     """Serve the runner app over TCP as a dedicated worker's runner whose config loads the ``demo`` plugin."""
+    if sys.platform != "linux":
+        pytest.skip("Worker services require Linux.")
     plugin_root = tmp_path / "plugins" / "demo"
     plugin_root.mkdir(parents=True)
     (plugin_root / "mindroom.plugin.json").write_text('{"name": "demo"}')
