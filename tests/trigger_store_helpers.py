@@ -20,6 +20,7 @@ from mindroom.reactive_triggers.models import (
     TriggerTargetSpec,
 )
 from mindroom.thread_tags import RESOLVED_THREAD_TAG, THREAD_TAGS_EVENT_TYPE, _thread_tag_state_key
+from tests.access_schema_support import joined_member_state_response
 
 if TYPE_CHECKING:
     from unittest.mock import AsyncMock
@@ -42,10 +43,18 @@ def refuse_resolved_tag_write(
     record = {"set_by": requester, "set_at": "2026-11-22T12:00:00+00:00"}
     users = {client.user_id: 50, requester: 50}
     powers = {"state_default": 50, "users": users}
-    client.room_get_state_event.side_effect = [
-        nio.RoomGetStateEventResponse(record, THREAD_TAGS_EVENT_TYPE, key, room_id),
-        nio.RoomGetStateEventResponse(powers, "m.room.power_levels", "", room_id),
-    ]
+    states = {(THREAD_TAGS_EVENT_TYPE, key): record, ("m.room.power_levels", ""): powers}
+
+    def read_state(
+        room_id: str,
+        event_type: str,
+        state_key: str = "",
+    ) -> nio.RoomGetStateEventResponse | nio.RoomGetStateEventError:
+        if event_type == "m.room.member":
+            return joined_member_state_response(room_id, event_type, state_key, joined_users=users)
+        return nio.RoomGetStateEventResponse(states[event_type, state_key], event_type, state_key, room_id)
+
+    client.room_get_state_event.side_effect = read_state
     client.joined_members.return_value = nio.JoinedMembersResponse.from_dict(
         {"joined": {user: {"display_name": user} for user in users}},
         room_id,

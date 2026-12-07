@@ -156,8 +156,7 @@ def resolve_owner_run(owner: OwnerRun | None = None, *, record: AnyRunRecord | N
 
     async def continue_after_text(state: LoopState, turn: TurnCompleted) -> TextContinuation:
         if (
-            not state.can_request
-            or not state.has_tool_budget
+            not state.has_tool_budget
             or turn.stop_reason not in (None, "end")
             or not turn.message.get_content_string().strip()
             or owner.observe(state.record).fulfilled
@@ -165,7 +164,9 @@ def resolve_owner_run(owner: OwnerRun | None = None, *, record: AnyRunRecord | N
             return PassText()
         return ContinueText(continuation_notice_message(GOAL_CONTINUATION_NOTICE_TEXT))
 
-    enrichment = (EnrichmentItem(key=owner.option.value, text=GOAL_INSTRUCTIONS, persist=False, minimal_required=True),)
+    enrichment: tuple[EnrichmentItem, ...] = (
+        EnrichmentItem(key=owner.option.value, text=GOAL_INSTRUCTIONS, persist=False, minimal_required=True),
+    )
     if owner.objective is not None:
         enrichment += (
             EnrichmentItem(

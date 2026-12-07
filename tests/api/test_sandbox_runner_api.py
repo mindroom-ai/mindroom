@@ -5673,7 +5673,7 @@ def test_sandbox_runner_worker_shell_uses_workspace_home_and_worker_venv(
             "protocol": WORKER_PROTOCOL_VERSION,
             "tool_name": "shell",
             "function_name": "run_shell_command",
-            "args": [["bash", "-lc", 'printf \'%s|%s|%s\' "$HOME" "$VIRTUAL_ENV" "$PWD"']],
+            "args": [["bash", "-c", 'printf \'%s|%s|%s\' "$HOME" "$VIRTUAL_ENV" "$PWD"']],
             "kwargs": {},
             "worker_key": "worker-a",
         },

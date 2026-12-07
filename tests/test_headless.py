@@ -20,6 +20,7 @@ import httpx
 import nio
 import pytest
 import structlog
+from httpx2 import _utils as model_proxy
 
 from mindroom import headless, logging_config
 from mindroom.constants import resolve_runtime_paths
@@ -41,6 +42,7 @@ from tests.minimal_agent_fixtures import ScriptedProvider, offered_tools
 from tests.providers.anthropic_family_support import claude_message
 from tests.providers.family_support import FAMILIES, gemini_chunk
 from tests.providers.golden_support import Wire, pipeline_provider, sse_response, streamed_reply
+from tests.public_fetch_helpers import public_dns, serve_routes
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
@@ -1263,19 +1265,25 @@ async def test_compaction_request_carries_headers(tmp_path: Path, monkeypatch: p
 @pytest.mark.asyncio
 async def test_headers_not_sent_to_other_hosts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A media URL the route does not send is downloaded without the run's headers, which only the model request reads."""
-    media = Wire(httpx.Response(200, headers={"content-type": "application/pdf"}, content=b"%PDF-1.4\n%%EOF\n"))
-    monkeypatch.setattr(model_http_client, "_loop_client", lambda: media.client)
+    public_dns(monkeypatch)
+    monkeypatch.setattr(model_proxy, "get_environment_proxies", dict)
+    monkeypatch.setattr(model_http_client, "_loop_client", lambda: pytest.fail("Unexpected use of the model client"))
+    media_url = "https://media.example/report.pdf"
+    media_requests = serve_routes(
+        monkeypatch,
+        {media_url: httpx.Response(200, headers={"content-type": "application/pdf"}, content=b"%PDF-1.4\n%%EOF\n")},
+    )
     family = FAMILIES["openai_chat"]
     wire = Wire(family.reply())
     headers = Mock(return_value={"x-run": "lead"})
-    file = File(url="https://media.example/report.pdf")
+    file = File(url=media_url)
     with bind_request_headers(headers):
         await complete(
             pipeline_provider(family.adapter(tmp_path, wire)),
             ModelRequest(messages=[Message(role="user", content="Read it.", files=[file])]),
         )
 
-    (download,) = media.requests
+    (download,) = media_requests
     assert (download.url.host, download.headers.get("x-run")) == ("media.example", None)
     assert [request.headers.get("x-run") for request in wire.requests] == ["lead"]
     headers.assert_called_once_with()

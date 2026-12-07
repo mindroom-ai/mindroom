@@ -15,7 +15,8 @@ __all__ = [
 _COMPLETE_GOAL_TOOL_NAME = "complete_goal"
 GOAL_INSTRUCTIONS = (
     "Goal mode is active. Keep working until you achieve the goal. Call `complete_goal` before your final response. "
-    "If you are blocked or need input, call `complete_goal` and explain what you need in your response."
+    "Only call `complete_goal` early if you are genuinely blocked and cannot make further progress, "
+    "and explain why in your response."
 )
 GOAL_CONTINUATION_NOTICE_TEXT = (
     "Goal mode is still active. Keep working on the task, or call `complete_goal` if done or blocked."

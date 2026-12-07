@@ -50,6 +50,7 @@ from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.provenance import stamped
 from mindroom.matrix.state import MatrixState
 from mindroom.message_target import MessageTarget
+from mindroom.reactive_triggers import github_pr
 from mindroom.reactive_triggers.dispatch import check_reactive_source_access
 from mindroom.reactive_triggers.external_sources import fan_out_external_event, verify_and_normalize_github_webhook
 from mindroom.reactive_triggers.github_pr import GitHubPRPoller
@@ -75,6 +76,7 @@ from mindroom.turn_restrictions import (
     TurnRestrictions,
     github_allowed_repos_digest,
 )
+from tests.access_schema_support import joined_member_state_response, joined_members_response
 from tests.agent_tool_helpers import toolkit_offers
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.conftest import bind_runtime_paths, make_conversation_reader_mock, make_relation_lookup, thread_reply_client
@@ -140,7 +142,8 @@ def _config(
 
 
 def _room_client(*, resolved_thread: bool = False) -> SimpleNamespace:
-    rooms = {_ROOM: SimpleNamespace(room_id=_ROOM, users={_OWNER: SimpleNamespace(user_id=_OWNER)})}
+    joined_users = {_OWNER: SimpleNamespace(user_id=_OWNER)}
+    rooms = {_ROOM: SimpleNamespace(room_id=_ROOM, users=joined_users)}
     rkey = json.dumps([_THREAD, "resolved"], separators=(",", ":"))
     tag_state: dict[str, dict[str, Any] | None] = {
         "resolved": {"set_by": _OWNER, "set_at": "2026-11-25T10:00:00Z"} if resolved_thread else None,
@@ -150,12 +153,13 @@ def _room_client(*, resolved_thread: bool = False) -> SimpleNamespace:
         evs = [
             {
                 "type": "m.room.member",
-                "state_key": _OWNER,
-                "sender": _OWNER,
-                "event_id": "$m1",
+                "state_key": user_id,
+                "sender": user_id,
+                "event_id": f"$m{index}",
                 "origin_server_ts": 1000,
                 "content": {"membership": "join"},
-            },
+            }
+            for index, user_id in enumerate(joined_users, start=1)
         ]
         if (tag_c := tag_state["resolved"]) is not None:
             evs.append(
@@ -171,6 +175,8 @@ def _room_client(*, resolved_thread: bool = False) -> SimpleNamespace:
         return nio.RoomGetStateResponse(events=evs, room_id=room_id)
 
     async def get_ev(room_id: str, event_type: str, state_key: str = "") -> object:
+        if event_type == "m.room.member":
+            return joined_member_state_response(room_id, event_type, state_key, joined_users=joined_users)
         if event_type == THREAD_TAGS_EVENT_TYPE and state_key == rkey and (tag_c := tag_state["resolved"]) is not None:
             return nio.RoomGetStateEventResponse(tag_c, event_type, state_key, room_id)
         if event_type == "m.room.power_levels":
@@ -178,14 +184,13 @@ def _room_client(*, resolved_thread: bool = False) -> SimpleNamespace:
             return nio.RoomGetStateEventResponse(pl, event_type, "", room_id)
         if event_type == "m.room.create":
             return nio.RoomGetStateEventResponse({"creator": _OWNER, "room_version": "10"}, event_type, "", room_id)
-        return nio.RoomGetStateEventError(message="not found", status_code="M_NOT_FOUND")
+        return nio.RoomGetStateEventError(message="not found", status_code="M_NOT_FOUND", room_id=room_id)
 
     async def put_state(room_id: str, event_type: str, content: dict[str, Any], state_key: str = "") -> object:
         if event_type == THREAD_TAGS_EVENT_TYPE and state_key == rkey:
             tag_state["resolved"] = content
         return nio.RoomPutStateResponse(event_id="$reopen_tag", room_id=room_id)
 
-    members = nio.JoinedMembersResponse(members=[nio.RoomMember(_OWNER, None, None)], room_id=_ROOM)
     return SimpleNamespace(
         rooms=rooms,
         user_id="@mindroom_dev:example.org",
@@ -193,7 +198,7 @@ def _room_client(*, resolved_thread: bool = False) -> SimpleNamespace:
         room_get_state=AsyncMock(side_effect=get_state),
         room_get_state_event=AsyncMock(side_effect=get_ev),
         room_put_state=AsyncMock(side_effect=put_state),
-        joined_members=AsyncMock(return_value=members),
+        joined_members=AsyncMock(return_value=joined_members_response(_ROOM, *joined_users)),
     )
 
 
@@ -566,6 +571,54 @@ async def test_watch_pr_delivery_mode_validation_limits_and_unreadable_pat(  # n
         err = await _watch(tool, repo="org/owned", number=1, trigger_id="pr-unreadable")
         assert (err["status"], "Unable to resolve GitHub credentials" in err["message"]) == ("error", True)
     assert fake.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("default_httpx_ca")
+async def test_service_reuses_the_pr_client_until_stop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An ETag poll after another nudge uses the same client; stopping the service releases it."""
+    fake = _FakeGitHub()
+    fake.seed_open("org/owned", 5)
+    get = ghc.github_get_json
+    http = _patch_github(monkeypatch, fake)
+    cfg, paths = _config(tmp_path, event_sources={"gh": _gh_source(["org/owned"])})
+    store = ReactiveTriggerStore(paths)
+    with tool_runtime_context(_tool_ctx(cfg, paths)):
+        assert (await _watch(TriggersTools(), repo="org/owned", number=5, trigger_id="pr-pool"))["status"] == "ok"
+
+    monkeypatch.setattr(ghc, "github_get_json", get)
+    factory = MagicMock(return_value=http)
+    monkeypatch.setattr(github_pr, "_github_pr_http_client", factory)
+    service = ReactiveTriggerService(
+        runtime_paths=paths,
+        config_provider=lambda: cfg,
+        bots=dict,
+        memberships=AgentReplyMembershipIndex(),
+        store=store,
+    )
+    polls: asyncio.Queue[int] = asyncio.Queue()
+    poll = service._poll_github_prs_once
+
+    async def record_poll() -> int:
+        count = await poll()
+        polls.put_nowait(count)
+        return count
+
+    monkeypatch.setattr(service, "_poll_github_prs_once", record_poll)
+    try:
+        fake.calls.clear()
+        store.nudge_github_pr_checkpoints(["pr-pool"], now=time.time() - 1)
+        service.start()
+        assert await asyncio.wait_for(polls.get(), timeout=5) == 0
+        store.nudge_github_pr_checkpoints(["pr-pool"], now=time.time() - 1)
+        service.notify_work()
+        assert await asyncio.wait_for(polls.get(), timeout=5) == 0
+        factory.assert_called_once_with()
+        assert [etag for path, etag, _ in fake.calls if path == "/repos/org/owned/pulls/5"] == ['"ep"', '"ep"']
+        assert not http.is_closed
+    finally:
+        await service.stop()
+    assert http.is_closed
 
 
 @pytest.mark.asyncio

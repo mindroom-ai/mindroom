@@ -49,7 +49,6 @@ from mindroom.llm.usage import TokenCounts
 from mindroom.logging_config import get_logger
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
-from mindroom.script_runs.models import utc_timestamp
 from mindroom.tool_jobs.runtime import JobAccessError
 from mindroom.tool_system.runtime_context import DetachedToolRuntime, ToolRuntimeContext, tool_execution_scope
 from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT
@@ -1027,12 +1026,7 @@ async def dispatch_agent(
         node = await launch_child(engine, run, node, run.epoch, timeout=timeout, follow_up=follow_up)
     except AgentNodeError as exc:
         # Nothing ran. The node is saved already when the job runtime refused the job it names.
-        error: dict[str, object] = {"kind": "refused", "message": str(exc)}
-        if not await engine.settle_node(node, run.epoch, state=WorkflowNodeState.FAILED, error=error) and not node.seq:
-            refused = replace(node, state=WorkflowNodeState.FAILED, error=error, ended_at=utc_timestamp())
-            await asyncio.to_thread(engine.store.put_node, refused, run.epoch, dirty_after=True)
-        engine.drop_slot(run.run_id, node.key)
-        return receipt(cast("WorkflowNode", engine.store.get_node(run.run_id, node.key)))
+        return await engine.refuse_dispatch(node, run.epoch, {"kind": "refused", "message": str(exc)})
     except BaseException:
         # The start failed in some other way, or the request was cancelled. A node that names its job already
         # is settled from that job, which ran nothing if it never started; the request itself fails, and the
@@ -1071,9 +1065,9 @@ async def _run_agent_node(engine: WorkflowEngine, run: WorkflowRun, node: Workfl
     """Wait for the job of an agent node and settle the node as its turn ended, then wake the run's waiters."""
     try:
         await settle_agent(engine, run, node, epoch)
-        await engine.release_slot(node.run_id, node.key)
+        await engine.release_slot(node.run_id, node.key, epoch)
     except BaseException:
-        engine.drop_slot(node.run_id, node.key)
+        engine.drop_slot(node.run_id, node.key, epoch=epoch)
         raise
 
 

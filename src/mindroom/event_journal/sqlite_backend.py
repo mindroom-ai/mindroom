@@ -92,12 +92,8 @@ def _octet_length(value: str | bytes | None) -> int | None:
     return len(value.encode() if isinstance(value, str) else value)
 
 
-def _configure(connection: sqlite3.Connection, *, synchronous: str) -> None:
+def _configure(connection: sqlite3.Connection, *, writer: bool) -> None:
     """Open one connection onto the journal, durable as far as its role needs.
-
-    ``synchronous`` is asked for rather than assumed because the writer and the
-    readers do not need the same thing, and the difference is expensive in one
-    direction and unsafe in the other.
 
     ``busy_timeout`` is set before anything that can meet another process, so
     every statement below it waits rather than failing on the spot.
@@ -109,8 +105,12 @@ def _configure(connection: sqlite3.Connection, *, synchronous: str) -> None:
         connection.create_function("octet_length", 1, _octet_length, deterministic=True)
     connection.execute(f"PRAGMA busy_timeout = {_BUSY_TIMEOUT_MILLISECONDS}")
     enter_wal(connection, timeout_seconds=_BUSY_TIMEOUT_MILLISECONDS / 1000)
+    synchronous = "FULL" if writer else "NORMAL"
     connection.execute(f"PRAGMA synchronous = {synchronous}")
     connection.execute("PRAGMA foreign_keys = ON")
+    # Negative sizes are in KiB. Readers get a smaller budget because each worker can open one.
+    cache_size = -65_536 if writer else -16_384
+    connection.execute(f"PRAGMA cache_size = {cache_size}")
 
 
 @dataclass
@@ -149,7 +149,7 @@ class SqliteBackend:
         backend._writer = backend._connect_writer()
         backend._writes = WriteQueue(
             apply=backend._apply,
-            offload=backend._offload,
+            offload=ThreadOffload.serial(thread_name_prefix="mindroom-event-journal-writer"),
             task_name=f"event_journal_sqlite_writer_{database_path.name}",
             publish=publish,
         )
@@ -168,9 +168,8 @@ class SqliteBackend:
         return self._writer_connection()
 
     def _writer_connection(self) -> sqlite3.Connection:
-        # The writer runs on whichever owned-pool thread is free, so the
-        # connection has to outlive its creating thread. Only ever one write is
-        # in flight, because a single task drains the queue.
+        # The writer connection opens before the worker starts, so the write
+        # queue uses it serially from a different thread.
         connection = sqlite3.connect(
             self.database_path,
             isolation_level=None,
@@ -181,7 +180,7 @@ class SqliteBackend:
         # could lose committed WAL frames after Nio has released that batch.
         # FULL makes the application commit durable before acknowledgement.
         # Readers commit nothing, so this is the writer's cost alone.
-        _configure(connection, synchronous="FULL")
+        _configure(connection, writer=True)
         return connection
 
     def _reader(self) -> sqlite3.Connection:
@@ -195,7 +194,7 @@ class SqliteBackend:
                 isolation_level=None,
                 check_same_thread=False,
             )
-            _configure(connection, synchronous="NORMAL")
+            _configure(connection, writer=False)
             self._readers.connection = connection
             with self._reader_lock:
                 self._open_readers.append(connection)
@@ -306,13 +305,14 @@ class SqliteBackend:
                 self._offload.drain(),
                 self._recovery_offload.drain(),
             )
-            await self._offload.run(self._writer.close)
+            await self._writes.offload.run(self._writer.close)
             with self._reader_lock:
                 readers = tuple(self._open_readers)
                 self._open_readers.clear()
             for reader in readers:
                 await self._offload.run(reader.close)
         finally:
+            self._writes.offload.shutdown()
             self._offload.shutdown()
             self._recovery_offload.shutdown()
             hold, self._hold = self._hold, None

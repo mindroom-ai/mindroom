@@ -371,7 +371,7 @@ _classify_key_text_cached = lru_cache(maxsize=_KEY_CLASSIFICATION_CACHE_SIZE)(_c
 
 
 def _classify_key(value: object) -> _KeyClassification:
-    key = _safe_str(value)
+    key = value if type(value) is str else _safe_str(value)
     if len(key) > _MAX_CACHED_KEY_LENGTH:
         return _classify_key_text(key)
     return _classify_key_text_cached(key)
@@ -531,6 +531,8 @@ def _replace_spans_with_redaction(value: str, spans: list[tuple[int, int]]) -> s
 
 def _redact_secret_assignments(value: str, *, document: bool) -> tuple[str, bool]:
     """Redact shallow key assignments and report an ambiguous mask through EOF."""
+    if ":" not in value and "=" not in value:
+        return value, False
     spans: list[tuple[int, int]] = []
     incomplete = False
     literal_terminator = _forward_match_start(_ASSIGNMENT_VALUE_TERMINATOR_PATTERN, value)
@@ -795,7 +797,6 @@ def _redact_curl_password(match: re.Match[str]) -> str:
 
 def _redact_text(value: str, *, prose: bool, document: bool = False) -> tuple[str, bool]:
     incomplete = False
-    has_assignment = "=" in value or ":" in value
     has_url = "://" in value
     lowered_value = value.lower()
     has_bearer = "bearer" in lowered_value
@@ -822,9 +823,8 @@ def _redact_text(value: str, *, prose: bool, document: bool = False) -> tuple[st
     redacted = redact_issued_tokens(redacted)
     if has_token:
         redacted = _TOKEN_LIKE_PATTERN.sub(redact_token, redacted)
-    if has_assignment:
-        redacted, assignments_incomplete = _redact_secret_assignments(redacted, document=document)
-        incomplete |= assignments_incomplete
+    redacted, assignments_incomplete = _redact_secret_assignments(redacted, document=document)
+    incomplete |= assignments_incomplete
     if has_password_option:
         redacted = _COMMAND_PATTERN.sub(_redact_password_options, redacted)
     return redacted, incomplete

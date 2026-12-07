@@ -28,6 +28,7 @@ from mindroom.desktop.accessibility import (
     AccessibilityState,
     AccessibilityWindowChangedError,
     DesktopRect,
+    InputDestination,
     KeyboardTarget,
     _bounded_public_text,
     _MacAccessibilityBackend,
@@ -42,7 +43,7 @@ from mindroom.desktop.macos_ax_activation import AXEnablementTracker
 from mindroom.desktop.macos_ax_helpers import read_element_attributes
 from mindroom.desktop.os_safety import DisplaySleepAssertion, UserInterruptedError
 from mindroom.desktop.protocol import (
-    MAX_BATCH_TOTAL_WAIT_MS,
+    _MAX_BATCH_TOTAL_WAIT_MS,
     DesktopProtocolError,
     DesktopResponse,
     batch_duration_ms,
@@ -1270,8 +1271,7 @@ async def test_escape_stops_batch_scroll_before_wheel_dispatch(
         await execute_batch_step(
             bridge.provider,
             _command("batch"),
-            app_id=APP_ID,
-            state_id=state.state_id,
+            destination=InputDestination(APP_ID, state.state_id),
             step_action="scroll_element",
             step_parameters={"element_index": 1, "direction": "down", "pages": 3},
             is_interrupted=lambda: True,
@@ -1741,7 +1741,7 @@ def test_rich_paste_concealed_items_write_exception_and_single_guard(
     backend, services, _ = _batched_backend()
     services.app_attribute_errors["AXManualAccessibility"] = -25205
     state = backend.get_app_state("com.example.Editor")
-    target = backend.prepare_keyboard("com.example.Editor", state.state_id)
+    target = backend.prepare_keyboard(InputDestination("com.example.Editor", state.state_id))
     window_pb = _FakePasteboard([_FakePasteboardItem({"public.utf8-plain-text": b"before-change"})])
     _install_fake_pasteboard(monkeypatch, window_pb)
     services.attributes["window-1"]["position"] = SimpleNamespace(x=999, y=999)
@@ -1828,7 +1828,7 @@ async def test_batch_supports_wait_for_paste_select_text_and_prevalidates_budget
     assert batch_duration_ms(steps, settle_ms=500) == 2_000
     assert steps[1] == {"action": "wait_for", "text": "Ready", "state": "present", "timeout_ms": 1_500}
 
-    with pytest.raises(DesktopProtocolError, match=f"exceed {MAX_BATCH_TOTAL_WAIT_MS}ms"):
+    with pytest.raises(DesktopProtocolError, match=f"exceed {_MAX_BATCH_TOTAL_WAIT_MS}ms"):
         validate_batch_steps(
             [
                 {"action": "wait_for", "text": "Step 1", "timeout_ms": 2_000},
@@ -1857,7 +1857,6 @@ async def test_batch_supports_wait_for_paste_select_text_and_prevalidates_budget
     await execute_batch_step(
         provider,
         cmd,
-        app_id=APP_ID,
         step_action="wait_for",
         step_parameters={"text": "Ready", "state": "present", "timeout_ms": 1_000},
         sleep=fake_sleep,
@@ -1870,7 +1869,6 @@ async def test_batch_supports_wait_for_paste_select_text_and_prevalidates_budget
         await execute_batch_step(
             provider,
             cmd,
-            app_id=APP_ID,
             step_action="wait_for",
             step_parameters={"text": "NeverAppears", "state": "present", "timeout_ms": 200},
             sleep=fake_sleep,
@@ -1890,8 +1888,7 @@ async def test_batch_supports_wait_for_paste_select_text_and_prevalidates_budget
                 "modifiers": ["shift"],
             },
         ),
-        app_id=APP_ID,
-        state_id="state-1",
+        destination=InputDestination(APP_ID, "state-1"),
     )
     await execute_semantic_control(
         provider,
@@ -1899,14 +1896,12 @@ async def test_batch_supports_wait_for_paste_select_text_and_prevalidates_budget
             "select_text",
             parameters={"app": APP_ID, "state_id": "state-1", "element_index": 0, "start": 1, "end": 4},
         ),
-        app_id=APP_ID,
-        state_id="state-1",
+        destination=InputDestination(APP_ID, "state-1"),
     )
     await execute_fallback_control(
         provider,
         _command("paste", parameters={"app": APP_ID, "state_id": "state-1", "text": "hi\nthere", "format": "md"}),
-        app_id=APP_ID,
-        state_id="state-1",
+        destination=InputDestination(APP_ID, "state-1"),
     )
     await execute_fallback_control(
         provider,
@@ -1921,8 +1916,7 @@ async def test_batch_supports_wait_for_paste_select_text_and_prevalidates_budget
                 "modifiers": ["cmd"],
             },
         ),
-        app_id=APP_ID,
-        state_id="state-1",
+        destination=InputDestination(APP_ID, "state-1"),
     )
     assert ("click_element", (APP_ID, "state-1", 0, 3, ["shift"])) in provider.calls
     assert ("select_text", (APP_ID, "state-1", 0, None, 1, 4)) in provider.calls
@@ -2102,7 +2096,11 @@ def test_blocking_sheet_refusal_tracks_keyboard_delivery(monkeypatch: pytest.Mon
     provider = PyAutoGuiDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
     expected_outcome = "may be partial" if sent_chunks else "No input for this action was sent"
     with pytest.raises(AccessibilityBlockingSheetError, match=f"blocking sheet.*{expected_outcome}") as exc:
-        provider.type_text(app_id=APP_ID, state_id=state.state_id, element_index=1, text="first chunk, then second")
+        provider.type_text(
+            destination=InputDestination(APP_ID, state.state_id),
+            element_index=1,
+            text="first chunk, then second",
+        )
     assert exc.value.input_sent is bool(sent_chunks)
     assert services.attributes["button"]["value"] == ("first chunk" if sent_chunks else "draft")
 
@@ -2133,12 +2131,14 @@ def test_plain_paste_edits_native_selection_in_background_without_clipboard(
 
     def paste() -> None:
         provider.paste(
-            app_id=APP_ID,
-            state_id=state.state_id,
+            destination=InputDestination(
+                APP_ID,
+                state.state_id,
+                validation="same_window" if not element_targeted else "fresh_state",
+            ),
             text="first line\nsecond line",
             element_index=1 if element_targeted else None,
             allow_value_change=element_targeted,
-            allow_window_fallback=not element_targeted,
         )
 
     if applies_change:
@@ -2173,11 +2173,11 @@ def test_plain_paste_falls_back_only_for_unsupported_ax_write(monkeypatch: pytes
 
     if ax_error == -25204:  # kAXErrorCannotComplete
         with pytest.raises(AccessibilityActionOutcomeUnknownError, match="outcome is unknown"):
-            provider.paste(app_id=APP_ID, state_id=state.state_id, text="payload")
+            provider.paste(destination=InputDestination(APP_ID, state.state_id), text="payload")
         clipboard_paste.assert_not_called()
     else:
         with pytest.raises(AccessibilityActionOutcomeUnknownError, match="Could not verify"):
-            provider.paste(app_id=APP_ID, state_id=state.state_id, text="payload")
+            provider.paste(destination=InputDestination(APP_ID, state.state_id), text="payload")
         clipboard_paste.assert_called_once()
     native_write.assert_called_once_with("button", "AXSelectedText", "payload")
 
@@ -2215,7 +2215,11 @@ def test_plain_paste_stops_if_escape_arrives_during_final_ax_focus_read(monkeypa
     provider = PyAutoGuiDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
 
     with pytest.raises(UserInterruptedError) as error:
-        provider.paste(app_id=APP_ID, state_id=state.state_id, text="do not insert", is_interrupted=lambda: interrupted)
+        provider.paste(
+            destination=InputDestination(APP_ID, state.state_id),
+            text="do not insert",
+            is_interrupted=lambda: interrupted,
+        )
     assert interrupted
     assert not error.value.input_sent
     assert not any(attribute == "AXSelectedText" for _, attribute, _ in services.set_attribute_calls)
@@ -2260,7 +2264,7 @@ def inactive_editor(
 def _paste_into_inactive_editor(backend: _MacAccessibilityBackend) -> None:
     state = backend.get_app_state(APP_ID)
     provider = PyAutoGuiDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
-    provider.paste(app_id=APP_ID, state_id=state.state_id, text="**body**", fmt="md", element_index=1)
+    provider.paste(destination=InputDestination(APP_ID, state.state_id), text="**body**", fmt="md", element_index=1)
 
 
 @pytest.mark.parametrize("result", ["inserted", "no-edit", "disabled", "focus-drift"])
@@ -2317,7 +2321,7 @@ def test_inactive_editor_markdown_paste_and_undo(
         services.action_hooks[("undo", "AXPress")] = lambda: editor.update(value="body\n")
         state = backend.get_app_state(APP_ID)
         provider = PyAutoGuiDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
-        provider.keypress(app_id=APP_ID, state_id=state.state_id, keys=["cmd", "z"], element_index=1)
+        provider.keypress(destination=InputDestination(APP_ID, state.state_id), keys=["cmd", "z"], element_index=1)
         assert editor["value"] == "body\n"
         assert services.performed_actions == [("paste", "AXPress"), ("undo", "AXPress")]
     assert pb.items[0]._data == saved
@@ -2339,7 +2343,7 @@ def test_plain_text_paste_without_native_insertion_explains_disabled_menu(
         AccessibilityError,
         match=r"no plain-text paste was sent.*bring the app to the front.*re-observe",
     ):
-        provider.paste(app_id=APP_ID, state_id=state.state_id, text="body", fmt="text", element_index=1)
+        provider.paste(destination=InputDestination(APP_ID, state.state_id), text="body", fmt="text", element_index=1)
 
     assert services.performed_actions == []
     assert pb.items[0]._data == {"public.utf8-plain-text": b"original clipboard"}
@@ -2361,7 +2365,7 @@ def test_disabled_undo_in_frontmost_app_suggests_observation_first(
         AccessibilityError,
         match=r"Cmd\+Z menu item is disabled.*Re-observe first.*If the app is inactive and the shortcut is still needed",
     ):
-        provider.keypress(app_id=APP_ID, state_id=state.state_id, keys=["cmd", "z"], element_index=1)
+        provider.keypress(destination=InputDestination(APP_ID, state.state_id), keys=["cmd", "z"], element_index=1)
 
     assert services.performed_actions == []
     assert workspace.frontmostApplication() is previous
@@ -2432,7 +2436,7 @@ def xpc_paste_editor(monkeypatch: pytest.MonkeyPatch) -> tuple[PyAutoGuiDesktopP
     window_ids = dict.fromkeys(("save-sheet", "filename", "other-field"), 81441) | {"window-1": 81440}
     monkeypatch.setattr("mindroom.desktop.accessibility.macos_skylight.ax_window_id", window_ids.get)
     state = backend.get_app_state(APP_ID)
-    assert backend.prepare_keyboard(APP_ID, state.state_id).allow_xpc_panel
+    assert backend.prepare_keyboard(InputDestination(APP_ID, state.state_id)).allow_xpc_panel
 
     def resolve_panel(
         pid: int,
@@ -2477,14 +2481,14 @@ def test_xpc_paste_verifies_only_the_recipient_editor(
 
     monkeypatch.setattr(macos_input, "keypress_background", paste_key)
     if delivery != "no-edit":
-        provider.paste(app_id=APP_ID, state_id=state_id, text="new name")
+        provider.paste(destination=InputDestination(APP_ID, state_id), text="new name")
         assert services.attributes["filename"]["value"] == "new name"
         if delivery == "native":
             assert services.attributes["button"]["value"] == "old host text"
             assert ("filename", "AXSelectedText", "new name") in services.set_attribute_calls
     else:
         with pytest.raises(AccessibilityActionOutcomeUnknownError, match="Could not verify"):
-            provider.paste(app_id=APP_ID, state_id=state_id, text="new name")
+            provider.paste(destination=InputDestination(APP_ID, state_id), text="new name")
 
 
 @pytest.mark.parametrize(
@@ -2538,7 +2542,7 @@ def test_xpc_paste_does_not_retarget_to_another_field(
         "native-read-error": "Could not confirm native paste support",
     }.get(drift, "no keyboard input was sent")
     with pytest.raises(error, match=message) as raised:
-        provider.paste(app_id=APP_ID, state_id=state_id, text="new name")
+        provider.paste(destination=InputDestination(APP_ID, state_id), text="new name")
     assert type(raised.value) is error
     assert delivered == (["filename"] if drift == "after-delivery" else [])
     assert services.attributes["other-field"]["value"] == "other text"
@@ -2568,10 +2572,10 @@ def test_cmd_a_uses_native_selection_without_an_enabled_menu_binding(
     provider = PyAutoGuiDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
 
     if range_settable:
-        provider.keypress(app_id=APP_ID, state_id=state.state_id, keys=["cmd", "a"])
+        provider.keypress(destination=InputDestination(APP_ID, state.state_id), keys=["cmd", "a"])
     else:
         with pytest.raises(AccessibilityError, match="No enabled accessibility menu item"):
-            provider.keypress(app_id=APP_ID, state_id=state.state_id, keys=["cmd", "a"])
+            provider.keypress(destination=InputDestination(APP_ID, state.state_id), keys=["cmd", "a"])
 
     ax_range = services.AXValueCreate(4, services.CFRange(0, 5))
     assert [call for call in services.set_attribute_calls if call[0] == "button"] == (
@@ -2587,12 +2591,12 @@ def test_clipboard_paste_rejects_invalid_payload(monkeypatch: pytest.MonkeyPatch
     backend, _, _ = _batched_backend()
     provider = PyAutoGuiDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
     with pytest.raises(DesktopProviderError, match="control characters"):
-        provider.paste(app_id=APP_ID, state_id="s1", text="bad\x00char", fmt="text")
+        provider.paste(destination=InputDestination(APP_ID, "s1"), text="bad\x00char", fmt="text")
     with pytest.raises(DesktopProviderError, match="format"):
-        provider.paste(app_id=APP_ID, state_id="s1", text="ok", fmt="rtf")
+        provider.paste(destination=InputDestination(APP_ID, "s1"), text="ok", fmt="rtf")
     monkeypatch.setattr(sys, "platform", "linux")
     with pytest.raises(DesktopProviderError, match="macOS"):
-        provider.paste(app_id=APP_ID, state_id="s1", text="ok", fmt="text")
+        provider.paste(destination=InputDestination(APP_ID, "s1"), text="ok", fmt="text")
 
 
 @pytest.mark.asyncio
@@ -2693,7 +2697,7 @@ async def test_bridge_executes_batch_with_wait_for_paste_and_select_text_and_rep
         assert ("click_element", (APP_ID, initial_state.state_id, 0)) in provider.calls
         assert ("select_text", (APP_ID, initial_state.state_id, 0, "draft", None, None)) in provider.calls
         assert ("paste", (APP_ID, initial_state.state_id, "Hello\n**world**", "md", None)) in provider.calls
-        # Untargeted paste after an earlier mutating step gets allow_window_fallback=True!
+        # Untargeted paste after an earlier mutating step uses same-window validation.
         assert ("paste", True) in provider.window_fallback_calls
 
         # (b) Batch whose wait_for step times out after step 0 reports partial completion cleanly.

@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Final, NoReturn, cast
 from mindroom.durable_write import create_directory_durable, write_json_file_durable
 from mindroom.file_locks import advisory_file_lock
 from mindroom.json_utils import DuplicateJSONKeyError, object_with_unique_keys
+from mindroom.path_confinement import OS_NOISE_ENTRY_NAMES
 from mindroom.tool_system.worker_routing import (
     ToolExecutionIdentity,
     WorkerScope,
@@ -82,7 +83,7 @@ def private_instances_for_agent(
     instances = [
         PrivateInstance(state_root, _instance_requester(trusted_base_path, scope_root, worker_scope))
         for scope_root in instances_root.iterdir()
-        if scope_root.is_dir() and not scope_root.is_symlink()
+        if scope_root.name not in OS_NOISE_ENTRY_NAMES and scope_root.is_dir() and not scope_root.is_symlink()
         for state_root in scope_root.iterdir()
         if state_root.is_dir() and not state_root.is_symlink() and state_root.name in instance_dir_names
     ]

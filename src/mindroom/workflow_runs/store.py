@@ -6,11 +6,12 @@ import json
 import math
 import shutil
 import sqlite3
+from collections import OrderedDict
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, fields, replace
 from datetime import datetime
 from threading import Condition, local
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from mindroom.durable_write import create_directory_durable, write_json_file_durable
 from mindroom.redaction import redact_sensitive_data, redact_sensitive_text
@@ -68,6 +69,13 @@ _MAX_PREVIEW_JSON_BYTES = 16 * 1024
 _PREVIEW_CHARS = 200
 # The longest report a run keeps for the call it was taken from; a longer one is not kept.
 _MAX_KEPT_REPORT_CHARS = 64 * 1024
+# Cap cached serialized sizes because decoded JSON can be much larger.
+_MAX_CACHED_RUNS = 16
+_MAX_CACHED_RUN_CHARS = 64 * 1024
+_MAX_CACHED_NODES = 64
+_MAX_CACHED_NODE_CHARS = 64 * 1024
+_MAX_CACHED_NODE_LISTS = 16
+_MAX_CACHED_NODE_LIST_CHARS = 256 * 1024
 _RUN_JSON_FIELDS = frozenset({"execution_identity", "persona", "args", "result", "claims", "turn_restrictions"})
 _NODE_JSON_FIELDS = frozenset({"request", "handle", "members", "result", "error", "links"})
 # A run keeps the owner and the origin key it was reserved with; a redelivered start is checked against both.
@@ -148,6 +156,12 @@ class WorkflowRunStore:
         self._local = _ThreadConnection()
         self._connections: set[sqlite3.Connection] = set()
         self._connection_use = Condition()
+        self._run_cache: OrderedDict[tuple[sqlite3.Connection, str, int, int], WorkflowRun] = OrderedDict()
+        self._node_cache: OrderedDict[tuple[sqlite3.Connection, str, int, int, int], WorkflowNode] = OrderedDict()
+        self._nodes_cache: OrderedDict[
+            tuple[sqlite3.Connection, str, bool, bool, int, int],
+            tuple[WorkflowNode, ...],
+        ] = OrderedDict()
         self._active = 0
         self._closed = False
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -164,6 +178,7 @@ class WorkflowRunStore:
         with self._connection_use:
             self._closed = True
             self._connection_use.wait_for(lambda: not self._active)
+            self._clear_read_caches()
             for connection in self._connections:
                 connection.close()
             self._connections.clear()
@@ -217,7 +232,24 @@ class WorkflowRunStore:
     def get_run(self, run_id: str) -> WorkflowRun:
         """Return one run, or raise `WorkflowRunNotFoundError`."""
         with self.read_connection() as connection:
-            return _select_run(connection, run_id)
+            stamp = _read_cache_stamp(connection)
+            key = (connection, run_id, *stamp) if stamp is not None else None
+            run = self._cache_get(self._run_cache, key)
+            if run is None:
+                row = _select_run_row(connection, run_id)
+                run = _run_from_row(row)
+                if key is None or _row_chars(row) > _MAX_CACHED_RUN_CHARS:
+                    return run
+                self._cache_put(self._run_cache, key, run, _MAX_CACHED_RUNS)
+            # The record is frozen, but its decoded JSON can contain mutable containers.
+            return replace(
+                run,
+                execution_identity=_copy_decoded_json(run.execution_identity),
+                persona=_copy_decoded_json(run.persona),
+                args=_copy_decoded_json(run.args),
+                claims=_copy_decoded_json(run.claims),
+                result=_copy_decoded_json(run.result),
+            )
 
     def run_at_origin(self, origin: str) -> WorkflowRun | None:
         """Read the reservation for a durable invocation without checking its source or arguments again."""
@@ -391,8 +423,19 @@ class WorkflowRunStore:
         seq = int(node_id[1:]) if len(node_id) < 20 and node_id[1:].isdecimal() else 0
         if not (0 < seq < 2**63 and node_id == f"n{seq}"):
             return None
-        nodes = self._select_nodes("run_id = ? AND seq = ?", (run_id, seq))
-        return nodes[0] if nodes else None
+        with self.read_connection() as connection:
+            stamp = _read_cache_stamp(connection)
+            key = (connection, run_id, seq, *stamp) if stamp is not None else None
+            node = self._cache_get(self._node_cache, key)
+            if node is None:
+                rows = _select_node_rows(connection, "run_id = ? AND seq = ?", (run_id, seq))
+                if not rows:
+                    return None
+                node = _node_from_row(rows[0])
+                if key is None or _row_chars(rows[0]) > _MAX_CACHED_NODE_CHARS:
+                    return node
+                self._cache_put(self._node_cache, key, node, _MAX_CACHED_NODES)
+            return _copy_node(node)
 
     def nodes(self, run_id: str, *, include_stale: bool = False, light: bool = False) -> list[WorkflowNode]:
         """Return a run's nodes in the order they were first submitted.
@@ -400,8 +443,19 @@ class WorkflowRunStore:
         A *light* node is what a view of the run shows: its request holds only the operation of a group, and it has
         no result. Only groups retain members, and only when their member list is small enough for a light read.
         """
-        where = "run_id = ?" if include_stale else "run_id = ? AND stale = 0"
-        return self._select_nodes(where, (run_id,), _LIGHT_COLUMNS if light else "*")
+        with self.read_connection() as connection:
+            stamp = _read_cache_stamp(connection)
+            key = (connection, run_id, include_stale, light, *stamp) if stamp is not None else None
+            cached = self._cache_get(self._nodes_cache, key)
+            if cached is None:
+                where = "run_id = ?" if include_stale else "run_id = ? AND stale = 0"
+                rows = _select_node_rows(connection, where, (run_id,), _LIGHT_COLUMNS if light else "*")
+                nodes = [_node_from_row(row) for row in rows]
+                if key is None or sum(map(_row_chars, rows)) > _MAX_CACHED_NODE_LIST_CHARS:
+                    return nodes
+                cached = tuple(nodes)
+                self._cache_put(self._nodes_cache, key, cached, _MAX_CACHED_NODE_LISTS)
+            return [_copy_node(node) for node in cached]
 
     def unposted_questions(self, run_id: str) -> list[WorkflowNode]:
         """Return every waiting, non-stale question of *run_id* whose card has no `event_id` yet."""
@@ -751,13 +805,31 @@ class WorkflowRunStore:
             rows = connection.execute(query, bound).fetchall()
         return [_run_from_row(row) for row in rows]
 
-    def _select_nodes(self, where: str, params: tuple[object, ...], columns: str = "*") -> list[WorkflowNode]:
+    def _select_nodes(self, where: str, params: tuple[object, ...]) -> list[WorkflowNode]:
         with self.read_connection() as connection:
-            rows = connection.execute(
-                f"SELECT {columns} FROM workflow_nodes WHERE {where} ORDER BY seq",  # noqa: S608
-                params,
-            ).fetchall()
+            rows = _select_node_rows(connection, where, params)
         return [_node_from_row(row) for row in rows]
+
+    def _cache_get[K, V](self, cache: OrderedDict[K, V], key: K | None) -> V | None:
+        if key is None:
+            return None
+        with self._connection_use:
+            value = cache.get(key)
+            if value is not None:
+                cache.move_to_end(key)
+            return value
+
+    def _cache_put[K, V](self, cache: OrderedDict[K, V], key: K, value: V, limit: int) -> None:
+        with self._connection_use:
+            cache[key] = value
+            if len(cache) > limit:
+                cache.popitem(last=False)
+
+    def _clear_read_caches(self) -> None:
+        """Drop cached reads while holding the connection-use lock."""
+        self._run_cache.clear()
+        self._node_cache.clear()
+        self._nodes_cache.clear()
 
     def _migrate(self) -> None:
         with self.write_transaction() as connection:
@@ -821,14 +893,56 @@ class WorkflowRunStore:
         with self.read_connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             # SQLite's context manager also rolls back when COMMIT itself fails, keeping the connection reusable.
-            with connection:
-                yield connection
+            try:
+                with connection:
+                    yield connection
+            finally:
+                with self._connection_use:
+                    self._clear_read_caches()
         if changed is not None and self.on_change is not None:
             self.on_change(changed)
 
 
+def _read_cache_stamp(connection: sqlite3.Connection) -> tuple[int, int] | None:
+    if connection.in_transaction:
+        return None
+    # data_version tracks other connections' commits, and is only comparable on the same connection.
+    version = connection.execute("PRAGMA data_version").fetchone()[0]
+    return version, connection.total_changes
+
+
+def _row_chars(row: sqlite3.Row) -> int:
+    return sum(len(value) for value in row if isinstance(value, (str, bytes)))
+
+
 def _dumps(value: object) -> str:
     return json.dumps(value, separators=(",", ":"))
+
+
+def _copy_decoded_json[T](value: T) -> T:
+    """Copy a JSON tree's containers, reusing its immutable keys and scalars."""
+    if not isinstance(value, (dict, list)):
+        return value
+
+    stack: list[dict[str, object] | list[object]] = []
+
+    def copy_container(item: dict[str, object] | list[object]) -> dict[str, object] | list[object]:
+        copied = item.copy()
+        stack.append(copied)
+        return copied
+
+    root = copy_container(value)
+    while stack:
+        container = stack.pop()
+        if isinstance(container, dict):
+            for key, item in container.items():
+                if isinstance(item, (dict, list)):
+                    container[key] = copy_container(item)
+        else:
+            for index, item in enumerate(container):
+                if isinstance(item, (dict, list)):
+                    container[index] = copy_container(item)
+    return cast("T", root)
 
 
 def _column(field_name: str, json_fields: frozenset[str]) -> str:
@@ -890,11 +1004,37 @@ def _node_from_row(row: sqlite3.Row) -> WorkflowNode:
     return WorkflowNode(**values)
 
 
-def _select_run(connection: sqlite3.Connection, run_id: str) -> WorkflowRun:
+def _copy_node(node: WorkflowNode) -> WorkflowNode:
+    return replace(
+        node,
+        request=_copy_decoded_json(node.request),
+        result=_copy_decoded_json(node.result),
+        error=_copy_decoded_json(node.error),
+        links=_copy_decoded_json(node.links),
+    )
+
+
+def _select_node_rows(
+    connection: sqlite3.Connection,
+    where: str,
+    params: tuple[object, ...],
+    columns: str = "*",
+) -> list[sqlite3.Row]:
+    return connection.execute(
+        f"SELECT {columns} FROM workflow_nodes WHERE {where} ORDER BY seq",  # noqa: S608
+        params,
+    ).fetchall()
+
+
+def _select_run_row(connection: sqlite3.Connection, run_id: str) -> sqlite3.Row:
     row = connection.execute("SELECT * FROM workflow_runs WHERE run_id = ?", (run_id,)).fetchone()
     if row is None:
         raise WorkflowRunNotFoundError(run_id)
-    return _run_from_row(row)
+    return row
+
+
+def _select_run(connection: sqlite3.Connection, run_id: str) -> WorkflowRun:
+    return _run_from_row(_select_run_row(connection, run_id))
 
 
 def _write_run(connection: sqlite3.Connection, run: WorkflowRun, changes: dict[str, object]) -> WorkflowRun:

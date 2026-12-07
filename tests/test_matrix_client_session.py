@@ -1628,6 +1628,35 @@ async def test_send_custom_headers_stops_at_redirect_boundary(*, loop: bool) -> 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("locations", "reason"),
+    [
+        (["https://other.example.org/"], "redirected outside its origin"),
+        (["/next"] * 6, "exceeded the redirect limit"),
+    ],
+    ids=["foreign-origin", "loop"],
+)
+async def test_send_same_origin_only_releases_refused_redirects(locations: list[str], reason: str) -> None:
+    """Follow relative redirects within the limit, but release any refused response and fail permanently."""
+    base_url = "https://matrix.example.org"
+    redirects = [
+        Mock(spec=aiohttp.ClientResponse, status=307, url=URL(base_url), headers={"Location": location})
+        for location in locations
+    ]
+    request = AsyncMock(side_effect=redirects)
+    client = MindRoomAsyncClient(base_url, "")
+    client.same_origin_redirects_only = True
+    client.client_session = Mock(spec=aiohttp.ClientSession, request=request)
+
+    with pytest.raises(PermanentMatrixStartupError, match=rf"{reason}.*MATRIX_HOMESERVER.*canonical homeserver URL"):
+        await client.send("POST", "/start", data="{}")
+
+    assert request.await_count == len(redirects)
+    for redirect in redirects:
+        redirect.release.assert_called_once_with()
+
+
+@pytest.mark.asyncio
 async def test_send_custom_headers_shares_total_timeout_across_redirects(monkeypatch: pytest.MonkeyPatch) -> None:
     """Each hop gets only the remaining time; once exhausted, do not send another request."""
     base_url = "https://matrix.example.org"

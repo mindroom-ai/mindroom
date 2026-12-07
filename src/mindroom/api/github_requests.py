@@ -14,6 +14,7 @@ import json
 import math
 import re
 import weakref
+from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any, Literal, NoReturn, override
 from urllib.parse import unquote
 
@@ -29,6 +30,7 @@ from mindroom.api import config_lifecycle
 from mindroom.api.client_sessions import presented_session
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.credentials.manager import CredentialsUnreadableError, credential_layers
+from mindroom.http_pool import LoopHttpPool, stateless_http_client
 from mindroom.logging_config import get_logger
 from mindroom.oauth.credential_lifecycle import (
     load_oauth_credentials_status,
@@ -38,9 +40,10 @@ from mindroom.oauth.credential_lifecycle import (
 from mindroom.oauth.providers import OAuthProviderError
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Coroutine
+    from collections.abc import AsyncIterator, Callable, Coroutine
+    from contextlib import AbstractAsyncContextManager
 
-    from fastapi import Response
+    from fastapi import FastAPI, Response
 
     from mindroom.credentials.manager import CredentialsManager
     from mindroom.oauth.credential_lifecycle import OAuthCredentialContext
@@ -77,7 +80,14 @@ class _UnechoedValidationRoute(APIRoute):
         return route
 
 
-router = APIRouter(prefix="/api/github", route_class=_UnechoedValidationRoute)
+@asynccontextmanager
+async def _github_lifespan(_app: FastAPI) -> AsyncIterator[dict[str, LoopHttpPool]]:
+    pool = LoopHttpPool()
+    async with pool.connections():
+        yield {"github_http_pool": pool}
+
+
+router = APIRouter(prefix="/api/github", route_class=_UnechoedValidationRoute, lifespan=_github_lifespan)
 
 _TIMEOUT_SECONDS = 30.0
 _MAX_RESPONSE_BYTES = 10 * 1024 * 1024
@@ -151,8 +161,14 @@ def _path_kind(path: str) -> str | None:
 
 
 def _github_client() -> httpx.AsyncClient:
-    """Build the client for one request; it follows no redirect itself, since only `ghc.github_redirect_next` may."""
-    return httpx.AsyncClient(timeout=_TIMEOUT_SECONDS, follow_redirects=False)
+    """Build the client; only `ghc.github_redirect_next` may follow redirects."""
+    return stateless_http_client(timeout=_TIMEOUT_SECONDS)
+
+
+def _request_client(request: Request) -> AbstractAsyncContextManager[httpx.AsyncClient]:
+    pool = request.scope.get("state", {}).get("github_http_pool")
+    # Without ASGI lifespan there is no owner for a pool, so borrow a client for this request only.
+    return pool.client(_github_client) if isinstance(pool, LoopHttpPool) else _github_client()
 
 
 def _error(status_code: int, error: str) -> JSONResponse:
@@ -232,7 +248,7 @@ async def _status(context: OAuthCredentialContext | None) -> dict[str, object] |
     return {"connected": True, "via": "app"} | ({} if login is None else {"login": login})
 
 
-async def _token_login(token: str) -> str | JSONResponse:
+async def _token_login(request: Request, token: str) -> str | JSONResponse:
     """Return the login GitHub names for ``token``, or the error to answer when it refuses or fails to name one."""
     headers = {
         "Authorization": f"Bearer {token}",
@@ -243,7 +259,7 @@ async def _token_login(token: str) -> str | JSONResponse:
     try:
         async with (
             asyncio.timeout(_TOKEN_CHECK_TIMEOUT_SECONDS),
-            _github_client() as client,
+            _request_client(request) as client,
             client.stream("GET", f"{ghc.GITHUB_API_BASE}/user", headers=headers) as response,
         ):
             # GitHub's status alone decides a failed check, so its body is never downloaded.
@@ -279,7 +295,7 @@ async def save_github_token(payload: GitHubToken, request: Request) -> dict[str,
     if context is None:
         return _error(409, "github_not_connected")
     async with _token_lock(presented_session(request).user_id):
-        login = await _token_login(payload.token)
+        login = await _token_login(request, payload.token)
         if isinstance(login, JSONResponse):
             return login
         try:
@@ -341,7 +357,7 @@ async def github_request(payload: GitHubRequest, request: Request) -> dict[str, 
     response: httpx.Response | None = None
     redirects = 0
     try:
-        async with asyncio.timeout(_TIMEOUT_SECONDS), _github_client() as client:
+        async with asyncio.timeout(_TIMEOUT_SECONDS), _request_client(request) as client:
             for redirects in range(_MAX_REDIRECTS + 1):
                 typed = {"Content-Type": "application/json"} if content is not None else {}
                 async with client.stream(method, url, headers=headers | typed, content=content) as response:
