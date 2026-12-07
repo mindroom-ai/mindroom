@@ -201,6 +201,47 @@ async def test_observer_stops_the_producer_before_storage_is_deleted(
     assert not list(temp_roots.iterdir())
 
 
+@pytest.mark.parametrize("cancel_startup", [False, True])
+async def test_close_rejects_pending_session_startup(
+    temp_roots: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cancel_startup: bool,
+) -> None:
+    """A close cannot claim success while acquisition may still open the session."""
+    starting, release = asyncio.Event(), asyncio.Event()
+
+    @asynccontextmanager
+    async def mcp_scope(*_args: object) -> AsyncIterator[None]:
+        starting.set()
+        await release.wait()
+        yield None
+
+    install_model_providers(monkeypatch, {"default": ScriptedModel([answer("Ready")])})
+    monkeypatch.setattr(headless, "_headless_mcp_scope", mcp_scope)
+    session = HeadlessSession.from_agent(model="test")
+
+    async def use_session() -> None:
+        async with session:
+            assert (await session.send("Go")).text == "Ready"
+
+    owner = asyncio.create_task(use_session())
+    try:
+        await starting.wait()
+        with pytest.raises(RuntimeError, match="cannot be closed while starting"):
+            await session.close()
+    finally:
+        if cancel_startup:
+            owner.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await owner
+        else:
+            release.set()
+            await owner
+
+    await session.close()
+    assert not list(temp_roots.iterdir())
+
+
 async def test_context_exit_joins_close_while_teardown_is_in_progress(
     temp_roots: Path,
     monkeypatch: pytest.MonkeyPatch,

@@ -791,6 +791,7 @@ class HeadlessSession:
         self._request_headers = request_headers
         self._max_model_calls = max_model_calls
         self._loop: asyncio.AbstractEventLoop | None = None
+        self._entering = False
         self._open: _OpenSession | None = None
         self._close_task: asyncio.Task[None] | None = None
         self._active: _TurnControl | None = None
@@ -845,12 +846,16 @@ class HeadlessSession:
             msg = "HeadlessSession can only be entered once"
             raise RuntimeError(msg)
         self._loop = asyncio.get_running_loop()
-        self._open = await _open_session(
-            self._validate,
-            self._storage,
-            session_id=self.session_id,
-            minimal=self._minimal,
-        )
+        self._entering = True
+        try:
+            self._open = await _open_session(
+                self._validate,
+                self._storage,
+                session_id=self.session_id,
+                minimal=self._minimal,
+            )
+        finally:
+            self._entering = False
         return self
 
     async def __aexit__(
@@ -863,11 +868,17 @@ class HeadlessSession:
         await self.close()
 
     async def close(self) -> None:
-        """Release resources on the entering loop, cancelling and draining any active send first."""
+        """Release resources on the entering loop, cancelling and draining any active send first.
+
+        If startup is still pending, this raises RuntimeError. Wait for entry to finish or cancel and await it first.
+        """
         if self._loop is None:
             msg = "HeadlessSession was not entered"
             raise RuntimeError(msg)
         self._check_loop()
+        if self._entering:
+            msg = "HeadlessSession cannot be closed while starting"
+            raise RuntimeError(msg)
         if self._active is not None and any(active is self._active for active in _ACTIVE_SENDS.get()):
             msg = "HeadlessSession cannot be closed from its active send"
             raise RuntimeError(msg)
