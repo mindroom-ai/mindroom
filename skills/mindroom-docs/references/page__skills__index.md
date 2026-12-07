@@ -237,6 +237,7 @@ Review log lines carry `kind: skill_learning`, so you can filter logs for them.
 After a successful skill review, MindRoom can compact one oversized, unpinned learner-owned skill per workspace every 24 hours, independently of the review cooldown.
 Automatic backup timestamps preserve this limit across restarts.
 It considers skills actually used in the past 14 days, newest use first, and skips any skill whose evidence would be truncated.
+If a skill fails to compact, it waits before trying again and gives other eligible skills priority.
 Automatic compaction uses the review's editor model, logs its result without posting to chat, and keeps up to five text backups per skill under `skills/.backups/auto/`, separate from CLI backups.
 Automatic compaction allows up to 600 seconds for planning, or longer if `skill_learning.timeout_seconds` is higher.
 

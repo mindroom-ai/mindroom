@@ -22,9 +22,10 @@ from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.constants import resolve_runtime_paths
+from mindroom.llm.errors import RateLimited
 from mindroom.providers import registry
 from mindroom.providers.openai.schema import strict_response_schema
-from mindroom.redaction import REDACTED
+from mindroom.redaction import REDACTED, REDACTION_FAILED
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession
@@ -227,6 +228,42 @@ async def test_large_context_reads_long_skill_and_support_files(
     assert "PASSWORD=example" not in prompt
     assert all(text in prompt for text in support)
     assert (skill / "SKILL.md").read_text() == replacement.skill_md
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tail", ["ambiguous-heading", "literal-credential"])
+async def test_long_evidence_that_cannot_be_safely_redacted_is_not_applied(
+    used_library: _Library,
+    monkeypatch: pytest.MonkeyPatch,
+    tail: str,
+) -> None:
+    """Withholding evidence beyond 64 KiB must not look like a complete, safe rewrite."""
+    used_library.config.models["default"].context_window = 128_000
+    skill = _skill(used_library.root)
+    _use(used_library.root, **{"deploy-checks": 0})
+    prefix = "Prior supporting rule.\n" * 3_500
+    credential = "glpat-" + "a1" * 12
+    section = "When asked for a password:\n\n" if tail == "ambiguous-heading" else f"{credential}\n"
+    (skill / "runbook.md").write_text(prefix + section + "Always keep the trailing rule.\n")
+    before = _snapshot(used_library.root)
+    model = _install(monkeypatch)
+
+    [preview] = await compact_skills(used_library.config, used_library.paths, "helper")
+
+    assert preview.status == "dry_run"
+    assert preview.truncated
+    prompt = model.requests[0].messages[-1].get_content_string()
+    assert "File truncated" in prompt
+    assert "Always keep the trailing rule." not in prompt
+    assert credential not in prompt
+    assert (prefix + section + REDACTED if tail == "ambiguous-heading" else REDACTION_FAILED) in prompt
+
+    [refused] = await compact_skills(used_library.config, used_library.paths, "helper", apply=True)
+    assert refused.status == "error"
+    assert refused.truncated
+    assert (await _auto(used_library)).status == "none"
+    assert len(model.requests) == 1
+    assert _snapshot(used_library.root) == before
 
 
 @pytest.mark.asyncio
@@ -791,7 +828,7 @@ async def _auto(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "first",
-    ["stub", "overshoot", "credential", "unsafe-draft", "too-large-draft", "invalid-path"],
+    ["stub", "overshoot", "credential", "unsafe-draft", "too-large-draft", "crowded-draft", "invalid-path"],
 )
 async def test_cli_repairs_a_validation_refusal(
     library: _Library,
@@ -812,6 +849,8 @@ async def test_cli_repairs_a_validation_refusal(
         draft.skill_md += "Instructions.\n" * (7_000 if first == "too-large-draft" else 1_000)
         if first == "unsafe-draft":  # The size error arrives before validation checks the summary or contents.
             draft.summary = credential
+        if first == "crowded-draft":
+            library.config.models["default"].context_window = 10_000
     valid = _plan(support_files={"references/runbook.md": "Keep this rule."} if first == "invalid-path" else None)
     model = ScriptedModel([answer(plan.model_dump_json(), chunk=4096) for plan in (draft, valid)])
     install_model_providers(monkeypatch, {"default": model})
@@ -834,6 +873,27 @@ async def test_cli_repairs_a_validation_refusal(
         "invalid-path": "relative to the skill",
     }.get(first, "character cap is 12000")
     assert expected in feedback
+
+
+@pytest.mark.asyncio
+async def test_auto_provider_throttle_does_not_penalize_selected_skill(
+    used_library: _Library,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Provider throttling needs a workspace delay, not a rotation through other skills."""
+    _skill(used_library.root)
+    _use(used_library.root, **{"deploy-checks": 0})
+
+    async def throttle() -> None:
+        msg = "Throttled"
+        raise RateLimited(msg, provider="Synthetic")
+
+    model = ScriptedModel([[Await(throttle)]])
+    install_model_providers(monkeypatch, {"default": model})
+    result = await _auto(used_library)
+    assert len(model.requests) == 1
+    assert result.status == "error"
+    assert result.directory is None
 
 
 @pytest.mark.asyncio

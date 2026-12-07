@@ -1170,7 +1170,7 @@ async def test_review_watermarks_and_cooldowns_evict_the_oldest_updated_scope(
     """Review bookkeeping remembers recently updated scopes without growing indefinitely."""
     config, paths = _learner(tmp_path)
     config.agents["mind"].skill_learning.cooldown_seconds = 0
-    monkeypatch.setattr(runner_module, "_MAX_PENDING_CONVERSATIONS", 2)
+    monkeypatch.setattr(runner_module, "_MAX_RECENT_ENTRIES", 2)
     monkeypatch.setattr(runner_module, "review_conversation", AsyncMock(return_value=True))
     runner = _runner(paths)
     _seed(config, paths, _correction("a1"), _correction("a2"), session_id="a")
@@ -3226,7 +3226,6 @@ async def test_post_review_compaction_shares_workspace_cooldown_and_clears_backo
 ) -> None:
     """Completed reviews in separate conversations share one workspace throttle and editor routing."""
     config, paths = _learner(tmp_path)
-    config.agents["mind"].skill_learning.cooldown_seconds = 3_600
     config.models["editor"] = ModelConfig(provider="openai", id="test-editor")
     set_thread_model_override(paths, thread_id="$thread", model_name="editor", entity_names=["mind"], config=config)
     runner = _runner(paths, client=object())
@@ -3241,8 +3240,9 @@ async def test_post_review_compaction_shares_workspace_cooldown_and_clears_backo
             AutoCompactionOutcome("changed"),
             RuntimeError("Unexpected usage storage error"),
             AutoCompactionOutcome("error"),
-            *(AutoCompactionOutcome("error") for _ in range(7)),
+            *(AutoCompactionOutcome("error") for _ in range(8)),
             AutoCompactionOutcome("error", directory="deploy-checks"),
+            AutoCompactionOutcome("error"),
             AutoCompactionOutcome("none"),
         ],
     )
@@ -3288,10 +3288,12 @@ async def test_post_review_compaction_shares_workspace_cooldown_and_clears_backo
     for failure in range(3, 11):
         await review(state.next_at, f"failure-{failure}")
     assert state.next_at - clock.monotonic.return_value == AUTO_COMPACTION_COOLDOWN_SECONDS
-    assert state.skill_backoff.keys() == {"deploy-checks"}
+    await review(state.next_at, "skill-failure")
+    assert (state.failures, set(state.skill_backoff)) == (0, {"deploy-checks"})
+    await review(state.next_at + 1, "workspace-failure")
     await runner.on_config_reload(config, config)
     await review(clock.monotonic.return_value + 1, "after-reload")
-    assert compact.await_count == 13
+    assert compact.await_count == 15
     assert (state.failures, state.skill_backoff) == (0, {})
     notice.assert_not_awaited()
 
@@ -3322,7 +3324,7 @@ async def test_post_review_compaction_backoff_gives_other_skills_a_turn(
     await review(100)
     state = runner._compaction_state[root]
     assert state.skill_backoff == {"deploy-checks": (1, 3_700)}
-    await review(400)
+    await review(101)
     names = [request.messages[-1].get_content_string().splitlines()[0] for request in model.requests]
     assert names == ["Skill name: 'deploy-checks'"] * 2 + ["Skill name: 'weekly-checks'"] * 2
 
@@ -3335,10 +3337,53 @@ async def test_post_review_compaction_backoff_gives_other_skills_a_turn(
     assert state.skill_backoff["deploy-checks"] == (2, due)
     await review(due - 1)
     assert len(model.requests) == 6
-    assert "weekly-checks" not in state.skill_backoff  # Stale counts are pruned.
     await review(due)
     assert first.read_text() == replacement.skill_md
-    assert not state.skill_backoff
+    assert "deploy-checks" not in state.skill_backoff
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gap", [1, 2 * AUTO_COMPACTION_COOLDOWN_SECONDS], ids=["active", "expired"])
+async def test_post_review_compaction_after_saturated_skill_backoff(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    gap: int,
+) -> None:
+    """A newer failing skill cannot monopolize compaction, even across two days between reviews."""
+    config, paths = _learner(tmp_path)
+    runner = _runner(paths)
+    root = _skills_root(config, paths)
+    other = _oversized_recent_skill(root, "weekly-checks")
+    original = other.read_text()
+    replacement = _compaction_reply("weekly-checks")
+    other.write_text(replacement.skill_md)
+    first = _oversized_recent_skill(root)
+    initial = first.read_text()
+    model = ScriptedModel([*(answer("invalid") for _ in range(12)), answer(replacement.model_dump_json())])
+    install_model_providers(monkeypatch, {"default": model})
+    clock = MagicMock()
+    monkeypatch.setattr(runner_module, "time", clock)
+    monkeypatch.setattr(runner_module, "review_conversation", AsyncMock(return_value=True))
+
+    async def review(at: float) -> None:
+        clock.monotonic.return_value = at
+        await _complete_compaction_review(runner, config, str(at))
+        await asyncio.gather(*(task for _, task in runner._compactions.values()))
+
+    at = 100.0
+    for attempt in range(6):
+        await review(at)
+        count, due = runner._compaction_state[root].skill_backoff["deploy-checks"]
+        assert count == attempt + 1
+        if attempt < 5:
+            at = due
+    assert due - at == AUTO_COMPACTION_COOLDOWN_SECONDS
+
+    other.write_text(original)
+    await review(at + gap)
+    assert len(model.requests) == 13
+    assert other.read_text() == replacement.skill_md
+    assert first.read_text() == initial
 
 
 @pytest.mark.asyncio

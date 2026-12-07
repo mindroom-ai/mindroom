@@ -742,56 +742,90 @@ def test_document_redaction_does_not_confuse_literal_failure_marker_with_an_erro
 
 
 @pytest.mark.parametrize(
-    ("before_boundary", "after_boundary", "expected"),
+    ("before_boundary", "after_boundary", "expected", "incomplete"),
     [
         pytest.param(
             "-----BEGIN PRIVATE KEY-----\n",
             "synthetic-secret\n-----END PRIVATE KEY-----\nLast rule.\n",
             f"{REDACTED}\nLast rule.\n",
+            False,
             id="closed-pem",
         ),
-        pytest.param("-----BEGIN PRIVATE KEY-----\n", "synthetic-secret\nLast rule.\n", REDACTED, id="unclosed-pem"),
+        pytest.param(
+            "-----BEGIN PRIVATE KEY-----\n",
+            "synthetic-secret\nLast rule.\n",
+            REDACTED,
+            True,
+            id="unclosed-pem",
+        ),
         pytest.param(
             "curl -u \\\n",
             " admin:synthetic-secret https://example.test\nLast rule.\n",
             f"curl -u \\\n admin:{REDACTED} https://example.test\nLast rule.\n",
+            False,
             id="continued-curl",
         ),
         pytest.param(
             'echo "password:" \\\r\n',
             " synthetic-secret > config\nLast rule.\n",
             f'echo "password:" \\\r\n {REDACTED} > config\nLast rule.\n',
+            False,
             id="continued-echo",
         ),
         pytest.param(
             'password="first\\\n',
             'synthetic-secret"\nLast rule.\n',
             f'password="{REDACTED}"\nLast rule.\n',
+            False,
             id="continued-assignment",
         ),
-        pytest.param("password:\n", "\nsynthetic-secret\nLast rule.\n", f"password:\n\n{REDACTED}", id="blank-line"),
+        pytest.param(
+            'password="',
+            "synthetic-secret\nLast rule.\n",
+            f'password="{REDACTED}',
+            True,
+            id="unclosed-assignment",
+        ),
+        pytest.param(
+            "password=",
+            "synthetic-secret",
+            f"password={REDACTED}",
+            False,
+            id="single-line-assignment-at-eof",
+        ),
+        pytest.param(
+            "When asked for a password:\n",
+            "\nLast rule.\n",
+            f"When asked for a password:\n\n{REDACTED}",
+            True,
+            id="blank-line-after-heading",
+        ),
         pytest.param(
             "Authorization\n\n",
             "Bearer synthetic-secret\nLast rule.\n",
             f"Authorization\n\nBearer {REDACTED}\nLast rule.\n",
+            False,
             id="labeled-bearer",
         ),
         pytest.param(
             "invalid API key provided:\n",
             "synthetic-secret\nLast rule.\n",
             f"invalid API key provided:\n{REDACTED}\nLast rule.\n",
+            False,
             id="labeled-api-key",
         ),
         pytest.param(
             "https://admin:",
             "x" * REDACTION_MAX_TEXT_INPUT_CHARS + "@example.test\nLast rule.\n",
             "https://***@example.test\nLast rule.\n",
+            False,
             id="long-url",
         ),
         pytest.param(
             'ssh testbox "export PASSWORD=',
             'example"\nLast rule.\n',
             f'ssh testbox "export PASSWORD={REDACTED}"\nLast rule.\n',
+            False,
             id="ssh-command",
         ),
     ],
@@ -800,10 +834,11 @@ def test_document_redaction_keeps_credential_context_across_the_text_limit(
     before_boundary: str,
     after_boundary: str,
     expected: str,
+    incomplete: bool,
 ) -> None:
     """Scan the whole document without treating 64 KiB as an end-of-input boundary."""
     prefix = "Earlier rule.\n".ljust(REDACTION_MAX_TEXT_INPUT_CHARS - len(before_boundary) - 1) + "\n"
-    assert redact_document_text(prefix + before_boundary + after_boundary) == (prefix + expected, False)
+    assert redact_document_text(prefix + before_boundary + after_boundary) == (prefix + expected, incomplete)
 
 
 @pytest.mark.parametrize(

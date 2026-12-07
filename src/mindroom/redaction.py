@@ -110,7 +110,7 @@ _COMMAND_PREFIX_WORDS = frozenset(
 # A PEM private key from its BEGIN line through the matching END line, or to the end of the text without one, so a key
 # cut off by a length bound or a mismatched END line never leaves its body behind. Certificates are public and stay.
 _PRIVATE_KEY_PATTERN = re.compile(
-    r"-----BEGIN (?P<label>[A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?)-----.*?(?:-----END (?P=label)-----|\Z)",
+    r"-----BEGIN (?P<label>[A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?)-----.*?(?:(?P<end>-----END (?P=label)-----)|\Z)",
     re.DOTALL | re.IGNORECASE,
 )
 # An egress broker token: `mrb1.`, a base64url claims payload (the smallest the broker mints is over 200 characters),
@@ -437,13 +437,13 @@ def _forward_match_start(pattern: re.Pattern[str], value: str) -> Callable[[int]
     return lookup
 
 
-def _rest_of_text_span(value: str, start: int) -> tuple[int, int, int] | None:
+def _rest_of_text_span(value: str, start: int) -> tuple[int, None, int] | None:
     """Return the text from ``start`` on, without its leading whitespace, as a value whose end cannot be known."""
     start = cast("re.Match[str]", _LEADING_WHITESPACE_PATTERN.match(value, start)).end()
-    return (start, len(value), len(value)) if start < len(value) else None
+    return (start, None, len(value)) if start < len(value) else None
 
 
-def _quoted_value_span(value: str, quote_start: int) -> tuple[int, int, int] | None:
+def _quoted_value_span(value: str, quote_start: int) -> tuple[int, int | None, int] | None:
     quoted = cast("re.Match[str]", _QUOTED_VALUE_PATTERNS[value[quote_start]].match(value, quote_start))
     body_start, body_end = quoted.span("body")
     if quoted.group("close"):
@@ -457,8 +457,10 @@ def _assignment_value_span(
     *,
     key_quote: str,
     unquoted_value_end: Callable[[int], int],
-) -> tuple[int, int, int] | None:
+) -> tuple[int, int | None, int] | None:
     """Return the start and end of one assigned value and where the scan resumes, or None when nothing is assigned.
+
+    An unknown end is represented by None and requires hiding the rest of the text.
 
     ``key_quote`` is the quote that opened a string holding the key, as in ``grep "password=" .``, so the same quote
     right after the key closes that string. What follows may still be the value, so it is hidden up to a shell
@@ -497,9 +499,10 @@ def _replace_spans_with_redaction(value: str, spans: list[tuple[int, int]]) -> s
     return "".join(parts)
 
 
-def _redact_secret_assignments(value: str) -> str:
-    """Redact shallow key assignments with one forward-only scan."""
+def _redact_secret_assignments(value: str) -> tuple[str, bool]:
+    """Redact shallow key assignments and report an ambiguous mask through EOF."""
     spans: list[tuple[int, int]] = []
+    incomplete = False
     literal_terminator = _forward_match_start(_ASSIGNMENT_VALUE_TERMINATOR_PATTERN, value)
     next_assignment = _forward_match_start(_NEXT_ASSIGNMENT_PATTERN, value)
 
@@ -521,7 +524,8 @@ def _redact_secret_assignments(value: str) -> str:
         )
         if value_span is None:
             continue
-        value_start, value_end, search_start = value_span
+        value_start, end, search_start = value_span
+        value_end = len(value) if end is None else end
         if (
             classification.normalized == "authorization"
             and value_end - value_start <= len(f"bearer {REDACTED}")
@@ -534,8 +538,9 @@ def _redact_secret_assignments(value: str) -> str:
             search_start = value_start
             continue
         spans.append((value_start, value_end))
+        incomplete |= end is None
 
-    return _replace_spans_with_redaction(value, spans)
+    return _replace_spans_with_redaction(value, spans), incomplete
 
 
 def _redacted_capability_path(host: str, path: str) -> str | None:
@@ -746,19 +751,25 @@ def _redact_curl_password(match: re.Match[str]) -> str:
     return prefix + user + colon + REDACTED + closing
 
 
-def _redact_sensitive_text(value: str, *, max_length: int | None, prose: bool = False) -> str:
-    bounded_value = _bounded_redaction_input(value, max_length=max_length)
-    cut = len(bounded_value) < len(value)
-    has_assignment = "=" in bounded_value or ":" in bounded_value
-    has_url = "://" in bounded_value
-    lowered_value = bounded_value.lower()
+def _redact_text(value: str, *, prose: bool) -> tuple[str, bool]:
+    incomplete = False
+    has_assignment = "=" in value or ":" in value
+    has_url = "://" in value
+    lowered_value = value.lower()
     has_bearer = "bearer" in lowered_value
     has_api_key_message = "api key" in lowered_value
-    has_token = any(marker in bounded_value for marker in _TOKEN_LIKE_MARKERS)
-    has_private_key = "private key" in lowered_value
-    has_password_option = any(program in bounded_value for program in ("curl", "mysql", "mariadb"))
+    has_token = any(marker in value for marker in _TOKEN_LIKE_MARKERS)
+    has_password_option = any(program in value for program in ("curl", "mysql", "mariadb"))
     # Keys go first, so the patterns below never see a key's body.
-    redacted = redact_private_keys(bounded_value) if has_private_key else bounded_value
+    redacted = value
+    if "private key" in lowered_value:
+
+        def mask_key(match: re.Match[str]) -> str:
+            nonlocal incomplete
+            incomplete |= match.group("end") is None
+            return REDACTED
+
+        redacted = _PRIVATE_KEY_PATTERN.sub(mask_key, redacted)
     redacted = URL_PATTERN.sub(_redact_url_match, redacted) if has_url else redacted
     redact_token = _redact_prose_token if prose else _redact_matched_token
     redact_phrase_token = _redact_prose_token if prose else _redact_phrase_token
@@ -770,10 +781,17 @@ def _redact_sensitive_text(value: str, *, max_length: int | None, prose: bool = 
     if has_token:
         redacted = _TOKEN_LIKE_PATTERN.sub(redact_token, redacted)
     if has_assignment:
-        redacted = _redact_secret_assignments(redacted)
+        redacted, assignments_incomplete = _redact_secret_assignments(redacted)
+        incomplete |= assignments_incomplete
     if has_password_option:
         redacted = _COMMAND_PATTERN.sub(_redact_password_options, redacted)
-    return _truncate_text(redacted, max_length, cut=cut)
+    return redacted, incomplete
+
+
+def _redact_sensitive_text(value: str, *, max_length: int | None, prose: bool = False) -> str:
+    bounded_value = _bounded_redaction_input(value, max_length=max_length)
+    redacted, _ = _redact_text(bounded_value, prose=prose)
+    return _truncate_text(redacted, max_length, cut=len(bounded_value) < len(value))
 
 
 # Each model call in a turn resends the whole conversation, and the LLM request log redacts every request, so the same
@@ -833,11 +851,11 @@ def redact_sensitive_text(value: str, *, max_length: int | None = None) -> str:
 
 
 def redact_document_text(value: str, *, max_input_chars: int = 1_000_000) -> tuple[str, bool]:
-    """Redact bounded document text in a single pass, reporting fail-closed refusal or error."""
+    """Redact bounded document text, flagging refusal, error, or an ambiguous mask through EOF."""
     if max_input_chars < 0 or len(value) > max_input_chars:
         return REDACTION_FAILED, True
     try:
-        return _redact_remembering_unchanged(value, max_length=None, prose=False), False
+        return _redact_text(value, prose=False)
     except Exception:
         return REDACTION_FAILED, True
 

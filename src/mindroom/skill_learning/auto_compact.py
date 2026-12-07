@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Literal
 from mindroom.ai_policy import AIPolicyError, with_agent_ai_policy_scope
 from mindroom.background_tasks import run_blocking_until_complete, run_coroutine_until_complete
 from mindroom.helper_usage import HelperUsageOwner, record_helper_usage
-from mindroom.llm.errors import ProviderError
+from mindroom.llm.errors import AuthenticationFailed, ProviderError, ProviderUnavailable, RateLimited
 from mindroom.logging_config import get_logger
 from mindroom.path_confinement import open_directory_within_root
 from mindroom.redaction import redact_sensitive_text
@@ -127,6 +127,7 @@ def _prepare_auto_compaction(
     budget: int,
     now: datetime,
     excluded_directories: Collection[str] = (),
+    retry_order: tuple[str, ...] = (),
 ) -> _PreparedSkill | None:
     standing: str | None = None
     with suppress(FileNotFoundError), open_directory_within_root(skills_root.parent, skills_root.name) as root_fd:
@@ -138,15 +139,16 @@ def _prepare_auto_compaction(
             return None
         usage = load_skill_usage(root_fd)
         cutoff = now - timedelta(days=14)
+        retry_rank = {directory: index for index, directory in enumerate(retry_order, 1)}
         recent = sorted(
-            (now - last_used, directory)
+            (retry_rank.get(directory, 0), now - last_used, directory)
             for directory in entries.names
             if directory not in excluded_directories
             and (record := usage.get(directory)) is not None
             and (last_used := record.last_used_at) is not None
             and last_used >= cutoff
         )
-        for _, directory in recent:
+        for _, _, directory in recent:
             with suppress(OSError, ValueError), open_directory_within_root(root_fd, directory) as skill_fd:
                 markdown = read_skill_file_at(skill_fd, directory, SKILL_FILENAME, usage[directory])
                 if markdown is None or not markdown.learned:
@@ -172,7 +174,7 @@ def _prepare_auto_compaction(
                 )
                 if truncated:
                     logger.info(
-                        "Automatic skill compaction evidence would be truncated",
+                        "Automatic skill compaction evidence is incomplete",
                         directory=directory,
                         total_bytes=tree.total_bytes,
                         budget=budget,
@@ -199,6 +201,7 @@ async def compact_recent_oversized_skill(
     now: datetime | None = None,
     on_applied: Callable[[AutoCompactionOutcome], None] | None = None,
     excluded_directories: Collection[str] = (),
+    retry_order: tuple[str, ...] = (),
 ) -> AutoCompactionOutcome:
     """Prepare and rewrite at most one recently used skill without locking the library during inference."""
     outcome = AutoCompactionOutcome("none")
@@ -217,6 +220,7 @@ async def compact_recent_oversized_skill(
                 budget,
                 requested_at,
                 excluded_directories,
+                retry_order,
             ),
         )
         if prepared is None:
@@ -272,5 +276,8 @@ async def compact_recent_oversized_skill(
     except (AIPolicyError, ProviderError, OSError, ValueError, SQLiteError) as exc:
         # TimeoutError is an OSError; SkillEditError is a ValueError.
         outcome.status = "changed" if isinstance(exc, compact.SkillChangedError) else "error"
+        if isinstance(exc, AIPolicyError | AuthenticationFailed | ProviderUnavailable | RateLimited | SQLiteError):
+            # Trying a different skill won't resolve a workspace, storage, or provider failure.
+            outcome.directory = None
         outcome.error = redact_sensitive_text(str(exc) or type(exc).__name__, max_length=500)
     return outcome

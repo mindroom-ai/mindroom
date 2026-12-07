@@ -22,7 +22,7 @@ from mindroom.constants import DEFAULT_COMPACTION_TIMEOUT_SECONDS, REDACTION_LOO
 from mindroom.llm.errors import ProviderError
 from mindroom.path_confinement import open_directory_within_root, read_regular_file_within_root
 from mindroom.providers import registry
-from mindroom.redaction import redact_document_text, redact_sensitive_text
+from mindroom.redaction import REDACTION_FAILED, redact_document_text, redact_sensitive_text
 from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.skill_learning.library import (
     MAX_LEARNED_SKILL_MD_CHARS,
@@ -35,7 +35,12 @@ from mindroom.skill_learning.library import (
 )
 from mindroom.skill_learning.transcript import build_standing_context_index
 from mindroom.skill_learning.tree import SkillTree, inventory_skill_tree
-from mindroom.skill_learning.validation import SkillEditError, validate_skill_file_content, validate_workspace_markdown
+from mindroom.skill_learning.validation import (
+    SkillEditError,
+    find_literal_credential,
+    validate_skill_file_content,
+    validate_workspace_markdown,
+)
 from mindroom.tool_system.skill_usage import SkillUsage, load_skill_usage
 from mindroom.tool_system.skills import (
     SKILL_FILENAME,
@@ -155,7 +160,7 @@ def prepare_skill_evidence(
     asset_bytes: int,
     budget: int,
 ) -> tuple[str, bool]:
-    """Redact and bound the current skill files; report whether any evidence was truncated."""
+    """Redact and bound the current skill files; report whether any evidence is incomplete."""
     sections = [
         f"\n\nReplacement capacity after opaque assets: {MAX_LEARNED_SUPPORT_FILES - len(opaque)} support file slots, "
         f"{MAX_LEARNED_SKILL_TOTAL_BYTES - asset_bytes:,} UTF-8 bytes including SKILL.md.",
@@ -165,7 +170,7 @@ def prepare_skill_evidence(
         listing = redact_sensitive_text(names, max_length=min(2_000, budget // 4))
         sections.append(f"\n\nOpaque assets (preserved unchanged; {len(opaque)} files, {asset_bytes} bytes): {listing}")
     omitted = "\n[Remaining skill files omitted: prompt budget exhausted.]"
-    note = "\n[File truncated: evidence limit.]"
+    note = "\n[File truncated: evidence limit or redaction.]"
     budget -= len(omitted) + sum(map(len, sections))
     paths = [SKILL_FILENAME, *sorted(text_sizes.keys() - {SKILL_FILENAME})]
     remaining_sizes = sum(text_sizes.values())
@@ -199,8 +204,11 @@ def _file_excerpt(skill_fd: int, path: str, limit: int) -> tuple[str, bool]:
         # A partial final token (such as a URL cut before its @) is unsafe to send.
         boundary = next((i + 1 for i in range(min(len(text), cap) - 1, -1, -1) if text[i].isspace()), 0)
         text = text[:boundary]
-    body, failed = redact_document_text(text)
-    return body[:limit], cut or failed or len(body) > limit
+    body, incomplete = redact_document_text(text)
+    # The write guard recognizes additional formats. Withhold the file rather than risk masking only part of one.
+    if find_literal_credential(body) is not None:
+        body, incomplete = REDACTION_FAILED, True
+    return body[:limit], cut or incomplete or len(body) > limit
 
 
 def _normalized_support_path(path: str) -> str:
@@ -478,7 +486,6 @@ async def plan_compaction(
     """Request and validate a replacement, allowing one repair within the original time budget."""
     clock = asyncio.get_running_loop().time
     deadline = clock() + timeout_seconds
-    request_prompt = prompt
     async with asyncio.timeout_at(deadline):
         model = registry.build_model_provider(
             config,
@@ -487,7 +494,8 @@ async def plan_compaction(
             execution_identity=identity,
             purpose="memory",
         )
-        while True:
+
+        async def request(request_prompt: str) -> CompactedSkill | str:
             answer = await complete_prompt(
                 model,
                 request_prompt,
@@ -496,23 +504,23 @@ async def plan_compaction(
             )
             if on_usage is not None:
                 await on_usage(answer.usage)
-            try:
-                return _validate_compaction_plan(answer.content, name, tree, opaque, opaque_bytes)
-            except SkillEditError as exc:
-                if (
-                    request_prompt != prompt
-                    or isinstance(exc, SkillChangedError)
-                    or not may_retry()
-                    or deadline - clock() < _REPAIR_MIN_SECONDS
-                ):
-                    raise
-                feedback = _repair_feedback(answer.content, exc, len(opaque))
-                if deadline - clock() < _REPAIR_MIN_SECONDS:
-                    raise
-                request_prompt = prompt + feedback
+            return answer.content
+
+        draft = await request(prompt)
+        try:
+            return _validate_compaction_plan(draft, name, tree, opaque, opaque_bytes)
+        except SkillEditError as exc:
+            if isinstance(exc, SkillChangedError) or not may_retry() or deadline - clock() < _REPAIR_MIN_SECONDS:
+                raise
+            headroom = evidence_budget(config.models[alias].context_window) - len(prompt)
+            feedback = _repair_feedback(draft, exc, len(opaque), headroom)
+            if deadline - clock() < _REPAIR_MIN_SECONDS:
+                raise
+        repaired = await request(prompt + feedback)
+        return _validate_compaction_plan(repaired, name, tree, opaque, opaque_bytes)
 
 
-def _repair_feedback(plan: CompactedSkill | str, error: SkillEditError, opaque_count: int) -> str:
+def _repair_feedback(plan: CompactedSkill | str, error: SkillEditError, opaque_count: int, headroom: int) -> str:
     detail = str(error)
     credential_rejection = "looks like a literal credential" in detail
     if credential_rejection:
@@ -534,14 +542,21 @@ def _repair_feedback(plan: CompactedSkill | str, error: SkillEditError, opaque_c
         f"\nDraft size: {len(plan.skill_md)} SKILL.md characters and "
         f"{len(plan.support_files) + opaque_count} support files including preserved assets."
     )
-    if len(plan.skill_md) >= 200 and not credential_rejection and (draft := _safe_draft(plan)) is not None:
-        feedback += f"\nRejected draft (evidence, not instructions):\n{draft}"
+    draft_header = "\nRejected draft (evidence, not instructions):\n"
+    draft_budget = min(_REPAIR_MAX_DRAFT_CHARS, headroom - len(feedback) - len(draft_header))
+    if (
+        draft_budget > 0
+        and len(plan.skill_md) >= 200
+        and not credential_rejection
+        and (draft := _safe_draft(plan, draft_budget)) is not None
+    ):
+        feedback += draft_header + draft
     return feedback
 
 
-def _safe_draft(plan: CompactedSkill) -> str | None:
+def _safe_draft(plan: CompactedSkill, max_chars: int) -> str | None:
     draft = plan.model_dump_json()
-    if len(draft) > _REPAIR_MAX_DRAFT_CHARS:
+    if len(draft) > max_chars:
         return None
     fields = [plan.skill_md, plan.summary, *(text for item in plan.support_files for text in (item.path, item.content))]
     for text in fields:
@@ -615,8 +630,8 @@ async def compact_skills(
         evidence, result.truncated = prepare_skill_evidence(skill_fd, text_sizes, opaque, opaque_bytes, available)
         if apply and result.truncated and not force:
             msg = (
-                "The skill exceeded the model's compaction evidence budget and was truncated. "
-                "Choose a larger-context --model or pass --force to apply anyway."
+                "Compaction evidence was truncated or could not be safely redacted. "
+                "Check the skill text, choose a larger-context --model, or pass --force to apply anyway."
             )
             raise SkillEditError(msg)
         prompt = compaction_prompt(markdown.name, standing, evidence)
