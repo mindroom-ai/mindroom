@@ -36,6 +36,7 @@ from mindroom.providers.errors import GEMINI_FILTERED_FINISH_REASONS, MALFORMED_
 from mindroom.providers.names import is_openrouter_anthropic_model, is_openrouter_gemini_model
 from mindroom.providers.openai.media import chat_audio_part, chat_file_part, chat_image_part, chat_video_part
 from mindroom.providers.openai.schema import strict_response_schema
+from mindroom.providers.openai.settings import OPENROUTER_DYNAMIC_ROUTING_KEYS
 from mindroom.providers.openai.tool_ids import chat_call_id, reformat_tool_call_ids
 from mindroom.providers.tool_policy import disable_tool_selection, disables_tools
 from mindroom.providers.wire_options import merge_body_layers, merge_headers
@@ -61,6 +62,7 @@ __all__ = [
     "chat_stop_reason",
     "chat_turn_error",
     "deepseek_request_thinks",
+    "folds_chat_tool_context_gauge",
     "function_definition",
     "native_tool_kind",
     "sdk_call_kwargs",
@@ -214,22 +216,29 @@ def _wrap_gemini_tool_result(result: ToolResultView) -> str | list[Any]:
     return [first, *other_parts]
 
 
-def _requested_openrouter_model(wire: ChatWire, params: Mapping[str, Any], model_id: str) -> str:
-    """Return the model this Chat request names on OpenRouter, or an empty string for none.
+def wraps_openrouter_gemini_tool_results(wire: ChatWire, body: Mapping[str, Any], model_id: str) -> bool:
+    """Return whether the effective body names an OpenRouter model that uses its Gemini converter."""
+    model = body.get("model", model_id)
+    return wire.route == "openrouter" and isinstance(model, str) and is_openrouter_gemini_model(model)
 
-    The requested model is the one the SDK sends (``sdk_request_body``): an authored ``extra_body`` ``model``, even
-    a null or empty one, then a ``request_params`` one, then ``model_id``. Server-selected fallback entries in
-    OpenRouter's ``models`` list are not inspected.
-    """
+
+def folds_chat_tool_context_gauge(wire: ChatWire, body: Mapping[str, Any], model_id: str) -> bool:
+    """Return whether the effective body can fold meters, independently of the history it carries."""
     if wire.route != "openrouter":
-        return ""
-    effective_model = merge_body_layers(params, params.get("extra_body")).get("model", model_id)
-    return effective_model if isinstance(effective_model, str) else ""
-
-
-def wraps_openrouter_gemini_tool_results(wire: ChatWire, params: Mapping[str, Any], model_id: str) -> bool:
-    """Return whether OpenRouter routes the requested ``model`` through its Gemini converter."""
-    return is_openrouter_gemini_model(_requested_openrouter_model(wire, params, model_id))
+        return True
+    model = body.get("model", model_id)
+    if not isinstance(model, str) or not model or not OPENROUTER_DYNAMIC_ROUTING_KEYS.isdisjoint(body):
+        return False
+    # An unpinned route can reach Gemini (which parses tool JSON) or Claude (whose ladder omits the meter).
+    # The ladder follows the configured ID even when the requested model overrides it.
+    normalized = model.casefold()
+    return (
+        normalized != "openrouter/auto"
+        and "@preset/" not in normalized
+        and not is_openrouter_gemini_model(model)
+        and not is_openrouter_anthropic_model(model)
+        and not is_openrouter_anthropic_model(model_id)
+    )
 
 
 def _message_content(message: Message, *, wrap_gemini_tool_results: bool = False) -> str | list[Any] | None:
@@ -333,8 +342,8 @@ def _chat_messages(
     wire: ChatWire,
     provider: str,
     *,
+    fold_tool_context_gauge: bool,
     wrap_gemini_tool_results: bool = False,
-    keep_meter_separate: bool = False,
     fallback_model: str | None = None,
 ) -> list[dict[str, Any]]:
     """Return the request's messages: the system prompt joined, in the wire's ``system_role``, and foreign ids fitted."""
@@ -342,20 +351,22 @@ def _chat_messages(
     sent: list[dict[str, Any]] = []
     for message in canonical:
         if (
-            sent
+            fold_tool_context_gauge
+            and sent
             and sent[-1]["role"] == "tool"
-            and not (wrap_gemini_tool_results or keep_meter_separate)
             and not (message.images or message.audio or message.videos or message.files)
             and is_context_gauge_message(message)
         ):
             # A user boundary can make the chat template discard earlier assistant reasoning.
-            if meter_text := message.get_content_string():
-                content = sent[-1]["content"]
-                if isinstance(content, str):
-                    sent[-1]["content"] = f"{content}\n\n{meter_text}" if content else meter_text
-                elif isinstance(content, list):
-                    sent[-1]["content"] = [*content, {"type": "text", "text": meter_text}]
-            continue
+            if not (meter_text := message.get_content_string()):
+                continue
+            content = sent[-1]["content"]
+            if isinstance(content, str):
+                sent[-1]["content"] = f"{content}\n\n{meter_text}" if content else meter_text
+                continue
+            if isinstance(content, list):
+                sent[-1]["content"] = [*content, {"type": "text", "text": meter_text}]
+                continue
         sent.append(
             _chat_message(
                 message,
@@ -579,20 +590,16 @@ def chat_request_kwargs(
     if output_tool:
         params["tool_choice"] = {"type": "function", "function": {"name": STRUCTURED_OUTPUT_TOOL}}
     _add_route_params(params, model_id=model_id, settings=settings, wire=wire, tool_choice=tool_choice)
-    openrouter_model = _requested_openrouter_model(wire, params, model_id)
-    # Claude already groups the tool result and notice upstream. Keep the volatile notice outside the tool's
-    # breakpoint even with caching off or an override: the cache ladder keys off the configured model ID.
-    keep_meter_separate = wire.route == "openrouter" and (
-        is_openrouter_anthropic_model(model_id) or is_openrouter_anthropic_model(openrouter_model)
-    )
+    # Inspect the same routing fields as the final body, including SDK extra_body overrides.
+    body = merge_body_layers(params, params.get("extra_body")) if wire.route == "openrouter" else params
     params = {
         "model": model_id,
         "messages": _chat_messages(
             messages,
             wire,
             provider,
-            wrap_gemini_tool_results=is_openrouter_gemini_model(openrouter_model),
-            keep_meter_separate=keep_meter_separate,
+            fold_tool_context_gauge=folds_chat_tool_context_gauge(wire, body, model_id),
+            wrap_gemini_tool_results=wraps_openrouter_gemini_tool_results(wire, body, model_id),
             fallback_model=fallback_model,
         ),
         **disable_tool_selection(params, tool_choice),
