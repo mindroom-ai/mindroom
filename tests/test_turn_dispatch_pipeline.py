@@ -48,13 +48,13 @@ from mindroom.dispatch_source import (
     TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
     VOICE_SOURCE_KIND,
 )
-from mindroom.event_journal.models import ConversationPage
+from mindroom.event_journal.models import ConversationPage, EventClass, EventKind, InboundEvent
 from mindroom.final_delivery import Completed, FinalDeliveryOutcome
 from mindroom.hooks.context import MessageEnvelope
 from mindroom.inbound_turn_normalizer import DispatchPayload, InboundTurnNormalizer, _VoiceNormalizationResult
 from mindroom.interactive_models import InteractiveSelection
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
-from mindroom.matrix.conversation_hydration import HYDRATED_PROMPT_WINDOW_MESSAGES
+from mindroom.matrix.conversation_hydration import HYDRATED_PROMPT_WINDOW_MESSAGES, ConversationReadError
 from mindroom.matrix.conversation_reads import ConversationReader
 from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.thread_history_result import ThreadHistoryResult, thread_history_result
@@ -105,6 +105,8 @@ from tests.conftest import (
     wrap_extracted_collaborators,
 )
 from tests.identity_helpers import entity_ids
+from tests.journal_membership_helpers import admit_room_membership
+from tests.response_runner_helpers import streamed_answer
 from tests.room_settings_helpers import set_room_thread_mode_override
 from tests.threading_helpers import seed_hydrated_conversation, seed_thread_history
 from tests.turn_dispatch_helpers import dispatch_test_turn, nothing_else_queued
@@ -2428,6 +2430,88 @@ class TestAgentBot(AgentBotTestBase):
             else:
                 assert outcome is MidTurnOutcome.WAIT
                 evaluate.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_threaded_selection_retries_a_history_read_without_a_second_placeholder(
+        self,
+        mock_agent_user: AgentMatrixUser,
+        tmp_path: Path,
+    ) -> None:
+        """A transient read leaves the selection pending; replay answers on the existing acknowledgement."""
+        config = self._config_for_storage(tmp_path)
+        config.defaults.show_stop_button = False
+        bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths_for(config))
+        bot.client = _make_matrix_client_mock()
+        unique_room_send_responses(bot.client)
+        sender = "@user:localhost"
+        room = _matrix_room("!test:localhost", bot.matrix_id.full_id, user_ids=(sender, bot.matrix_id.full_id))
+        bot.client.rooms = {room.room_id: room}
+        selection = InteractiveSelection("$question", "Continue?", "1", "Yes", "Yes", "$thread")
+        source = "$selection"
+        journal = bot.journal_principal()
+        await admit_room_membership(journal, room.room_id, "join")
+        await journal.admit(
+            InboundEvent(
+                event_id=source,
+                room_id=room.room_id,
+                thread_id=selection.thread_id,
+                kind=EventKind.MESSAGE,
+                event_class=EventClass.ACTIONABLE,
+                sender=sender,
+                origin_server_ts=1,
+                source={},
+            ),
+        )
+        choices = unwrap_extracted_collaborator(bot._interactive_selections)
+        target = choices._interactive_selection_target(room.room_id, selection)
+
+        async def dispatch() -> bool:
+            return await choices._handle_interactive_selection(
+                room,
+                selection=selection,
+                facts=make_ingress_facts(sender),
+                source_event_id=source,
+                response_target=target,
+            )
+
+        root = _visible_message(sender=sender, body="Thread root", event_id="$thread")
+        fetch = AsyncMock(
+            side_effect=[
+                ConversationReadError("history unavailable"),
+                thread_history_result([root], is_full_history=True),
+            ],
+        )
+        answer = AsyncMock(return_value="Selection answered")
+        with (
+            patch.object(ConversationResolver, "fetch_thread_history", fetch),
+            patch_response_runner_module(stream_agent_response=streamed_answer(answer)),
+        ):
+            with pytest.raises(ConversationReadError, match="history unavailable"):
+                await dispatch()
+
+            assert await journal.is_pending(source)
+            assert not await bot._turn_store.is_handled(room.room_id, source)
+            bot.client.room_send.assert_awaited_once()
+            released = await journal.replies.for_event("$sent1")
+            assert released is not None
+            assert not released.terminal
+            answer.assert_not_awaited()
+
+            assert await dispatch()
+
+        assert fetch.await_count == 2
+        answer.assert_awaited_once()
+        assert root in answer.await_args.args[0].thread_history
+        assert not await journal.is_pending(source)
+        assert await bot._turn_store.is_handled(room.room_id, source)
+        answered = await journal.replies.for_event("$sent1")
+        assert answered is not None
+        assert answered.terminal
+        assert answered.last_span_id != released.last_span_id
+        placeholder, edit = [call.kwargs["content"] for call in bot.client.room_send.await_args_list]
+        assert placeholder["body"] == "Thinking..."
+        assert edit["m.relates_to"]["event_id"] == "$sent1"
+        assert edit["m.new_content"]["body"] == "Selection answered"
 
     @pytest.mark.asyncio
     async def test_finalize_dispatch_failure_sends_terminal_error_message(

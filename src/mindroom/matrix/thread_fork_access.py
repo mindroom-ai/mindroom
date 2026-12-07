@@ -170,7 +170,7 @@ async def _collect_authorized_destination_audience(
     parent_joined = parent_state.history.joined_members.keys()
     audience: set[frozenset[str]] = set()
     for room_id in destination_room_ids:
-        destination = await _read_fork_room_state(client, room_id)
+        destination = parent_state if room_id == parent_room_id else await _read_fork_room_state(client, room_id)
         if (
             destination is None
             or client.user_id not in destination.history.joined_members
@@ -234,9 +234,7 @@ async def authorize_cross_room_fork_access(
         runtime_paths,
         parent_room_id=hop.parent_room_id,
         parent_state=parent_state,
-        destination_room_ids=dict.fromkeys(
-            room_id for room_id in (hop.target_room_id, effective_output_room_id) if room_id != hop.parent_room_id
-        ),
+        destination_room_ids=dict.fromkeys((hop.target_room_id, effective_output_room_id)),
     )
     if destination_audience is None:
         return _DENIED

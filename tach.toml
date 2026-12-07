@@ -850,6 +850,7 @@ visibility = [
     "mindroom.thread_export.projected_history",
     "mindroom.model_selection_scope",
     "mindroom.custom_tools.room_read_history",
+    "mindroom.response_runner",
 ]
 
 [[modules]]
@@ -6200,6 +6201,7 @@ depends_on = [
     "mindroom.ai_policy",
     "mindroom.bot_runtime_view",
     "mindroom.conversation_resolver",
+    "mindroom.matrix.conversation_hydration",
     "mindroom.event_journal",
     "mindroom.history.manual",
     "mindroom.history.runtime",

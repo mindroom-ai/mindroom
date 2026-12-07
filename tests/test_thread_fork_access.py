@@ -757,6 +757,7 @@ def _serve_explicit_parent_history(
     client: AsyncMock,
     *members: dict[str, object],
     visibility: str = "shared",
+    encrypted: bool = False,
 ) -> None:
     _serve_room_state(
         client,
@@ -772,10 +773,66 @@ def _serve_explicit_parent_history(
                 },
                 _member_state_event(_AGENT, membership="join", origin_server_ts=0),
                 *members,
+                *(
+                    [{"type": "m.room.encryption", "state_key": "", "content": {"algorithm": "m.megolm.v1.aes-sha2"}}]
+                    if encrypted
+                    else []
+                ),
             ],
             _SOURCE,
         ),
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("cached_encrypted", "bob_joined_at", "allowed"),
+    [
+        pytest.param(False, 1000, False, id="stale-clear-output-cache"),
+        pytest.param(True, 2000, False, id="late-joiner-in-output-only"),
+        pytest.param(True, 1000, True, id="encrypted-output-with-earlier-joins"),
+    ],
+)
+async def test_parent_as_output_room_checks_encryption_and_audience(
+    tmp_path: Path,
+    *,
+    cached_encrypted: bool,
+    bob_joined_at: int,
+    allowed: bool,
+) -> None:
+    """Reading another room's fork from its parent still checks delivery and that parent's audience."""
+    config, paths = _setup(tmp_path)
+    client = _client(
+        {
+            _SOURCE: _room(_SOURCE, joined=(_AGENT, _ALICE, _BOB), encrypted=cached_encrypted),
+            _TARGET: _room(_TARGET, encrypted=True),
+        },
+    )
+    _serve_explicit_parent_history(
+        client,
+        _member_state_event(_ALICE, membership="join", origin_server_ts=1000),
+        _member_state_event(_BOB, membership="join", origin_server_ts=bob_joined_at),
+        visibility="joined",
+        encrypted=True,
+    )
+    auth = await authorize_cross_room_fork_access(
+        client=client,
+        config=config,
+        runtime_paths=paths,
+        hop=_hop(),
+        requester_id=_ALICE,
+        nonblocking=False,
+        output_room_id=_SOURCE,
+    )
+    assert client.room_get_state.await_args_list == [call(_SOURCE), call(_TARGET)]
+    if not cached_encrypted:
+        assert auth.decision is CrossRoomForkDecision.DENIED
+        return
+    assert auth.decision is CrossRoomForkDecision.ALLOWED
+    assert auth.allow_segment is not None
+    segment = [make_visible_message(event_id="$fork_point", sender=_ALICE, timestamp=1500)]
+    expected = CrossRoomForkDecision.ALLOWED if allowed else CrossRoomForkDecision.DENIED
+    assert await auth.allow_segment(segment) is expected
 
 
 @pytest.mark.asyncio
