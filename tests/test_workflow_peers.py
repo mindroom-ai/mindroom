@@ -37,6 +37,7 @@ from mindroom.delegation.recovery import read_child_run
 from mindroom.delegation.state import DelegationChild, child_execution_identity
 from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, BackgroundApprovalDecision
 from mindroom.history.conversation_text import utterances
+from mindroom.history.request_size import request_sizer
 from mindroom.history.summary_message import is_compaction_summary
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import TurnCompleted
@@ -66,7 +67,7 @@ from mindroom.workflow_runs.peers import (
 )
 from mindroom.workflow_runs.store import WorkflowRunNotFoundError, WorkflowRunStore, WorkflowRunStoreError
 from tests.conftest import SETTLE_TIMEOUT_SECONDS, bound_worker_launch_config, install_model_providers
-from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call
+from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call, usage
 from tests.fakes.summary_model import summary_model
 from tests.test_workflow_local_integration import LocalWorkflowStack
 from tests.tool_job_helpers import JobApprovalCards, toolkit_job_tools
@@ -222,6 +223,31 @@ async def test_approval_gated_peer_read_does_not_deliver_mail_implicitly(stack: 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("first_stop", ["tool", "text"])
+async def test_peer_delivery_rechecks_approval_after_reload(stack: WorkflowStack, first_stop: str) -> None:
+    """A live approval change blocks both next-step delivery and a mail-only continuation."""
+    orchestrator = stack.context.orchestrator
+    assert orchestrator is not None
+    config = orchestrator.config
+    note = "Review the appendix"
+
+    async def reload_and_send() -> None:
+        approval = ToolApprovalConfig(rules=[{"match": "read_peer_messages", "action": "require_approval"}])
+        orchestrator.config = config.model_copy(update={"tool_approval": approval})
+        await stack.result("@1", "send", {"to": "reviewer", "text": note})
+
+    first = calls(tool_call("get_shared_state", "check")) if first_stop == "tool" else answer("done")
+    model = stack.child_script([Await(reload_and_send), *first], answer("done"))
+    args = {"prompt": "Review the draft", "name": "reviewer"}
+    assert await stack.result("@0", "agent", args, {"name": "reviewer"}) == "done"
+    assert "read_peer_messages" in {tool.name for tool in model.requests[0].tools}
+    assert len(model.requests) == (2 if first_stop == "tool" else 1)
+    assert not _delivered_mail(model.requests[-1])
+    with peers.peek_unread(stack.store, stack.run_id, _ref(stack, "@0"), ("reviewer", "*")) as unread:
+        assert [mail["text"] for _, mail in unread] == [note]
+
+
+@pytest.mark.asyncio
 async def test_peer_delivery_stops_at_the_first_message_that_does_not_fit(stack: WorkflowStack) -> None:
     """Leave both the oversized message and later mail for an explicit read."""
     config = stack.context.config
@@ -245,6 +271,47 @@ async def test_peer_delivery_stops_at_the_first_message_that_does_not_fit(stack:
     )
     assert pending is not None
     assert [mail["text"] for mail in pending["messages"]] == [oversized, "Later note"]
+
+
+@pytest.mark.asyncio
+async def test_peer_delivery_fits_against_reported_usage_and_the_replay_limit(stack: WorkflowStack) -> None:
+    """Only the first note fits the replay budget once the model's reported prefix is counted."""
+    config = stack.context.config
+    config.models["default"] = ModelConfig(provider="openai", id="child-model", context_window=12_000)
+    config.defaults.compaction = CompactionConfig(replay_window_tokens=4_000, reserve_tokens=0)
+    notes = ["First note", "Supporting detail. " * 100]
+    payloads: list[dict[str, str]] = []
+
+    async def send() -> None:
+        for i, text in enumerate(notes, 1):
+            await stack.result(f"@{i}", "send", {"to": "reviewer", "text": text})
+        with peers.peek_unread(stack.store, stack.run_id, _ref(stack, "@0"), ("reviewer", "*")) as unread:
+            payloads.extend(mail for _, mail in unread)
+
+    model = stack.child_script(
+        [Await(send), *calls(tool_call("get_shared_state", "check"), metrics=usage(3_750, 20))],
+        answer("done"),
+    )
+    args = {"prompt": "Review the draft", "name": "reviewer"}
+    assert await stack.result("@0", "agent", args, {"name": "reviewer"}) == "done"
+    _, request = model.requests  # The second note must not trigger a mail-only continuation either.
+    assert _delivered_mail(request) == notes[:1]
+    mail = request.messages[-1]
+    header = mail.get_content_string().split("\n", 1)[0]
+    both = replace(
+        request,
+        messages=(
+            *request.messages[:-1],
+            replace(mail, content=f"{header}\n{json.dumps(payloads, separators=(',', ':'))}"),
+        ),
+    )
+    sizer = request_sizer(model, config, "default")
+    assert model.request_tokens(both) < 4_000
+    assert (fit := sizer.size(request)).anchor_index is not None
+    assert (overflow := sizer.size(both)).anchor_index == fit.anchor_index
+    assert fit.tokens <= 4_000 < overflow.tokens < 12_000
+    with peers.peek_unread(stack.store, stack.run_id, _ref(stack, "@0"), ("reviewer", "*")) as unread:
+        assert [mail["text"] for _, mail in unread] == notes[1:]
 
 
 @pytest.mark.asyncio
@@ -401,8 +468,8 @@ async def test_peer_mail_survives_compaction_until_a_request_has_seen_it(
         generating.set()
         await resume.wait()
 
-    delta, *rest = answer("Report entry. " * 1_250)
-    model = stack.child_script([delta, Await(hold), *rest], answer("Review complete"))
+    first = calls(tool_call("get_shared_state", "check"), content="Report entry. " * 1_250)
+    model = stack.child_script([Await(hold), *first], answer("Review complete"))
     args, meta = {"prompt": "Review", "name": "reviewer"}, {"name": "reviewer"}
     await stack.submit("@1", "agent", args, meta)
     try:

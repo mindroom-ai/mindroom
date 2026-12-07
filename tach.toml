@@ -351,6 +351,7 @@ depends_on = [
     "mindroom.tool_jobs.resources",
 ]
 visibility = [
+    "mindroom.workflow_runs.peer_delivery",
     "mindroom.ai",
     "mindroom.agent_cli.cli_approval_recovery",
     "mindroom.agent_cli.cli_approval_waits",
@@ -1730,7 +1731,6 @@ depends_on = [
     "mindroom.history.message_content",
     "mindroom.history.mid_turn_compaction",
     "mindroom.history.native_compaction_hook",
-    "mindroom.history.policy",
     "mindroom.history.run_checkpoint",
     "mindroom.history.types",
     "mindroom.llm",
@@ -1776,6 +1776,7 @@ depends_on = [
     "mindroom.authorization",
 ]
 visibility = [
+    "mindroom.workflow_runs.peer_delivery",
     "mindroom.custom_tools.code_mode",
     "mindroom.agent_cli.cli_approval_recovery",
     "mindroom.delegation.execution",
@@ -1951,6 +1952,7 @@ depends_on = [
     "mindroom.tool_approval_grants",
 ]
 visibility = [
+    "mindroom.workflow_runs.peer_delivery",
     "mindroom.delegation.workers",
     "mindroom.mcp_gateway.tools",
     "mindroom.agents",
@@ -4069,6 +4071,16 @@ expose = [
 [[modules]]
 path = "mindroom.workflow_runs.peer_delivery"
 depends_on = [
+    "mindroom.agent_cli.lifetime",
+    "mindroom.approval.tool_approval",
+    "mindroom.approval.tool_owners",
+    "mindroom.history.policy",
+    "mindroom.history.request_size",
+    "mindroom.tool_jobs.instances",
+    "mindroom.tool_jobs.runtime",
+    "mindroom.tool_system.plugins",
+    "mindroom.tool_system.runtime_context",
+    "mindroom.tool_system.tool_access",
     "mindroom.agent_loop",
     "mindroom.background_tasks",
     "mindroom.delegation.lifecycle",
@@ -5147,6 +5159,7 @@ depends_on = [
     "mindroom.native_compaction",
 ]
 visibility = [
+    "mindroom.workflow_runs.peer_delivery",
     "mindroom.execution_preparation",
     "mindroom.history.mid_turn_compaction",
     "mindroom.history.native_compaction_hook",
@@ -14622,6 +14635,7 @@ depends_on = [
     "mindroom.tool_system.context_scope",
 ]
 visibility = [
+    "mindroom.workflow_runs.peer_delivery",
     "mindroom.delegation.execution",
     "mindroom.tool_jobs.follow_ups",
     "mindroom.custom_tools.workflow",
@@ -14647,6 +14661,7 @@ visibility = [
 path = "mindroom.tool_jobs.instances"
 depends_on = []
 visibility = [
+    "mindroom.workflow_runs.peer_delivery",
     "mindroom._headless_workflow",
     "mindroom.headless",
     "mindroom.tool_jobs.execution_authority",

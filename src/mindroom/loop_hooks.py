@@ -39,7 +39,6 @@ from mindroom.delegation.lifecycle import (
 from mindroom.history.message_content import has_in_turn_fallback, prune_in_turn_tool_images
 from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
 from mindroom.history.native_compaction_hook import native_compaction_after_turn_hook
-from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.history.run_checkpoint import checkpoint_hooks
 from mindroom.history.tool_pruning import PRUNED_TOOL_OUTPUT_VERSION
 from mindroom.history.types import HistoryScope
@@ -141,21 +140,6 @@ def offered_tool_output_version(spec: AgentSpec) -> int:
     )
 
 
-def _offers_peer_inbox(build: AgentBuild) -> bool:
-    """Use the approved surface, including eager bindings that minimal mode prepares behind Bash."""
-    minimal = build.surface.mode == "minimal"
-    # model_functions also contains wire-deferred tools, whose schemas tool search reveals later.
-    offered = build.spec.functions if minimal else build.spec.model_functions
-    reader = offered.get("read_peer_messages")
-    return (
-        reader is not None
-        and reader.registered_toolkit == "workflow_peers"
-        and reader.gate is None
-        and not reader.require_explicit_approval
-        and not (minimal and reader.direct_only)
-    )
-
-
 def agent_loop_hooks(
     build: AgentBuild,
     turn: HookTurn,
@@ -177,14 +161,14 @@ def agent_loop_hooks(
     before_checkpoint: tuple[BeforeRequestHook, ...] = ()
     after_turn: tuple[AfterTurnHook, ...] = ()
     continue_after_text = (child_steering_continue_hook(),)
-    if _offers_peer_inbox(build):
-        inputs = turn.history_inputs or resolve_history_preparation_inputs(
-            config=turn.config,
-            history_settings=build.history_settings,
-            active_model_name=turn.model_name,
-        )
-        input_limit = inputs.execution_plan.fit_limit_tokens
-        stage, acknowledge, continue_for_mail = peer_mail_hooks(build.spec.model, input_limit)
+    if mail_hooks := peer_mail_hooks(
+        build,
+        config=turn.config,
+        runtime_paths=turn.runtime_paths,
+        model_name=turn.model_name,
+        history_inputs=turn.history_inputs,
+    ):
+        stage, acknowledge, continue_for_mail = mail_hooks
         before_checkpoint = (stage,)
         after_turn = (acknowledge,)
         continue_after_text = (*continue_after_text, continue_for_mail)

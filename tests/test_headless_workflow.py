@@ -72,6 +72,10 @@ if TYPE_CHECKING:
 
     import httpx2
 
+    from mindroom.config.main import Config
+    from mindroom.constants import RuntimePaths
+    from mindroom.tool_system.plugins import ConfigPlugins
+    from mindroom.tool_system.runtime_context import DetachedRequesterContext
     from mindroom.workflow_runs.models import WorkflowRun
 
 pytestmark = pytest.mark.skipif(not background_script_supervision_supported(), reason="Requires process supervision.")
@@ -333,6 +337,62 @@ def main(args):
         peek_unread(store, result.run_id, reader, ("reviewer", "*")) as unread,
     ):
         assert [mail["text"] for _, mail in unread] == (["Review the appendix"] if withheld else [])
+
+
+@pytest.mark.asyncio
+async def test_minimal_peer_delivery_rechecks_prepared_catalog_after_reload(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stale detached CLI catalog cannot deliver mail again on an empty-response retry."""
+    requester_context = headless._requester_context
+    live: Config | None = None
+
+    @asynccontextmanager
+    async def reloadable_context(
+        config: Config,
+        runtime_paths: RuntimePaths,
+        identity: ToolExecutionIdentity,
+        *,
+        plugins: ConfigPlugins,
+    ) -> AsyncIterator[DetachedRequesterContext]:
+        nonlocal live
+        live = config
+        async with requester_context(config, runtime_paths, identity, plugins=plugins) as context:
+            yield replace(context, config_provider=lambda: live)
+
+    async def reload() -> None:
+        # A detached prepared catalog is scoped to the original snapshot, even if approval policy did not change.
+        nonlocal live
+        assert live is not None
+        live = live.model_copy()
+
+    monkeypatch.setattr(headless, "_requester_context", reloadable_context)
+    model = ScriptedModel([[Await(reload), *answer("")], answer("done")])
+    install_model_providers(monkeypatch, {"default": model})
+    result = await run_workflow(
+        _config("workflow", "shell"),
+        agent="coder",
+        storage=tmp_path,
+        source="""
+from mindroom.workflow import agent, send
+
+def main(args):
+    send("reviewer", "Review the appendix")
+    return agent("Review the draft", name="reviewer", minimal=True)
+""",
+    )
+    assert (result.state, result.result) == (WorkflowRunState.COMPLETED, "done"), result.error
+    first, retry = model.requests
+    assert any(message.meta.runtime_event == "workflow_peer" for message in first.messages)
+    assert not any(message.meta.runtime_event == "workflow_peer" for message in retry.messages)
+    (node,) = [node for node in result.nodes if node.name == "reviewer"]
+    reader = NodeRef(node.key, node.generation, "reviewer")
+    with (
+        closing(WorkflowRunStore(tmp_path / "control_state" / "workflow_runs" / "workflow_runs.sqlite3")) as store,
+        peek_unread(store, result.run_id, reader, ("reviewer", "*")) as unread,
+    ):
+        assert [mail["text"] for _, mail in unread] == ["Review the appendix"]
 
 
 @pytest.mark.asyncio

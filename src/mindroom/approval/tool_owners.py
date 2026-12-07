@@ -32,6 +32,7 @@ if TYPE_CHECKING:
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity
 
 __all__ = [
+    "agent_rooms_preserved",
     "authorize_prepared_tool_call",
     "check_prepared_catalog_authority",
     "require_original_toolkit",
@@ -371,6 +372,12 @@ def _call_approval_authority(
     )
 
 
+def agent_rooms_preserved(original: Config, current: Config, agent_name: str) -> bool:
+    """Check that the agent still exists and has not lost any of its original rooms."""
+    old_agent, current_agent = original.agents.get(agent_name), current.agents.get(agent_name)
+    return old_agent is not None and current_agent is not None and set(old_agent.rooms) <= set(current_agent.rooms)
+
+
 def check_prepared_catalog_authority(catalog: PreparedAgentToolCatalog, *, key: ToolKey | str) -> Config:
     """Return the current config if it still permits the prepared catalog and key."""
     context = catalog.runtime_context
@@ -385,11 +392,8 @@ def check_prepared_catalog_authority(catalog: PreparedAgentToolCatalog, *, key: 
     if current is context.config:
         return current
     actor = context.agent_name
-    old_agent, current_agent = context.config.agents.get(actor), current.agents.get(actor)
     if (
-        old_agent is None
-        or current_agent is None
-        or not set(old_agent.rooms) <= set(current_agent.rooms)
+        not agent_rooms_preserved(context.config, current, actor)
         or _call_approval_authority(current, config_plugins(current, context.runtime_paths).tools, key, catalog)
         != _call_approval_authority(context.config, context.plugins.tools, key, catalog)
         or _catalog_authority(current, actor) != _catalog_authority(context.config, actor)
