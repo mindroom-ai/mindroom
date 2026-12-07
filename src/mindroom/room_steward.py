@@ -54,11 +54,12 @@ def room_steward(bots: Mapping[str, AgentBot], room_id: str) -> AgentBot | None:
 
 
 def http_room_steward(bots: Mapping[str, AgentBot], room_id: str, runtime_paths: RuntimePaths) -> AgentBot | None:
-    """Apply the same power election only to joined bots Chat can probe for Matrix HTTP."""
+    """Apply the same power election to joined bots that can answer trusted Matrix HTTP probes."""
     return _steward(
         (user_id, bot, room)
         for user_id, bot, room in _joined(bots, room_id)
-        if has_agent_username(user_id)
+        if bot.can_receive_matrix_http
+        and has_agent_username(user_id)
         and is_eligible_local_matrix_user(user_id, runtime_paths)
         and _has_cross_signed_device(bot.client)
     )

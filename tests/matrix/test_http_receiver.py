@@ -10,9 +10,14 @@ from unittest.mock import AsyncMock
 import nio
 import pytest
 
+from mindroom.bot import AgentBot
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.matrix import http_receiver
 from mindroom.matrix.http_protocol import HTTP_HELLO_REQUEST_TYPE, HTTP_HELLO_RESPONSE_TYPE
 from mindroom.matrix.http_receiver import MatrixHttpTarget
+from mindroom.matrix.users import AgentMatrixUser
+from mindroom.orchestrator import _MultiAgentOrchestrator
+from mindroom.runtime_shutdown import ENTITY_REMOVED_SHUTDOWN
 from tests.access_schema_support import joined_members_response
 from tests.matrix.http_receiver_support import (
     BOT_ID,
@@ -24,7 +29,7 @@ from tests.matrix.http_receiver_support import (
     mxc_request,
     unexpected_asgi,
 )
-from tests.matrix.http_wire_fixtures import HELLO_AGENT, HELLO_RESPONSE, HELLO_ROOM, POST_REQUEST
+from tests.matrix.http_wire_fixtures import GET_REQUEST, HELLO_AGENT, HELLO_RESPONSE, HELLO_ROOM, POST_REQUEST
 
 if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
@@ -65,6 +70,58 @@ async def test_room_hello_fanout_does_not_let_non_steward_reserve_the_shared_id(
     other.client.joined_members.assert_not_awaited()
     other.client.encrypted_to_device.assert_not_awaited()
     assert steward.reply(HTTP_HELLO_RESPONSE_TYPE) == HELLO_RESPONSE
+
+
+@pytest.mark.parametrize("transition", ["quiesce", "restart_backoff", "retire"])
+async def test_room_hello_fails_over_to_the_live_peer(paths: RuntimePaths, transition: str) -> None:
+    target = MatrixHttpTarget(unexpected_asgi, EPOCH)
+    config = validate_config_with_runtime(
+        {
+            "agents": {name: {"display_name": name} for name in ("high", "low")},
+            "models": {"default": {"provider": "openai", "id": "test-model"}},
+        },
+        paths,
+    )
+    runtime = _MultiAgentOrchestrator(runtime_paths=paths, config=config)
+    runtime.matrix_http_target = target
+    bots = []
+    wire = []
+    for name, power in [("high", 100), ("low", 0)]:
+        user_id = f"@mindroom_{name}:example.org"
+        peer = make_bot(target, paths, bot_id=user_id)
+        peer.client.rooms[ROOM_ID].power_levels.users[user_id] = power
+        bot = AgentBot(AgentMatrixUser(name, user_id, name, None), rooms=[ROOM_ID], orchestrator=runtime)
+        runtime.fleet.add(name, bot)
+        bot.client = peer.client
+        bot.running = True
+        bot.mark_sync_loop_started()
+        assert runtime.agent_reply_membership_sync.observer_frame_settled(user_id)
+        bot._register_matrix_http_receiver(peer.client)
+        peer.callback = peer.client.on_matrix_http_event
+        bots.append(bot)
+        wire.append(peer)
+
+    high, low = bots
+    assert runtime.http_room_steward(ROOM_ID) is high
+    if transition == "quiesce":
+        await high.quiesce_matrix_ingestion()
+    elif transition == "restart_backoff":
+        high.invalidate_agent_reply_memberships(reason="receive_loop_ended")
+    else:
+        await high.prepare_for_sync_shutdown(shutdown_intent=ENTITY_REMOVED_SHUTDOWN)
+
+    assert high.running  # Still registered, with the same cached power and device.
+    assert runtime.http_room_steward(ROOM_ID) is low
+    assert wire[0].schedule(HELLO_ROOM, HTTP_HELLO_REQUEST_TYPE) is None
+    assert wire[0].schedule(HELLO_AGENT, HTTP_HELLO_REQUEST_TYPE) is None
+    assert wire[0].schedule(GET_REQUEST) is None
+    await wire[1].receive(HELLO_ROOM, HTTP_HELLO_REQUEST_TYPE)
+    assert wire[1].reply(HTTP_HELLO_RESPONSE_TYPE) == HELLO_RESPONSE
+    if transition == "restart_backoff":
+        high.mark_sync_loop_started()
+        assert runtime.http_room_steward(ROOM_ID) is low
+        assert runtime.agent_reply_membership_sync.observer_frame_settled(high.matrix_id.full_id)
+        assert runtime.http_room_steward(ROOM_ID) is high
 
 
 async def test_room_hello_rechecks_steward_after_joined_members_lookup(paths: RuntimePaths) -> None:

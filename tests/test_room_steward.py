@@ -67,7 +67,7 @@ def _bot(
         olm=object(),
         cross_signed_device_id=device_id if signed else None,
     )
-    return cast("AgentBot", SimpleNamespace(running=running, client=client))
+    return cast("AgentBot", SimpleNamespace(running=running, client=client, can_receive_matrix_http=True))
 
 
 def test_highest_power_wins() -> None:

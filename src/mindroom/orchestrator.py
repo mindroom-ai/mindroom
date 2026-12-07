@@ -239,7 +239,7 @@ def _raise_embedded_api_server_exit(
 class _SignalAwareUvicornServer(uvicorn.Server):
     """Uvicorn server that sets the shared shutdown event on a signal and stops whenever that event is set."""
 
-    on_stopping: Callable[[], Coroutine[object, object, None]] | None = None
+    on_stopping: Callable[[asyncio.Event], Coroutine[object, object, None]] | None = None
 
     def __init__(
         self,
@@ -250,6 +250,7 @@ class _SignalAwareUvicornServer(uvicorn.Server):
     ) -> None:
         super().__init__(config)
         self._shutdown_requested = shutdown_requested
+        self._force_exit_requested = asyncio.Event()
         self._on_started = on_started
         self.received_signal_name: str | None = None
 
@@ -272,7 +273,7 @@ class _SignalAwareUvicornServer(uvicorn.Server):
         # Wait for both carriers here, before it shuts down the shared app lifespan.
         async with asyncio.TaskGroup() as drains:
             if self.on_stopping is not None:
-                drains.create_task(self.on_stopping())
+                drains.create_task(self.on_stopping(self._force_exit_requested))
             await super()._wait_tasks_to_complete()
 
     def handle_exit(self, sig: int, frame: FrameType | None) -> None:
@@ -281,6 +282,7 @@ class _SignalAwareUvicornServer(uvicorn.Server):
         signal_number = int(sig)
         if self._shutdown_requested.is_set() and signal_number == int(signal.SIGINT):
             self.force_exit = True
+            self._force_exit_requested.set()
         # A signal handler can interrupt a log write, which is not reentrant, so it
         # only records the signal; the serve loop's exit log reports it.
         self.received_signal_name = _signal_name(signal_number)
@@ -1874,9 +1876,9 @@ async def _run_api_server(  # noqa: PLR0915
                 name="api_socket_holder_watch",
             )
 
-    async def drain_matrix_http() -> None:
+    async def drain_matrix_http(stop_grace: asyncio.Event | None = None) -> None:
         orchestrator.matrix_http_target = None
-        await target.drain(timeout_seconds=_MATRIX_HTTP_DRAIN_SECONDS)
+        await target.drain(timeout_seconds=_MATRIX_HTTP_DRAIN_SECONDS, stop_grace=stop_grace)
 
     server = _SignalAwareUvicornServer(config, shutdown_requested, on_started=on_started)
     server.on_stopping = drain_matrix_http

@@ -1443,6 +1443,11 @@ class AgentBot:
         return self.orchestrator.agent_reply_membership_sync.observer_is_open(self.matrix_id.full_id)
 
     @property
+    def can_receive_matrix_http(self) -> bool:
+        """Accept HTTP RPCs only while the receive loop is live and this bot is taking new work."""
+        return self.running and self.accepting_work and self.observes_room_members
+
+    @property
     def call_manager(self) -> CallManager | None:
         """Return the call manager answering this agent's voice calls, None when it answers none."""
         return self._call_manager
@@ -1987,13 +1992,7 @@ class AgentBot:
                 answers_in_room=answers_in_room,
                 callback_wrapper=callback_wrapper,
             )
-            client.on_matrix_http_event = MatrixHttpReceiver(
-                client=client,
-                runtime_paths=self.runtime_paths,
-                answers_in_room=lambda room_id: self.orchestrator.http_room_steward(room_id) is self,
-                target_getter=lambda: self.orchestrator.matrix_http_target,
-                start_task=partial(self.create_owned_task, name="matrix_http"),
-            ).receive
+            self._register_matrix_http_receiver(client)
             register_provider_usage_receiver(
                 client=client,
                 runtime_paths=self.runtime_paths,
@@ -2021,6 +2020,15 @@ class AgentBot:
         except BaseException:
             await self._close_owned_matrix_after_start_failure()
             raise
+
+    def _register_matrix_http_receiver(self, client: MindRoomAsyncClient) -> None:
+        client.on_matrix_http_event = MatrixHttpReceiver(
+            client=client,
+            runtime_paths=self.runtime_paths,
+            answers_in_room=lambda room_id: self.orchestrator.http_room_steward(room_id) is self,
+            target_getter=lambda: self.orchestrator.matrix_http_target if self.can_receive_matrix_http else None,
+            start_task=partial(self.create_owned_task, name="matrix_http"),
+        ).receive
 
     async def _open_approval_recovery_client(self) -> None:
         """Open only the original Matrix sender needed to recover a frozen FINAL."""

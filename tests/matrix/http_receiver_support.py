@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock
 import nio
 import pytest
 
+from mindroom.matrix.client_session import MindRoomAsyncClient
 from mindroom.matrix.http_protocol import HTTP_REQUEST_TYPE, HTTP_RESPONSE_TYPE, MAX_MXC_BODY_BYTES
 from mindroom.matrix.http_receiver import MatrixHttpReceiver
 from tests.access_schema_support import joined_members_response
@@ -85,7 +86,7 @@ def make_bot(
     start_task: Callable[[Coroutine[object, object, None]], asyncio.Task[None]] = asyncio.create_task,
 ) -> ReceiverBot:
     """Register a real receiver on a fake Matrix client."""
-    client = AsyncMock(spec=nio.AsyncClient, user_id=bot_id)
+    client = AsyncMock(spec=MindRoomAsyncClient, user_id=bot_id, device_id="BOT", cross_signed_device_id="BOT")
     client.olm = known_devices(
         {
             user: ["DEVICE"],

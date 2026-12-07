@@ -144,19 +144,25 @@ class MatrixHttpTarget:
 
         task.add_done_callback(finished)
 
-    async def drain(self, timeout_seconds: float = 5.0) -> None:
-        """Close admission and allow started work to finish before cancelling any stragglers."""
+    async def drain(self, timeout_seconds: float = 5.0, *, stop_grace: asyncio.Event | None = None) -> None:
+        """Close admission, then cancel and join any work left when grace ends or is interrupted."""
         self.closing = True
         pending = self._tasks.copy()
+        if not pending:
+            return
+        joined = asyncio.gather(*pending, return_exceptions=True)
+        interrupt = asyncio.create_task(stop_grace.wait()) if stop_grace is not None else None
+        waiters = (joined,) if interrupt is None else (joined, interrupt)
         try:
-            if pending:
-                _, pending = await asyncio.wait(pending, timeout=timeout_seconds)
+            await asyncio.wait(waiters, timeout=timeout_seconds, return_when=asyncio.FIRST_COMPLETED)
         finally:
-            # If the grace wait is cancelled, the snapshot still owns all started work.
+            if interrupt is not None:
+                interrupt.cancel()
+            # Keep ownership of the snapshot even if the grace wait itself is cancelled.
             for task in pending:
-                task.cancel()
-            if pending:
-                await asyncio.gather(*pending, return_exceptions=True)
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*waiters, return_exceptions=True)
 
 
 @dataclass(frozen=True, kw_only=True)

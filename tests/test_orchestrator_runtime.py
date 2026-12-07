@@ -1153,6 +1153,57 @@ class TestAgentBot(AgentBotTestBase):
         assert get_app_state(api_main.app).embedded is None
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("during_drain", [False, True], ids=["before-grace", "during-grace"])
+    async def test_second_sigint_interrupts_matrix_grace(self, tmp_path: Path, during_drain: bool) -> None:
+        """Force exit skips the grace wait, but joins cancelled handlers before unbinding shared state."""
+        runtime = _serving_runtime(self._runtime_paths(tmp_path))
+        app_state = get_app_state(api_main.app)
+        started, joined = asyncio.Event(), asyncio.Event()
+        servers: list[_SignalAwareUvicornServer] = []
+
+        @contextmanager
+        def capture_signals(server: _SignalAwareUvicornServer) -> Iterator[None]:
+            # Call the real signal handler without delivering OS signals to the test process.
+            servers.append(server)
+            yield
+
+        async def stuck_matrix_work() -> None:
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                await asyncio.sleep(0)
+                assert app_state.embedded is not None
+                joined.set()
+
+        with patch.object(_SignalAwareUvicornServer, "capture_signals", capture_signals):
+            api_task = asyncio.create_task(_run_api_server("127.0.0.1", 0, "ERROR", runtime, asyncio.Event()))
+            try:
+                await _await_until(lambda: runtime.matrix_http_target is not None)
+                target = runtime.matrix_http_target
+                assert target is not None
+                target.send_notice(
+                    ("@alice:example.org", "DEVICE", "pending"),
+                    stuck_matrix_work,
+                    start_task=asyncio.create_task,
+                )
+                await asyncio.wait_for(started.wait(), timeout=2)
+                server = servers[0]
+                server.handle_exit(signal.SIGINT, None)
+                if during_drain:
+                    await _await_until(lambda: runtime.matrix_http_target is None)
+                    assert not joined.is_set()
+                server.handle_exit(signal.SIGINT, None)
+                await asyncio.wait_for(api_task, timeout=2)
+            finally:
+                api_task.cancel()
+                await asyncio.gather(api_task, return_exceptions=True)
+
+        assert joined.is_set()
+        assert runtime.matrix_http_target is None
+        assert app_state.embedded is None
+
+    @pytest.mark.asyncio
     async def test_run_api_server_fails_fast_when_serve_returns_unexpectedly(self, tmp_path: Path) -> None:
         """server.serve() returning outside shutdown should be a fatal API lifecycle failure."""
 
