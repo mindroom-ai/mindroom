@@ -28,6 +28,7 @@ __all__ = [
     "CODEX_FIELDS",
     "CODEX_REJECTED_FIELDS",
     "GROQ_FIELDS",
+    "OPENROUTER_DYNAMIC_ROUTING_KEYS",
     "RESPONSES_FIELDS",
     "ChatSettings",
     "CodexAuthScope",
@@ -35,6 +36,8 @@ __all__ = [
 ]
 
 type CodexAuthScope = Literal["shared", "user"]
+
+OPENROUTER_DYNAMIC_ROUTING_KEYS = frozenset({"models", "route", "preset"})
 
 _CLIENT_FIELDS = frozenset(
     {
@@ -97,7 +100,7 @@ class _WireSettings:
 
     def sent_model_id(self, configured: str, *, openrouter: bool = False) -> str | None:
         """Return the effective body model, or None when OpenRouter can choose another."""
-        if openrouter and (getattr(self, "models", None) or self.has_body_overrides(("models", "route", "preset"))):
+        if openrouter and (getattr(self, "models", None) or self.has_body_overrides(OPENROUTER_DYNAMIC_ROUTING_KEYS)):
             return None
         sent = self.effective_body_field("model", configured)
         if not isinstance(sent, str) or (openrouter and "@preset/" in sent):

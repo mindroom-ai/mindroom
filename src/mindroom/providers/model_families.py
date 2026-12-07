@@ -8,13 +8,15 @@ from dataclasses import dataclass
 __all__ = [
     "ClaudeModel",
     "has_claude_model_marker",
+    "is_bedrock_arn",
     "parse_claude_model",
     "parse_gemini_version",
     "parse_openai_gpt_version",
 ]
 
 _CLAUDE_PREFIX = re.compile(r"(?:(?:[\w-]+\.)?anthropic\.|databricks-)?(?=claude-)")
-_BEDROCK_MODEL_ARN = re.compile(r"arn:aws:bedrock:[^:]+:[^:]*:(?:foundation-model|inference-profile)/([^/]+)")
+_BEDROCK_ARN_PREFIX = r"arn:aws[\w-]*:bedrock:"
+_BEDROCK_MODEL_ARN = re.compile(_BEDROCK_ARN_PREFIX + r"[^:]+:[^:]*:(?:foundation-model|inference-profile)/([^/]+)")
 _CLAUDE_REVISION = re.compile(r"-v\d+(?::\d+)?$")
 _CLAUDE_DATE = re.compile(r"-\d{8}$")
 _CLAUDE_VERSION = re.compile(r"claude-(?:([a-z]+)-)?(\d+)(?:[.-](\d+))?+(?:-(haiku|sonnet|opus))?+(?=[^a-z0-9.]|$)")
@@ -27,12 +29,16 @@ _GEMINI_VERSION = re.compile(
 
 @dataclass(frozen=True, slots=True)
 class ClaudeModel:
-    """A normalized Claude ID and the tier and release it names."""
+    """The tier and release a Claude ID names."""
 
     tier: str | None
     version: tuple[int, int] | None
-    core_id: str
     is_mythos_preview: bool = False
+
+
+def is_bedrock_arn(model_id: str) -> bool:
+    """Return whether the ID is a Bedrock ARN in any AWS partition."""
+    return re.match(_BEDROCK_ARN_PREFIX, model_id, re.IGNORECASE) is not None
 
 
 def _claude_name(model_id: str) -> str | None:
@@ -59,13 +65,13 @@ def parse_claude_model(model_id: str) -> ClaudeModel | None:
         return None
     core_id = _CLAUDE_DATE.sub("", _CLAUDE_REVISION.sub("", name.split("@", 1)[0]))
     if core_id == "claude-mythos-preview":
-        return ClaudeModel("mythos", None, core_id, is_mythos_preview=True)
+        return ClaudeModel("mythos", None, is_mythos_preview=True)
     if core_id == "claude-instant":
-        return ClaudeModel("instant", (1, 0), core_id)  # The legacy claude-instant-v1 alias.
+        return ClaudeModel("instant", (1, 0))  # The legacy claude-instant-v1 alias.
     if (match := _CLAUDE_VERSION.match(core_id)) is None:
         return None
     tier, major, minor, legacy_tier = match.groups()
-    return ClaudeModel(tier or legacy_tier, (int(major), int(minor or 0)), core_id.replace(".", "-"))
+    return ClaudeModel(tier or legacy_tier, (int(major), int(minor or 0)))
 
 
 def _version(match: re.Match[str] | None) -> tuple[int, int] | None:

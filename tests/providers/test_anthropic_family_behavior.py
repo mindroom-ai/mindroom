@@ -886,6 +886,14 @@ def test_prefill_support_reads_the_model_behind_route_decorated_ids(model_id: st
     assert supports_prefill(model_id) is prefill
 
 
+def test_opaque_bedrock_govcloud_profile_disables_prefill_and_forced_tools() -> None:
+    """An application profile does not identify a Claude release even if its name looks like one."""
+    model_id = "arn:aws-us-gov:bedrock:us-gov-west-1:123456789012:application-inference-profile/claude-haiku-4-5"
+
+    assert not supports_prefill(model_id)
+    assert not supports_forced_tool_use(model_id, manual_thinking=False)
+
+
 @pytest.mark.parametrize(
     ("model_id", "structured"),
     [

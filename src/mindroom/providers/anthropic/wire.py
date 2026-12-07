@@ -25,7 +25,7 @@ from mindroom.providers.anthropic.repairs import replay_safe_blocks
 from mindroom.providers.anthropic.stored_turns import replayed_blocks
 from mindroom.providers.claude_wire_blocks import CLAUDE_BLOCKS_KEY, as_dict
 from mindroom.providers.media_files import read_media_bytes
-from mindroom.providers.model_families import has_claude_model_marker, parse_claude_model
+from mindroom.providers.model_families import has_claude_model_marker, is_bedrock_arn, parse_claude_model
 from mindroom.token_counting.counts import count, opaque_tokens
 from mindroom.token_counting.requests import MEDIA_ALLOWANCE_TOKENS, RequestParts
 
@@ -74,7 +74,7 @@ def supports_prefill(model_id: str) -> bool:
     """Return whether the model accepts a request that ends with an assistant turn."""
     if (model := parse_claude_model(model_id)) is None:
         # Preserve prefill for third-party models, but not for an opaque Bedrock profile or floating Claude ID.
-        return not (model_id.lower().startswith("arn:aws:bedrock:") or has_claude_model_marker(model_id))
+        return not (is_bedrock_arn(model_id) or has_claude_model_marker(model_id))
     return model.version is not None and (
         model.version[0] == 3 or (model.tier in _STANDARD_TIERS and model.version in _PREFILL_V4_RELEASES)
     )
@@ -96,7 +96,7 @@ def supports_forced_tool_use(model_id: str, *, manual_thinking: bool) -> bool:
         return False
     model = parse_claude_model(model_id)
     if model is None:
-        return not model_id.lower().startswith("arn:aws:bedrock:")
+        return not is_bedrock_arn(model_id)
     if model.version is None:
         return True
     return model.version < _FORCED_TOOL_REJECTION_MIN.get(model.tier or "", (5, 1))

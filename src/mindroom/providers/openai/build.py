@@ -63,6 +63,7 @@ from mindroom.providers.openai.settings import (
     CHAT_FIELDS,
     CODEX_FIELDS,
     GROQ_FIELDS,
+    OPENROUTER_DYNAMIC_ROUTING_KEYS,
     RESPONSES_FIELDS,
     ChatSettings,
     ResponsesSettings,
@@ -101,7 +102,7 @@ _NATIVE_COMPACTION_ENDPOINTS = frozenset({OPENAI_BASE_URL_DEFAULT, CODEX_BASE_UR
 _GPT_53_CODEX = re.compile(r"gpt-5\.3-codex(?=[-:@]|$)")
 _NATIVE_COMPACTION_AUTHORED_KEYS = frozenset({"context_management", "previous_response_id", "background", "store"})
 # Request fields that let OpenRouter answer with another model than the configured id names.
-_MODEL_REROUTING_KEYS = frozenset({"model", "models", "route", "preset"})
+_MODEL_REROUTING_KEYS = OPENROUTER_DYNAMIC_ROUTING_KEYS | {"model"}
 # Request fields that let OpenRouter answer with another model or upstream provider than the configured id names.
 _REROUTING_KEYS = (*_MODEL_REROUTING_KEYS, "provider")
 
@@ -765,7 +766,7 @@ def _responses_route(model_config: ModelConfig, runtime_paths: RuntimePaths) -> 
     """Return the Responses route that serves one OpenAI-family model, or None when Chat Completions serves it.
 
     ``provider: openai`` uses Responses when ``api: responses`` is set, or when ``api`` is unset and the
-    model and endpoint support native tool search. ``provider: openrouter`` always requires explicit opt-in.
+    configured model and endpoint support native tool search. ``provider: openrouter`` always requires explicit opt-in.
     """
     route_key = provider_route(model_config.provider)
     if route_key == "codex":
@@ -780,12 +781,7 @@ def _responses_route(model_config: ModelConfig, runtime_paths: RuntimePaths) -> 
         return None
     extra_kwargs = model_config.extra_kwargs or {}
     base_url = _route_base_url("openai", extra_kwargs.get("client_params"), extra_kwargs.get("base_url"), runtime_paths)
-    settings = ResponsesSettings(
-        extra_body=extra_kwargs.get("extra_body"),
-        request_params=extra_kwargs.get("request_params"),
-    )
-    model_id = settings.sent_model_id(model_config.id) or model_config.id
-    return "openai" if openai_native_tool_search_supported("openai", model_id, base_url=base_url) else None
+    return "openai" if openai_native_tool_search_supported("openai", model_config.id, base_url=base_url) else None
 
 
 def accepted_extra_kwargs(model_config: ModelConfig, runtime_paths: RuntimePaths) -> frozenset[str]:

@@ -5222,32 +5222,22 @@ def test_openai_routes_pick_responses_only_where_it_is_selected_or_searchable(tm
     )
 
 
-@pytest.mark.parametrize(
-    ("extra_kwargs", "expected"),
-    [
-        ({"extra_body": {"model": "gpt-6.2-sol"}}, ResponsesAdapter),
-        ({"request_params": {"model": "gpt-6.2-sol"}}, ResponsesAdapter),
-        ({"request_params": {"model": "gpt-4o"}, "extra_body": {"model": "gpt-6.2-sol"}}, ResponsesAdapter),
-        (
-            {"request_params": {"extra_body": {"model": "gpt-6.2-sol"}}, "extra_body": {"model": "gpt-4o"}},
-            ResponsesAdapter,
-        ),
-        ({"request_params": {"extra_body": {}}, "extra_body": {"model": "gpt-6.2-sol"}}, ChatAdapter),
-        ({"extra_body": {"model": 42}}, ChatAdapter),
-        ({"request_params": "not-a-map", "extra_body": []}, ChatAdapter),
-    ],
-)
-def test_openai_auto_selects_responses_for_the_effective_model(
-    tmp_path: Path,
-    extra_kwargs: dict[str, Any],
-    expected: type[ChatAdapter | ResponsesAdapter],
-) -> None:
-    config = ModelConfig(provider="openai", id="gpt-4o", extra_kwargs=extra_kwargs)
-    adapter = build_provider(config, _runtime(tmp_path))
+@pytest.mark.asyncio
+async def test_implicit_openai_chat_route_ignores_model_override(tmp_path: Path) -> None:
+    config = {
+        **_OPENAI_CHAT,
+        "id": "gpt-4.1",
+        "api": None,
+        "extra_kwargs": {"max_completion_tokens": 2048, "request_params": {"model": "gpt-5.4"}},
+    }
+    check_extra_kwargs(ModelConfig(**config), _runtime(tmp_path).runtime_paths)
+    built = _Built(tmp_path, config, _chat_reply(_chunk({"content": "ok"}, finish_reason="stop")))
+    assert isinstance(built.adapter, ChatAdapter)
+    assert built.adapter.capabilities.provider_default_sampling is True
 
-    assert isinstance(adapter, expected)
-    assert adapter.capabilities.native_tool_search is (expected is ResponsesAdapter)
-    assert adapter.capabilities.provider_default_sampling is (expected is ResponsesAdapter)
+    await _adapter_turn(built, ModelRequest(messages=[_user()]))
+    assert built.body()["model"] == "gpt-5.4"
+    assert built.body()["max_completion_tokens"] == 2048
 
 
 @pytest.mark.parametrize("api", [None, "chat_completions"])
@@ -5319,12 +5309,15 @@ def test_responses_capabilities_follow_model_and_endpoint(tmp_path: Path, model_
 
 
 @pytest.mark.asyncio
-async def test_responses_disables_breakpoint_and_compaction_for_sent_model(tmp_path: Path) -> None:
-    built = _Built(
-        tmp_path,
-        {**_OPENAI_RESPONSES, "id": "gpt-6.2-sol", "extra_kwargs": {"extra_body": {"model": "gpt-5.5"}}},
-        _responses_reply(*_text_events("ok"), _completed()),
-    )
+async def test_implicit_openai_responses_route_ignores_model_override(tmp_path: Path) -> None:
+    config = {
+        **_OPENAI_RESPONSES,
+        "id": "gpt-6.2-sol",
+        "api": None,
+        "extra_kwargs": {"max_output_tokens": 2048, "request_params": {"model": "gpt-4.1"}},
+    }
+    check_extra_kwargs(ModelConfig(**config), _runtime(tmp_path).runtime_paths)
+    built = _Built(tmp_path, config, _responses_reply(*_text_events("ok"), _completed()))
     adapter = built.adapter
     assert isinstance(adapter, ResponsesAdapter)
     native = adapter.native_compaction_settings(threshold=60_000, history_generation="gen1", allow_authored=False)
@@ -5334,11 +5327,13 @@ async def test_responses_disables_breakpoint_and_compaction_for_sent_model(tmp_p
     )
 
     body = built.body()
-    assert body["model"] == "gpt-5.5"
+    assert body["model"] == "gpt-4.1"
+    assert body["max_output_tokens"] == 2048
     assert body["input"][0]["content"] == "Be brief."
     assert "context_management" not in body
     assert native is None
     assert not adapter.wire.explicit_breakpoint
+    assert not adapter.capabilities.native_tool_search
     assert not adapter.capabilities.native_compaction
     assert not adapter.capabilities.native_compaction_on_demand
 
