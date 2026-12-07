@@ -515,6 +515,7 @@ depends_on = [
     "mindroom.approval.tool_owners",
     "mindroom.tool_jobs.execution",
     "mindroom.tool_system.agent_tool_calls",
+    "mindroom.tool_system.runtime_context",
 ]
 visibility = [
     "mindroom.agent_cli.cli_shell_agent",
@@ -1767,6 +1768,7 @@ depends_on = [
     "mindroom.runtime_resolution",
     "mindroom.tool_system.agent_tools",
     "mindroom.tool_system.plugins",
+    "mindroom.tool_system.runtime_context",
     "mindroom.authorization",
 ]
 visibility = [
@@ -11923,8 +11925,13 @@ visibility = ["mindroom.api.openai_compat"]
 
 [[interfaces]]
 from = ["mindroom.tool_system.runtime_context"]
-expose = ["DetachedToolRuntime", "tool_execution_scope"]
-visibility = ["mindroom._headless_workflow", "mindroom.custom_tools.workflow", "mindroom.headless", "mindroom.script_runs.broker", "mindroom.workflow_runs.agent_nodes", "mindroom.workflow_runs.engine"]
+expose = ["DetachedToolRuntime"]
+visibility = ["mindroom._headless_workflow", "mindroom.agent_cli.minimal_agent", "mindroom.agent_cli.response_owner", "mindroom.approval.tool_owners", "mindroom.custom_tools.code_mode", "mindroom.custom_tools.workflow", "mindroom.headless", "mindroom.script_runs.broker", "mindroom.tool_system.agent_tool_calls", "mindroom.workflow_runs.agent_nodes", "mindroom.workflow_runs.engine"]
+
+[[interfaces]]
+from = ["mindroom.tool_system.runtime_context"]
+expose = ["tool_execution_scope"]
+visibility = ["mindroom._headless_workflow", "mindroom.custom_tools.workflow", "mindroom.headless", "mindroom.script_runs.broker", "mindroom.tool_system.agent_tool_calls", "mindroom.workflow_runs.agent_nodes", "mindroom.workflow_runs.engine"]
 
 [[interfaces]]
 from = ["mindroom.tool_system.runtime_context"]
@@ -11934,7 +11941,7 @@ visibility = ["mindroom.headless"]
 [[interfaces]]
 expose = ["detached_authority_scope"]
 from = ["mindroom.tool_system.runtime_context"]
-visibility = ["mindroom.tool_system.agent_tool_calls", "mindroom.headless"]
+visibility = ["mindroom.headless"]
 
 [[interfaces]]
 expose = ["register_tool_runtime_media_attachment"]
@@ -14924,7 +14931,6 @@ expose = [
     "AgentToolCallWaiting",
     "AmbiguousToolkitError",
     "DeferredAgentToolkit",
-    "HeadlessToolAuthority",
     "PreparedAgentToolBinding",
     "PreparedAgentToolCatalog",
     "UnknownToolkitError",
@@ -15014,7 +15020,6 @@ visibility = ["mindroom.agent_cli.cli_shell_agent", "mindroom.agents"]
 [[modules]]
 path = "mindroom.agent_cli.minimal_agent"
 depends_on = [
-    "mindroom.tool_system.agent_tool_calls",
     "mindroom.agent_cli.session",
     "mindroom.agent_cli.bash",
     "mindroom.agent_loop.prompt",

@@ -385,7 +385,9 @@ def _prepare_turn_spec(
         config=authorized,
         runtime_paths=paths,
         depth=run.depth,
-        budget_monitor=context.budget_monitor if isinstance(context, ToolRuntimeContext) else None,
+        budget_monitor=(
+            context.budget_monitor if isinstance(context, ToolRuntimeContext) else context.authority.budget_monitor
+        ),
         model=target.model,
         agent_mode=target.agent_mode,
         previous=previous,
