@@ -6,10 +6,10 @@ import json
 import math
 import shutil
 import sqlite3
+from collections import OrderedDict
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, fields, replace
 from datetime import datetime
-from functools import lru_cache
 from threading import Condition, local
 from typing import TYPE_CHECKING, Any, cast
 
@@ -69,6 +69,9 @@ _MAX_PREVIEW_JSON_BYTES = 16 * 1024
 _PREVIEW_CHARS = 200
 # The longest report a run keeps for the call it was taken from; a longer one is not kept.
 _MAX_KEPT_REPORT_CHARS = 64 * 1024
+# Cap each cached row's serialized size because decoded JSON can be much larger.
+_MAX_CACHED_RUNS = 16
+_MAX_CACHED_RUN_CHARS = 64 * 1024
 _RUN_JSON_FIELDS = frozenset({"execution_identity", "persona", "args", "result", "claims", "turn_restrictions"})
 _NODE_JSON_FIELDS = frozenset({"request", "handle", "members", "result", "error", "links"})
 # A run keeps the owner and the origin key it was reserved with; a redelivered start is checked against both.
@@ -149,7 +152,7 @@ class WorkflowRunStore:
         self._local = _ThreadConnection()
         self._connections: set[sqlite3.Connection] = set()
         self._connection_use = Condition()
-        self._run_cache = lru_cache(maxsize=16)(_select_versioned_run)
+        self._run_cache: OrderedDict[tuple[sqlite3.Connection, str, int, int], WorkflowRun] = OrderedDict()
         self._active = 0
         self._closed = False
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -166,7 +169,7 @@ class WorkflowRunStore:
         with self._connection_use:
             self._closed = True
             self._connection_use.wait_for(lambda: not self._active)
-            self._run_cache.cache_clear()
+            self._run_cache.clear()
             for connection in self._connections:
                 connection.close()
             self._connections.clear()
@@ -225,7 +228,20 @@ class WorkflowRunStore:
             # Detached workflows can write through other stores and processes. Check before selecting, and only
             # compare data_version on the same connection. It does not count this connection's own writes.
             version = connection.execute("PRAGMA data_version").fetchone()[0]
-            run = self._run_cache(connection, run_id, version, connection.total_changes)
+            key = (connection, run_id, version, connection.total_changes)
+            with self._connection_use:
+                run = self._run_cache.get(key)
+                if run is not None:
+                    self._run_cache.move_to_end(key)
+            if run is None:
+                row = _select_run_row(connection, run_id)
+                run = _run_from_row(row)
+                if sum(len(value) for value in row if isinstance(value, (str, bytes))) > _MAX_CACHED_RUN_CHARS:
+                    return run
+                with self._connection_use:
+                    self._run_cache[key] = run
+                    if len(self._run_cache) > _MAX_CACHED_RUNS:
+                        self._run_cache.popitem(last=False)
             # The record is frozen, but its decoded JSON can contain mutable containers.
             return replace(
                 run,
@@ -843,7 +859,8 @@ class WorkflowRunStore:
                 with connection:
                     yield connection
             finally:
-                self._run_cache.cache_clear()
+                with self._connection_use:
+                    self._run_cache.clear()
         if changed is not None and self.on_change is not None:
             self.on_change(changed)
 
@@ -920,21 +937,15 @@ def _node_from_row(row: sqlite3.Row) -> WorkflowNode:
     return WorkflowNode(**values)
 
 
-def _select_run(connection: sqlite3.Connection, run_id: str) -> WorkflowRun:
+def _select_run_row(connection: sqlite3.Connection, run_id: str) -> sqlite3.Row:
     row = connection.execute("SELECT * FROM workflow_runs WHERE run_id = ?", (run_id,)).fetchone()
     if row is None:
         raise WorkflowRunNotFoundError(run_id)
-    return _run_from_row(row)
+    return row
 
 
-def _select_versioned_run(
-    connection: sqlite3.Connection,
-    run_id: str,
-    _data_version: int,
-    _total_changes: int,
-) -> WorkflowRun:
-    """Use the connection's counters as part of the cache key, not the query."""
-    return _select_run(connection, run_id)
+def _select_run(connection: sqlite3.Connection, run_id: str) -> WorkflowRun:
+    return _run_from_row(_select_run_row(connection, run_id))
 
 
 def _write_run(connection: sqlite3.Connection, run: WorkflowRun, changes: dict[str, object]) -> WorkflowRun:

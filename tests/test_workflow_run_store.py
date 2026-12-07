@@ -150,6 +150,25 @@ def test_get_run_reuses_a_decoded_run_without_sharing_mutable_payloads(open_stor
     assert sum("SELECT * FROM workflow_runs" in query for query in queries) == 1
 
 
+def test_get_run_does_not_cache_large_reports(open_store: OpenStore, tmp_path: Path) -> None:
+    """Sequential reads of large saved reports do not accumulate decoded results in the cache."""
+    store = open_store(tmp_path / "w.sqlite3")
+    report = {"items": [{"count": 1}] * 16_384}
+    for run_id in (_RUN_A, _RUN_B):
+        run, _ = store.reserve_run(_run(run_id))
+        store.update_run(run_id, run.epoch, result=report, state=WorkflowRunState.COMPLETED)
+
+    queries: list[str] = []
+    with store.read_connection() as connection:
+        connection.set_trace_callback(queries.append)
+        try:
+            for run_id in (_RUN_A, _RUN_B, _RUN_A, _RUN_B):
+                assert store.get_run(run_id).result == report
+        finally:
+            connection.set_trace_callback(None)
+    assert sum("SELECT * FROM workflow_runs" in query for query in queries) == 4
+
+
 def test_get_run_observes_commits_and_respects_open_transactions(open_store: OpenStore, tmp_path: Path) -> None:
     """A cached row never hides a write or leaks rolled-back state."""
     store = open_store(tmp_path / "w.sqlite3")
