@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import FrozenInstanceError
+from functools import partial
 from types import ModuleType
 from typing import TYPE_CHECKING
 from unittest.mock import patch
@@ -12,14 +13,26 @@ import pytest
 
 from mindroom.commands.parsing import CommandType, builtin_command_specs, command_parser, get_command_help
 from mindroom.commands.registry import BUILTIN_COMMAND_REGISTRY, CommandRegistry, iter_module_commands
+from mindroom.config.commit import ConfigCommit
+from mindroom.config.main import ConfigRuntimeValidationError
 from mindroom.config.plugin import PluginEntryConfig
 from mindroom.dispatch_recovery_context import turn_dispatch_recovery_scope
+from mindroom.event_journal.models import EventClass, EventKind
+from mindroom.matrix.journal_ingress import _inbound_event
 from mindroom.plugin_api import CommandContext, command
 from mindroom.tool_system.plugin_imports import PluginValidationError
 from mindroom.tool_system.plugins import config_plugins, prepare_plugins, publish_plugins
 from mindroom.turn_record import TurnRecord
-from tests.conftest import runtime_paths_for
-from tests.test_turns_focused import _SENDER, _build_harness, _room_with_members, _text_event
+from tests.conftest import make_visible_message, runtime_paths_for
+from tests.test_turns_focused import (
+    _SENDER,
+    _THREAD_ROOT,
+    _build_harness,
+    _room_with_members,
+    _serve_conversation,
+    _serve_degraded_history,
+    _text_event,
+)
 from tests.test_turns_focused import config as config  # noqa: PLC0414
 
 if TYPE_CHECKING:
@@ -49,15 +62,43 @@ def _write_command_plugin(root: Path, name: str, source: str, *, hooks: bool = F
         ({"aliases": ("now", "NOW")}, "duplicate"),
         ({"aliases": ("EXAMPLE",)}, "duplicate"),
         ({"description": " "}, "description"),
-        ({"description": "é" * 301}, "description"),
+        ({"description": "🌐" * 301}, "description"),
         ({"syntax": "!example"}, "syntax"),
-        ({"syntax": "/" + "x" * 160}, "syntax"),
+        ({"syntax": "/" + "🌐" * 160}, "syntax"),
     ],
 )
 def test_command_declarations_validate_metadata(overrides: dict[str, object], match: str) -> None:
     """Invalid plugin declarations fail at decoration rather than entering the catalog."""
     with pytest.raises(ValueError, match=match):
         command(**({"name": "example", "description": "Demo"} | overrides))
+
+
+def test_command_accepts_wire_metadata_at_exact_limits() -> None:
+    """Count Unicode code points, not UTF-8 bytes or UTF-16 code units."""
+    aliases = tuple(f"alias{i}" for i in range(16))
+    syntax = "/" + "🌐" * 159
+    description = "🌐" * 300
+
+    @command("demo", aliases=aliases, syntax=syntax, description=description)
+    async def demo(ctx: CommandContext) -> str:
+        return ctx.args_text
+
+    module = ModuleType("tools")
+    module.demo = demo
+    entry = CommandRegistry(iter_module_commands(module)).catalog_entries()[-1]
+    assert entry == {
+        "name": "demo",
+        "syntax": syntax,
+        "description": description,
+        "builtin": False,
+        "aliases": list(aliases),
+    }
+
+
+def test_command_rejects_more_than_sixteen_aliases() -> None:
+    """A single overlong alias list would make Chat discard the entire catalog."""
+    with pytest.raises(PluginValidationError, match="at most 16 aliases"):
+        command("demo", description="Demo", aliases=tuple(f"alias{i}" for i in range(17)))
 
 
 def test_command_rejects_non_async_or_uninvokable_handlers() -> None:
@@ -158,9 +199,71 @@ def test_collision_during_staging_preserves_published_commands(
     assert config_plugins(config, paths) is previous
 
 
+@pytest.mark.parametrize(
+    ("name", "aliases", "topic"),
+    [
+        ("schedule", (), "schedule"),
+        ("demo", ("Sche-dule",), "schedule"),
+        ("cancel", (), "cancel"),
+        ("demo", ("encryption",), "encryption"),
+    ],
+)
+def test_plugins_cannot_use_builtin_help_topics(name: str, aliases: tuple[str, ...], topic: str) -> None:
+    """Help-only topics reserve the spelling and its collision key, as commands do."""
+
+    @command(name, description="Demo", aliases=aliases)
+    async def demo(ctx: CommandContext) -> str:
+        return ctx.args_text
+
+    module = ModuleType("tools")
+    module.demo = demo
+    with pytest.raises(PluginValidationError, match=rf"collides with built-in help topic /{topic}"):
+        CommandRegistry(iter_module_commands(module))
+    assert BUILTIN_COMMAND_REGISTRY.format_help(f"/{topic.upper()}") == get_command_help(topic)
+
+
+@pytest.mark.parametrize("structured", [False, True], ids=["raw-source", "structured"])
+@pytest.mark.parametrize(
+    ("aliases", "error"),
+    [
+        pytest.param(("PI-NG",), "collides with plugin 'first' /ping", id="command-collision"),
+        pytest.param(tuple(f"alias{i}" for i in range(17)), "at most 16 aliases", id="invalid-command-metadata"),
+    ],
+)
+def test_config_save_refuses_invalid_plugin_commands(
+    config: Config,
+    tmp_path: Path,
+    structured: bool,
+    aliases: tuple[str, ...],
+    error: str,
+) -> None:
+    """Both config commit builders validate commands from reused and newly discovered plugins together."""
+    template = "@command({name!r}, description='Demo', aliases={aliases!r})\nasync def demo(ctx): return 'ok'\n"
+    first, second = tmp_path / "first", tmp_path / "second"
+    _write_command_plugin(first, "first", template.format(name="ping", aliases=()))
+    _write_command_plugin(second, "second", template.format(name="pong", aliases=aliases), hooks=True)
+    paths = runtime_paths_for(config)
+    config.plugins = [PluginEntryConfig(path=str(first))]
+    publish_plugins(prepare_plugins(config, paths))
+    payload = {"plugins": [str(first), str(second)]}
+
+    build_commit = (
+        partial(ConfigCommit.from_payload, payload, paths)
+        if structured
+        else partial(ConfigCommit.from_source, json.dumps(payload), paths)
+    )
+    with pytest.raises(ConfigRuntimeValidationError, match=error):
+        build_commit()
+
+
 @pytest.mark.asyncio
-async def test_ingress_replays_plugin_checkpoint_after_command_is_removed(config: Config, tmp_path: Path) -> None:
-    """A slash command bypasses the model, and after reload a failed send replays the original result once."""
+@pytest.mark.parametrize("history_degraded", [False, True], ids=["history", "journal-fallback"])
+async def test_replay_keeps_older_prompt_when_claimed_command_is_removed(
+    config: Config,
+    tmp_path: Path,
+    history_degraded: bool,
+) -> None:
+    """A newer command awaiting delivery must not supersede the older queued prompt after a restart."""
     root = tmp_path / "counter"
     _write_command_plugin(
         root,
@@ -179,7 +282,18 @@ async def record(ctx: CommandContext) -> str:
     publish_plugins(prepare_plugins(config, paths))
     harness = _build_harness(config, tmp_path)
     room = _room_with_members(config, "general")
-    event = _text_event("/LOG-IT this", event_id="$plugin-record:localhost")
+    harness.runtime.orchestrator.journal_store = harness.journal_store
+    older = _text_event("Please answer this", thread_id=_THREAD_ROOT)
+    event = _text_event(
+        "/LOG-IT this",
+        event_id="$plugin-record:localhost",
+        thread_id=_THREAD_ROOT,
+        origin_server_ts=2_000_000,
+    )
+    for source in (older, event):
+        await harness.journal_principal.admit(
+            _inbound_event(room.room_id, source, EventKind.MESSAGE, EventClass.ACTIONABLE),
+        )
 
     async def fail_send(_request: SendTextRequest) -> None:
         return None
@@ -195,15 +309,42 @@ async def record(ctx: CommandContext) -> str:
     assert not pending.completed
     assert pending.command_result_text == "record this: saved"
 
+    await harness.journal_store.close()
     config.plugins = []
     publish_plugins(prepare_plugins(config, paths))
+    restarted = _build_harness(config, tmp_path)
+    restarted.runtime.orchestrator.journal_store = restarted.journal_store
+    assert await restarted.journal_principal.is_pending(older.event_id)
+    assert await restarted.journal_principal.is_pending(event.event_id)
+    assert await restarted.journal_store.room_event_owner(room.room_id, event.event_id, "command") is not None
+    if history_degraded:
+        _serve_degraded_history(restarted)
+    else:
+        _serve_conversation(
+            restarted,
+            [
+                make_visible_message(
+                    sender=event.sender,
+                    body=event.body,
+                    event_id=event.event_id,
+                    timestamp=event.server_timestamp,
+                    content=event.source["content"],
+                ),
+            ],
+        )
+
     with turn_dispatch_recovery_scope(active=True):
-        await harness.deliver(room, event)
-    assert harness.gate_batches == []
-    assert harness.runner.requests == []
-    assert [sent.response_text for sent in harness.gateway.sent] == ["record this: saved"]
+        await restarted.deliver(room, older)
+        await restarted.deliver(room, event)
+    assert len(restarted.gate_batches) == 1
+    assert len(restarted.runner.requests) == 1
+    assert restarted.ignored_dispatch_sources == []
+    assert [sent.response_text for sent in restarted.gateway.sent] == ["record this: saved"]
     assert (paths.storage_root / "plugins" / "counter" / "calls").read_text().splitlines() == [_SENDER]
-    assert await harness.turn_store.is_handled(room.room_id, event.event_id)
+    assert await restarted.turn_store.handled_among(room.room_id, [older.event_id, event.event_id]) == {
+        older.event_id,
+        event.event_id,
+    }
 
 
 @pytest.mark.asyncio

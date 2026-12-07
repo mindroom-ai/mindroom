@@ -538,6 +538,7 @@ async def test_a_contact_turn_is_superseded_only_by_its_own_speaker(tmp_path: Pa
             is_handled=AsyncMock(return_value=frozenset()),
             # No message is for another participant, so only the speaker keeps the senders apart.
             for_another_participant=AsyncMock(return_value=False),
+            has_command_claim=AsyncMock(return_value=False),
             logger=get_logger(__name__),
         )
 

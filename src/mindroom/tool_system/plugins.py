@@ -825,6 +825,7 @@ def candidate_tool_registry(
         plugin_bases, skipped = plugin_imports.collect_plugin_bases(config.plugins, runtime_paths)
         unresolved = {plugin.path for plugin in skipped}
         plugin_tools: dict[str, tuple[str, ToolMetadata]] = {}
+        plugin_commands: list[RegisteredPluginCommand] = []
         unavailable: dict[str, ToolMetadata] = {}
         # These caches assume symlinks are not retargeted during candidate validation.
         resolved_files: dict[str, str] = {}
@@ -833,11 +834,18 @@ def candidate_tool_registry(
             loaded = _PUBLISHED.plugins.get(plugin_base.root)
             if loaded is not None and _loaded_from_current_source(loaded, plugin_base):
                 tools: Mapping[str, ToolMetadata] = loaded.tools
+                commands = loaded.discovered_commands
             else:
                 registrations: dict[str, ToolMetadata] = {}
                 completed: list[str] = []
                 try:
-                    _execute_candidate_plugin(plugin_base, registrations, completed, resolved_files, dir_cache)
+                    commands = _execute_candidate_plugin(
+                        plugin_base,
+                        registrations,
+                        completed,
+                        resolved_files,
+                        dir_cache,
+                    )
                 except (Exception, SystemExit) as exc:
                     skipped.append(_skipped_plugin(plugin_entry, plugin_base, exc))
                     if plugin_base.tools_module_path is not None and "tools" not in completed:
@@ -847,6 +855,8 @@ def candidate_tool_registry(
                     continue
                 tools = registrations
             _add_plugin_tools(plugin_tools, plugin_base.name, tools)
+            plugin_commands.extend(commands)
+        CommandRegistry(plugin_commands)
         registry = compose_tool_registry(
             {name: metadata for name, (_, metadata) in plugin_tools.items()},
             _mcp_tool_entries(config.mcp_servers),
@@ -870,8 +880,8 @@ def _execute_candidate_plugin(
     completed: list[str],
     resolved_files: dict[str, str],
     dir_cache: dict[str, str],
-) -> None:
-    """Execute one plugin's modules under a fresh namespace as loading it does, collecting its tools module's tools.
+) -> tuple[RegisteredPluginCommand, ...]:
+    """Execute a plugin in a fresh namespace, registering its tools and discovering its commands.
 
     Set aside the plugin's installed absolute-name modules so their imports register tools afresh. Afterwards remove
     the candidate modules, cancel their tasks, and restore the installed modules. Modules under the canonical prefix
@@ -882,6 +892,7 @@ def _execute_candidate_plugin(
     _remove_modules(existing)
     loaded_before = set(sys.modules)
     try:
+        command_modules: list[ModuleType] = []
         # A file that serves several kinds executes once, and each kind it serves is checked on that module.
         for kind, module_path in (
             ("tools", plugin.tools_module_path),
@@ -893,9 +904,12 @@ def _execute_candidate_plugin(
                 continue
             if kind == "tools":
                 registrations.update(entry.registrations)
-            elif kind == "oauth":
+            if kind == "oauth":
                 _oauth_provider_callback(entry.module)
+            else:
+                command_modules.append(entry.module)
             completed.append(kind)
+        return iter_module_commands(*command_modules, plugin_name=plugin.name)
     finally:
         candidate_modules = {
             **_modules_named((), prefix),

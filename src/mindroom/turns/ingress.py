@@ -331,11 +331,10 @@ class TurnIngress:
             not is_command
             and turn_dispatch_recovery_active()
             and command_input(command_text, facts.mention_names).startswith("/")
+            and await self.deps.turn_policy.has_command_claim(room.room_id, prepared_event.event_id)
         ):
-            journal = self.deps.runtime.orchestrator.event_journal_store()
-            if await journal.room_event_owner(room.room_id, prepared_event.event_id, "command") is not None:
-                facts = replace(facts, recovering_command=True)
-                is_command = command_for(facts, command_text) is not None
+            facts = replace(facts, recovering_command=True)
+            is_command = command_for(facts, command_text) is not None
         if is_command:
             return await self._dispatch_command_control_input(
                 room=room,

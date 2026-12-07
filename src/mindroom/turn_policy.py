@@ -71,6 +71,7 @@ if TYPE_CHECKING:
 __all__ = ["DispatchPlan", "PreparedDispatch", "ResponseAction", "TurnPolicy", "TurnPolicyDeps"]
 
 # Ends the saved owner of a command that addressed MindRoom itself, which `router.access` gates on every replay.
+_COMMAND_CLAIM_PURPOSE = "command"
 _UNTARGETED = " untargeted"
 
 
@@ -561,6 +562,11 @@ class TurnPolicy:
             allow_direct_private_agents=not dispatch.routed_team,
         )
 
+    async def has_command_claim(self, room_id: str, event_id: str) -> bool:
+        """An existing room-wide claim identifies a command even if its spelling no longer parses."""
+        journal = self.deps.runtime.orchestrator.event_journal_store()
+        return await journal.room_event_owner(room_id, event_id, _COMMAND_CLAIM_PURPOSE) is not None
+
     async def aims_command_at_me(
         self,
         room: nio.MatrixRoom,
@@ -622,10 +628,10 @@ class TurnPolicy:
         owner = self._select_response_owner(aimed_at)
         journal = self.deps.runtime.orchestrator.event_journal_store()
         if owner is None:
-            saved = await journal.room_event_owner(room.room_id, source_event_id, "command") or ""
+            saved = await journal.room_event_owner(room.room_id, source_event_id, _COMMAND_CLAIM_PURPOSE) or ""
         else:
             claim = owner.full_id + (_UNTARGETED if is_untargeted else "")
-            saved = await journal.claim_room_event(room.room_id, source_event_id, "command", claim)
+            saved = await journal.claim_room_event(room.room_id, source_event_id, _COMMAND_CLAIM_PURPOSE, claim)
         if saved.removesuffix(_UNTARGETED) != me.full_id or me not in (owner, *candidates):
             return False
         return not saved.endswith(_UNTARGETED) or self._routing_admits(

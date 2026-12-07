@@ -753,6 +753,7 @@ class TurnDispatcher:
                 classify=partial(self.deps.ingress.classify_source, room_id=room.room_id),
                 is_handled=partial(self.deps.turn_store.handled_among, room.room_id),
                 for_another_participant=partial(self._for_another_participant, room),
+                has_command_claim=partial(self.deps.turn_policy.has_command_claim, room.room_id),
                 logger=self.deps.logger,
             )
             if may_be_superseded and not newer_turn_found:
@@ -1011,6 +1012,7 @@ class TurnDispatcher:
             classify=partial(self.deps.ingress.classify_source, room_id=room.room_id),
             is_handled=partial(self.deps.turn_store.handled_among, room.room_id),
             for_another_participant=partial(self._for_another_participant, room),
+            has_command_claim=partial(self.deps.turn_policy.has_command_claim, room.room_id),
             logger=self.deps.logger,
         )
 

@@ -11,6 +11,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, cast
 
 from mindroom.commands.parsing import (
+    BUILTIN_HELP_TOPICS,
     COMMAND_TYPES_AN_ENTITY_MAY_RUN_FOR_A_HUMAN,
     COMMAND_TYPES_WITH_SIDE_EFFECTS,
     CommandType,
@@ -44,6 +45,9 @@ __all__ = [
 
 _NAME = re.compile(r"[a-z][a-z0-9_-]{0,63}")
 _METADATA_ATTR = "__mindroom_command_metadata__"
+MAX_ALIASES = 16
+MAX_SYNTAX_LENGTH = 160
+MAX_DESCRIPTION_LENGTH = 300
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,6 +91,24 @@ class RegisteredPluginCommand:
     handler: _Handler
 
 
+def _command_spellings(name: str, aliases: Sequence[str]) -> tuple[str, tuple[str, ...]]:
+    if isinstance(aliases, str):
+        msg = "Command aliases must be a sequence of names, not a string"
+        raise TypeError(msg)
+    if len(aliases) > MAX_ALIASES:
+        msg = f"Command {name!r} may have at most {MAX_ALIASES} aliases"
+        raise PluginValidationError(msg)
+    name, *alias_names = (spelling.lower() for spelling in (name, *aliases))
+    for spelling in (name, *alias_names):
+        if not _NAME.fullmatch(spelling):
+            msg = f"Command names and aliases must match {_NAME.pattern}: {spelling!r}"
+            raise ValueError(msg)
+    if len({name, *alias_names}) != 1 + len(alias_names):
+        msg = f"Command {name!r} has duplicate names or aliases"
+        raise ValueError(msg)
+    return name, tuple(alias_names)
+
+
 def command(
     name: str,
     *,
@@ -98,29 +120,20 @@ def command(
     allow_entity_for_human: bool = False,
 ) -> Callable[[_Handler], _Handler]:
     """Declare an async chat command in a plugin's tools or hooks module."""
-    if isinstance(aliases, str):
-        msg = "Command aliases must be a sequence of names, not a string"
-        raise TypeError(msg)
-    name, *alias_names = (spelling.lower() for spelling in (name, *aliases))
-    for spelling in (name, *alias_names):
-        if not _NAME.fullmatch(spelling):
-            msg = f"Command names and aliases must match {_NAME.pattern}: {spelling!r}"
-            raise ValueError(msg)
-    if len({name, *alias_names}) != 1 + len(alias_names):
-        msg = f"Command {name!r} has duplicate names or aliases"
-        raise ValueError(msg)
-    if not description.strip() or len(description) > 300:
-        msg = "Command description must be non-empty and at most 300 characters"
+    name, alias_names = _command_spellings(name, aliases)
+    # Python str lengths count Unicode code points, as required by the catalog.
+    if not description.strip() or len(description) > MAX_DESCRIPTION_LENGTH:
+        msg = f"Command description must be non-empty and at most {MAX_DESCRIPTION_LENGTH} characters"
         raise ValueError(msg)
     syntax = f"/{name}" if syntax is None else syntax
-    if not syntax.startswith("/") or len(syntax) > 160:
-        msg = "Command syntax must start with '/' and be at most 160 characters"
+    if not syntax.startswith("/") or len(syntax) > MAX_SYNTAX_LENGTH:
+        msg = f"Command syntax must start with '/' and be at most {MAX_SYNTAX_LENGTH} characters"
         raise ValueError(msg)
     metadata = CommandMetadata(
         name,
         syntax,
         description.strip(),
-        tuple(alias_names),
+        alias_names,
         False,
         side_effects,
         admin_only,
@@ -189,16 +202,20 @@ class CommandRegistry:
 
     def __init__(self, plugins: Iterable[RegisteredPluginCommand] = ()) -> None:
         ordered = tuple(sorted(plugins, key=lambda item: item.metadata.name))
-        owners = {_collision_key(token): item for item in _BUILTINS for token in (item.name, *item.aliases)}
+        owners = {_collision_key(topic): f"built-in help topic /{topic}" for topic in sorted(BUILTIN_HELP_TOPICS)}
+        owners.update(
+            (_collision_key(token), _owner(item)) for item in _BUILTINS for token in (item.name, *item.aliases)
+        )
         by_spelling: dict[str, RegisteredPluginCommand] = {}
         for item in ordered:
             metadata = item.metadata
+            owner = _owner(metadata)
             spellings = (metadata.name, *metadata.aliases)
             for spelling in spellings:
                 if (other := owners.get(_collision_key(spelling))) is not None:
-                    msg = f"Command spelling /{spelling} in {_owner(metadata)} collides with {_owner(other)}"
+                    msg = f"Command spelling /{spelling} in {owner} collides with {other}"
                     raise PluginValidationError(msg)
-            owners.update((_collision_key(token), metadata) for token in spellings)
+            owners.update((_collision_key(token), owner) for token in spellings)
             by_spelling.update((token, item) for token in spellings)
         object.__setattr__(self, "_plugins", ordered)
         object.__setattr__(self, "_by_spelling", MappingProxyType(by_spelling))
@@ -219,7 +236,10 @@ class CommandRegistry:
 
     def format_help(self, topic: str | None = None) -> str:
         """Format built-in help, including the plugin index or an individual plugin command's help."""
-        if topic and (item := self.match_plugin_command(topic.strip().lstrip("/!"))) is not None:
+        topic = topic.strip().lstrip("/!").lower() if topic else None
+        if topic in BUILTIN_HELP_TOPICS:
+            return get_command_help(topic)
+        if topic and (item := self.match_plugin_command(topic)) is not None:
             metadata = item.metadata
             text = f"`{metadata.syntax}` - {metadata.description}"
             if metadata.aliases:
@@ -228,7 +248,6 @@ class CommandRegistry:
                 text += "\n\nPlatform administrators only."
             return text
         return get_command_help(
-            topic,
             plugin_entries=tuple(f"- `{item.metadata.syntax}` - {item.metadata.description}" for item in self._plugins),
         )
 
