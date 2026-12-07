@@ -1233,6 +1233,7 @@ def primary_records_dir(state_root: Path, runtime_paths: RuntimePaths) -> Path:
     The Kubernetes sandbox runner sidecar mounts `agents` and `private_instances` read-write,
     so these records keep the state root's storage-relative path below the tracking directory, which no worker mounts.
     """
+    # The configured path is fixed, but its canonical target can change when storage moves.
     return tracking_dir(runtime_paths) / state_root.relative_to(runtime_paths.storage_root.expanduser().resolve())
 
 

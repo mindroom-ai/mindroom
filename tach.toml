@@ -14908,10 +14908,12 @@ visibility = [
 [[modules]]
 path = "mindroom.orchestration.tool_job_runtime"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.delegation.parent_updates",
     "mindroom.custom_tools.subagent_parent",
     "mindroom.contacts.parties",
     "mindroom.matrix.provenance",
+    "mindroom.matrix.state",
     "mindroom.contacts.turns",
     "mindroom.tool_jobs.approvals",
     "mindroom.tool_jobs.publication",

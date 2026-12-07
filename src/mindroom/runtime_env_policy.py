@@ -7,6 +7,7 @@ import os
 import re
 import sys
 from collections.abc import Mapping  # noqa: TC003 - public annotations support typing.get_type_hints().
+from functools import cache
 from pathlib import Path
 from types import MappingProxyType
 from typing import cast
@@ -594,6 +595,9 @@ def _normalized_absolute_path(path: str | Path) -> Path:
 
 
 def _active_service_venv_roots() -> frozenset[Path]:
+    if sys.prefix == sys.base_prefix:
+        return frozenset()
+    # An installation symlink can move while the interpreter's path strings stay the same.
     prefix = Path(sys.prefix)
     resolved = prefix.resolve()
     if resolved == Path(sys.base_prefix).resolve():
@@ -625,6 +629,8 @@ def _without_venv_bins(entries: tuple[str, ...], roots: frozenset[Path], cwd: Pa
             if _path_is_in_roots(candidate, roots)
         )
 
+    # PATH can contain worker-writable aliases. Recheck them on every scrub, only deduplicating within this one.
+    @cache
     def keep(entry: str) -> bool:
         candidate = _absolute_env_path(entry, cwd)
         return candidate is None or (

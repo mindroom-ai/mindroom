@@ -358,6 +358,57 @@ def test_path_scrub_keeps_intentionally_empty_path_entries(service_env: dict[str
     assert scrub_active_service_venv_path(f"{service_bin}{os.pathsep}") == ""
 
 
+def test_path_scrub_rechecks_retargeted_aliases(tmp_path: Path, service_env: dict[str, str]) -> None:
+    """Identical PATH text can name a different directory after a symlink changes."""
+    alias = tmp_path / "bin-link"
+    path = os.pathsep.join((alias.name, alias.name))
+    assert scrub_active_service_venv_path(path, cwd=tmp_path) == path
+    alias.symlink_to(Path(service_env["VIRTUAL_ENV"]) / "bin", target_is_directory=True)
+    assert scrub_active_service_venv_path(path, cwd=tmp_path) == os.defpath
+    alias.unlink()
+    alias.symlink_to(tmp_path, target_is_directory=True)
+    assert scrub_active_service_venv_path(path, cwd=tmp_path) == path
+
+
+def test_path_scrub_rechecks_retargeted_executable_parent(service_env: dict[str, str]) -> None:
+    """The running interpreter's path strings can stay fixed while its bin symlink changes."""
+    service = Path(service_env["VIRTUAL_ENV"])
+    service_bin = service / "bin"
+    first, second = service / "first-bin", service / "second-bin"
+    first.mkdir()
+    second.mkdir()
+    service_bin.rmdir()
+    service_bin.symlink_to(first, target_is_directory=True)
+
+    path = os.pathsep.join(map(str, (first, second)))
+    assert scrub_active_service_venv_path(path) == str(second)
+
+    service_bin.unlink()
+    service_bin.symlink_to(second, target_is_directory=True)
+    assert scrub_active_service_venv_path(path) == str(first)
+
+
+def test_path_scrub_rechecks_retargeted_service_prefix(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    service_env: dict[str, str],
+) -> None:
+    """The venv root can also move when the executable's path goes through an installation alias."""
+    first, second = Path(service_env["VIRTUAL_ENV"]), tmp_path / "next-venv"
+    (second / "bin").mkdir(parents=True)
+    alias = tmp_path / "venv-link"
+    alias.symlink_to(first, target_is_directory=True)
+    monkeypatch.setattr(sys, "prefix", str(alias))
+    monkeypatch.setattr(sys, "executable", str(alias / "bin" / "python"))
+
+    path = os.pathsep.join(map(str, (first / "bin", second / "bin")))
+    assert scrub_active_service_venv_path(path) == str(second / "bin")
+
+    alias.unlink()
+    alias.symlink_to(second, target_is_directory=True)
+    assert scrub_active_service_venv_path(path) == str(first / "bin")
+
+
 def test_shell_scrubs_service_aliases_but_not_base_bins(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
