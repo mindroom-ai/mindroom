@@ -368,6 +368,9 @@ async def _resolve_saved(
         return None, None, None
     if saved.attempt == run.attempt and not saved.stale:
         return saved, None, receipt(await asked(engine, run, saved, epoch))
+    if saved.kind in ATTEMPT_DURABLE_WAITS and saved.state is WorkflowNodeState.QUEUED:
+        # This wait never started. Replay must pass admission again, not attach to a question or timer.
+        return saved, None, None
     live, handle = False, None
     if saved.state in LIVE_NODE_STATES:
         # Reconciling a matching agent can start a schema-correction job before the node is restamped.

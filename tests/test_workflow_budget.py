@@ -162,6 +162,43 @@ async def test_call_after_clean_over_budget_drain_is_refused(
     assert _questions(stack) == []
 
 
+@pytest.mark.parametrize(
+    ("kind", "args"),
+    [pytest.param("ask", {"question": "Continue?"}, id="ask"), pytest.param("sleep", {"seconds": 60}, id="sleep")],
+)
+@pytest.mark.asyncio
+async def test_restart_rechecks_a_budget_refused_wait(stack: WorkflowStack, kind: str, args: dict[str, object]) -> None:
+    """An old queued call is not an active wait that can be reattached without admission."""
+    await stack.start(**_LIMIT)
+    tool = tool_args("counter", "append", line="once")
+    work = {"prompt": "Go over the cap"}
+    stack.counting_tool.after_effect = asyncio.Event().wait
+    await stack.submit("@0", "tool", tool)
+    await stack.until(lambda: stack.counting_tool.lines == ["once"])
+    stack.child_script(_turn(1.2))
+    assert await stack.result("@1", "agent", work) == "done"
+    assert (await stack.submit("@2", kind, args)).state == "queued"
+
+    await stack.kill()
+    assert await stack.recover() == [stack.run_id]
+    tool_result = await stack.submit("@0", "tool", tool)
+    assert tool_result.error is not None
+    assert (tool_result.state, tool_result.error["kind"]) == ("failed", "indeterminate")
+    agent_result = await stack.submit("@1", "agent", work)
+    assert (agent_result.state, agent_result.cached, agent_result.result) == ("completed", True, "done")
+
+    assert (await stack.submit("@2", kind, args)).state == "queued"
+    await stack.maintain()
+    await stack.until(lambda: stack.store.get_run(stack.run_id).state is WorkflowRunState.INTERRUPTED)
+    run = stack.store.get_run(stack.run_id)
+    refused = stack.store.get_node(stack.run_id, "@2")
+    assert (run.attempt, run.error) == (2, "Stopped at the cost limit ($1.20 of $1.00).")
+    assert refused is not None
+    assert (refused.state, refused.handle, refused.waiting_on) == (WorkflowNodeState.CANCELLED, None, None)
+    assert stack.counting_tool.lines == ["once"]
+    assert _questions(stack) == []
+
+
 @pytest.mark.asyncio
 async def test_completed_final_agent_does_not_excuse_a_failed_node_in_the_attempt(stack: WorkflowStack) -> None:
     """A completed last node does not make an unsuccessful drain clean."""
