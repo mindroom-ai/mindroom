@@ -1222,7 +1222,7 @@ def _add_run_turn_restrictions(connection: sqlite3.Connection) -> None:
 
 # LEGACY_COMPAT: Workflow schema v4 and earlier stored unversioned shared state.
 # Legacy format: workflow_state has no version column; recorded peer results have no version.
-# Last legacy release: v2026.12.220; unreleased schema v5 versions shared state.
+# Last legacy release: v2026.12.222; unreleased schema v5 versions shared state.
 # Handling: Start existing keys at version 1 without changing values or inventing versions for historical results.
 # Coverage: tests/test_workflow_run_store.py::test_migration_adds_state_versions_without_changing_recorded_results.
 def _add_state_version(connection: sqlite3.Connection) -> None:

@@ -387,6 +387,8 @@ def main(args):
   To avoid long idle waits, use a sensible `wait_seconds` and the run's own limits.
 - **Size limit.** A message or shared-state value over 1 MiB is refused with `Too large (<n> bytes, limit 1 MiB). Write it to a workspace file and send the path.`
 - **Visibility.** Everything workflow agents say or send each other is visible to the room, so run workflows in a private room for private work.
+  Graph frames and the finished run card carry message-count `edges` (`{"from", "to", "kind": "message", "count"}`) and bounded, redacted peer message previews (`messages`), plus bounded, redacted result `preview` text on completed `agent`, `turn` and `tool` nodes; `shared_state` never enters the workflow graph or run card.
+  Peer tool calls and results appear in the room's Sub-agents feed like any tool call (redacted and capped), and `workflow_read(action="get", run_id=..., messages=True)` returns the full uncapped message history and shared state to the run's owner.
 
 ### Updating a key that peers can also write
 
@@ -400,8 +402,6 @@ A successful write reports `{key, saved: true, version}` with the new version: `
 On conflict, nothing is overwritten and you receive `{key, saved: false, conflict: true, version}`.
 Before retrying, read the key again with `state.get_versioned(key)` or `get_shared_state(key)` and recompute the update from the returned value and version.
 Omit `expected_version` for last-write-wins, in which case `state.set` still returns `None`.
-  Graph frames and the finished run card carry message-count `edges` (`{"from", "to", "kind": "message", "count"}`) and bounded, redacted peer message previews (`messages`), plus bounded, redacted result `preview` text on completed `agent`, `turn` and `tool` nodes; `shared_state` never enters the workflow graph or run card.
-  Peer tool calls and results appear in the room's Sub-agents feed like any tool call (redacted and capped), and `workflow_read(action="get", run_id=..., messages=True)` returns the full uncapped message history and shared state to the run's owner.
 
 ## Runs Inside Runs
 
