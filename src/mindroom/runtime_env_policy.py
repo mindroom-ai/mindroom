@@ -59,6 +59,7 @@ __all__ = [
     "sandbox_worker_extra_env",
     "scrub_active_service_venv_env",
     "scrub_active_service_venv_path",
+    "scrub_active_service_venv_path_prepends",
     "shell_passthrough_env",
     "strip_authenticated_proxy_env",
     "worker_extra_env",
@@ -609,9 +610,9 @@ def _absolute_env_path(value: str, cwd: Path | None) -> Path | None:
     return cwd / path if cwd is not None else None
 
 
-def _without_venv_bins(path: str, roots: frozenset[Path], cwd: Path | None) -> str:
+def _without_venv_bins(entries: tuple[str, ...], roots: frozenset[Path], cwd: Path | None) -> tuple[str, ...]:
     if not roots:
-        return path
+        return entries
     bins = {root / name for root in roots for name in ("bin", "Scripts")}
     if sys.executable:
         # Resolve the directory, not the executable: a venv's python is often a symlink into a system bin.
@@ -628,12 +629,26 @@ def _without_venv_bins(path: str, roots: frozenset[Path], cwd: Path | None) -> s
             _normalized_absolute_path(candidate) not in bins and candidate.resolve() not in bins
         )
 
-    return os.pathsep.join(entry for entry in path.split(os.pathsep) if keep(entry))
+    return tuple(entry for entry in entries if keep(entry))
+
+
+def _scrub_venv_path(path: str, roots: frozenset[Path], cwd: Path | None) -> str:
+    entries = _without_venv_bins(tuple(path.split(os.pathsep)), roots, cwd)
+    # An empty PATH searches the cwd. Fall back only if filtering removed every entry.
+    return os.pathsep.join(entries) if entries else os.defpath
 
 
 def scrub_active_service_venv_path(path: str, *, cwd: Path | None = None) -> str:
     """Remove the service venv's bin directories from PATH; check relative entries only with a child cwd."""
-    return _without_venv_bins(path, _active_service_venv_roots(), cwd)
+    return _scrub_venv_path(path, _active_service_venv_roots(), cwd)
+
+
+def scrub_active_service_venv_path_prepends(prepends: tuple[str, ...]) -> tuple[str, ...]:
+    """Filter directories sent alongside PATH, without supplying a default or assuming the child's cwd."""
+    if not prepends:
+        return ()
+    entries = tuple(entry for prepend in prepends for entry in prepend.split(os.pathsep) if entry)
+    return _without_venv_bins(entries, _active_service_venv_roots(), None)
 
 
 def _scrub_venv_paths(env: dict[str, str], roots: frozenset[Path], cwd: Path | None) -> None:
@@ -658,7 +673,7 @@ def _scrub_venv_paths(env: dict[str, str], roots: frozenset[Path], cwd: Path | N
         if python_path:
             env["PYTHONPATH"] = python_path
     if "PATH" in env:
-        env["PATH"] = _without_venv_bins(env["PATH"], roots, cwd)
+        env["PATH"] = _scrub_venv_path(env["PATH"], roots, cwd)
 
 
 def scrub_active_service_venv_env(

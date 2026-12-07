@@ -3934,6 +3934,77 @@ async def test_proxy_shell_path_prepend_survives_sandbox_runner_rebuild(
     assert Path(launcher_bin) == runner_runtime_paths.storage_root / "agent_cli_bin"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_worktree_venv", [False, True])
+async def test_proxy_shell_scrubs_primary_venv_after_call_overlay(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    use_worktree_venv: bool,
+) -> None:
+    """Only the primary can identify its own venv before the request reaches a different runner."""
+    primary_venv = tmp_path / "primary-venv"
+    primary_bin = primary_venv / "bin"
+    primary_bin.mkdir(parents=True)
+    worktree_venv = str(tmp_path / "worktree" / ".venv")
+    primary_env = {"PATH": os.pathsep.join((str(primary_bin), os.defpath)), "VIRTUAL_ENV": str(primary_venv)}
+    primary = resolve_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        storage_path=tmp_path / "primary-storage",
+        process_env=primary_env,
+    )
+    cli_bin = str(tmp_path / "agent_cli_bin")
+    overlay = ToolEnvironment(
+        pass_through=("*",),
+        values={"VIRTUAL_ENV": worktree_venv, "UV_PROJECT_ENVIRONMENT": worktree_venv} if use_worktree_venv else {},
+        path_prepend=(str(primary_bin), os.pathsep.join((cli_bin, str(primary_bin))), ".venv/bin"),
+    )
+    with monkeypatch.context() as primary_process, collected_tool_environment(overlay):
+        primary_process.setattr(sys, "prefix", str(primary_venv))
+        primary_process.setattr(sys, "executable", str(primary_bin / "python"))
+        base_env = build_execution_tool_env("shell", primary, shell_process_env=primary_env)
+        assert base_env["PATH"] == os.defpath
+        request, handle, _sandbox = sandbox_proxy_module._build_execute_request(
+            sandbox_proxy_module.WorkerStandIns(
+                tool_name="shell",
+                runtime_paths=primary,
+                credentials_manager=None,
+                tools=builtin_tool_registry(),
+                execution_env=base_env,
+            ),
+            worker_manager=_TrackingWorkerManager(),
+            function_name="run_shell_command",
+            wire_args=[["/bin/sh", "-c", 'printf "%s\\n%s" "$PATH" "${VIRTUAL_ENV-unset}"']],
+            wire_kwargs={},
+        )
+    assert handle is None
+
+    monkeypatch.setattr(sys, "prefix", str(tmp_path / "runner-venv"))
+    monkeypatch.setenv("VIRTUAL_ENV", sys.prefix)
+    runner = resolve_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        storage_path=tmp_path / "runner-storage",
+        process_env={},
+    )
+    call = execute_call(runner, **request.model_dump(exclude={"protocol"}))
+    response = await sandbox_runner_module._execute_request_inprocess(call)
+
+    expected_venv = worktree_venv if use_worktree_venv else None
+    assert response.ok is True, response
+    assert isinstance(response.result, str)
+    path, venv = response.result.splitlines()
+    assert path.split(os.pathsep) == [
+        cli_bin,
+        ".venv/bin",
+        *os.defpath.split(os.pathsep),
+        str(runner.storage_root / "agent_cli_bin"),
+    ]
+    assert venv == (expected_venv or "unset")
+    assert request.execution_env["PATH"] == os.defpath
+    assert request.environment.path_prepend == [cli_bin, ".venv/bin"]
+    assert request.execution_env.get("VIRTUAL_ENV") == expected_venv
+    assert request.execution_env.get("UV_PROJECT_ENVIRONMENT") == expected_venv
+
+
 def test_dedicated_worker_runtime_config_resolves_include_tags(tmp_path: Path) -> None:
     """Dedicated workers must load configs split across !include files."""
     (tmp_path / "models.yaml").write_text(

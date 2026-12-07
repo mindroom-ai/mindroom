@@ -15,6 +15,7 @@ import pytest
 
 from mindroom.api import sandbox_exec, sandbox_runner
 from mindroom.constants import RuntimePaths, build_execution_tool_env, shell_extra_env_values
+from mindroom.runtime_env_policy import scrub_active_service_venv_path
 from mindroom.shell.environment import sandbox_command_environment, shell_subprocess_env
 from mindroom.tool_system.tool_environment import ToolEnvironment, collected_tool_environment
 from mindroom.tools.shell import shell_tools
@@ -284,6 +285,39 @@ def test_worker_shell_keeps_explicit_uv_overrides(
         launch, _timeout = tool.command_launch(["uv", "run", "python"], process_environ=process_env)
 
     assert {name: launch.env.get(name) for name in uv} == uv
+
+
+@pytest.mark.asyncio
+async def test_exhausted_service_path_does_not_search_workspace(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Removing the only PATH directory must not enable command discovery in the working directory."""
+    bash = shutil.which("bash")
+    assert bash is not None
+    service_env = _activate_service_venv(tmp_path, monkeypatch)
+    service_env["PATH"] = str(Path(service_env["VIRTUAL_ENV"]) / "bin")
+    monkeypatch.setenv("PATH", service_env["PATH"])
+    program = tmp_path / "mindroom-path-probe"
+    program.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    program.chmod(0o700)
+    tool = shell_tools()(
+        runtime_paths=_runtime_paths(tmp_path, service_env),
+        base_dir=tmp_path,
+        allow_without_worker=True,
+    )
+
+    result = await tool.functions["run_shell_command"](
+        [bash, "-c", f'{program.name} 2>/dev/null && printf found || printf "not found"'],
+    )
+    assert result == "not found"
+
+
+def test_path_scrub_keeps_intentionally_empty_path_entries(service_env: dict[str, str]) -> None:
+    """An empty entry left by the caller is different from having no entries left after filtering."""
+    service_bin = Path(service_env["VIRTUAL_ENV"]) / "bin"
+    assert scrub_active_service_venv_path("") == ""
+    assert scrub_active_service_venv_path(f"{service_bin}{os.pathsep}") == ""
 
 
 def test_shell_scrubs_service_aliases_but_not_base_bins(

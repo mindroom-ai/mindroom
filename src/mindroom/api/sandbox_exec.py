@@ -380,8 +380,8 @@ def worker_subprocess_env(paths: LocalWorkerStatePaths) -> dict[str, str]:
         prepend_entries=(str(paths.venv_dir / "bin"),),
     ) or str(paths.venv_dir / "bin")
 
-    # The worker interpreter needs the service dependencies to import the runner. The shell command's env
-    # is scrubbed separately; these paths are for the Python bootstrap, not inherited agent settings.
+    # The worker interpreter needs the service dependencies to import the runner or script shim.
+    # The shell tool scrubs these paths from command envs; background scripts share the shim's env.
     python_path_parts = [str(_project_src_path()), *_current_runtime_site_packages()]
     existing_python_path = env.get("PYTHONPATH", "")
     if existing_python_path:

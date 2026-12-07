@@ -28,7 +28,11 @@ from mindroom.constants import (
 )
 from mindroom.egress_broker.agent_scope import egress_agent_scope
 from mindroom.egress_broker.env import egress_broker_enabled
-from mindroom.runtime_env_policy import KUBERNETES_POD_LIMIT_ENV_NAMES
+from mindroom.runtime_env_policy import (
+    KUBERNETES_POD_LIMIT_ENV_NAMES,
+    scrub_active_service_venv_env,
+    scrub_active_service_venv_path_prepends,
+)
 from mindroom.shell.background_scope import current_shell_background_scope
 from mindroom.shell.policy import shell_request_budget_seconds
 from mindroom.timing import reply_timing_binding
@@ -932,6 +936,9 @@ def _build_execute_request(
                     call_env=execution_env,
                 ),
             }
+    if tool_name == "shell" and execution_env:
+        # Call passthrough can reintroduce the primary venv after the base snapshot was scrubbed.
+        execution_env = scrub_active_service_venv_env(execution_env)
     request = ExecuteRequest(
         **dict(route),
         tool_name=tool_name,
@@ -947,10 +954,10 @@ def _build_execute_request(
             set_names=sorted(
                 name
                 for name, value in call_environment.values.items()
-                if value is not None and name not in KUBERNETES_POD_LIMIT_ENV_NAMES
+                if value is not None and name in execution_env and name not in KUBERNETES_POD_LIMIT_ENV_NAMES
             ),
             unset_names=sorted(call_environment.removed),
-            path_prepend=list(call_environment.path_prepend),
+            path_prepend=list(scrub_active_service_venv_path_prepends(call_environment.path_prepend)),
         ),
         extra_env_passthrough=extra_env_passthrough,
         sandbox=sandboxed,
