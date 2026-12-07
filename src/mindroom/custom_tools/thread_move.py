@@ -20,6 +20,7 @@ from mindroom.custom_tools.attachment_helpers import (
     resolve_requested_room_id,
     room_access_allowed,
 )
+from mindroom.custom_tools.room_read_history import read_room_history_window
 from mindroom.custom_tools.tool_payloads import custom_tool_payload, tool_context_or_error
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.matrix.client_delivery import (
@@ -37,7 +38,13 @@ from mindroom.matrix.message_builder import build_thread_relation
 from mindroom.matrix.provenance import TurnOutput, stamped
 from mindroom.matrix.sidecar_content import holds_unresolved_sidecar
 from mindroom.requester_identity import is_historical_managed_entity_id
-from mindroom.thread_tags import RESOLVED_THREAD_TAG, ThreadTagsError, get_thread_tags, set_thread_tag
+from mindroom.thread_tags import (
+    RESOLVED_THREAD_TAG,
+    SNOOZED_THREAD_TAG,
+    ThreadTagsError,
+    remove_thread_tag,
+    set_thread_tag,
+)
 from mindroom.thread_utils import history_mentioned_user_ids
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.events import is_visible_tool_marker_line
@@ -173,8 +180,8 @@ class ThreadMoveTools(Toolkit):
     async def move_thread(self, room_id: str, thread_id: str | None = None) -> str:
         """Move the current or specified thread in the current room into another room.
 
-        Copies the thread's messages into a new thread in the target room and copies its tags.
-        The original thread gets a link to the copy and is marked resolved.
+        Copies the thread's messages into a new thread in the target room without copying its tags.
+        Posts a link to the copy in the original thread, marks it resolved, and ends any active snooze there.
 
         Args:
             room_id: Target room ID, alias, configured room key, or joined-room display name.
@@ -223,7 +230,6 @@ class ThreadMoveTools(Toolkit):
         # failing the move: a retry would only duplicate the thread.
         link = _permalink(prepared.target_room_id, new_root_id, via)
         warnings: list[str] = []
-        tags_copied = await _copy_tags(context, prepared, new_root_id, warnings)
         await _mark_source_moved(context, prepared, link, warnings)
         return self._payload(
             "ok",
@@ -232,7 +238,7 @@ class ThreadMoveTools(Toolkit):
             link=link,
             copied=len(prepared.plan),
             skipped=prepared.skipped,
-            tags_copied=tags_copied,
+            tags_copied=[],
             warnings=warnings,
         )
 
@@ -243,7 +249,12 @@ async def _prepare_move(  # noqa: PLR0911
     thread_id: str | None,
 ) -> _PreparedMove | str:
     """Check every precondition before anything is written, or return why the move is refused."""
-    root_id, thread_error = await resolve_current_room_thread_root(context, thread_id)
+    window = await read_room_history_window(context, context.room_id)
+    root_id, thread_error = await resolve_current_room_thread_root(
+        context,
+        thread_id,
+        read_event_info=None if window.is_unrestricted else window.readable_event_info,
+    )
     if thread_error is not None:
         return thread_error
     assert root_id is not None
@@ -261,7 +272,7 @@ async def _prepare_move(  # noqa: PLR0911
     if not await room_access_allowed(context, target_room_id):
         return "Not authorized to access the target room."
     history = await complete_thread_history(context.conversation_reader, context.room_id, root_id)
-    if not history.is_full_history:
+    if not history.is_full_history or not await window.allows_thread(root_id, history):
         return "This thread could not be read in full, so it cannot be moved."
     carry_inline_media = await _check_move_encryption(context.client, context.room_id, target_room_id)
     if isinstance(carry_inline_media, str):
@@ -309,45 +320,13 @@ async def _check_move_encryption(client: nio.AsyncClient, source_room_id: str, t
     return source_encrypted and target_encrypted
 
 
-async def _copy_tags(
-    context: ToolRuntimeContext,
-    prepared: _PreparedMove,
-    new_root_id: str,
-    warnings: list[str],
-) -> list[str]:
-    """Copy every tag of the source thread to the new thread and return the copied tag names."""
-    try:
-        state = await get_thread_tags(context.client, context.room_id, prepared.root_id)
-    except ThreadTagsError as exc:
-        warnings.append(f"Could not read the thread's tags: {exc}")
-        return []
-    records = state.tags if state is not None else {}
-    copied: list[str] = []
-    for tag in sorted(records):
-        try:
-            await set_thread_tag(
-                context.client,
-                prepared.target_room_id,
-                new_root_id,
-                tag,
-                set_by=context.requester_id,
-                note=records[tag].note,
-                data=records[tag].data,
-            )
-        except ThreadTagsError as exc:
-            warnings.append(f"Could not copy tag {tag}: {exc}")
-            continue
-        copied.append(tag)
-    return copied
-
-
 async def _mark_source_moved(
     context: ToolRuntimeContext,
     prepared: _PreparedMove,
     link: str,
     warnings: list[str],
 ) -> None:
-    """Point the original thread to its copy and mark it resolved."""
+    """Point the original thread to its copy, resolve it, and end its snooze."""
     notice = {
         "msgtype": "m.notice",
         "body": f"Moved to {link}",
@@ -367,7 +346,7 @@ async def _mark_source_moved(
     ):
         warnings.append("Could not post the move notice in the original thread.")
     try:
-        await set_thread_tag(
+        state = await set_thread_tag(
             context.client,
             context.room_id,
             prepared.root_id,
@@ -376,8 +355,23 @@ async def _mark_source_moved(
         )
     except ThreadTagsError as exc:
         warnings.append(f"Could not mark the original thread resolved: {exc}")
-    else:
-        context.resolved_thread_ids.add(prepared.root_id)
+        return
+    context.resolved_thread_ids.add(prepared.root_id)
+    if state is None or SNOOZED_THREAD_TAG not in state.tags:
+        return
+    try:
+        removed_state = await remove_thread_tag(
+            context.client,
+            context.room_id,
+            prepared.root_id,
+            SNOOZED_THREAD_TAG,
+            requester_user_id=context.requester_id,
+        )
+    except ThreadTagsError as exc:
+        warnings.append(f"Could not end the snooze in the original thread: {exc}")
+        return
+    if context.orchestrator is not None and SNOOZED_THREAD_TAG not in removed_state.tags:
+        context.orchestrator.thread_snooze.unsnoozed(context.room_id, prepared.root_id)
 
 
 def _lost_content(content: dict[str, Any], content_sent: dict[str, Any]) -> bool:

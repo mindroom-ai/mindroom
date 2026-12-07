@@ -4629,6 +4629,7 @@ visibility = [
     "mindroom.custom_tools.matrix_room",
     "mindroom.custom_tools.matrix_room_threads",
     "mindroom.custom_tools.react",
+    "mindroom.custom_tools.thread_move",
     "mindroom.custom_tools.thread_summary",
     "mindroom.custom_tools.thread_tags",
 ]
@@ -4894,6 +4895,7 @@ path = "mindroom.custom_tools.thread_move"
 depends_on = [
     "mindroom.constants",
     "mindroom.custom_tools.attachment_helpers",
+    "mindroom.custom_tools.room_read_history",
     "mindroom.custom_tools.tool_payloads",
     "mindroom.entity_resolution",
     "mindroom.matrix.client_delivery",

@@ -13133,7 +13133,7 @@
     "functions": [
       {
         "name": "move_thread",
-        "description": "Move the current or specified thread in the current room into another room.\nCopies the thread's messages into a new thread in the target room and copies its tags.\nThe original thread gets a link to the copy and is marked resolved.",
+        "description": "Move the current or specified thread in the current room into another room.\nCopies the thread's messages into a new thread in the target room without copying its tags.\nPosts a link to the copy in the original thread, marks it resolved, and ends any active snooze there.",
         "parameters": {
           "type": "object",
           "properties": {
