@@ -8,12 +8,17 @@ from __future__ import annotations
 
 import base64
 import json
+import ssl
 from dataclasses import replace
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
+import httpcore
 import httpx
-import httpx2
 import pytest
+from cryptography.hazmat.primitives.serialization import Encoding
+from httpcore2 import _ssl as model_tls
+from httpx2 import _utils as model_proxy
 from structlog.testing import capture_logs
 
 from mindroom.llm.media import Audio, File, Image, Video
@@ -28,10 +33,11 @@ from tests.providers.family_support import CLAUDE_DEPRECATION_FILTER, FAMILIES
 from tests.providers.golden_support import (
     Wire,
     hide_provider_environment,
-    httpx2_transport,
     pipeline_provider,
     sse_response,
 )
+from tests.public_fetch_helpers import public_dns, serve_routes
+from tests.test_helpers import make_test_ca
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -52,22 +58,15 @@ _NOTE = f"{_FALLBACK_MARKER}\n{INLINE_MEDIA_FALLBACK_PROMPT}"
 def _isolated(monkeypatch: pytest.MonkeyPatch) -> None:
     hide_provider_environment(monkeypatch)
     monkeypatch.setattr(retry_stage, "_retry_delay_seconds", lambda _attempt: 0.0)
+    # Even if media regresses to the model client, these tests must not dial real destinations.
+    monkeypatch.setattr(model_http_client, "_loop_client", lambda: pytest.fail("Unexpected use of the model client"))
 
 
-def _media_server(monkeypatch: pytest.MonkeyPatch, responses: dict[str, httpx.Response]) -> list[str]:
-    """Answer the pipeline's downloads, which go through the model HTTP client, from ``responses`` by URL.
-
-    Returns the URLs downloaded.
-    """
-    downloaded: list[str] = []
-
-    def respond(request: httpx2.Request) -> httpx.Response:
-        downloaded.append(str(request.url))
-        return responses.get(str(request.url), httpx.Response(404))
-
-    pool = httpx2.AsyncClient(transport=httpx2_transport(respond), follow_redirects=True)
-    monkeypatch.setattr(model_http_client, "_loop_client", lambda: pool)
-    return downloaded
+def _media_server(monkeypatch: pytest.MonkeyPatch, responses: dict[str, httpx.Response]) -> list[httpx.Request]:
+    """Answer downloads after the guarded transport has checked each URL."""
+    public_dns(monkeypatch)
+    monkeypatch.setattr(model_proxy, "get_environment_proxies", dict)
+    return serve_routes(monkeypatch, responses)
 
 
 def _provider(family: str, root: Path, wire: Wire) -> ModelProvider:
@@ -116,7 +115,7 @@ async def test_claude_receives_downloaded_images_and_documents_inline(
         {"type": "text", "media_type": "text/plain", "data": "# Notes\n"},
         {"type": "base64", "media_type": "application/pdf", "data": _b64(_PDF)},
     ]
-    assert downloaded == [
+    assert [str(request.url) for request in downloaded] == [
         "https://media.example/photo",
         "https://media.example/notes",
         "https://media.example/report.pdf",
@@ -161,7 +160,7 @@ async def test_gemini_receives_downloaded_images_and_audio_and_fetches_files_and
         {"file_uri": "https://media.test/clip.mp4", "mime_type": "video/mp4"},
         {"file_uri": "https://media.test/report.pdf", "mime_type": "application/pdf"},
     ]
-    assert downloaded == ["https://media.test/generated", "https://media.test/speech"]
+    assert [str(request.url) for request in downloaded] == ["https://media.test/generated", "https://media.test/speech"]
 
 
 @pytest.mark.asyncio
@@ -173,6 +172,60 @@ async def test_ollama_receives_downloaded_images(tmp_path: Path, monkeypatch: py
 
     await complete(_provider("ollama", tmp_path, wire), ModelRequest(messages=[message]))
 
+    assert wire.body()["messages"][-1]["images"] == [_b64(_PNG)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("proxy_scheme", [None, "http", "https"], ids=["direct", "http-proxy", "https-proxy"])
+async def test_remote_media_trusts_a_system_ca_not_in_certifi(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    proxy_scheme: str | None,
+) -> None:
+    """The OS trust store applies to the media server and the HTTPS proxy, not just model API requests."""
+    ca, _ = make_test_ca("Remote media test CA")
+    cafile = tmp_path / "system-ca.pem"
+    cafile.write_bytes(ca.public_bytes(Encoding.PEM))
+    ca_der = ca.public_bytes(Encoding.DER)
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    monkeypatch.delenv("SSL_CERT_DIR", raising=False)
+    # Simulate an OS bundle containing a private CA without modifying the host trust store.
+    paths = ssl.get_default_verify_paths()._replace(openssl_cafile=str(cafile), openssl_capath=str(tmp_path / "certs"))
+    monkeypatch.setattr(ssl, "get_default_verify_paths", lambda: paths)
+    monkeypatch.setattr(model_tls, "platform", SimpleNamespace(system=lambda: "Linux"))
+    assert ca_der not in httpx.create_ssl_context().get_ca_certs(binary_form=True)
+
+    public_dns(monkeypatch)
+    proxies = {"https://": f"{proxy_scheme}://proxy.test:8443"} if proxy_scheme else {}
+    monkeypatch.setattr(model_proxy, "get_environment_proxies", lambda: proxies)
+    tls_hosts: list[str | None] = []
+
+    class CACheckingStream(httpcore.AsyncMockStream):
+        async def start_tls(
+            self,
+            ssl_context: ssl.SSLContext,
+            server_hostname: str | None = None,
+            timeout: float | None = None,  # noqa: ASYNC109 - Matches the httpcore interface.
+        ) -> httpcore.AsyncNetworkStream:
+            del timeout
+            tls_hosts.append(server_hostname)
+            assert ssl_context.verify_mode == ssl.CERT_REQUIRED
+            assert ssl_context.check_hostname
+            assert ca_der in ssl_context.get_ca_certs(binary_form=True)
+            return self
+
+    async def connect(_backend: httpcore.AnyIOBackend, *_args: object, **_kwargs: object) -> CACheckingStream:
+        responses = [b"HTTP/1.1 200 Connection established\r\n\r\n"] if proxy_scheme else []
+        responses.append(f"HTTP/1.1 200 OK\r\nContent-Length: {len(_PNG)}\r\n\r\n".encode() + _PNG)
+        return CACheckingStream(responses)
+
+    monkeypatch.setattr(httpcore.AnyIOBackend, "connect_tcp", connect)
+    wire = Wire(FAMILIES["ollama"].reply())
+    message = Message(role="user", content="Look", images=[Image(url="https://media.test/photo.png")])
+
+    await complete(_provider("ollama", tmp_path, wire), ModelRequest(messages=[message]))
+
+    assert tls_hosts == (["proxy.test", "media.test"] if proxy_scheme == "https" else ["media.test"])
     assert wire.body()["messages"][-1]["images"] == [_b64(_PNG)]
 
 
@@ -211,7 +264,11 @@ async def test_chat_fetches_image_urls_and_receives_downloaded_files_and_audio(
         {"type": "file", "file": {"filename": "notes.txt", "file_data": f"data:text/plain;base64,{_b64(b'notes')}"}},
         {"type": "file", "file": {"filename": "table.csv", "file_data": f"data:text/csv;base64,{_b64(b'a,b')}"}},
     ]
-    assert downloaded == ["https://media.test/speech", "https://media.test/notes", "https://media.test/table.csv"]
+    assert [str(request.url) for request in downloaded] == [
+        "https://media.test/speech",
+        "https://media.test/notes",
+        "https://media.test/table.csv",
+    ]
 
 
 @pytest.mark.asyncio
@@ -260,7 +317,10 @@ async def test_openrouter_downloads_remote_video_inline_and_falls_back_when_unre
         {"type": "text", "text": "Watch"},
         {"type": "video_url", "video_url": {"url": f"data:video/webm;base64,{_b64(b'webm-video')}"}},
     ]
-    assert downloaded == ["https://media.test/clip.webm", "https://media.test/missing.mp4"]
+    assert [str(request.url) for request in downloaded] == [
+        "https://media.test/clip.webm",
+        "https://media.test/missing.mp4",
+    ]
     assert spec.user_text(wire.body(1)) == f"Watch\n\n{_NOTE}"
 
 
@@ -354,51 +414,89 @@ async def test_a_url_that_cannot_be_downloaded_leaves_the_rest_of_the_media_in_t
     assert kept_marker in sent or kept_marker.replace("+", "-").replace("/", "_") in sent
 
 
-# Each URL a tool may return and the form the log keeps: scheme, masked userinfo, host and port, and path.
-_LOGGED_URLS = {
-    "signed": (
-        "https://reader:hunter2@media.test/signed/cat.png?X-Amz-Signature=sig-0f3a&expires=99#frag-7",
-        "https://***@media.test/signed/cat.png",
-    ),
-    "port": ("http://127.0.0.1:8188/view?filename=cat.png&expires=99#frag-7", "http://127.0.0.1:8188/view"),
-    "ipv6": ("http://[::1]:9000/bucket/cat.png?expires=99#frag-7", "http://[::1]:9000/bucket/cat.png"),
-}
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("url", "redirect"),
+    [
+        ("http://127.0.0.1:8188/view", False),
+        ("http://[::1]:9000/view", False),
+        ("http://10.0.0.1/view", False),
+        ("http://169.254.1.2/view", False),
+        ("http://169.254.169.254/view", False),
+        ("https://reader:fixture-pass@media.test/view", False),
+        ("//media.test/view", False),
+        ("http://127.0.0.1:8188/view", True),
+    ],
+    ids=["loopback", "ipv6", "private", "link-local", "metadata", "userinfo", "scheme-relative", "redirect"],
+)
+async def test_refused_media_destinations_fall_back_without_sending_to_the_target(
+    url: str,
+    redirect: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Refusal on any hop drops only the affected image and keeps credentials out of the log."""
+    signed_url = f"{url}?signature=fixture-sig#fixture-fragment"
+    start = "https://media.test/redirect?signature=fixture-sig#fixture-fragment"
+    routes = {start: httpx.Response(302, headers={"Location": signed_url})} if redirect else {}
+    downloaded = _media_server(monkeypatch, routes)
+    if redirect:
+        monkeypatch.setattr(model_proxy, "get_environment_proxies", lambda: {"all://": "http://proxy.test:8080"})
+    wire = Wire(FAMILIES["ollama"].reply())
+    kept, _ = _KEPT_BESIDE["image"]
+    image = Image(id="att_gone", url=start if redirect else signed_url)
+    message = Message(role="user", content="Look", images=[image, kept])
+
+    with capture_logs() as logs:
+        await complete(_provider("ollama", tmp_path, wire), ModelRequest(messages=[message]))
+
+    assert [str(request.url) for request in downloaded] == ([start] if redirect else [])
+    sent = wire.body()["messages"][-1]
+    assert sent["content"].startswith(f"Look\n\n{_FALLBACK_MARKER}\nNot sent: image (att_gone).")
+    assert sent["images"] == [_b64(_PNG)]
+    [unavailable] = [log for log in logs if log["event"] == "remote_media_unavailable"]
+    assert "not allowed for a public fetch" in unavailable["error"]
+    logged_url = start.partition("?")[0] if redirect else url.replace("reader:fixture-pass", "***")
+    if url.startswith("//"):
+        logged_url = None
+    assert unavailable["url"] == logged_url
+    recorded = json.dumps(logs, default=str)
+    assert not any(secret in recorded for secret in ("fixture-pass", "fixture-sig", "fixture-fragment"))
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("url", "logged"), list(_LOGGED_URLS.values()), ids=list(_LOGGED_URLS))
 @pytest.mark.parametrize(
     ("status", "body", "reason"),
-    [(403, b"", {"status_code": 403}), (200, b"0" * 256, {"error": "Byte stream exceeds 128 bytes"})],
-    ids=["refused", "oversized"],
+    [(403, b"", {"status_code": 403}), (200, b"0" * 256, {"error": "The response exceeds the 128-byte limit."})],
+    ids=["forbidden", "oversized"],
 )
 async def test_a_url_that_cannot_be_downloaded_logs_only_its_scheme_host_and_path(
-    url: str,
-    logged: str,
     status: int,
     body: bytes,
     reason: dict[str, object],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The log names the server by scheme, host and port, and path, and leaves out the query string and fragment.
-
-    It still says why: the status a refused download got, whose error text repeats the URL, or any other failure's text.
-    """
+    """HTTP and size failures are logged with their reason but without the query and fragment."""
     monkeypatch.setattr(remote_media, "_DOWNLOAD_LIMIT_BYTES", 128)
-    pool = httpx2.AsyncClient(transport=httpx2_transport(lambda _request: httpx.Response(status, content=body)))
-    monkeypatch.setattr(model_http_client, "_loop_client", lambda: pool)
+    url = "https://media.test/signed/cat.png?signature=fixture-sig#fixture-fragment"
+    downloaded = _media_server(monkeypatch, {url: httpx.Response(status, content=body)})
     wire = Wire(FAMILIES["ollama"].reply())
     message = Message(role="user", content="Look", images=[Image(url=url)])
 
     with capture_logs() as logs:
         await complete(_provider("ollama", tmp_path, wire), ModelRequest(messages=[message]))
 
-    [unavailable] = [log for log in logs if log["event"] == "remote_media_unavailable"]
-    assert unavailable["url"] == logged
-    assert {key: unavailable[key] for key in reason} == reason
-    recorded = json.dumps(logs, default=str)
-    assert not any(secret in recorded for secret in ("hunter2", "sig-0f3a", "expires", "frag-7"))
+    assert [str(request.url) for request in downloaded] == [url]
+    assert [log for log in logs if log["event"] == "remote_media_unavailable"] == [
+        {
+            "event": "remote_media_unavailable",
+            "log_level": "warning",
+            "kind": "image",
+            "url": url.partition("?")[0],
+            **reason,
+        },
+    ]
 
 
 @pytest.mark.asyncio
@@ -417,7 +515,7 @@ async def test_a_guidance_retry_resends_the_downloaded_media_without_downloading
 
     assert len(wire.requests) == 2
     assert all("inlineData" in json.dumps(wire.body(index)) for index in range(2))
-    assert downloaded == ["https://media.test/generated"]
+    assert [str(request.url) for request in downloaded] == ["https://media.test/generated"]
 
 
 @pytest.mark.asyncio

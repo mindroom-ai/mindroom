@@ -155,6 +155,7 @@ visibility = [
 path = "mindroom.private_storage.private_instance_identity_store"
 depends_on = [
     "mindroom.json_utils",
+    "mindroom.path_confinement",
     "mindroom.tool_system.worker_routing",
     "mindroom.durable_write",
     "mindroom.file_locks",
@@ -1404,6 +1405,7 @@ depends_on = [
     "mindroom.history.legacy_stored_tool_calls",
     "mindroom.history.types",
     "mindroom.llm",
+    "mindroom.path_confinement",
     "mindroom.session_storage.codec",
     "mindroom.session_storage.legacy_agent_session_owners",
     "mindroom.session_storage.legacy_agno2_runs",
@@ -5702,6 +5704,7 @@ depends_on = [
     # Shared hosted-service URL recognition and runtime selection for startup and CLI pairing.
     "mindroom.constants",
     "mindroom.matrix.client_session",
+    "mindroom.runtime_env_policy",
 ]
 
 [[modules]]
@@ -11076,7 +11079,6 @@ depends_on = ["mindroom.origins", "mindroom.providers.key_checks", "mindroom.pro
 path = "mindroom.providers.pipeline"
 depends_on = [
     "mindroom.background_tasks",
-    "mindroom.bounded_bytes",
     "mindroom.constants",
     "mindroom.llm",
     "mindroom.model_usage",
@@ -11086,7 +11088,7 @@ depends_on = [
     "mindroom.tool_system.context_bound_streams",
     "mindroom.file_locks",
     "mindroom.logging_config",
-    "mindroom.providers.model_http_client",
+    "mindroom.public_fetch",
     "mindroom.redaction",
     "mindroom.yaml_io",
 ]
@@ -11147,6 +11149,7 @@ path = "mindroom.knowledge.legacy_index_state"
 depends_on = [
     "mindroom.knowledge.index_metadata",
     "mindroom.knowledge.vector_store",
+    "mindroom.path_confinement",
     "mindroom.background_tasks",
     "mindroom.logging_config",
 ]
@@ -12686,6 +12689,7 @@ visibility = ["mindroom.cli.main"]
 path = "mindroom.private_storage.legacy_private_storage"
 depends_on = [
     "mindroom.constants",
+    "mindroom.path_confinement",
     "mindroom.private_storage.private_instance_identity_store",
     "mindroom.private_storage.legacy_private_storage_aliases",
     "mindroom.tool_system.worker_routing",
@@ -12919,7 +12923,12 @@ visibility = ["mindroom.workers.backends.kubernetes", "mindroom.workers.backends
 
 [[modules]]
 path = "mindroom.workers.backends.legacy_docker_worker_metadata"
-depends_on = ["mindroom.tool_system.worker_routing", "mindroom.workers.worker_retirement", "mindroom.durable_write"]
+depends_on = [
+    "mindroom.path_confinement",
+    "mindroom.tool_system.worker_routing",
+    "mindroom.workers.worker_retirement",
+    "mindroom.durable_write",
+]
 visibility = ["mindroom.workers.backends.docker"]
 
 [[modules]]

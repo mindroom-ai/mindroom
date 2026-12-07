@@ -68,6 +68,7 @@ from mindroom.llm.prompt_cache import (
     ELASTIC_PROMPT_CACHE,
     EXTENDED_PROMPT_CACHE,
     FIXED_5M_PROMPT_CACHE,
+    FIXED_24H_PROMPT_CACHE,
     PromptCachePolicy,
 )
 from mindroom.llm.provider import (
@@ -481,14 +482,21 @@ async def test_request_compaction_summary_warns_on_usage_error_and_propagates_ti
         ("openai", "deepseek", "deepseek-chat", {}, None, ELASTIC_PROMPT_CACHE),
         ("openai", "openai", "gpt-5", {}, "responses", ELASTIC_PROMPT_CACHE),
         ("openai", "openai", "gpt-5", {"cache_system_prompt": False}, "chat_completions", None),
-        ("openai", "openai", "gpt-5", {"prompt_cache_retention": "24h"}, "responses", PromptCachePolicy.fixed(86400)),
+        (
+            "openai",
+            "openai",
+            "gpt-5",
+            {"prompt_cache_retention": "24h"},
+            "responses",
+            PromptCachePolicy(warm_ttl_seconds=240, cold_ttl_seconds=FIXED_24H_PROMPT_CACHE.cold_ttl_seconds),
+        ),
         (
             "openai",
             "openai",
             "gpt-5",
             {"prompt_cache_retention": "24h"},
             "chat_completions",
-            PromptCachePolicy.fixed(86400),
+            PromptCachePolicy(warm_ttl_seconds=240, cold_ttl_seconds=FIXED_24H_PROMPT_CACHE.cold_ttl_seconds),
         ),
         ("openai", "openai", "gpt-5", {"cache_system_prompt": False}, "responses", None),
         ("claude_code", "claude_code", "claude-sonnet-5", {}, None, None),

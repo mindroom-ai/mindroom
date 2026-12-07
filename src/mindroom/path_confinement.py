@@ -27,6 +27,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "MAX_READ_BYTES",
+    "OS_NOISE_ENTRY_NAMES",
     "is_git_metadata_path",
     "open_directory_within_root",
     "open_regular_file_at",
@@ -38,6 +39,20 @@ __all__ = [
 ]
 
 MAX_READ_BYTES = 64 << 20
+# Ignore filesystem and OS metadata and placeholder entries when discovering runtime-owned state.
+OS_NOISE_ENTRY_NAMES: frozenset[str] = frozenset(
+    {
+        "lost+found",
+        ".DS_Store",
+        ".Spotlight-V100",
+        ".Trashes",
+        ".fseventsd",
+        "Thumbs.db",
+        "desktop.ini",
+        ".keep",
+        ".gitkeep",
+    },
+)
 # Directories a walk only passes through need search permission, not read permission.
 _WALK_ONLY = getattr(os, "O_PATH", 0)
 

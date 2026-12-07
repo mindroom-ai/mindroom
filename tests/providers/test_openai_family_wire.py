@@ -4869,9 +4869,11 @@ async def test_prompt_cache_sdk_defaults_share_route_policy_and_replay(
     assert isinstance(removed, (ChatAdapter, ResponsesAdapter))
     assert removed.settings.effective_prompt_cache_options() is None
     assert removed.cache_route_key != before.adapter.cache_route_key
-    assert configured_prompt_cache_policy(ModelConfig(**removed_config)) == FIXED_24H_PROMPT_CACHE
-    assert removed.capabilities.prompt_cache == FIXED_24H_PROMPT_CACHE
-    assert assess_request_prompt_cache(removed, follow_up, now=now).status is PromptCacheStatus.COLD
+    elastic_24h = PromptCachePolicy(warm_ttl_seconds=240, cold_ttl_seconds=FIXED_24H_PROMPT_CACHE.cold_ttl_seconds)
+    assert configured_prompt_cache_policy(ModelConfig(**removed_config)) == elastic_24h
+    assert removed.capabilities.prompt_cache == elastic_24h
+    state = assess_request_prompt_cache(removed, follow_up, now=now)
+    assert (state.status, state.reason) == (PromptCacheStatus.COLD, "routing_mismatch")
 
 
 @pytest.mark.asyncio
