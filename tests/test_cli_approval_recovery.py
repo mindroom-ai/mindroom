@@ -37,7 +37,7 @@ from mindroom.agent_loop.tools import PlannedCall, dispatch_tool_calls
 from mindroom.ai import stream_agent_response as ai_stream_agent_response
 from mindroom.ai_run_metadata import with_prior_usage
 from mindroom.approval import execution as approval_execution
-from mindroom.approval import response as approval_response
+from mindroom.approval import manager as approval_manager
 from mindroom.approval import tool_owners as approval_tools
 from mindroom.approval.auto_approve_windows import end_auto_approve, start_auto_approve
 from mindroom.approval.receipt_readers import approval_receipt_context
@@ -57,7 +57,8 @@ from mindroom.history.run_checkpoint import link_response_event, recover_interru
 from mindroom.history.storage import read_fold_basis, remove_history_of_redacted_events, update_pruned_tool_outputs
 from mindroom.history.summary_message import compaction_summary_message, is_scope_summary, summary_follows
 from mindroom.history.types import HistoryScope
-from mindroom.hooks.types import EnrichmentItem
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.types import EVENT_TOOL_AFTER_CALL, EVENT_TOOL_BEFORE_CALL, EnrichmentItem
 from mindroom.knowledge.read_protocol import SearchHit
 from mindroom.knowledge.search import AgentKnowledge, KnowledgeSource, KnowledgeSourceDescription
 from mindroom.llm.events import ToolCallOrigin
@@ -127,7 +128,7 @@ from tests.conftest import (
     unwrap_extracted_collaborator,
 )
 from tests.delegation_helpers import ScriptedAgents, default_delegation_executor
-from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
+from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call, usage
 from tests.fakes.summary_model import summary_model
 from tests.history_helpers import SummaryCalls, store_fold
 from tests.identity_helpers import persist_entity_accounts
@@ -154,8 +155,8 @@ if TYPE_CHECKING:
     from mindroom.bot import AgentBot
     from mindroom.config.main import Config
     from mindroom.event_journal.approval_continuations import ApprovalContinuation
+    from mindroom.hooks.context import ToolAfterCallContext, ToolBeforeCallContext
     from mindroom.session_storage.store import ConversationStore
-    from mindroom.tool_system.invocation import ToolCall, ToolNext
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.turn_origin import TurnOrigin
     from tests.minimal_agent_fixtures import Step
@@ -349,7 +350,7 @@ async def _publish_goal_proposal(
         reserve_and_publish=reserve_cards,
         expire_continuation_cards=AsyncMock(),
     )
-    monkeypatch.setattr(approval_response.approval_manager, "get_approval_store", lambda: manager)
+    monkeypatch.setattr(approval_manager, "get_approval_store", lambda: manager)
     source = "$goal-source"
     request = replace(
         _plain_request(target, source_event_id=source),
@@ -397,20 +398,14 @@ async def _publish_goal_proposal(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("interruption", ["shutdown", "stop", "crash", "stop-before-resume"])
-async def test_goal_consent_survives_native_resume_cancel_but_not_stop(
+async def test_interruption_before_goal_tool_runs_never_activates_it(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     interruption: str,
 ) -> None:
-    """An accepted proposal survives a cancelled row or a pre-resume crash, never a recorded Stop."""
+    """A claim or a cancelled native resume is not a successful tool receipt."""
     runtime = _helper_runtime(tmp_path)
-    objective = "Review the incident."
-    model = ScriptedModel(
-        [
-            calls(tool_call("start_goal", "proposal", goal=objective)),
-            calls(tool_call("complete_goal", "finished")),
-        ],
-    )
+    model = ScriptedModel([calls(tool_call("start_goal", "proposal", goal="Review the incident."))])
     bot, ready, ctx, _cards = await _publish_goal_proposal(runtime, model, "standard", monkeypatch)
     runner = unwrap_extracted_collaborator(bot._response_runner)
     principal = bot.journal_principal()
@@ -473,24 +468,15 @@ async def test_goal_consent_survives_native_resume_cancel_but_not_stop(
         natively=False,
         owner_run_invocation=ctx.goal_start_invocation,
     )
+    assert replay.owner_run is None
+    assert len(model.requests) == 1
     if stopped:
-        assert replay.owner_run is None
         reply = await principal.replies.for_event(ready.response_event_id)
         assert reply is not None
         assert reply.state is ReplyState.CANCELLED
         assert not await principal.is_pending("$goal-source")
-        assert len(model.requests) == 1
     else:
-        assert replay.owner_run == OwnerRun(OwnerRunOption.GOAL, "$goal-source", objective=objective)
         assert await principal.is_pending("$goal-source")
-        with tool_runtime_context(runtime):
-            await ai.ai_response(
-                replace(ctx, run_id=None, owner_run=replay.owner_run),
-                runtime.runtime_paths,
-                runtime.config,
-            )
-        assert "complete_goal" in offered_tools(model.requests[1])
-        assert objective in system_text(model.requests[1].messages)
 
 
 @pytest.mark.asyncio
@@ -561,54 +547,75 @@ async def test_minimal_native_goal_resume_publishes_next_cli_approval(
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("agent_cli_api")
-@pytest.mark.parametrize("mode", ["standard", "minimal"])
-async def test_native_goal_veto_clears_consent_before_another_request(
+@pytest.mark.parametrize("shutdown", [False, True])
+async def test_native_goal_veto_does_not_activate_even_during_after_call(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    mode: Literal["standard", "minimal"],
+    *,
+    shutdown: bool,
 ) -> None:
-    """A per-call policy veto overrides consent, including if the process dies on the next request."""
-    runtime = _helper_runtime(tmp_path, cli_registry=TurnToolRegistry(), tools=["shell"])
-    store = create_session_storage("helper", runtime.config, runtime.runtime_paths, runtime.execution_identity)
+    """A real before-call veto cannot become a goal, even if shutdown interrupts reporting it."""
+    runtime = _helper_runtime(tmp_path)
+    blocked = asyncio.Event()
 
-    async def check_consent_cleared() -> None:
-        row = store.get_run(ready.run_id)
-        assert isinstance(row, RunRecord)
-        assert row.status is not RunStatus.paused
-        assert not row.requirements
-        assert restore_owner_run(row) is None
+    @hook(EVENT_TOOL_BEFORE_CALL)
+    async def veto(ctx: ToolBeforeCallContext) -> None:
+        assert ctx.tool_name == "start_goal"
+        ctx.decline("Goal mode blocked by policy.")
 
+    @hook(EVENT_TOOL_AFTER_CALL, timeout_ms=10_000)
+    async def after_veto(ctx: ToolAfterCallContext) -> None:
+        assert ctx.tool_name == "start_goal"
+        assert ctx.blocked
+        blocked.set()
+        if shutdown:
+            await asyncio.Future()
+
+    runtime = replace(
+        runtime,
+        hooks=replace(runtime.hooks, registry=runtime.hooks.registry.with_callbacks((veto, after_veto))),
+    )
     model = ScriptedModel(
         [
             calls(tool_call("start_goal", "goal", goal="Check the deployment.")),
-            [Await(check_consent_cleared), *answer("Continuing normally.")],
+            *([] if shutdown else [answer("Continuing normally.")]),
         ],
     )
-    bot, ready, _ctx, _cards = await _publish_goal_proposal(runtime, model, mode, monkeypatch)
+    bot, ready, ctx, _cards = await _publish_goal_proposal(runtime, model, "standard", monkeypatch)
     runner = unwrap_extracted_collaborator(bot._response_runner)
-
-    async def veto(call: ToolCall, call_next: ToolNext) -> object:
-        if call.function.name == "start_goal":
-            return ToolOutcome(content="Goal mode blocked by policy.", is_error=True, refused_by="plugin_hook")
-        return await call_next(call.arguments)
-
-    def create_with_veto(*args, **kwargs) -> AgentBuild:
-        build = agents.create_agent(*args, **kwargs)
-        return replace(build, tool_policy=(veto, *build.tool_policy))
-
-    monkeypatch.setattr(approval_execution, "create_agent", create_with_veto)
+    store = create_session_storage("helper", runtime.config, runtime.runtime_paths, runtime.execution_identity)
     async with resumed_approval(bot, ready) as claimed:
         request = runner.approvals.approval_response_request(claimed, target=runtime.target)
-        result, _ = await runner.approvals._execute_claimed_approval(
+        resume = runner.approvals._execute_claimed_approval(
             claimed,
             request=request,
             target=runtime.target,
             identity=runner.locked.build_lifecycle(request, response_kind="ai").identity,
         )
-    assert result.final_visible_body == "Continuing normally."
-    assert "complete_goal" not in offered_tools(model.requests[1])
-    await check_consent_cleared()
+        if shutdown:
+            task = asyncio.create_task(resume)
+            try:
+                await asyncio.wait_for(blocked.wait(), timeout=3)
+            finally:
+                request_task_cancel(task, process_shutdown=True)
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            await runner.approvals._release_to_replay(claimed, ApprovalFailure(ApprovalFailureKind.SHUTDOWN))
+            assert await bot.journal_principal().is_pending("$goal-source")
+        else:
+            result, _ = await resume
+            assert result.final_visible_body == "Continuing normally."
+            assert "complete_goal" not in offered_tools(model.requests[1])
+        assert blocked.is_set()
+    replay = recover_interrupted_turn(
+        store,
+        ready.session_id,
+        HistoryScope(kind="agent", scope_id="helper"),
+        set(ready.source_event_ids),
+        natively=False,
+        owner_run_invocation=ctx.goal_start_invocation,
+    )
+    assert replay.owner_run is None
 
 
 @pytest.mark.asyncio
@@ -762,37 +769,13 @@ async def test_native_goal_proposal_resume(  # noqa: C901 - follow one reply acr
         natively=False,
         owner_run_invocation=sources.delivery_id,
     )
-    await execution.recover_goal_start(continuation)
     assert recover().owner_run is None
     decision_call = replace(call, decision=ApprovalDecision.DENIED if decision == "deny" else ApprovalDecision.APPROVED)
     continuation = replace(continuation, calls=(decision_call,))
-    if decision == "approve":
-        wrong_toolkit = replace(decision_call, toolkit_name="shell")
-        with pytest.raises(RuntimeError, match="toolkit"):
-            await execution.continue_run(
-                replace(continuation, calls=(wrong_toolkit,)),
-                paused_answer=PausedAnswer(),
-                tool_context=runtime,
-                tool_trace_collector=[],
-                progress=None,
-                system_enrichment_items=(),
-                quiet=False,
-            )
-        assert len(model.requests) == 1
-    if decision == "restart":
-        tampered = replace(decision_call, arguments_digest="not-the-approved-goal")
-        await execution.recover_goal_start(replace(continuation, calls=(tampered,)))
-        assert recover().owner_run is None
-        await execution.recover_goal_start(continuation)
-        owner = recover().owner_run
-        assert owner is not None
-        assert owner.objective == objective
-        assert not owner.fulfilled
-        with tool_runtime_context(runtime):
-            await ai.ai_response(replace(ctx, run_id=None, owner_run=owner), paths, config)
-    else:
-        result = await execution.continue_run(
-            continuation,
+
+    async def resume(current: ApprovalContinuation) -> CompletedApprovalRun | PausedAttempt:
+        return await execution.continue_run(
+            current,
             paused_answer=PausedAnswer(),
             tool_context=runtime,
             tool_trace_collector=[],
@@ -800,6 +783,38 @@ async def test_native_goal_proposal_resume(  # noqa: C901 - follow one reply acr
             system_enrichment_items=(),
             quiet=False,
         )
+
+    if decision == "approve":
+        wrong_toolkit = replace(decision_call, toolkit_name="shell")
+        with pytest.raises(RuntimeError, match="toolkit"):
+            await resume(replace(continuation, calls=(wrong_toolkit,)))
+        assert len(model.requests) == 1
+    if decision == "restart":
+        tampered = replace(decision_call, arguments_digest="not-the-approved-goal")
+        with pytest.raises(RuntimeError, match="no longer matches"):
+            await resume(replace(continuation, calls=(tampered,)))
+        assert recover().owner_run is None
+        # Interrupt the handoff to the next attempt, after the native receipt and owner state have been saved.
+        with monkeypatch.context() as patches:
+            patches.setattr(
+                approval_execution,
+                "_stream_continuation_turn",
+                AsyncMock(side_effect=asyncio.CancelledError),
+            )
+            with pytest.raises(asyncio.CancelledError):
+                await resume(continuation)
+        row = store.get_run(paused.run_id)
+        assert isinstance(row, RunRecord)
+        assert row.status is RunStatus.completed
+        assert row.tools
+        assert row.tools[0].is_error is False
+        assert row.tools[0].stop_after_call
+        owner = recover().owner_run
+        assert owner == OwnerRun(OwnerRunOption.GOAL, sources.delivery_id, objective=objective)
+        with tool_runtime_context(runtime):
+            await ai.ai_response(replace(ctx, run_id=None, owner_run=owner), paths, config)
+    else:
+        result = await resume(continuation)
         if decision == "approve" and mode == "standard":
             assert isinstance(result, PausedAttempt)
             assert result.continuation_count == 1
