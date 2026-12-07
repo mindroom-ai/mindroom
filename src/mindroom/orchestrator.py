@@ -472,6 +472,7 @@ class _MultiAgentOrchestrator:
             journal_provider=self.event_journal_store,
             entity_unavailable=self.fleet.is_disabled,
             workflow_engine=lambda: self._workflow_runtime.engine,
+            stable_config_snapshots=True,
         )
         self._thread_export_runner = WorkspaceThreadExportRunner(
             WorkspaceThreadExportDeps(

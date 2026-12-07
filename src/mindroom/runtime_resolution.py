@@ -133,14 +133,9 @@ def _resolve_private_scope_root(
     worker_key: str,
 ) -> Path:
     """Return one canonical requester-scoped private root and reject symlink escapes."""
-    return resolve_relative_path_within_root(
-        runtime_paths.storage_root,
-        private_instance_scope_root_path(
-            runtime_paths.storage_root,
-            worker_key=worker_key,
-        ).relative_to(runtime_paths.storage_root.expanduser().resolve()),
-        field_name="Private scope root",
-    )
+    storage_root = runtime_paths.resolved_storage_root
+    relative_scope = private_instance_scope_root_path(runtime_paths, worker_key).relative_to(storage_root)
+    return resolve_relative_path_within_root(storage_root, relative_scope, field_name="Private scope root")
 
 
 def _resolved_private_state_root(
@@ -301,7 +296,7 @@ def resolve_agent_storage(
     else:
         state_root = resolve_agent_state_storage_path(
             agent_name=agent_name,
-            base_storage_path=runtime_paths.storage_root,
+            base_storage_path=runtime_paths,
         ).resolve()
     return ResolvedAgentStorage(
         execution=resolved_execution,

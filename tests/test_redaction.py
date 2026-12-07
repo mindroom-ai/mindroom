@@ -399,6 +399,12 @@ def test_text_redaction_fails_closed_when_internal_redaction_raises(
     assert redact_document_text("password=hunter2") == (REDACTION_FAILED, True)
 
 
+def test_document_without_assignments_still_redacts_other_secret_forms() -> None:
+    """Plain prose skips the assignment scan without skipping other redaction."""
+    assert redact_document_text("Ordinary prose") == ("Ordinary prose", False)
+    assert redact_document_text("Bearer abcdefghIJKLmnop") == (f"Bearer {REDACTED}", False)
+
+
 def test_redact_log_event_fails_closed_when_structured_redaction_raises(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

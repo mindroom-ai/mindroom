@@ -2,18 +2,21 @@
 
 Each per-entity fact has one function here, in dependency order, so the config validators can call the ones they need;
 ``resolve_scope`` and ``resolve_agent`` gather them into one frozen record. Hot-reload replaces the
-``Config``, so a record never outlives the operation that resolved it, and nothing caches one.
+``Config``, and callers can also edit a config in place, so only pure expansion of tool names is cached here.
 """
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.agent_policy import PolicyInputs, ResolvedAgentPolicy, resolve_agent_policy
 from mindroom.config.authored_overrides import apply_authored_overrides
 from mindroom.config.automations import Automation, ExplorationAutomation
 from mindroom.config.models import (
+    TOOL_PRESETS,
     CompactionConfig,
     CompactionOverrideConfig,
     EffectiveToolConfig,
@@ -47,6 +50,7 @@ __all__ = [
     "edits_knowledge_graph",
     "entity_model_name",
     "entity_timezone",
+    "expand_tool_names",
     "expanded_tool_names",
     "file_access",
     "memory_backend",
@@ -387,9 +391,37 @@ class AgentToolFacts:
     worker_tools: tuple[str, ...] | None
 
 
+def expand_tool_names(
+    tool_names: Iterable[str],
+    implied_tools: Mapping[str, tuple[str, ...]],
+    disabled: frozenset[str] = frozenset(),
+) -> tuple[str, ...]:
+    """Return an immutable expansion keyed by names, not by the mutable config that supplied them."""
+    return _expand_tool_names(tuple(tool_names), tuple(TOOL_PRESETS.items()), tuple(implied_tools.items()), disabled)
+
+
+@lru_cache(maxsize=1024)
+def _expand_tool_names(
+    tool_names: tuple[str, ...],
+    presets: tuple[tuple[str, tuple[str, ...]], ...],
+    implied_tools: tuple[tuple[str, tuple[str, ...]], ...],
+    disabled: frozenset[str],
+) -> tuple[str, ...]:
+    preset_by_name, implied_by_name = dict(presets), dict(implied_tools)
+    seen: dict[str, None] = {}
+    queue = deque(tool_names)
+    while queue:
+        name = queue.popleft()
+        if name not in seen:
+            seen[name] = None
+            queue.extend(preset_by_name.get(name, ()))
+            queue.extend(implied_by_name.get(name, ()))
+    return tuple(name for name in seen if name not in disabled)
+
+
 def expanded_tool_names(config: Config, tool_names: list[str], disabled: frozenset[str]) -> tuple[str, ...]:
     """Return ``tool_names`` with presets and implied toolkits expanded, less disabled toolkits."""
-    return tuple(name for name in config.expand_tool_names(tool_names) if name not in disabled)
+    return expand_tool_names(tool_names, config.IMPLIED_TOOLS, disabled)
 
 
 def agent_tool_facts(config: Config, agent_name: str, *, policy: ResolvedAgentPolicy) -> AgentToolFacts:

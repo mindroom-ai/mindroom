@@ -11,6 +11,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, NoReturn
 from uuid import uuid4
 
+from mindroom.ai_policy import current_ai_policy_scope
 from mindroom.authorization import ReplyMembershipPendingError, accessed_entities, is_sender_allowed_for_responder
 from mindroom.constants import CONVERSATION_CONTENT_KEY, EXACT_MENTIONS_KEY
 from mindroom.contacts.parties import remote_target
@@ -38,6 +39,7 @@ from mindroom.matrix.client_delivery import send_message_result
 from mindroom.matrix.mentions import format_user_mention
 from mindroom.matrix.message_builder import build_message_content, markdown_to_html
 from mindroom.matrix.provenance import TurnOutput
+from mindroom.matrix.state import matrix_state_for_runtime
 from mindroom.matrix_identifiers import is_concrete_matrix_user_id
 from mindroom.message_target import MessageTarget
 from mindroom.requester_identity import is_human_requester_id
@@ -196,6 +198,13 @@ def _continues(job: BackgroundJob) -> bool:
     return _is_subagent_job(job) or job.kind == "workflow"
 
 
+def _cache_revocation_grant(job: BackgroundJob) -> bool:
+    """Desktop pairing readiness and a workflow child bot's room roster can change outside the snapshot."""
+    return job.toolkit_name != "desktop" and (
+        job.kind != "delegation" or delegation_grant(delegation_child(job)) != "workflow"
+    )
+
+
 def _mention_held_notice_requester(
     config: Config,
     runtime_paths: RuntimePaths,
@@ -274,6 +283,8 @@ class ToolJobRuntimeCoordinator:
     entity_unavailable: Callable[[str], bool] = lambda _entity_name: False
     # The workflow engine, which says how the run of a stopped workflow job ended; None where no runs exist.
     workflow_engine: Callable[[], WorkflowEngine] | None = None
+    # The orchestrator replaces its config on reload; providers that edit it in place must not opt in.
+    stable_config_snapshots: bool = False
     # When each stopped job's requester's access was first found unresolved under a synced bot, by the loop's clock.
     _unresolved_since: dict[str, float] = field(default_factory=dict, init=False)
     _instance: ToolJobInstance | None = field(default=None, init=False)
@@ -591,8 +602,11 @@ class ToolJobRuntimeCoordinator:
 
     async def _reconcile(self) -> None:
         """Stop revoked work, continue what a restart stopped, publish live jobs, and admit follow-ups."""
-        await self.runtime.cancel_revoked()
         runtime = self.runtime
+        await runtime.cancel_revoked(
+            grant_snapshot=self._revocation_snapshot if self.stable_config_snapshots else None,
+            cache_allowed=_cache_revocation_grant,
+        )
         await self._continue_stopped_jobs(runtime)
         await self._publisher.publish(
             self.bot_provider,
@@ -602,6 +616,16 @@ class ToolJobRuntimeCoordinator:
             waiting_on=runtime.waiting_on_by_job(),
         )
         await self._admit_follow_ups(self.runtime)
+
+    def _revocation_snapshot(self) -> tuple[object, ...]:
+        config = self.config_provider()
+        return (
+            config,
+            self.agent_reply_memberships.snapshot,
+            config_plugins(config, self.runtime_paths),
+            matrix_state_for_runtime(self.runtime_paths),
+            current_ai_policy_scope(),
+        )
 
     async def _continue_stopped_jobs(self, runtime: ToolJobRuntime) -> None:
         """Continue each subagent or workflow job a restart stopped, or end it when it cannot go on.

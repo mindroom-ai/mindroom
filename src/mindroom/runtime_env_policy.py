@@ -7,6 +7,7 @@ import os
 import re
 import sys
 from collections.abc import Mapping  # noqa: TC003 - public annotations support typing.get_type_hints().
+from functools import cache, lru_cache
 from pathlib import Path
 from types import MappingProxyType
 from typing import cast
@@ -593,10 +594,11 @@ def _normalized_absolute_path(path: str | Path) -> Path:
     return Path(os.path.abspath(path))  # noqa: PTH100 - must not follow symlinks
 
 
-def _active_service_venv_roots() -> frozenset[Path]:
-    prefix = Path(sys.prefix)
-    resolved = prefix.resolve()
-    if resolved == Path(sys.base_prefix).resolve():
+@lru_cache(maxsize=16)
+def _active_service_venv_roots(prefix: str, base_prefix: str) -> frozenset[Path]:
+    """Resolve the running interpreter's installation paths, not caller-supplied PATH entries."""
+    resolved = Path(prefix).resolve()
+    if resolved == Path(base_prefix).resolve():
         return frozenset()
     return frozenset({_normalized_absolute_path(prefix), resolved})
 
@@ -612,19 +614,27 @@ def _absolute_env_path(value: str, cwd: Path | None) -> Path | None:
     return cwd / path if cwd is not None else None
 
 
-def _without_venv_bins(entries: tuple[str, ...], roots: frozenset[Path], cwd: Path | None) -> tuple[str, ...]:
-    if not roots:
-        return entries
+@lru_cache(maxsize=16)
+def _service_venv_bins(roots: frozenset[Path], executable: str) -> frozenset[Path]:
     bins = {root / name for root in roots for name in ("bin", "Scripts")}
-    if sys.executable:
+    if executable:
         # Resolve the directory, not the executable: a venv's python is often a symlink into a system bin.
-        parent = Path(sys.executable).parent
+        parent = Path(executable).parent
         bins.update(
             candidate
             for candidate in (_normalized_absolute_path(parent), parent.resolve())
             if _path_is_in_roots(candidate, roots)
         )
+    return frozenset(bins)
 
+
+def _without_venv_bins(entries: tuple[str, ...], roots: frozenset[Path], cwd: Path | None) -> tuple[str, ...]:
+    if not roots:
+        return entries
+    bins = _service_venv_bins(roots, sys.executable)
+
+    # PATH can contain worker-writable aliases. Recheck them on every scrub, only deduplicating within this one.
+    @cache
     def keep(entry: str) -> bool:
         candidate = _absolute_env_path(entry, cwd)
         return candidate is None or (
@@ -642,7 +652,7 @@ def _scrub_venv_path(path: str, roots: frozenset[Path], cwd: Path | None) -> str
 
 def scrub_active_service_venv_path(path: str, *, cwd: Path | None = None) -> str:
     """Remove the service venv's bin directories from PATH; check relative entries only with a child cwd."""
-    return _scrub_venv_path(path, _active_service_venv_roots(), cwd)
+    return _scrub_venv_path(path, _active_service_venv_roots(sys.prefix, sys.base_prefix), cwd)
 
 
 def shell_path_prepend_entries(shell_path_prepend: str | None) -> tuple[str, ...]:
@@ -657,7 +667,7 @@ def scrub_active_service_venv_path_prepends(prepends: tuple[str, ...]) -> tuple[
     if not prepends:
         return ()
     entries = tuple(entry for prepend in prepends for entry in prepend.split(os.pathsep) if entry)
-    return _without_venv_bins(entries, _active_service_venv_roots(), None)
+    return _without_venv_bins(entries, _active_service_venv_roots(sys.prefix, sys.base_prefix), None)
 
 
 def _scrub_venv_paths(env: dict[str, str], roots: frozenset[Path], cwd: Path | None) -> None:
@@ -703,7 +713,7 @@ def scrub_active_service_venv_env(
         for name in _UV_RUNNER_ENV_NAMES:
             if cleaned.get(name) == process_env.get(name):
                 cleaned.pop(name, None)
-    if roots := _active_service_venv_roots():
+    if roots := _active_service_venv_roots(sys.prefix, sys.base_prefix):
         _scrub_venv_paths(cleaned, roots, cwd)
     if require_venv_for_uv_active and not cleaned.get("VIRTUAL_ENV"):
         cleaned.pop("UV_ACTIVE", None)

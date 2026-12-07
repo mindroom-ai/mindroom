@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast, get_args
 from urllib.parse import quote
 
-from mindroom.constants import AGENT_NAME_PATTERN, normalize_worker_dir_part
+from mindroom.constants import AGENT_NAME_PATTERN, RuntimePaths, normalize_worker_dir_part
 from mindroom.workers.models import SCRIPT_RESOURCE_PROFILE_NAMES, WorkerSandboxConfig
 from mindroom.workers.placements import DedicatedWorkerPlacement
 
@@ -19,7 +19,6 @@ if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping
 
     from mindroom.agent_policy import ResolvedAgentPolicy
-    from mindroom.constants import RuntimePaths
 
 __all__ = [
     "SHARED_DIRECTORIES_DIRNAME",
@@ -800,31 +799,35 @@ def worker_dir_name(worker_key: str) -> str:
 def worker_root_path(base_storage_path: Path, worker_key: str) -> Path:
     """Return the persistent runtime root path for a worker key."""
     resolved_base_path = shared_storage_root(base_storage_path)
-    if _is_resolved_worker_root(resolved_base_path, worker_key):
+    dir_name = worker_dir_name(worker_key)
+    if resolved_base_path.parent.name == "workers" and resolved_base_path.name == dir_name:
         return resolved_base_path
-    return resolved_base_path / "workers" / worker_dir_name(worker_key)
+    return resolved_base_path / "workers" / dir_name
 
 
-def shared_storage_root(base_storage_path: Path) -> Path:
+def shared_storage_root(base_storage_path: Path | RuntimePaths) -> Path:
     """Return the canonical shared storage root.
 
     Callers must pass the actual shared storage root, not an `agents/<name>` or
     `workers/<name>` child path. Security-sensitive path checks should fail closed
     rather than guess by peeling path segments based only on directory names.
     """
+    if isinstance(base_storage_path, RuntimePaths):
+        return base_storage_path.resolved_storage_root
     return base_storage_path.expanduser().resolve()
 
 
-def agent_state_root_path(base_storage_path: Path, agent_name: str) -> Path:
+def agent_state_root_path(base_storage_path: Path | RuntimePaths, agent_name: str) -> Path:
     """Return the canonical shared state root for one agent.
 
     Agent-state resolution accepts the shared storage root or a pre-resolved
     canonical agent root.
     """
     resolved_base_path = shared_storage_root(base_storage_path)
-    if _is_resolved_agent_state_root(resolved_base_path, agent_name):
+    dir_name = normalize_worker_dir_part(agent_name)
+    if resolved_base_path.parent.name == "agents" and resolved_base_path.name == dir_name:
         return resolved_base_path
-    return resolved_base_path / "agents" / normalize_worker_dir_part(agent_name)
+    return resolved_base_path / "agents" / dir_name
 
 
 def private_instances_root_path(base_storage_path: Path) -> Path:
@@ -832,29 +835,13 @@ def private_instances_root_path(base_storage_path: Path) -> Path:
     return shared_storage_root(base_storage_path) / _PRIVATE_INSTANCE_ROOT_DIRNAME
 
 
-def private_instance_scope_root_path(base_storage_path: Path, worker_key: str) -> Path:
+def private_instance_scope_root_path(base_storage_path: Path | RuntimePaths, worker_key: str) -> Path:
     """Return the canonical shared root for one worker-scoped private-instance namespace."""
     resolved_base_path = shared_storage_root(base_storage_path)
-    if _is_resolved_private_instance_scope_root(resolved_base_path, worker_key):
+    dir_name = worker_dir_name(worker_key)
+    if resolved_base_path.parent.name == _PRIVATE_INSTANCE_ROOT_DIRNAME and resolved_base_path.name == dir_name:
         return resolved_base_path
-    return resolved_base_path / _PRIVATE_INSTANCE_ROOT_DIRNAME / worker_dir_name(worker_key)
-
-
-def _is_resolved_agent_state_root(path: Path, agent_name: str) -> bool:
-    resolved_path = path.expanduser().resolve()
-    return resolved_path.parent.name == "agents" and resolved_path.name == normalize_worker_dir_part(agent_name)
-
-
-def _is_resolved_private_instance_scope_root(path: Path, worker_key: str) -> bool:
-    resolved_path = path.expanduser().resolve()
-    return resolved_path.parent.name == _PRIVATE_INSTANCE_ROOT_DIRNAME and resolved_path.name == worker_dir_name(
-        worker_key,
-    )
-
-
-def _is_resolved_worker_root(path: Path, worker_key: str) -> bool:
-    resolved_path = path.expanduser().resolve()
-    return resolved_path.parent.name == "workers" and resolved_path.name == worker_dir_name(worker_key)
+    return resolved_base_path / _PRIVATE_INSTANCE_ROOT_DIRNAME / dir_name
 
 
 def written_by_other_workers(relative_path: Path, worker_roots: Path = Path("workers")) -> bool:
@@ -976,7 +963,7 @@ def resolve_agent_owned_path(
 def resolve_agent_state_storage_path(
     *,
     agent_name: str,
-    base_storage_path: Path,
+    base_storage_path: Path | RuntimePaths,
 ) -> Path:
     """Return the canonical durable state root for one agent.
 
