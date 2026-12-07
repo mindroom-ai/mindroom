@@ -38,7 +38,7 @@ _LEGACY_METADATA_PATH = ("metadata", "worker.json")
 # tests/test_docker_worker_backend.py::test_startup_skips_corrupt_docker_records_and_adopts_healthy_peers.
 
 
-def legacy_docker_worker_keys(workers_root: Path, *, control_root: Path) -> list[str]:
+def _legacy_docker_worker_keys(workers_root: Path, *, control_root: Path) -> list[str]:
     """Return verified keys of workers whose only lifecycle record sits inside their mounted state root."""
     if not workers_root.is_dir():
         return []
@@ -101,7 +101,7 @@ _RETIRED_CONTROL_RECORD_KEYS = frozenset(
 )
 
 
-def drop_retired_docker_worker_record_keys(control_root: Path) -> int:
+def _drop_retired_docker_worker_record_keys(control_root: Path) -> int:
     """Rewrite every control record that still holds a retired key without it."""
     updated = 0
     for record_path in sorted(control_root.glob("*/metadata/worker.json")):
@@ -137,8 +137,8 @@ def migrate_legacy_docker_worker_records(
     try:
         if not workers_root.is_dir(follow_symlinks=False) or control_root.is_symlink():
             return
-        updated = drop_retired_docker_worker_record_keys(control_root)
-        keys = legacy_docker_worker_keys(workers_root, control_root=control_root)
+        updated = _drop_retired_docker_worker_record_keys(control_root)
+        keys = _legacy_docker_worker_keys(workers_root, control_root=control_root)
     except OSError:
         logger.warning("Could not scan legacy Docker worker metadata", exc_info=True)
         return

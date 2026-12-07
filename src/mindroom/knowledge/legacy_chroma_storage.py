@@ -36,6 +36,7 @@ if TYPE_CHECKING:
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 __all__ = [
+    "ChromaEraRefresh",
     "chroma_era_publication",
     "chroma_era_refreshes",
     "legacy_chroma_rows",

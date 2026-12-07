@@ -21,7 +21,6 @@ from mindroom.knowledge.availability import KnowledgeAvailability
 from mindroom.knowledge.file_memory_knowledge import resolve_agent_file_memory_knowledge
 from mindroom.knowledge.refresh_policy import (
     agent_knowledge_refresh_allowed,
-    file_memory_refresh_allowed,
     ready_index_effective_availability,
     refresh_cooldown_key,
     refresh_trigger,
@@ -52,7 +51,6 @@ __all__ = [
     "KnowledgeAvailabilityDetail",
     "KnowledgeBaseAccessResolution",
     "configured_reranker",
-    "file_memory_refresh_allowed",
     "format_knowledge_availability_notice",
     "knowledge_runtime_identity",
     "resolve_agent_knowledge_access",

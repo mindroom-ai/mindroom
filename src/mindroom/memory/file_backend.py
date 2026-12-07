@@ -17,8 +17,9 @@ from mindroom.ai_policy import AIPolicyError, require_embedder_allowed
 from mindroom.atomic_file import atomic_write_bytes_at, existing_file_mode
 from mindroom.config.resolution import entity_timezone, memory_search
 from mindroom.embeddings.errors import classified_embedder_error
+from mindroom.knowledge.refresh_policy import file_memory_refresh_allowed
 from mindroom.knowledge.retrieval import Candidate, Selection, o200k_tokens, retrieve
-from mindroom.knowledge.utils import configured_reranker, file_memory_refresh_allowed
+from mindroom.knowledge.utils import configured_reranker
 from mindroom.logging_config import get_logger
 from mindroom.memory_scope_ids import agent_scope_user_id
 from mindroom.path_confinement import open_directory_within_root, open_regular_file_within_root
