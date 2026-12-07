@@ -36,7 +36,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Sequence
     from pathlib import Path
 
-    from mindroom.tool_jobs.runtime import BackgroundJob, BackgroundOutcome
+    from mindroom.tool_jobs.runtime import BackgroundJob, BackgroundOutcome, _Entry
     from mindroom.workflow_runs.models import WorkflowNode
     from mindroom.workflow_runs.store import WorkflowRunStore
 
@@ -296,9 +296,9 @@ async def test_recovery_settles_a_pending_timeout_cancellation(
     before = stack.node_job("@0")
     cleanup, release = stack.jobs._cleanup, asyncio.Event()
 
-    async def held_cleanup(job: BackgroundJob) -> BackgroundOutcome | None:
+    async def held_cleanup(entry: _Entry) -> BackgroundOutcome | None:
         await release.wait()
-        return await cleanup(job)
+        return await cleanup(entry)
 
     monkeypatch.setattr(stack.jobs, "_cleanup", held_cleanup)
     try:

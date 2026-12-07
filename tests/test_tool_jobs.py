@@ -61,7 +61,7 @@ from tests.tool_job_helpers import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable
+    from collections.abc import AsyncIterator, Callable, Mapping
     from pathlib import Path
 
     from mindroom.event_journal.store import EventJournalStore
@@ -1730,13 +1730,15 @@ async def test_failed_cancellation_persistence_can_be_retried(
         entry: runtime_module._Entry,
         job: runtime_module.BackgroundJob,
         payload: runtime_module.EncodedResultPayload | None = None,
+        *,
+        adapter_patch: Mapping[str, object] | None = None,
     ) -> None:
         nonlocal writes
         writes += 1
         if writes == failed_write:
             msg = "injected durable write failure"
             raise OSError(msg)
-        await original_publish(entry, job, payload)
+        await original_publish(entry, job, payload, adapter_patch=adapter_patch)
 
     runtime._publish = publish
     try:
@@ -1831,6 +1833,8 @@ async def test_cancellation_retry_propagates_failed_terminal_persistence(tmp_pat
         entry: runtime_module._Entry,
         job: runtime_module.BackgroundJob,
         payload: runtime_module.EncodedResultPayload | None = None,
+        *,
+        adapter_patch: Mapping[str, object] | None = None,
     ) -> None:
         nonlocal writes
         writes += 1
@@ -1842,7 +1846,7 @@ async def test_cancellation_retry_propagates_failed_terminal_persistence(tmp_pat
             await release_retry_write.wait()
             msg = "retry terminal write failed"
             raise OSError(msg)
-        await original_publish(entry, job, payload)
+        await original_publish(entry, job, payload, adapter_patch=adapter_patch)
 
     runtime._publish = publish
     retry: asyncio.Task[runtime_module.BackgroundJob] | None = None
@@ -1896,6 +1900,7 @@ async def test_shutdown_cancels_operation_after_failed_cancellation_admission(tm
         _entry: runtime_module._Entry,
         _job: runtime_module.BackgroundJob,
         _payload: runtime_module.EncodedResultPayload | None = None,
+        **_kwargs: object,
     ) -> None:
         msg = "injected durable write failure"
         raise OSError(msg)

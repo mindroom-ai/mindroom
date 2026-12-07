@@ -1137,9 +1137,9 @@ async def test_external_stop_wins_the_race_to_request_cancellation(
     request_cancel, cleanup = stack.jobs.request_cancel, stack.jobs._cleanup
     release = asyncio.Event()
 
-    async def held_cleanup(job: BackgroundJob) -> BackgroundOutcome | None:
+    async def held_cleanup(entry: tool_job_runtime._Entry) -> BackgroundOutcome | None:
         await release.wait()
-        return await cleanup(job)
+        return await cleanup(entry)
 
     async def stop_first(job_id: str, *, adapter_patch: Mapping[str, object] | None = None) -> None:
         try:
