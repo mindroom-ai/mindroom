@@ -11,14 +11,22 @@ import pytest
 
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
-from mindroom.hooks.context import AgentLifecycleContext, HookContext
+from mindroom.hooks.context import AgentLifecycleContext, HookBindings, HookContext
 from mindroom.hooks.state import (
     _put_hook_room_state,
     _query_hook_room_state,
+    build_hook_room_state_events_querier,
     build_hook_room_state_putter,
     build_hook_room_state_querier,
+    chain_hook_room_state_events_queriers,
 )
-from mindroom.hooks.types import EVENT_AGENT_STARTED, EVENT_MESSAGE_RECEIVED, HookRoomStatePutter, HookRoomStateQuerier
+from mindroom.hooks.types import (
+    EVENT_AGENT_STARTED,
+    EVENT_MESSAGE_RECEIVED,
+    HookRoomStatePutter,
+    HookRoomStateQuerier,
+    RoomStateEvent,
+)
 from mindroom.logging_config import get_logger
 from tests.conftest import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 
@@ -205,6 +213,84 @@ async def test_querier_propagates_transport_exception() -> None:
 
     with pytest.raises(RuntimeError, match="boom"):
         await querier("!room:localhost", "com.mindroom.thread.tags", "$thread1")
+
+
+@pytest.mark.asyncio
+async def test_room_state_events_read_sender_from_event_not_content() -> None:
+    """Return only valid events, keeping the homeserver's sender and normalizing optional metadata."""
+    client = AsyncMock(spec=nio.AsyncClient)
+    room_id, event_type = "!room:localhost", "com.example.resume"
+    content = {"sender": "@forged:localhost", "event_id": "$forged"}
+    event = {
+        "type": event_type,
+        "state_key": "$thread",
+        "sender": "@alice:localhost",
+        "content": content,
+        "event_id": "$state",
+        "origin_server_ts": 123,
+    }
+    client.room_get_state.return_value = nio.RoomGetStateResponse(
+        [
+            event,
+            {**event, "state_key": "", "event_id": 42, "origin_server_ts": True},
+            {**event, "type": "m.room.name"},
+            {**event, "state_key": None},
+            {**event, "sender": None},
+            {**event, "content": []},
+            None,
+        ],
+        room_id,
+    )
+
+    assert await build_hook_room_state_events_querier(client)(room_id, event_type) == {
+        "$thread": RoomStateEvent(event_type, "$thread", "@alice:localhost", content, "$state", 123),
+        "": RoomStateEvent(event_type, "", "@alice:localhost", content),
+    }
+    client.room_get_state.assert_awaited_once_with(room_id)
+
+
+@pytest.mark.asyncio
+async def test_room_state_events_context_falls_back_only_when_unreadable(tmp_path: Path) -> None:
+    """A successful empty read is final; an error retries with the fallback client."""
+    room_id, event_type = "!room:localhost", "com.example.resume"
+    own, steward = (AsyncMock(spec=nio.AsyncClient) for _ in range(2))
+    own.room_get_state.side_effect = [nio.RoomGetStateResponse([], room_id), nio.RoomGetStateError("forbidden")]
+    steward.room_get_state.return_value = nio.RoomGetStateResponse(
+        [{"type": event_type, "state_key": "$thread", "sender": "@alice:localhost", "content": {}}],
+        room_id,
+    )
+    bindings = HookBindings(
+        room_state_events_querier=chain_hook_room_state_events_queriers(
+            own,
+            build_hook_room_state_events_querier(steward),
+        ),
+    )
+    config = _config(tmp_path)
+    context = HookContext(
+        **bindings.context_kwargs(
+            EVENT_AGENT_STARTED,
+            config=config,
+            runtime_paths=runtime_paths_for(config),
+            correlation_id="state-events",
+        ),
+    )
+
+    assert await context.query_room_state_events(room_id, event_type) == {}
+    steward.room_get_state.assert_not_awaited()
+    assert await context.query_room_state_events(room_id, event_type) == {
+        "$thread": RoomStateEvent(event_type, "$thread", "@alice:localhost", {}),
+    }
+    steward.room_get_state.assert_awaited_once_with(room_id)
+
+
+@pytest.mark.asyncio
+async def test_room_state_events_context_returns_none_without_querier(tmp_path: Path) -> None:
+    """An unbound context has no authenticated room state to report."""
+    ctx = _hook_context(tmp_path)
+    ctx.logger = MagicMock()
+
+    assert await ctx.query_room_state_events("!room:localhost", "com.example.resume") is None
+    ctx.logger.warning.assert_called_once_with("No room state events querier available")
 
 
 # -- HookContext.query_room_state tests --

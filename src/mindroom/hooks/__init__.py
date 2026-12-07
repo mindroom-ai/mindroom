@@ -15,7 +15,8 @@ from mindroom.hooks.context import (
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.execution import emit
 from mindroom.hooks.registry import HookRegistry, HookRegistryState
-from mindroom.hooks.types import EnrichmentItem
+from mindroom.hooks.state import build_hook_room_state_events_querier
+from mindroom.hooks.types import EnrichmentItem, HookRoomStateEventsQuerier, RoomStateEvent
 from mindroom.turn_origin import SenderKind, TurnIntent, TurnOrigin, TurnTrust
 
 __all__ = [
@@ -26,9 +27,11 @@ __all__ = [
     "HookBindings",
     "HookRegistry",
     "HookRegistryState",
+    "HookRoomStateEventsQuerier",
     "MessageEnrichContext",
     "MessageEnvelope",
     "ResponseResult",
+    "RoomStateEvent",
     "SenderKind",
     "SystemEnrichContext",
     "ToolAfterCallContext",
@@ -36,6 +39,7 @@ __all__ = [
     "TurnIntent",
     "TurnOrigin",
     "TurnTrust",
+    "build_hook_room_state_events_querier",
     "emit",
     "hook",
 ]

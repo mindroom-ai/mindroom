@@ -5586,6 +5586,7 @@ depends_on = [
     "mindroom.hooks.decorators",
     "mindroom.hooks.execution",
     "mindroom.hooks.registry",
+    "mindroom.hooks.state",
     "mindroom.hooks.types",
     "mindroom.turn_origin",
 ]
@@ -5643,7 +5644,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.hooks.state"
-depends_on = []
+depends_on = ["mindroom.hooks.types"]
 
 [[modules]]
 path = "mindroom.hooks.types"
@@ -9260,6 +9261,7 @@ depends_on = [
     "mindroom.hooks.state",
     "mindroom.hooks.types",
     "mindroom.matrix.conversation_reads",
+    "mindroom.matrix.identity",
     "mindroom.response_admission",
     "mindroom.runtime_protocols",
     "mindroom.tool_system.events",

@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import nio
@@ -14,6 +14,7 @@ import pytest
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
+from mindroom.config.matrix import MindRoomUserConfig
 from mindroom.config.models import ModelConfig
 from mindroom.constants import (
     HOOK_MESSAGE_RECEIVED_DEPTH_KEY,
@@ -36,6 +37,7 @@ from mindroom.hooks.context import (
     MessageReceivedContext,
     ResponseDraft,
     ResponseResult,
+    ScheduleFiredContext,
     SystemEnrichContext,
 )
 from mindroom.hooks.decorators import hook
@@ -46,6 +48,7 @@ from mindroom.hooks.types import (
     EVENT_AGENT_STARTED,
     EVENT_MESSAGE_ENRICH,
     EVENT_MESSAGE_RECEIVED,
+    EVENT_SCHEDULE_FIRED,
     EVENT_SYSTEM_ENRICH,
     EnrichmentItem,
     HookMessageSender,
@@ -54,10 +57,12 @@ from mindroom.hooks.types import HookMessageSender as SenderAlias
 from mindroom.inbound_turn_normalizer import DispatchPayload
 from mindroom.logging_config import get_logger
 from mindroom.matrix.provenance import stamped
-from mindroom.matrix.users import AgentMatrixUser
+from mindroom.matrix.state import MatrixState
+from mindroom.matrix.users import INTERNAL_USER_ACCOUNT_KEY, AgentMatrixUser
 from mindroom.message_target import MessageTarget
 from mindroom.requester_identity import mindroom_user_id
 from mindroom.response_payload_preparation import DispatchPayloadInputs
+from mindroom.scheduling.tasks import ScheduledWorkflow
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_policy import DispatchPlan, PreparedDispatch, ResponseAction
 from mindroom.turn_record import TurnRecord
@@ -88,6 +93,7 @@ from tests.conftest import (
     wrap_extracted_collaborators,
 )
 from tests.identity_helpers import entity_ids
+from tests.matrix_state_helpers import save_matrix_state
 from tests.turn_dispatch_helpers import dispatch_test_turn, make_test_turn
 
 if TYPE_CHECKING:
@@ -455,6 +461,88 @@ async def test_envelope_hook_sends_derived_denials_without_extending_sender_sign
     wire = stamped(send.await_args.args[2], send.await_args.kwargs["provenance"])
     assert wire[TURN_RESTRICTIONS_KEY] == restrictions.derived().to_dict()
     assert wire[ORIGINAL_SENDER_KEY] == envelope.requester_id
+
+
+@pytest.mark.asyncio
+async def test_hook_send_cannot_override_context_requester(tmp_path: Path) -> None:
+    """A message's intrinsic requester wins over extra content and cannot be overridden explicitly."""
+    sender = AsyncMock(return_value="$hook")
+    ctx = _message_received_context(tmp_path, message_sender=sender)
+    room_id, requester = ctx.envelope.room_id, ctx.envelope.requester_id
+    extra = {ORIGINAL_SENDER_KEY: "@different:localhost"}
+
+    with pytest.raises(ValueError, match="Cannot override hook context requester_id"):
+        await ctx.send_message(room_id, "continue", requester_id=extra[ORIGINAL_SENDER_KEY])
+    sender.assert_not_awaited()
+    assert await ctx.send_message(room_id, "continue", requester_id=requester, extra_content=extra) == "$hook"
+    assert sender.await_args.args[4][ORIGINAL_SENDER_KEY] == requester
+    assert extra == {ORIGINAL_SENDER_KEY: "@different:localhost"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("requester", [42, "code", "@:localhost", "@a:invalid domain", "@mindroom_code:localhost"])
+async def test_requesterless_hook_rejects_invalid_and_managed_requesters(tmp_path: Path, requester: object) -> None:
+    """Explicit requesters must be valid Matrix users and not managed, even if listed as a bot account."""
+    config = _config(tmp_path)
+    config.bot_accounts = ["@mindroom_code:localhost"]
+    sender = AsyncMock()
+    ctx = HookContext(EVENT_AGENT_STARTED, config, runtime_paths_for(config), "requester", message_sender=sender)
+
+    with pytest.raises(ValueError, match="requester_id must"):
+        await ctx.send_message("!room:localhost", "resume", requester_id=cast("str", requester))
+    sender.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_requesterless_hook_only_uses_internal_account_as_implicit_dispatch_fallback(tmp_path: Path) -> None:
+    """A plain send drops original_sender, and only implicit dispatch can inherit the internal user."""
+    config = _config(tmp_path)
+    config.mindroom_user = MindRoomUserConfig()
+    paths = runtime_paths_for(config)
+    state = MatrixState.load(runtime_paths=paths)
+    state.add_account(INTERNAL_USER_ACCOUNT_KEY, config.mindroom_user.username, TEST_PASSWORD, domain="localhost")
+    save_matrix_state(state, paths)
+    internal = mindroom_user_id(config, paths)
+    assert internal is not None
+    config.bot_accounts = [internal]
+    sender = AsyncMock()
+    ctx = HookContext(EVENT_AGENT_STARTED, config, paths, "requester", message_sender=sender)
+    extra = {ORIGINAL_SENDER_KEY: "@forged:localhost"}
+
+    with pytest.raises(ValueError, match="requester_id must identify a human or configured bot account"):
+        await ctx.send_message("!room:localhost", "resume", requester_id=internal)
+    await ctx.send_message("!room:localhost", "notice", extra_content=extra)
+    assert ORIGINAL_SENDER_KEY not in sender.await_args.args[4]
+    await ctx.send_message("!room:localhost", "resume", extra_content=extra, trigger_dispatch=True)
+    assert sender.await_args.args[4][ORIGINAL_SENDER_KEY] == internal
+
+
+@pytest.mark.asyncio
+async def test_schedule_hook_forwards_explicit_bot_requester_and_inherits_thread(tmp_path: Path) -> None:
+    """An unowned schedule can send for a configured bot without forfeiting the schedule's default thread."""
+    config, sender = _config(tmp_path), AsyncMock(return_value="$hook")
+    requester = "@bridge:localhost"
+    config.bot_accounts = [requester]
+    ctx = ScheduleFiredContext(
+        EVENT_SCHEDULE_FIRED,
+        config,
+        runtime_paths_for(config),
+        "schedule",
+        task_id="once",
+        workflow=ScheduledWorkflow(schedule_type="once", message="resume", description="resume"),
+        room_id="!room:localhost",
+        thread_id="$thread",
+        created_by=None,
+        message_text="resume",
+        message_sender=sender,
+    )
+
+    assert await ctx.send_message(ctx.room_id, ctx.message_text, requester_id=requester) == "$hook"
+    assert sender.await_args.args[2] == "$thread"
+    assert sender.await_args.args[4][ORIGINAL_SENDER_KEY] == requester
+    ctx.created_by = "@creator:localhost"
+    with pytest.raises(ValueError, match="Cannot override hook context requester_id"):
+        await ctx.send_message(ctx.room_id, ctx.message_text, requester_id=requester)
 
 
 @pytest.mark.asyncio
@@ -1925,13 +2013,10 @@ async def test_router_precheck_allows_self_authored_hook_dispatch_without_reques
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
-async def test_precheck_rejects_hook_dispatch_with_unauthorized_original_sender(tmp_path: Path) -> None:
-    """A responder enforces room authorization against a hook dispatch's preserved requester.
-
-    The room's steward takes such a message only to route it, and each candidate applies its own access.
-    The responder's access admits the account that sent the event, so only the preserved requester refuses it.
-    """
-    bot = _wired_bot(with_responder_access(_config(tmp_path), "code", users=["@mindroom_router:localhost"]), "code")
+async def test_precheck_authorizes_hook_dispatch_against_explicit_requester(tmp_path: Path) -> None:
+    """A real hook send reaches a restricted responder only when its explicit requester has access."""
+    allowed, denied = "@allowed:localhost", "@denied:localhost"
+    bot = _wired_bot(with_responder_access(_config(tmp_path), "code", users=[allowed]), "code")
     turn_store = unwrap_extracted_collaborator(bot._turn_store)
     turn_store.is_handled = AsyncMock(return_value=False)
     turn_store.record_turn = AsyncMock()
@@ -1944,29 +2029,44 @@ async def test_precheck_rejects_hook_dispatch_with_unauthorized_original_sender(
     )
     await refresh_memberships(bot._runtime_view.agent_reply_memberships, bot.config, bot.runtime_paths, bot.client)
 
-    def hook_dispatch(event_id: str, **preserved: str) -> nio.RoomMessageText:
-        return nio.RoomMessageText.from_dict(
+    ctx = AgentLifecycleContext(
+        EVENT_AGENT_STARTED,
+        bot.config,
+        bot.runtime_paths,
+        "restart",
+        entity_name="router",
+        entity_type="router",
+        rooms=(room.room_id,),
+        matrix_user_id="@mindroom_router:localhost",
+        plugin_name="resume-plugin",
+        message_sender=build_hook_message_sender(
+            bot.client,
+            bot.config,
+            bot.runtime_paths,
+            conversation_reader=make_conversation_reader_mock(),
+        ),
+    )
+    validator = bot._ingress_validator
+    send = AsyncMock(side_effect=[delivered_matrix_event("$allowed"), delivered_matrix_event("$denied")])
+    for requester in (allowed, denied):
+        with patch("mindroom.hooks.sender.send_matrix_message", send):
+            event_id = await ctx.send_message(
+                room.room_id,
+                "restart notification",
+                trigger_dispatch=True,
+                requester_id=requester,
+                extra_content={ORIGINAL_SENDER_KEY: allowed},
+            )
+        event = nio.RoomMessageText.from_dict(
             {
                 "event_id": event_id,
-                "sender": "@mindroom_router:localhost",
+                "sender": ctx.matrix_user_id,
                 "origin_server_ts": 1234567890,
-                "content": {
-                    "msgtype": "m.text",
-                    "body": "restart notification",
-                    SOURCE_KIND_KEY: "hook_dispatch",
-                    "com.mindroom.hook_source": "hook-plugin:agent:started",
-                    **preserved,
-                },
+                "content": stamped(send.await_args.args[2], send.await_args.kwargs["provenance"]),
             },
         )
+        facts = validator.classify(event, room_id=room.room_id)
+        assert facts.run_requester_id == requester
+        assert await validator.precheck_event(room, event, facts) is (requester == allowed)
 
-    async def precheck(event: nio.RoomMessageText) -> bool:
-        facts = bot._ingress_validator.classify(event, room_id=room.room_id)
-        return await bot._turn_ingress._precheck_dispatch_event(room, event, facts)
-
-    # The same dispatch with no preserved requester passes, so the refusal below is the requester's.
-    assert await precheck(hook_dispatch("$own-hook-dispatch")) is True
-    turn_store.record_turn.assert_not_called()
-    event = hook_dispatch("$unauthorized-hook-dispatch", **{ORIGINAL_SENDER_KEY: "@unauthorized:localhost"})
-    assert await precheck(event) is False
-    turn_store.record_turn.assert_called_once_with(TurnRecord.create([event.event_id]), room_id=room.room_id)
+    turn_store.record_turn.assert_awaited_once_with(TurnRecord.create(["$denied"]), room_id=room.room_id)

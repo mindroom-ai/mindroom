@@ -719,9 +719,11 @@ ResponseResult(
 
 ### Sending messages
 
-**`await ctx.send_message(room_id, text, *, thread_id=None, extra_content=None, trigger_dispatch=False, mentions=None, wake_mentioned=True)`** sends a Matrix message and returns its event ID, or `None` when no sender is available.
+**`await ctx.send_message(room_id, text, *, thread_id=None, extra_content=None, trigger_dispatch=False, mentions=None, wake_mentioned=True, requester_id=None)`** sends a Matrix message and returns its event ID, or `None` when no sender is available.
 
 - For contexts that come from a message, the original human or configured bot-account requester is carried along, so routing, permissions, and memory attribution use that requester rather than the relaying bot.
+- A hook without an existing requester can pass the Matrix user ID of a human or configured bot account as `requester_id`, for example when resuming work for a requester it previously authenticated.
+  Passing a different requester when the context already has one raises `ValueError`, and `extra_content` cannot set the requester.
 - In `schedule:fired`, omitting `thread_id` posts to `ctx.thread_id`, while an explicit `thread_id=None` posts at room level.
 - A plain send triggers agents only when it would as a normal message, for example when it mentions an agent.
 - `@name` mentions of agents and teams in `text` mention them, unless `mentions` lists the Matrix user IDs of everyone the message mentions.
@@ -739,9 +741,12 @@ ResponseResult(
 With a `state_key`, it returns that event's content `dict`, or `None` when the event is missing or Matrix returns an error.
 Without one, it returns a `{state_key: content}` dict for every event of that type, or `None` on a Matrix error.
 
+**`await ctx.query_room_state_events(room_id, event_type)`** returns `{state_key: RoomStateEvent}` for the current events of that type, `{}` if none match, or `None` if the state could not be read.
+Import `RoomStateEvent` from `mindroom.plugin_api`; its `sender` is the Matrix sender reported by the homeserver, not a value from `content`, and its `event_id` and `origin_server_ts` are optional.
+
 **`await ctx.put_room_state(room_id, event_type, state_key, content)`** writes one room state event and returns `True` on success or `False` on a Matrix error.
 
-Both return `None` or `False` when no Matrix client is available.
+Reads return `None` and writes return `False` when no Matrix client is available.
 When the current bot gets a Matrix error, MindRoom retries the call as the MindRoom account with the highest power level in the room.
 Network errors raise in the hook.
 

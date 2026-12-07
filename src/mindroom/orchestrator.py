@@ -55,7 +55,7 @@ from mindroom.external_triggers.heartbeat import ExternalTriggerHeartbeatMonitor
 from mindroom.file_locks import release_file_lock, try_exclusive_file_lock
 from mindroom.heap_probe import freeze_startup_heap, start_heap_tasks
 from mindroom.hooks.context import ConfigReloadedContext, HookBindings, service_hook_bindings
-from mindroom.hooks.execution import emit, service_bot_ready_emission
+from mindroom.hooks.execution import emit, has_service_bot_ready_hooks, service_bot_ready_emission
 from mindroom.hooks.registry import HookRegistry, HookRegistryLifetime, HookRegistryState
 from mindroom.hooks.types import EVENT_CONFIG_RELOADED
 from mindroom.http_pool import runtime_http_pool
@@ -163,7 +163,7 @@ from .thread_export.workspace_sync import WorkspaceThreadExportDeps, WorkspaceTh
 
 if TYPE_CHECKING:
     import socket
-    from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
+    from collections.abc import Awaitable, Callable, Coroutine, Iterable, Iterator, Mapping
     from pathlib import Path
     from types import FrameType
 
@@ -1255,7 +1255,7 @@ class _MultiAgentOrchestrator:
         results.permanently_failed_entities.extend(deferred_results.permanently_failed_entities)
         return results
 
-    async def _start_runtime(self) -> None:  # noqa: PLR0915 - one ordered startup sequence
+    async def _start_runtime(self) -> None:  # noqa: C901, PLR0915 - one ordered startup sequence
         """Run the startup sequence before handing off to the sync loops."""
         self._stopping = False
         runtime_shutdown_event = self._reset_runtime_shutdown_event()
@@ -1313,7 +1313,8 @@ class _MultiAgentOrchestrator:
             # refreshes the grants.
             # Scheduled before the wait, which a reload may run in: replacing a bot ends its retry.
             self.fleet.schedule_retries(start_results.retryable_entities)
-            if self.agent_reply_memberships.needs_refresh(config):
+            needs_membership_refresh = self.agent_reply_memberships.needs_refresh(config)
+            if needs_membership_refresh:
                 set_runtime_starting("Waiting for the first Matrix sync")
                 if not await self._wait_for_first_syncs(
                     runtime_shutdown_event,
@@ -1322,8 +1323,7 @@ class _MultiAgentOrchestrator:
                 ):
                     return
 
-            # The wait above holds no apply lock; a replacement that began during it finishes before this, and
-            # none begins until startup acknowledged, reopened admission and captured the service's ready hooks.
+            # The wait above holds no apply lock; a replacement that began during it finishes before publication.
             async with apply_lock:
                 if runtime_shutdown_event.is_set():
                     return
@@ -1343,7 +1343,24 @@ class _MultiAgentOrchestrator:
                 set_runtime_ready()
                 self._runtime_ready_event.set()
                 self.turn_recovery.schedule()
+                emit_service_bot_ready = service_bot_ready_emission(self) if needs_membership_refresh else None
+                defer_service_bot_ready = not needs_membership_refresh and has_service_bot_ready_hooks(
+                    self.hook_registry,
+                )
+
+        if defer_service_bot_ready:
+            # Readiness and recovery need not wait for the room list service hooks receive.
+            if not await self._wait_for_bot_first_syncs(
+                runtime_shutdown_event,
+                started_bots,
+                deadline=first_sync_deadline,
+            ):
+                return
+            async with apply_lock:
+                if runtime_shutdown_event.is_set():
+                    return
                 emit_service_bot_ready = service_bot_ready_emission(self)
+
         # Stay alive until explicit shutdown. Hot reload replaces the fleet's sync
         # tasks, so awaiting the initial task generation would let a
         # config-triggered restart look like normal orchestrator completion.
@@ -1364,6 +1381,19 @@ class _MultiAgentOrchestrator:
         ):
             await asyncio.sleep(_FIRST_SYNC_POLL_SECONDS)
 
+    async def _wait_for_bot_first_syncs(
+        self,
+        runtime_shutdown_event: asyncio.Event,
+        started_bots: list[AgentBot],
+        *,
+        deadline: float | None = None,
+    ) -> bool:
+        """Wait for bots to sync, stop or reach the deadline; return False if shutdown interrupts the wait."""
+        return await self._wait_for_startup_step(
+            runtime_shutdown_event,
+            self._wait_for_bots_first_sync(started_bots, deadline),
+        )
+
     async def _wait_for_first_syncs(
         self,
         runtime_shutdown_event: asyncio.Event,
@@ -1376,22 +1406,30 @@ class _MultiAgentOrchestrator:
         A bot still unsynced at the first-sync deadline, however often its receive loop restarted, is left behind,
         not observing: its rooms' grants stay closed until its own loop syncs.
         """
+        if not await self._wait_for_bot_first_syncs(runtime_shutdown_event, started_bots, deadline=deadline):
+            return False
+        # Sync frames only request the rebuild; startup publication alone waits for it, at most 10 s.
+        return await self._wait_for_startup_step(
+            runtime_shutdown_event,
+            self.agent_reply_membership_sync.refresh_if_needed(self.config, self.refresh_agent_reply_memberships),
+        )
 
-        async def bots_synced_and_grants_rebuilt() -> None:
-            await self._wait_for_bots_first_sync(started_bots, deadline)
-            # Sync frames only request the rebuild; startup publication alone waits for it, at most 10 s.
-            await self.agent_reply_membership_sync.refresh_if_needed(self.config, self.refresh_agent_reply_memberships)
-
-        ready_wait = asyncio.create_task(bots_synced_and_grants_rebuilt())
+    @staticmethod
+    async def _wait_for_startup_step(
+        runtime_shutdown_event: asyncio.Event,
+        step: Coroutine[object, object, None],
+    ) -> bool:
+        """Let shutdown interrupt a startup step and drain both waiters before returning."""
+        ready_wait = asyncio.create_task(step)
         shutdown_wait = asyncio.create_task(runtime_shutdown_event.wait())
         try:
-            done, _pending = await asyncio.wait({ready_wait, shutdown_wait}, return_when=asyncio.FIRST_COMPLETED)
-            return shutdown_wait not in done
+            await asyncio.wait({ready_wait, shutdown_wait}, return_when=asyncio.FIRST_COMPLETED)
         finally:
             for task in (ready_wait, shutdown_wait):
                 if not task.done():
                     task.cancel()
             await asyncio.gather(ready_wait, shutdown_wait, return_exceptions=True)
+        return not runtime_shutdown_event.is_set()
 
     async def _refresh_running_bots(self, previous_config: Config) -> None:
         """Let each bot this reload keeps running show its presence and server state under the published config."""

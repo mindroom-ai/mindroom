@@ -5,17 +5,74 @@ from __future__ import annotations
 from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 
+from .types import RoomStateEvent
+
 if TYPE_CHECKING:
     import nio
 
-    from .types import HookRoomStatePutter, HookRoomStateQuerier
+    from .types import HookRoomStateEventsQuerier, HookRoomStatePutter, HookRoomStateQuerier
 
 __all__ = [
+    "build_hook_room_state_events_querier",
     "build_hook_room_state_putter",
     "build_hook_room_state_querier",
+    "chain_hook_room_state_events_queriers",
     "chain_hook_room_state_putters",
     "chain_hook_room_state_queriers",
 ]
+
+
+async def _query_hook_room_state_events(
+    client: nio.AsyncClient,
+    room_id: str,
+    event_type: str,
+) -> dict[str, RoomStateEvent] | None:
+    """Read matching state events and keep metadata separate from plugin-writable content."""
+    import nio  # noqa: PLC0415 - keep nio out of the plugin API import chain
+
+    resp = await client.room_get_state(room_id)
+    if isinstance(resp, nio.RoomGetStateError):
+        return None
+    events = {}
+    for ev in resp.events:
+        if (
+            isinstance(ev, dict)
+            and ev.get("type") == event_type
+            and isinstance(state_key := ev.get("state_key"), str)
+            and isinstance(sender := ev.get("sender"), str)
+            and isinstance(content := ev.get("content"), dict)
+        ):
+            event_id = ev.get("event_id")
+            ts = ev.get("origin_server_ts")
+            events[state_key] = RoomStateEvent(
+                event_type=event_type,
+                state_key=state_key,
+                sender=sender,
+                content=content,
+                event_id=event_id if isinstance(event_id, str) else None,
+                origin_server_ts=ts if isinstance(ts, int) and not isinstance(ts, bool) else None,
+            )
+    return events
+
+
+def build_hook_room_state_events_querier(client: nio.AsyncClient) -> HookRoomStateEventsQuerier:
+    """Return a state event querier bound to one Matrix client."""
+    return partial(_query_hook_room_state_events, client)
+
+
+def chain_hook_room_state_events_queriers(
+    client: nio.AsyncClient,
+    fallback: HookRoomStateEventsQuerier,
+) -> HookRoomStateEventsQuerier:
+    """Query the client's state first; fall back only on a Matrix error response."""
+
+    async def query(room_id: str, event_type: str) -> dict[str, RoomStateEvent] | None:
+        result = await _query_hook_room_state_events(client, room_id, event_type)
+        if result is not None:
+            return result
+        return await fallback(room_id, event_type)
+
+    return query
 
 
 async def _query_hook_room_state(

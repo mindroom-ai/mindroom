@@ -6513,6 +6513,63 @@ async def test_startup_maintenance_waits_for_first_syncs_when_membership_refresh
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("shutdown", [False, True], ids=["sync-completes", "shutdown-interrupts"])
+async def test_service_ready_waits_for_first_sync_without_delaying_runtime_ready(
+    tmp_path: Path,
+    *,
+    shutdown: bool,
+) -> None:
+    """Without room-based grants, readiness and recovery precede sync, but service hooks see synced room IDs."""
+    config = _runtime_bound_config(
+        Config(router=RouterConfig(access=ResponderAccessConfig(current_room_members=False))),
+        tmp_path,
+    )
+    orchestrator = _MultiAgentOrchestrator(runtime_paths=runtime_paths_for(config), config=config)
+    bot = _startable_bot("general", synced=False)
+    bot.client.rooms = {}
+    install_bots(orchestrator, {"general": bot})
+    assert not orchestrator.agent_reply_memberships.needs_refresh(config)
+    joined: list[tuple[str, ...]] = []
+    emitted = asyncio.Event()
+    room_id = "!synced:localhost"
+
+    @hook(EVENT_BOT_READY, scope="service")
+    async def on_ready(ctx: AgentLifecycleContext) -> None:
+        joined.append(ctx.joined_room_ids)
+        emitted.set()
+
+    orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([_hook_plugin("test-plugin", [on_ready])])
+    with (
+        _matrix_free_startup(orchestrator),
+        patch("mindroom.orchestrator.matrix_sync_startup_timeout_seconds", return_value=60),
+        patch.object(orchestrator.turn_recovery, "schedule", wraps=orchestrator.turn_recovery.schedule) as recovery,
+    ):
+        runtime = asyncio.create_task(orchestrator.start())
+        try:
+            await asyncio.wait_for(orchestrator.wait_until_runtime_ready(), SETTLE_TIMEOUT_SECONDS)
+            assert get_runtime_state().phase == "ready"
+            recovery.assert_called()
+            assert not bot.first_sync_complete
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(emitted.wait(), timeout=0.1)
+
+            if shutdown:
+                assert orchestrator._runtime_shutdown_event is not None
+                orchestrator._runtime_shutdown_event.set()
+                await asyncio.wait_for(runtime, SETTLE_TIMEOUT_SECONDS)
+                assert not bot.first_sync_complete
+                assert joined == []
+            else:
+                bot.client.rooms = {room_id: nio.MatrixRoom(room_id, "@mindroom_general:localhost")}
+                bot.first_sync_complete = True
+                await asyncio.wait_for(emitted.wait(), SETTLE_TIMEOUT_SECONDS)
+                assert joined == [(room_id,)]
+        finally:
+            await orchestrator.stop()
+            await asyncio.wait_for(runtime, SETTLE_TIMEOUT_SECONDS)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("replaced_during_wait", [False, True])
 async def test_unsynced_bot_shares_one_first_sync_deadline_between_readiness_and_maintenance(
     tmp_path: Path,
