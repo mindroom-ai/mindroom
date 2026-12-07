@@ -185,6 +185,7 @@ from mindroom.turn_model import TurnModel
 from mindroom.turn_origin import SenderKind, TurnIntent, classify_turn_origin
 from mindroom.turn_policy import PreparedDispatch
 from mindroom.turn_record import TurnRecord
+from mindroom.turn_restrictions import TurnRestrictions
 from mindroom.turn_store import SourcePreparation
 from tests.access_schema_support import OBSERVER_USER_ID, refresh_memberships
 from tests.approval_card_helpers import resolve_card_event
@@ -7772,9 +7773,9 @@ async def test_cold_cache_skipped_for_override(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("edit_regeneration", [False, True])
-async def test_cold_cache_skipped_for_edit_regeneration(tmp_path: Path, edit_regeneration: bool) -> None:
-    """An edit regenerates the answer the agent model just gave, so its cache is warm and no judge runs."""
+@pytest.mark.parametrize("reason", ["ordinary", "regeneration", "draft"])
+async def test_cold_cache_skips_regenerations_and_drafts(tmp_path: Path, reason: str) -> None:
+    """A regenerated or draft reply must not hand its thread's model choice to the cold-cache judge."""
     bot = _bot(tmp_path)
     coordinator = unwrap_extracted_collaborator(bot._response_runner)
     config = coordinator.deps.runtime.config
@@ -7783,10 +7784,19 @@ async def test_cold_cache_skipped_for_edit_regeneration(tmp_path: Path, edit_reg
         update={"cheap_model": "cheap", "cold_cache": ColdCacheConfig()},
     )
     select = AsyncMock(return_value="cheap")
-    request = replace(_plain_request(_target(thread_id="$event")), edit_regeneration=edit_regeneration)
+    request = _plain_request(_target(thread_id="$event"))
+    envelope = request.response_envelope
+    request = replace(
+        request,
+        edit_regeneration=reason == "regeneration",
+        response_envelope=replace(
+            envelope,
+            origin=replace(envelope.origin, restrictions=TurnRestrictions(no_tools=reason == "draft")),
+        ),
+    )
     with (
         patch("mindroom.response_runner.select_cold_cache_model", new=select),
-        patch("mindroom.response_runner.set_thread_model_override"),
+        patch("mindroom.response_runner.set_thread_model_override") as save,
     ):
         chosen = await coordinator._cold_cache_model(
             request,
@@ -7798,7 +7808,9 @@ async def test_cold_cache_skipped_for_edit_regeneration(tmp_path: Path, edit_reg
             ),
             thread_id="$event",
         )
-    assert (chosen, select.await_count) == (("default", 0) if edit_regeneration else ("cheap", 1))
+    assert (chosen, select.await_count, save.call_count) == (
+        ("cheap", 1, 1) if reason == "ordinary" else ("default", 0, 0)
+    )
 
 
 @pytest.mark.asyncio
@@ -9146,6 +9158,31 @@ def test_an_automation_turn_is_not_queued_for_memory(hook_source: str | None, fl
     )
 
     assert (queue is not None) is flushed
+
+
+@pytest.mark.parametrize("backend", ["team-file", "agent-mem0"])
+@pytest.mark.parametrize("no_tools", [False, True], ids=["ordinary", "draft"])
+def test_only_ordinary_turns_queue_team_or_mem0_memory(backend: str, *, no_tools: bool) -> None:
+    """Neither the Mem0 agent nor the file-backed team's direct memory path accepts drafts."""
+    team = backend == "team-file"
+    locked = LockedTurns(MagicMock())
+    locked.deps.runtime.config = Config(
+        agents={"mind": AgentConfig(display_name="Mind", memory_backend="file" if team else "mem0")},
+        teams={"helpers": TeamConfig(display_name="Helpers", role="Help users", agents=["mind"])} if team else {},
+    )
+
+    queue = locked.memory_persistence(
+        agent_name=["mind"] if team else "mind",
+        session_id="session",
+        execution_identity=MagicMock(),
+        prompt="Draft an update",
+        thread_history=(),
+        user_id="@user:localhost",
+        hook_source=None,
+        origin=replace(message_origin(), restrictions=TurnRestrictions(no_tools=no_tools)),
+    )
+
+    assert (queue is None) is no_tools
 
 
 @pytest.mark.asyncio

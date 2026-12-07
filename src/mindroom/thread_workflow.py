@@ -28,6 +28,7 @@ from mindroom.thread_tags import (
     RESOLVED_THREAD_TAG,
     SNOOZED_THREAD_TAG,
     THREAD_TAGS_EVENT_TYPE,
+    is_thread_tag_tombstone,
     parse_thread_tag_record,
     parse_thread_tag_state_key,
     snooze_until,
@@ -86,7 +87,7 @@ def _classify_thread_workflow(status: Mapping[str, Any], now: int) -> dict[str, 
 
 
 def _lifecycle_tags(events: Sequence[Mapping[str, Any]]) -> dict[tuple[str, str], ThreadTagRecord]:
-    """Read thread tags; per-tag events override or (`{}`) remove legacy tags."""
+    """Read thread tags; per-tag records and tombstones override legacy state."""
     legacy: dict[tuple[str, str], ThreadTagRecord] = {}
     per_tag: dict[tuple[str, str], ThreadTagRecord | None] = {}
     for event in events:
@@ -96,8 +97,7 @@ def _lifecycle_tags(events: Sequence[Mapping[str, Any]]) -> dict[tuple[str, str]
         if event.get("type") != THREAD_TAGS_EVENT_TYPE or not isinstance(content, dict):
             continue
         if (key := parse_thread_tag_state_key(state_key)) is not None:
-            record = parse_thread_tag_record(key[1], content) if content else None
-            if record is not None or not content:
+            if (record := parse_thread_tag_record(key[1], content)) is not None or is_thread_tag_tombstone(content):
                 per_tag[key] = record
         elif isinstance(state_key, str) and isinstance(tags := content.get("tags"), dict):
             for tag, value in tags.items():

@@ -309,8 +309,8 @@ async def test_only_safe_failures_replay_native_messages(
     assert [json.loads(turn)["role"] for turn in replayed] == ["user", "assistant", "user", "assistant", "user"]
     assert FAILED_TURN_NOTE in replayed[-2]
     gemini = MediaRoute(provider="gemini", upload=None)
-    sent_parts, _ = await format_contents(model.requests[1].messages, gemini, server_tool_parts=False)
-    replayed_parts, _ = await format_contents(model.requests[2].messages, gemini, server_tool_parts=False)
+    sent_parts = await format_contents(model.requests[1].messages, gemini, server_tool_parts=False)
+    replayed_parts = await format_contents(model.requests[2].messages, gemini, server_tool_parts=False)
     assert replayed_parts[: len(sent_parts)] == sent_parts
     assert [turn["role"] for turn in replayed_parts] == ["user", "model", "user", "model", "user"]
 

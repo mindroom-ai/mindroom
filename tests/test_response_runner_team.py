@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -39,6 +39,7 @@ from mindroom.teams.spec import TeamMode
 from mindroom.thread_summary.schedule import thread_summary_message_count_hint
 from mindroom.tool_system.events import StructuredStreamChunk, ToolTraceEntry
 from mindroom.turn_record import FixedReply
+from mindroom.turn_restrictions import TurnRestrictions
 from tests.bot_helpers import (
     AgentBotTestBase,
     _configured_team_test_config,
@@ -1102,11 +1103,14 @@ class TestAgentBot(AgentBotTestBase):
         assert deliver_fixed_reply.await_args.args[1] == FixedReply("not materializable")
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("no_tools", [False, True], ids=["normal", "draft-only"])
     async def test_team_generate_response_sizes_the_summary_gate_by_the_refreshed_thread(
         self,
         tmp_path: Path,
+        *,
+        no_tools: bool,
     ) -> None:
-        """A team reply hands the summary gate the size of the thread it refreshed under the lock, counting itself."""
+        """Size a normal reply's summary gate from fresh history; do not queue one for a draft-only reply."""
         thread_history = [
             _visible_message(
                 sender=f"@user{i}:localhost",
@@ -1130,6 +1134,15 @@ class TestAgentBot(AgentBotTestBase):
         effects = _record_post_response_effects(bot)
         finished = Mock()
         bot._response_runner.lifecycle_coordinator.on_response_finished = finished
+        envelope = request_envelope(
+            room_id="!test:localhost",
+            reply_to_event_id="$event",
+            thread_id="$thread",
+            prompt="Team, summarize this thread",
+            user_id="@alice:localhost",
+            agent_name=bot.agent_name,
+        )
+        envelope = replace(envelope, origin=replace(envelope.origin, restrictions=TurnRestrictions(no_tools=no_tools)))
 
         with (
             patch_response_runner_module(
@@ -1153,14 +1166,7 @@ class TestAgentBot(AgentBotTestBase):
                     # The ingress history is older than the thread the turn reads once it holds the lock.
                     thread_history=thread_history[:2],
                     user_id="@alice:localhost",
-                    response_envelope=request_envelope(
-                        room_id="!test:localhost",
-                        reply_to_event_id="$event",
-                        thread_id="$thread",
-                        prompt="Team, summarize this thread",
-                        user_id="@alice:localhost",
-                        agent_name=bot.agent_name,
-                    ),
+                    response_envelope=envelope,
                 ),
                 member_names=["general"],
                 team_mode="coordinate",
@@ -1172,7 +1178,8 @@ class TestAgentBot(AgentBotTestBase):
             MessageTarget.resolve("!test:localhost", "$thread", "$event"),
             "@alice:localhost",
         )
-        assert effects.summary_checks == [("!test:localhost", "$thread", 5)]
+        assert effects.summary_checks == ([] if no_tools else [("!test:localhost", "$thread", 5)])
+        assert effects.queued_summaries == ([] if no_tools else [("!test:localhost", "$thread", "$team-response1")])
 
     @pytest.mark.asyncio
     async def test_team_generate_response_keeps_streamed_visible_reply_when_before_response_suppresses(

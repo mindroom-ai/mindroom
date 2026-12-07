@@ -259,7 +259,7 @@ async def _reply_model_decision(
             model = await judgment_model()
         turn = await complete(
             model,
-            replace(state.request(decision_messages), tool_choice="none"),
+            replace(state.request(decision_messages), tool_choice="none", tool_free_text=False),
         )
         assert state.record.metrics is not None
         count_turn_usage(state.record.metrics, turn, model.identity)

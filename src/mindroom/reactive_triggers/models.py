@@ -296,6 +296,7 @@ class TriggerTargetSpec(BaseModel):
     thread_key_from_event: bool = False
     reopen_on_fire: bool = False
     silent: bool = False
+    draft_only: bool = False
     prompt: str = Field(min_length=1, max_length=4000)
 
     @field_validator("agent", "room_id", "prompt")
@@ -313,6 +314,9 @@ class TriggerTargetSpec(BaseModel):
     @model_validator(mode="after")
     def validate_thread_placement(self) -> TriggerTargetSpec:
         """Reject conflicting thread placement options."""
+        if self.draft_only and (self.silent or not self.reopen_on_fire):
+            msg = "Draft-only triggers require silent=False and reopen_on_fire=True."
+            raise ValueError(msg)
         if self.silent and self.new_thread:
             msg = "Silent triggers cannot use new_thread=True; target a fixed thread or the room timeline instead."
             raise ValueError(msg)
@@ -411,6 +415,7 @@ class TriggerEvent(BaseModel):
     verified_source_kind: Literal["github", "hmac", "ed25519"] | None = None
     # Only denials cross the queue, never a GitHub scope from an observed message.
     denied_capabilities: tuple[str, ...] = ()
+    no_tools: bool = False
 
     @field_validator("thread_key")
     @classmethod

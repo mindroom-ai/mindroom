@@ -13,7 +13,7 @@ import pytest
 from mindroom.cancellation import request_task_cancel
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.models import ModelConfig, ModelPricing, ToolConfigEntry
-from mindroom.constants import MATRIX_RESPONSE_EVENT_ID_METADATA_KEY
+from mindroom.constants import MATRIX_RESPONSE_EVENT_ID_METADATA_KEY, TURN_RESTRICTIONS_KEY
 from mindroom.history.interrupted_replay import is_interrupted_replay_run
 from mindroom.history.request_messages import scope_history_messages
 from mindroom.history.run_visibility import replays_in_scope
@@ -41,10 +41,12 @@ from mindroom.shell.supervisor import background_script_supervision_supported
 from mindroom.tool_jobs.instances import tool_job_instance
 from mindroom.tool_system.tool_hooks import dispatch_external_tool_hooks
 from mindroom.turn_record import SourceDisposition
+from mindroom.turn_restrictions import NO_TOOLS_DENIAL_MESSAGE, TurnRestrictions
 from mindroom.workflow_runs import start as workflow_start
 from mindroom.workflow_runs.answers import answer_question
 from mindroom.workflow_runs.models import WorkflowRunState
 from mindroom.workflow_runs.saved import save_source
+from mindroom.workflow_runs.start import authorize_direct_start
 from mindroom.workflow_runs.store import WorkflowRunStoreError
 from mindroom.workflow_runs.view import RunViews
 from tests.conftest import SETTLE_TIMEOUT_SECONDS, install_model_providers
@@ -417,8 +419,40 @@ async def test_workflow_partial_spend_survives_stop_or_cost_failure(
         assert "Stopped at the cost limit" in str(record.content)
 
 
+def _draft_request(request: ResponseRequest) -> ResponseRequest:
+    envelope = request.response_envelope
+    origin = replace(envelope.origin, restrictions=TurnRestrictions(no_tools=True))
+    return replace(request, response_envelope=replace(envelope, origin=origin))
+
+
+async def test_draft_only_reply_cannot_select_a_saved_workflow(
+    direct: tuple[_Turn, WorkflowStack],  # noqa: F811 - pytest fixture
+) -> None:
+    """Do not expose or start workflows, and persist the draft's policy with its model reply."""
+    turn, stack = direct
+    plans, _ = _planner(turn)
+    model = turn.models["default"]
+    model.turns.append(answer("Draft reply."))
+
+    await turn.runner.generate_response(_draft_request(_plain_request(_target())))
+
+    [plan] = plans
+    assert plan.available_workflows == plan.available_tools == ()
+    assert not stack.store.list_runs()
+    assert model.requests[0].tool_choice == "none"
+    [run] = turn.agent_runs()
+    policy = TurnRestrictions(no_tools=True)
+    assert run.metadata is not None
+    assert run.metadata[TURN_RESTRICTIONS_KEY] == policy.to_dict()
+    with pytest.raises(WorkflowRunStoreError, match=NO_TOOLS_DENIAL_MESSAGE):
+        await authorize_direct_start(stack.context.with_turn_restrictions(policy), {})
+
+
+@pytest.mark.parametrize("no_tools", [False, True], ids=["normal", "draft-only"])
 async def test_replay_joins_saved_run_before_plugins_and_never_reads_changed_file(
     direct: tuple[_Turn, WorkflowStack],  # noqa: F811 - pytest fixture
+    *,
+    no_tools: bool,
 ) -> None:
     """A crash between completion and delivery reuses both the reservation and the no-model record."""
     turn, stack = direct
@@ -440,12 +474,23 @@ async def test_replay_joins_saved_run_before_plugins_and_never_reads_changed_fil
     (stack.context.agent_workspace_root() / "workflows" / "report.py").unlink()
     turn.bot._reply_runtime.generation += "-replacement"
     await turn.bot._reply_runtime.start()
-    await turn.runner.generate_response(_plain_request(_target()))
-    assert len(plans) == 1
+    replay = _plain_request(_target())
+    if no_tools:
+        replay = _draft_request(replay)
+        turn.models["default"].turns.append(answer("Draft replay."))
+    await turn.runner.generate_response(replay)
+    assert len(plans) == (2 if no_tools else 1)
     assert len(stack.scripts.launched) == 1
     assert (await turn.reply()).state is ReplyState.COMPLETED
-    assert turn.homeserver.bodies.count("Saved answer") == 1
-    assert len(turn.agent_runs()) == 1
+    if no_tools:
+        assert plans[-1].available_workflows == ()
+        [request] = turn.models["default"].requests
+        assert request.tool_choice == "none"
+        assert "Draft replay." in turn.homeserver.bodies
+        assert "Saved answer" not in turn.homeserver.bodies
+    else:
+        assert turn.homeserver.bodies.count("Saved answer") == 1
+        assert len(turn.agent_runs()) == 1
 
 
 async def test_rerun_of_workflow_reply_uses_only_the_requested_model(

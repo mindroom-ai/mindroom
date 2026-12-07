@@ -19,6 +19,8 @@ from mindroom.providers.assistant_turn import ABNORMAL_STOP_REASONS, TurnTimer, 
 from mindroom.providers.extra_kwargs import sdk_request_body, settings_params
 from mindroom.providers.openai.adapter_common import (
     SDKClients,
+    native_tool_kind,
+    reject_native_tools,
     request_settings,
     uses_openai_local_tokenizer,
     with_large_fields_untyped,
@@ -486,6 +488,12 @@ class ResponsesAdapter:
                 dispatched,
                 encrypted_owner=encrypted_owner,
             )
+            if self.wire.reset_scope is not None:
+                reject_native_tools(
+                    request.tool_choice,
+                    native_tool_kind(kwargs, self.identity.id),
+                    provider=self.identity.provider,
+                )
             if injected:
                 kwargs["extra_headers"] = merge_headers(kwargs.get("extra_headers"), injected)
             if self._personal_codex and (extra := without_codex_auth_headers(kwargs.pop("extra_headers", None))):

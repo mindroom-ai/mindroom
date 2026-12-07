@@ -6,6 +6,7 @@ import time
 from dataclasses import replace
 from pathlib import Path
 from typing import Literal
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
@@ -41,6 +42,7 @@ from mindroom.hooks.enrichment import is_transient_context
 from mindroom.hooks.types import EnrichmentItem
 from mindroom.llm.events import RunFinished
 from mindroom.llm.messages import Message, system_text
+from mindroom.llm.provider import DeferredTools
 from mindroom.memory.functions import MemoryPromptParts
 from mindroom.owner_run_options import OwnerRun, OwnerRunOption, resolve_owner_run
 from mindroom.reply_turn.enrichment import absent_mentioned_entities_items
@@ -56,6 +58,7 @@ from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_access import ToolKey, UnknownToolError
+from mindroom.turn_restrictions import TurnRestrictions
 from tests.access_schema_support import membership_index, with_responder_access
 from tests.conftest import install_model_providers, prepare_agent_and_prompt_for_test, request_envelope
 from tests.identity_helpers import persist_entity_accounts
@@ -631,6 +634,47 @@ async def test_saved_minimal_mode_checks_shell_before_initial_or_rebuilt_request
             registry.resolve("Bearer " + token, now_ns=0)
     assert (primary_records_dir(root, runtime.runtime_paths) / "agent_modes.json").read_bytes() == saved_choice
     assert notes.read_text() == "Keep this workspace note."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["minimal", "standard"])
+async def test_tool_free_attempt_does_not_prepare_cli_tools(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: Literal["minimal", "standard"],
+) -> None:
+    """A draft can answer in either CLI mode even when no CLI owner is available."""
+    runtime = replace(_runtime_context(tmp_path), turn_restrictions=TurnRestrictions(no_tools=True))
+    runtime.config.agents["helper"] = AgentConfig(display_name="Helper", tools=["shell"], memory_backend="file")
+    provider = ScriptedProvider(steps=["Draft reply"])
+    provider.install(monkeypatch)
+    catalog = AsyncMock(side_effect=AssertionError("Must not prepare or connect a catalog"))
+    grant = AsyncMock(side_effect=AssertionError("Must not bind a CLI owner"))
+    connect = AsyncMock(side_effect=AssertionError("Must not connect toolkits"))
+    monkeypatch.setattr(minimal_agent, "prepare_minimal_catalog", catalog)
+    monkeypatch.setattr(ai, "bind_standard_cli", grant)
+    monkeypatch.setattr("mindroom.agent_loop.run.connect_toolkits", connect)
+    monkeypatch.setattr(agents, "standard_cli_eligible", lambda *_args, **_kwargs: True)
+    ctx = replace(
+        _turn_context(),
+        agent_mode=mode,
+        agent_cli_in_shell=True,
+        run_id=None,
+        prompt="Draft a PR update",
+        execution_identity=runtime.execution_identity,
+    )
+
+    with tool_runtime_context(runtime):
+        reply = await ai.ai_response(ctx, runtime.runtime_paths, runtime.config)
+
+    assert reply.text == "Draft reply"
+    [request] = provider.requests
+    assert request.tools == ()
+    assert request.deferred_tools == DeferredTools()
+    assert request.tool_choice == "none"
+    catalog.assert_not_called()
+    grant.assert_not_called()
+    connect.assert_not_called()
 
 
 @pytest.mark.asyncio

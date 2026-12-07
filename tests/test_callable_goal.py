@@ -36,6 +36,7 @@ from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision
 from mindroom.event_journal.approval_continuations import ApprovalFailure
 from mindroom.final_delivery import AwaitingApproval, Completed, FinalDeliveryOutcome, TurnProgress
 from mindroom.goal_mode import GOAL_CONTINUATION_NOTICE_TEXT
+from mindroom.history.conversation_text import is_draft_run
 from mindroom.history.run_checkpoint import link_response_event, recover_interrupted_turn
 from mindroom.history.storage import remove_history_of_redacted_events
 from mindroom.history.types import HistoryScope
@@ -64,6 +65,7 @@ from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.turn_continuation import TURN_CONTINUATION_LIMIT
+from mindroom.turn_restrictions import NO_TOOLS_DENIAL_MESSAGE, TurnRestrictions
 from tests.approval_continuation_helpers import (
     approval_continuation,
     resumed_approval,
@@ -203,7 +205,17 @@ def _approval_reply(
     install_direct_response_admission(bot)
     install_runtime_journal_support(bot)
     runner = unwrap_extracted_collaborator(bot._response_runner)
-    monkeypatch.setattr(type(runner.deps.tool_runtime), "build_turn_context", Mock(return_value=runtime))
+    monkeypatch.setattr(
+        type(runner.deps.tool_runtime),
+        "build_turn_context",
+        Mock(
+            side_effect=lambda *_args, source_envelope=None, **_kwargs: (
+                runtime.with_turn_restrictions(source_envelope.origin.restrictions)
+                if source_envelope is not None
+                else runtime
+            ),
+        ),
+    )
     monkeypatch.setattr(runner.locked, "request_remains_authorized", AsyncMock(return_value=True))
     source = "$goal-source"
     request = replace(
@@ -239,6 +251,7 @@ async def _publish_goal_proposal(
     *,
     approved: bool = True,
     before_decision: Callable[[], None] | None = None,
+    resume_restrictions: TurnRestrictions | None = None,
 ) -> tuple[AgentBot, ApprovalContinuation, ResponseTurnContext, asyncio.Queue[tuple[int, dict[str, object]]]]:
     bot, request, ctx = _approval_reply(runtime, model, mode, monkeypatch)
     target = runtime.target
@@ -248,6 +261,12 @@ async def _publish_goal_proposal(
         await ai.ai_response(ctx, runtime.runtime_paths, runtime.config)
     paused = raised.value.paused
     assert paused.cli_call is None
+    if resume_restrictions is not None:
+        envelope = request.response_envelope
+        request = replace(
+            request,
+            response_envelope=replace(envelope, origin=replace(envelope.origin, restrictions=resume_restrictions)),
+        )
     async with response_span(runner, request, placeholder_event_id="$goal-reply", show_tool_calls=False):
         await runner.approvals.suspend_for_approval(
             paused,
@@ -355,12 +374,15 @@ async def test_interruption_before_goal_tool_runs_never_activates_it(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("agent_cli_api")
-async def test_minimal_native_goal_resume_publishes_next_cli_approval(
+@pytest.mark.parametrize("no_tools", [False, True], ids=["new-cli-approval", "tool-free-recovery"])
+async def test_minimal_native_goal_resume_respects_tool_policy(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     card_publication: Callable[[AgentBot], asyncio.Queue[tuple[int, dict[str, object]]]],
+    *,
+    no_tools: bool,
 ) -> None:
-    """Bash advances a claimed native card through real publication, decision, and in-place CLI claim."""
+    """A native card advances to a CLI approval only if the resumed turn still allows tools."""
     registry = TurnToolRegistry()
     runtime = _helper_runtime(tmp_path, cli_registry=registry, tools=["shell", "calculator"])
     runtime.config.tool_approval = ToolApprovalConfig(
@@ -383,15 +405,52 @@ async def test_minimal_native_goal_resume_publishes_next_cli_approval(
         return "Calculation confirmed."
 
     install_scripted_shell(monkeypatch, shell)
-    model = ScriptedModel(
-        [
-            calls(tool_call("start_goal", "goal", goal="Check the total.")),
+    follow_up = (
+        [answer("The saved call did not run.")]
+        if no_tools
+        else [
             calls(tool_call("bash", "bash", command="verify")),
             calls(tool_call("complete_goal", "receipt")),
             answer("Done."),
-        ],
+        ]
     )
-    bot, ready, _ctx, cards = await _publish_goal_proposal(runtime, model, "minimal", monkeypatch, card_publication)
+    model = ScriptedModel(
+        [calls(tool_call("start_goal", "goal", goal="Check the total.")), *follow_up],
+    )
+    bot, ready, _ctx, cards = await _publish_goal_proposal(
+        runtime,
+        model,
+        "minimal",
+        monkeypatch,
+        card_publication,
+        resume_restrictions=TurnRestrictions(no_tools=True) if no_tools else None,
+    )
+    if no_tools:
+        assert ready.cli_call is None
+        assert ready.origin.restrictions.no_tools
+        prepare_cli = AsyncMock(side_effect=AssertionError("A tool-free recovery must not prepare a catalog"))
+        open_cli = Mock(side_effect=AssertionError("A tool-free recovery must not need a CLI owner"))
+        monkeypatch.setattr(approval_execution, "minimal_attempt", prepare_cli)
+        monkeypatch.setattr(approval_execution, "response_cli_lifetime", open_cli)
+        result = await _resume_claimed(bot, ready, runtime)
+
+        assert isinstance(result.ending, Completed)
+        assert result.final_visible_body == "The saved call did not run."
+        store = create_session_storage("helper", runtime.config, runtime.runtime_paths, runtime.execution_identity)
+        resumed = store.get_run(ready.run_id)
+        assert resumed is not None
+        assert is_draft_run(resumed)
+        _, request = model.requests
+        assert request.tool_choice == "none"
+        assert request.tools == ()
+        assert NO_TOOLS_DENIAL_MESSAGE in [
+            message.get_content_string() for message in request.messages if message.role == "tool"
+        ]
+        prepare_cli.assert_not_called()
+        open_cli.assert_not_called()
+        assert cards.empty()
+        return
+
     runner = unwrap_extracted_collaborator(bot._response_runner)
     parked = _observe_cli_approval_wait(monkeypatch)
     async with resumed_approval(bot, ready) as claimed:

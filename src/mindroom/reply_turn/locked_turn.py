@@ -277,9 +277,12 @@ class LockedTurns:
         origin: TurnOrigin,
     ) -> Callable[[], None] | None:
         """Build the completed-turn Mem0 or team memory handoff, or None for a turn whose prompt is not memory."""
-        # An automation's maintenance turn, such as an unreviewed memory proposal, is not memory, and a job follow-up's
-        # prompt is MindRoom's instruction to collect the results, not conversation to extract.
-        if is_automation_hook_source(hook_source) or origin.intent is TurnIntent.JOB_FOLLOW_UP:
+        # Drafts and automated maintenance are not memory; a job follow-up prompt is an instruction to collect results.
+        if (
+            origin.restrictions.no_tools
+            or is_automation_hook_source(hook_source)
+            or origin.intent is TurnIntent.JOB_FOLLOW_UP
+        ):
             return None
         # A file-memory agent's conversation is saved by auto-flush from stored sessions; a team's goes to its shared
         # memory.

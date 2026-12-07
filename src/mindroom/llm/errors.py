@@ -102,6 +102,10 @@ class InvalidRequest(ProviderError):  # noqa: N818
     """The provider rejected the request body; retrying the same body cannot succeed."""
 
 
+class ToolFreeRequestUnsupported(ProviderError):  # noqa: N818
+    """A route cannot safely disable tools; a different route may still answer."""
+
+
 class RateLimited(ProviderError):  # noqa: N818
     """The provider throttled the request; retryable."""
 
@@ -199,7 +203,7 @@ def fails_over(error: ProviderError) -> bool:
         return True
     if isinstance(error, ContextWindowExceeded):
         return False
-    if isinstance(error, RateLimited | ProviderUnavailable | AuthenticationFailed):
+    if isinstance(error, RateLimited | ProviderUnavailable | AuthenticationFailed | ToolFreeRequestUnsupported):
         return True
     if error.already_retried:
         return True
@@ -231,6 +235,7 @@ __all__ = [
     "ProviderUnavailable",
     "RateLimited",
     "RequiredInputUnavailableError",
+    "ToolFreeRequestUnsupported",
     "WarmCacheUnavailableError",
     "fails_over",
     "incomplete_stream_error",

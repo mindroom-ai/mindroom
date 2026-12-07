@@ -57,7 +57,8 @@ def _context(
         last_touched_at=now - idle if idle is not None else None,
         now=now,
     )
-    tools = resolve_agent_tools(config, agent, config_plugins(config, paths).tools).tool_names
+    no_tools = request.response_envelope.origin.restrictions.no_tools
+    tools = () if no_tools else resolve_agent_tools(config, agent, config_plugins(config, paths).tools).tool_names
     rerun = request.rerun_of_event_id is not None
     pinned = model.overridden or mode is not None
     ordinary = not (request.edit_regeneration or request.has_media or rerun or request.quiet)
@@ -81,7 +82,7 @@ def _context(
         mode_locked=mode is not None,
         available_models=tuple(config.models),
         available_tools=tools,
-        minimal_mode_available=not minimal_mode_problems(config, paths, agent, identity),
+        minimal_mode_available=not no_tools and not minimal_mode_problems(config, paths, agent, identity),
         prompt_cache_idle_estimate=TurnPromptCacheEstimate(cache.status, cache.reason, idle),
         is_regeneration=request.edit_regeneration,
         is_rerun=rerun,

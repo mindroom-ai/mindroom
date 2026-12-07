@@ -15,6 +15,7 @@ from mindroom.ai_policy import (
     entity_ai_policy_scope,
     with_ai_policy_scope,
 )
+from mindroom.contacts.turns import is_active_remote_agent_in_room
 from mindroom.entity_resolution import current_internal_sender_ids
 from mindroom.logging_config import get_logger
 from mindroom.matrix.conversation_reads import refetched_thread_history, with_delivered_response
@@ -28,7 +29,7 @@ from mindroom.matrix.thread_forks import (
     fork_root_message,
     thread_fork_reference,
 )
-from mindroom.requester_identity import is_managed_entity_id
+from mindroom.requester_identity import is_historical_managed_entity_id, is_managed_entity_id
 from mindroom.thread_summary import schedule
 from mindroom.thread_summary.generation import (
     GeneratedSummary,
@@ -63,7 +64,7 @@ from mindroom.thread_tags import (
     parse_thread_tag_record,
     set_thread_tags_if_empty,
 )
-from mindroom.turn_restrictions import DENY_ALL, TurnRestrictions
+from mindroom.turn_restrictions import DENY_ALL, TurnRestrictions, extract_derived_turn_restrictions
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Collection, Sequence
@@ -543,8 +544,8 @@ async def _untitled_prompt(
         for message in state.ordinary_messages
         if message.event_id in prompt_event_ids or not is_managed_entity_id(message.sender, config, runtime_paths)
     ]
-    prompt_message = next((message for message in ordinary if message.event_id in prompt_event_ids), None)
-    if prompt_message is None:
+    prompts = [message for message in ordinary if message.event_id in prompt_event_ids]
+    if not prompts or any(_is_no_tools_input(message, config, runtime_paths, room_id) for message in prompts):
         return None
     # An edit keeps a message's event ID but changes its text, so the prompt
     # this title would be made from is no longer what the thread shows.
@@ -556,7 +557,20 @@ async def _untitled_prompt(
     # Resolution lives in room state, which a history read cannot see.
     if await _thread_is_resolved(client, room_id, thread_id):
         return None
-    return prompt_message
+    return prompts[0]
+
+
+def _is_no_tools_input(
+    message: ResolvedVisibleMessage,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    room_id: str,
+) -> bool:
+    """Do not generate titles or enrichment from an authenticated draft-only input."""
+    return extract_derived_turn_restrictions(message.content).no_tools and (
+        is_historical_managed_entity_id(message.sender, config, runtime_paths)
+        or is_active_remote_agent_in_room(config, runtime_paths, room_id, message.sender)
+    )
 
 
 def _summary_ai_policy_scope(
@@ -731,8 +745,8 @@ async def maybe_generate_thread_summary(  # noqa: C901, PLR0911
 ) -> None:
     """Generate an early summary, then one final title check with one-shot initial tags, then stop.
 
-    A passive pass counts only projected messages and needs at least two. With a delivered response, ``retitle``
-    summarizes regardless of count for a message that changes the subject, such as a call's notes. A pinned or
+    A passive pass counts only projected messages and needs at least two eligible inputs. With a delivered response,
+    ``retitle`` summarizes regardless of count for a message that changes the subject, such as a call's notes. A pinned or
     resolved thread keeps its title all the same. Retitles use global AI policy unless explicitly overridden.
     """
     refreshed_tag_vocabulary = await _refresh_tag_vocabulary(client, room_id, config, runtime_paths)
@@ -786,11 +800,20 @@ async def maybe_generate_thread_summary(  # noqa: C901, PLR0911
         if not retitle and state.initial_enrichment_complete:
             baselines.mark_finalized(room_id, thread_id)
             return
-        threshold = max(
-            schedule.PASSIVE_THREAD_SUMMARY_MIN_MESSAGES if delivered_response is None else 0,
-            baselines.next_threshold(room_id, thread_id, config),
-        )
-        if (not retitle or delivered_response is None) and message_count < threshold:
+        # A later eligible pass can title the thread, but the model must not see restricted inputs.
+        title_inputs = [
+            message
+            for message in state.ordinary_messages
+            if not _is_no_tools_input(message, config, runtime_paths, room_id)
+        ]
+        # The first title needs enough eligible context. Later passes compare ordinary-message counts,
+        # matching the baseline persisted on the previous title notice.
+        cadence_count = message_count if baselines.count(room_id, thread_id) > 0 else len(title_inputs)
+        passive = delivered_response is None
+        minimum_inputs = schedule.PASSIVE_THREAD_SUMMARY_MIN_MESSAGES if passive else 1
+        if len(title_inputs) < minimum_inputs or (
+            (not retitle or passive) and cadence_count < baselines.next_threshold(room_id, thread_id, config)
+        ):
             return
         if await _thread_is_resolved(client, room_id, thread_id):
             logger.debug(
@@ -822,7 +845,7 @@ async def maybe_generate_thread_summary(  # noqa: C901, PLR0911
                 entity_name=entity_name,
             )
             generated = await generate_summary(
-                state.ordinary_messages,
+                title_inputs,
                 config,
                 runtime_paths,
                 model_name=model_name,

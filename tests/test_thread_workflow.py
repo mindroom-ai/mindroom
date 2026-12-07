@@ -14,6 +14,7 @@ import pytest
 from structlog.testing import capture_logs
 
 from mindroom.config.main import Config
+from mindroom.constants import TURN_RESTRICTIONS_KEY
 from mindroom.event_sources import EventSourceRegistry
 from mindroom.external_triggers.store import ExternalTriggerStore
 from mindroom.matrix.event_types import BACKGROUND_JOBS_EVENT_TYPE
@@ -160,13 +161,18 @@ def test_room_thread_facts_reads_legacy_tags_under_per_tag_events(tmp_path: Path
         _legacy_tags("$both", {"resolved": _tag_record(), "snoozed": snooze}),
         _tag("$both", "resolved"),
         _tag("$both", "snoozed", {}),
+        _legacy_tags("$draft", {"resolved": _tag_record()}),
+        _tag("$draft", "resolved", {TURN_RESTRICTIONS_KEY: {"denied": [], "no_tools": True}}),
         _tag("$broken", "resolved", {"set_by": 5}),
         _legacy_tags("$broken", {"resolved": _tag_record()}),
+        _legacy_tags("$bad_marker", {"resolved": _tag_record()}),
+        _tag("$bad_marker", "resolved", {TURN_RESTRICTIONS_KEY: {"denied": [], "no_tools": 1}}),
     ]
     assert _facts(tmp_path, events) == {
         "$old": {"is_resolved": True, "snoozed_until_ts": _ms(2999)},
         "$both": {"is_resolved": True},
         "$broken": {"is_resolved": True},
+        "$bad_marker": {"is_resolved": True},
     }
 
 

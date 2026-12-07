@@ -2115,12 +2115,14 @@ async def test_a_stop_after_a_restart_cancels_the_reply_the_old_instance_left(tm
         sender = entity_ids(restarted.config, restarted.runtime_paths)["general"].full_id
         assert sender == restarted.client.user_id
         # The actual matcher watch_room calls for include_bots=True, on the latest visible replacement.
-        assert observed_room_message_denials(
+        observed = observed_room_message_denials(
             sender,
             replacement,
             config=restarted.config,
             runtime_paths=restarted.runtime_paths,
-        ) == (AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY)
+        )
+        assert observed.denied == frozenset({AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY})
+        assert not observed.no_tools
         assert [call.args[1] for call in restarted.client.room_redact.await_args_list] == [left.stop_button_event_id]
         assert not await restarted._reply_runtime.store.is_pending("$event")
     finally:

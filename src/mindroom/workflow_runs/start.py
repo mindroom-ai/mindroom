@@ -22,7 +22,7 @@ from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.settings import resolve_tool_settings
 from mindroom.tool_system.tool_hooks import dispatch_external_tool_hooks
 from mindroom.tool_system.worker_routing import durable_conversation_scope, serialize_tool_execution_identity
-from mindroom.turn_restrictions import TurnRestrictions
+from mindroom.turn_restrictions import NO_TOOLS_DENIAL_MESSAGE, TurnRestrictions
 from mindroom.workflow_runs.limits import WorkflowLimits, ceiling, validate_max_cost_usd
 from mindroom.workflow_runs.models import WorkflowRun, new_workflow_run_id
 from mindroom.workflow_runs.nodes import resolve_source
@@ -59,6 +59,8 @@ async def authorize_direct_start(
     arguments: dict[str, Any],
 ) -> Callable[..., Awaitable[str | None]]:
     """Apply the tool boundary for a direct start and return its terminal observer."""
+    if context.turn_restrictions.no_tools:
+        raise WorkflowRunStoreError(NO_TOOLS_DENIAL_MESSAGE)
     config, paths, agent = context.current_config, context.runtime_paths, context.agent_name
     ceiling(context)  # A run cannot retain a turn's function filter.
     kept = context.persona.tools if context.persona is not None else None

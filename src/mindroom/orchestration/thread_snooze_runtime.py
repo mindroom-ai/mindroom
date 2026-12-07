@@ -217,7 +217,8 @@ class ThreadSnoozeRuntimeCoordinator:
 
     async def is_resolved(self, room_id: str, thread_root_id: str) -> bool:
         """Return whether the thread carries the resolved tag."""
-        return await self._read_tag(room_id, thread_root_id, RESOLVED_THREAD_TAG) is not None
+        content = await self._read_tag(room_id, thread_root_id, RESOLVED_THREAD_TAG)
+        return parse_thread_tag_record(RESOLVED_THREAD_TAG, content) is not None
 
     async def clear(self, room_id: str, thread_root_id: str, until: datetime) -> SnoozeClear:
         """Remove the snooze waking at ``until`` through the first joined bot allowed to, leaving any other snooze.

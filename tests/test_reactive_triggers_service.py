@@ -8,7 +8,7 @@ import json
 import sqlite3
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -616,13 +616,15 @@ async def test_thread_tag_live_observer_transitions_edits_and_rearming(tmp_path:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["live", "restore"])
-@pytest.mark.parametrize("transition", ["added", "removed"])
+@pytest.mark.parametrize(("transition", "no_tools_claim"), [("added", False), ("removed", False), ("removed", True)])
 @pytest.mark.parametrize("author", ["human", "current", "retired", "unpersisted"])
 async def test_tag_firing_uses_physical_sender_denials(
     tmp_path: Path,
     mode: str,
     transition: Literal["added", "removed"],
     author: str,
+    *,
+    no_tools_claim: bool,
 ) -> None:
     """Both observers checkpoint the same transition and dispatch with the physical writer's restrictions."""
     config, paths = _make_config(tmp_path)
@@ -641,6 +643,8 @@ async def test_tag_firing_uses_physical_sender_denials(
     source = _tag_state_source(present=present, sender=sender, event_id="$changed")
     if present:
         source["content"]["set_by"] = current if author == "human" else _OWNER
+    if no_tools_claim:
+        source["content"][TURN_RESTRICTIONS_KEY] = TurnRestrictions(no_tools=True).to_dict()
     store = ReactiveTriggerStore(paths)
     rule = store.create_trigger(
         _thread_tag_rule(transition=transition),
@@ -664,6 +668,8 @@ async def test_tag_firing_uses_physical_sender_denials(
     [firing] = store.list_due_firings()
     assert firing.event.actor == sender
     assert firing.event.denied_capabilities == (() if author == "human" else (ALL_CAPABILITIES,))
+    no_tools = no_tools_claim and author in {"current", "retired"}
+    assert firing.event.no_tools is no_tools
     content, provenance = _build_dispatch_content(
         rule=rule,
         firing=firing,
@@ -674,7 +680,7 @@ async def test_tag_firing_uses_physical_sender_denials(
         config=config,
         runtime_paths=paths,
     )
-    expected = None if author == "human" else {"denied": [ALL_CAPABILITIES]}
+    expected = TurnRestrictions(denied=frozenset(firing.event.denied_capabilities), no_tools=no_tools).to_dict()
     assert stamped(content, provenance).get(TURN_RESTRICTIONS_KEY) == expected
 
 
@@ -2761,6 +2767,48 @@ async def test_target_access_checked_before_triage_and_claim_preserves_once_rule
 
 
 @pytest.mark.asyncio
+async def test_drain_uses_draft_only_setting_enabled_during_triage(tmp_path: Path) -> None:
+    """A pending wake uses the saved draft-only setting even if triage began without it."""
+    config, runtime_paths = _make_config(tmp_path)
+    store = ReactiveTriggerStore(runtime_paths)
+    bot = _make_fake_bot()
+    service = ReactiveTriggerService(
+        runtime_paths=runtime_paths,
+        config_provider=lambda: config,
+        bots=lambda: {"research": bot},
+        memberships=AgentReplyMembershipIndex(),
+        store=store,
+    )
+    triage = TriageSpec(instructions="Act", judgment="cheap")
+    rule = store.create_trigger(_external_event_rule(once=True, triage=triage))
+    event = _external_event()
+    assert store.enqueue_firing(rule.trigger_id, event.event_id, event)
+
+    async def enable_draft_only(
+        triaged_rule: ReactiveTriggerRecord,
+        _event: TriggerEvent,
+        **_kwargs: object,
+    ) -> TriageOutcome:
+        assert not triaged_rule.target.draft_only
+        target = triaged_rule.target.model_copy(update={"draft_only": True, "reopen_on_fire": True})
+        updated = triaged_rule.model_copy(update={"target": target})
+        assert await asyncio.to_thread(store.update_trigger, updated) is not None
+        return TriageOutcome(act=True, reason="yes")
+
+    send = AsyncMock(return_value=DeliveredMatrixEvent("$wake", {}))
+    with (
+        patch("mindroom.reactive_triggers.service.evaluate_triage", side_effect=enable_draft_only),
+        patch("mindroom.reactive_triggers.dispatch.send_matrix_message", send),
+        patch("mindroom.reactive_triggers.dispatch.reopen_thread_if_resolved", new=AsyncMock(return_value=False)),
+    ):
+        await service._drain_due_firings_once()
+
+    send.assert_awaited_once()
+    wake = stamped(send.await_args.args[2], send.await_args.kwargs["provenance"])
+    assert turn_restrictions_from_trusted_content(wake).no_tools
+
+
+@pytest.mark.asyncio
 async def test_drain_refreshes_config_per_firing_and_after_triage(tmp_path: Path) -> None:
     """Revoking a subscriber mid-batch skips later firings in the same drain, and mid-triage skips before claim."""
     config_allowed, runtime_paths = _make_config(tmp_path)
@@ -3262,9 +3310,15 @@ async def test_watch_room_filters_remote_counterparties_and_derives_denials(
 
 
 @pytest.mark.parametrize("retired", [False, True])
+@pytest.mark.parametrize("no_tools", [False, True])
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
-async def test_include_bots_derives_only_trusted_managed_message_restrictions(tmp_path: Path, *, retired: bool) -> None:
+async def test_include_bots_derives_only_trusted_managed_message_restrictions(
+    tmp_path: Path,
+    *,
+    retired: bool,
+    no_tools: bool,
+) -> None:
     """Only a managed sender carries restrictions through watch_room; a derived wake loses PR scope."""
     config = bind_runtime_paths(
         Config(
@@ -3297,6 +3351,8 @@ async def test_include_bots_derives_only_trusted_managed_message_restrictions(tm
             allowed_repos_digest=github_allowed_repos_digest(["org/repo"]),
         ),
     )
+    if no_tools:
+        restrictions = replace(restrictions, github_pr_scope=None, no_tools=True)
     wire = stamped({}, TurnSource(restrictions))
     store = ReactiveTriggerStore(runtime_paths)
     page = RoomPage(
@@ -3373,6 +3429,9 @@ async def test_include_bots_derives_only_trusted_managed_message_restrictions(tm
         "$m_legacy_helper": {AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY},
         "$m_human": set(),
     }
+    assert {firing.dedupe_key for firing in due if firing.event.no_tools} == (
+        {"$m_persisted_helper"} if no_tools else set()
+    )
     send = AsyncMock(return_value=DeliveredMatrixEvent(event_id="$wake", content_sent={}))
     with (
         patch("mindroom.reactive_triggers.dispatch.read_room_state", new=AsyncMock(return_value=snapshot)),

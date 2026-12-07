@@ -18,7 +18,7 @@ from mindroom.constants import (
     REDACTION_MAX_TEXT_INPUT_CHARS,
     TURN_INTENT_RUN_METADATA_KEY,
 )
-from mindroom.history.conversation_text import one_line, run_requester, utterances
+from mindroom.history.conversation_text import is_draft_run, one_line, run_requester, utterances
 from mindroom.history.interrupted_replay import is_interrupted_replay_run
 from mindroom.history.run_checkpoint import is_recovered_run
 from mindroom.history.run_visibility import replays_in_scope, run_in_scope
@@ -112,7 +112,8 @@ def _human_turn(
     metadata = run.metadata or {}
     intent = metadata.get(TURN_INTENT_RUN_METADATA_KEY)
     if (
-        metadata.get(AUTOMATION_ORIGIN_RUN_METADATA_KEY) is not None
+        is_draft_run(run)
+        or metadata.get(AUTOMATION_ORIGIN_RUN_METADATA_KEY) is not None
         or is_automation_hook_source(metadata.get(HOOK_SOURCE_RUN_METADATA_KEY))
         or intent not in (None, TurnIntent.USER_MESSAGE, TurnIntent.ROUTER_HANDOFF)
     ):

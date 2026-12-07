@@ -16,7 +16,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 from structlog.testing import capture_logs
 
-from mindroom.constants import ROOM_THREAD_MODE_EVENT_TYPE
+from mindroom.constants import ROOM_THREAD_MODE_EVENT_TYPE, TURN_RESTRICTIONS_KEY
 from mindroom.matrix.client_session import MindRoomAsyncClient
 from mindroom.matrix.room_thread_pages import RoomThreadsPageError
 from mindroom.matrix.room_thread_reads import (
@@ -43,6 +43,7 @@ from mindroom.thread_tags import (
     set_thread_tags_if_empty,
     snooze_until,
 )
+from tests.trigger_store_helpers import refuse_resolved_tag_write
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable
@@ -2603,7 +2604,22 @@ async def test_remove_thread_tag_with_an_expected_record_returns_when_the_tag_is
 
 
 @pytest.mark.asyncio
-async def test_reopen_thread_if_resolved_fast_path_removal_and_concurrency() -> None:
+async def test_reopen_thread_reports_homeserver_permission_refusal() -> None:
+    """A state PUT can be refused even when the preceding membership and power checks succeed."""
+    client = AsyncMock()
+    client.user_id = "@mindroom_general:localhost"
+    room, root, requester = "!room:localhost", "$thread-root:localhost", "@alice:localhost"
+    refuse_resolved_tag_write(client, room, root, requester=requester)
+
+    with pytest.raises(ThreadTagsPermissionError, match="M_FORBIDDEN"):
+        await reopen_thread_if_resolved(client, room, root, requester_user_id=requester, no_tools=True)
+
+    client.room_put_state.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("no_tools", [False, True])
+async def test_reopen_thread_if_resolved_fast_path_removal_and_concurrency(*, no_tools: bool) -> None:
     """Open/malformed threads short-circuit with zero writes; resolved threads remove with owner and expected_record."""
     thread_root = "$thread-root:localhost"
     resolved_key = _thread_tag_state_key(thread_root, "resolved")
@@ -2653,19 +2669,25 @@ async def test_reopen_thread_if_resolved_fast_path_removal_and_concurrency() -> 
 
     client.room_get_state_event.side_effect = get_state_event
     assert (
-        await reopen_thread_if_resolved(client, "!room:localhost", thread_root, requester_user_id="@alice:localhost")
+        await reopen_thread_if_resolved(
+            client,
+            "!room:localhost",
+            thread_root,
+            requester_user_id="@alice:localhost",
+            no_tools=no_tools,
+        )
         is True
     )
     client.room_put_state.assert_awaited_once()
-    assert current_events[resolved_key] == {}
+    assert current_events[resolved_key] == (
+        {TURN_RESTRICTIONS_KEY: {"denied": [], "no_tools": True}} if no_tools else {}
+    )
     assert _thread_tag_state_key(thread_root, "blocked") in current_events
 
     newer_content = {**resolved_content, "note": "re-resolved"}
     current_events[resolved_key] = newer_content
     client.room_put_state.reset_mock()
-    assert (
+    with pytest.raises(ThreadTagsError, match="still resolved"):
         await reopen_thread_if_resolved(client, "!room:localhost", thread_root, requester_user_id="@alice:localhost")
-        is False
-    )
     client.room_put_state.assert_not_awaited()
     assert current_events[resolved_key] == newer_content

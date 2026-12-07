@@ -7,7 +7,7 @@ import contextlib
 import importlib.util
 import json
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -1550,6 +1550,96 @@ class TestMaybeGenerateThreadSummary:
             if THREAD_SUMMARY_CONTENT_KEY in wire:
                 assert wire[TURN_RESTRICTIONS_KEY] == {"denied": ["*"]}
         assert not self.room_state.tags(_THREAD)
+
+    @pytest.mark.parametrize("phase", ["provisional", "after-reply", "passive"])
+    @pytest.mark.parametrize("trusted", [True, False], ids=["managed-wake", "forged-human-metadata"])
+    async def test_draft_only_inputs_produce_no_automatic_title(self, phase: str, *, trusted: bool) -> None:
+        """No hosted title model runs and no title notice can wake an include_bots room watch."""
+        config = _mock_config(first_threshold=2)
+        persist_entity_accounts(config, self.rp)
+        model = self._summarizer(_title("Trip answer"))
+        messages = _make_thread_history(1 if phase == "provisional" else 2)
+        root = messages[0]
+        messages[0] = replace(
+            root,
+            sender=entity_identity_registry(config, self.rp).current_id("router").full_id if trusted else root.sender,
+            content={**root.content, TURN_RESTRICTIONS_KEY: {"denied": [], "no_tools": True}},
+        )
+        self._history(messages)
+
+        if phase == "provisional":
+            await self._provisional(config=config)
+        elif phase == "after-reply":
+            await self._maybe_generate(config)
+        else:
+            await self._maybe_generate(config, delivered_response=None)
+
+        assert len(model.requests) == (0 if trusted else 1)
+        assert len(_sent_summaries(self.client)) == (0 if trusted else 1)
+        assert not self.room_state.tags(_THREAD)
+
+    def _draft_then_human_history(self, config: Config, count: int) -> list[ResolvedVisibleMessage]:
+        persist_entity_accounts(config, self.rp)
+        bot = entity_identity_registry(config, self.rp).current_id("router").full_id
+        history = _make_thread_history(count)
+        for index in (0, 1):
+            message = history[index]
+            text = f"Restricted draft text {index}"
+            history[index] = replace(
+                message,
+                sender=bot,
+                body=text,
+                content={**message.content, "body": text, TURN_RESTRICTIONS_KEY: {"denied": [], "no_tools": True}},
+            )
+        return history
+
+    @pytest.mark.parametrize("retitle", [False, True], ids=["later-human-turn", "explicit-retitle"])
+    async def test_later_title_pass_omits_draft_only_messages(self, *, retitle: bool) -> None:
+        """A human turn can get a title without giving the title model earlier drafts."""
+        config = _mock_config(first_threshold=2)
+        model = self._summarizer(_title("Trip answer"))
+        self._history(self._draft_then_human_history(config, 4))
+
+        await self._maybe_generate(config, retitle=retitle)
+
+        [request] = model.requests
+        assert "Restricted draft text" not in _prompt(request)
+        assert "Message 2" in _prompt(request)
+        assert [notice["summary"] for notice in _sent_summaries(self.client)] == ["Trip answer"]
+
+    async def test_mixed_thread_enrichment_is_due_at_the_persisted_baseline_plus_interval(self) -> None:
+        """The enrichment cadence uses the durable count, while both passes omit draft text."""
+        config = _mock_config(first_threshold=2, subsequent_interval=4)
+        history = self._draft_then_human_history(config, 8)
+        model = self._summarizer(_title("Trip answer"), _ThreadEnrichment(title="Trip answer", tags=["bug"]))
+        self._history(history[:4])
+
+        await self._maybe_generate(config)
+
+        (first_notice,) = _sent_summaries(self.client)
+        assert first_notice["message_count"] == 4
+        first_title = _make_summary_notice_message(
+            _THREAD,
+            message_count=first_notice["message_count"],
+            summary=first_notice["summary"],
+            initial_enrichment_complete=None,
+        )
+        # Restart: recover the count from the title in Matrix rather than the in-memory baseline.
+        self.monkeypatch.setattr(schedule, "THREAD_SUMMARY_BASELINES", _ThreadSummaryBaselines())
+        self._history([*history[:7], first_title])
+        await self._maybe_generate(config)
+        assert len(model.requests) == 1
+        assert self.room_state.tags(_THREAD) == []
+
+        self._history([*history, first_title])
+        await self._maybe_generate(config)
+
+        assert [request.output_schema for request in model.requests] == [_ThreadSummary, _ThreadEnrichment]
+        assert all("Restricted draft text" not in _prompt(request) for request in model.requests)
+        _first, final_notice = _sent_summaries(self.client)
+        assert final_notice["message_count"] == 8
+        assert final_notice["initial_enrichment_complete"] is True
+        assert self.room_state.tags(_THREAD) == ["bug"]
 
     async def test_room_title_rules_reach_every_automatic_pass(self) -> None:
         """The provisional, after-reply, and forced passes all append the room's rules to the normal instructions."""

@@ -38,6 +38,7 @@ from mindroom.logging_config import get_logger
 from mindroom.native_compaction import checkpoint_items, native_checkpoint_id, on_demand_checkpoint_item
 from mindroom.timing import timed
 from mindroom.tool_system.context_bound_streams import closing_async_stream
+from mindroom.tool_system.context_scope import turn_disallows_tools
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable
@@ -314,6 +315,9 @@ async def _request_compaction_turn(
     on_usage: SummaryUsageRecorder | None,
 ) -> ModelTurn:
     """Bound one compaction request and persist usage before the caller validates the result."""
+    # Portable summaries build a fresh request, and any fallback may have its own hosted tools.
+    if turn_disallows_tools():
+        request = request.without_tools()
     provider_done: asyncio.Future[None] = asyncio.get_running_loop().create_future()
     response_task = asyncio.create_task(
         _request_summary(model, request, provider_done, on_usage),

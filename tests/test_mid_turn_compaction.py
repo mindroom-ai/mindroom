@@ -3114,8 +3114,8 @@ async def _assert_meter_wire_prefix(first: ModelRequest, second: ModelRequest, n
     assert response["input"][-1]["content"] == notice.content
 
     route = MediaRoute("Gemini", upload=None)
-    before, _ = await format_contents(first.messages, route, server_tool_parts=False)
-    after, _ = await format_contents(second.messages, route, server_tool_parts=False)
+    before = await format_contents(first.messages, route, server_tool_parts=False)
+    after = await format_contents(second.messages, route, server_tool_parts=False)
     assert after[: len(before)] == before
     [text, result] = after[-1]["parts"]
     assert text == {"text": notice.content}

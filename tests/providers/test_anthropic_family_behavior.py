@@ -2066,8 +2066,8 @@ async def test_tool_choice_is_left_out_of_a_request_without_tools(tmp_path: Path
     """The API rejects a tool choice without tools, so a decision request that offers none sends no choice."""
     wire = Wire(sse_reply([{"type": "text", "text": "{}"}]))
     await claude_turn(
-        route_provider("anthropic", tmp_path, wire),
-        ModelRequest(messages=_user(), tool_choice="none"),
+        route_provider("anthropic", tmp_path, wire, extra_kwargs={"request_params": {"tool_choice": {"type": "any"}}}),
+        ModelRequest(messages=_user()).without_tools(),
     )
     assert "tool_choice" not in wire.body()
 
@@ -2092,7 +2092,7 @@ async def test_claude_native_tools_cannot_execute_during_decision(tmp_path: Path
         request_params["mcp_servers"] = [{"type": "url", "url": "https://example.com/mcp", "name": "remote"}]
         extra_kwargs["betas"] = ["mcp-client-2025-04-04"]
     else:
-        request_params["extra_body"] = {"tool_choice": {"type": "auto"}}
+        request_params["extra_body"] = {"tool_choice": {"type": "any"}}
         tools = [
             ToolSpec(
                 name="lookup",
@@ -2108,8 +2108,16 @@ async def test_claude_native_tools_cannot_execute_during_decision(tmp_path: Path
 
     decision, reply = wire.body(0), wire.body(1)
     assert decision["tool_choice"] == {"type": "none"}
-    assert reply["tool_choice"] == {"type": "auto"}
+    assert reply["tool_choice"] == {"type": "any" if native_source == "function_extra_body" else "auto"}
     assert (decision.get("tools"), decision.get("mcp_servers")) == (reply.get("tools"), reply.get("mcp_servers"))
+
+    await claude_turn(provider, ModelRequest(messages=_user(), tools=tools).without_tools())
+    draft = wire.body(2)
+    if native_source == "function_extra_body":
+        assert not draft.get("tools")
+        assert "tool_choice" not in draft
+    else:
+        assert draft["tool_choice"] == {"type": "none"}
 
 
 @pytest.mark.asyncio

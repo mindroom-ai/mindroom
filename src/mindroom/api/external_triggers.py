@@ -36,6 +36,7 @@ from mindroom.external_triggers.auth import (
     verify_trigger_request,
 )
 from mindroom.external_triggers.executor import (
+    ExternalTriggerReopenPermissionError,
     execute_external_trigger,
     is_external_trigger_owner_joined_target_room,
     post_external_trigger_notice,
@@ -158,6 +159,8 @@ async def post_external_trigger(trigger_id: str, request: Request) -> ExternalTr
                 runtime_paths=runtime_paths,
                 target_bot=target_bot,
             )
+    except ExternalTriggerReopenPermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ResponseAdmissionRefusedError as exc:
         raise HTTPException(status_code=503, detail="External trigger runtime is not available") from exc
 

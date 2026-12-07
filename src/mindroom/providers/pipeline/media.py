@@ -33,6 +33,7 @@ from mindroom.llm.errors import (
     ContextWindowExceeded,
     InvalidRequest,
     ProviderError,
+    ToolFreeRequestUnsupported,
 )
 from mindroom.llm.media import VIEWED_IMAGE_ID_PREFIX, File, rendered_label
 from mindroom.llm.messages import media_items
@@ -376,6 +377,7 @@ async def media_fallback_stream(
             request.overrides.transient_retries != "pipeline"
             or state.sent_broad
             or not remaining
+            or isinstance(error, ToolFreeRequestUnsupported)
             or error.retryable
             or error.already_retried
             or error.code in _NOT_MEDIA_RELATED_CODES
