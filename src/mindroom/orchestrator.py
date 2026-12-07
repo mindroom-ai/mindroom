@@ -1415,19 +1415,6 @@ class _MultiAgentOrchestrator:
         ):
             await asyncio.sleep(_FIRST_SYNC_POLL_SECONDS)
 
-    async def _wait_for_bot_first_syncs(
-        self,
-        runtime_shutdown_event: asyncio.Event,
-        started_bots: list[AgentBot],
-        *,
-        deadline: float | None = None,
-    ) -> bool:
-        """Wait for bots to sync, stop or reach the deadline; return False if shutdown interrupts the wait."""
-        return await self._wait_for_startup_step(
-            runtime_shutdown_event,
-            self._wait_for_bots_first_sync(started_bots, deadline),
-        )
-
     async def _wait_for_first_syncs(
         self,
         runtime_shutdown_event: asyncio.Event,
@@ -1440,7 +1427,10 @@ class _MultiAgentOrchestrator:
         A bot still unsynced at the first-sync deadline, however often its receive loop restarted, is left behind,
         not observing: its rooms' grants stay closed until its own loop syncs.
         """
-        if not await self._wait_for_bot_first_syncs(runtime_shutdown_event, started_bots, deadline=deadline):
+        if not await self._wait_for_startup_step(
+            runtime_shutdown_event,
+            self._wait_for_bots_first_sync(started_bots, deadline),
+        ):
             return False
         # Sync frames only request the rebuild; startup publication alone waits for it, at most 10 s.
         return await self._wait_for_startup_step(

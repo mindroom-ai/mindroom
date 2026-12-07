@@ -56,6 +56,7 @@ from mindroom.hooks.types import (
     EVENT_AGENT_STARTED,
     EVENT_APPROVAL_DECIDED,
     EVENT_APPROVAL_REQUESTED,
+    EVENT_BOT_READY,
     EVENT_COMPACTION_AFTER,
     EVENT_MESSAGE_ENRICH,
     EVENT_MESSAGE_RECEIVED,
@@ -69,6 +70,7 @@ from mindroom.hooks.types import HookMessageSender as SenderAlias
 from mindroom.inbound_turn_normalizer import DispatchPayload
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_visible_messages import resolve_latest_visible_messages
+from mindroom.matrix.identity import managed_account_key
 from mindroom.matrix.provenance import stamped
 from mindroom.matrix.state import MatrixState
 from mindroom.matrix.users import INTERNAL_USER_ACCOUNT_KEY, AgentMatrixUser
@@ -621,6 +623,33 @@ async def test_requesterless_hook_rejects_invalid_and_managed_requesters(tmp_pat
     with pytest.raises(ValueError, match="requester_id must"):
         await ctx.send_message("!room:localhost", "resume", requester_id=cast("str", requester))
     sender.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_requesterless_hook_rejects_persisted_retired_managed_account(tmp_path: Path) -> None:
+    """Removing a bot from config does not let a startup hook act for it as if it were human."""
+    config = _config(tmp_path)
+    paths = runtime_paths_for(config)
+    state = MatrixState.load(runtime_paths=paths)
+    state.add_account(managed_account_key("retired"), "former_builder", TEST_PASSWORD, domain="localhost")
+    save_matrix_state(state, paths)
+    room_id = "!room:localhost"
+    sender = AsyncMock()
+    ctx = AgentLifecycleContext(
+        EVENT_BOT_READY,
+        config,
+        paths,
+        "restart",
+        entity_name="code",
+        entity_type="agent",
+        rooms=(room_id,),
+        matrix_user_id="@mindroom_code:localhost",
+        message_sender=sender,
+    )
+
+    with pytest.raises(ValueError, match="not a managed MindRoom account"):
+        await ctx.send_message(room_id, "resume", requester_id="@former_builder:localhost", trigger_dispatch=True)
+    sender.assert_not_called()
 
 
 @pytest.mark.asyncio

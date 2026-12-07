@@ -14,7 +14,12 @@ from typing import TYPE_CHECKING, Any, Literal
 from mindroom.constants import HOOK_MESSAGE_RECEIVED_DEPTH_KEY, ORIGINAL_SENDER_KEY, ROUTER_AGENT_NAME
 from mindroom.logging_config import get_logger
 from mindroom.matrix.identity import try_parse_historical_matrix_user_id
-from mindroom.requester_identity import is_access_checked_requester_id, is_managed_entity_id, mindroom_user_id
+from mindroom.requester_identity import (
+    is_access_checked_requester_id,
+    is_historical_managed_entity_id,
+    is_managed_entity_id,
+    mindroom_user_id,
+)
 from mindroom.response_admission import ResponseAdmissionRefusedError
 from mindroom.runtime_protocols import SupportsClientConfigOrchestrator  # noqa: TC001
 from mindroom.tool_system.events import tool_args_chat_preview
@@ -1267,6 +1272,7 @@ def _requester_id_for_hook_send(context: HookContext, requester_id: str | None) 
         if (
             not is_access_checked_requester_id(parsed, context.config, context.runtime_paths)
             or is_managed_entity_id(parsed, context.config, context.runtime_paths)
+            or is_historical_managed_entity_id(parsed, context.config, context.runtime_paths)
             or parsed == mindroom_user_id(context.config, context.runtime_paths)
         ):
             msg = "Hook requester_id must identify a human or configured bot account, not a managed MindRoom account"
