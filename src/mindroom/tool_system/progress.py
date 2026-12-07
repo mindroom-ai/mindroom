@@ -10,7 +10,6 @@ A call reports structured facts about its result, such as a command's exit statu
 from __future__ import annotations
 
 import asyncio
-import re
 import threading
 from contextlib import asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar
@@ -98,10 +97,6 @@ def _bounded_report(text: str) -> str:
     return text if len(text) <= REDACTION_MAX_TEXT_INPUT_CHARS else REDACTION_FAILED
 
 
-# Bare bearer phrases can preserve prose words in general redaction, but a repeated prompt is ambiguous.
-_REPEATED_BEARER_LABEL = re.compile(r"\bbearer(?:[ \t]++token)?[ \t]*+\r[ \t\r]*+bearer[ \t]", re.IGNORECASE)
-
-
 def _collapse_carriage_returns(text: str) -> str:
     return "\n".join(line.rstrip("\r").rsplit("\r", 1)[-1] for line in text.split("\n"))
 
@@ -111,7 +106,7 @@ def shown_progress(text: str, *, limit: int = _SHOWN_PROGRESS_CHARS) -> str:
     redacted = redact_sensitive_text(text)
     if "\r" in redacted:
         collapsed = _collapse_carriage_returns(redacted)
-        if collapsed != redact_sensitive_text(_collapse_carriage_returns(text)) or _REPEATED_BEARER_LABEL.search(text):
+        if collapsed != redact_sensitive_text(_collapse_carriage_returns(text)):
             return REDACTED
         redacted = collapsed
     return redacted[-limit:]

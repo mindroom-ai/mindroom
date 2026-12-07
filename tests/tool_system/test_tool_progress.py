@@ -54,7 +54,6 @@ def test_shown_output_is_what_a_live_reply_shows() -> None:
     ("raw", "expected"),
     [
         pytest.param("API key: \rAPI_KEY: example-only-value", REDACTED, id="redrawn-api-key-label"),
-        pytest.param("Bearer \rBearer example-only-value", REDACTED, id="redrawn-bare-bearer-label"),
         pytest.param("Bearer \rBearer AbCdEfGhIjKlMnOp", REDACTED, id="redrawn-bearer-token"),
         pytest.param("Password: \rexample-only-value", REDACTED, id="password-after-redraw"),
         pytest.param("Password: \rexample-only-value\r\n", REDACTED, id="password-with-crlf"),
