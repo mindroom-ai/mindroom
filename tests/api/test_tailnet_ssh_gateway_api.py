@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import socket
 import threading
 import time
 from contextlib import asynccontextmanager, nullcontext
@@ -54,6 +53,7 @@ from mindroom.worker_computer.sessions import ComputerSessionStore
 from mindroom.workers.backend import WorkerBackend
 from mindroom.workers.models import WorkerMaintenanceResult, WorkerSpec, WorkerSshEndpoint
 from tests.conftest import SETTLE_TIMEOUT_SECONDS
+from tests.listener_helpers import record_listener_sockets
 from tests.test_computer_sessions import authorized_target
 
 if TYPE_CHECKING:
@@ -455,10 +455,12 @@ async def test_listener_is_off_without_token_and_refuses_the_api_port(
     api_app: FastAPI,
     tmp_path: Path,
     unused_tcp_port_factory: Callable[[], int],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The listener serves only while the primary has the gateway's token, and never on another listener's port."""
     app_state(api_app).tailnet_ssh_status = None
     port, api_port = unused_tcp_port_factory(), unused_tcp_port_factory()
+    created = record_listener_sockets(monkeypatch)
 
     def listener(**env: str) -> Any:  # noqa: ANN401
         return serve_tailnet_ssh_gateway_listener(
@@ -472,8 +474,7 @@ async def test_listener_is_off_without_token_and_refuses_the_api_port(
     async with listener(**{_PORT_ENV: str(port)}):
         assert _status(api_app) is None
         assert active_tailnet_ssh_worker_keys(api_app) == frozenset()
-        with pytest.raises(ConnectionRefusedError):
-            socket.create_connection(("127.0.0.1", port), timeout=1).close()
+    assert created == []
 
     for taken in ({_PORT_ENV: str(api_port)}, {_PORT_ENV: str(port), "MINDROOM_SCRIPT_GATEWAY_PORT": str(port)}):
         with pytest.raises(ValueError, match=_PORT_ENV):
@@ -489,7 +490,10 @@ async def test_listener_is_off_without_token_and_refuses_the_api_port(
             [row] = response.json()
             assert row["allowed_logins"] == ["alice@github"]
     assert _status(api_app) is None
-    socket.create_server(("127.0.0.1", port)).close()
+    [(sock, bound_port)] = created
+    assert bound_port == port
+    assert sock.fileno() == -1
+    assert not any(task.get_name() == "tailnet_ssh_gateway_listener" for task in asyncio.all_tasks())
 
 
 @pytest.mark.asyncio
