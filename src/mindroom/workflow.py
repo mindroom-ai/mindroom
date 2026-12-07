@@ -1071,7 +1071,8 @@ class state:  # noqa: N801 - public SDK namespace.
         """Write a JSON value under *key* and return None when unconditional.
 
         With *expected_version*, create only if absent (0) or update only on a match (>0).
-        Return {key, saved, version}, with conflict=True and the current value if not saved.
+        Return {key, saved, version} on success or {key, saved: False, conflict: True, version} on conflict.
+        On conflict, call state.get_versioned(key) again before retrying.
         """
         _current_lane("state")
         json.dumps(value, allow_nan=False)

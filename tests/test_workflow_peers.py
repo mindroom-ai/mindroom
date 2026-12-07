@@ -268,7 +268,7 @@ async def test_state_write_is_not_reapplied_on_resume_over_a_newer_value(stack: 
     conflict = write | {"value": "ignored"}
     missing = {"found": False, "value": None, "version": 0}
     saved = {"key": key, "saved": True, "version": 1}
-    rejected = {"key": key, "saved": False, "conflict": True, "version": 1, "value": "initial"}
+    rejected = {"key": key, "saved": False, "conflict": True, "version": 1}
     assert await stack.result("@0", "state", read) == missing
     assert await stack.result("@1", "state", write) == saved
     assert await stack.result("@2", "state", conflict) == rejected
@@ -291,6 +291,41 @@ async def test_state_write_is_not_reapplied_on_resume_over_a_newer_value(stack: 
         "value": "updated",
         "version": 2,
     }
+
+
+@pytest.mark.asyncio
+async def test_resume_after_migration_separates_versioned_calls_from_orphaned_receipts(stack: WorkflowStack) -> None:
+    """An edited resume cannot inherit a v4 receipt from before the matching node was saved."""
+    run_id = stack.run_id
+    key = "phase"
+    old_read = {"found": True, "value": "earlier"}
+    old_write = {"key": key, "saved": True}
+    await stack.finish_attempt(error="interrupted")
+    with stack.store.write_transaction() as conn:
+        conn.execute("ALTER TABLE workflow_state DROP COLUMN version")
+        conn.execute("UPDATE workflow_schema SET version = 4")
+        conn.execute("INSERT INTO workflow_state VALUES (?, ?, ?)", (run_id, key, '"latest"'))
+        conn.executemany(
+            "INSERT INTO workflow_peer_calls VALUES (?, ?, ?)",
+            [(run_id, f"@{i}:1", json.dumps(result)) for i, result in enumerate((old_read, old_write) * 2)],
+        )
+
+    await stack.restart()
+    await stack.resume(run_id)
+    assert await stack.result("@0", "state", {"op": "get", "key": key}) == old_read
+    assert await stack.result("@1", "state", {"op": "set", "key": key, "value": "earlier"}) == old_write
+    assert await stack.result("@2", "state", {"op": "get_versioned", "key": key}) == {
+        "found": True,
+        "value": "latest",
+        "version": 1,
+    }
+    assert await stack.result("@3", "state", {"op": "set", "key": key, "value": "earlier", "expected_version": 0}) == {
+        "key": key,
+        "saved": False,
+        "conflict": True,
+        "version": 1,
+    }
+    assert peers.all_state(stack.store, run_id) == {key: "latest"}
 
 
 @pytest.mark.asyncio
@@ -589,7 +624,7 @@ async def test_child_tools_expose_versioned_shared_state(stack: WorkflowStack) -
         {"key": key, "saved": True, "version": 1},
         {"key": key, "found": True, "value": "draft", "version": 1},
         {"key": key, "saved": True, "version": 2},
-        {"key": key, "saved": False, "conflict": True, "version": 2, "value": "ready"},
+        {"key": key, "saved": False, "conflict": True, "version": 2},
         {key: "ready"},
     ]
 

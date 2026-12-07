@@ -1451,7 +1451,6 @@ def test_shared_state_only_one_concurrent_writer_wins(
         "saved": False,
         "conflict": True,
         "version": expected + 1,
-        "value": winner,
     }
     assert peers.get_state(store, _RUN_A, op_id="all") == {"phase": winner}
 
@@ -1469,6 +1468,20 @@ def test_shared_state_only_one_concurrent_writer_wins(
         "value": "latest",
         "version": new_version,
     }
+
+
+def test_script_state_receipts_distinguish_edited_requests(open_store: OpenStore, tmp_path: Path) -> None:
+    """Without a saved node, the same request retries once, but edited arguments get a distinct receipt."""
+    store = open_store(tmp_path / "workflow.sqlite3")
+    store.reserve_run(_run())
+    call = {"op": "set", "key": "phase", "value": "draft", "expected_version": 0}
+    first = True, {"key": "phase", "saved": True, "version": 1}
+    second = True, {"key": "phase", "saved": True, "version": 2}
+    assert peers.script_op(store, _RUN_A, "@0", 1, "state", call) == first
+    edited = call | {"value": "ready", "expected_version": 1}
+    assert peers.script_op(store, _RUN_A, "@0", 1, "state", edited) == second
+    assert peers.script_op(store, _RUN_A, "@0", 1, "state", dict(reversed(tuple(call.items())))) == first
+    assert peers.all_state(store, _RUN_A) == {"phase": "ready"}
 
 
 @pytest.mark.parametrize("expected_version", [True, False, -1, 1.0, "1"])

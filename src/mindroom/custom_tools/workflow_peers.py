@@ -107,8 +107,8 @@ class WorkflowPeerTools(Toolkit):
             "waits of 10 to 30 s in a bounded loop) to talk with peers by name ('*' for all live peers, "
             "'script' for the script), list_peers() to inspect peers, get_shared_state()/set_shared_state() "
             "for shared JSON values (pass values directly; don't json.dumps them). If peers can write the same key, "
-            "read its version and pass it as expected_version when writing. On conflict, recompute from the "
-            "returned value and version before trying a new write."
+            "read its version and pass it as expected_version when writing. On conflict, read it again with "
+            "get_shared_state(key) before retrying."
         )
         if human_questions:
             instructions += " Use ask_user(question, options=None) to ask the requester."
@@ -160,7 +160,8 @@ class WorkflowPeerTools(Toolkit):
         """Write a JSON value directly (up to 1 MiB); return {key, saved: true, version} on success.
 
         Use expected_version=0 to create only if absent, a positive version to update only on a match,
-        or omit it for last-write-wins. On conflict returns {key, saved: false, conflict: true, version, value}.
+        or omit it for last-write-wins. On conflict returns {key, saved: false, conflict: true, version};
+        read the key again with get_shared_state(key) before retrying.
         """
         args = {"key": key, "value": value}
         # Keep the same operation ID for retries of unconditional writes recorded before versioning.

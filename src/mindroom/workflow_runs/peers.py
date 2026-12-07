@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from mindroom.redaction import redact_sensitive_text
 from mindroom.workflow_runs.models import LIVE_NODE_STATES, WorkflowNode
+from mindroom.workflow_runs.replay import node_digest
 from mindroom.workflow_runs.store import WorkflowRunStore, WorkflowRunStoreError, redact_json_text
 
 if TYPE_CHECKING:
@@ -136,11 +137,6 @@ def _all_state_rows(conn: sqlite3.Connection, run_id: str) -> dict[str, object]:
     return {r["key"]: json.loads(r["value_json"]) for r in conn.execute(q, (run_id,)).fetchall()}
 
 
-def _state_row(conn: sqlite3.Connection, run_id: str, key: str) -> sqlite3.Row | None:
-    q = "SELECT version, value_json FROM workflow_state WHERE run_id = ? AND key = ?"
-    return conn.execute(q, (run_id, key)).fetchone()
-
-
 def send(store: WorkflowRunStore, run_id: str, *, op_id: str, sender: NodeRef, to: str, text: str) -> dict[str, object]:
     """Send one message in one transaction keyed by *op_id*; freeze `*` recipients at send time."""
     if not to:
@@ -221,7 +217,8 @@ def get_state(store: WorkflowRunStore, run_id: str, *, op_id: str, key: str | No
     def _effect(conn: sqlite3.Connection) -> dict[str, object]:
         if key is None:
             return _all_state_rows(conn, run_id)
-        row = _state_row(conn, run_id, key)
+        q = "SELECT version, value_json FROM workflow_state WHERE run_id = ? AND key = ?"
+        row = conn.execute(q, (run_id, key)).fetchone()
         if row is None:
             return {"found": False, "value": None, "version": 0}
         return {"found": True, "value": json.loads(row["value_json"]), "version": row["version"]}
@@ -250,16 +247,12 @@ def set_state(
     def _effect(conn: sqlite3.Connection) -> dict[str, object]:
         # _once holds BEGIN IMMEDIATE across the comparison, write, and recording of the outcome.
         if expected_version is not None:
-            row = _state_row(conn, run_id, key)
+            # A child can be allowed to write without being allowed to read the value.
+            q = "SELECT version FROM workflow_state WHERE run_id = ? AND key = ?"
+            row = conn.execute(q, (run_id, key)).fetchone()
             version = 0 if row is None else row["version"]
             if expected_version != version:
-                return {
-                    "key": key,
-                    "saved": False,
-                    "conflict": True,
-                    "version": version,
-                    "value": None if row is None else json.loads(row["value_json"]),
-                }
+                return {"key": key, "saved": False, "conflict": True, "version": version}
         q = (
             "INSERT INTO workflow_state (run_id, key, value_json) VALUES (?, ?, ?) ON CONFLICT(run_id, key) "
             "DO UPDATE SET value_json = excluded.value_json, version = workflow_state.version + 1 RETURNING version"
@@ -292,6 +285,11 @@ def script_op(
     args: dict[str, object],
 ) -> tuple[bool, object]:
     """Run one script `send`, `state`, or immediate `inbox` node; return `(completed, result)`."""
+    # LEGACY_COMPAT: Replay original script peer calls after an upgrade.
+    # Legacy format: Receipts keyed by node key and generation can outlive a crash before the node is saved.
+    # Last legacy release: v2026.12.220; schema v5 adds version-aware calls.
+    # Handling: Keep IDs for original calls; suffix new calls with their request digest to avoid collisions.
+    # Coverage: tests/test_workflow_peers.py::test_resume_after_migration_separates_versioned_calls_from_orphaned_receipts.
     op_id = f"{key}:{gen}"
     if kind == "send":
         to, text = str(args.get("to") or ""), str(args.get("text") or "")
@@ -303,6 +301,9 @@ def script_op(
         got = read_call(store, run_id, op_id=op_id, reader=reader, names=("script",), record_empty=wait <= 0)
         return (True, got) if got is not None else (False, wait)
     op, state_key = args.get("op"), str(args.get("key") or "")
+    expected_version = cast("int | None", args.get("expected_version"))
+    if op == "get_versioned" or (op == "set" and expected_version is not None):
+        op_id = f"{op_id}:{node_digest(kind, args)}"
     if op in ("get", "get_versioned"):
         return True, get_state(store, run_id, op_id=op_id, key=state_key)
     if op == "set":
@@ -312,7 +313,7 @@ def script_op(
             op_id=op_id,
             key=state_key,
             value=args.get("value"),
-            expected_version=cast("int | None", args.get("expected_version")),
+            expected_version=expected_version,
         )
     msg = f"Unknown state operation '{op}'."
     raise WorkflowRunStoreError(msg)

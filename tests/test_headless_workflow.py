@@ -189,7 +189,7 @@ def main(args):
     assert state.get(key, 42) == 42
     assert state.get_versioned(key) == {"found": False, "value": None, "version": 0}
     assert state.set(key, 7, expected_version=3) == {
-        "key": key, "saved": False, "conflict": True, "version": 0, "value": None,
+        "key": key, "saved": False, "conflict": True, "version": 0,
     }
     try:
         state.set(key, 7, expected_version=True)

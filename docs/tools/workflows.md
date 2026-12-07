@@ -397,7 +397,8 @@ A missing key has `found: false`, `value: null`, and `version: 0`; a key that st
 Both `state.set(key, value, expected_version=...)` and `set_shared_state` accept `0` to create only if absent or a positive integer to update only on a match.
 Pass the JSON value directly, not a `json.dumps` string.
 A successful write reports `{key, saved: true, version}` with the new version: `1` for a new key, or one higher for an update.
-On conflict, nothing is overwritten and you receive `{key, saved: false, conflict: true, version, value}`; recompute from that value and version before starting a new write.
+On conflict, nothing is overwritten and you receive `{key, saved: false, conflict: true, version}`.
+Before retrying, read the key again with `state.get_versioned(key)` or `get_shared_state(key)` and recompute the update from the returned value and version.
 Omit `expected_version` for last-write-wins, in which case `state.set` still returns `None`.
   Graph frames and the finished run card carry message-count `edges` (`{"from", "to", "kind": "message", "count"}`) and bounded, redacted peer message previews (`messages`), plus bounded, redacted result `preview` text on completed `agent`, `turn` and `tool` nodes; `shared_state` never enters the workflow graph or run card.
   Peer tool calls and results appear in the room's Sub-agents feed like any tool call (redacted and capped), and `workflow_read(action="get", run_id=..., messages=True)` returns the full uncapped message history and shared state to the run's owner.
