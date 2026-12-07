@@ -106,6 +106,35 @@ def test_a_call_streams_its_progress_and_keepalives_before_its_result(
     assert frames[-1] == _result("done")
 
 
+def test_execute_refuses_protocol_17_without_streaming_progress(
+    runner: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The old progress contract is refused before the runner starts an execution stream."""
+
+    async def entrypoint() -> str:
+        report_tool_progress("unexpected progress")
+        return "done"
+
+    _fake_tool(monkeypatch, entrypoint)
+    response = runner.post(
+        _EXECUTE,
+        headers=_HEADERS,
+        json={"protocol": 17, "tool_name": "fake", "function_name": "call"},
+    )
+
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "application/json"
+    assert response.json() == {
+        "ok": False,
+        "failure_kind": "worker",
+        "error": (
+            f"The primary speaks worker protocol 17, this worker {WORKER_PROTOCOL_VERSION}; "
+            "run the same MindRoom release on both."
+        ),
+    }
+
+
 def test_http_progress_reaches_the_primary_intact_at_the_scan_budget(
     runner: TestClient,
     monkeypatch: pytest.MonkeyPatch,
