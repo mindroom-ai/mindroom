@@ -10,6 +10,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal
 
 from mindroom.background_tasks import create_background_task
+from mindroom.constants import REDACTION_MAX_TEXT_INPUT_CHARS
 from mindroom.delegation.state import (
     TERMINAL_CHILD_STATUSES,
     caller_tool_call_id,
@@ -19,7 +20,7 @@ from mindroom.delegation.state import (
 from mindroom.logging_config import get_logger
 from mindroom.redaction import REDACTION_FAILED, redact_sensitive_text
 from mindroom.tool_system.events import ToolTraceEntry, format_tool_completed_event, format_tool_started_event
-from mindroom.tool_system.progress import MAX_PROGRESS_REPORT_CHARS, append_bounded_text, shown_progress
+from mindroom.tool_system.progress import append_bounded_text, shown_progress
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -246,7 +247,7 @@ class _SubagentActivity:
                 index += 1
                 continue
             remaining = total - len(self._items[index].text)
-            if total <= MAX_PROGRESS_REPORT_CHARS and remaining < _MAX_TEXT_CHARACTERS:
+            if total <= REDACTION_MAX_TEXT_INPUT_CHARS and remaining < _MAX_TEXT_CHARACTERS:
                 break
             del self._items[index]
             total = remaining
