@@ -3876,9 +3876,11 @@ async def test_proxy_shell_extra_env_passthrough_survives_sandbox_runner_rebuild
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("include_primary_bin", [False, True])
 async def test_proxy_shell_path_prepend_survives_sandbox_runner_rebuild(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    include_primary_bin: bool,
 ) -> None:
     """Configured shell_path_prepend should survive proxy forwarding and runner rebuilds."""
     _configure_proxy_runtime(
@@ -3890,6 +3892,13 @@ async def test_proxy_shell_path_prepend_survives_sandbox_runner_rebuild(
     )
     monkeypatch.setenv("MINDROOM_SANDBOX_RUNNER_EXECUTION_MODE", "subprocess")
     monkeypatch.setenv("PATH", "/usr/local/bin:/usr/bin:/bin")
+    primary_bin = tmp_path / "primary-venv" / "bin"
+    primary_bin.mkdir(parents=True)
+    monkeypatch.setattr(sys, "prefix", str(primary_bin.parent))
+    worktree_bin = tmp_path / "worktree" / ".venv" / "bin"
+    worktree_bin.mkdir(parents=True)
+    prepends = [str(worktree_bin), "/opt/worker/bin"]
+    configured = [str(primary_bin), *prepends] if include_primary_bin else prepends
     config_path = tmp_path / "config.yaml"
     config_path.write_text(
         "models:\n  default:\n    provider: openai\n    id: gpt-6-astra\nagents: {}\nrouter:\n  model: default\n",
@@ -3903,7 +3912,7 @@ async def test_proxy_shell_path_prepend_survives_sandbox_runner_rebuild(
     credentials_manager = get_runtime_credentials_manager(runtime_paths)
     save_scoped_credentials(
         "shell",
-        {"shell_path_prepend": "/opt/custom/bin, /opt/worker/bin"},
+        {"shell_path_prepend": ", ".join(configured)},
         credentials_manager=credentials_manager,
         worker_target=None,
     )
@@ -3914,9 +3923,17 @@ async def test_proxy_shell_path_prepend_survives_sandbox_runner_rebuild(
         storage_path=tmp_path / "runner-storage",
         process_env=dict(os.environ),
     )
+    runner_responder = _runner_routes_responder(runner_runtime_paths)
+    captured_calls: list[tuple[str, dict[str, Any]]] = []
+
+    def respond_on_runner(url: str, payload: dict[str, Any]) -> object:
+        with monkeypatch.context() as runner_process:
+            runner_process.setattr(sys, "prefix", str(tmp_path / "runner-venv"))
+            return runner_responder(url, payload)
+
     monkeypatch.setattr(
         "mindroom.tool_system.sandbox_proxy.httpx.Client",
-        _recording_client_class(responder=_runner_routes_responder(runner_runtime_paths)),
+        _recording_client_class(responder=respond_on_runner, captured_calls=captured_calls),
     )
 
     shell_tool = get_tool_by_name("shell", runtime_paths, worker_target=None, tools=builtin_tool_registry())
@@ -3930,8 +3947,14 @@ async def test_proxy_shell_path_prepend_survives_sandbox_runner_rebuild(
     )
 
     *path_entries, launcher_bin = result.split(os.pathsep)
-    assert path_entries == ["/opt/custom/bin", "/opt/worker/bin", "/usr/local/bin", "/usr/bin", "/bin"]
+    assert path_entries == [*prepends, "/usr/local/bin", "/usr/bin", "/bin"]
     assert Path(launcher_bin) == runner_runtime_paths.storage_root / "agent_cli_bin"
+
+    (lease,) = (payload for url, payload in captured_calls if url.endswith("/leases"))
+    (request,) = (payload for url, payload in captured_calls if url.endswith("/execute"))
+    assert request["execution_env"]["PATH"] == "/usr/local/bin:/usr/bin:/bin"
+    for settings in (lease["credential_overrides"], request["tool_init_overrides"]):
+        assert [part.strip() for part in settings["shell_path_prepend"].split(",")] == prepends
 
 
 @pytest.mark.asyncio

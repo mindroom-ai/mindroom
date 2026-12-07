@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import re
 import shlex
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -18,6 +17,7 @@ from mindroom.runtime_env_policy import (
     SHELL_NON_INTERACTIVE_ENV_DEFAULTS,
     sandbox_runner_runtime_state_env,
     scrub_active_service_venv_env,
+    shell_path_prepend_entries,
     strip_authenticated_proxy_env,
 )
 from mindroom.vendor_telemetry import vendor_telemetry_env_values
@@ -33,7 +33,6 @@ __all__ = [
     "sandbox_broker_environment",
     "sandbox_command_environment",
     "sandbox_home_environment",
-    "shell_path_prepend_entries",
     "shell_subprocess_args",
     "shell_subprocess_env",
 ]
@@ -188,13 +187,6 @@ def sandbox_broker_environment(broker_env: Mapping[str, str]) -> dict[str, str]:
         for name, value in broker_env.items()
         if name in _BROKER_ENV or name.startswith("GIT_CONFIG_") or _extra_env_allowed(name)
     }
-
-
-def shell_path_prepend_entries(shell_path_prepend: str | None) -> tuple[str, ...]:
-    """Parse configured shell PATH prefixes."""
-    if shell_path_prepend is None:
-        return ()
-    return tuple(part.strip() for part in re.split(r"[\n,]+", shell_path_prepend) if part.strip())
 
 
 def _workspace_home_contract_env_from_process_env(base_process_env: dict[str, str]) -> dict[str, str]:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import fnmatch
 import os
+import re
 import sys
 from collections.abc import Mapping  # noqa: TC003 - public annotations support typing.get_type_hints().
 from pathlib import Path
@@ -61,6 +62,7 @@ __all__ = [
     "scrub_active_service_venv_path",
     "scrub_active_service_venv_path_prepends",
     "shell_passthrough_env",
+    "shell_path_prepend_entries",
     "strip_authenticated_proxy_env",
     "worker_extra_env",
 ]
@@ -641,6 +643,13 @@ def _scrub_venv_path(path: str, roots: frozenset[Path], cwd: Path | None) -> str
 def scrub_active_service_venv_path(path: str, *, cwd: Path | None = None) -> str:
     """Remove the service venv's bin directories from PATH; check relative entries only with a child cwd."""
     return _scrub_venv_path(path, _active_service_venv_roots(), cwd)
+
+
+def shell_path_prepend_entries(shell_path_prepend: str | None) -> tuple[str, ...]:
+    """Parse configured shell PATH prefixes."""
+    if shell_path_prepend is None:
+        return ()
+    return tuple(part.strip() for part in re.split(r"[\n,]+", shell_path_prepend) if part.strip())
 
 
 def scrub_active_service_venv_path_prepends(prepends: tuple[str, ...]) -> tuple[str, ...]:
