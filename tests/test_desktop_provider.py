@@ -561,7 +561,15 @@ def test_macos_type_text_routes_apps_to_background_and_primary_screen_to_hid(
     bg_typed: list[tuple[int, int | None, str]] = []
     hid_typed: list[str] = []
 
-    def type_bg(pid: int, wid: int | None, text: str, *, before_chunk: Callable[[], None]) -> None:
+    def type_bg(
+        pid: int,
+        wid: int | None,
+        text: str,
+        *,
+        before_chunk: Callable[[], None],
+        before_focus: Callable[[], None],
+    ) -> None:
+        before_focus()
         before_chunk()
         bg_typed.append((pid, wid, text))
 
@@ -1882,7 +1890,9 @@ def _install_recording_macos_background_inputs(
 
     monkeypatch.setattr(
         "mindroom.desktop.macos_input.type_text_background",
-        lambda pid, wid, _text, *, before_chunk: before_chunk() or events.append(("type", pid, wid)),
+        lambda pid, wid, _text, *, before_chunk, before_focus: (
+            before_focus() or before_chunk() or events.append(("type", pid, wid))
+        ),
     )
 
     def keypress(pid: int, wid: int, keys: tuple[str, ...], *, before_deliver: Callable[[], None]) -> None:
@@ -2225,7 +2235,15 @@ def test_macos_multichunk_xpc_type_text_guards_each_chunk(
     chunks_posted: list[tuple[int, int | None, str]] = []
     drop_on_chunk = [0]
 
-    def fake_type_bg(pid: int, wid: int | None, text: str, *, before_chunk: Callable[[], None]) -> None:
+    def fake_type_bg(
+        pid: int,
+        wid: int | None,
+        text: str,
+        *,
+        before_chunk: Callable[[], None],
+        before_focus: Callable[[], None],
+    ) -> None:
+        before_focus()
         for index, offset in enumerate(range(0, len(text), 16), start=1):
             if drop_on_chunk[0] == index and len(windows) > 1:
                 windows.pop()

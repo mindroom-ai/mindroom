@@ -735,6 +735,50 @@ def test_mac_launches_only_the_exact_allowlisted_bundle_id_in_background(monkeyp
     assert launched.activation_options == []
 
 
+@pytest.mark.parametrize("stop_at", ["bundle-lookup", "open-completion", "readiness-backoff"])
+def test_mac_launch_stops_native_operations_at_live_boundaries(monkeypatch: pytest.MonkeyPatch, stop_at: str) -> None:
+    """Stop prevents a new launch or unhide and bounds readiness after a successful launch."""
+    backend, services, workspace = _fake_mac_backend()
+    _install_fake_appkit(monkeypatch)
+    workspace.applications = []
+    services.window, services.windows = None, []
+    launched = FakeRunningApplication(active=False)
+    launched.hidden = stop_at == "open-completion"
+    stopped = False
+
+    def stop_access() -> None:
+        nonlocal stopped
+        stopped = True
+
+    def open_app(_url: object, _cfg: FakeOpenConfiguration, handler: Callable[[object, object], None]) -> None:
+        workspace.applications.append(launched)
+        if stop_at == "open-completion":
+            stop_access()
+        handler(launched, None)
+
+    workspace.open_hook = open_app
+    monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", lambda _seconds: stop_access())
+    with desktop_app_scope(lambda: "stopped" if stopped else "saved_apps"):
+        if stop_at == "bundle-lookup":
+            lookup = workspace.URLForApplicationWithBundleIdentifier_
+
+            def stop_during_lookup(app_id: str) -> object:
+                stop_access()
+                return lookup(app_id)
+
+            monkeypatch.setattr(workspace, "URLForApplicationWithBundleIdentifier_", stop_during_lookup)
+            with pytest.raises(AccessibilityError, match="Desktop access stopped") as exc:
+                backend.launch_app("com.example.Editor")
+            assert type(exc.value) is AccessibilityError
+        else:
+            backend.launch_app("com.example.Editor")
+
+    assert stopped
+    assert len(workspace.open_calls) == (stop_at != "bundle-lookup")
+    assert launched.unhide_calls == 0
+    assert services.collection_count == (stop_at == "readiness-backoff")
+
+
 def test_mac_launch_rejects_invalid_and_uninstalled_bundle_id_before_request() -> None:
     """Invalid or uninstalled bundle IDs fail definitively before any NSWorkspace launch side effect."""
     backend, _, workspace = _fake_mac_backend()

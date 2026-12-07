@@ -2076,7 +2076,15 @@ def test_blocking_sheet_refusal_tracks_keyboard_delivery(monkeypatch: pytest.Mon
     services.focused_element = "button"
     state = backend.get_app_state(APP_ID)
 
-    def type_chunks(_pid: int, _wid: int, _text: str, *, before_chunk: Callable[[], None]) -> None:
+    def type_chunks(
+        _pid: int,
+        _wid: int,
+        _text: str,
+        *,
+        before_chunk: Callable[[], None],
+        before_focus: Callable[[], None],
+    ) -> None:
+        before_focus()
         if sent_chunks:
             before_chunk()
             services.attributes["button"]["value"] = "first chunk"

@@ -824,6 +824,7 @@ class PyAutoGuiDesktopProvider:
             resolved_window_id,
             text,
             before_chunk=_interruptible_chunk_guard(target, is_interrupted, app_id=app_id, guard=chunk_guard),
+            before_focus=partial(_require_typing_delivery_access, target, is_interrupted, app_id),
         )
 
     def type_text(
@@ -1915,6 +1916,17 @@ def _pillow_image_from_macos_capture(cg_image: object) -> PillowImage:
         return image.copy()
 
 
+def _require_typing_delivery_access(
+    target: KeyboardTarget,
+    is_interrupted: Callable[[], bool] | None,
+    app_id: str,
+) -> None:
+    require_safe_app_access(input_posted=target.input_started)
+    require_app_input_access(app_id, input_posted=target.input_started)
+    if is_interrupted is not None and is_interrupted():
+        raise UserInterruptedError(input_sent=target.input_started)
+
+
 def _interruptible_chunk_guard(
     target: KeyboardTarget,
     is_interrupted: Callable[[], bool] | None,
@@ -1930,10 +1942,7 @@ def _interruptible_chunk_guard(
         require_app_input_access(app_id, input_posted=target.input_started)
         check()
         # Lock state may change during AX or visibility checks, even with no app PID.
-        require_safe_app_access(input_posted=target.input_started)
-        require_app_input_access(app_id, input_posted=target.input_started)
-        if is_interrupted is not None and is_interrupted():
-            raise UserInterruptedError(input_sent=target.input_started)
+        _require_typing_delivery_access(target, is_interrupted, app_id)
         target.mark_input_started()
 
     return checked

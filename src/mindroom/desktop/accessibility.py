@@ -944,29 +944,35 @@ class _MacAccessibilityBackend:
             msg = "The primary-screen fallback cannot be launched as an application."
             raise AccessibilityError(msg)
         launched_or_unhidden = False
+        before_mutation = partial(self._require_launch_access, app_id)
         try:
-            application = self._running_application(app_id)
-        except AccessibilityError:
-            application_url = _resolve_application_url(self._workspace, app_id)
             try:
-                _open_application_url(self._workspace, application_url, activates=False)
+                application = self._running_application(app_id)
+            except AccessibilityError:
+                application_url = _resolve_application_url(self._workspace, app_id)
+                _open_application_url(self._workspace, application_url, before_open=before_mutation)
+                launched_or_unhidden = True
                 application = self._wait_for_running_application(app_id)
-            except AccessibilityActionOutcomeUnknownError:
+            is_hidden = getattr(application, "isHidden", None)
+            unhide = getattr(application, "unhide", None)
+            if callable(is_hidden) and callable(unhide) and bool(is_hidden()):
+                self._require_launch_access(app_id, input_posted=launched_or_unhidden)
+                unhide()
+                launched_or_unhidden = True
+            if launched_or_unhidden:
+                self._wait_for_accessible_window(app_id, application)
+        except AccessibilityError as exc:
+            # NSWorkspace already completed the launch (or the app was unhidden). Readiness is best effort.
+            if not launched_or_unhidden or exc.refusal is None:
                 raise
-            except AccessibilityError as exc:
-                msg = "Application launch was requested, but its outcome is unknown; request list_apps before retrying."
-                raise AccessibilityActionOutcomeUnknownError(msg) from exc
-            launched_or_unhidden = True
-        is_hidden = getattr(application, "isHidden", None)
-        unhide = getattr(application, "unhide", None)
-        if callable(is_hidden) and callable(unhide) and bool(is_hidden()):
-            unhide()
-            launched_or_unhidden = True
-        if launched_or_unhidden:
-            self._wait_for_accessible_window(application)
         for state_id, stored in list(self._states.items()):
             if stored.public.app_id == app_id:
                 del self._states[state_id]
+
+    def _require_launch_access(self, app_id: str, *, input_posted: bool = False) -> None:
+        self._require_allowed(app_id)
+        require_safe_app_access(app_id, input_posted=input_posted)
+        require_app_input_access(app_id, input_posted=input_posted)
 
     def _has_accessible_window(self, app_element: object) -> bool:
         try:
@@ -975,13 +981,19 @@ class _MacAccessibilityBackend:
             return False
         return self._element_rect(window_element) is not None
 
-    def _wait_for_accessible_window(self, application: _RunningApplication) -> None:
+    def _wait_for_accessible_window(self, app_id: str, application: _RunningApplication) -> None:
+        self._require_allowed(app_id)
         is_trusted = getattr(self._services, "AXIsProcessTrusted", None)
         if not callable(is_trusted) or not is_trusted():
             return
         app_element = self._services.AXUIElementCreateApplication(int(application.processIdentifier()))
+
+        def window_ready() -> bool:
+            self._require_allowed(app_id)
+            return self._has_accessible_window(app_element)
+
         _poll_until(
-            lambda: self._has_accessible_window(app_element),
+            window_ready,
             delays=_LAUNCH_WINDOW_BACKOFF_SECONDS,
             timeout_seconds=_LAUNCH_WINDOW_TIMEOUT_SECONDS,
         )
@@ -3118,6 +3130,7 @@ class _MacAccessibilityBackend:
 
     def _wait_for_running_application(self, app_id: str) -> _RunningApplication:
         for _ in range(_LAUNCH_ATTEMPTS):
+            self._require_allowed(app_id)
             try:
                 return self._running_application(app_id)
             except AccessibilityError:
@@ -3790,12 +3803,12 @@ def _resolve_application_url(workspace: _Workspace, app_id: str) -> object:
     return url
 
 
-def _open_application_url(workspace: _Workspace, url: object, *, activates: bool = False) -> None:
+def _open_application_url(workspace: _Workspace, url: object, *, before_open: Callable[[], None]) -> None:
     """Launch one resolved app bundle URL through NSWorkspace without AppleEvents."""
     import AppKit  # noqa: PLC0415
 
     config = AppKit.NSWorkspaceOpenConfiguration.configuration()  # ty: ignore[missing-attribute]
-    config.setActivates_(activates)
+    config.setActivates_(False)
     config.setHides_(False)
     config.setCreatesNewApplicationInstance_(False)
     done = threading.Event()
@@ -3806,13 +3819,11 @@ def _open_application_url(workspace: _Workspace, url: object, *, activates: bool
             open_error.append(error)
         done.set()
 
+    before_open()
     workspace.openApplicationAtURL_configuration_completionHandler_(url, config, completion_handler)
-    if not done.wait(timeout=_OPEN_APPLICATION_TIMEOUT_SECONDS):
-        msg = "Allowed application activation request timed out."
-        raise AccessibilityError(msg)
-    if open_error:
-        msg = "Allowed application activation request failed before input."
-        raise AccessibilityError(msg)
+    if not done.wait(timeout=_OPEN_APPLICATION_TIMEOUT_SECONDS) or open_error:
+        msg = "Application launch was requested, but its outcome is unknown; request list_apps before retrying."
+        raise AccessibilityActionOutcomeUnknownError(msg)
 
 
 def create_accessibility_backend(

@@ -1688,6 +1688,10 @@ async def test_window_typing_stops_at_live_policy_boundary(
             return copy_attribute(reference, attribute, unused)
 
         monkeypatch.setattr(services, "AXUIElementCopyAttributeValue", check_ax_read)
+        monkeypatch.setattr(
+            "mindroom.desktop.macos_input.macos_skylight.activate_without_raise",
+            lambda *_args: not stopped or pytest.fail("Sent a focus record after Stop Access"),
+        )
     monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: locked)
     monkeypatch.setitem(
         sys.modules,
@@ -1774,7 +1778,15 @@ async def test_element_typing_preserves_policy_refusal_when_live_grant_ends(
         "narrow_scope": lambda: bridge.grant_local_control(60),
     }[ending]
 
-    def type_chunks(_pid: int, _window_id: int | None, text: str, *, before_chunk: Callable[[], None]) -> None:
+    def type_chunks(
+        _pid: int,
+        _window_id: int | None,
+        text: str,
+        *,
+        before_chunk: Callable[[], None],
+        before_focus: Callable[[], None],
+    ) -> None:
+        before_focus()
         assert text == "".join(chunks)
         for chunk in chunks:
             if len(posted) == chunks_before_revoke:
