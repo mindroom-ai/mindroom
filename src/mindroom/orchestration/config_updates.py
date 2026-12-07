@@ -59,15 +59,14 @@ _ENTITY_CONSTRUCTION_PROMPTS = frozenset(
 
 
 # AgentConfig fields running bots read from the live config where they use them, so an
-# edit reaches them without a restart; rooms and accept_invites reconcile memberships
-# in place. Any other field restarts the agent: display_name is set as its Matrix profile
-# name at login, private sets the storage and session identity of requester-private state,
-# and matrix_username is checked against the stored account before the restart, so a change
-# fails the reload.
+# edit reaches them without a restart; rooms reconcile memberships in place. Any other
+# field restarts the agent: display_name is set as its Matrix profile name at login,
+# accept_invites decides which invited rooms the bot loads when it is built, private
+# sets the storage and session identity of requester-private state, and matrix_username
+# is checked against the stored account before the restart, so a change fails the reload.
 # A tool edit still restarts the agent when it changes _agent_startup_tools().
 _AGENT_LIVE_FIELDS = frozenset(
     {
-        "accept_invites",
         "access",
         "allow_ai_tags",
         "allow_self_config",
@@ -120,10 +119,9 @@ _AGENT_LIVE_FIELDS = frozenset(
         "worker_tools",
     },
 )
-# TeamConfig fields read live; display_name restarts a team as it does an agent.
+# TeamConfig fields read live; display_name and accept_invites restart a team as they do an agent.
 _TEAM_LIVE_FIELDS = frozenset(
     {
-        "accept_invites",
         "access",
         "agents",
         "compaction",
@@ -346,19 +344,13 @@ def _entities_with_room_changes(
 ) -> set[str]:
     """Return live entities whose desired Matrix room memberships changed.
 
-    Contact rooms depend on ``contacts``, and invited rooms depend on ``accept_invites``.
+    An agent keeps its contact rooms only while it has ``contacts``, so setting or removing them changes its rooms too.
     """
-    kept_entities = configured_entities & existing_entities
     return {
         entity_name
-        for entity_name in kept_entities
+        for entity_name in configured_entities & existing_entities
         if set(get_rooms_for_entity(entity_name, config)) != set(get_rooms_for_entity(entity_name, new_config))
         or _has_contacts(config, entity_name) != _has_contacts(new_config, entity_name)
-    } | {
-        name
-        for old_entries, new_entries in ((config.agents, new_config.agents), (config.teams, new_config.teams))
-        for name in kept_entities & old_entries.keys() & new_entries.keys()
-        if old_entries[name].accept_invites != new_entries[name].accept_invites
     }
 
 
@@ -387,7 +379,7 @@ def _reply_authorization_inputs_changed(config: Config, new_config: Config) -> b
     """Return whether config read by reply, invite, or trigger authorization changed.
 
     Per-entity rooms and invite policies are not listed because changing them
-    already reconciles that entity's room memberships.
+    already re-rooms or restarts that entity.
     """
     return (
         config.administrators != new_config.administrators

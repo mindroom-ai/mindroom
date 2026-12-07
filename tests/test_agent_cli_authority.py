@@ -669,15 +669,11 @@ async def test_unrelated_approval_reload_allows_prepared_descriptions_but_refuse
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("agent_cli_api", "enforce_turn_authorization")
-@pytest.mark.parametrize(
-    "edit",
-    ["presentation", "other_agent_accept_invites", "unrelated_room", "delegated_unrelated_room"],
-)
+@pytest.mark.parametrize("edit", ["presentation", "unrelated_room", "delegated_unrelated_room"])
 async def test_minimal_turn_cli_call_survives_non_catalog_reloads(tmp_path: Path, edit: str) -> None:
     """An active minimal turn keeps its prepared tools after edits unrelated to its authority."""
     runtime = _runtime_context(tmp_path)
     runtime.config.agents["helper"].rooms = [runtime.room_id, "!room-b:example.test"]
-    runtime.config.agents["other"] = AgentConfig(display_name="Other")
     current = with_responder_access(runtime.config, "helper", users=[runtime.requester_id])
     runtime = replace(
         runtime,
@@ -692,8 +688,6 @@ async def test_minimal_turn_cli_call_survives_non_catalog_reloads(tmp_path: Path
         reloaded.rooms["lobby"] = RoomConfig(display_name="Lobby")
         reloaded.defaults.markdown = False
         reloaded.defaults.num_history_messages = 20
-    elif edit == "other_agent_accept_invites":
-        reloaded.agents["other"].accept_invites = False
     else:
         reloaded.agents["helper"].rooms.remove("!room-b:example.test")
     catalog = _catalog(runtime)

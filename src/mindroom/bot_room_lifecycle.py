@@ -235,16 +235,10 @@ class BotRoomLifecycle:
         room_id: str,
         *,
         on_http_error: Callable[[HttpError], None] | None = None,
-        is_authorized: Callable[[], bool] | None = None,
     ) -> bool:
         """Fence decrypt callbacks before a live join can race its first sync."""
         await self._add_join_decrypt_notice_fence(room_id)
-        return await self.deps.change_membership(
-            room_id,
-            "join",
-            on_http_error=on_http_error,
-            is_authorized=is_authorized,
-        )
+        return await self.deps.change_membership(room_id, "join", on_http_error=on_http_error)
 
     async def _add_join_decrypt_notice_fence(self, room_id: str) -> None:
         """Persist the decrypt-notice fence required before one Matrix join."""
@@ -310,7 +304,8 @@ class BotRoomLifecycle:
     async def forget_invited_room(self, room_id: str) -> None:
         """Stop preserving an ad-hoc room after this bot leaves it."""
         await self._forget_pending_room_invite(room_id)
-        await asyncio.to_thread(forget_invited_room, self._invited_rooms_file_path(), room_id)
+        if self._should_persist_invited_rooms():
+            await asyncio.to_thread(forget_invited_room, self._invited_rooms_file_path(), room_id)
         self._welcomed_room_ids.discard(room_id)
 
     async def on_invite(self, room: nio.MatrixRoom, event: nio.InviteEvent) -> None:
@@ -816,15 +811,11 @@ class BotRoomLifecycle:
                 return
             sender = allowed_sender
 
-            if not joined:
-                if not await self._join_current_invitation(room.room_id, sender):
-                    # The invitation was withdrawn or replaced before the join; a
-                    # replacement keeps its own entry for its own handler.
-                    await self._forget_pending_room_invite(room.room_id, expected_sender=sender)
-                    return
-                if not (self._should_accept_invite() and self._inviter_allowed(sender)):
-                    await self._finish_revoked_invite_join(room.room_id, sender)
-                    return
+            if not joined and not await self._join_current_invitation(room.room_id, sender):
+                # The invitation was withdrawn or replaced before the join; a
+                # replacement keeps its own entry for its own handler.
+                await self._forget_pending_room_invite(room.room_id, expected_sender=sender)
+                return
 
             self._logger().info("Joined room", room_id=room.room_id)
             await self._remember_invited_room(room.room_id)
@@ -832,15 +823,6 @@ class BotRoomLifecycle:
                 await self._send_managed_room_notice(room, sender)
             await self._room_joined(room.room_id)
             await self._forget_pending_room_invite(room.room_id, expected_sender=sender)
-
-    async def _finish_revoked_invite_join(self, room_id: str, sender: str) -> None:
-        """Undo a join that lost its invite grant unless the room can stay independently."""
-        await self._forget_pending_room_invite(room_id, expected_sender=sender)
-        if room_id in self.deps.get_configured_rooms():
-            await self._room_joined(room_id)
-        elif not await self._is_contact_room(room_id):
-            await self.forget_invited_room(room_id)
-            await self.deps.change_membership(room_id, "leave")
 
     async def _is_contact_room(self, room_id: str) -> bool:
         """Return whether contact handling owns this bot's use of the room, or cannot be ruled out."""
@@ -908,49 +890,38 @@ class BotRoomLifecycle:
             owner=self.deps.runtime,
         )
 
-    async def _admitted_listed_rooms(self, parent_id: str) -> dict[str, str]:
-        """Map listed rooms to the listers this bot's invitation rule accepts."""
+    async def _admitted_listed_rooms(self, parent_id: str) -> list[str]:
+        """Return the rooms a room lists whose listing this bot's invitation rule would accept from whoever listed it."""
         if not self._should_accept_invite():
-            return {}
+            return []
         listed = await _listed_rooms(self._client(), parent_id) or {}
-        return {room_id: lister for room_id, lister in listed.items() if self._inviter_allowed(lister)}
+        return [room_id for room_id, lister in listed.items() if self._inviter_allowed(lister)]
 
     async def _join_listed_rooms(self, parent_id: str) -> None:
         """Join each room a room lists that this bot would follow."""
-        for room_id, lister in (await self._admitted_listed_rooms(parent_id)).items():
-            await self._join_listed_room(parent_id, room_id, lister)
+        for room_id in await self._admitted_listed_rooms(parent_id):
+            await self._join_listed_room(parent_id, room_id)
 
-    async def _join_listed_room(self, parent_id: str, room_id: str, lister: str) -> None:
-        """Keep only rooms that are still admitted and name the listing room as their canonical parent."""
-
-        def listing_is_allowed() -> bool:
-            parent = self._client().rooms.get(parent_id)
-            listed = parent is not None and room_id in parent.children
-            return listed and self._should_accept_invite() and self._inviter_allowed(lister)
-
+    async def _join_listed_room(self, parent_id: str, room_id: str) -> None:
+        """Join one listed room, keeping it only when it names the room that lists it as its canonical parent."""
         async with self._lock_for_room(self._invite_join_locks, room_id):
-            if self._client_has_joined_room(room_id) or not listing_is_allowed():
+            parent = self._client().rooms.get(parent_id)
+            # The synced list decides, so a removal handled since the listing was read keeps the bot out.
+            if self._client_has_joined_room(room_id) or parent is None or room_id not in parent.children:
                 return
-            if await self._is_contact_room(room_id) or not listing_is_allowed():
+            if await self._is_contact_room(room_id):
                 return
             # Kept as an accepted invitation is, and before the join, so a cleanup pass meanwhile never leaves it.
             await self._remember_invited_room(room_id)
-            joined = await self._join_room_with_decrypt_notice_fence(room_id, is_authorized=listing_is_allowed)
-            if (
-                joined
-                and listing_is_allowed()
-                and await names_canonical_parent(self._client(), room_id, parent_id)
-                and listing_is_allowed()
-            ):
+            joined = await self._join_room_with_decrypt_notice_fence(room_id)
+            if joined and await names_canonical_parent(self._client(), room_id, parent_id):
                 self._logger().info("Joined listed room", room_id=room_id, parent_id=parent_id)
                 await self._room_joined(room_id)
                 return
             await self.forget_invited_room(room_id)
             if joined:
-                if room_id not in self.deps.get_configured_rooms() and not await self._is_contact_room(room_id):
-                    await self.deps.change_membership(room_id, "leave")
-            elif not listing_is_allowed():
-                await self._clear_join_decrypt_notice_fence(room_id)
+                # Listed, but not a room under the one listing it.
+                await self.deps.change_membership(room_id, "leave")
             else:
                 self._logger().warning("Failed to join listed room", room_id=room_id, parent_id=parent_id)
 

@@ -1295,68 +1295,6 @@ async def test_prepared_team_call_room_reload(
             await authorize
 
 
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("enforce_turn_authorization")
-@pytest.mark.parametrize(
-    ("recipient", "delegated", "edited", "permitted"),
-    [
-        pytest.param("helper", False, "helper", False, id="active-agent"),
-        pytest.param("crew", False, "crew", False, id="active-team"),
-        pytest.param("crew", True, "crew", False, id="delegated-team"),
-        pytest.param("crew", True, None, False, id="removed-transport-team"),
-        pytest.param("helper", False, "other", True, id="unrelated-agent"),
-        pytest.param("crew", True, "other_crew", True, id="unrelated-team"),
-    ],
-)
-async def test_prepared_call_invite_policy_reload(
-    tmp_path: Path,
-    *,
-    recipient: str,
-    delegated: bool,
-    edited: str | None,
-    permitted: bool,
-) -> None:
-    """Only the actor's and its transport team's invite policies affect prepared authority."""
-
-    def action() -> str:
-        return "executed"
-
-    catalog = await _catalog(tmp_path, [_function(action)])
-    runtime = catalog.runtime_context
-    assert runtime is not None
-    config = Config(
-        agents={
-            "helper": AgentConfig(display_name="Helper", rooms=[runtime.room_id]),
-            "other": AgentConfig(display_name="Other"),
-        },
-        teams={
-            "crew": TeamConfig(display_name="Crew", role="Help", agents=["helper"], rooms=[runtime.room_id]),
-            "other_crew": TeamConfig(display_name="Other Crew", role="Help", agents=["other"]),
-        },
-    )
-    current = with_responder_access(config, "helper" if delegated else recipient, users=[runtime.requester_id])
-    catalog.authority = replace(
-        runtime,
-        config=config,
-        config_provider=lambda: current,
-        transport_agent_name=recipient,
-        parent_turn_id="parent-turn" if delegated else None,
-    )
-    catalog.allow_team_member = recipient == "crew" and not delegated
-    binding = await catalog.bind(ToolKey("actions", "action"))
-    target = catalog.worker_target()
-    await approval_tools.authorize_prepared_tool_call(binding, expected_worker_target=target)
-
-    current = config.model_copy(deep=True)
-    if edited is None:
-        del current.teams[recipient]
-    else:
-        owner = current.teams[edited] if edited in current.teams else current.agents[edited]
-        owner.accept_invites = False
-    with nullcontext() if permitted else pytest.raises(PermissionError, match="no longer permits"):
-        await approval_tools.authorize_prepared_tool_call(binding, expected_worker_target=target)
-
-
 def _remove_helper(config: Config) -> None:
     del config.agents["helper"]
 

@@ -325,8 +325,8 @@ def _catalog_authority(config: Config, agent_name: str) -> dict[str, Any] | None
 
     ``agents`` keeps only this agent's own entry (with room removals checked against the active room),
     ``personal_agents`` keeps this agent's template metadata: its ``agent`` fields and ``users`` overrides are
-    already reflected in the expanded agent entry. The transport team's invite policy and the requester's team
-    access are checked separately, and ``tool_approval`` is checked per called key in ``_call_approval_authority``.
+    already reflected in the expanded agent entry. ``teams`` is re-checked live in ``_prepared_requester_allowed``,
+    and ``tool_approval`` is checked per called key in ``_call_approval_authority``.
     Tools that consult excluded fields (``debug.log_llm_requests``, ``triggers``, ``judgments``, ``timezone``,
     ``tool_trace_preview``) read ``current_config`` live; ``thread_mode`` and ``room_thread_modes`` shape Matrix
     reply threading rather than tool permissions.
@@ -413,11 +413,6 @@ def check_prepared_catalog_authority(catalog: PreparedAgentToolCatalog, *, key: 
             else config_plugins(current, context.runtime_paths)
         ).tools
     else:
-        recipient = context.recipient
-        if (original_team := context.config.teams.get(recipient)) is not None:
-            current_team = current.teams.get(recipient)
-            if current_team is None or current_team.accept_invites != original_team.accept_invites:
-                raise PermissionError(msg)
         old_tools = context.plugins.tools
         current_tools = config_plugins(current, context.runtime_paths).tools
     old_agent, current_agent = context.config.agents.get(actor), current.agents.get(actor)
