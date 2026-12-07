@@ -1579,7 +1579,7 @@ depends_on = ["mindroom.providers.extra_kwargs", "mindroom.providers.wire_option
 
 [[modules]]
 path = "mindroom.providers.openai.openrouter_cache"
-depends_on = ["mindroom.providers.cache_ladder"]
+depends_on = ["mindroom.providers.cache_ladder", "mindroom.providers.names"]
 
 [[modules]]
 path = "mindroom.providers.identity"
@@ -5166,6 +5166,7 @@ depends_on = [
     "mindroom.history.types",
     "mindroom.hooks.enrichment",
     "mindroom.llm",
+    "mindroom.providers.names",
 ]
 visibility = [
     "mindroom.history.native_checkpoint",
