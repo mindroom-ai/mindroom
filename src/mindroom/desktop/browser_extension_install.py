@@ -103,7 +103,7 @@ class InstalledNativeMessagingManifest:
 
 @dataclass(frozen=True, slots=True)
 class BrowserExtensionInstallResult:
-    """Paths written by ``install_browser_extension`` and the resulting registration status."""
+    """Successful manifest writes and inspection results for every attempted path."""
 
     extension_dir: Path
     extension_id: str
@@ -452,18 +452,6 @@ def _inspect_browser_manifest(
     return {"browser_name": name, "manifest_path": str(path), "state": state, "error": error}
 
 
-def _inspect_browser_registration(
-    name: str,
-    primary: Path,
-    fallback: Path | None,
-    writes: dict[Path, _InspectionError | None],
-) -> _BrowserManifestStatus:
-    status = _inspect_browser_manifest(name, primary, writes.get(primary))
-    if status["state"] == "missing" and fallback is not None:
-        return _inspect_browser_manifest(name, fallback, writes.get(fallback))
-    return status
-
-
 def _inspect_extension_copy(extension_dir: Path, source_dir: Path | None) -> BrowserExtensionInspection:
     bundled_version = bundled_browser_extension_version(source_dir)
     installed_version = installed_extension_id = None
@@ -515,14 +503,15 @@ def inspect_browser_extension(
     """Inspect the default installation and detected browsers without creating files or directories."""
     dest = _default_user_extension_dir(home=home, platform=platform)
     inspection = _inspect_extension_copy(dest, None)
-    inspection["browsers"] = [
-        _inspect_browser_registration(name, primary, fallback, {})
-        for name, primary, fallback in _browser_manifest_paths(
-            home=home,
-            platform=platform,
-            applications_dir=applications_dir,
-        )
-    ]
+    for name, primary, fallback in _browser_manifest_paths(
+        home=home,
+        platform=platform,
+        applications_dir=applications_dir,
+    ):
+        status = _inspect_browser_manifest(name, primary)
+        if status["state"] == "missing" and fallback is not None:
+            status = _inspect_browser_manifest(name, fallback)
+        inspection["browsers"].append(status)
     return inspection
 
 
@@ -555,7 +544,7 @@ def install_browser_extension(
     manifest = _build_native_messaging_manifest(resolved_host)
     payload = (json.dumps(manifest, indent=2) + "\n").encode()
     installed: list[InstalledNativeMessagingManifest] = []
-    writes: dict[Path, _InspectionError | None] = {}
+    attempted: set[Path] = set()
     inspection = _inspect_extension_copy(synced_dir, source_dir)
     for name, primary, fallback in _browser_manifest_paths(
         home=home,
@@ -563,20 +552,21 @@ def install_browser_extension(
         include_missing=include_missing_browsers,
         applications_dir=applications_dir,
     ):
-        for path in (primary, fallback):
-            if path is None or path in writes:
+        for path, label in ((primary, name), (fallback, f"{name} (Chrome compatibility)")):
+            if path is None or path in attempted:
                 continue
+            attempted.add(path)
+            error: _InspectionError | None = None
             try:
                 _atomic_write_bytes(path, payload, mode=0o644)
             except OSError as exc:
-                writes[path] = {
+                error = {
                     "code": "manifest_write_failed",
                     "message": exc.strerror or "Could not write the manifest.",
                 }
             else:
-                writes[path] = None
-                installed.append(InstalledNativeMessagingManifest(name, path))
-        inspection["browsers"].append(_inspect_browser_registration(name, primary, fallback, writes))
+                installed.append(InstalledNativeMessagingManifest(label, path))
+            inspection["browsers"].append(_inspect_browser_manifest(label, path, error))
     return BrowserExtensionInstallResult(
         extension_dir=synced_dir,
         extension_id=MINDROOM_BROWSER_EXTENSION_ID,

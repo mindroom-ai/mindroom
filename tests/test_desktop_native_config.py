@@ -371,22 +371,28 @@ def test_owned_malformed_config_can_be_repaired(tmp_path: Path, content: bytes) 
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
 
-def test_exposed_config_requires_owner_only_permissions_before_saving(tmp_path: Path) -> None:
+@pytest.mark.parametrize(("mode", "writable"), [(0o644, False), (0o664, True), (0o646, True)])
+def test_exposed_config_requires_owner_only_permissions_before_saving(
+    tmp_path: Path,
+    mode: int,
+    writable: bool,
+) -> None:
     path = native_config_path(tmp_path)
     path.parent.mkdir(parents=True)
     payload = _payload(revision=7)
     original = json.dumps(payload)
     path.write_text(original)
-    path.chmod(0o644)
+    path.chmod(mode)
     with pytest.raises(NativeConfigError) as caught:
         load_native_config(path)
     assert caught.value.code == "configuration_permissions"
     assert caught.value.revision == 7
+    assert ("restore it from a trusted copy" in str(caught.value)) is writable
     config = NativeDesktopConfig.from_payload(payload)
     with pytest.raises(NativeConfigError, match="chmod 600"):
         save_native_config(path, config, expected_revision=7)
     assert path.read_text() == original
-    assert stat.S_IMODE(path.stat().st_mode) == 0o644
+    assert stat.S_IMODE(path.stat().st_mode) == mode
 
     path.chmod(0o600)
     with pytest.raises(NativeConfigError, match="changed"):

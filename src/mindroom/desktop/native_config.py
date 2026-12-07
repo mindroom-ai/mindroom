@@ -500,11 +500,15 @@ def load_native_config(path: Path) -> NativeDesktopConfig:
         ]
     # Persisted paths may disappear; they must not prevent unrelated settings from being loaded or edited.
     config = NativeDesktopConfig.from_payload(payload, validate_browser_paths=False)
-    if os.name != "nt" and stat.S_IMODE(opened_stat.st_mode) & 0o077:
+    if os.name != "nt" and (mode := stat.S_IMODE(opened_stat.st_mode)) & 0o077:
+        recovery = "Restore owner-only permissions (chmod 600) on native_config.json and retry."
+        if mode & 0o022:
+            recovery = (
+                f"Review the configuration or restore it from a trusted copy before making it private. {recovery}"
+            )
         raise NativeConfigError(
             "configuration_permissions",
-            "Native desktop configuration must not be accessible to group or other users. "
-            "Restore owner-only permissions (chmod 600) on native_config.json and retry.",
+            f"Native desktop configuration must not be accessible to group or other users. {recovery}",
             revision=config.revision,
         )
     return config

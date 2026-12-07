@@ -1052,3 +1052,37 @@ def test_macos_brave_only_registration_survives_first_launch(tmp_path: Path) -> 
     (brave_profile / "Local State").touch()
 
     assert inspect()["browsers"] == expected
+
+
+def test_macos_brave_install_reports_failed_chrome_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A working Brave registration must not hide a failed compatibility write."""
+    from mindroom.desktop.browser_extension_install import inspect_browser_extension  # noqa: PLC0415
+
+    profiles = tmp_path / "Library" / "Application Support"
+    brave_profile = profiles / "BraveSoftware" / "Brave-Browser"
+    brave_profile.mkdir(parents=True)
+    (brave_profile / "Local State").touch()
+    chrome_hosts = profiles / "Google" / "Chrome" / "NativeMessagingHosts"
+    chrome_hosts.parent.mkdir(parents=True)
+    chrome_hosts.touch()  # A file blocks just the shared registration directory.
+    install = partial(install_browser_extension, home=tmp_path, platform="darwin", applications_dir=tmp_path / "Apps")
+
+    result = install()
+
+    assert [manifest.browser_name for manifest in result.manifests] == ["Brave"]
+    brave, compatibility = result.inspection["browsers"]
+    assert brave["state"] == "ready"
+    assert compatibility["state"] == "write_failed"
+    assert compatibility["manifest_path"] == str(chrome_hosts / f"{NATIVE_MESSAGING_HOST_NAME}.json")
+    assert compatibility["error"] is not None
+    assert compatibility["error"]["code"] == "manifest_write_failed"
+    assert inspect_browser_extension(home=tmp_path, platform="darwin", applications_dir=tmp_path / "Apps")[
+        "browsers"
+    ] == [
+        brave,
+    ]
+
+    monkeypatch.setattr("mindroom.desktop.browser_extension_install.install_browser_extension", install)
+    cli = CliRunner().invoke(desktop_app, ["install-browser-extension"])
+    assert cli.exit_code == 1, cli.output
+    assert "Brave (Chrome compatibility)" in cli.stderr
