@@ -29,7 +29,6 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.matrix.conversation_reads import ConversationReader
-    from mindroom.matrix.thread_forks import CrossRoomForkAuthorization
 
 _SOURCE = "!source:localhost"
 _TARGET = "!target:localhost"
@@ -683,16 +682,9 @@ async def test_invalid_parent_encryption_is_not_treated_as_clear(tmp_path: Path,
     """Reject bad encryption entries, whether surfaced in the snapshot or dropped by its decoder."""
     config, paths = _setup(tmp_path)
     client = _client({_SOURCE: _room(_SOURCE), _TARGET: _room(_TARGET)})
-    members = [
-        {**_member_state_event(user_id, membership="join", origin_server_ts=0), "event_id": f"$join-{index}"}
-        for index, user_id in enumerate((_AGENT, _ALICE))
-    ]
     encryption = {"type": "m.room.encryption", "state_key": "", "content": None}
-    response = (
-        _RoomStateResponse.from_dict([*members, encryption], _SOURCE)
-        if dropped
-        else nio.RoomGetStateResponse([*members, encryption], _SOURCE)
-    )
+    events = [*_initial_state_events(), encryption]
+    response = _RoomStateResponse.from_dict(events, _SOURCE) if dropped else nio.RoomGetStateResponse(events, _SOURCE)
     _serve_room_state(client, _SOURCE, response)
     auth = await authorize_cross_room_fork_access(
         client=client,
@@ -707,50 +699,50 @@ async def test_invalid_parent_encryption_is_not_treated_as_clear(tmp_path: Path,
 
 @pytest.mark.asyncio
 async def test_initial_shared_visibility_is_the_only_full_history_fast_path(tmp_path: Path) -> None:
-    """Without a creation event, the fork still needs membership proof for its parent prefix."""
+    """Complete parent state with default shared visibility needs no segment check."""
     config, paths = _setup(tmp_path)
     client = _client({_SOURCE: _room(_SOURCE), _TARGET: _room(_TARGET)})
 
-    async def authorize() -> CrossRoomForkAuthorization:
-        return await authorize_cross_room_fork_access(
-            client=client,
-            config=config,
-            runtime_paths=paths,
-            hop=_hop(),
-            requester_id=_ALICE,
-            nonblocking=False,
-        )
-
-    auth = await authorize()
+    auth = await authorize_cross_room_fork_access(
+        client=client,
+        config=config,
+        runtime_paths=paths,
+        hop=_hop(),
+        requester_id=_ALICE,
+        nonblocking=False,
+    )
     assert auth.decision is CrossRoomForkDecision.ALLOWED
     assert auth.allow_segment is None
     assert client.room_get_state.await_args_list == [call(_SOURCE), call(_TARGET)]
     client.room_get_event.assert_not_awaited()
 
-    # Without m.room.create, absence of the policy event does not prove the room always used shared history.
-    client.room_get_state.reset_mock()
-    _serve_room_state(
-        client,
-        _SOURCE,
-        nio.RoomGetStateResponse(
-            [
-                _member_state_event(_AGENT, membership="join", origin_server_ts=0),
-                _member_state_event(_ALICE, membership="join", origin_server_ts=2000),
-            ],
-            _SOURCE,
-        ),
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("room_id", [pytest.param(_SOURCE, id="parent"), pytest.param(_TARGET, id="destination")])
+async def test_cross_room_fork_denies_state_without_create_event(tmp_path: Path, room_id: str) -> None:
+    """A partial snapshot cannot authorize a fork even with valid membership and visibility."""
+    config, paths = _setup(tmp_path)
+    client = _client({_SOURCE: _room(_SOURCE), _TARGET: _room(_TARGET)})
+    _, *members = _initial_state_events()
+    policy = {
+        "type": "m.room.history_visibility",
+        "state_key": "",
+        "sender": _ALICE,
+        "event_id": "$policy",
+        "origin_server_ts": 0,
+        "content": {"history_visibility": "shared"},
+    }
+    _serve_room_state(client, room_id, nio.RoomGetStateResponse([*members, policy], room_id))
+    auth = await authorize_cross_room_fork_access(
+        client=client,
+        config=config,
+        runtime_paths=paths,
+        hop=_hop(),
+        requester_id=_ALICE,
+        nonblocking=False,
     )
-    auth = await authorize()
-    assert auth.allow_segment is not None
-    assert (
-        await auth.allow_segment(
-            [
-                make_visible_message(event_id="$p1", sender=_AGENT, timestamp=1000, body="earlier"),
-            ],
-        )
-        is CrossRoomForkDecision.DENIED
-    )
-    assert client.room_get_state.await_args_list == [call(_SOURCE), call(_TARGET)]
+    assert auth.decision is CrossRoomForkDecision.DENIED
+    assert auth.allow_segment is None
 
 
 def _serve_explicit_parent_history(
@@ -1088,11 +1080,7 @@ async def test_stale_cached_parent_membership_denies_cross_room_prefix_and_provi
         _SOURCE,
         nio.RoomGetStateResponse(
             room_id=_SOURCE,
-            events=[
-                _member_state_event(_AGENT, membership="join", origin_server_ts=0),
-                _member_state_event(_ALICE, membership="join", origin_server_ts=0),
-                _member_state_event(_BOB, membership="leave", origin_server_ts=1800),
-            ],
+            events=[*_initial_state_events(), _member_state_event(_BOB, membership="leave", origin_server_ts=1800)],
         ),
     )
     assert _BOB in client.rooms[_SOURCE].users

@@ -82,6 +82,9 @@ async def _read_fork_room_state(client: nio.AsyncClient, room_id: str) -> _ForkR
         ):
             return None
         history = RoomHistoryState.from_response(response)
+        # A complete snapshot must include m.room.create before absence of encryption can be trusted.
+        if history.create_event is None:
+            return None
     except Exception:
         return None
 
@@ -174,7 +177,6 @@ async def _collect_authorized_destination_audience(
         if (
             destination is None
             or client.user_id not in destination.history.joined_members
-            or not destination.history.has_visibility_policy
             or destination.history.visibility not in _SAFE_OUTPUT_HISTORY_VISIBILITIES
         ):
             return None
