@@ -563,7 +563,9 @@ class DesktopBridge:
 
     def _stop_idle_escape_monitor(self, *, force: bool = False) -> None:
         # Called with the control lock: a later scope must not start before this nonjoining stop.
-        if (force or self._escape_kill_switch_armed) and self._controls_idle():
+        if (self._escape_kill_switch_armed and self._controls_idle()) or (
+            force and not self._escape_kill_switch_armed and not self._active_controls
+        ):
             self._escape_kill_switch_armed = False
             self._escape_monitor.stop(wait=False)
 
@@ -574,10 +576,10 @@ class DesktopBridge:
         operation: _ActiveControl = None,
     ) -> Iterator[None]:
         with self._control_lock:
-            first = self._controls_idle()
+            need_start = not self._active_controls and not self._escape_kill_switch_armed
             self._active_controls[operation] = controller_key
         try:
-            if first:
+            if need_start:
                 # start() waits for the tap thread; its callback takes the control lock.
                 armed = self._escape_monitor.start()
                 with self._control_lock:
@@ -589,7 +591,7 @@ class DesktopBridge:
                 self._active_controls.pop(operation, None)
                 if not self._active_controls:
                     self._user_interrupted_event.clear()
-                self._stop_idle_escape_monitor(force=first)
+                self._stop_idle_escape_monitor(force=need_start)
 
     def _interrupt_active_controls(self) -> None:
         if self._active_controls:

@@ -2725,9 +2725,11 @@ async def test_expired_parked_input_does_not_latch_escape(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("initial_start", [True, False], ids=["armed", "rearm-after-failed-start"])
 async def test_escape_while_parked_finishes_atomic_release_but_denies_fresh_input(
     transport: AsyncMock,
     browser_bridge: partial[DesktopBridge],
+    initial_start: bool,
 ) -> None:
     """Esc invalidates the parked guard without cancelling the already authorized press/release."""
     tab = BrowserTabState("tab", _FakePage())
@@ -2752,14 +2754,26 @@ async def test_escape_while_parked_finishes_atomic_release_but_denies_fresh_inpu
             _, active = await run_interruptible_by_dialog(tab, input_action())
             return BrowserProviderResult({"status": "ok", "interruptedByDialog": active is not None})
 
-    bridge = browser_bridge(Browser())
+    monitor = Mock(spec=EscapeInterruptMonitor)
+    monitor.start.side_effect = [initial_start, True]
+    bridge = browser_bridge(Browser(), monitor=lambda _: monitor)
+    key = controller_journal_key(CONTROLLER)
     try:
         await _handle(bridge, _event(_browser_command("act", 1, "tab")))
         assert _response(transport).result["interruptedByDialog"] is True
         assert tab.active_dialog is not None
         parked = tab.active_dialog.interrupted_task
         assert parked is not None
-        await asyncio.to_thread(bridge._on_physical_escape)
+        monitor.start.assert_called_once_with()
+        assert bridge._escape_kill_switch_armed is initial_start
+        if not initial_start:
+            monitor.stop.assert_called_once_with(wait=False)
+        with bridge._active_control_scope(key):
+            assert bridge._escape_kill_switch_armed
+            assert monitor.start.call_count == (1 if initial_start else 2)
+            await asyncio.to_thread(bridge._on_physical_escape)
+            assert bridge._is_controller_interrupted(key, "native")
+            assert bridge._is_controller_interrupted(key, "browser")
         assert not parked.cancelling()
         assert actions == ["press"]
         resume.set()
