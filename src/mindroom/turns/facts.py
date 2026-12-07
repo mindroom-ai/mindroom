@@ -22,6 +22,7 @@ from mindroom.turn_restrictions import TurnRestrictions
 
 if TYPE_CHECKING:
     from mindroom.commands.parsing import Command
+    from mindroom.tool_system.plugins import ConfigPlugins
 
 __all__ = ["IngressFacts", "RunIdentity", "command_for", "is_voice_echo", "source_disposition_for"]
 
@@ -78,6 +79,9 @@ class IngressFacts:
     physical_sender_is_human: bool = False
     restrictions: TurnRestrictions = field(default_factory=TurnRestrictions)
     silent: bool = False
+    # Keep the command resolver and its handlers on the same generation through async dispatch.
+    command_plugins: ConfigPlugins | None = field(default=None, compare=False, repr=False)
+    recovering_command: bool = False
 
     @property
     def routed_event_id(self) -> str | None:
@@ -198,7 +202,13 @@ def command_for(facts: IngressFacts, command_text: str, source_count: int = 1) -
     """
     if source_count != 1 or facts.source_kind != MESSAGE_SOURCE_KIND or facts.aimed_at_owner:
         return None
-    return command_parser.parse(command_text, facts.mention_names)
+    resolver = facts.command_plugins.commands.canonical_plugin_name if facts.command_plugins is not None else None
+    return command_parser.parse(
+        command_text,
+        facts.mention_names,
+        # The journal has a command claim even if reload removed the spelling. Never route it to a model on replay.
+        resolve_plugin_name=(lambda token: token.lower()) if facts.recovering_command else resolver,
+    )
 
 
 def _recognize_source_disposition(text: str) -> SourceDisposition | None:

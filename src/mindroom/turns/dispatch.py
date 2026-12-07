@@ -716,6 +716,7 @@ class TurnDispatcher:
                 requester_user_id=requester_user_id,
                 acts_for_requester=prepared.turn.facts.acts_for_requester,
                 command=prepared.turn.command,
+                plugins=prepared.turn.facts.command_plugins,
                 dispatch=prepared.dispatch,
                 handled_turn=prepared.handled_turn,
             )

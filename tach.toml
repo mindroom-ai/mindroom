@@ -7171,6 +7171,7 @@ visibility = [
 [[modules]]
 path = "mindroom.ingress_validation"
 depends_on = [
+    "mindroom.tool_system.plugins",
     "mindroom.commands.desktop_commands",
     "mindroom.commands.parsing",
     "mindroom.dispatch_handoff",
@@ -9071,8 +9072,14 @@ depends_on = [
 ]
 
 [[modules]]
+path = "mindroom.commands.registry"
+depends_on = ["mindroom.commands.parsing", "mindroom.tool_system.plugin_imports"]
+
+[[modules]]
 path = "mindroom.commands.handler"
 depends_on = [
+    "mindroom.commands.registry",
+    "mindroom.plugin_context",
     "mindroom.runtime_resolution",
     "mindroom.tool_system.worker_routing",
     "mindroom.workflow_runs.answers",
@@ -9447,6 +9454,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.plugin_api"
 depends_on = [
+    "mindroom.commands.registry",
     "mindroom.agent_loop.helper",
     "mindroom.config.main",
     "mindroom.constants",
@@ -10232,6 +10240,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.tool_system.plugins"
 depends_on = [
+    "mindroom.commands.registry",
     "mindroom.egress_broker.env",
     "mindroom.http_validation",
     "mindroom.automations.registry",
@@ -10593,6 +10602,8 @@ visibility = [
 [[modules]]
 path = "mindroom.command_turn_executor"
 depends_on = [
+    "mindroom.commands.registry",
+    "mindroom.tool_system.plugins",
     "mindroom.model_selection",
     "mindroom.commands.handler",
     "mindroom.commands.parsing",
@@ -11905,6 +11916,7 @@ expose = [
 ]
 from = ["mindroom.tool_system.plugin_imports"]
 visibility = [
+    "mindroom.commands.registry",
     "mindroom.tool_system.plugins",
 ]
 exclusive = true
@@ -20381,6 +20393,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.thread_utils"
 depends_on = [
+    "mindroom.tool_system.plugins",
     "mindroom.commands.parsing",
     "mindroom.contacts.turns",
     "mindroom.dispatch_source",

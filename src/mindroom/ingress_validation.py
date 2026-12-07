@@ -48,6 +48,7 @@ from mindroom.requester_identity import (
     resolve_human_requester_alias,
 )
 from mindroom.thread_utils import command_mention_names, mentions_owner_alone
+from mindroom.tool_system.plugins import config_plugins
 from mindroom.turn_origin import requester_id_from_trusted_original_sender
 from mindroom.turn_record import TurnRecord
 from mindroom.turn_restrictions import (
@@ -249,6 +250,11 @@ class IngressValidator:
             aimed_at_owner=mentions_owner_alone(content, self.deps.runtime.config, self.deps.runtime_paths),
             contact_refused=contact is not None and contact.requester_id is None,
             restrictions=restrictions,
+            command_plugins=(
+                config_plugins(self.deps.runtime.config, self.deps.runtime_paths)
+                if resolved_source_kind == MESSAGE_SOURCE_KIND
+                else None
+            ),
         )
 
     def _mention_names(self, content: Mapping[str, object]) -> tuple[str, ...]:

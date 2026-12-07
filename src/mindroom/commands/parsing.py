@@ -5,15 +5,21 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from mindroom.constants import VOICE_PREFIX
 from mindroom.logging_config import get_logger
 
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator, Sequence
+
 __all__ = [
+    "COMMAND_TYPES_AN_ENTITY_MAY_RUN_FOR_A_HUMAN",
     "COMMAND_TYPES_WITH_SIDE_EFFECTS",
+    "BuiltinCommandSpec",
     "Command",
     "CommandType",
+    "builtin_command_specs",
     "command_input",
     "command_parser",
     "get_command_help",
@@ -47,6 +53,7 @@ class CommandType(Enum):
     ENCRYPT = "encrypt"  # Room encryption enablement command
     E2EE = "e2ee"  # Encryption diagnostics command
     HI = "hi"  # Welcome message command
+    PLUGIN = "plugin"
     UNKNOWN = "unknown"  # Special type for unrecognized commands
 
 
@@ -94,6 +101,31 @@ _COMMAND_DOCS = {
     CommandType.E2EE: ("/e2ee", "Show encryption diagnostics for this room"),
     CommandType.HI: ("/hi", "Show welcome message"),
 }
+# Every noncanonical spelling the parser accepts; the first word of each syntax is the canonical spelling.
+_COMMAND_ALIASES = {
+    CommandType.RELOAD_PLUGINS: ("reload_plugins",),
+    CommandType.LIST_SCHEDULES: (
+        "list_schedule",
+        "inspect_schedules",
+        "inspect_schedule",
+        "list-schedules",
+        "list-schedule",
+        "listschedules",
+        "listschedule",
+        "inspect-schedules",
+        "inspect-schedule",
+        "inspectschedules",
+        "inspectschedule",
+    ),
+    CommandType.CANCEL_SCHEDULE: ("cancel-schedule", "cancelschedule"),
+    CommandType.CANCEL_JOB: ("cancel-job", "canceljob"),
+    CommandType.ROOM_MODEL: ("room-model", "roommodel"),
+    CommandType.THREAD_MODE: ("thread-mode", "threadmode"),
+    CommandType.REPLY_MODE: ("reply-mode", "replymode"),
+    CommandType.AUTO_APPROVE: ("auto-approve", "autoapprove"),
+}
+_GOAL_NAME = "goal"
+_GOAL_DOC = (f"/{_GOAL_NAME} <task>", "Keep working on this task until the goal is complete")
 _WELCOME_COMMAND_TYPES = (CommandType.HI, CommandType.LIST_SCHEDULES, CommandType.HELP)
 _MAX_LEADING_MENTIONS = 16
 _COMPACT_COMMAND_DOC_OVERRIDES = {
@@ -106,13 +138,28 @@ def _format_command_entry(syntax: str, description: str, *, bullet: str) -> str:
     return f"{bullet} `{syntax}` - {description}"
 
 
-def _get_command_entries() -> list[str]:
-    """Get command entries as a list of formatted strings."""
-    return [
-        _format_command_entry(*_COMMAND_DOCS[cmd_type], bullet="-")
-        for cmd_type in CommandType
-        if cmd_type in _COMMAND_DOCS and cmd_type != CommandType.UNKNOWN
-    ]
+@dataclass(frozen=True, slots=True)
+class BuiltinCommandSpec:
+    """A documented built-in, including the goal modifier (which has no command type)."""
+
+    type: CommandType | None
+    name: str
+    syntax: str
+    description: str
+    aliases: tuple[str, ...] = ()
+
+
+def _builtin_name(syntax: str) -> str:
+    return syntax[1:].split(maxsplit=1)[0]
+
+
+def builtin_command_specs() -> Iterator[BuiltinCommandSpec]:
+    """Yield built-ins in help order, followed by the goal modifier."""
+    for kind in CommandType:
+        if (doc := _COMMAND_DOCS.get(kind)) is not None:
+            syntax, description = doc
+            yield BuiltinCommandSpec(kind, _builtin_name(syntax), syntax, description, _COMMAND_ALIASES.get(kind, ()))
+    yield BuiltinCommandSpec(None, _GOAL_NAME, *_GOAL_DOC)
 
 
 def get_compact_command_entries(command_types: tuple[CommandType, ...] | None = None) -> list[str]:
@@ -141,6 +188,19 @@ COMMAND_TYPES_WITH_SIDE_EFFECTS = frozenset(
         CommandType.REPLY_MODE,
         CommandType.AUTO_APPROVE,
         CommandType.ENCRYPT,
+    },
+)
+
+
+# Commands an agent may post for a human; Desktop pairing, confirmations, and admin changes need the human in person.
+COMMAND_TYPES_AN_ENTITY_MAY_RUN_FOR_A_HUMAN = frozenset(
+    {
+        CommandType.HELP,
+        CommandType.MODE,
+        CommandType.MODEL,
+        CommandType.UNKNOWN,
+        CommandType.LIST_SCHEDULES,
+        CommandType.CANCEL_SCHEDULE,
     },
 )
 
@@ -174,34 +234,45 @@ def command_input(message: str, mention_names: tuple[str, ...]) -> str:
 def goal_has_task(text: str) -> bool | None:
     """Return whether a normalized `/goal` or `!goal` has a task, or None for other text."""
     parts = text.split(maxsplit=1)
-    if not parts or parts[0].lower() not in {"/goal", "!goal"}:
+    if not parts or parts[0].lower() not in {f"/{_GOAL_NAME}", f"!{_GOAL_NAME}"}:
         return None
     return len(parts) == 2
+
+
+def _builtin_pattern(
+    kind: CommandType,
+    args_pattern: str = "",
+    *,
+    flags: re.RegexFlag = re.IGNORECASE,
+) -> re.Pattern[str]:
+    names = (_builtin_name(_COMMAND_DOCS[kind][0]), *_COMMAND_ALIASES.get(kind, ()))
+    alternatives = "|".join(map(re.escape, names))
+    return re.compile(rf"^!(?:{alternatives}){args_pattern}$", flags)
 
 
 class _CommandParser:
     """Parser for user commands in messages."""
 
-    HELP_PATTERN = re.compile(r"^!help(?:\s+(.+))?$", re.IGNORECASE)
-    RELOAD_PLUGINS_PATTERN = re.compile(r"^!reload(?:-|_)plugins$", re.IGNORECASE)
-    LIST_SCHEDULES_PATTERN = re.compile(r"^!(?:list|inspect)[_-]?schedules?$", re.IGNORECASE)
-    CANCEL_SCHEDULE_PATTERN = re.compile(r"^!cancel[_-]?schedule\s+(.+)$", re.IGNORECASE)
-    JOBS_PATTERN = re.compile(r"^!jobs$", re.IGNORECASE)
-    CANCEL_JOB_PATTERN = re.compile(r"^!cancel[_-]?job\s+(\S+)$", re.IGNORECASE)
-    ANSWER_PATTERN = re.compile(r"^!answer\s+(.+)$", re.IGNORECASE | re.DOTALL)
-    WORKFLOWS_PATTERN = re.compile(r"^!workflows$", re.IGNORECASE)
-    CONFIG_PATTERN = re.compile(r"^!config(?:\s+(.+))?$", re.IGNORECASE)
-    DESKTOP_PATTERN = re.compile(r"^!desktop(?:\s+(.+))?$", re.IGNORECASE)
-    MODE_PATTERN = re.compile(r"^!mode(?:\s+(.+))?$", re.IGNORECASE)
-    COMPACT_PATTERN = re.compile(r"^!compact(?:\s+(.+))?$", re.IGNORECASE)
-    MODEL_PATTERN = re.compile(r"^!model(?:\s+(.+))?$", re.IGNORECASE)
-    ROOM_MODEL_PATTERN = re.compile(r"^!room[_-]?model(?:\s+(.+))?$", re.IGNORECASE)
-    THREAD_MODE_PATTERN = re.compile(r"^!thread[_-]?mode(?:\s+(.+))?$", re.IGNORECASE)
-    REPLY_MODE_PATTERN = re.compile(r"^!reply[_-]?mode(?:\s+(.+))?$", re.IGNORECASE)
-    AUTO_APPROVE_PATTERN = re.compile(r"^!auto[_-]?approve(?:\s+(.+))?$", re.IGNORECASE)
-    ENCRYPT_PATTERN = re.compile(r"^!encrypt(?:\s+(.+))?$", re.IGNORECASE)
-    E2EE_PATTERN = re.compile(r"^!e2ee$", re.IGNORECASE)
-    HI_PATTERN = re.compile(r"^!hi$", re.IGNORECASE)
+    HELP_PATTERN = _builtin_pattern(CommandType.HELP, r"(?:\s+(.+))?")
+    RELOAD_PLUGINS_PATTERN = _builtin_pattern(CommandType.RELOAD_PLUGINS)
+    LIST_SCHEDULES_PATTERN = _builtin_pattern(CommandType.LIST_SCHEDULES)
+    CANCEL_SCHEDULE_PATTERN = _builtin_pattern(CommandType.CANCEL_SCHEDULE, r"\s+(.+)")
+    JOBS_PATTERN = _builtin_pattern(CommandType.JOBS)
+    CANCEL_JOB_PATTERN = _builtin_pattern(CommandType.CANCEL_JOB, r"\s+(\S+)")
+    ANSWER_PATTERN = _builtin_pattern(CommandType.ANSWER, r"\s+(.+)", flags=re.IGNORECASE | re.DOTALL)
+    WORKFLOWS_PATTERN = _builtin_pattern(CommandType.WORKFLOWS)
+    CONFIG_PATTERN = _builtin_pattern(CommandType.CONFIG, r"(?:\s+(.+))?")
+    DESKTOP_PATTERN = _builtin_pattern(CommandType.DESKTOP, r"(?:\s+(.+))?")
+    MODE_PATTERN = _builtin_pattern(CommandType.MODE, r"(?:\s+(.+))?")
+    COMPACT_PATTERN = _builtin_pattern(CommandType.COMPACT, r"(?:\s+(.+))?")
+    MODEL_PATTERN = _builtin_pattern(CommandType.MODEL, r"(?:\s+(.+))?")
+    ROOM_MODEL_PATTERN = _builtin_pattern(CommandType.ROOM_MODEL, r"(?:\s+(.+))?")
+    THREAD_MODE_PATTERN = _builtin_pattern(CommandType.THREAD_MODE, r"(?:\s+(.+))?")
+    REPLY_MODE_PATTERN = _builtin_pattern(CommandType.REPLY_MODE, r"(?:\s+(.+))?")
+    AUTO_APPROVE_PATTERN = _builtin_pattern(CommandType.AUTO_APPROVE, r"(?:\s+(.+))?")
+    ENCRYPT_PATTERN = _builtin_pattern(CommandType.ENCRYPT, r"(?:\s+(.+))?")
+    E2EE_PATTERN = _builtin_pattern(CommandType.E2EE)
+    HI_PATTERN = _builtin_pattern(CommandType.HI)
 
     _ARGS_TEXT_COMMANDS = (
         (CONFIG_PATTERN, CommandType.CONFIG),
@@ -216,12 +287,19 @@ class _CommandParser:
         (ENCRYPT_PATTERN, CommandType.ENCRYPT),
     )
 
-    def parse(self, message: str, mention_names: tuple[str, ...] = ()) -> Command | None:  # noqa: C901, PLR0911, PLR0912
+    def parse(  # noqa: C901, PLR0911, PLR0912
+        self,
+        message: str,
+        mention_names: tuple[str, ...] = (),
+        *,
+        resolve_plugin_name: Callable[[str], str | None] | None = None,
+    ) -> Command | None:
         """Parse a message for commands.
 
         Args:
             message: The message text to parse
             mention_names: The names the agents and teams the message mentions can read as in its text
+            resolve_plugin_name: A generation snapshot lookup returning the command's canonical name
 
         Returns:
             Parsed command or None if no command found
@@ -297,6 +375,9 @@ class _CommandParser:
         if self.E2EE_PATTERN.match(message):
             return Command(type=CommandType.E2EE, args={}, raw_text=raw_text)
 
+        token, *args = message.split(maxsplit=1)
+        if resolve_plugin_name is not None and (name := resolve_plugin_name(token[1:])) is not None:
+            return Command(CommandType.PLUGIN, {"name": name, "args_text": args[0] if args else ""}, raw_text)
         if is_slash:
             return None
         logger.debug("unknown_command", command=message)
@@ -307,11 +388,16 @@ class _CommandParser:
         )
 
 
-def get_command_help(topic: str | None = None) -> str:  # noqa: C901, PLR0911, PLR0912
+def get_command_help(  # noqa: C901, PLR0911, PLR0912
+    topic: str | None = None,
+    *,
+    plugin_entries: Sequence[str] = (),
+) -> str:
     """Get help text for commands.
 
     Args:
         topic: Specific topic to get help for (optional)
+        plugin_entries: Formatted entries to include in general help
 
     Returns:
         Help text
@@ -522,7 +608,7 @@ How it works:
 - Other people in the thread still approve their own calls
 - `/auto_approve off` does not stop auto-approval started from an approval card; stop that on the card"""
 
-    if topic is not None and topic.lower() == "goal":
+    if topic is not None and topic.lower() == _GOAL_NAME:
         return """**Goal Mode**
 
 Usage: `/goal <task>` or `!goal <task>`
@@ -532,14 +618,17 @@ you interrupt it, or a normal run limit stops it. Normal tool approvals still ap
 Use a mention as you would for any other message. Only messages you write can start a goal.
 Send `/goal` alone for usage guidance, then edit it to add your task."""
 
-    commands_text = "\n".join(_get_command_entries())
+    *commands, goal = builtin_command_specs()
+    commands_text = "\n".join(_format_command_entry(cmd.syntax, cmd.description, bullet="-") for cmd in commands)
+    goal_text = _format_command_entry(goal.syntax, goal.description, bullet="-")
+    plugin_section = "\n\n**Plugin commands**\n" + "\n".join(plugin_entries) if plugin_entries else ""
 
     return f"""**Available Commands**
 
-{commands_text}
+{commands_text}{plugin_section}
 
 **Turn modifier:**
-- `/goal <task>` - Keep working on this task until the goal is complete
+{goal_text}
 
 **Scheduling:**
 - Ask any agent in natural language to create or edit one-time or recurring schedules (via the `scheduler` tool)

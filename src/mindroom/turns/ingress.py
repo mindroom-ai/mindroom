@@ -17,7 +17,7 @@ from mindroom.coalescing.batch import (
 )
 from mindroom.coalescing.ingress_lanes import ReceiptLaneKey
 from mindroom.coalescing.ingress_ticket import IngressTicket
-from mindroom.commands.parsing import CommandType
+from mindroom.commands.parsing import CommandType, command_input
 from mindroom.config.judgment_resolution import participation as agent_participation
 from mindroom.constants import ROUTE_REVISION_KEY, ROUTE_TEAM_OWNER_KEY
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
@@ -325,7 +325,18 @@ class TurnIngress:
                     source_event_id=prepared_event.event_id,
                 )
                 return TurnDispatchOutcome.DEFERRED
-        if command_for(facts, dispatch_prompt_for_event(prepared_event)) is not None:
+        command_text = dispatch_prompt_for_event(prepared_event)
+        is_command = command_for(facts, command_text) is not None
+        if (
+            not is_command
+            and turn_dispatch_recovery_active()
+            and command_input(command_text, facts.mention_names).startswith("/")
+        ):
+            journal = self.deps.runtime.orchestrator.event_journal_store()
+            if await journal.room_event_owner(room.room_id, prepared_event.event_id, "command") is not None:
+                facts = replace(facts, recovering_command=True)
+                is_command = command_for(facts, command_text) is not None
+        if is_command:
             return await self._dispatch_command_control_input(
                 room=room,
                 dispatch_event=prepared_event,

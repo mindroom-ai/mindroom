@@ -823,6 +823,7 @@ def _build_harness(
             runtime=runtime,
             logger=logger,
             runtime_paths=runtime_paths,
+            agent_name=agent_name,
             normalizer=normalizer,
             turn_policy=cast("TurnPolicy", policy),
             turn_store=turn_store,

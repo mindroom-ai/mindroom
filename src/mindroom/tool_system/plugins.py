@@ -1,6 +1,6 @@
 """Plugin loading: the one plugin generation a process publishes, and each config's view of it.
 
-A process publishes one ``PluginGeneration``: the module instances, tools, hooks, automations, skill directories, OAuth
+A process publishes one ``PluginGeneration``: the module instances, tools, hooks, commands, automations, skill directories, OAuth
 callbacks, and HTTP routes of the plugins it loaded. An operation captures ``config_plugins(config, runtime_paths)``
 once and reads every plugin fact it needs from that value, so a publication during the operation never mixes two
 generations.
@@ -24,6 +24,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 from mindroom.automations.registry import iter_module_automations
+from mindroom.commands.registry import BUILTIN_COMMAND_REGISTRY, CommandRegistry, iter_module_commands
 from mindroom.config.plugin import PluginEntryConfig  # noqa: TC001
 from mindroom.egress_broker.env import egress_tool_unavailable
 from mindroom.hooks.decorators import iter_module_hooks
@@ -49,6 +50,7 @@ if TYPE_CHECKING:
     from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
     from mindroom.automations.registry import CheckFn
+    from mindroom.commands.registry import RegisteredPluginCommand
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.hooks.types import HookCallback
@@ -137,6 +139,7 @@ class _LoadedPlugin:
     tools: Mapping[str, ToolMetadata]
     discovered_hooks: tuple[HookCallback, ...]
     discovered_automations: tuple[CheckFn, ...]
+    discovered_commands: tuple[RegisteredPluginCommand, ...]
     oauth_callback: Callable[..., object] | None
     # The plugin's router as an app of its own, built by staged loads (the primary's and the CLI checks'); worker loads
     # never import a routes module.
@@ -165,6 +168,7 @@ class PluginGeneration:
     modules: Mapping[str, ModuleType] = field(default_factory=lambda: MappingProxyType({}))
     module_cache: Mapping[str, plugin_imports.ModuleCacheEntry] = field(default_factory=lambda: MappingProxyType({}))
     primary_owned: bool = False
+    command_registry: CommandRegistry = BUILTIN_COMMAND_REGISTRY
     _hooks: weakref.WeakValueDictionary[_HookKey, HookRegistry] = field(
         default_factory=weakref.WeakValueDictionary,
         repr=False,
@@ -292,6 +296,17 @@ class ConfigPlugins:
             seen_roots.add(root)
             configured.append(_ConfiguredPlugin(entry, plugin_order, root, self.generation.plugins.get(root)))
         return tuple(configured)
+
+    @cached_property
+    def commands(self) -> CommandRegistry:
+        """Return the command catalog for the plugins this config actually loaded."""
+        loaded = self.loaded_plugins
+        if not loaded:
+            return BUILTIN_COMMAND_REGISTRY
+        if self.generation.primary_owned:
+            return self.generation.command_registry.for_plugins({plugin.name for plugin in loaded})
+        # Worker/headless generations cache modules for several configs at once. Only one config's commands coexist.
+        return _compile_commands(loaded)
 
     @cached_property
     def tools(self) -> ToolRegistry:
@@ -569,6 +584,7 @@ def _reinstate_modules(modules: Mapping[str, ModuleType]) -> None:
 
 def _installed_generation(
     plugins: Mapping[Path, _LoadedPlugin],
+    command_registry: CommandRegistry,
     skipped: tuple[SkippedPlugin, ...] = (),
     *,
     primary_owned: bool = False,
@@ -580,6 +596,7 @@ def _installed_generation(
         modules=MappingProxyType(_canonical_plugin_modules()),
         module_cache=MappingProxyType(dict(plugin_imports.MODULE_IMPORT_CACHE)),
         primary_owned=primary_owned,
+        command_registry=command_registry,
     )
 
 
@@ -631,14 +648,14 @@ def staged_plugins(config: Config, runtime_paths: RuntimePaths) -> Iterator[Plug
         try:
             _install_canonical_modules({}, {})
             plugin_imports.PLUGIN_CACHE.clear()
-            plugins, skipped, _ = _load_plugins(
+            plugins, skipped, _, command_registry = _load_plugins(
                 config,
                 runtime_paths,
                 previous=None,
                 primary_modules=True,
                 raise_on_required_skipped=True,
             )
-            generation = _installed_generation(plugins, skipped, primary_owned=True)
+            generation = _installed_generation(plugins, command_registry, skipped, primary_owned=True)
             _log_loaded_plugins(generation)
             yield generation
         finally:
@@ -726,7 +743,7 @@ def _refresh_plugins_locked(
     raise_on_required_skipped: bool = False,
 ) -> ConfigPlugins:
     published = _PUBLISHED
-    plugins, skipped, replaced = _load_plugins(
+    plugins, skipped, replaced, command_registry = _load_plugins(
         config,
         runtime_paths,
         previous=published,
@@ -741,6 +758,7 @@ def _refresh_plugins_locked(
                 **{root: plugin for root, plugin in published.plugins.items() if root not in failed_roots},
                 **plugins,
             },
+            command_registry,
         )
         if changed:
             _log_loaded_plugins(generation)
@@ -780,9 +798,14 @@ def preload_plugins(config: Config, runtime_paths: RuntimePaths) -> bool:
     Returns False when one of them did not load, which leaves this process unfit to fork from.
     """
     with _PLUGIN_LOCK:
-        plugins, skipped, _ = _load_plugins(config, runtime_paths, previous=None, primary_modules=False)
+        plugins, skipped, _, command_registry = _load_plugins(
+            config,
+            runtime_paths,
+            previous=None,
+            primary_modules=False,
+        )
         if not skipped:
-            publish_plugins(_installed_generation(plugins))
+            publish_plugins(_installed_generation(plugins, command_registry))
     return not skipped
 
 
@@ -947,6 +970,10 @@ def _plugin_source(plugin: plugin_imports.PluginBase) -> tuple[tuple[Path, float
         return None
 
 
+def _compile_commands(plugins: Iterable[_LoadedPlugin]) -> CommandRegistry:
+    return CommandRegistry(item for plugin in plugins for item in plugin.discovered_commands)
+
+
 def _load_plugins(
     config: Config,
     runtime_paths: RuntimePaths,
@@ -954,7 +981,7 @@ def _load_plugins(
     previous: PluginGeneration | None,
     primary_modules: bool,
     raise_on_required_skipped: bool = False,
-) -> tuple[dict[Path, _LoadedPlugin], tuple[SkippedPlugin, ...], dict[str, ModuleType]]:
+) -> tuple[dict[Path, _LoadedPlugin], tuple[SkippedPlugin, ...], dict[str, ModuleType], CommandRegistry]:
     """Load ``config``'s enabled plugins through the canonical module cache, skipping each one that fails.
 
     Their routes, origin, and lifecycle modules are imported only with ``primary_modules``. Also returns the modules
@@ -966,16 +993,22 @@ def _load_plugins(
     installed_modules = _canonical_plugin_modules()
     installed_cache = dict(plugin_imports.MODULE_IMPORT_CACHE)
     try:
-        loaded = _load_each_plugin(config, runtime_paths, previous=previous, primary_modules=primary_modules)
+        plugins, skipped, replaced = _load_each_plugin(
+            config,
+            runtime_paths,
+            previous=previous,
+            primary_modules=primary_modules,
+        )
+        command_registry = _compile_commands(plugins.values())
         if raise_on_required_skipped:
-            raise_if_required_plugin_skipped(config, loaded[1])
+            raise_if_required_plugin_skipped(config, skipped)
     except BaseException:
         installed = {id(module) for module in installed_modules.values()}
         _cancel_module_tasks(module for module in _canonical_plugin_modules().values() if id(module) not in installed)
         _install_canonical_modules(installed_modules, installed_cache)
         raise
     else:
-        return loaded
+        return plugins, skipped, replaced, command_registry
 
 
 def _load_each_plugin(
@@ -1095,6 +1128,10 @@ def _materialize_plugin(plugin: plugin_imports.PluginBase, *, primary_modules: b
         tools=tools_entry.registrations if tools_entry is not None else MappingProxyType({}),
         discovered_hooks=tuple(iter_module_hooks(hooks_module)) if hooks_module is not None else (),
         discovered_automations=tuple(iter_module_automations(hooks_module)) if hooks_module is not None else (),
+        discovered_commands=iter_module_commands(
+            *(entry.module for entry in (tools_entry, hooks_entry) if entry is not None),
+            plugin_name=plugin.name,
+        ),
         oauth_callback=_oauth_provider_callback(oauth_entry.module) if oauth_entry is not None else None,
         routes_app=routes_app,
         routes_error=routes_error,
