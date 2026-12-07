@@ -7,12 +7,14 @@ import hashlib
 import json
 import socket
 import sqlite3
+import subprocess
 import sys
 import time
 from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
+from textwrap import dedent
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -514,6 +516,42 @@ async def test_minimal_peer_delivery_requires_resolved_requester_membership(
     assert _delivered_mail(first) == [note]
     assert not _delivered_mail(retry)
     assert _unread_texts(stack, "@1", "reviewer") == [note]
+
+
+def test_reply_authorization_bypass_does_not_leak(tmp_path: Path, pytestconfig: pytest.Config) -> None:
+    """Check the teardown between two tests in one process, even when the suite runs with xdist."""
+    probe = tmp_path / "test_reply_bypass_probe.py"
+    probe.write_text(
+        dedent("""\
+            import pytest
+
+            from mindroom import authorization
+
+            real_check = authorization._responder_reply_authorization
+
+            def test_bypassed(monkeypatch):
+                assert authorization._responder_reply_authorization is not real_check
+                monkeypatch.setattr(
+                    authorization, "_responder_reply_authorization",
+                    lambda *args, **kwargs: authorization._ReplyAuthorizationDecision.PENDING,
+                )
+
+            @pytest.mark.usefixtures("enforce_turn_authorization")
+            def test_enforced():
+                assert authorization._responder_reply_authorization is real_check
+            """),
+        encoding="utf-8",
+    )
+    pytest_args = ["-c", "pyproject.toml", "-n", "0", "--no-cov", "-p", "tests.conftest", str(probe)]
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", *pytest_args],
+        cwd=pytestconfig.rootpath,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 @pytest.mark.asyncio
