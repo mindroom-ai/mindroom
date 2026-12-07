@@ -101,6 +101,7 @@ def save_worker_metadata(
     del document["lifecycle"]
     lock_context = nullcontext() if lock is None else lock
     with lock_context:
+        # LEGACY_COMPAT: Startup adoption must never replace an existing Docker control record.
         if create_only:
             with (
                 open_directory_within_root(paths.metadata_dir) as directory_fd,

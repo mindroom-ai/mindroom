@@ -1480,6 +1480,28 @@ async def test_legacy_in_tree_git_dir_is_renamed_not_refetched(
     assert await _search(config, runtime_paths, "content") == ["updated content"]
 
 
+@pytest.mark.parametrize("legacy", [None, "in-tree", "staged"])
+def test_linked_knowledge_git_root_blocks_only_legacy_adoption(tmp_path: Path, legacy: str | None) -> None:
+    """A linked knowledge_git root is usable for fresh clones, but not for legacy adoption."""
+    storage = tmp_path / "storage"
+    storage.mkdir()
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    external = tmp_path / "external"
+    external.mkdir()
+    (storage / "knowledge_git").symlink_to(external, target_is_directory=True)
+    git_dir = knowledge_git_dir(storage, checkout)
+    if legacy is None:
+        assert not legacy_git_checkout_module.adopt_in_tree_git_dir("docs", checkout, git_dir)
+        return
+
+    legacy_dir = checkout / ".git" if legacy == "in-tree" else git_dir.with_name(f"{git_dir.name}.adopting")
+    legacy_dir.mkdir()
+    with pytest.raises(ValueError, match="Refusing linked Git adoption directory"):
+        legacy_git_checkout_module.adopt_in_tree_git_dir("docs", checkout, git_dir)
+    assert legacy_dir.is_dir()
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX shell hooks and filters are required")
 @pytest.mark.asyncio
 async def test_legacy_adoption_drops_executable_git_metadata(tmp_path: Path) -> None:

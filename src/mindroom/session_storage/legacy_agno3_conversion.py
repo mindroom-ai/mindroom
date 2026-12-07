@@ -182,11 +182,12 @@ async def migrate_configured_conversation_storage(
     await run_blocking_until_complete(_migrate_configured_databases, runtime_paths, config, database_path)
 
 
-# LEGACY_COMPAT: Released conversation DBs whose names the directory sweep cannot infer (e.g. symlinked agents).
+# LEGACY_COMPAT: Released conversation DBs whose names or owners the directory sweep cannot infer.
 # Legacy format and last releases: Agno 3 until v2026.10.608 and older owned layouts through v2026.10.725.
-# Handling: After config loads, resolve each verified instance's canonical session DB path. Convert an existing
-# regular DB with the same migrator as the directory sweep; do not create a DB or follow a linked DB or sessions dir.
-# Coverage: tests/test_startup_convergence.py::test_post_config_sweep_upgrades_a_released_sibling_database.
+# Handling: After config loads, resolve each verified agent instance's or configured team's canonical DB path.
+# Convert existing regular DBs; do not create a DB or follow a linked DB or sessions dir.
+# Coverage: tests/test_startup_convergence.py::test_post_config_sweep_upgrades_a_released_sibling_database and
+# tests/test_startup_convergence.py::test_post_config_sweep_upgrades_an_empty_configured_team_database.
 def _migrate_configured_databases(
     runtime_paths: RuntimePaths,
     config: Config,
@@ -199,6 +200,19 @@ def _migrate_configured_databases(
                 _convert_at_startup(path, TableNames(agent), HistoryScope(kind="agent", scope_id=agent))
         except Exception as exc:
             logger.warning("Configured conversation database conversion skipped", agent=agent, error=str(exc))
+    for team_name in config.teams:
+        try:
+            scope = HistoryScope(kind="team", scope_id=team_name)
+            names = TableNames.of_team(scope)
+            state_root = resolve_session_state_root(
+                runtime_paths.storage_root / "teams" / names.storage_name,
+                runtime_paths,
+            )
+            path = names.database_path(state_root)
+            if not path.parent.is_symlink() and path.is_file(follow_symlinks=False):
+                _convert_at_startup(path, names, scope)
+        except Exception as exc:
+            logger.warning("Configured conversation database conversion skipped", team=team_name, error=str(exc))
 
 
 def _migrate_databases(runtime_paths: RuntimePaths) -> None:
@@ -262,7 +276,7 @@ def _convert_at_startup(path: Path, names: TableNames, owner: HistoryScope | Non
             owner = database_owner(connection, names)
         owner = owner or team_owner(connection, names)
         if owner is None:
-            # A team's database with no session row naming its scope converts at that scope's next store open.
+            # An unnamed team DB needs the configured sweep or that scope's next store open.
             return
         if version is not None:
             upgrade_layout(connection, path, names, descriptors, owner)

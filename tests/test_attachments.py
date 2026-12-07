@@ -797,11 +797,11 @@ def test_attachment_cleanup_does_not_retry_unadoptable_legacy_record(tmp_path: P
     else:
         source.write_bytes(b"edited")
 
-    with patch("mindroom.attachments.storage.logger.warning") as mock_warning:
+    with structlog.testing.capture_logs() as logs:
         attachments_module._cleanup_attachment_storage(storage)
         attachments_module._cleanup_attachment_storage(storage)
 
-    assert [call.args[0] for call in mock_warning.call_args_list] == [
+    assert [entry["event"] for entry in logs if entry["log_level"] == "warning"] == [
         "Legacy attachment cannot be adopted into retained media",
     ]
     assert not record_path.exists()

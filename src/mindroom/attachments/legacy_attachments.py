@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -14,8 +15,9 @@ from mindroom.path_confinement import open_regular_file_within_root
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping
+    from typing import Any
 
-__all__ = ["legacy_attachment_source", "migrate_legacy_attachment_records", "open_legacy_attachment_source"]
+__all__ = ["adopt_legacy_attachment", "migrate_legacy_attachment_records"]
 
 logger = get_logger(__name__)
 
@@ -28,7 +30,7 @@ logger = get_logger(__name__)
 # tests/test_startup_convergence.py::test_startup_adopts_attachments_without_loading_current_records.
 
 
-def legacy_attachment_source(raw_payload: Mapping[str, object]) -> tuple[Path, str] | None:
+def _legacy_attachment_source(raw_payload: Mapping[str, object]) -> tuple[Path, str] | None:
     """Return a legacy record's canonical source path and recorded digest, when both are usable."""
     local_path = raw_payload.get("local_path")
     content_sha256 = raw_payload.get("content_sha256")
@@ -41,7 +43,7 @@ def legacy_attachment_source(raw_payload: Mapping[str, object]) -> tuple[Path, s
 
 
 @contextmanager
-def open_legacy_attachment_source(source_path: Path) -> Iterator[int]:
+def _open_legacy_attachment_source(source_path: Path) -> Iterator[int]:
     """Open a legacy source without following a link anywhere on its recorded path.
 
     Legacy writers stored ``Path.resolve()`` output, so a link on this path was
@@ -49,6 +51,59 @@ def open_legacy_attachment_source(source_path: Path) -> Iterator[int]:
     """
     with open_regular_file_within_root(Path(source_path.anchor), source_path.relative_to(source_path.anchor)) as fd:
         yield fd
+
+
+def _discard_unadoptable_legacy_record(record_path: Path) -> None:
+    """Remove a legacy record that can never verify, so retention sweeps and later turns stop retrying it."""
+    with suppress(OSError):
+        record_path.unlink(missing_ok=True)
+
+
+def adopt_legacy_attachment(
+    record_path: Path,
+    raw_payload: dict[str, Any],
+    *,
+    retain_media: Callable[[int, str | None, str], Path],
+    persist: Callable[[dict[str, Any]], bool],
+) -> dict[str, Any] | None:
+    """Retain a verified copy of a legacy record's in-place file and point the record at it."""
+    attachment_id = record_path.stem
+    source = _legacy_attachment_source(raw_payload)
+    if source is None:
+        logger.warning("Legacy attachment record has no verifiable source", attachment_id=attachment_id)
+        _discard_unadoptable_legacy_record(record_path)
+        return None
+    source_path, content_sha256 = source
+    mime_type = raw_payload.get("mime_type")
+    source_opened = False
+    try:
+        with _open_legacy_attachment_source(source_path) as source_fd:
+            source_opened = True
+            retained_path = retain_media(source_fd, mime_type if isinstance(mime_type, str) else None, content_sha256)
+    except (OSError, ValueError) as exc:
+        logger.warning(
+            "Legacy attachment cannot be adopted into retained media",
+            attachment_id=attachment_id,
+            path=str(source_path),
+            error=str(exc),
+        )
+        # Rejected bytes, a missing source, or a link on its path never becomes the registered file again;
+        # retained-media errors, such as a full disk while copying, leave the record for a later load.
+        if isinstance(exc, ValueError) or (
+            not source_opened and exc.errno in {errno.ENOENT, errno.ENOTDIR, errno.ELOOP}
+        ):
+            _discard_unadoptable_legacy_record(record_path)
+        return None
+    filename = raw_payload.get("filename")
+    adopted_payload = {
+        **raw_payload,
+        "local_path": str(retained_path),
+        "filename": filename if isinstance(filename, str) and filename else source_path.name,
+    }
+    if not persist(adopted_payload):
+        return None
+    logger.info("Adopted legacy attachment into retained media", attachment_id=attachment_id)
+    return adopted_payload
 
 
 def _needs_legacy_handling(path: Path, is_retained_path: Callable[[object], bool]) -> bool:

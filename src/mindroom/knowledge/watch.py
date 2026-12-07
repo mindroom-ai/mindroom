@@ -268,6 +268,7 @@ class KnowledgeSourceWatcher:
                     config=refresh.config,
                     runtime_paths=runtime_paths,
                     execution_identity=refresh.execution_identity,
+                    policy_agent=refresh.policy_agent,
                 )
 
     async def stop(self) -> None:

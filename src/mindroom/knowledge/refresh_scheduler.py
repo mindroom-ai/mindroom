@@ -14,12 +14,13 @@ from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import TYPE_CHECKING
 
-from mindroom.ai_policy import AIPolicyError, allowed_tags
+from mindroom.ai_policy import AIPolicyError, allowed_tags, intersect_allowlists
 from mindroom.config.models import fallback_references
 from mindroom.embeddings.health_state import (
     EmbedderHealthRecorder,
     capture_embedder_health_recorder,
 )
+from mindroom.knowledge.refresh_policy import agent_knowledge_refresh_allowed
 from mindroom.knowledge.registry import (
     KnowledgeRefreshTarget,
     resolve_refresh_target,
@@ -76,6 +77,58 @@ def _refresh_policy_changed(base_id: str) -> AIPolicyError:
     return AIPolicyError(purpose="embedding", destination=base_id, tags=(), accepted=frozenset(), hint=hint)
 
 
+def _agent_allowlist(config: Config, agent_name: str) -> frozenset[str] | None:
+    agent = config.agents.get(agent_name)
+    return intersect_allowlists(agent.allow_ai_tags if agent is not None else None)
+
+
+def _agent_refresh_routes_changed(saved: Config, live: Config, base_id: str) -> bool:
+    return (
+        saved.memory.embedder != live.memory.embedder
+        or saved.get_knowledge_base_config(base_id).mode != live.get_knowledge_base_config(base_id).mode
+        or _chunk_context_route(saved, base_id) != _chunk_context_route(live, base_id)
+    )
+
+
+def _check_agent_refresh_policy(
+    agent_name: str,
+    base_id: str,
+    saved: Config,
+    live: Config,
+    incoming: Config,
+) -> Config | None:
+    """Veto disallowed work; return the effective live config if an agent restriction applies."""
+    overlay = saved.runtime_knowledge_base_overlay(base_id)
+
+    def checked(candidate: Config) -> Config:
+        if overlay is not None and candidate is not saved:
+            candidate = candidate.with_runtime_knowledge_base_overlay(base_id, overlay)
+        if not agent_knowledge_refresh_allowed(agent_name, candidate, base_id):
+            raise _refresh_policy_changed(base_id)
+        return candidate
+
+    effective_live = checked(live)
+    live_tags = _agent_allowlist(live, agent_name)
+    incoming_tags = live_tags
+    if incoming is not live:
+        effective_incoming = checked(incoming)
+        incoming_tags = _agent_allowlist(incoming, agent_name)
+        if (live_tags is not None or incoming_tags is not None) and _agent_refresh_routes_changed(
+            effective_live,
+            effective_incoming,
+            base_id,
+        ):
+            raise _refresh_policy_changed(base_id)
+
+    # An incoming-only cap must not be checked on current routes and then dispatch stale, uncapped routes.
+    saved_tags = _agent_allowlist(saved, agent_name)
+    if saved_tags is None and live_tags is None and incoming_tags is None:
+        return None
+    if saved is not live and (saved_tags != live_tags or _agent_refresh_routes_changed(saved, effective_live, base_id)):
+        raise _refresh_policy_changed(base_id)
+    return effective_live
+
+
 @dataclass(frozen=True, slots=True)
 class _ScheduledRefresh:
     config: Config
@@ -83,6 +136,7 @@ class _ScheduledRefresh:
     execution_identity: ToolExecutionIdentity | None
     health_recorder: EmbedderHealthRecorder
     force_reindex: bool = False
+    policy_agent: str | None = None
     #: Callers of ``refresh_now`` waiting for the refresh that serves this request.
     waiters: tuple[asyncio.Future[KnowledgeRefreshResult], ...] = ()
 
@@ -91,6 +145,7 @@ class _ScheduledRefresh:
         return replace(
             self,
             force_reindex=self.force_reindex or earlier.force_reindex,
+            policy_agent=self.policy_agent or earlier.policy_agent,
             waiters=(*earlier.waiters, *self.waiters),
         )
 
@@ -116,9 +171,16 @@ class KnowledgeRefreshScheduler:
         config: Config,
         runtime_paths: RuntimePaths,
         execution_identity: ToolExecutionIdentity | None = None,
+        policy_agent: str | None = None,
     ) -> None:
         """Schedule a background refresh for one resolved knowledge binding."""
-        self._schedule(base_id, config=config, runtime_paths=runtime_paths, execution_identity=execution_identity)
+        self._schedule(
+            base_id,
+            config=config,
+            runtime_paths=runtime_paths,
+            execution_identity=execution_identity,
+            policy_agent=policy_agent,
+        )
 
     def schedule_refresh_after_cooldown(
         self,
@@ -129,6 +191,7 @@ class KnowledgeRefreshScheduler:
         execution_identity: ToolExecutionIdentity | None,
         cooldown_key: Hashable,
         cooldown_seconds: float,
+        policy_agent: str | None = None,
     ) -> bool:
         """Schedule a refresh unless one with ``cooldown_key`` was scheduled within ``cooldown_seconds``."""
         now = time.monotonic()
@@ -138,7 +201,13 @@ class KnowledgeRefreshScheduler:
         self._scheduled_at[cooldown_key] = now
         for stale in sorted(self._scheduled_at, key=self._scheduled_at.__getitem__)[:-_MAX_SCHEDULED_COOLDOWNS]:
             del self._scheduled_at[stale]
-        self._schedule(base_id, config=config, runtime_paths=runtime_paths, execution_identity=execution_identity)
+        self._schedule(
+            base_id,
+            config=config,
+            runtime_paths=runtime_paths,
+            execution_identity=execution_identity,
+            policy_agent=policy_agent,
+        )
         return True
 
     def is_refreshing(self, target: KnowledgeRefreshTarget) -> bool:
@@ -195,6 +264,7 @@ class KnowledgeRefreshScheduler:
         execution_identity: ToolExecutionIdentity | None,
         force_reindex: bool = False,
         waiter: asyncio.Future[KnowledgeRefreshResult] | None = None,
+        policy_agent: str | None = None,
     ) -> None:
         if self._shutting_down:
             logger.debug("Skipping knowledge refresh schedule after shutdown", base_id=base_id)
@@ -221,6 +291,7 @@ class KnowledgeRefreshScheduler:
             execution_identity=execution_identity,
             health_recorder=capture_embedder_health_recorder(),
             force_reindex=force_reindex,
+            policy_agent=policy_agent,
             waiters=() if waiter is None else (waiter,),
         )
         if target in self._tasks:
@@ -293,9 +364,7 @@ class KnowledgeRefreshScheduler:
 
     def _current_config(self, target: KnowledgeRefreshTarget, request: _ScheduledRefresh) -> Config:
         saved = request.config
-        live = self.config_provider() if self.config_provider is not None else None
-        if live is None:
-            return saved
+        live = (self.config_provider() if self.config_provider is not None else None) or saved
         base_id = target.base_id
         saved_base = saved.knowledge_bases.get(base_id)
         # Check the published base before reattaching any overlay from the request.
@@ -320,7 +389,12 @@ class KnowledgeRefreshScheduler:
             )
         ):
             raise _refresh_policy_changed(base_id)
-        if live is saved or (live.ai_policy is None and saved.ai_policy is None):
+        agent_live = (
+            _check_agent_refresh_policy(request.policy_agent, base_id, saved, live, incoming)
+            if request.policy_agent is not None
+            else None
+        )
+        if live is saved or (live.ai_policy is None and saved.ai_policy is None and agent_live is None):
             return saved
         saved_model = saved_base.chunk_context_model if saved_base else None
         live_model = live_base.chunk_context_model if live_base else None
@@ -333,7 +407,9 @@ class KnowledgeRefreshScheduler:
             or any(saved.models.get(ref) != live.models.get(ref) for ref in refs if ref is not None)
         ):
             raise _refresh_policy_changed(base_id)
-        if (overlay := saved.runtime_knowledge_base_overlay(base_id)) is not None:
+        if agent_live is not None:
+            live = agent_live
+        elif (overlay := saved.runtime_knowledge_base_overlay(base_id)) is not None:
             live = live.with_runtime_knowledge_base_overlay(base_id, overlay)
         elif live_base is None and saved_base is not None:
             # A dashboard save may precede runtime reload.

@@ -122,18 +122,15 @@ def _lookup_knowledge_for_base(
         return None
 
 
-def _agent_refresh_scheduler(
-    scheduler: KnowledgeRefreshScheduler | None,
-    config: Config,
+def _knowledge_policy_agent(
     agent_name: str,
+    config: Config,
     base_id: str,
     file_memory_base_id: str | None,
-) -> KnowledgeRefreshScheduler | None:
-    if scheduler is None or (
-        base_id != file_memory_base_id and config.get_private_knowledge_base_agent(base_id) != agent_name
-    ):
-        return scheduler
-    return scheduler if agent_knowledge_refresh_allowed(agent_name, config, base_id) else None
+) -> str | None:
+    if base_id == file_memory_base_id or config.get_private_knowledge_base_agent(base_id) == agent_name:
+        return agent_name
+    return None  # Shared bases refresh independently of the agents using them.
 
 
 def _schedule_refresh_for_availability(
@@ -143,6 +140,7 @@ def _schedule_refresh_for_availability(
     config: Config,
     runtime_paths: RuntimePaths,
     execution_identity: ToolExecutionIdentity | None,
+    policy_agent: str | None,
     lookup: PublishedIndexResolution,
     availability: KnowledgeAvailability,
     wall_now: datetime,
@@ -161,6 +159,7 @@ def _schedule_refresh_for_availability(
         config=config,
         runtime_paths=runtime_paths,
         execution_identity=execution_identity,
+        policy_agent=policy_agent,
         cooldown_key=refresh_cooldown_key(lookup, config, runtime_paths, availability),
         cooldown_seconds=trigger.cooldown_seconds,
     )
@@ -183,6 +182,7 @@ def _resolve_base_knowledge(
     runtime_paths: RuntimePaths,
     refresh_scheduler: KnowledgeRefreshScheduler | None,
     execution_identity: ToolExecutionIdentity | None,
+    policy_agent: str | None,
 ) -> tuple[KnowledgeSource | None, KnowledgeAvailability, str | None]:
     """Resolve one knowledge base source with its effective availability and last error."""
     lookup = _lookup_knowledge_for_base(
@@ -198,6 +198,7 @@ def _resolve_base_knowledge(
         runtime_paths=runtime_paths,
         refresh_scheduler=refresh_scheduler,
         execution_identity=execution_identity,
+        policy_agent=policy_agent,
     )
 
 
@@ -208,6 +209,7 @@ async def _resolve_base_knowledge_async(
     runtime_paths: RuntimePaths,
     refresh_scheduler: KnowledgeRefreshScheduler | None,
     execution_identity: ToolExecutionIdentity | None,
+    policy_agent: str | None = None,
 ) -> tuple[KnowledgeSource | None, KnowledgeAvailability, str | None]:
     """Resolve one knowledge base without blocking the event loop on storage I/O."""
     lookup = await asyncio.get_running_loop().run_in_executor(
@@ -228,6 +230,7 @@ async def _resolve_base_knowledge_async(
         runtime_paths=runtime_paths,
         refresh_scheduler=refresh_scheduler,
         execution_identity=execution_identity,
+        policy_agent=policy_agent,
     )
 
 
@@ -239,11 +242,18 @@ def _finish_base_knowledge_resolution(
     runtime_paths: RuntimePaths,
     refresh_scheduler: KnowledgeRefreshScheduler | None,
     execution_identity: ToolExecutionIdentity | None,
+    policy_agent: str | None = None,
 ) -> tuple[KnowledgeSource | None, KnowledgeAvailability, str | None]:
     """Finish one lookup on the caller's thread, including refresh scheduling."""
     # A cold index has a resolution; None means the binding lookup raised.
     if lookup is None:
         return None, KnowledgeAvailability.REFRESH_FAILED, None
+    if (
+        refresh_scheduler is not None
+        and policy_agent is not None
+        and not agent_knowledge_refresh_allowed(policy_agent, config, base_id)
+    ):
+        refresh_scheduler = None
     # One instant per resolve: the poll-interval boundary must not be evaluated
     # against two different clock readings within a single turn.
     wall_now = datetime.now(tz=UTC)
@@ -265,6 +275,7 @@ def _finish_base_knowledge_resolution(
             config=config,
             runtime_paths=runtime_paths,
             execution_identity=execution_identity,
+            policy_agent=policy_agent,
             lookup=lookup,
             availability=availability,
             wall_now=wall_now,
@@ -313,14 +324,9 @@ def resolve_agent_knowledge_access(
             base_id,
             config=effective_config,
             runtime_paths=runtime_paths,
-            refresh_scheduler=_agent_refresh_scheduler(
-                refresh_scheduler,
-                effective_config,
-                agent_name,
-                base_id,
-                file_memory_base_id,
-            ),
+            refresh_scheduler=refresh_scheduler,
             execution_identity=execution_identity,
+            policy_agent=_knowledge_policy_agent(agent_name, effective_config, base_id, file_memory_base_id),
         )
         for base_id in base_ids
     ]
@@ -366,14 +372,9 @@ async def resolve_agent_knowledge_access_async(
             base_id,
             config=effective_config,
             runtime_paths=runtime_paths,
-            refresh_scheduler=_agent_refresh_scheduler(
-                refresh_scheduler,
-                effective_config,
-                agent_name,
-                base_id,
-                file_memory_base_id,
-            ),
+            refresh_scheduler=refresh_scheduler,
             execution_identity=execution_identity,
+            policy_agent=_knowledge_policy_agent(agent_name, effective_config, base_id, file_memory_base_id),
         )
         for base_id in base_ids
     ]

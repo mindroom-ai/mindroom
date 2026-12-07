@@ -29418,8 +29418,11 @@ MindRoom migrates storage automatically when it starts. There is no migration co
 When a future release declares a higher supported upgrade floor, it will direct older deployments to the designated bridge release. Start MindRoom once on that bridge release and let startup finish before upgrading further. Follow the same hop when restoring a backup from before the floor.
 
 Startup adopts eligible local attachments, Slack watches, Git checkouts, and Docker worker records without requiring those features to run.
-Legacy knowledge indexes, including private knowledge and file-memory indexes, are queued for conversion at startup and can finish in the background.
-Let these conversions finish before upgrading beyond the bridge.
+Legacy knowledge indexes, including verified private knowledge and file-memory indexes, are queued for conversion at startup and can finish in the background.
+Private knowledge bases created before v2026.10.53 lack the primary's owner mirror; MindRoom adopts them on the requester's next verified turn rather than trusting worker-writable storage at startup.
+Per-room overrides from v2026.11.511 or earlier (`tracking/room_*.json`) move to Matrix room state on each room's first turn.
+
+Before upgrading beyond the bridge, watch the `knowledge_refresh` completion logs (`Knowledge refresh subprocess completed`) and confirm every semantic `publication.json` has a nonempty `settings.vector_store`.
 If multiple configured agents share a workspace, startup logs unresolved legacy cursors that depend on conversation history and leaves them unchanged rather than guessing which agent's history they track.
 Keep the pre-upgrade backup and investigate these warnings before advancing past the bridge.
 

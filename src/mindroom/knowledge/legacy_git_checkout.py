@@ -120,15 +120,16 @@ def adopt_in_tree_git_dir(base_id: str, source_path: Path, git_dir: Path) -> boo
     until the new directory is in place, so an interruption simply restarts.
     """
     staging = _adoption_staging_path(git_dir)
-    if git_dir.parent.is_symlink() or staging.is_symlink():
+    has_staging = os.path.lexists(staging)
+    in_tree = source_path / ".git"
+    try:
+        mode = None if has_staging else in_tree.lstat().st_mode
+    except FileNotFoundError:
+        return False
+    if git_dir.parent.is_symlink() or (has_staging and staging.is_symlink()):
         msg = f"Refusing linked Git adoption directory for knowledge base {base_id!r}"
         raise ValueError(msg)
-    if not os.path.lexists(staging):
-        in_tree = source_path / ".git"
-        try:
-            mode = in_tree.lstat().st_mode
-        except FileNotFoundError:
-            return False
+    if mode is not None:
         if not stat.S_ISDIR(mode):
             msg = (
                 f"Refusing to sync knowledge base '{base_id}': {in_tree} is a link or a file, not a Git directory, "

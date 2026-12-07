@@ -472,6 +472,7 @@ def _schedule_semantic_refresh(
         runtime_paths=runtime_paths,
         search_config=search_config,
         execution_identity=execution_identity,
+        agent_name=agent_name,
     )
 
 
@@ -879,6 +880,7 @@ class FileMemoryBackend:
                     search_config=search_config,
                     limit=candidate_limit,
                     execution_identity=execution_identity,
+                    agent_name=agent_name,
                 )
             except AIPolicyError as exc:
                 degraded_reason = str(exc)

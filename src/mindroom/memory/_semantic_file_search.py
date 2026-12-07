@@ -59,6 +59,7 @@ def schedule_semantic_file_memory_refresh(
     runtime_paths: RuntimePaths,
     search_config: MemorySearchConfig,
     execution_identity: ToolExecutionIdentity | None = None,
+    agent_name: str | None = None,
 ) -> bool:
     """Schedule a best-effort semantic refresh for one file-memory scope."""
     resolution = resolve_file_memory_knowledge(
@@ -73,6 +74,7 @@ def schedule_semantic_file_memory_refresh(
             config=resolution.config,
             runtime_paths=runtime_paths,
             execution_identity=execution_identity,
+            policy_agent=agent_name,
         )
     except Exception:
         logger.exception("Could not schedule semantic file-memory refresh")
@@ -139,6 +141,7 @@ async def search_semantic_file_memories(
     search_config: MemorySearchConfig,
     limit: int,
     execution_identity: ToolExecutionIdentity | None = None,
+    agent_name: str | None = None,
 ) -> list[MemoryResult]:
     """Search one file-memory scope through the published knowledge index pipeline."""
     file_memory = resolve_file_memory_knowledge(
@@ -183,6 +186,7 @@ async def search_semantic_file_memories(
             runtime_paths=runtime_paths,
             search_config=search_config,
             execution_identity=execution_identity,
+            agent_name=agent_name,
         )
     emit_elapsed_timing(
         f"{_SEMANTIC_TIMING_PREFIX}.published_index.schedule_refresh",

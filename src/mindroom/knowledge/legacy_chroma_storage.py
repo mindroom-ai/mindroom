@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import shutil
 import uuid
 from contextlib import contextmanager
@@ -67,6 +68,7 @@ class ChromaEraRefresh:
     config: Config
     execution_identity: ToolExecutionIdentity | None
     indexed_count: int | None
+    policy_agent: str | None = None
 
 
 # LEGACY_COMPAT: Private semantic knowledge before primary-owned index storage.
@@ -94,8 +96,16 @@ def _has_released_private_chroma(
         try:
             with open_regular_file_within_root(root, index / filename):
                 return True
-        except OSError:
+        except ValueError:
             continue
+        except OSError as exc:
+            if exc.errno != errno.ENOENT:
+                logger.warning(
+                    "Could not probe legacy private Chroma storage",
+                    base_id=base_id,
+                    filename=filename,
+                    error=str(exc),
+                )
     return False
 
 
@@ -139,6 +149,7 @@ def _published_chroma_refreshes(
                 config,
                 identity,
                 None if publication is None else publication.indexed_count,
+                policy_agent=agent,
             )
         except (OSError, ValueError, RuntimeError) as exc:
             logger.warning("Could not inspect a legacy knowledge publication", base_id=base_id, error=str(exc))

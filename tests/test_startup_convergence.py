@@ -17,7 +17,7 @@ import pytest
 from structlog.testing import capture_logs
 
 from mindroom.attachments.storage import load_attachment, register_local_attachment
-from mindroom.config.agent import AgentConfig
+from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.knowledge import KnowledgeBaseConfig, KnowledgeGitConfig
 from mindroom.config.knowledge_graph import KnowledgeGraphConfig
 from mindroom.config.main import Config
@@ -28,7 +28,9 @@ from mindroom.delivery_replay import DeliveryReplayStoreError
 from mindroom.event_journal import turn_rows
 from mindroom.event_journal.legacy_ledger import import_all_legacy_ledger_files
 from mindroom.external_triggers.store import external_trigger_replay_store
+from mindroom.history.session_context import scope_session_database_path
 from mindroom.history.session_runs import matrix_turns
+from mindroom.history.types import HistoryScope
 from mindroom.knowledge.indexing_config import knowledge_git_dir
 from mindroom.knowledge_graph.episodes import RUN_DONE
 from mindroom.knowledge_graph.ingestion import migrate_legacy_knowledge_graph_ingestion_state
@@ -602,6 +604,43 @@ async def test_post_config_sweep_upgrades_a_released_sibling_database(
         assert layout_version(db, names) == LOG_VERSION
 
 
+async def test_post_config_sweep_upgrades_an_empty_configured_team_database(tmp_path: Path) -> None:
+    """Config supplies the owner absent from an empty pre-v4 database, without initializing a missing store."""
+    paths = _paths(tmp_path)
+    config = Config(
+        agents={"helper": AgentConfig(display_name="Helper")},
+        teams={name: TeamConfig(display_name=name, role="Help", agents=["helper"]) for name in ("crew", "fresh")},
+    )
+    scope = HistoryScope(kind="team", scope_id="crew")
+    names = TableNames.of_team(scope)
+    database = scope_session_database_path(scope=scope, config=config, runtime_paths=paths, execution_identity=None)
+    missing = scope_session_database_path(
+        scope=HistoryScope(kind="team", scope_id="fresh"),
+        config=config,
+        runtime_paths=paths,
+        execution_identity=None,
+    )
+    database.parent.mkdir(parents=True)
+    fixture = Path(__file__).parent / "fixtures" / "conversation_layout_3" / "team_crew.sql"
+    with closing(sqlite3.connect(database)) as db, db:
+        db.executescript(fixture.read_text(encoding="utf-8"))
+        db.execute("PRAGMA foreign_keys = ON")
+        db.execute(f"DELETE FROM {quote_identifier(names.sessions)}")  # noqa: S608
+    await prepare_runtime_storage(paths)
+    with closing(sqlite3.connect(database)) as db:
+        assert layout_version(db, names) == 3
+
+    await prepare_configured_conversation_storage(paths, config)
+
+    with closing(sqlite3.connect(database)) as db:
+        assert layout_version(db, names) == LOG_VERSION
+        assert db.execute(f"SELECT owner_kind, owner_id FROM {quote_identifier(names.log_meta)}").fetchone() == (  # noqa: S608
+            "team",
+            "crew",
+        )
+    assert not missing.exists()
+
+
 async def test_progress_does_not_guess_the_owner_when_a_removed_agents_database_remains(tmp_path: Path) -> None:
     """Two on-disk databases still make the legacy cursor ambiguous after one owner is removed from config."""
     paths = _paths(tmp_path)
@@ -827,6 +866,37 @@ async def test_startup_converts_docker_worker_disk_records_without_a_daemon(tmp_
         mtimes = [path.stat().st_mtime_ns for path in (adopted, old_control)]
         await prepare_runtime_storage(paths)
         assert [path.stat().st_mtime_ns for path in (adopted, old_control)] == mtimes
+
+
+@pytest.mark.parametrize("invalid", ["workers-link", "control-link", "control-file"])
+async def test_startup_warns_once_for_unsafe_docker_worker_directories(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    invalid: str,
+) -> None:
+    """An unsafe root skips all Docker metadata migration with one warning, not a failure per worker."""
+    paths = _paths(tmp_path)
+    workers = paths.storage_root / "workers"
+    control = workers / ".mindroom-worker-control"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    if invalid == "workers-link":
+        workers.parent.mkdir()
+        workers.symlink_to(outside, target_is_directory=True)
+    else:
+        workers.mkdir(parents=True)
+        if invalid == "control-link":
+            control.symlink_to(outside, target_is_directory=True)
+        else:
+            control.write_bytes(b"not a directory")
+
+    await prepare_runtime_storage(paths)
+
+    warnings = [record for record in caplog.records if record.name.endswith(".legacy_docker_worker_metadata")]
+    [warning] = warnings
+    assert warning.levelname == "WARNING"
+    assert warning.getMessage().startswith("Skipping legacy Docker worker metadata:")
+    assert not list(outside.iterdir())
 
 
 async def test_post_config_adopts_local_git_and_slack_without_starting_their_services(tmp_path: Path) -> None:

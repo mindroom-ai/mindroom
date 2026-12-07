@@ -11189,6 +11189,7 @@ depends_on = [
     "mindroom.ai_policy",
     "mindroom.config.models",
     "mindroom.embeddings.health_state",
+    "mindroom.knowledge.refresh_policy",
     "mindroom.knowledge.refresh_runner",
     "mindroom.knowledge.registry",
     "mindroom.logging_config",
@@ -11256,7 +11257,12 @@ depends_on = [
     "mindroom.knowledge.redaction",
     "mindroom.knowledge.registry",
 ]
-visibility = ["mindroom.knowledge.legacy_chroma_storage", "mindroom.knowledge.utils", "mindroom.memory.file_backend"]
+visibility = [
+    "mindroom.knowledge.legacy_chroma_storage",
+    "mindroom.knowledge.refresh_scheduler",
+    "mindroom.knowledge.utils",
+    "mindroom.memory.file_backend",
+]
 
 [[modules]]
 path = "mindroom.knowledge.utils"

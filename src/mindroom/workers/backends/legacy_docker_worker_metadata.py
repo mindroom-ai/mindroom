@@ -135,7 +135,20 @@ def migrate_legacy_docker_worker_records(
 ) -> None:
     """Converge local metadata without trusting old lifecycle values or contacting Docker."""
     try:
-        if not workers_root.is_dir(follow_symlinks=False) or control_root.is_symlink():
+        if not workers_root.exists(follow_symlinks=False):
+            return
+        if (
+            workers_root.is_symlink()
+            or control_root.is_symlink()
+            or (control_root.exists(follow_symlinks=False) and not control_root.is_dir(follow_symlinks=False))
+        ):
+            logger.warning(
+                "Skipping legacy Docker worker metadata: linked workers root or invalid control directory (%s, %s)",
+                workers_root,
+                control_root,
+            )
+            return
+        if not workers_root.is_dir(follow_symlinks=False):
             return
         updated = _drop_retired_docker_worker_record_keys(control_root)
         keys = _legacy_docker_worker_keys(workers_root, control_root=control_root)

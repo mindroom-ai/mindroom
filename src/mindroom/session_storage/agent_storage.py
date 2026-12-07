@@ -130,7 +130,7 @@ def agent_session_database_path(
 
 
 async def prepare_configured_conversation_storage(runtime_paths: RuntimePaths, config: Config) -> None:
-    """Prepare existing configured agent databases before translating older progress cursors."""
+    """Prepare existing configured agent and team databases before translating older progress cursors."""
     await migrate_configured_conversation_storage(runtime_paths, config, agent_session_database_path)
 
 
