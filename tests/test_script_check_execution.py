@@ -13,6 +13,7 @@ import time
 from contextlib import asynccontextmanager, closing
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, patch
@@ -75,6 +76,7 @@ from mindroom.tool_system.tool_function import ToolFunction, ToolGate
 from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
 from mindroom.turn_restrictions import SCRIPT_CHECK_WRITE_CAPABILITY, TurnRestrictions
 from mindroom.workers.backend import WorkerStartTimeoutError
+from tests.access_schema_support import joined_member_state_response
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.conftest import (
     bind_runtime_paths,
@@ -252,12 +254,7 @@ class _FakeBot:
             _ROOM: SimpleNamespace(users={_OWNER: object(), "@mindroom_coder:example.org": object()}, encrypted=False),
         }
         client.room_send = AsyncMock(side_effect=self._room_send)
-        client.room_get_state = AsyncMock(
-            return_value=nio.RoomGetStateResponse(
-                events=[{"type": "m.room.member", "state_key": _OWNER, "content": {"membership": "join"}}],
-                room_id=_ROOM,
-            ),
-        )
+        client.room_get_state_event.side_effect = partial(joined_member_state_response, joined_users=(_OWNER,))
         self.client = client
         self.tool_runtime_support = SimpleNamespace(
             context_for_identity=lambda identity, *, correlation_id: replace(
@@ -745,6 +742,34 @@ async def test_live_subprocess_ticks_state_ergonomics_triage_dispatch_and_guards
                     assert message in (cp.last_error_message or "")
                 h.trig_store.delete_trigger(tid)
             assert h.resolver.approval_requests == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("errcode", "status", "error_code"),
+    [
+        ("M_FORBIDDEN", "deferred", "source_room_state_unreadable"),
+        ("M_NOT_FOUND", "unauthorized", "source_room_not_joined"),
+    ],
+)
+async def test_tick_distinguishes_unreadable_from_missing_membership(
+    tmp_path: Path,
+    errcode: str,
+    status: str,
+    error_code: str,
+) -> None:
+    """The tick defers when a targeted read fails, but rejects an absent owner."""
+    async with _live_harness(tmp_path, tools=["triggers", "script"], runtime="monty") as h:
+        rule = _create_live_rule(h, "sc_state", "def check():\n    return None\n", runtime="monty")
+        client = h.bot.client
+        client.room_get_state_event.side_effect = None
+        client.room_get_state_event.return_value = nio.RoomGetStateEventError("Unavailable", errcode, _ROOM)
+        checkpoint = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
+        outcome = await h.runner(rule, checkpoint, h.ctx.config, time.time())
+
+        assert (outcome.status, outcome.error_code) == (status, error_code)
+        client.room_get_state_event.assert_awaited_once_with(_ROOM, "m.room.member", _OWNER)
+        client.room_get_state.assert_not_awaited()
 
 
 @pytest.mark.parametrize("runtime", ["monty", pytest.param("worker", marks=_LINUX_ONLY)])

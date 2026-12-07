@@ -13,11 +13,12 @@ from mindroom.logging_config import get_logger
 from mindroom.matrix.room_power import create_content_room_version, has_privileged_creators, privileged_creators
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterable, Sequence
 
 __all__ = [
     "RoomStateSnapshot",
     "read_room_creators",
+    "read_room_member_joined",
     "read_room_state",
     "read_state_event",
     "room_state_snapshot_from_events",
@@ -55,6 +56,26 @@ async def read_room_state(client: nio.AsyncClient, room_id: str) -> RoomStateSna
         logger.warning("room_reconciliation_state_unavailable", room_id=room_id, error=str(response))
         return None
     return room_state_snapshot_from_events(room_id, response.events)
+
+
+async def read_room_member_joined(client: nio.AsyncClient, room_id: str, user_ids: Iterable[str]) -> bool | None:
+    """Return whether any of the IDs is joined, or None if a required membership read is unreadable."""
+    for user_id in user_ids:
+        try:
+            response = await client.room_get_state_event(room_id, "m.room.member", user_id)
+        except (aiohttp.ClientError, TimeoutError, ValueError):
+            logger.warning("room_reconciliation_membership_read_failed", room_id=room_id, exc_info=True)
+            return None
+        if isinstance(response, nio.RoomGetStateEventResponse):
+            if not isinstance(response.content, dict):
+                logger.warning("room_reconciliation_membership_content_invalid", room_id=room_id)
+                return None
+            if response.content.get("membership") == "join":
+                return True
+        elif not (isinstance(response, nio.RoomGetStateEventError) and response.status_code == "M_NOT_FOUND"):
+            logger.warning("room_reconciliation_membership_unavailable", room_id=room_id, error=str(response))
+            return None
+    return False
 
 
 def room_state_snapshot_from_events(room_id: str, events: Sequence[Mapping[str, Any]]) -> RoomStateSnapshot | None:

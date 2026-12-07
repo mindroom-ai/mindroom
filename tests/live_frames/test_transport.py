@@ -6,7 +6,7 @@ import asyncio
 import json
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import nio
 import pytest
@@ -61,7 +61,10 @@ async def test_an_encrypted_room_gets_the_frame_encrypted_without_counting_towar
     """Frames use the room's session, shared to unverified devices as replies are, and leave its message count alone."""
     client = _client(encrypted=True, response=nio.RoomSendEphemeralResponse(_ROOM_ID))
 
-    assert await send_live_frame(client, _ROOM_ID, _FRAME, transaction_id="sid.0") is LiveSendOutcome.SENT
+    with patch.object(Api, "to_json", wraps=Api.to_json) as serialize:
+        assert await send_live_frame(client, _ROOM_ID, _FRAME, transaction_id="sid.0") is LiveSendOutcome.SENT
+    # Only size-check the outgoing content; nio itself serializes the plaintext for encryption.
+    serialize.assert_called_once_with({"v": 1, "encrypted": _MEGOLM})
     client.room_encrypt.assert_awaited_once_with(
         _ROOM_ID,
         "io.mindroom.live",
@@ -145,6 +148,19 @@ async def test_a_plaintext_frame_is_measured_as_nio_sends_it() -> None:
 
     assert not frame_fits(client, _ROOM_ID, frame, event_type="io.mindroom.live")
     assert await send_live_frame(client, _ROOM_ID, frame, transaction_id="sid.0") is LiveSendOutcome.STOP
+    client.room_send_ephemeral.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_frame_with_oversized_ciphertext_is_not_sent() -> None:
+    """A plaintext frame below the byte limit can still exceed it once encrypted."""
+    frame = {**_FRAME, "snapshot": {"md": "ж" * 8_000}}
+    content = _megolm_content(_ROOM_ID, "io.mindroom.live", frame)
+    client = _client(encrypted=True, response=nio.RoomSendEphemeralResponse(_ROOM_ID))
+    client.room_encrypt.return_value = content["encrypted"]
+
+    assert await send_live_frame(client, _ROOM_ID, frame, transaction_id="sid.0") is LiveSendOutcome.STOP
+    client.room_encrypt.assert_awaited_once()
     client.room_send_ephemeral.assert_not_awaited()
 
 

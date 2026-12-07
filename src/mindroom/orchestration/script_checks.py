@@ -14,7 +14,6 @@ from typing import TYPE_CHECKING, Any, cast
 from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowed_for_agent_reply_in_room
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.logging_config import get_logger
-from mindroom.matrix.room_reconciliation import read_room_state
 from mindroom.reactive_triggers.models import ReactiveTriggerRecord, ScriptCheckCheckpoint, ScriptCheckSourceSpec
 from mindroom.reactive_triggers.monty_check import (
     MontyScriptCheckError,
@@ -24,7 +23,7 @@ from mindroom.reactive_triggers.monty_check import (
 from mindroom.reactive_triggers.script_check import (
     SCRIPT_CHECK_BOOTSTRAP_SOURCE,
     check_script_check_access,
-    is_owner_joined_in_state,
+    read_owner_joined,
     sanitize_script_check_output_excerpt,
 )
 from mindroom.reactive_triggers.script_check_poller import ScriptCheckTickOutcome, ScriptCheckTickRunner
@@ -310,21 +309,21 @@ class _ScriptCheckRunner:
         agent_bot: AgentBot,
         config: Config,
     ) -> ScriptCheckTickOutcome | None:
-        rooms = getattr(agent_bot.client, "rooms", None) if agent_bot.client is not None else None
+        client = agent_bot.client
+        rooms = getattr(client, "rooms", None) if client is not None else None
         observed_room = rooms.get(source_spec.room_id) if isinstance(rooms, Mapping) else None
-        room_state = (
-            None
-            if observed_room is None or agent_bot.client is None
-            else await read_room_state(agent_bot.client, source_spec.room_id)
-        )
-        if room_state is None:
+        if observed_room is None or client is None:
             return ScriptCheckTickOutcome(status="deferred", error_code="source_room_state_unreadable")
-        if not is_owner_joined_in_state(
-            room_state,
+        joined = await read_owner_joined(
+            client,
+            source_spec.room_id,
             owner_user_id=rule.owner_user_id,
             config=config,
             runtime_paths=self.runtime_paths,
-        ):
+        )
+        if joined is None:
+            return ScriptCheckTickOutcome(status="deferred", error_code="source_room_state_unreadable")
+        if not joined:
             return ScriptCheckTickOutcome(status="unauthorized", error_code="source_room_not_joined")
         try:
             allowed = is_sender_allowed_for_agent_reply_in_room(

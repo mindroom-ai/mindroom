@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, NoReturn
 
 from mindroom.approval.tool_approval import tool_may_require_approval
+from mindroom.matrix.room_reconciliation import read_room_member_joined
 from mindroom.reactive_triggers.models import (
     ScriptCheckCheckpoint,
     TriggerEvent,
@@ -23,6 +24,8 @@ from mindroom.script_runs.manager import (
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
+
+    import nio
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -42,6 +45,7 @@ __all__ = [
     "is_owner_joined_in_state",
     "normalize_script_check_event",
     "parse_script_check_tool_target",
+    "read_owner_joined",
     "sanitize_script_check_error_message",
     "sanitize_script_check_output_excerpt",
     "script_check_health_summary",
@@ -439,6 +443,23 @@ def is_owner_joined_in_state(
     return any(
         room_state.events.get(("m.room.member", user_id), {}).get("membership") == "join"
         for user_id in equivalent_requester_ids(owner_user_id, config, runtime_paths)
+    )
+
+
+async def read_owner_joined(
+    client: nio.AsyncClient,
+    room_id: str,
+    *,
+    owner_user_id: str,
+    config: Config,
+    runtime_paths: RuntimePaths,
+) -> bool | None:
+    """Check live membership for the owner and equivalent IDs, preferring the recorded owner ID."""
+    user_ids = equivalent_requester_ids(owner_user_id, config, runtime_paths)
+    return await read_room_member_joined(
+        client,
+        room_id,
+        sorted(user_ids, key=lambda user_id: (user_id != owner_user_id, user_id)),
     )
 
 

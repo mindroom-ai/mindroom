@@ -162,9 +162,6 @@ async def _send(
         return LiveSendOutcome.STOP
     content: dict[str, object] = frame
     if room.encrypted:
-        if _serialized_size(frame) > _MAX_FRAME_BYTES:
-            logger.info("live_frames_too_large", room_id=room_id)
-            return LiveSendOutcome.STOP
         # Frames do not count toward count-based rotation: at ten frames a second they would rotate the session every
         # ten seconds, each rotation sharing a new key with every device. Age and membership rotation still apply.
         encrypted = await client.room_encrypt(
@@ -175,6 +172,7 @@ async def _send(
             count_toward_rotation=False,
         )
         content = {"v": FRAME_VERSION, "encrypted": encrypted}
+    # Megolm only grows the serialized plaintext, so check the actual outgoing body in either case.
     if _serialized_size(content) > _MAX_FRAME_BYTES:
         logger.info("live_frames_too_large", room_id=room_id)
         return LiveSendOutcome.STOP

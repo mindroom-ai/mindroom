@@ -17,7 +17,7 @@ from tests.conftest import bind_runtime_paths, runtime_paths_for, test_runtime_p
 from tests.matrix_state_helpers import save_matrix_state
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Callable, Collection, Mapping, Sequence
     from pathlib import Path
 
     from mindroom.constants import RuntimePaths
@@ -97,6 +97,20 @@ def joined_members_response(room_id: str, *user_ids: str) -> nio.JoinedMembersRe
         members=[nio.RoomMember(user_id, None, None) for user_id in user_ids],
         room_id=room_id,
     )
+
+
+def joined_member_state_response(
+    room_id: str,
+    event_type: str,
+    user_id: str,
+    *,
+    joined_users: Collection[str],
+) -> nio.RoomGetStateEventResponse | nio.RoomGetStateEventError:
+    """Answer a targeted membership lookup against the fake room's joined roster."""
+    assert event_type == "m.room.member"
+    if user_id not in joined_users:
+        return nio.RoomGetStateEventError("No membership", "M_NOT_FOUND", room_id)
+    return nio.RoomGetStateEventResponse({"membership": "join"}, event_type, user_id, room_id)
 
 
 async def membership_index(
