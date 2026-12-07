@@ -171,16 +171,23 @@ def migrate_legacy_slack_watches(runtime_paths: RuntimePaths, store: ReactiveTri
         return imported
 
 
-async def migrate_startup_slack_watches(runtime_paths: RuntimePaths, config: Config) -> None:
+async def migrate_startup_slack_watches(
+    runtime_paths: RuntimePaths,
+    config: Config,
+    *,
+    blockers: list[str] | None = None,
+) -> None:
     """Import on primary startup even if Slack cannot start; leave failures for retry."""
-    await run_blocking_until_complete(_migrate_existing_watches, runtime_paths, config)
+    await run_blocking_until_complete(_migrate_existing_watches, runtime_paths, config, blockers)
 
 
-def _migrate_existing_watches(runtime_paths: RuntimePaths, config: Config) -> None:
+def _migrate_existing_watches(runtime_paths: RuntimePaths, config: Config, blockers: list[str] | None) -> None:
     control_root = runtime_paths.control_state_root
     try:
         if control_root is None or not (control_root / "slack" / "watches.json").is_file(follow_symlinks=False):
             return
         migrate_legacy_slack_watches(runtime_paths, ReactiveTriggerStore(runtime_paths), config)
-    except Exception:
+    except Exception as exc:
+        if blockers is not None:
+            blockers.append(f"slack_watches: could not import watches.json ({type(exc).__name__})")
         logger.warning("Startup could not migrate legacy Slack watches", exc_info=True)

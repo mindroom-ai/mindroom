@@ -436,7 +436,7 @@ async def test_startup_rewrites_session_files_before_serving(
     """Startup rewrites the session files before anything reads them."""
     paths = _paths(tmp_path)
 
-    async def rewrite(runtime_paths: RuntimePaths) -> None:
+    async def rewrite(runtime_paths: RuntimePaths, **_kwargs: object) -> None:
         assert runtime_paths == paths
         raise _RewriteRanError
 

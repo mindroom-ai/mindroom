@@ -709,7 +709,7 @@ async def test_the_runtime_merges_team_memory_with_its_loaded_config_before_it_s
     startup_config = Config()
     runtime_paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path, process_env={})
 
-    def merge(_paths: object, config: object) -> None:
+    def merge(_paths: object, config: object, **_kwargs: object) -> None:
         steps.append("merge" if config is startup_config else "merge without the loaded config")
 
     with (
@@ -720,7 +720,7 @@ async def test_the_runtime_merges_team_memory_with_its_loaded_config_before_it_s
         ),
         patch("mindroom.orchestration.storage_preparation.migrate_conversation_storage"),
         patch("mindroom.orchestrator.load_startup_config", side_effect=lambda *_a, **_k: startup_config),
-        patch("mindroom.orchestrator.migrate_team_memory", side_effect=merge),
+        patch("mindroom.orchestration.storage_preparation.migrate_team_memory", side_effect=merge),
         patch("mindroom.orchestrator._MultiAgentOrchestrator", side_effect=_NextStartupStepError),
         pytest.raises(_NextStartupStepError),
     ):

@@ -275,7 +275,8 @@ async def test_pre_config_preserves_fail_closed_replay_and_skips_linked_database
     assert gateway.read_text(encoding="utf-8") == "not a database"
 
 
-async def test_post_config_migrations_run_before_the_runtime_is_created(tmp_path: Path) -> None:
+@pytest.mark.parametrize("pending", [False, True])
+async def test_post_config_migrations_run_before_the_runtime_is_created(tmp_path: Path, pending: bool) -> None:
     """The post-config migrations finish even when their workers are disabled."""
     paths = _paths(tmp_path)
     root = paths.storage_root
@@ -291,6 +292,8 @@ async def test_post_config_migrations_run_before_the_runtime_is_created(tmp_path
         {"sessions": {"session": {"recheck_at": 1}}},
     )
     queue = _write(root / "memory_flush_state.json", {})
+    if pending:
+        _write(root / "mcp_gateway" / "oauth.sqlite3", "unreadable database")
     manager = get_runtime_credentials_manager(paths)
     for credentials in (manager, manager.for_primary_runtime_agent_scope("off_")):
         credentials.save_credentials("spotify", {"access_token": "legacy", "default_market": "GB"})
@@ -301,6 +304,7 @@ async def test_post_config_migrations_run_before_the_runtime_is_created(tmp_path
 
     def inspect_state(**_kwargs: object) -> None:
         assert not queue.exists()
+        assert (root / "tracking" / "storage_format.json").exists() is not pending
         assert json.loads(flush.read_bytes())["scopes"]["agents/off"]["session"]["seq"] is None
         assert "recheck_at" not in json.loads(graph.read_bytes())["sessions"]["session"]
         assert not list(root.rglob("*.db"))

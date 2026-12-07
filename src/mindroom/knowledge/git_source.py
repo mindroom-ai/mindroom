@@ -439,9 +439,14 @@ def _require_safe_worktree(source_path: Path, runtime_paths: RuntimePaths) -> No
         raise RuntimeError(msg)
 
 
-async def migrate_legacy_knowledge_git_checkouts(runtime_paths: RuntimePaths, config: Config) -> None:
+async def migrate_legacy_knowledge_git_checkouts(
+    runtime_paths: RuntimePaths,
+    config: Config,
+    *,
+    blockers: list[str] | None = None,
+) -> None:
     """Apply the Git source's worktree policy when adopting local checkouts at startup."""
-    await migrate_legacy_git_checkouts(runtime_paths, config, _require_safe_worktree)
+    await migrate_legacy_git_checkouts(runtime_paths, config, _require_safe_worktree, blockers=blockers)
 
 
 @dataclass

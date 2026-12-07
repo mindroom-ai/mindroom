@@ -620,7 +620,7 @@ async def test_probes_see_a_live_process_that_is_not_ready_while_conversation_st
         port = finder.getsockname()[1]
     seen: dict[str, httpx.Response] = {}
 
-    async def convert(_runtime_paths: object) -> None:
+    async def convert(_runtime_paths: object, **_kwargs: object) -> None:
         async with httpx.AsyncClient(trust_env=False) as client:
             seen["health"] = await client.get(f"http://127.0.0.1:{port}/api/health")
             seen["ready"] = await client.get(f"http://127.0.0.1:{port}/api/ready")

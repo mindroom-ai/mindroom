@@ -54,6 +54,7 @@ from mindroom.providers.ollama.settings import ollama_client_options
 from mindroom.providers.reasoning import apply_reasoning_level
 from mindroom.runtime_env_policy import VERTEXAI_CLAUDE_ENV_BY_KEY
 from mindroom.startup_errors import PermanentStartupError
+from mindroom.storage_format import CURRENT_STORAGE_FORMAT_VERSION, StorageFormatError, check_storage_format
 
 from .config import (
     activate_cli_runtime,
@@ -94,21 +95,28 @@ def doctor(config_path: Path | None = None, storage_path: Path | None = None) ->
     config_path = runtime_paths.config_path
     print_literal("[dim]Config directory:[/dim] ", runtime_paths.config_dir)
 
-    # Open the credential store before the checks so a failure to open it is reported once, here.
-    # Credential-store failures must not abort the remaining diagnostics, but
-    # they are counted because the general storage check may target another path.
-    try:
-        get_runtime_credentials_manager(runtime_paths)
-    except (OSError, ValueError) as exc:
-        print_literal("[yellow]![/yellow] ", f"Could not open the credential store ({exc})")
-        add((0, 0, 1))
+    storage_compatible, *counts = _run_doctor_step(
+        "Checking storage format...",
+        lambda: _check_storage_format(runtime_paths),
+    )
+    add(counts)
+    if storage_compatible:
+        # Report credential-store failures once without aborting the other checks.
+        try:
+            get_runtime_credentials_manager(runtime_paths)
+        except (OSError, ValueError) as exc:
+            print_literal("[yellow]![/yellow] ", f"Could not open the credential store ({exc})")
+            add((0, 0, 1))
+    else:
+        # Full config validation can run plugins and provider checks can open credential stores.
+        console.print("[dim]Skipping checks that can modify storage until the storage format is compatible.[/dim]")
 
     # 1. Config file exists
     add(_run_doctor_step("Checking config file...", lambda: _check_config_exists(config_path)))
 
     # 2+. Config validity + provider API key validation (skip if file missing)
     config: Config | None = None
-    if config_path.is_file():
+    if storage_compatible and config_path.is_file():
         config, *counts = _run_doctor_step("Validating configuration...", lambda: _check_config_valid(runtime_paths))
         add(counts)
         if config is not None:
@@ -119,14 +127,15 @@ def doctor(config_path: Path | None = None, storage_path: Path | None = None) ->
             ):
                 add(_run_doctor_step(message, check))
 
-    # 5+. Matrix homeserver, hosted pairing, storage, and encryption stores
+    # Matrix homeserver and hosted pairing do not modify local storage.
     for message, check in (
         ("Checking Matrix homeserver...", lambda: _check_matrix_homeserver(runtime_paths=runtime_paths, config=config)),
         ("Checking pairing...", lambda: _check_pairing(runtime_paths)),
-        ("Checking storage...", lambda: _check_storage_writable(runtime_paths)),
-        ("Checking encryption stores...", lambda: _check_e2ee_stores(runtime_paths)),
     ):
         add(_run_doctor_step(message, check))
+    if storage_compatible:
+        add(_run_doctor_step("Checking storage...", lambda: _check_storage_writable(runtime_paths)))
+        add(_run_doctor_step("Checking encryption stores...", lambda: _check_e2ee_stores(runtime_paths)))
 
     # Summary
     passed, failed, warnings = totals
@@ -134,6 +143,30 @@ def doctor(config_path: Path | None = None, storage_path: Path | None = None) ->
 
     if failed > 0:
         raise typer.Exit(1)
+
+
+def _check_storage_format(runtime_paths: RuntimePaths) -> tuple[bool, int, int, int]:
+    """Report the read-only storage-format inspection before any other diagnostics."""
+    try:
+        statuses = check_storage_format(runtime_paths)
+    except StorageFormatError as exc:
+        print_literal("[red]✗[/red] ", exc)
+        return False, 0, len(exc.volumes), 0
+
+    target = CURRENT_STORAGE_FORMAT_VERSION
+    summaries = []
+    for volume in statuses:
+        label = "Storage format" if len(statuses) == 1 else f"Storage format ({volume.label})"
+        if volume.status == "fresh":
+            summary = f"fresh (will initialize as v{target} on first run)"
+        elif volume.status == "older_supported":
+            summary = f"v{volume.format_version} (will migrate and stamp to v{target} on the next `mindroom run`)"
+        else:
+            summary = f"v{volume.format_version} (current)"
+        summaries.append(f"{label}: {summary}")
+    pending = any(volume.status == "older_supported" for volume in statuses)
+    print_literal("[yellow]⚠[/yellow] " if pending else "[green]✓[/green] ", "\n".join(summaries))
+    return (True, 0, 0, 1) if pending else (True, 1, 0, 0)
 
 
 def _check_e2ee_stores(runtime_paths: RuntimePaths) -> tuple[int, int, int]:

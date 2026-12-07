@@ -79,6 +79,8 @@ async def migrate_legacy_git_checkouts(
     runtime_paths: RuntimePaths,
     config: Config,
     require_safe_worktree: Callable[[Path, RuntimePaths], None],
+    *,
+    blockers: list[str] | None = None,
 ) -> None:
     """Adopt configured local checkouts without ever constructing a remote Git sync."""
     for base_id, identity in configured_knowledge_instances(
@@ -107,6 +109,8 @@ async def migrate_legacy_git_checkouts(
                 ):
                     logger.info("Adopted legacy knowledge Git checkout", base_id=base_id, git_dir=str(git_dir))
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            if blockers is not None:
+                blockers.append(f"knowledge_git: could not adopt checkout for {base_id}")
             logger.warning("Could not adopt a legacy knowledge Git checkout", base_id=base_id, error=str(exc))
 
 

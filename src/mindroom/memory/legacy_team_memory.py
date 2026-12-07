@@ -62,7 +62,12 @@ _MEM0_ENTITY_SUFFIX = "_entities"
 _MAX_COPY_BYTES = 64 << 20
 
 
-async def migrate_team_memory(runtime_paths: RuntimePaths, config: Config) -> None:
+async def migrate_team_memory(
+    runtime_paths: RuntimePaths,
+    config: Config,
+    *,
+    blockers: list[str] | None = None,
+) -> None:
     """Finish the one-time merge before any reply reads or writes team memory.
 
     ``config`` names the agents whose Mem0 stores hold copies anyone read and the embedder that wrote them.
@@ -70,10 +75,14 @@ async def migrate_team_memory(runtime_paths: RuntimePaths, config: Config) -> No
     if not await run_blocking_until_complete(_merge_file_copies_unless_done, runtime_paths):
         return
     if (copies := await run_blocking_until_complete(_read_mem0_copies, runtime_paths, config)) is None:
+        if blockers is not None:
+            blockers.append("legacy_team_memory: Chroma not installed")
         return
     size = await _trusted_embedding_size(runtime_paths, config) if copies else 0
     if size is not None:
         await run_blocking_until_complete(_merge_mem0_copies, runtime_paths, config, copies, size)
+    elif blockers is not None:
+        blockers.append("legacy_team_memory: configured embedder unavailable")
 
 
 def _merge_file_copies_unless_done(runtime_paths: RuntimePaths) -> bool:

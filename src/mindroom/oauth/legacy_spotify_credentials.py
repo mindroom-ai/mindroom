@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import sqlite3
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from cryptography.exceptions import InvalidTag
@@ -59,20 +60,22 @@ def _legacy_store(context: OAuthCredentialStoreContext) -> CredentialsManager | 
     return context.credentials_manager.for_primary_runtime_agent_scope(target.routing_agent_name)
 
 
-def _legacy_document(store: CredentialsManager | None) -> dict[str, Any] | None:
+def _legacy_document(store: CredentialsManager | None, *, blockers: list[str] | None = None) -> dict[str, Any] | None:
     if store is None:
         return None
     try:
         return store.load_credentials(_SERVICE)
     except (OSError, TypeError, ValueError, InvalidTag) as exc:
+        if blockers is not None:
+            blockers.append(f"spotify_credentials: could not read {store.get_credentials_path(_SERVICE)}")
         # An unreadable old document must not keep the scope from connecting again.
         logger.warning("Legacy Spotify credentials could not be read", error_type=type(exc).__name__)
         return None
 
 
-def _read(context: OAuthCredentialStoreContext) -> dict[str, Any] | None:
+def _read(context: OAuthCredentialStoreContext, *, blockers: list[str] | None = None) -> dict[str, Any] | None:
     """Return the scope's legacy tokens in the OAuth store's format, or None when it holds none."""
-    document = _legacy_document(_legacy_store(context)) or {}
+    document = _legacy_document(_legacy_store(context), blockers=blockers) or {}
     access_token = document.get("access_token")
     if not isinstance(access_token, str) or not access_token:
         return None
@@ -114,13 +117,15 @@ def _remove(context: OAuthCredentialStoreContext) -> None:
 LEGACY_SPOTIFY_CREDENTIALS = OAuthLegacyCredentials(read=_read, remove=_remove)
 
 
-def _legacy_scopes(root: Path, config: Config) -> list[str | None]:
+def _legacy_scopes(root: Path, config: Config, blockers: list[str] | None) -> list[str | None]:
     names = set(config.agents)
     try:
         names.update(
             name for name in verifiable_primary_runtime_agent_scopes(root) if AGENT_NAME_PATTERN.fullmatch(name)
         )
     except (OSError, RuntimeError) as exc:
+        if blockers is not None:
+            blockers.append("spotify_credentials: could not discover credential scopes")
         logger.warning("Could not discover legacy Spotify credential scopes", error_type=type(exc).__name__)
     found = []
     for name in (None, *sorted(names)):
@@ -129,6 +134,8 @@ def _legacy_scopes(root: Path, config: Config) -> list[str | None]:
             if path.is_file(follow_symlinks=False) and path.resolve() == path:
                 found.append(name)
         except (OSError, RuntimeError) as exc:
+            if blockers is not None:
+                blockers.append(f"spotify_credentials: could not check scope {name or 'primary'}")
             logger.warning("Could not check for legacy Spotify credentials", agent=name, error_type=type(exc).__name__)
     return found
 
@@ -137,9 +144,11 @@ async def migrate_legacy_spotify_credentials_for_provider(
     provider: OAuthProvider,
     runtime_paths: RuntimePaths,
     config: Config,
+    *,
+    blockers: list[str] | None = None,
 ) -> int:
     """Adopt or clear old Spotify tokens in the scopes the dashboard could write; return scopes converged."""
-    scopes = await run_blocking_until_complete(_legacy_scopes, runtime_paths.storage_root, config)
+    scopes = await run_blocking_until_complete(_legacy_scopes, runtime_paths.storage_root, config, blockers)
     migrated = 0
     for name in scopes:
         try:
@@ -159,7 +168,7 @@ async def migrate_legacy_spotify_credentials_for_provider(
                 )
             )
             context = resolve_oauth_credential_context(provider, runtime_paths, manager, target)
-            if await run_blocking_until_complete(LEGACY_SPOTIFY_CREDENTIALS.read, context) is None:
+            if await run_blocking_until_complete(partial(_read, context, blockers=blockers)) is None:
                 continue
             async with oauth_credential_transaction(context) as txn:
                 stored = await txn.snapshot()
@@ -169,6 +178,8 @@ async def migrate_legacy_spotify_credentials_for_provider(
                 await run_blocking_until_complete(LEGACY_SPOTIFY_CREDENTIALS.remove, context)
                 migrated += 1
         except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
+            if blockers is not None:
+                blockers.append(f"spotify_credentials: skipped scope {name or 'primary'} ({type(exc).__name__})")
             logger.warning(
                 "Legacy Spotify credential migration skipped a scope",
                 agent=name,

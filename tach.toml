@@ -1244,7 +1244,7 @@ visibility = [
     "mindroom.knowledge_graph.ingestion",
     "mindroom.automations.exploration",
     "mindroom.memory._mem0_backend",
-    "mindroom.orchestrator",
+    "mindroom.orchestration.storage_preparation",
 ]
 
 [[modules]]
@@ -2509,7 +2509,7 @@ expose = [
 [[modules]]
 path = "mindroom.oauth.spotify"
 depends_on = ["mindroom.oauth.legacy_spotify_credentials", "mindroom.oauth.providers"]
-visibility = ["mindroom.custom_tools.spotify", "mindroom.oauth.registry", "mindroom.orchestrator"]
+visibility = ["mindroom.custom_tools.spotify", "mindroom.oauth.registry", "mindroom.orchestration.storage_preparation"]
 
 [[interfaces]]
 from = ["mindroom.oauth.spotify"]
@@ -2518,7 +2518,7 @@ expose = ["spotify_oauth_provider"]
 [[interfaces]]
 from = ["mindroom.oauth.spotify"]
 expose = ["migrate_legacy_spotify_credentials"]
-visibility = ["mindroom.orchestrator"]
+visibility = ["mindroom.orchestration.storage_preparation"]
 
 [[modules]]
 path = "mindroom.oauth.state"
@@ -5833,9 +5833,8 @@ visibility = ["mindroom.orchestrator"]
 [[modules]]
 path = "mindroom.orchestrator"
 depends_on = [
-    "mindroom.oauth.spotify",
+    "mindroom.storage_format",
     "mindroom.event_journal.legacy_ledger",
-    "mindroom.knowledge_graph.ingestion",
     "mindroom.memory.auto_flush",
     "mindroom.api.api_socket_holder",
     "mindroom.orchestration.idle_compaction_runtime",
@@ -5874,7 +5873,6 @@ depends_on = [
     "mindroom.matrix.users",
     "mindroom.mcp.manager",
     "mindroom.mcp.toolkit",
-    "mindroom.memory.legacy_team_memory",
     "mindroom.orchestration.config_lifecycle",
     "mindroom.orchestration.external_trigger_runtime",
     "mindroom.external_triggers.heartbeat",
@@ -5934,9 +5932,6 @@ depends_on = [
     "mindroom.hooks.execution",
     "mindroom.hooks.registry",
     "mindroom.hooks.types",
-    "mindroom.knowledge.git_source",
-    "mindroom.session_storage.agent_storage",
-    "mindroom.slack.legacy_watch_migration",
 ]
 
 [[modules]]
@@ -6673,7 +6668,7 @@ depends_on = [
     "mindroom.logging_config",
     "mindroom.model_defaults",
 ]
-visibility = ["mindroom.orchestrator"]
+visibility = ["mindroom.orchestration.storage_preparation"]
 
 [[modules]]
 path = "mindroom.memory._backend"
@@ -8776,6 +8771,7 @@ visibility = ["mindroom.cli.config", "mindroom.cli.main"]
 [[modules]]
 path = "mindroom.cli.doctor"
 depends_on = [
+    "mindroom.storage_format",
     "mindroom.ai_policy",
     "mindroom.cli.config",
     "mindroom.config.main",
@@ -8891,6 +8887,7 @@ visibility = ["mindroom.cli.main"]
 [[modules]]
 path = "mindroom.cli.main"
 depends_on = [
+    "mindroom.storage_format",
     "mindroom.ai_policy",
     "mindroom.origins",
     "mindroom.api.auth",
@@ -11093,7 +11090,7 @@ depends_on = [
     "mindroom.redaction",
     "mindroom.git_urls",
 ]
-visibility = ["mindroom.knowledge.manager", "mindroom.orchestrator"]
+visibility = ["mindroom.knowledge.manager", "mindroom.orchestration.storage_preparation"]
 
 [[modules]]
 path = "mindroom.knowledge.legacy_git_checkout"
@@ -14789,8 +14786,40 @@ depends_on = [
 visibility = ["mindroom.orchestration.tool_job_runtime"]
 
 [[modules]]
+path = "mindroom.storage_format"
+depends_on = ["mindroom.constants", "mindroom.logging_config", "mindroom.path_confinement", "mindroom.startup_errors"]
+visibility = ["mindroom.cli.doctor", "mindroom.cli.main", "mindroom.orchestration.storage_preparation", "mindroom.orchestrator"]
+
+# Stable startup gate and bridge metadata, including the release-invariant checks exercised by CI.
+[[interfaces]]
+from = ["mindroom.storage_format"]
+expose = [
+    "BRIDGE_RELEASES",
+    "CURRENT_STORAGE_FORMAT_VERSION",
+    "MIN_SUPPORTED_STORAGE_FORMAT_VERSION",
+    "STORAGE_FORMAT_FILENAME",
+    "UPGRADE_GUIDE_URL",
+    "FormatBridge",
+    "StorageFormatError",
+    "VolumeFormatStatus",
+    "check_storage_format",
+    "finalize_storage_format",
+    "inspect_storage_format",
+    "resolve_upgrade_path",
+    "validate_storage_format_config",
+]
+
+[[modules]]
 path = "mindroom.orchestration.storage_preparation"
 depends_on = [
+    "mindroom.knowledge.git_source",
+    "mindroom.knowledge_graph.ingestion",
+    "mindroom.memory.auto_flush",
+    "mindroom.memory.legacy_team_memory",
+    "mindroom.oauth.spotify",
+    "mindroom.session_storage.agent_storage",
+    "mindroom.slack.legacy_watch_migration",
+    "mindroom.storage_format",
     "mindroom.delivery_replay",
     "mindroom.external_triggers.store",
     "mindroom.logging_config",

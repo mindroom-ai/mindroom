@@ -100,45 +100,52 @@ def _receipt_current(receipt: Path) -> bool:
     return isinstance(payload, dict) and payload.get("version") == _RECEIPT_VERSION
 
 
-async def migrate_subagent_sessions(runtime_paths: RuntimePaths) -> None:
+async def migrate_subagent_sessions(runtime_paths: RuntimePaths, *, blockers: list[str] | None = None) -> None:
     """Rewrite each subagent session file whose child an earlier release stored, before any bot reads one."""
-    await run_blocking_until_complete(_migrate_subagent_sessions, runtime_paths)
+    await run_blocking_until_complete(_migrate_subagent_sessions, runtime_paths, blockers)
 
 
-def _migrate_subagent_sessions(runtime_paths: RuntimePaths) -> None:
+def _migrate_subagent_sessions(runtime_paths: RuntimePaths, blockers: list[str] | None) -> None:
+    pending = [] if blockers is None else blockers
     receipt = tracking_dir(runtime_paths) / _RECEIPT
     if _receipt_current(receipt):
         return
     root = subagent_sessions_dir(runtime_paths)
-    if root.is_symlink() or not root.is_dir():
-        return
     try:
+        if root.is_symlink() or not root.is_dir():
+            if root.exists(follow_symlinks=False):
+                pending.append(f"subagent_snapshots: unusable directory {root}")
+            return
         entries = sorted(path for path in root.iterdir() if path.name.endswith(".json"))
     except OSError as error:
+        pending.append(f"subagent_snapshots: cannot list {root}")
         logger.warning("subagent_session_rewrite_skipped", path=str(root), error=str(error))
         return
-    clean = True
+    first_skipped = None
     for path in entries:
-        if path.is_symlink():
-            clean = False
-            continue
-        try:
-            payload = json.loads(path.read_text())
-            stored = payload["child"]
-        except (OSError, ValueError, KeyError, TypeError) as error:
-            # Its reader fails for this subagent alone, as before the rewrite, so the rest of startup goes on.
-            logger.warning("subagent_session_rewrite_skipped", path=str(path), error=str(error))
-            clean = False
-            continue
-        child, child_clean = _normalize_child(stored)
-        if not child_clean:
-            clean = False
-            continue
-        if child is not stored:
-            # The replacement is atomic, so a crash leaves the file in one shape or the other and the next start resumes.
-            write_json_file_durable(path, {**payload, "child": child}, strict_atomic_replace=True)
-    if clean:
+        if not _rewrite_session_snapshot(path):
+            first_skipped = first_skipped or path
+    if first_skipped is None:
         write_json_file_durable(receipt, {"version": _RECEIPT_VERSION}, strict_atomic_replace=True)
+    else:
+        pending.append(f"subagent_snapshots: receipt withheld (skipped {first_skipped})")
+
+
+def _rewrite_session_snapshot(path: Path) -> bool:
+    if path.is_symlink():
+        return False
+    try:
+        payload = json.loads(path.read_text())
+        stored = payload["child"]
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        # Its reader fails for this subagent alone, as before the rewrite, so the rest of startup goes on.
+        logger.warning("subagent_session_rewrite_skipped", path=str(path), error=str(error))
+        return False
+    child, clean = _normalize_child(stored)
+    if clean and child is not stored:
+        # The replacement is atomic, so the next start resumes a partially completed rewrite.
+        write_json_file_durable(path, {**payload, "child": child}, strict_atomic_replace=True)
+    return clean
 
 
 def rewrite_run_snapshots(connection: sqlite3.Connection, names: TableNames) -> None:

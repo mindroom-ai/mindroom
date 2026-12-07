@@ -38,15 +38,19 @@ def migrate_ingestion_progress(
     config: Config,
     new_session_state: Callable[[], IngestionSessionState],
     translate_markers: _MarkerTranslator,
+    *,
+    blockers: list[str] | None = None,
 ) -> int:
     """Convert the legacy progress files, resolving graphs only once a file needs migration."""
+    pending = [] if blockers is None else blockers
     directory = runtime_paths.storage_root / "knowledge_graph" / "ingestion"
     scopes: dict[str, GraphScope | None] | None = None
     migrated = 0
-    for path, state, legacy in _legacy_graphs(directory):
+    for path, state, legacy in _legacy_graphs(directory, pending):
         if scopes is None:
             scopes = _migration_scopes(config, runtime_paths)
         if path.stem not in scopes:
+            pending.append(f"knowledge_graph: unresolved legacy graph {path.stem}")
             logger.debug("Knowledge graph migration skipped an orphaned graph", graph=path.stem)
             continue
         scope = scopes[path.stem]
@@ -61,11 +65,14 @@ def migrate_ingestion_progress(
             else:
                 storage = _migration_storage(scope, config, runtime_paths)
         changed = _convert_graph_progress(path, legacy, storage, new_session_state, translate_markers)
+        if len(changed) != len(legacy):
+            pending.append(f"knowledge_graph: unresolved legacy cursors in {path.stem}")
         if changed:
             state["sessions"].update(changed)
             try:
                 write_json_file_durable(path, state, strict_atomic_replace=True)
             except (OSError, ValueError, RuntimeError) as exc:
+                pending.append(f"knowledge_graph: could not save {path}")
                 logger.warning("Could not save migrated graph ingestion progress", path=str(path), error=str(exc))
                 continue
             migrated += len(changed)
@@ -88,13 +95,17 @@ def _legacy_sessions(sessions: dict[str, Any]) -> Iterator[tuple[str, _LegacySes
             yield session_id, _LegacySession(entry, markers, old_marker)
 
 
-def _legacy_graphs(directory: Path) -> Iterator[tuple[Path, dict[str, Any], dict[str, _LegacySession]]]:
+def _legacy_graphs(
+    directory: Path,
+    blockers: list[str],
+) -> Iterator[tuple[Path, dict[str, Any], dict[str, _LegacySession]]]:
     try:
         if directory.parent.is_symlink() or directory.is_symlink() or not directory.is_dir():
             return
         # Path.glob suppresses scan errors, making unreadable directories look empty.
         paths = sorted(path for path in directory.iterdir() if path.name.endswith(".json"))
     except OSError as exc:
+        blockers.append(f"knowledge_graph: cannot list {directory}")
         logger.warning("Knowledge graph migration could not list ingestion files", path=str(directory), error=str(exc))
         return
     for path in paths:
@@ -103,11 +114,13 @@ def _legacy_graphs(directory: Path) -> Iterator[tuple[Path, dict[str, Any], dict
                 continue
             state = json.loads(path.read_text(encoding="utf-8"))
             if not isinstance(state, dict) or not isinstance(sessions := state.get("sessions"), dict):
+                blockers.append(f"knowledge_graph: invalid progress at {path}")
                 logger.warning("Invalid knowledge graph ingestion progress", path=str(path))
                 continue
             if legacy := dict(_legacy_sessions(sessions)):
                 yield path, state, legacy
         except (OSError, ValueError, RuntimeError) as exc:
+            blockers.append(f"knowledge_graph: skipped {path}")
             logger.warning("Knowledge graph migration skipped a file", path=str(path), error_type=type(exc).__name__)
 
 

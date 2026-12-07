@@ -43,11 +43,15 @@ def migrate_auto_flush_progress(
     config: Config,
     scopes_for_agents: Callable[[Config, RuntimePaths, list[str]], list[FlushScope]],
     new_conversation: Callable[[], FlushConversationState],
+    *,
+    blockers: list[str] | None = None,
 ) -> int:
     """Remove the old queue and atomically convert existing, safely resolvable cursors."""
     try:
         remove_legacy_flush_queue(runtime_paths.storage_root)
     except OSError as exc:
+        if blockers is not None:
+            blockers.append("auto_flush: could not remove legacy queue")
         logger.warning("Could not remove the legacy memory auto-flush queue", error_type=type(exc).__name__)
 
     try:
@@ -55,13 +59,17 @@ def migrate_auto_flush_progress(
             return 0
         state = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(state, dict) or not isinstance(state.get("scopes"), dict):
+            if blockers is not None:
+                blockers.append(f"auto_flush: invalid progress at {path}")
             logger.warning("Invalid memory auto-flush progress", path=str(path))
             return 0
-        migrated = _migrate_flush_scopes(state, config, runtime_paths, scopes_for_agents, new_conversation)
+        migrated = _migrate_flush_scopes(state, config, runtime_paths, scopes_for_agents, new_conversation, blockers)
         if migrated:
             write_json_file_durable(path, state, strict_atomic_replace=True)
             logger.info("Migrated memory auto-flush progress", migrated_count=migrated)
     except (OSError, TypeError, ValueError, RuntimeError) as exc:
+        if blockers is not None:
+            blockers.append(f"auto_flush: could not migrate {path}")
         logger.warning("Could not migrate memory auto-flush progress", path=str(path), error_type=type(exc).__name__)
         return 0
     return migrated
@@ -141,6 +149,7 @@ def _migrate_flush_scopes(
     runtime_paths: RuntimePaths,
     scopes_for_agents: Callable[[Config, RuntimePaths, list[str]], list[FlushScope]],
     new_conversation: Callable[[], FlushConversationState],
+    blockers: list[str] | None,
 ) -> int:
     legacy = {
         key: {
@@ -172,6 +181,8 @@ def _migrate_flush_scopes(
             else:
                 storage = _flush_migration_storage(key, scope, runtime_paths, config)
         changed = _convert_flush_entries(entries, storage, new_conversation)
+        if blockers is not None and len(changed) != len(entries):
+            blockers.append(f"auto_flush: unresolved legacy cursors in {key}")
         state["scopes"][key].update(changed)
         migrated += len(changed)
     return migrated
