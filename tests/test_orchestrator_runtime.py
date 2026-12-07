@@ -39,6 +39,7 @@ from mindroom import runtime_shutdown as runtime_shutdown_module
 from mindroom.agent_cli.session import CliAuthenticationError, CliOperationOwner
 from mindroom.api import config_lifecycle as api_config_lifecycle
 from mindroom.api import main as api_main
+from mindroom.api import startup_probes
 from mindroom.api.app_state import app_state as get_app_state
 from mindroom.approval.manager import (
     _ApprovalStartupSweep,
@@ -127,6 +128,7 @@ from tests.conftest import (
     swap_fleet_bot,
 )
 from tests.matrix_state_helpers import save_matrix_state
+from tests.test_script_gateway_listener import record_listener_sockets
 
 
 def test_running_entity_client_returns_only_running_bot_clients(tmp_path: Path) -> None:
@@ -605,7 +607,10 @@ async def test_a_failed_start_lets_the_dashboard_api_finish_its_own_shutdown(tmp
 
 
 @pytest.mark.asyncio
-async def test_probes_see_a_live_process_that_is_not_ready_while_conversation_storage_converts(tmp_path: Path) -> None:
+async def test_probes_see_a_live_process_that_is_not_ready_while_conversation_storage_converts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The first start after an upgrade converts before the API binds; probes answer meanwhile and stop when it ends.
 
     A container's startup and liveness probes then pass while a large conversion and the config load run, and
@@ -619,6 +624,14 @@ async def test_probes_see_a_live_process_that_is_not_ready_while_conversation_st
         finder.bind(("127.0.0.1", 0))
         port = finder.getsockname()[1]
     seen: dict[str, httpx.Response] = {}
+    created: list[tuple[socket.socket, int]] = []
+    server_bind = startup_probes._ProbeServer.server_bind
+
+    def record_server_bind(server: startup_probes._ProbeServer) -> None:
+        server_bind(server)
+        created.append((server.socket, int(server.socket.getsockname()[1])))
+
+    monkeypatch.setattr(startup_probes._ProbeServer, "server_bind", record_server_bind)
 
     async def convert(_runtime_paths: object) -> None:
         async with httpx.AsyncClient(trust_env=False) as client:
@@ -650,10 +663,8 @@ async def test_probes_see_a_live_process_that_is_not_ready_while_conversation_st
         503,
         {"status": "starting", "detail": "Converting conversation storage"},
     )
-    # The real API binds the address once the conversion ends; until then nothing answers for it.
-    async with httpx.AsyncClient(trust_env=False) as client:
-        with pytest.raises(httpx.ConnectError):
-            await client.get(f"http://127.0.0.1:{port}/api/health")
+    assert any(bound_port == port for _, bound_port in created)
+    assert all(sock.fileno() == -1 for sock, _ in created)
 
 
 @pytest.mark.asyncio
@@ -1208,8 +1219,10 @@ class TestAgentBot(AgentBotTestBase):
         self,
         tmp_path: Path,
         unused_tcp_port: int,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """With its port set, the plugin origins listener answers while the API serves, and stops with it."""
+        created = record_listener_sockets(monkeypatch)
         port = unused_tcp_port
         config_path = tmp_path / "config.yaml"
         config_path.write_text("router:\n  model: default\n", encoding="utf-8")
@@ -1247,7 +1260,10 @@ class TestAgentBot(AgentBotTestBase):
 
         [answer] = answers
         assert (answer.status_code, answer.headers["content-security-policy"]) == (404, "frame-ancestors 'self'")
-        socket.create_server(("127.0.0.1", port)).close()
+        [(sock, bound_port)] = created
+        assert bound_port == port
+        assert sock.fileno() == -1
+        assert not any(task.get_name() == "plugin_origins_listener" for task in asyncio.all_tasks())
 
     @pytest.mark.asyncio
     async def test_run_api_server_refuses_a_plugin_origin_port_that_is_the_apis(self, tmp_path: Path) -> None:
@@ -1273,8 +1289,10 @@ class TestAgentBot(AgentBotTestBase):
         self,
         tmp_path: Path,
         unused_tcp_port: int,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """With the gateway's token set, its listener answers from the runtime's config while the API serves."""
+        created = record_listener_sockets(monkeypatch)
         port = unused_tcp_port
         config_path = tmp_path / "config.yaml"
         config_path.write_text("router:\n  model: default\n", encoding="utf-8")
@@ -1314,7 +1332,10 @@ class TestAgentBot(AgentBotTestBase):
 
         assert answers == [(401, {"detail": "Unauthorized"}), (200, [])]
         assert get_app_state(api_main.app).tailnet_ssh_status is None
-        socket.create_server(("127.0.0.1", port)).close()
+        [(sock, bound_port)] = created
+        assert bound_port == port
+        assert sock.fileno() == -1
+        assert not any(task.get_name() == "tailnet_ssh_gateway_listener" for task in asyncio.all_tasks())
 
     @pytest.mark.asyncio
     async def test_run_api_server_binds_process_local_script_runtime(self, tmp_path: Path) -> None:
