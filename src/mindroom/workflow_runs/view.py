@@ -100,9 +100,10 @@ def _card_text(content: dict[str, Any]) -> str:
     if failed := counts.get("failed", 0) + counts.get("indeterminate", 0):
         numbers += f", {failed} failed"
     stop = content["job_id"] and not terminal
-    return f"{title} {content['status']}: {numbers}." + (
+    body = f"{title} {content['status']}: {numbers}." + (
         f" Stop it with !cancel_job {content['job_id']}." if stop else ""
     )
+    return f"{body}\n{description}" if (description := content.get("description")) else body
 
 
 def _fitted_card(

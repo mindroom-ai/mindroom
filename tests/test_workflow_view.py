@@ -165,6 +165,16 @@ async def test_card_has_exactly_the_pinned_content_and_a_text_for_other_clients(
 
 
 @pytest.mark.asyncio
+async def test_plain_text_card_includes_the_redacted_description(stack: WorkflowStack) -> None:
+    """A standard Matrix client can read the safe run description without interpreting custom content."""
+    set_run(stack.store, stack.run_id, description="  Check \n https://sample:fictionalPass123@fixture.test  ")
+
+    await _shown(stack)
+
+    assert _room(stack).events[0][2]["body"].endswith("\nCheck https://***@fixture.test")
+
+
+@pytest.mark.asyncio
 async def test_sleep_does_not_show_as_a_human_wait_on_the_card_or_graph(
     stack: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,

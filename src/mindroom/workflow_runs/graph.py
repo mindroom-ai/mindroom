@@ -37,8 +37,6 @@ __all__ = [
     "is_shell_command",
     "node_label",
     "projected_cost_usd",
-    "redacted_description",
-    "redacted_status_text",
     "redacted_title",
 ]
 
@@ -177,16 +175,10 @@ def redacted_title(title: str | None) -> str | None:
     return redact_sensitive_text(title, max_length=_NAME_CHARS) if title else None
 
 
-def redacted_description(description: str | None) -> str | None:
-    """Return a room-safe, single-line workflow description."""
-    normalized = " ".join(description.split()) if description else ""
-    return redact_sensitive_text(normalized, max_length=_DESCRIPTION_CHARS) if normalized else None
-
-
-def redacted_status_text(text: str | None) -> str | None:
-    """Return room-safe, single-line workflow progress text."""
-    normalized = " ".join(text.split()) if text else ""
-    return redact_sensitive_text(normalized, max_length=_TEXT_CHARS) if normalized else None
+def _redacted_text(value: str | None, *, max_length: int) -> str | None:
+    """Return room-safe, single-line workflow text."""
+    normalized = " ".join(value.split()) if value else ""
+    return redact_sensitive_text(normalized, max_length=max_length) if normalized else None
 
 
 def projected_cost_usd(turn_costs: Sequence[float], open_agents: int, spent: float) -> float:
@@ -240,9 +232,12 @@ def graph_meta(
         "counts": counts,
         "usage": {name: usage[name] for name in (*_USAGE, "attempt_cost_usd", "projected_cost_usd", "cost_unknown")},
     }
-    if (description := redacted_description(run.description)) is not None:
+    if (description := _redacted_text(run.description, max_length=_DESCRIPTION_CHARS)) is not None:
         meta["description"] = description
-    if run.state not in TERMINAL_RUN_STATES and (status_text := redacted_status_text(run.status_text)) is not None:
+    if (
+        run.state not in TERMINAL_RUN_STATES
+        and (status_text := _redacted_text(run.status_text, max_length=_TEXT_CHARS)) is not None
+    ):
         meta["status_text"] = status_text
     return meta
 

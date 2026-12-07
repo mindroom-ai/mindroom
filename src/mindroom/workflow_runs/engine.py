@@ -853,22 +853,20 @@ class WorkflowEngine:
                         self.launched.pop(attempt, None)
                         self._wake_run_nodes(run.run_id)
 
-                end = asyncio.ensure_future(
-                    asyncio.to_thread(
-                        self.store.update_run,
-                        run.run_id,
-                        run.epoch,
-                        state=state,
-                        error=error,
-                        finished_at=at,
-                        runtime_seconds_left=current.runtime_seconds_left if left is None else left,
-                        previous_source_digest=(
-                            current.previous_source_digest
-                            if previous_source_digest is _UNSET
-                            else previous_source_digest
-                        ),
+                commit_end = partial(
+                    self.store.update_run,
+                    run.run_id,
+                    run.epoch,
+                    state=state,
+                    error=error,
+                    finished_at=at,
+                    runtime_seconds_left=current.runtime_seconds_left if left is None else left,
+                    previous_source_digest=(
+                        current.previous_source_digest if previous_source_digest is _UNSET else previous_source_digest
                     ),
                 )
+                commit_end = partial(commit_end, status_text=None) if state is WorkflowRunState.STARTING else commit_end
+                end = asyncio.ensure_future(asyncio.to_thread(commit_end))
                 # What is kept per attempt goes with the write: a task cancelled at the commit leaves none of it behind.
                 end.add_done_callback(forget)
                 ended_run = await asyncio.shield(end)

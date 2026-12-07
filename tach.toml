@@ -3993,8 +3993,6 @@ expose = [
     "is_shell_command",
     "node_label",
     "projected_cost_usd",
-    "redacted_description",
-    "redacted_status_text",
     "redacted_title",
 ]
 
