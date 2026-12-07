@@ -12,7 +12,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, get_args
 
-from mindroom.agent_cli.launchers import append_agent_cli_path
+from mindroom.agent_cli_launchers import append_agent_cli_path
 from mindroom.constants import (
     RuntimePaths,
     shell_execution_runtime_env_values,

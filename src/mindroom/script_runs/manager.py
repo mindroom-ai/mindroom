@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 from weakref import WeakValueDictionary
 
-from mindroom.agent_cli.launchers import local_agent_cli_bin_dir
+from mindroom.agent_cli_launchers import local_agent_cli_bin_dir
 from mindroom.ai_policy import agent_ai_policy_scope
 from mindroom.background_tasks import run_blocking_until_complete, run_coroutine_until_complete
 from mindroom.config.resolution import agent_policy

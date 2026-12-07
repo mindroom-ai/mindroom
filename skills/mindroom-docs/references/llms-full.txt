@@ -26836,9 +26836,12 @@ Runtime `.env` values and provider API keys such as `OPENAI_API_KEY` and `ANTHRO
 
 To pass more variables to `shell`, set the shell tool's `extra_env_passthrough` to exact names or glob patterns of exported process variables; it does not match config-adjacent `.env` entries.
 Everything that matches passes through, including service tokens and provider credentials, except MindRoom's own control variables such as credential seeds, Docker and Kubernetes worker backend settings, `MINDROOM_CREDENTIALS_ENCRYPTION_KEY`, and any name starting with `MINDROOM_SANDBOX_`.
+`extra_env_passthrough` also excludes the host's `UV_PROJECT_ENVIRONMENT` and `UV_ACTIVE`, even when a wildcard matches them.
+Outside sandbox mode, workspace hooks and explicit per-call settings can still select a separate environment; the launch environment drops settings that target the running service's virtualenv.
 Use `shell_path_prepend` to add directories, such as wrapper directories, ahead of the existing `PATH`.
 Both options are documented with the [shell tool](https://docs.mindroom.chat/tools/execution-and-coding/#shell).
 A plugin's [`tool:environment` hook](https://docs.mindroom.chat/hooks/#shell-command-environment-toolenvironment) can also set, remove, or pass through variables for one call's commands.
+The runner makes `mindroom-agent` and `apply_patch` available to worker shells and background scripts through a launcher directory, without adding its virtualenv to `PATH`.
 
 ### Workspace home contract
 

@@ -12,8 +12,8 @@ import ipaddress
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
-from mindroom.agent_cli.launchers import local_agent_cli_bin_dir
 from mindroom.agent_cli.shell_contract import AgentCliShellEnv
+from mindroom.agent_cli_launchers import local_agent_cli_bin_dir
 from mindroom.runtime_state import get_api_server_address
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.placement import tool_placement
