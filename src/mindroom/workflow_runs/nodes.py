@@ -125,6 +125,7 @@ __all__ = [
     "saved_source",
     "set_status",
     "settle_from_handle",
+    "sleep_remaining",
     "start_gated",
     "submit_node",
 ]
@@ -446,7 +447,7 @@ async def _reuse_saved(
             await asked(engine, run, saved, epoch)
         elif saved.kind != "sleep":
             wait_for_agent(engine, run, replace(saved, label=label), epoch)
-        elif _sleep_remaining(saved) <= 0:
+        elif sleep_remaining(saved) <= 0:
             return receipt(await _wake_sleep(engine, saved, epoch))
         await engine.restate(run.run_id)
     return replace(receipt(saved), cached=action == "hit")
@@ -707,7 +708,8 @@ def _sleep_deadline(args: dict[str, object], started_at: str) -> datetime:
     raise WorkflowRunStoreError(msg)
 
 
-def _sleep_remaining(node: WorkflowNode) -> float:
+def sleep_remaining(node: WorkflowNode) -> float:
+    """Return seconds to a saved timer's deadline; nonpositive means it is due."""
     return (datetime.fromisoformat(node.links["wake_at"]) - datetime.now(UTC)).total_seconds()
 
 
@@ -988,18 +990,7 @@ async def _dispatch_tool(
                 refusal_message = str(exc)
         if refusal_message is not None:
             error: dict[str, object] = {"kind": "failed", "message": refusal_message}
-            settled = await engine.settle_node(
-                node,
-                run.epoch,
-                state=WorkflowNodeState.FAILED,
-                error=error,
-                dirty_after=same_as is not None,
-            )
-            if not settled and not node.seq:
-                refused = replace(node, state=WorkflowNodeState.FAILED, error=error, ended_at=utc_timestamp())
-                await asyncio.to_thread(engine.store.put_node, refused, run.epoch, dirty_after=True)
-            engine.drop_slot(run.run_id, node.key, epoch=run.epoch)
-            return receipt(cast("WorkflowNode", engine.store.get_node(run.run_id, node.key)))
+            return await engine.refuse_dispatch(node, run.epoch, error, dirty_after=same_as is not None)
         if shell_plan is not None and shell_plan.prelocked is not None:
             run_resources = engine.worker_resources(node.run_id)
     call_id = _broker_call_id(node)
@@ -1271,7 +1262,7 @@ async def node_receipt(
             saved = node_by_id(engine, run_id, node_id)
             remaining = deadline - loop.time()
             if saved.kind == "sleep" and saved.state is WorkflowNodeState.WAITING and not engine.is_stopping(run_id):
-                timer = _sleep_remaining(saved)
+                timer = sleep_remaining(saved)
                 if timer <= 0:
                     return receipt(await _wake_sleep(engine, saved, run.epoch))
                 timeout = min(remaining, timer)
@@ -1324,17 +1315,17 @@ async def finish(engine: WorkflowEngine, attempt: ScriptRunRecord, *, result: ob
     Also for a run that shows `waiting`: a call an earlier attempt left with a person, which this attempt's
     script did not reach, takes nothing from the report of the attempt the run serves.
     """
-    run = await _current_run(engine, attempt)
-    if (reason := await engine.budget_stop_for_report(run)) is not None:
+    run_id = _attempt_run_id(attempt)
+    async with engine.condition(run_id):
+        run = _served_run(engine, attempt, run_id)
+        reason = await engine.budget_stop_for_report(run)
+        if reason is not None and not engine.is_stopping(run_id) and await engine.defer_budget_stop(run):
+            raise ScriptRuntimeUnavailableError(_STOPPING)
+    epoch = run.epoch
+    if reason is not None:
         # Revoke durably before telling the script to exit, even if a budget stop is already scheduled.
-        await engine.cancel(
-            run.run_id,
-            reason=reason,
-            state=WorkflowRunState.INTERRUPTED,
-            epoch=run.epoch,
-            budget_stop=True,
-        )
+        await engine.cancel(run_id, reason=reason, state=WorkflowRunState.INTERRUPTED, epoch=epoch, budget_stop=True)
         raise SupersededAttemptError(reason)
-    report = partial(engine.store.update_run, run.run_id, run.epoch, when=SERVED_RUN_STATES)
+    report = partial(engine.store.update_run, run_id, epoch, when=SERVED_RUN_STATES)
     await asyncio.to_thread(report, result=result, error=error, finished_at=utc_timestamp())
-    engine.spawn(run.run_id, _observe_exit(engine, run.run_id, attempt.run_id))
+    engine.spawn(run_id, _observe_exit(engine, run_id, attempt.run_id))

@@ -468,50 +468,40 @@ class WorkflowEngine:
         """Refuse new work at the run's or an ancestor's cap; let in-flight work and clean reports finish."""
         if run.state not in SERVED_RUN_STATES or (run.max_cost_usd is None and run.parent_run_id is None):
             return False
-        state = self._runs.get(run.run_id)
+        run_id, epoch = run.run_id, run.epoch
+        state = self._runs.get(run_id)
         places = state.places if state is not None else None
-        places = places if places is not None and places.epoch == run.epoch else None
+        places = places if places is not None and places.epoch == epoch else None
         if (reason := await asyncio.to_thread(budget_exceeded, self.store, run)) is None:
             if places is not None:
                 places.budget_recheck = False
             return False
         if places is not None:
             places.queued.clear()
-        if (places is None or (not places.working and not places.waking)) and not self.is_stopping(run.run_id):
-            can_report = settled_key is not None and await asyncio.to_thread(
-                self._can_report_over_budget,
-                run.run_id,
-                run.attempt,
-                settled_key,
-            )
-            if not can_report and await self._has_in_flight_agents(run.run_id):
-                self.places_for(run).budget_recheck = True
-                return True
-            if places is not None:
-                places.budget_recheck = False
+        if self.is_stopping(run_id) or (places is not None and (places.working or places.waking)):
+            return True
+        if settled_key is not None:
+            can_report = await asyncio.to_thread(self._can_report_over_budget, run_id, run.attempt, settled_key)
             if can_report:
+                if places is not None:
+                    places.budget_recheck = False
                 return True
-            self.cancel_as_task(
-                run.run_id,
-                reason=reason,
-                state=WorkflowRunState.INTERRUPTED,
-                epoch=run.epoch,
-                budget_stop=True,
-            )
+        if await self.defer_budget_stop(run):
+            return True
+        self.cancel_as_task(run_id, reason=reason, state=WorkflowRunState.INTERRUPTED, epoch=epoch, budget_stop=True)
         return True
 
     def _can_report_over_budget(self, run_id: str, attempt: int, settled_key: str) -> bool:
         """Check for a clean settlement without blocking replay of inherited agent jobs."""
-        # Unlike node_states(), nodes() also sees calls waiting on peers.
-        # Live rows for inherited jobs may just await reconciliation by the replaying script.
-        nodes = self.store.nodes(run_id, light=True)
-        return any(node.key == settled_key and node.state is WorkflowNodeState.COMPLETED for node in nodes) and all(
-            (
-                node.state not in LIVE_NODE_STATES
-                or (node.attempt != attempt and node.handle is not None and node.handle.kind == "job")
-            )
-            and (node.attempt != attempt or node.state is WorkflowNodeState.COMPLETED)
-            for node in nodes
+        snapshot = self.store.nodes(run_id, light=True)
+        if not self._attempt_completed_cleanly(snapshot, attempt):
+            return False
+        # Inherited jobs and expired timers may just be waiting for replay to reconcile them.
+        return any(n.key == settled_key and n.state is WorkflowNodeState.COMPLETED for n in snapshot) and all(
+            (n.handle is not None and n.handle.kind == "job")
+            or (n.kind == "sleep" and n.state is WorkflowNodeState.WAITING and nodes.sleep_remaining(n) <= 0)
+            for n in snapshot
+            if n.attempt != attempt and n.state in LIVE_NODE_STATES
         )
 
     async def budget_stop_for_report(self, run: WorkflowRun) -> str | None:
@@ -520,17 +510,18 @@ class WorkflowEngine:
             return None
         if (reason := await asyncio.to_thread(budget_exceeded, self.store, run)) is None:
             return None
-        if await asyncio.to_thread(self._attempt_completed_cleanly, run.run_id, run.attempt):
-            return None
-        return reason
+        snapshot = await asyncio.to_thread(self.store.nodes, run.run_id, light=True)
+        return None if self._attempt_completed_cleanly(snapshot, run.attempt) else reason
 
-    def _attempt_completed_cleanly(self, run_id: str, attempt: int) -> bool:
-        """Return whether every node in *attempt* settled as completed."""
-        return all(
-            node.state is WorkflowNodeState.COMPLETED
-            for node in self.store.nodes(run_id, light=True)
-            if node.attempt == attempt
-        )
+    @staticmethod
+    def _attempt_completed_cleanly(snapshot: Sequence[WorkflowNode], attempt: int) -> bool:
+        return all(n.state is WorkflowNodeState.COMPLETED for n in snapshot if n.attempt == attempt)
+
+    async def defer_budget_stop(self, run: WorkflowRun) -> bool:
+        """Under the run lock, remember to recheck the cap if calls or agents still need to drain."""
+        places = self.places_for(run)
+        places.budget_recheck = bool(places.working or places.waking or await self._has_in_flight_agents(run.run_id))
+        return places.budget_recheck
 
     def _live_handles(self, run_id: str) -> list[DispatchHandle]:
         return [
@@ -643,6 +634,23 @@ class WorkflowEngine:
     async def settle_node(self, node: WorkflowNode, epoch: int, *, ignore: bool = False, **changes: object) -> bool:
         """Apply a fenced `settle_node` off the event loop."""
         return await self._fenced(self.store.settle_node, node, epoch, ignore, **changes)
+
+    async def refuse_dispatch(
+        self,
+        node: WorkflowNode,
+        epoch: int,
+        error: dict[str, object],
+        *,
+        dirty_after: bool = False,
+    ) -> NodeReceipt:
+        """Record a refusal before dropping the slot and reading the persisted receipt."""
+        state = WorkflowNodeState.FAILED
+        settled = await self.settle_node(node, epoch, state=state, error=error, dirty_after=dirty_after)
+        if not settled and not node.seq:
+            refused = replace(node, state=state, error=error, ended_at=utc_timestamp())
+            await asyncio.to_thread(self.store.put_node, refused, epoch, dirty_after=True)
+        self.drop_slot(node.run_id, node.key, epoch=epoch)
+        return receipt(cast("WorkflowNode", self.store.get_node(node.run_id, node.key)))
 
     async def _fenced(self, op: Callable[..., bool], n: WorkflowNode, epoch: int, ignore: bool, **kw: object) -> bool:
         try:

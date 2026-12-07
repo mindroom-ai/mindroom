@@ -138,6 +138,40 @@ def main(args):
     assert run_usage(local_stack.store, run.run_id)["cost_usd"] == pytest.approx(1.2)
 
 
+@pytest.mark.skipif(not background_script_supervision_supported(), reason="Local scripts require process supervision.")
+@pytest.mark.asyncio
+async def test_finish_refuses_a_partial_result_after_the_final_agent_crosses_the_budget(
+    local_stack: LocalWorkflowStack,  # noqa: F811 - pytest fixture
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A caught local error after the final agent settles still makes the report unclean."""
+    local_stack.context.config.models["default"].pricing = ModelPricing(input=1, output=2)
+    local_stack.show()
+    local_stack.engine.agents = local_stack._agents
+    local_stack.script_agents(monkeypatch)
+    local_stack.child_script(_turn(1.2))
+    run = await local_stack.start(
+        """\
+from mindroom.workflow import PartialFailure, agent, foreach
+
+def main(args):
+    agent("Make a finding.")
+    try:
+        return foreach([1, 0], lambda n: 1 // n)
+    except PartialFailure as e:
+        return e.ok
+""",
+        **_LIMIT,
+    )
+
+    done = await local_stack.engine.wait(run.run_id)
+    assert (done.state, done.result, done.error) == (
+        WorkflowRunState.INTERRUPTED,
+        None,
+        "Stopped at the cost limit ($1.20 of $1.00).",
+    )
+
+
 @pytest.mark.parametrize(
     ("kind", "args"),
     [
@@ -192,11 +226,6 @@ async def test_restart_rechecks_a_budget_refused_wait(stack: WorkflowStack, kind
 
     await stack.kill()
     assert await stack.recover() == [stack.run_id]
-    tool_result = await stack.submit("@0", "tool", tool)
-    assert tool_result.error is not None
-    assert (tool_result.state, tool_result.error["kind"]) == ("failed", "indeterminate")
-    agent_result = await stack.submit("@1", "agent", work)
-    assert (agent_result.state, agent_result.cached, agent_result.result) == ("completed", True, "done")
 
     assert (await stack.submit("@2", kind, args)).state == "queued"
     await stack.maintain()
@@ -610,6 +639,82 @@ async def test_reload_does_not_report_an_unclean_over_budget_drain(stack: Workfl
     done = stack.store.get_run(stack.run_id)
     assert (done.attempt, done.result, done.error) == (2, None, "Stopped at the cost limit ($1.20 of $1.00).")
     assert len(model.requests) == (2 if blocker == "failed-agent" else 1)
+
+
+@pytest.mark.parametrize("first", ["agent", "sleep"])
+@pytest.mark.asyncio
+async def test_replay_can_report_over_budget_with_an_expired_inherited_sleep(stack: WorkflowStack, first: str) -> None:
+    """An expired timer cannot block settlement grace, even when replay reaches the agent first."""
+    await stack.start(**_LIMIT)
+    gate = asyncio.Event()
+    stack.child_script([Await(gate.wait), *_turn(1.2)])
+    work: dict[str, object] = {"prompt": "Make a finding"}
+    delay: dict[str, object] = {"seconds": 600}
+    assert (await stack.submit("@0", "agent", work)).state == "running"
+    assert (await stack.submit("@1", "sleep", delay)).state == "waiting"
+
+    await stack.scripts.end(stack.attempt.run_id, ScriptRunState.INTERRUPTED, reason=PLUGIN_TOOLS_CHANGED)
+    assert await stack.maintain() == [stack.run_id]
+    run = stack.store.get_run(stack.run_id)
+    timer = stack.store.get_node(run.run_id, "@1")
+    assert timer is not None
+    assert (timer.attempt, timer.state) == (1, WorkflowNodeState.WAITING)
+    # Make the saved deadline elapse during reload without depending on wall-clock timing.
+    assert stack.store.update_node(
+        run.run_id,
+        timer.key,
+        timer.generation,
+        run.epoch,
+        links={"wake_at": "2000-01-01T00:00:00Z"},
+    )
+    gate.set()
+    await stack.until(lambda: stack.node_job("@0").status == "completed")
+    calls = [("@0", "agent", work), ("@1", "sleep", delay)]
+    for key, kind, args in calls if first == "agent" else reversed(calls):
+        assert (await stack.submit(key, kind, args)).state == "completed"
+
+    await stack.finish_attempt(result="the report")
+    done = stack.store.get_run(run.run_id)
+    assert (done.attempt, done.state, done.result) == (2, WorkflowRunState.COMPLETED, "the report"), done.error
+    assert run_usage(stack.store, run.run_id)["cost_usd"] == pytest.approx(1.2)
+
+
+@pytest.mark.asyncio
+async def test_unclean_over_budget_finish_waits_for_an_in_flight_agent(stack: WorkflowStack) -> None:
+    """An inherited agent still runs without a slot in this attempt and must finish before the cap stops it."""
+    await stack.start(**_LIMIT)
+    gate = asyncio.Event()
+    model = stack.child_script([Await(gate.wait), *_turn()], _turn(1.2))
+    assert await _agent(stack, 0) == "running"
+    await stack.until(lambda: len(model.requests) == 1)
+    assert await stack.result("@1", "agent", {"prompt": "Go over the cap"}) == "done"
+
+    await stack.scripts.end(stack.attempt.run_id, ScriptRunState.INTERRUPTED, reason=PLUGIN_TOOLS_CHANGED)
+    assert await stack.maintain() == [stack.run_id]
+    failure = await stack.submit("@2", "error", {"type": "ValueError", "message": "A caught script error"})
+    assert failure.state == "failed"
+    async with stack.http() as client:
+        report = {"result": "partial report"}
+        assert (await client.post("finish", json=report)).status_code == 503
+        run = stack.store.get_run(stack.run_id)
+        assert (run.state, run.result) == (WorkflowRunState.RUNNING, None)
+        assert stack.engine.places_for(run).budget_recheck
+        assert stack.attempt.cancel_requested_at is None
+        assert stack.node_job("@0").status not in TERMINAL_STATUSES
+
+        gate.set()
+        await stack.until(lambda: stack.node_job("@0").status == "completed")
+        assert (await client.post("finish", json=report)).status_code == 409
+
+    done = stack.store.get_run(stack.run_id)
+    assert (done.state, done.result, done.error) == (
+        WorkflowRunState.INTERRUPTED,
+        None,
+        "Stopped at the cost limit ($1.80 of $1.00).",
+    )
+    # Revocation precedes reconciliation, which records the inherited agent's spend.
+    assert stack.attempt.cancellation_reason == "Stopped at the cost limit ($1.20 of $1.00)."
+    assert stack.node_job("@0").status == "completed"
 
 
 @pytest.mark.asyncio

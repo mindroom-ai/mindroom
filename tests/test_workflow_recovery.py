@@ -627,7 +627,7 @@ async def test_blocked_question_post_does_not_delay_recovery_of_another_run(
     assert room is not None
     older = await stack.start(SCRIPT)
     await _interrupt(stack, PLUGIN_TOOLS_CHANGED)
-    await stack.start(SCRIPT, max_cost_usd=1.0)
+    newer = await stack.start(SCRIPT, max_cost_usd=1.0)
     posting, release = asyncio.Event(), asyncio.Event()
 
     async def blocked_send(**_kwargs: object) -> nio.RoomSendResponse:
@@ -640,6 +640,7 @@ async def test_blocked_question_post_does_not_delay_recovery_of_another_run(
     try:
         async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
             await posting.wait()
+            stack.engine.places_for(newer).budget_recheck = True
             assert await stack.maintain() == [older.run_id]
         assert stack.store.get_run(older.run_id).attempt == 2
         assert not question.done()

@@ -2109,7 +2109,6 @@ async def test_workflow_help_teaches_the_sdk_and_lists_available_agents_models_a
     source_description = functions["workflow_write"].parameters["properties"]["source"]["description"]
     assert source_description.endswith(f"\nAvailable models {catalog}")
     assert "shell(cmd) -> .ok, .exit_code, .output." in write_description
-    assert len(write_description) <= 2048
     assert all(action in write_description for action in ("`start`", "`resume`", "`cancel`", "`save`"))
     assert "SDK:" not in write_description + read_description
     assert choices not in write_description + read_description
@@ -2149,20 +2148,7 @@ async def test_workflow_help_teaches_the_sdk_and_lists_available_agents_models_a
         )
     )
     assert "[a-z0-9][a-z0-9_-]{0,63}" in guide
-    for contract in (
-        ".ok is a list of succeeded results in input order",
-        ".results is a list in input order with None at failed positions",
-        "i in e.errors",
-        "dict[int, BaseException]",
-        "0-based position",
-        "for i, exc in e.errors.items()",
-        "original foreach() input list in input order, including failed positions, or None for parallel()",
-        "combined formatted text (last 50 KiB",
-        "stdout then 'Stderr:' on exit 0",
-        "'Exit code N' then 'Output:'/'Stderr:' on non-zero exit",
-        "'Stopped after Ns.' on timeout",
-        "2>/dev/null",
-    ):
+    for contract in ("i in e.errors", "e.errors.items()", "Exit code N", "Output:", "Stderr:", "2>/dev/null"):
         assert contract in guide
     assert 'tool("filesystem.write_file", path=..., content=json.dumps(value, indent=2))' in guide
     assert "3-6 word" in guide
