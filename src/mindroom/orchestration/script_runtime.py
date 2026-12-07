@@ -60,7 +60,7 @@ from mindroom.tool_system.worker_routing import (
     parse_tool_execution_identity_payload,
     worker_log_id,
 )
-from mindroom.workers.backend import WorkerBackendError, get_worker
+from mindroom.workers.backend import WorkerBackendError
 from mindroom.workers.backend_kinds import worker_backend_kind
 
 from .runtime import cancel_task, create_logged_task
@@ -291,7 +291,7 @@ class _LiveScriptRuntimeResolver:
         if not run.local_unsafe:
             backend = self.worker_backend_provider(run)
             if backend is not None and run.worker_key is not None:
-                worker = get_worker(backend, run.worker_key)
+                worker = backend.get_worker(run.worker_key)
                 worker_id = None if worker is None else worker.worker_id
         worker_target = resolve_agent_execution(
             context.agent_name,

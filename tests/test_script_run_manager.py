@@ -212,7 +212,7 @@ class _WorkerBackend:
     handles: dict[str, WorkerHandle] = field(default_factory=dict)
     specs: list[WorkerSpec] = field(default_factory=list)
     saw_starting: bool = False
-    list_worker_thread_ids: list[int] = field(default_factory=list)
+    get_worker_thread_ids: list[int] = field(default_factory=list)
     retired_worker_keys: list[str] = field(default_factory=list)
     retire_failures: list[BaseException] = field(default_factory=list)
 
@@ -245,8 +245,12 @@ class _WorkerBackend:
 
     def list_workers(self, *, include_idle: bool = True, now: float | None = None) -> list[WorkerHandle]:
         del include_idle, now
-        self.list_worker_thread_ids.append(threading.get_ident())
         return list(self.handles.values())
+
+    def get_worker(self, worker_key: str, *, now: float | None = None) -> WorkerHandle | None:
+        del now
+        self.get_worker_thread_ids.append(threading.get_ident())
+        return self.handles.get(worker_key)
 
     def touch_worker(self, worker_key: str, *, now: float | None = None) -> WorkerHandle | None:
         del now
@@ -2212,8 +2216,8 @@ async def test_worker_lookup_is_offloaded_from_event_loop(tmp_path: Path) -> Non
 
     await manager.status(context, run_id=run.run_id)
 
-    assert backend.list_worker_thread_ids
-    assert all(thread_id != event_loop_thread for thread_id in backend.list_worker_thread_ids)
+    assert backend.get_worker_thread_ids
+    assert all(thread_id != event_loop_thread for thread_id in backend.get_worker_thread_ids)
 
 
 def test_worker_workspace_symlink_cannot_escape_primary_storage(tmp_path: Path) -> None:

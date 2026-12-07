@@ -265,10 +265,13 @@ class _Backend:
         del include_idle, now
         return list(self.handles)
 
-    def touch_worker(self, worker_key: str, *, now: float | None = None) -> WorkerHandle | None:
+    def get_worker(self, worker_key: str, *, now: float | None = None) -> WorkerHandle | None:
         del now
-        self.actions.append(f"touch:{worker_key}")
         return next((handle for handle in self.handles if handle.worker_key == worker_key), None)
+
+    def touch_worker(self, worker_key: str, *, now: float | None = None) -> WorkerHandle | None:
+        self.actions.append(f"touch:{worker_key}")
+        return self.get_worker(worker_key, now=now)
 
     def retire_worker(self, worker_key: str) -> None:
         self.actions.append(f"retire:{worker_key}")

@@ -18,7 +18,6 @@ __all__ = [
     "WorkerStartTimeoutError",
     "effective_idle_status",
     "filter_and_sort_worker_handles",
-    "get_worker",
     "maintain_workers",
     "mirrored_credential_services",
     "worker_startup_timeout_seconds",
@@ -105,6 +104,9 @@ class WorkerBackend(WorkerBackendDefaults, Protocol):
     def touch_worker(self, worker_key: str, *, now: float | None = None) -> WorkerHandle | None:
         """Update last-used bookkeeping for *worker_key*."""
 
+    def get_worker(self, worker_key: str, *, now: float | None = None) -> WorkerHandle | None:
+        """Read one existing worker without refreshing its last use."""
+
     def list_workers(self, *, include_idle: bool = True, now: float | None = None) -> list[WorkerHandle]:
         """List known workers."""
 
@@ -124,24 +126,6 @@ class WorkerBackend(WorkerBackendDefaults, Protocol):
 
         ``startup_count`` and ``incarnation`` are those of the handle the failed request used.
         """
-
-
-@runtime_checkable
-class _WorkerLookupBackend(Protocol):
-    """Backend that can read one worker without listing the fleet."""
-
-    def get_worker(self, worker_key: str, *, now: float | None = None) -> WorkerHandle | None:
-        """Read one existing worker without refreshing its last use."""
-
-
-def get_worker(backend: WorkerBackend, worker_key: str, *, now: float | None = None) -> WorkerHandle | None:
-    """Read one worker, falling back to listing only for minimal structural backends."""
-    if isinstance(backend, _WorkerLookupBackend):
-        return backend.get_worker(worker_key, now=now)
-    return next(
-        (worker for worker in backend.list_workers(include_idle=True, now=now) if worker.worker_key == worker_key),
-        None,
-    )
 
 
 @runtime_checkable
