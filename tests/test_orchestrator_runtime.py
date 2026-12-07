@@ -6686,6 +6686,27 @@ async def test_service_ready_capture_logs_unsynced_bots_at_the_deadline(tmp_path
 
 
 @pytest.mark.asyncio
+async def test_service_ready_capture_logs_failures_before_startup_waiter_drains_them(tmp_path: Path) -> None:
+    """Snapshot failures are reported even though runtime startup continues without the hook."""
+    orchestrator, _config, bot = _startup_waiting_for_first_sync(tmp_path)
+    bot.first_sync_complete = True
+    with (
+        patch("mindroom.orchestrator.has_service_bot_ready_hooks", return_value=True),
+        patch("mindroom.orchestrator.service_bot_ready_emission", side_effect=RuntimeError("snapshot failed")),
+        patch.object(orchestrator_module.logger, "exception") as log_exception,
+    ):
+        assert (
+            await orchestrator._capture_service_bot_ready_after_first_syncs(
+                asyncio.Event(),
+                asyncio.Lock(),
+                deadline=orchestrator._first_sync_deadline(),
+            )
+            is None
+        )
+    log_exception.assert_called_once_with("service_bot_ready_capture_failed")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("replaced_during_wait", [False, True])
 async def test_unsynced_bot_shares_one_first_sync_deadline_between_readiness_and_maintenance(
     tmp_path: Path,

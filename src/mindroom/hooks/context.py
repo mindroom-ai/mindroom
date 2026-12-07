@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import time
-from collections.abc import Mapping  # noqa: TC003 - public tool call annotation
+from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime  # noqa: TC003 - public approval payload annotations are resolved at runtime
@@ -554,7 +554,7 @@ class HookContext:
             effective_requester_id = mindroom_user_id(self.config, self.runtime_paths)
         # A Matrix edit's replacement content becomes the visible message after applying the edit.
         layers = [resolved_extra_content]
-        if isinstance(replacement := resolved_extra_content.get("m.new_content"), dict):
+        if isinstance(replacement := resolved_extra_content.get("m.new_content"), Mapping):
             resolved_extra_content["m.new_content"] = inner = dict(replacement)
             layers.append(inner)
         for layer in layers:

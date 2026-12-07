@@ -1374,23 +1374,29 @@ class _MultiAgentOrchestrator:
 
         async def wait_and_capture() -> None:
             nonlocal emission
-            while True:
-                async with apply_lock:
-                    if runtime_shutdown_event.is_set() or not has_service_bot_ready_hooks(self.hook_registry):
-                        return
-                    unsynced = [
-                        bot for bot in self._running_bots_for_entities(self.agent_bots) if not bot.first_sync_complete
-                    ]
-                    if not unsynced or time.monotonic() >= deadline:
-                        if unsynced:
-                            logger.warning(
-                                "service_bot_ready_first_sync_timeout",
-                                unsynced_count=len(unsynced),
-                                unsynced_bots=sorted(bot.agent_name for bot in unsynced),
-                            )
-                        emission = service_bot_ready_emission(self)
-                        return
-                await self._wait_for_bots_first_sync(unsynced, deadline)
+            try:
+                while True:
+                    async with apply_lock:
+                        if runtime_shutdown_event.is_set() or not has_service_bot_ready_hooks(self.hook_registry):
+                            return
+                        unsynced = [
+                            bot
+                            for bot in self._running_bots_for_entities(self.agent_bots)
+                            if not bot.first_sync_complete
+                        ]
+                        if not unsynced or time.monotonic() >= deadline:
+                            if unsynced:
+                                logger.warning(
+                                    "service_bot_ready_first_sync_timeout",
+                                    unsynced_count=len(unsynced),
+                                    unsynced_bots=sorted(bot.agent_name for bot in unsynced),
+                                )
+                            emission = service_bot_ready_emission(self)
+                            return
+                    await self._wait_for_bots_first_sync(unsynced, deadline)
+            except Exception:
+                # The startup waiter drains task exceptions, so log the failure here.
+                logger.exception("service_bot_ready_capture_failed")
 
         if not await self._wait_for_startup_step(runtime_shutdown_event, wait_and_capture()):
             return None

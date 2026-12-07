@@ -6,6 +6,7 @@ import asyncio
 import json
 from dataclasses import replace
 from datetime import UTC, datetime
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -492,8 +493,13 @@ async def test_hook_send_cannot_override_context_requester(tmp_path: Path) -> No
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("read_only", [False, True], ids=["dict", "mapping-proxy"])
 @pytest.mark.parametrize("has_requester", [True, False], ids=["intrinsic-requester", "no-requester"])
-async def test_hook_edit_cannot_spoof_requester_in_replacement_content(tmp_path: Path, has_requester: bool) -> None:
+async def test_hook_edit_cannot_spoof_requester_in_replacement_content(
+    tmp_path: Path,
+    read_only: bool,
+    has_requester: bool,
+) -> None:
     """The sent edit and the folded visible message both use only the hook's effective requester."""
     message_context = _message_received_context(tmp_path)
     room_id = message_context.envelope.room_id
@@ -514,12 +520,13 @@ async def test_hook_edit_cannot_spoof_requester_in_replacement_content(tmp_path:
     replacement = {"body": "updated", "msgtype": "m.text", ORIGINAL_SENDER_KEY: forged}
     extra = {
         ORIGINAL_SENDER_KEY: forged,
-        "m.new_content": replacement,
+        "m.new_content": MappingProxyType(replacement) if read_only else replacement,
         "m.relates_to": {"rel_type": "m.replace", "event_id": "$original"},
     }
     send = AsyncMock(return_value=delivered_matrix_event("$edit"))
     with patch("mindroom.hooks.sender.send_matrix_message", send):
         assert await ctx.send_message(room_id, "* updated", extra_content=extra) == "$edit"
+    assert isinstance(send.await_args.args[2]["m.new_content"], dict)
     wire = stamped(send.await_args.args[2], send.await_args.kwargs["provenance"])
     matrix_sender = "@mindroom_code:localhost"
     edit = nio.RoomMessageText.from_dict(
