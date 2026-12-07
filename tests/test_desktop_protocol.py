@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
+from typing import cast
 
 import pytest
 
-from mindroom.custom_tools.desktop import _action_parameters, _AppArguments
+from mindroom.custom_tools.desktop import _DESKTOP_CONTROL_PARAMETERS, _action_parameters, _AppArguments
+from mindroom.desktop.accessibility import InputDestination
 from mindroom.desktop.gui_actions import execute_fallback_control, execute_semantic_control
 from mindroom.desktop.protocol import (
-    _DESKTOP_FALLBACK_CONTROL_ACTIONS,
-    BATCH_STEP_ACTIONS,
+    _BATCH_STEP_ACTIONS,
+    _MAX_BATCH_TOTAL_WAIT_MS,
     DEFAULT_WAIT_FOR_TIMEOUT_MS,
     DESKTOP_APP_ACTIONS,
     DESKTOP_APP_CONTROL_ACTIONS,
@@ -19,6 +21,7 @@ from mindroom.desktop.protocol import (
     DESKTOP_DISCONNECT_CONFIRMED_EVENT_TYPE,
     DESKTOP_DISCONNECT_REQUEST_EVENT_TYPE,
     DESKTOP_GUI_CONTROL_ACTIONS,
+    DESKTOP_NATIVE_CONTROL_ACTIONS,
     DESKTOP_PAIRING_CONFIRM_EVENT_TYPE,
     DESKTOP_PAIRING_CONFIRMED_EVENT_TYPE,
     DESKTOP_SEMANTIC_CONTROL_ACTIONS,
@@ -26,7 +29,6 @@ from mindroom.desktop.protocol import (
     DESKTOP_SETUP_REQUEST_EVENT_TYPE,
     MAX_BATCH_STEP_WAIT_MS,
     MAX_BATCH_STEPS,
-    MAX_BATCH_TOTAL_WAIT_MS,
     MAX_COMMAND_TTL_MS,
     MAX_SETTLE_MS,
     MAX_SHELL_OUTPUT_BYTES,
@@ -605,8 +607,8 @@ def test_full_state_validation() -> None:
 
 def test_validate_batch_steps_normalizes_valid_steps_and_enforces_limits() -> None:
     """Every allowed batch step validates and defaults cleanly; disallowed actions, keys, and waits fail closed."""
-    assert "batch" not in BATCH_STEP_ACTIONS
-    assert "launch_app" not in BATCH_STEP_ACTIONS
+    assert "batch" not in _BATCH_STEP_ACTIONS
+    assert "launch_app" not in _BATCH_STEP_ACTIONS
     normalized = validate_batch_steps(
         [
             {"action": "click_element", "element_ref": "ref-0"},
@@ -659,12 +661,12 @@ def test_validate_batch_steps_normalizes_valid_steps_and_enforces_limits() -> No
         (
             [{"action": "wait", "ms": 2_000}, {"action": "wait", "ms": 1_001}],
             0,
-            f"exceed {MAX_BATCH_TOTAL_WAIT_MS}ms",
+            f"exceed {_MAX_BATCH_TOTAL_WAIT_MS}ms",
         ),
         (
             [{"action": "wait", "ms": 2_000}],
             1_001,
-            f"exceed {MAX_BATCH_TOTAL_WAIT_MS}ms",
+            f"exceed {_MAX_BATCH_TOTAL_WAIT_MS}ms",
         ),
         (
             [
@@ -672,12 +674,12 @@ def test_validate_batch_steps_normalizes_valid_steps_and_enforces_limits() -> No
                 {"action": "drag", "start_x": 0, "start_y": 0, "end_x": 10, "end_y": 10, "duration_ms": 1_001},
             ],
             0,
-            f"exceed {MAX_BATCH_TOTAL_WAIT_MS}ms",
+            f"exceed {_MAX_BATCH_TOTAL_WAIT_MS}ms",
         ),
         (
             [{"action": "drag", "start_x": 0, "start_y": 0, "end_x": 10, "end_y": 10}, {"action": "wait", "ms": 2_000}],
             501,
-            f"exceed {MAX_BATCH_TOTAL_WAIT_MS}ms",
+            f"exceed {_MAX_BATCH_TOTAL_WAIT_MS}ms",
         ),
     ):
         with pytest.raises(DesktopProtocolError, match=pattern):
@@ -792,11 +794,17 @@ def _standalone_args(raw: dict[str, object]) -> _AppArguments:
 @pytest.mark.asyncio
 async def test_gui_control_action_contract_matches_across_standalone_batch_and_helper() -> None:
     """Standalone tool, batch step, and gui_actions execution share identical normalization and rejection rules."""
-    assert DESKTOP_SEMANTIC_CONTROL_ACTIONS | _DESKTOP_FALLBACK_CONTROL_ACTIONS == DESKTOP_GUI_CONTROL_ACTIONS
-    assert set(BATCH_STEP_ACTIONS) - {"wait", "wait_for"} == set(DESKTOP_GUI_CONTROL_ACTIONS)
+    assert set(_BATCH_STEP_ACTIONS) - {"wait", "wait_for"} == set(DESKTOP_GUI_CONTROL_ACTIONS)
     assert len(DESKTOP_GUI_CONTROL_ACTIONS) == 13
 
+    properties = cast("dict[str, dict[str, object]]", _DESKTOP_CONTROL_PARAMETERS["properties"])
+    step_schema = cast("dict[str, dict[str, object]]", properties["steps"]["items"])
+    step_properties = step_schema["properties"]
+    assert properties["action"]["enum"] == list(DESKTOP_NATIVE_CONTROL_ACTIONS)
+    assert cast("dict[str, object]", step_properties["action"])["enum"] == list(_BATCH_STEP_ACTIONS)
+
     for action, raw, expected in _CONTRACT_VALID_CASES:
+        assert raw.keys() <= properties.keys() & step_properties.keys()
         assert normalize_gui_control_action(action, raw) == expected
         assert _action_parameters(action, _standalone_args(raw)) == {"app": APP_ID, "state_id": "s1", **expected}
         assert validate_batch_steps([{"action": action, **raw}]) == [{"action": action, **expected}]
@@ -804,7 +812,7 @@ async def test_gui_control_action_contract_matches_across_standalone_batch_and_h
         provider = FakeProvider()
         runner = execute_semantic_control if action in DESKTOP_SEMANTIC_CONTROL_ACTIONS else execute_fallback_control
         cmd = _helper_command(action, parameters={"app": APP_ID, "state_id": "s1", **raw})
-        await runner(provider, cmd, app_id=APP_ID, state_id="s1")
+        await runner(provider, cmd, destination=InputDestination(APP_ID, "s1"))
         assert len(provider.calls) == 1
         assert provider.calls[0][0] == action
 
@@ -845,5 +853,5 @@ async def test_gui_control_action_contract_matches_across_standalone_batch_and_h
         runner = execute_semantic_control if action in DESKTOP_SEMANTIC_CONTROL_ACTIONS else execute_fallback_control
         cmd = _helper_command(action, parameters={"app": APP_ID, "state_id": "s1", **raw})
         with pytest.raises(DesktopProtocolError):
-            await runner(provider, cmd, app_id=APP_ID, state_id="s1")
+            await runner(provider, cmd, destination=InputDestination(APP_ID, "s1"))
         assert provider.calls == []
