@@ -2488,6 +2488,30 @@ async def test_native_compaction_eligibility_uses_the_sent_model_id(
         assert replay is None
 
 
+@pytest.mark.asyncio
+async def test_openrouter_messages_does_not_infer_capabilities_from_a_preset_name(tmp_path: Path) -> None:
+    """A preset can reroute the request, even if its name looks like a Claude release."""
+    model_id = "anthropic/claude-opus-4.5@preset/claude-opus-5-5"
+    wire = Wire(sse_reply([{"type": "text", "text": "Ok."}]))
+    provider = route_provider(
+        "anthropic",
+        tmp_path,
+        wire,
+        id=model_id,
+        extra_kwargs={"base_url": "https://openrouter.ai/api", "thinking": {"type": "adaptive"}},
+    )
+    replay = native_settings(provider)
+    await claude_turn(provider, ModelRequest(messages=_user(), native_compaction=replay))
+    body = wire.body()
+    assert body["model"] == model_id
+    assert provider.capabilities.native_compaction is False
+    assert replay is None
+    assert "context_management" not in body
+    assert body["thinking"] == {"type": "adaptive"}
+    assert _THINKING_BINDING_BETA not in wire.requests[0].headers.get("anthropic-beta", "")
+    assert body["max_tokens"] == 8192
+
+
 def test_null_model_override_keeps_the_configured_checkpoint_id(tmp_path: Path) -> None:
     """A raw null cannot become a literal model name in the checkpoint route."""
     wire = Wire(sse_reply([]))

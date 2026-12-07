@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import pytest
 
+from mindroom.model_defaults import claude_rejects_sampling_controls
 from mindroom.providers.model_families import (
     ClaudeModel,
+    has_claude_model_marker,
     parse_claude_model,
     parse_gemini_version,
     parse_openai_gpt_version,
@@ -44,6 +46,8 @@ __all__ = []
         ("~anthropic/claude-opus-5.5", ClaudeModel("opus", (5, 5))),
         ("anthropic/claude-fable-5.2", ClaudeModel("fable", (5, 2))),
         ("anthropic/claude-fable-5.2@preset/review", None),
+        ("anthropic/claude-opus-4.5@preset/claude-opus-5-5", None),
+        ("@preset/claude-opus-5-5", None),
         ("anthropic/claude-opus-5-20260723", ClaudeModel("opus", (5, 0))),
         ("anthropic/claude-opus-5-20260723:nitro", ClaudeModel("opus", (5, 0))),
         ("anthropic/claude-3.7-sonnet:thinking", ClaudeModel("sonnet", (3, 7))),
@@ -73,11 +77,21 @@ def test_claude_model_id(model_id: str, expected: ClaudeModel | None) -> None:
     assert parse_claude_model(model_id) == expected
 
 
+def test_claude_preset_name_is_not_a_model_marker() -> None:
+    assert has_claude_model_marker("@preset/claude-opus-5-5") is False
+
+
+def test_claude_sampling_uses_the_model_before_the_preset() -> None:
+    assert claude_rejects_sampling_controls("anthropic/claude-opus-4.5@preset/claude-opus-5-5") is False
+    assert claude_rejects_sampling_controls("anthropic/claude-fable-5.2@preset/claude-opus-4-5") is True
+
+
 @pytest.mark.parametrize(
     ("model_id", "version"),
     [
         ("gpt-7", (7, 0)),
         ("openai/gpt-6.2-sol", (6, 2)),
+        ("openai/gpt-6.2-sol@preset/gpt-6.2-sol", None),
         ("OpenAI/GPT-5.10:variant", (5, 10)),
         ("gpt-6@preview", (6, 0)),
         ("ft:gpt-5.4-2026-01-01:org::abc", (5, 4)),
@@ -96,6 +110,7 @@ def test_openai_gpt_version(model_id: str, version: tuple[int, int] | None) -> N
     [
         ("gemini-5-pro", (5, 0)),
         ("models/gemini-4-neon-preview", (4, 0)),
+        ("google/gemini-4-neon@preset/gemini-4-neon", None),
         ("GOOGLE/Gemini-3.5-Flash-Lite-001", (3, 5)),
         ("publishers/google/models/gemini-4-pro", (4, 0)),
         ("projects/my-proj/locations/us-central1/publishers/google/models/gemini-3.6-flash", (3, 6)),

@@ -43,6 +43,8 @@ def is_bedrock_arn(model_id: str) -> bool:
 
 def _claude_name(model_id: str) -> str | None:
     folded = model_id.lower()
+    if "@preset/" in folded:
+        return None
     if folded.startswith("arn:"):
         # Unlike foundation models and system-defined profiles, application profile names are opaque.
         if (arn := _BEDROCK_MODEL_ARN.fullmatch(folded)) is None:
@@ -81,9 +83,15 @@ def _version(match: re.Match[str] | None) -> tuple[int, int] | None:
 
 def parse_openai_gpt_version(model_id: str) -> tuple[int, int] | None:
     """Read the GPT generation from a direct, fine-tuned, or OpenRouter model ID."""
-    return _version(_GPT_VERSION.match(model_id.lower().removeprefix("openai/").removeprefix("ft:")))
+    folded = model_id.lower()
+    if "@preset/" in folded:
+        return None
+    return _version(_GPT_VERSION.match(folded.removeprefix("openai/").removeprefix("ft:")))
 
 
 def parse_gemini_version(model_id: str) -> tuple[int, int] | None:
     """Read the Gemini generation from a model ID or Vertex resource path, not a floating alias."""
-    return _version(_GEMINI_VERSION.match(model_id.lower()))
+    folded = model_id.lower()
+    if "@preset/" in folded:
+        return None
+    return _version(_GEMINI_VERSION.match(folded))
