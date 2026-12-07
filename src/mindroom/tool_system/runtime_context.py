@@ -19,6 +19,7 @@ from mindroom.logging_config import get_logger
 from mindroom.message_target import MessageTarget
 from mindroom.tool_system.context_bound_streams import context_bound_async_stream
 from mindroom.tool_system.context_scope import (
+    current_tool_call,
     detached_requester_context,
     get_detached_requester_context,
     get_tool_runtime_context,
@@ -56,6 +57,7 @@ if TYPE_CHECKING:
     from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
     from mindroom.response_turn import PausedAttempt
     from mindroom.runtime_protocols import OrchestratorRuntime
+    from mindroom.tool_system.invocation import ToolCall
     from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity
     from mindroom.workers.models import WorkerReadyProgress
@@ -81,6 +83,7 @@ __all__ = [
     "current_execution_identity",
     "current_plugins",
     "detached_authority_scope",
+    "detached_custom_event_scope",
     "detached_judgment_observation",
     "detached_tool_scope",
     "emit_custom_event",
@@ -963,6 +966,23 @@ def get_tool_runtime_media_attachment(
     return context.runtime_media_attachments.get(attachment_id.strip())
 
 
+_DETACHED_CUSTOM_EVENT_SCOPE: ContextVar[tuple[ToolCall, HookBindings, Callable[[str], dict[str, Any]]] | None] = (
+    ContextVar("detached_custom_event_scope", default=None)
+)
+
+
+@contextmanager
+def detached_custom_event_scope(hooks: HookBindings, fields: Callable[[str], dict[str, Any]]) -> Iterator[None]:
+    """Bind a primary tool call's captured custom-event fields, without granting requester authority."""
+    call = current_tool_call()
+    scope = (call, hooks, fields) if call is not None and get_tool_runtime_context() is None else None
+    token = _DETACHED_CUSTOM_EVENT_SCOPE.set(scope)
+    try:
+        yield
+    finally:
+        _DETACHED_CUSTOM_EVENT_SCOPE.reset(token)
+
+
 async def emit_custom_event(
     plugin_name: str,
     event_name: str,
@@ -972,8 +992,15 @@ async def emit_custom_event(
     validate_event_name(event_name)
     context = get_tool_runtime_context()
     if context is None:
-        msg = "emit_custom_event() requires an active tool runtime context"
-        raise RuntimeError(msg)
+        scope = _DETACHED_CUSTOM_EVENT_SCOPE.get()
+        if scope is None or scope[0] is not current_tool_call():
+            msg = "emit_custom_event() requires an active tool runtime context"
+            raise RuntimeError(msg)
+        _, hooks, build_fields = scope
+        if hooks.registry.has_hooks(event_name):
+            hook_context = CustomEventContext(**build_fields(event_name), payload=payload, source_plugin=plugin_name)
+            await emit(hooks.registry, event_name, hook_context)
+        return
     if not context.hooks.registry.has_hooks(event_name):
         return
 

@@ -233,8 +233,8 @@ def test_plugin_context_outside_a_plugin_route_names_its_misuse() -> None:
 
 
 def test_a_plugin_tool_reads_its_plugins_context_until_a_reload_disables_it(tmp_path: Path) -> None:
-    """Inside a tool call a plugin reads its context by name, and it fails closed once the current config drops it."""
-    _write_plugin(tmp_path, None, name="demo")
+    """A tool reads its captured plugin generation until the live config drops the plugin."""
+    plugin_root = _write_plugin(tmp_path, None, name="demo")
     runtime_paths = test_runtime_paths(tmp_path)
     config = _bound(runtime_paths, {"name": "demo", "settings": {"key": "value"}})
     publish_test_plugins(config, runtime_paths)
@@ -250,11 +250,14 @@ def test_a_plugin_tool_reads_its_plugins_context_until_a_reload_disables_it(tmp_
         conversation_reader=make_conversation_reader_mock(),
         config_provider=lambda: current[0],
     )
+    # A source reload can publish a new generation while the config object stays the same.
+    (plugin_root / "mindroom.plugin.json").write_text('{"name": "replacement"}', encoding="utf-8")
+    publish_test_plugins(config, runtime_paths)
 
     with tool_runtime_context(runtime):
         ctx = current_plugin_context("demo")
-        with pytest.raises(PluginInactiveError, match="Plugin 'nope' is not active"):
-            current_plugin_context("nope")
+        with pytest.raises(PluginInactiveError, match="Plugin 'replacement' is not active"):
+            current_plugin_context("replacement")
 
     assert (ctx.plugin_name, dict(ctx.settings), ctx.config, ctx.is_active()) == (
         "demo",
@@ -268,7 +271,11 @@ def test_a_plugin_tool_reads_its_plugins_context_until_a_reload_disables_it(tmp_
         with pytest.raises(PluginInactiveError, match="Plugin 'demo' is not active"):
             getattr(ctx, member)
     assert not (runtime_paths.storage_root / "plugins" / "demo").exists()
-    with pytest.raises(RuntimeError, match="needs a tool call in a Matrix conversation or an OpenAI-compatible API"):
+
+
+def test_current_plugin_context_error_names_mapped_v1_requests() -> None:
+    """The diagnostic must not suggest that any OpenAI-compatible API key grants plugin context."""
+    with pytest.raises(RuntimeError, match="mapped /v1 request"):
         current_plugin_context("demo")
 
 

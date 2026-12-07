@@ -101,7 +101,13 @@ def build_plugin_context(
 def current_plugin_context(plugin_name: str) -> PluginContext:
     """Return ``plugin_name``'s context for the current conversation or detached tool call."""
     if (runtime := get_tool_runtime_context()) is not None:
-        return build_plugin_context(plugin_name, runtime.config, runtime.runtime_paths, lambda: runtime.current_config)
+        return build_plugin_context(
+            plugin_name,
+            runtime.config,
+            runtime.runtime_paths,
+            lambda: runtime.current_config,
+            plugins=runtime.plugins,
+        )
     if (detached := get_detached_requester_context()) is not None:
         return build_plugin_context(
             plugin_name,
@@ -110,5 +116,8 @@ def current_plugin_context(plugin_name: str) -> PluginContext:
             detached.config_provider,
             plugins=detached.plugins,
         )
-    msg = "current_plugin_context() needs a tool call in a Matrix conversation or an OpenAI-compatible API request"
+    msg = (
+        "current_plugin_context() needs a tool call in a Matrix conversation or a mapped /v1 request"
+        " (API key mapped to a user)"
+    )
     raise RuntimeError(msg)

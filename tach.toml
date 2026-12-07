@@ -11937,6 +11937,11 @@ from = ["mindroom.tool_system.runtime_context"]
 visibility = ["mindroom.tool_system.agent_tool_calls", "mindroom.headless"]
 
 [[interfaces]]
+expose = ["detached_custom_event_scope"]
+from = ["mindroom.tool_system.runtime_context"]
+visibility = ["mindroom.tool_system.tool_hooks"]
+
+[[interfaces]]
 expose = ["register_tool_runtime_media_attachment"]
 from = ["mindroom.tool_system.runtime_context"]
 visibility = ["mindroom.custom_tools.desktop_attachment"]
