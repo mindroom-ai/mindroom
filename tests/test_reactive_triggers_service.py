@@ -8,7 +8,7 @@ import json
 import sqlite3
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -3262,9 +3262,15 @@ async def test_watch_room_filters_remote_counterparties_and_derives_denials(
 
 
 @pytest.mark.parametrize("retired", [False, True])
+@pytest.mark.parametrize("no_tools", [False, True])
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
-async def test_include_bots_derives_only_trusted_managed_message_restrictions(tmp_path: Path, *, retired: bool) -> None:
+async def test_include_bots_derives_only_trusted_managed_message_restrictions(
+    tmp_path: Path,
+    *,
+    retired: bool,
+    no_tools: bool,
+) -> None:
     """Only a managed sender carries restrictions through watch_room; a derived wake loses PR scope."""
     config = bind_runtime_paths(
         Config(
@@ -3297,6 +3303,8 @@ async def test_include_bots_derives_only_trusted_managed_message_restrictions(tm
             allowed_repos_digest=github_allowed_repos_digest(["org/repo"]),
         ),
     )
+    if no_tools:
+        restrictions = replace(restrictions, github_pr_scope=None, no_tools=True)
     wire = stamped({}, TurnSource(restrictions))
     store = ReactiveTriggerStore(runtime_paths)
     page = RoomPage(
@@ -3373,6 +3381,9 @@ async def test_include_bots_derives_only_trusted_managed_message_restrictions(tm
         "$m_legacy_helper": {AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY},
         "$m_human": set(),
     }
+    assert {firing.dedupe_key for firing in due if firing.event.no_tools} == (
+        {"$m_persisted_helper"} if no_tools else set()
+    )
     send = AsyncMock(return_value=DeliveredMatrixEvent(event_id="$wake", content_sent={}))
     with (
         patch("mindroom.reactive_triggers.dispatch.read_room_state", new=AsyncMock(return_value=snapshot)),

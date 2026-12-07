@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.llm.media import File, named_by_resource
 from mindroom.llm.provider import ToolSpec
-from mindroom.turn_restrictions import default_capability_denial_message
+from mindroom.turn_restrictions import NO_TOOLS_DENIAL_MESSAGE, default_capability_denial_message
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
@@ -290,7 +290,9 @@ def check_turn_restrictions(
     arguments: Mapping[str, Any],
     runtime_context: ToolRuntimeContext | None,
 ) -> str | None:
-    """Require all named capabilities; a verifier can only admit an exception to the primary one."""
+    """Check the tool ban first, then require all named capabilities."""
+    if restrictions.no_tools:
+        return NO_TOOLS_DENIAL_MESSAGE
     required = function.required_capability
     capability = required(arguments) if callable(required) else required
     if isinstance(capability, tuple):

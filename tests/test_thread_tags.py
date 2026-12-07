@@ -2663,9 +2663,7 @@ async def test_reopen_thread_if_resolved_fast_path_removal_and_concurrency() -> 
     newer_content = {**resolved_content, "note": "re-resolved"}
     current_events[resolved_key] = newer_content
     client.room_put_state.reset_mock()
-    assert (
+    with pytest.raises(ThreadTagsError, match="still resolved"):
         await reopen_thread_if_resolved(client, "!room:localhost", thread_root, requester_user_id="@alice:localhost")
-        is False
-    )
     client.room_put_state.assert_not_awaited()
     assert current_events[resolved_key] == newer_content

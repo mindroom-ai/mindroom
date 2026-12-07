@@ -26,6 +26,7 @@ if TYPE_CHECKING:
         RoomMessageSourceSpec,
         TriggerEvent,
     )
+    from mindroom.turn_restrictions import TurnRestrictions
 
 __all__ = [
     "REACTIVE_TRIGGER_DEDUPE_KEY",
@@ -75,9 +76,9 @@ def observed_room_message_denials(
     config: Config,
     runtime_paths: RuntimePaths,
     room_id: str | None = None,
-) -> tuple[str, ...]:
-    """Authenticate denials from persisted bots and active federated counterparties, never scope or identity."""
-    policy = authenticated_content_denials(
+) -> TurnRestrictions:
+    """Authenticate restrictions from persisted bots and active federated counterparties, never scope or identity."""
+    return authenticated_content_denials(
         sender,
         content,
         lambda user_id: (
@@ -85,7 +86,6 @@ def observed_room_message_denials(
             or (room_id is not None and is_active_remote_agent_in_room(config, runtime_paths, room_id, user_id))
         ),
     )
-    return tuple(sorted(policy.denied))
 
 
 def matches_room_message(

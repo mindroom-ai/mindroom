@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 from mindroom.agent_loop.output_limit import cut_off_tool_answers
 from mindroom.agent_loop.tools import (
     PlannedCall,
+    PreparedTools,
     RefusedCall,
     answered_tool_batch,
     count_tool_failures,
@@ -65,13 +66,15 @@ from mindroom.llm.request_identity import request_prefixes
 from mindroom.llm.runs import RunRecord, RunRequirement, joined_texts
 from mindroom.logging_config import get_logger
 from mindroom.tool_system.context_bound_streams import closing_async_stream
+from mindroom.tool_system.context_scope import turn_disallows_tools
+from mindroom.turn_restrictions import NO_TOOLS_DENIAL_MESSAGE
 from mindroom.usage.storage import carry_request_usage
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 
     from mindroom.agent_loop.spec import RunContext
-    from mindroom.agent_loop.tools import NestedToolHost, PreparedTools, ToolBatch
+    from mindroom.agent_loop.tools import NestedToolHost, ToolBatch
     from mindroom.llm.provider import ModelIdentity, ModelProvider, StopReason, StreamEvent, ToolSpec
     from mindroom.llm.runs import AnyRunRecord, ToolExecution
     from mindroom.llm.usage import MessageMetrics, RunMetrics
@@ -140,6 +143,7 @@ class LoopState:
     record: AnyRunRecord
     request_index: int
     request_template: ModelRequest
+    no_tools: bool = False
     max_tool_calls_per_turn: int | None = None
     model_call_budget: ModelCallBudget | None = None
     # Input included in request sizing but not yet observed by a lead request.
@@ -175,7 +179,8 @@ class LoopState:
     def request(self, messages: Sequence[Message] | None = None) -> ModelRequest:
         """Return the request the loop sends with ``messages``, the live messages unless given."""
         sent = self.messages if messages is None else messages
-        return replace(self.request_template, messages=tuple(sent), tools=self.tools)
+        request = replace(self.request_template, messages=tuple(sent), tools=self.tools)
+        return request.without_tools() if self.no_tools else request
 
 
 @dataclass(frozen=True, slots=True)
@@ -369,6 +374,9 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
     metrics = record.metrics
     assert metrics is not None
     workflow_run_id = (record.metadata or {}).get("workflow_run_id")
+    no_tools = turn_disallows_tools()
+    if no_tools:
+        tools = PreparedTools(functions={})
     state = LoopState(
         messages=messages,
         offered=tools,
@@ -376,6 +384,7 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
         run=run,
         record=record,
         request_index=0,
+        no_tools=no_tools,
         request_template=replace(
             request_template,
             provider_call_sink=ProviderCallSink(
@@ -843,7 +852,13 @@ async def _answer_resumed(
     answered: list[ToolExecution] = []
     for requirement in decided:
         execution = requirement.tool_execution
-        if execution.confirmed is True:
+        if execution.confirmed is True and state.no_tools:
+            execution.is_error = True
+            execution.counts_as_tool_failure = False
+            execution.requires_confirmation = False
+            execution.result = NO_TOOLS_DENIAL_MESSAGE
+            results.append(tool_result_message(execution))
+        elif execution.confirmed is True:
             # The decision has been taken and covers the call whatever gate its function has now, so the dispatcher
             # runs it without asking again.
             function = replace(state.offered.functions[execution.tool_name], gate=None)

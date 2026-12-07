@@ -1243,7 +1243,8 @@ async def test_gemini_decision_requests_keep_schemas_but_disable_function_callin
 
 
 @pytest.mark.asyncio
-async def test_gemini_decision_requests_drop_authored_native_tools(tmp_path: Path) -> None:
+@pytest.mark.parametrize("draft_only", [False, True])
+async def test_gemini_decision_requests_drop_authored_native_tools(tmp_path: Path, *, draft_only: bool) -> None:
     """Grounding, code execution, and URL context run whatever the function-calling mode, so a decision drops them."""
     authored = {
         "tools": [
@@ -1255,7 +1256,7 @@ async def test_gemini_decision_requests_drop_authored_native_tools(tmp_path: Pat
 
     request, _ = await run_adapter(
         config,
-        _request(tool_choice="none"),
+        _request(tools=[WEATHER]).without_tools() if draft_only else _request(tool_choice="none"),
         tmp_path,
         gemini_sse(_gemini_chunk({"text": "{}"})),
     )

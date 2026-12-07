@@ -60,15 +60,19 @@ from mindroom.history.types import (
     ResolvedReplayPlan,
 )
 from mindroom.llm.messages import Message
-from mindroom.llm.provider import ModelRequest, TokenCounter
+from mindroom.llm.provider import DeferredTools, ModelRequest, TokenCounter, ToolSpec
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.session_storage.agent_storage import create_agent_state_storage
 from mindroom.session_storage.types import ConversationSession
 from mindroom.timestamp_formatting import format_timestamp_ms
+from mindroom.tool_system.context_scope import detached_requester_context
 from mindroom.tool_system.events import ToolTraceEntry, build_tool_trace_content
 from mindroom.tool_system.plugins import config_plugins
+from mindroom.tool_system.runtime_context import DetachedRequesterContext
 from mindroom.turn_model import ModelScope, TurnModel, resolve_turn_model
+from mindroom.turn_restrictions import TurnRestrictions
+from tests.authorization_helpers import isolated_membership_index
 from tests.conftest import (
     bind_runtime_paths,
     build_unseen_context_messages_for_test,
@@ -1035,9 +1039,12 @@ async def test_prepare_agent_execution_context_sizes_history_against_the_model_t
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("no_tools", [False, True])
 async def test_prepare_agent_execution_context_sizes_history_by_the_requests_static_cost(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    no_tools: bool,
 ) -> None:
     """History is sized by the request's system message and offered tools, the same estimate the prepared turn records."""
     config, runtime_paths = _bound_agent_config(tmp_path, tools=("calculator",))
@@ -1051,27 +1058,37 @@ async def test_prepare_agent_execution_context_sizes_history_by_the_requests_sta
         lambda **_kwargs: PreparedHistoryState(replays_persisted_history=False, native_history=None),
     )
 
-    prepared = await _prepare_agent_execution_context_for_test(
-        make_turn_context(
-            "test_agent",
-            room_id="!room:localhost",
-            thread_id="$thread",
-            reply_to_event_id="$current",
-            active_event_ids=frozenset(),
-        ),
-        scope_context=None,
-        build=build,
-        system_messages=system_messages,
-        prompt="Current request",
-        thread_history=[
-            make_visible_message(sender="@alice:localhost", body="Earlier context", event_id="$older"),
-            make_visible_message(sender="@alice:localhost", body="Current request", event_id="$current"),
-        ],
-        runtime_paths=runtime_paths,
-        config=config,
-        current_sender_id="@alice:localhost",
-        resolved_runtime_model=resolve_turn_model(config, runtime_paths, ModelScope(entity="test_agent"), None),
+    authority = DetachedRequesterContext(
+        "@alice:localhost",
+        config,
+        runtime_paths,
+        isolated_membership_index(),
+        lambda: config,
+        None,
+        turn_restrictions=TurnRestrictions(no_tools=no_tools),
     )
+    with detached_requester_context(authority):
+        prepared = await _prepare_agent_execution_context_for_test(
+            make_turn_context(
+                "test_agent",
+                room_id="!room:localhost",
+                thread_id="$thread",
+                reply_to_event_id="$current",
+                active_event_ids=frozenset(),
+            ),
+            scope_context=None,
+            build=build,
+            system_messages=system_messages,
+            prompt="Current request",
+            thread_history=[
+                make_visible_message(sender="@alice:localhost", body="Earlier context", event_id="$older"),
+                make_visible_message(sender="@alice:localhost", body="Current request", event_id="$current"),
+            ],
+            runtime_paths=runtime_paths,
+            config=config,
+            current_sender_id="@alice:localhost",
+            resolved_runtime_model=resolve_turn_model(config, runtime_paths, ModelScope(entity="test_agent"), None),
+        )
 
     tools = PreparedTools(functions=build.spec.functions).specs()
     assert tools
@@ -1081,11 +1098,18 @@ async def test_prepare_agent_execution_context_sizes_history_by_the_requests_sta
     assert kwargs["sizer"].model is model
     frame = kwargs["frame"]
     assert frame.system_messages == tuple(system_messages)
-    assert {tool.name for tool in frame.template.tools} >= {tool.name for tool in tools}
+    if no_tools:
+        assert frame.template.tools == ()
+        assert frame.template.deferred_tools == DeferredTools()
+        assert frame.template.tool_choice == "none"
+        assert frame.template.prompt_hold is None
+    else:
+        assert {tool.name for tool in frame.template.tools} >= {tool.name for tool in tools}
     # The prepared turn records the size of a request holding the system message, the offered tools, and the turn.
     sent = replace(frame.template, messages=(*system_messages, *prepared.turn.in_request_order()))
     assert prepared.prepared_history.prepared_context_tokens == model.request_tokens(sent)
-    assert model.request_tokens(sent) > model.request_tokens(replace(sent, tools=()))
+    if not no_tools:
+        assert model.request_tokens(sent) > model.request_tokens(replace(sent, tools=()))
 
 
 @pytest.mark.asyncio
@@ -1133,10 +1157,13 @@ async def test_reply_preparation_counts_tokens_off_the_event_loop(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("replays_persisted_history", [True, False])
+@pytest.mark.parametrize("no_tools", [False, True])
 async def test_bound_team_execution_context_estimates_the_messages_as_sent(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     replays_persisted_history: bool,
+    *,
+    no_tools: bool,
 ) -> None:
     """A team turn's history is sized by the messages the leader receives, as an agent turn's is."""
     config, runtime_paths = _bound_agent_config(tmp_path)
@@ -1152,40 +1179,55 @@ async def test_bound_team_execution_context_estimates_the_messages_as_sent(
     monkeypatch.setattr(execution_preparation, "finalize_history_preparation", finalize_history_preparation)
     team_id = "@mindroom_team:localhost"
 
-    prepared = await prepare_bound_team_run_context(
-        make_turn_context(
-            "test_agent",
-            room_id="!room:localhost",
-            thread_id="$thread",
-            reply_to_event_id="$current",
-            active_event_ids=frozenset(),
-        ),
-        scope_context=unstored_team_scope_context(config, ["test_agent"], team_name=None),
-        leader_system_messages=leader_system_messages,
-        leader_tools=(),
-        model=model,
-        prompt="Current request",
-        thread_history=[
-            make_visible_message(sender="@alice:localhost", body="Earlier question", event_id="$older"),
-            make_visible_message(sender=team_id, body="Earlier team answer", event_id="$answer"),
-            make_visible_message(sender="@alice:localhost", body="Current request", event_id="$current"),
-        ],
-        runtime_paths=runtime_paths,
-        config=config,
-        timezone="UTC",
-        history_settings=config.resolve_scope(None).history_settings,
-        active_model_name="default",
-        active_context_window=None,
-        response_sender_id=team_id,
-        current_sender_id="@alice:localhost",
+    leader_tool = ToolSpec(name="delegate", description="Delegate", parameters={}, strict=False)
+    authority = DetachedRequesterContext(
+        "@alice:localhost",
+        config,
+        runtime_paths,
+        isolated_membership_index(),
+        lambda: config,
+        None,
+        turn_restrictions=TurnRestrictions(no_tools=no_tools),
     )
+    with detached_requester_context(authority):
+        prepared = await prepare_bound_team_run_context(
+            make_turn_context(
+                "test_agent",
+                room_id="!room:localhost",
+                thread_id="$thread",
+                reply_to_event_id="$current",
+                active_event_ids=frozenset(),
+            ),
+            scope_context=unstored_team_scope_context(config, ["test_agent"], team_name=None),
+            leader_system_messages=leader_system_messages,
+            leader_tools=(leader_tool,),
+            model=model,
+            prompt="Current request",
+            thread_history=[
+                make_visible_message(sender="@alice:localhost", body="Earlier question", event_id="$older"),
+                make_visible_message(sender=team_id, body="Earlier team answer", event_id="$answer"),
+                make_visible_message(sender="@alice:localhost", body="Current request", event_id="$current"),
+            ],
+            runtime_paths=runtime_paths,
+            config=config,
+            timezone="UTC",
+            history_settings=config.resolve_scope(None).history_settings,
+            active_model_name="default",
+            active_context_window=None,
+            response_sender_id=team_id,
+            current_sender_id="@alice:localhost",
+        )
 
     # The team's earlier answer reaches the leader as its own thread message, which is no assistant turn.
     assert [(message.role, _own_thread_message_text(message)) for message in prepared.turn.context] == [
         ("user", None),
         ("user", "Earlier team answer"),
     ]
-    sent = ModelRequest(messages=(*leader_system_messages, *prepared.turn.in_request_order()))
+    sent = ModelRequest(messages=(*leader_system_messages, *prepared.turn.in_request_order()), tools=(leader_tool,))
+    if no_tools:
+        sent = sent.without_tools()
+    assert frames[0].template.tool_choice == ("none" if no_tools else None)
+    assert frames[0].template.tools == (() if no_tools else (leader_tool,))
     # Persisted replay is fitted around a request holding the turn as sent; fallback replay records that request's size.
     sized = (
         model.request_tokens(frames[0].request())

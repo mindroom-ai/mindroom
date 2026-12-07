@@ -85,6 +85,7 @@ class ExternalTriggerTarget(BaseModel):
         description="Whether to clear the resolved tag on the targeted thread before delivery",
     )
     silent: bool = False
+    draft_only: bool = False
 
     @field_validator("room_id", "agent")
     @classmethod
@@ -103,6 +104,9 @@ class ExternalTriggerTarget(BaseModel):
     @model_validator(mode="after")
     def validate_thread_placement(self) -> ExternalTriggerTarget:
         """Reject conflicting thread placement modes."""
+        if self.draft_only and (self.silent or not self.reopen_on_fire):
+            msg = "Draft-only triggers require silent=False and reopen_on_fire=True."
+            raise ValueError(msg)
         if self.silent and self.new_thread:
             msg = "Silent triggers cannot use new_thread=True; target a fixed thread or the room timeline instead."
             raise ValueError(msg)
@@ -487,6 +491,8 @@ class ExternalTriggerStore:
         *,
         heartbeat_interval_seconds: int | None | EllipsisType = ...,
         silent: bool | None = None,
+        draft_only: bool | None = None,
+        reopen_on_fire: bool | None = None,
         actor_user_id: str,
         config: Config,
         authorize: Callable[[ExternalTriggerRecord], None] | None = None,
@@ -510,8 +516,15 @@ class ExternalTriggerStore:
                 updates["heartbeat_interval_seconds"] = heartbeat_interval_seconds
                 if heartbeat_interval_seconds is None:
                     updates["heartbeat_alerted_at"] = None
-            if silent is not None:
-                updates["target"] = record.target.model_dump() | {"silent": silent}
+            target_updates = {
+                key: value
+                for key, value in {"silent": silent, "draft_only": draft_only, "reopen_on_fire": reopen_on_fire}.items()
+                if value is not None
+            }
+            if draft_only is True:
+                target_updates.setdefault("reopen_on_fire", True)
+            if target_updates:
+                updates["target"] = record.target.model_dump() | target_updates
             updated = _validate_record_update(
                 record,
                 **updates,

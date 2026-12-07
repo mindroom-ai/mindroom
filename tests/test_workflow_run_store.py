@@ -1420,9 +1420,13 @@ def test_workflow_run_authority(open_store: OpenStore, tmp_path: Path) -> None:
     tightened = reopened.update_run(
         run.run_id,
         run.epoch,
-        turn_restrictions=TurnRestrictions(frozenset({SCRIPT_CHECK_WRITE_CAPABILITY})),
+        turn_restrictions=TurnRestrictions(frozenset({SCRIPT_CHECK_WRITE_CAPABILITY}), no_tools=True),
     )
-    assert tightened.turn_restrictions == TurnRestrictions(denials.denied | {SCRIPT_CHECK_WRITE_CAPABILITY})
+    assert tightened.turn_restrictions == TurnRestrictions(
+        denials.denied | {SCRIPT_CHECK_WRITE_CAPABILITY},
+        no_tools=True,
+    )
+    assert open_store(path).get_run(run.run_id).turn_restrictions == tightened.turn_restrictions
     assert reopened.update_run(run.run_id, run.epoch, turn_restrictions=UNRESTRICTED) == tightened
     with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute("UPDATE workflow_runs SET turn_restrictions_json = 'null'")

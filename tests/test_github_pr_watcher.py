@@ -450,9 +450,12 @@ def _deliver_gh(
 
 
 @pytest.mark.asyncio
-async def test_watch_pr_delivery_mode_validation_limits_and_unreadable_pat(
+@pytest.mark.parametrize("draft_only", [None, True])
+async def test_watch_pr_delivery_mode_validation_limits_and_unreadable_pat(  # noqa: PLR0915
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    draft_only: bool | None,
 ) -> None:
     """watch_pr binds covering webhooks with zero idle polling, falls back to polling, and enforces policy/quotas."""
     fake = _FakeGitHub()
@@ -466,7 +469,7 @@ async def test_watch_pr_delivery_mode_validation_limits_and_unreadable_pat(
     tool, store = TriggersTools(), ReactiveTriggerStore(paths)
 
     with tool_runtime_context(_tool_ctx(cfg, paths)):
-        wh = await _watch(tool, repo="org/owned", number=1, trigger_id="pr-wh")
+        wh = await _watch(tool, repo="org/owned", number=1, trigger_id="pr-wh", draft_only=draft_only)
         assert (wh["status"], wh["delivery_mode"], wh["webhook_source_id"], wh["auth_mode"]) == (
             "ok",
             "webhook",
@@ -474,6 +477,9 @@ async def test_watch_pr_delivery_mode_validation_limits_and_unreadable_pat(
             "token",
         )
         assert (wh["trigger"]["target"]["reopen_on_fire"], wh["trigger"]["target"]["thread_id"]) == (True, _THREAD)
+        assert wh["trigger"]["target"]["draft_only"] is bool(draft_only)
+        expected_prompt = "without taking external action" if draft_only else "explicitly authorized"
+        assert expected_prompt in wh["trigger"]["target"]["prompt"]
         assert (wh["trigger"]["source"]["ignore_bots"], wh["trigger"]["source"]["auto_disable_on_close"]) == (
             True,
             True,
@@ -485,6 +491,9 @@ async def test_watch_pr_delivery_mode_validation_limits_and_unreadable_pat(
 
         polled = await _watch(tool, repo="ext/repo", number=2, poll_interval_seconds=30, trigger_id="pr-poll")
         assert (polled["status"], polled["delivery_mode"], polled["webhook_source_id"]) == ("ok", "poll", None)
+        assert polled["trigger"]["target"]["draft_only"] is True
+        assert polled["trigger"]["target"]["reopen_on_fire"] is True
+        assert "without taking external action" in polled["trigger"]["target"]["prompt"]
         assert polled["trigger"]["source"]["poll_interval_seconds"] == 120
         assert _cp(store, "pr-poll").next_poll_at is not None
 
@@ -522,10 +531,12 @@ async def test_watch_pr_delivery_mode_validation_limits_and_unreadable_pat(
             number=2,
             trigger_id="pr-2b",
             include_bots=True,
+            draft_only=False,
             reopen_on_fire=False,
             auto_disable_on_close=False,
         )
         assert pr_2b["status"] == "ok"
+        assert pr_2b["trigger"]["target"]["draft_only"] is False
         assert (
             pr_2b["trigger"]["source"]["ignore_bots"],
             pr_2b["trigger"]["source"]["auto_disable_on_close"],

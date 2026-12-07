@@ -205,6 +205,7 @@ class _Harness:
             new_thread=extra.pop("new_thread", False),
             reopen_on_fire=extra.pop("reopen_on_fire", False),
             silent=extra.pop("silent", False),
+            draft_only=extra.pop("draft_only", False),
             prompt=prompt,
         )
         record = ReactiveTriggerRecord(
@@ -526,6 +527,7 @@ def test_list_allowlist_aliases_redaction_and_no_secrets(tmp_path: Path) -> None
         "thread_mode": "thread",
         "reopen_on_fire": True,
         "silent": False,
+        "draft_only": False,
         "enabled": True,
         "disabled_reason": None,
         "once": False,
@@ -717,6 +719,7 @@ def test_github_pr_trigger_projects_with_pr_closed_reopen_on_fire_and_reenable_r
         GitHubPRSourceSpec(repo="matrix-org/synapse", number=42),
         description="Watch PR matrix-org/synapse#42",
         prompt="Inspect PR #42 update",
+        draft_only=True,
         thread_id="$thread_root",
         reopen_on_fire=True,
         enabled=False,
@@ -740,6 +743,7 @@ def test_github_pr_trigger_projects_with_pr_closed_reopen_on_fire_and_reenable_r
     assert row["kind"] == "github_pr"
     assert row["relation"] == "target"
     assert row["reopen_on_fire"] is True
+    assert row["draft_only"] is True
     assert row["enabled"] is False
     assert row["disabled_reason"] == "pr_closed"
     assert row["target_thread_id"] == "$thread_root"

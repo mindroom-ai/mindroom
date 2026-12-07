@@ -66,7 +66,7 @@ from mindroom.thread_tags import (
     parse_thread_tag_record,
     parse_thread_tag_state_key,
 )
-from mindroom.turn_restrictions import ALL_CAPABILITIES, AUTOMATION_WRITE_CAPABILITY
+from mindroom.turn_restrictions import ALL_CAPABILITIES, AUTOMATION_WRITE_CAPABILITY, UNRESTRICTED
 
 if TYPE_CHECKING:
     from mindroom.agent_reply_membership import AgentReplyMembershipIndex
@@ -1147,6 +1147,17 @@ class ReactiveTriggerService:
             )
 
         self._unfinished_waits.pop(rule.trigger_id, None)
+        policy = (
+            observed_room_message_denials(
+                msg.sender,
+                msg.content,
+                config=config,
+                runtime_paths=self.runtime_paths,
+                room_id=source_room_id,
+            )
+            if rule.source.include_bots
+            else UNRESTRICTED
+        )
         event = TriggerEvent(
             source_type="room_message",
             source_id=source_room_id,
@@ -1157,15 +1168,8 @@ class ReactiveTriggerService:
             thread_id=msg.thread_id,
             actor=msg.sender,
             text=msg.body,
-            denied_capabilities=observed_room_message_denials(
-                msg.sender,
-                msg.content,
-                config=config,
-                runtime_paths=self.runtime_paths,
-                room_id=source_room_id,
-            )
-            if rule.source.include_bots
-            else (),
+            denied_capabilities=tuple(sorted(policy.denied)),
+            no_tools=policy.no_tools,
             data={
                 "room_id": source_room_id,
                 "event_id": msg.event_id,
@@ -1594,6 +1598,13 @@ class ReactiveTriggerService:
                 await self._run_store_update_safe(store.mark_delivery_retry, firing_id, "missing_matrix_event_id")
         elif result.status == "skipped":
             await self._run_store_update_safe(store.mark_skipped, firing_id, result.reason or "skipped")
+        elif result.status == "failed":
+            await self._run_store_update_safe(
+                store.mark_delivery_retry,
+                firing_id,
+                result.reason or "failed",
+                max_attempts=1,
+            )
         else:
             await self._run_store_update_safe(store.mark_delivery_retry, firing_id, result.reason or "retry")
 

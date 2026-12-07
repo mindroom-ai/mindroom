@@ -31,6 +31,7 @@ from mindroom.llm.usage import RunMetrics
 from mindroom.logging_config import get_logger
 from mindroom.redaction import redact_sensitive_text
 from mindroom.tool_system.context_bound_streams import closing_async_stream
+from mindroom.tool_system.context_scope import turn_disallows_tools
 from mindroom.tool_system.tool_function import close_toolkits, connect_toolkits
 
 if TYPE_CHECKING:
@@ -348,7 +349,8 @@ async def drive_run[R: AnyRunRecord](
     ``spec`` supplies the model, the tools (its ``functions``), and the tool-call limit; ``record`` is the agent
     or team run the loop fills; ``entry`` is work the run does before the loop (a team resume's paused members), and
     ``resumed`` holds a resume's decided requirements, which the loop answers before its first request. The spec's
-    toolkits connect and run-bound tools bind before ``entry``. Both close after ``RunFinished`` or cancellation.
+    toolkits connect and run-bound tools bind before ``entry`` unless tools are disabled for the turn.
+    Both close after ``RunFinished`` or cancellation.
     """
     # The clock reading the run's duration counts from: a resume continues the paused run's duration, and however this
     # leg ends, once or again after a terminal store fails, its duration is the time since then.
@@ -358,25 +360,19 @@ async def drive_run[R: AnyRunRecord](
     closes: list[ToolkitClose] = []
     run_closes = AsyncExitStack()
     run_closes.push_async_callback(close_toolkits, closes)  # Toolkit connections close last.
-    functions, limit = spec.model_functions, spec.max_tool_calls_per_turn
     hooks = _with_model_call_budget(spec, record, hooks)
-    nested_host = None
     try:
-        await connect_toolkits(spec.toolkits, closes)
-        if binders := {name: fn.bind_run for name, fn in functions.items() if fn.bind_run is not None}:
-            nested_host = NestedToolHost(ctx, spec.toolkits, hooks.tool_middleware, record, limit)
-            run_closes.callback(nested_host.clear)
-            functions = _bind_run_tools(functions, binders, nested_host, run_closes)
+        tools, nested_host = await _prepare_run_tools(spec, ctx, record, hooks, closes, run_closes)
         if entry is not None:
             await entry()
         loop = run_model_loop(
             spec.model,
             messages,
-            PreparedTools(functions=functions),
+            tools,
             record=record,
             run=ctx,
             hooks=hooks,
-            max_tool_calls_per_turn=limit,
+            max_tool_calls_per_turn=spec.max_tool_calls_per_turn,
             request_template=template,
             resumed=resumed,
             nested_host=nested_host,
@@ -413,6 +409,25 @@ async def drive_run[R: AnyRunRecord](
         yield RunFinished(record)
     finally:
         await run_closes.aclose()
+
+
+async def _prepare_run_tools(
+    spec: AgentSpec,
+    ctx: RunContext,
+    record: AnyRunRecord,
+    hooks: LoopHooks,
+    closes: list[ToolkitClose],
+    run_closes: AsyncExitStack,
+) -> tuple[PreparedTools, NestedToolHost | None]:
+    if turn_disallows_tools():
+        return PreparedTools(functions={}), None
+    await connect_toolkits(spec.toolkits, closes)
+    functions = spec.model_functions
+    if not (binders := {name: fn.bind_run for name, fn in functions.items() if fn.bind_run is not None}):
+        return PreparedTools(functions=functions), None
+    host = NestedToolHost(ctx, spec.toolkits, hooks.tool_middleware, record, spec.max_tool_calls_per_turn)
+    run_closes.callback(host.clear)
+    return PreparedTools(functions=_bind_run_tools(functions, binders, host, run_closes)), host
 
 
 def _bind_run_tools(

@@ -252,6 +252,10 @@ class ModelRequest:
     prompt_hold: Path | None = None
     prompt_hold_pin: list[dict[str, Any] | None] | None = None
 
+    def without_tools(self) -> ModelRequest:
+        """Suppress local, deferred and provider-native tools without touching held prompts."""
+        return replace(self, tools=(), deferred_tools=DeferredTools(), tool_choice="none", prompt_hold=None)
+
 
 @dataclass(frozen=True, slots=True)
 class TextDelta:

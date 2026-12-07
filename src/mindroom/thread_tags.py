@@ -1143,7 +1143,10 @@ async def reopen_thread_if_resolved(
         requester_user_id=requester_user_id,
         expected_record=record,
     )
-    return RESOLVED_THREAD_TAG not in state.tags
+    if RESOLVED_THREAD_TAG in state.tags:
+        msg = f"Thread {normalized_thread_root_id} in {room_id} is still resolved after a concurrent tag change."
+        raise ThreadTagsError(msg)
+    return True
 
 
 async def list_tagged_threads(

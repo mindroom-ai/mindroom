@@ -3930,6 +3930,18 @@ async def test_responses_decisions_disable_authored_hosted_tools(tmp_path: Path,
     assert decision["tool_choice"] == "none"
     assert decision["tools"] == regular["tools"] == [{"type": tool_type}]
 
+    draft_root = tmp_path / "draft"
+    draft_root.mkdir()
+    built = _Built(draft_root, model_config, _decision_reply("responses"))
+    draft = ModelRequest(
+        messages=[_user()],
+        tools=[_DECISION_TOOL],
+        deferred_tools=DeferredTools(names=frozenset({_DECISION_TOOL.name})),
+    ).without_tools()
+    await _turn(built, draft)
+    assert built.body(0)["tools"] == [{"type": tool_type}]
+    assert built.body(0)["tool_choice"] == "none"
+
 
 @pytest.mark.asyncio
 async def test_responses_decisions_keep_the_deferred_tool_search_prefix(tmp_path: Path) -> None:

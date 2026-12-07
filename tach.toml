@@ -2967,6 +2967,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.external_triggers.executor"
 depends_on = [
+    "mindroom.turn_restrictions",
     "mindroom.constants",
     "mindroom.external_triggers.models",
     "mindroom.hooks.sender",
@@ -4948,6 +4949,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.execution_preparation"
 depends_on = [
+    "mindroom.tool_system.context_scope",
     "mindroom.agent_loop",
     "mindroom.constants",
     "mindroom.entity_resolution",
@@ -9293,6 +9295,7 @@ depends_on = [
 path = "mindroom.tool_system.context_scope"
 depends_on = []
 visibility = [
+    "mindroom.execution_preparation",
     "mindroom.agent_loop",
     "mindroom.approval.plugin_decisions",
     "mindroom.providers.registry",
@@ -11718,7 +11721,7 @@ from = ["mindroom.matrix.source_provenance"]
 [[interfaces]]
 expose = ["TurnSource"]
 from = ["mindroom.matrix.source_provenance"]
-visibility = ["mindroom.reactive_triggers.dispatch", "mindroom.router.relay"]
+visibility = ["mindroom.external_triggers.executor", "mindroom.reactive_triggers.dispatch", "mindroom.router.relay"]
 
 [[interfaces]]
 expose = ["send_frozen_outcome"]
@@ -12038,6 +12041,7 @@ expose = [
     "get_detached_requester_context",
     "get_tool_runtime_context",
     "tool_runtime_context",
+    "turn_disallows_tools",
 ]
 from = ["mindroom.tool_system.context_scope"]
 

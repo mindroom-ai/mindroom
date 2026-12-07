@@ -26,6 +26,7 @@ __all__ = [
     "get_detached_requester_context",
     "get_tool_runtime_context",
     "tool_runtime_context",
+    "turn_disallows_tools",
 ]
 
 _TOOL_RUNTIME_CONTEXT: ContextVar[ToolRuntimeContext | None] = ContextVar(
@@ -113,6 +114,12 @@ def current_requester_id() -> str | None:
     """
     context = _TOOL_RUNTIME_CONTEXT.get() or _DETACHED_REQUESTER_CONTEXT.get()
     return context.requester_id if context is not None else None
+
+
+def turn_disallows_tools() -> bool:
+    """Whether the active conversation or detached request forbids all tools."""
+    context = _TOOL_RUNTIME_CONTEXT.get() or _DETACHED_REQUESTER_CONTEXT.get()
+    return context is not None and context.turn_restrictions.no_tools
 
 
 @contextmanager

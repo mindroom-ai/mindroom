@@ -523,11 +523,13 @@ async def test_a_parked_process_whose_call_came_without_a_call_id_is_rebuilt_not
     assert [item["output"] for item in tagged_json(rebuilt, "tool-result")] == ["LILAC-HERON"]
 
 
-async def test_a_request_without_tool_choice_offers_claude_code_no_tools(tmp_path: Path) -> None:
+@pytest.mark.parametrize("draft_only", [False, True])
+async def test_a_request_with_tools_disabled_offers_claude_code_no_tools(tmp_path: Path, *, draft_only: bool) -> None:
     cli = fake_cli(tmp_path, {"turns": [text_turn("No tools.")]})
     provider = cli.provider(execution_identity=CONVERSATION)
 
-    await complete(provider, ModelRequest(messages=[user("Hi")], tools=[LOOKUP], tool_choice="none"))
+    request = ModelRequest(messages=[user("Hi")], tools=[LOOKUP])
+    await complete(provider, request.without_tools() if draft_only else replace(request, tool_choice="none"))
     await _closed()
 
     args = cli.events("spawn")[0]["args"]

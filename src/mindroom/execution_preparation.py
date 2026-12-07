@@ -64,6 +64,7 @@ from mindroom.timestamp_formatting import format_timestamp_ms
 from mindroom.timing import timed
 from mindroom.token_counting.requests import file_tokens_within_budget
 from mindroom.tool_jobs.execution import offered_definitions
+from mindroom.tool_system.context_scope import turn_disallows_tools
 from mindroom.tool_system.events import has_tool_trace, strip_visible_tool_markers
 
 if TYPE_CHECKING:
@@ -1086,9 +1087,13 @@ async def prepare_agent_execution_context(
     else:
         response_sender_id = entity_identity_registry(config, runtime_paths).current_ids.get(agent_name)
         response_sender = response_sender_id.full_id if response_sender_id is not None else None
-    offered = PreparedTools(functions=build.spec.model_functions).specs()
-    tools = offered_definitions(build.tool_jobs, offered) if build.tool_jobs is not None else offered
-    frame = partial(RequestFrame, replace(build.request_template, tools=tools), tuple(system_messages))
+    if turn_disallows_tools():
+        request = build.request_template.without_tools()
+    else:
+        offered = PreparedTools(functions=build.spec.model_functions).specs()
+        tools = offered_definitions(build.tool_jobs, offered) if build.tool_jobs is not None else offered
+        request = replace(build.request_template, tools=tools)
+    frame = partial(RequestFrame, request, tuple(system_messages))
     sizer = request_sizer(build.spec.model, config, resolved_runtime_model.model_name)
     return await _prepare_execution_context_common(
         ctx,
@@ -1156,7 +1161,10 @@ async def prepare_bound_team_run_context(
     the run adds is among them. ``history_settings`` are the built team's, whose replay policy and compaction config
     the scope follows.
     """
-    frame = partial(RequestFrame, ModelRequest(messages=(), tools=tuple(leader_tools)), tuple(leader_system_messages))
+    request = ModelRequest(messages=(), tools=tuple(leader_tools))
+    if turn_disallows_tools():
+        request = request.without_tools()
+    frame = partial(RequestFrame, request, tuple(leader_system_messages))
     sizer = request_sizer(model, config, active_model_name)
     return await _prepare_execution_context_common(
         ctx,

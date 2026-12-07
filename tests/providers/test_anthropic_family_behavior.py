@@ -2111,6 +2111,13 @@ async def test_claude_native_tools_cannot_execute_during_decision(tmp_path: Path
     assert reply["tool_choice"] == {"type": "auto"}
     assert (decision.get("tools"), decision.get("mcp_servers")) == (reply.get("tools"), reply.get("mcp_servers"))
 
+    await claude_turn(provider, ModelRequest(messages=_user(), tools=tools).without_tools())
+    draft = wire.body(2)
+    if native_source == "function_extra_body":
+        assert not draft.get("tools")
+    else:
+        assert draft["tool_choice"] == {"type": "none"}
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("nested", [False, True], ids=["request-params", "extra-body"])

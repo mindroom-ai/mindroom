@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from anyio import CancelScope
@@ -25,7 +26,7 @@ from mindroom.agent_loop.model_loop import (
     StreamSteerHook,
 )
 from mindroom.agent_loop.output_limit import _CUT_OFF_TOOL_CALL_RESULT, OutputLimitPolicy
-from mindroom.agent_loop.run import resume_agent, resumed_record, run_agent
+from mindroom.agent_loop.run import drive_run, resume_agent, resumed_record, run_agent
 from mindroom.agent_loop.tools import MAX_CONSECUTIVE_TOOL_FAILURES
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
@@ -61,12 +62,15 @@ from mindroom.llm.provider import ReasoningDelta as ReasoningEvent
 from mindroom.llm.request_identity import request_prefixes, v2_digest
 from mindroom.llm.runs import FailingTool, RunRecord, RunRequirement, RunStatus, TeamRunRecord, ToolExecution
 from mindroom.llm.usage import MessageMetrics, RunMetrics
+from mindroom.tool_system.context_scope import detached_requester_context
 from mindroom.tool_system.events import build_tool_trace_content, format_tool_completed_event
 from mindroom.tool_system.invocation import MISSING_TOOL_ERROR_TEXT, ToolCall, ToolNext
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.registry import builtin_tool_registry
+from mindroom.tool_system.runtime_context import DetachedRequesterContext
 from mindroom.tool_system.tool_function import BoundToolRun, ToolGate, ToolValue
 from mindroom.tool_system.toolkits import adapt_toolkit
+from mindroom.turn_restrictions import NO_TOOLS_DENIAL_MESSAGE, TurnRestrictions
 from mindroom.usage.storage import run_usage_snapshot
 from tests.agent_loop.helpers import (
     add,
@@ -81,6 +85,8 @@ from tests.agent_loop.helpers import (
     spec,
     toolkit,
 )
+from tests.authorization_helpers import isolated_membership_index
+from tests.conftest import test_runtime_paths
 from tests.fakes.scripted_model import SYNTHETIC, Await, ScriptedModel, answer, calls, raw_tool_call, tool_call, usage
 
 if TYPE_CHECKING:
@@ -801,6 +807,82 @@ async def test_nested_outcomes_and_refusals_use_the_native_breaker() -> None:
     assert finished.content == (
         f"Stopped: tool boom failed in {limit} requests with no success in between. Its last error: nested failure"
     )
+
+
+@pytest.mark.parametrize("resume", [False, True])
+async def test_no_tools_run_cannot_bind_or_dispatch_tools_even_on_resume(tmp_path: Path, *, resume: bool) -> None:
+    def never_run() -> None:
+        """An unannotated tool must not run."""
+        pytest.fail("Tool ran in a no-tools turn")
+
+    bind = Mock(side_effect=AssertionError("Bound a run tool"))
+    connect = AsyncMock(side_effect=AssertionError("Connected a toolkit"))
+    tools = replace(toolkit(never_run, bind_run=bind), connect=connect)
+    declaration = tools.functions[0].definition()
+
+    async def before_request(state: LoopState) -> SendRequest:
+        assert not state.offered.functions
+        state.tools = (declaration,)
+        return SendRequest()
+
+    requested = tool_call("never_run", "call-1")
+    model = ScriptedModel([answer("Draft.")] if resume else [calls(requested), answer("Draft.")])
+    record, messages = run_record(), _prompt()
+    requirements: list[RunRequirement] | None = None
+    if resume:
+        execution = ToolExecution(
+            tool_call_id="call-1",
+            tool_name="never_run",
+            tool_args={},
+            requires_confirmation=True,
+        )
+        requirement = RunRequirement(execution)
+        requirement.confirm()
+        record.tools = [execution]
+        requirements = [requirement]
+        messages.append(Message(role="assistant", tool_calls=[requested]))
+    config = Config()
+    authority = DetachedRequesterContext(
+        "@alice:test",
+        config,
+        test_runtime_paths(tmp_path),
+        isolated_membership_index(),
+        lambda: config,
+        None,
+        turn_restrictions=TurnRestrictions(no_tools=True),
+    )
+    with detached_requester_context(authority):
+        _, finished = await collect(
+            drive_run(
+                spec(model, tools),
+                record,
+                messages,
+                ctx=context(),
+                persist=None,
+                hooks=LoopHooks(before_request=(before_request,)),
+                resumed=requirements,
+                template=ModelRequest(
+                    messages=(),
+                    tools=(declaration,),
+                    deferred_tools=DeferredTools(names=frozenset({"never_run"}), portable=True),
+                    prompt_hold=tmp_path / "warm-prompt.json",
+                ),
+            ),
+        )
+    connect.assert_not_awaited()
+    bind.assert_not_called()
+    assert finished.status is RunStatus.completed
+    assert finished.content == "Draft."
+    assert finished.tools is not None
+    assert len(finished.tools) == 1
+    assert finished.tools[0].is_error
+    assert finished.tools[0].result == (NO_TOOLS_DENIAL_MESSAGE if resume else MISSING_TOOL_ERROR_TEXT)
+    assert model.requests
+    for request in model.requests:
+        assert request.tools == ()
+        assert request.deferred_tools == DeferredTools()
+        assert request.tool_choice == "none"
+        assert request.prompt_hold is None
 
 
 @pytest.mark.parametrize("bind_fails", [True, False], ids=["partial-binding", "close-error"])
