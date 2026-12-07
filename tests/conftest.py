@@ -29,7 +29,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass
 from functools import partial
 from pathlib import Path
-from types import SimpleNamespace
+from types import FunctionType, SimpleNamespace
 from typing import TYPE_CHECKING, Any, NoReturn
 from unittest.mock import AsyncMock, MagicMock
 
@@ -743,6 +743,7 @@ def real_embedder_clients() -> None:
 
 
 _TEST_DEFAULT_ORIGINAL = "_mindroom_test_default_original"
+_NO_TEST_DEFAULT = object()
 
 
 def _patch_test_default[T: Callable[..., object]](
@@ -755,11 +756,17 @@ def _patch_test_default[T: Callable[..., object]](
 ) -> None:
     """Unwrap only our own defaults so opt-outs keep reloaded functions and other patches."""
     current = getattr(owner, attribute)
+    original = (
+        current.__dict__.get(_TEST_DEFAULT_ORIGINAL, _NO_TEST_DEFAULT)
+        if isinstance(current, FunctionType)
+        else _NO_TEST_DEFAULT
+    )
     if use_real:
-        if hasattr(current, _TEST_DEFAULT_ORIGINAL):
-            patcher.setattr(owner, attribute, getattr(current, _TEST_DEFAULT_ORIGINAL))
+        if original is not _NO_TEST_DEFAULT:
+            patcher.setattr(owner, attribute, original)
         return
-    original = getattr(current, _TEST_DEFAULT_ORIGINAL, current)
+    if original is _NO_TEST_DEFAULT:
+        original = current
     stub = build_default(original)
     setattr(stub, _TEST_DEFAULT_ORIGINAL, original)
     patcher.setattr(owner, attribute, stub)

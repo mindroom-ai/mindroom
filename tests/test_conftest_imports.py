@@ -434,6 +434,34 @@ def test_interrupted_test_does_not_leave_fake_shell_refusal(tmp_path: Path) -> N
     )
 
 
+def test_connectivity_probe_spy_is_not_unwrapped(tmp_path: Path) -> None:
+    """A spy is neither unwrapped by the opt-out nor mistaken for a wrapped default."""
+    test_file = tmp_path / "test_probe_spy.py"
+    test_file.write_text(
+        dedent("""
+            from unittest.mock import AsyncMock
+
+            import pytest
+            from mindroom.providers.pipeline import connectivity
+            from tests import conftest
+
+            spy = AsyncMock(side_effect=connectivity._http_probe_homeserver)
+            connectivity._http_probe_homeserver = spy
+
+            @pytest.mark.usefixtures("real_connectivity_probe")
+            def test_opt_out_keeps_spy():
+                assert connectivity._http_probe_homeserver is spy
+
+            def test_default_wraps_spy():
+                default = connectivity._http_probe_homeserver
+                assert default is not spy
+                assert default.__dict__[conftest._TEST_DEFAULT_ORIGINAL] is spy
+        """),
+        encoding="utf-8",
+    )
+    _run_python(_CHILD_PYTEST, str(test_file))
+
+
 def test_nested_pytest_opt_outs_restore_production_checks(tmp_path: Path) -> None:
     """Opt-outs honor reloads, even inside a test with its own active defaults."""
     real_checks = tmp_path / "test_real_checks.py"
