@@ -76,6 +76,33 @@ _CHILD_PYTEST = """
 """
 
 
+def test_o200k_loading_starts_after_collection(tmp_path: Path) -> None:
+    """Collecting a tokenizer consumer is offline; running it preloads o200k before the test body."""
+    test_file = tmp_path / "test_token_encoder.py"
+    test_file.write_text(
+        dedent("""
+            from mindroom.token_counting import families
+
+            assert "o200k_base" not in families._encoders
+
+            def test_encoder_is_loaded_before_the_body():
+                assert families._encoders["o200k_base"].value is not None
+        """),
+        encoding="utf-8",
+    )
+    # Detect a vocabulary lookup without attempting a download or relying on the host's cache.
+    probe = dedent("""
+        from unittest.mock import Mock
+
+        import tiktoken
+
+        get_encoding = Mock(return_value=object())
+        tiktoken.get_encoding = get_encoding
+    """) + dedent(_CHILD_PYTEST)
+    _run_python(probe + "\nget_encoding.assert_not_called()\n", str(test_file), "--collect-only")
+    _run_python(probe + '\nget_encoding.assert_called_once_with("o200k_base")\n', str(test_file))
+
+
 def test_stock_avatar_default_starts_after_collection(tmp_path: Path) -> None:
     """Suites can capture the real downloader at collection, even though tests run offline."""
     test_file = tmp_path / "test_collection_capture.py"

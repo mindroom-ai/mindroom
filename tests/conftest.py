@@ -166,6 +166,7 @@ class _ImportWatch:
 
 
 _IMPORT_WATCH = pytest.StashKey[_ImportWatch]()
+_TOKEN_ENCODER_WATCH_STARTED = pytest.StashKey[bool]()
 
 
 @pytest.hookimpl(optionalhook=True)
@@ -931,8 +932,6 @@ def _configure_import_watch(config: pytest.Config) -> None:
     if worker is not None and worker_count is not None:
         when_loaded("mindroom.api.worker_services", _stride_worker_ports(patcher, int(worker[1]), int(worker_count)))
     when_loaded("mindroom.api.sandbox_exec", isolate_links)
-    # Idempotent once loaded; reload resets the module's encoder cache.
-    when_loaded("mindroom.token_counting.families", lambda module: module.load_o200k())
 
 
 def _stride_worker_ports(
@@ -984,7 +983,14 @@ def pytest_configure(config: pytest.Config) -> None:
 @pytest.hookimpl(tryfirst=True, hookwrapper=True)
 def pytest_runtest_protocol(item: pytest.Item) -> Iterator[None]:
     """Apply preventative defaults before fixture setup and undo them after the test's own patches."""
-    watch = item.config.stash[_IMPORT_WATCH]
+    config = item.config
+    watch = config.stash[_IMPORT_WATCH]
+    if _TOKEN_ENCODER_WATCH_STARTED not in config.stash:
+        # A cold vocabulary load may download data. Start watching only when tests run, including any reloads.
+        config.stash[_TOKEN_ENCODER_WATCH_STARTED] = True
+        token_subscriptions = ExitStack()
+        config.add_cleanup(token_subscriptions.close)
+        watch.when_loaded(token_subscriptions, "mindroom.token_counting.families", lambda module: module.load_o200k())
     fixturenames = set(getattr(item, "fixturenames", ()))
     parent_name = item.parent.name if item.parent is not None else ""
     with pytest.MonkeyPatch.context() as patcher:
