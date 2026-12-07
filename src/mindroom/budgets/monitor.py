@@ -37,7 +37,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
-__all__ = ["BudgetMonitor", "budget_model", "budget_user_id"]
+__all__ = ["BudgetMonitor", "budget_model", "budget_user_id", "is_priced_model"]
 
 logger = get_logger(__name__)
 
@@ -64,7 +64,7 @@ def budget_user_id(user_id: str, config: Config, runtime_paths: RuntimePaths) ->
     return resolve_human_requester_alias(user_id, config, runtime_paths)
 
 
-def _is_priced(config: Config, model_name: str) -> bool:
+def is_priced_model(config: Config, model_name: str) -> bool:
     """Return whether usage of this model adds spend: whether it or another entry with its identity has prices."""
     model_config = config.models.get(model_name)
     if model_config is None:
@@ -131,7 +131,7 @@ def budget_model(
         return model_name
     # A fallback that names no level is that model at any level, so a reference to one keeps the level it names.
     # Unpriced models add no tracked spend, so swapping them could only raise cost.
-    if _is_budget_fallback_ref(config, model_name, budgets.fallback_model) or not _is_priced(config, model_name):
+    if _is_budget_fallback_ref(config, model_name, budgets.fallback_model) or not is_priced_model(config, model_name):
         return model_name
     canonical_requester_id = budget_user_id(requester_id, config, runtime_paths)
     if canonical_requester_id is None:
@@ -284,6 +284,11 @@ class BudgetMonitor:
     async def stop(self) -> None:
         """Stop the refresh loop; the last snapshot stays readable."""
         await self._loop.stop()
+
+    @property
+    def spend_ready(self) -> bool:
+        """Whether at least one spend scan for the current budget month has completed."""
+        return self._current_snapshot() is not None
 
     def _spend_usd(self, user_id: str) -> float:
         """Return a canonical requester's month-to-date spend, or zero until a scan of this month completed."""

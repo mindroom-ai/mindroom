@@ -8,6 +8,7 @@ import sqlite3
 from contextlib import closing
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from threading import Event
 from typing import TYPE_CHECKING
 from unittest.mock import create_autospec
 
@@ -38,6 +39,8 @@ from mindroom.llm.provider import TurnCompleted
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.providers import registry
 from mindroom.providers.openai.codex_auth import user_codex_home, write_codex_auth
+from mindroom.providers.pipeline.refusal import refusal_stream
+from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
 from tests.api.conftest import publish_api_config
 from tests.minimal_agent_fixtures import ScriptedProvider
@@ -59,6 +62,7 @@ _ALICE = "@alice:localhost"
 _BOB = "@bob:localhost"
 _IN_FIX = {"mode": "fix", "target_text": "um i have a typo"}
 _PRIMARY = {"provider": "synthetic", "id": "test-model", "tags": ["local"]}
+_REAL_BUILD_MODEL_PROVIDER = registry.build_model_provider
 pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("enforce_turn_authorization")]
 
 
@@ -106,6 +110,11 @@ class _Api:
         publish_api_config(main.app, config)
         return config
 
+    def usage_rows(self) -> list[str]:
+        db = self.paths.storage_root / "system" / "sessions" / "system.db"
+        with closing(sqlite3.connect(db)) as conn:
+            return [usage for (usage,) in conn.execute("SELECT usage_data FROM system_sessions_usage")]
+
     async def request(self, method: str, user: str | None = _ALICE, **fields: object) -> httpx.Response:
         headers = {"Origin": _ORIGIN}
         if user is not None:
@@ -125,8 +134,8 @@ async def api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[
     )
     main.initialize_api_app(main.app, paths)
     provider = _Provider()
-    build = create_autospec(composer.build_model_provider, return_value=provider)
-    monkeypatch.setattr(composer, "build_model_provider", build)
+    build = create_autospec(registry.build_model_provider, return_value=provider)
+    monkeypatch.setattr(registry, "build_model_provider", build)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=main.app),
         base_url="http://mindroom.test",
@@ -244,6 +253,23 @@ async def test_status_checks_models_and_local_credentials_without_building(
     api.build.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("provider", "variable"),
+    [("anthropic", "ANTHROPIC_AUTH_TOKEN"), ("google", "GEMINI_API_KEY")],
+)
+async def test_status_accepts_sdk_native_process_credentials(api: _Api, provider: str, variable: str) -> None:
+    """An SDK-native process credential is sufficient without a provider key in config or the shared store."""
+    models = {"default": {"provider": provider, "id": "example-model"}}
+    api.publish(models=models)
+    assert (await api.request("GET")).json()["enabled"] is False
+    paths = replace(api.paths, process_env={**api.paths.process_env, variable: "native-test-credential"})
+    main.initialize_api_app(main.app, paths)
+    api.publish(models=models)
+    status = (await api.request("GET")).json()
+    assert (status["enabled"], status["model"]) == (True, "default")
+    api.build.assert_not_called()
+
+
 @pytest.mark.parametrize("mode", ["fix", "prompt"])
 @pytest.mark.parametrize("with_context", [False, True])
 async def test_rewrite_sends_bounded_tagged_draft_and_returns_only_replacement(
@@ -292,9 +318,7 @@ async def test_rewrite_sends_bounded_tagged_draft_and_returns_only_replacement(
         f"<context_after>\n{after}\n</context_after>"
         + (f"\n<instruction>\n{instruction}\n</instruction>" if instruction is not None else "")
     )
-    db = api.paths.storage_root / "system" / "sessions" / "system.db"
-    with closing(sqlite3.connect(db)) as conn:
-        [(usage,)] = conn.execute("SELECT usage_data FROM system_sessions_usage").fetchall()
+    [usage] = api.usage_rows()
     snapshot = json.loads(usage)
     assert (snapshot["kind"], snapshot["user_id"]) == ("composer_edit", _ALICE)
     assert target not in usage
@@ -323,7 +347,7 @@ async def test_invalid_requests_do_not_reach_the_model(api: _Api, fields: dict[s
 async def test_ai_policy_disables_status_and_prevents_completion(api: _Api) -> None:
     """Rewriting uses the same model destination policy as chat."""
     api.publish(ai_policy={"default": "any", "purposes": {"chat": ["private"]}})
-    api.build.side_effect = registry.build_model_provider
+    api.build.side_effect = _REAL_BUILD_MODEL_PROVIDER
     assert (await api.request("GET")).json()["enabled"] is False
     assert (await api.request("POST")).status_code == 403
     assert api.provider.requests == []
@@ -385,6 +409,30 @@ async def test_provider_errors_are_sanitized_and_release_the_slot(api: _Api, sta
     assert upstream_message not in str(logs)
 
 
+async def test_primary_construction_is_off_loop_and_inside_timeout(api: _Api, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A blocked SDK construction does not block the event loop or dispatch after the timeout."""
+    started = asyncio.Event()
+    release = Event()
+    loop = asyncio.get_running_loop()
+
+    def block_build(*_args: object, **_kwargs: object) -> ModelProvider:
+        loop.call_soon_threadsafe(started.set)
+        release.wait(timeout=5)
+        return api.provider
+
+    api.build.side_effect = block_build
+    monkeypatch.setattr(composer, "_REWRITE_TIMEOUT_SECONDS", 0.1)
+    async with asyncio.TaskGroup() as group:
+        request = group.create_task(api.request("POST"))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=5)
+            response = await asyncio.wait_for(request, timeout=2)
+            assert response.status_code == 502
+            assert api.provider.requests == []
+        finally:
+            release.set()
+
+
 @pytest.mark.parametrize(
     ("choice", "message"),
     [
@@ -418,7 +466,7 @@ async def test_personal_codex_uses_only_the_canonical_requesters_login(api: _Api
         authorization={"aliases": {_ALICE: [alias]}},
     )
     assert (await api.request("GET", alias)).json()["enabled"] is False
-    api.build.side_effect = registry.build_model_provider
+    api.build.side_effect = _REAL_BUILD_MODEL_PROVIDER
     missing = await api.request("POST", alias)
     assert missing.status_code == 503
     assert "Connect your Codex account" in missing.json()["detail"]
@@ -445,6 +493,7 @@ async def test_zero_cap_uses_fallback_without_dispatching_paid_model(api: _Api, 
         monitor = BudgetMonitor(runtime_paths=api.paths, config_provider=lambda: config)
         monitor.caps.set(_ALICE, 0, updated_by="test", now=datetime.now(UTC))
         bind_test_embedded_runtime(main.app, budget_monitor=monitor)
+        await monitor._scan(requested=True)
     status = (await api.request("GET")).json()
     result = await api.request("POST")
     if not budget_ready:
@@ -458,8 +507,9 @@ async def test_zero_cap_uses_fallback_without_dispatching_paid_model(api: _Api, 
         assert (await api.request("GET", _BOB)).json()["model"] == "default"
 
 
-async def test_rewrite_usage_counts_toward_requesters_budget(api: _Api) -> None:
-    """A completed rewrite can cross a cap; the next one uses the fallback, even before reconciliation."""
+@pytest.mark.parametrize("refused", [False, True], ids=["success", "refusal"])
+async def test_billed_rewrite_counts_immediately_and_after_a_restart(api: _Api, *, refused: bool) -> None:
+    """Count reported usage once, without reopening access to paid models while the restart scan is pending."""
     config = api.publish(
         models={
             "default": _PRIMARY | {"id": api.provider.identity.id, "pricing": {"input": 100, "output": 100}},
@@ -471,7 +521,16 @@ async def test_rewrite_usage_counts_toward_requesters_budget(api: _Api) -> None:
     bind_test_embedded_runtime(main.app, budget_monitor=monitor)
     await monitor._scan(requested=True)
     api.provider.metrics = MessageMetrics(tokens=TokenCounts(input_tokens=10, total_tokens=10))
-    assert (await api.request("POST")).json()["model"] == "default"
+    draft = "this draft should not be stored"
+    if refused:
+        api.provider.stop_reason = "content_filter"
+        api.build.return_value = WrappedProvider(api.provider, refusal_stream)
+    response = await api.request("POST", target_text=draft)
+    assert response.status_code == (502 if refused else 200)
+    [usage] = api.usage_rows()
+    row = json.loads(usage)
+    assert (row["kind"], row["user_id"]) == ("composer_edit", _ALICE)
+    assert draft not in usage
     assert (await api.request("GET")).json()["model"] == "fallback"
     snapshot = await asyncio.to_thread(
         collect_monthly_spend,
@@ -482,11 +541,26 @@ async def test_rewrite_usage_counts_toward_requesters_budget(api: _Api) -> None:
     )
     assert snapshot.spend_usd == {_ALICE: pytest.approx(0.001)}
 
+    restarted_monitor = BudgetMonitor(runtime_paths=api.paths, config_provider=lambda: config)
+    bind_test_embedded_runtime(main.app, budget_monitor=restarted_monitor)
+    assert not restarted_monitor.spend_ready
+    api.build.reset_mock()
+    status = (await api.request("GET")).json()
+    assert (status["enabled"], status["model"]) == (False, None)
+    unavailable = await api.request("POST")
+    assert unavailable.status_code == 503
+    assert "spending caps" in unavailable.json()["detail"]
+    api.build.assert_not_called()
+
+    await restarted_monitor._scan(requested=True)
+    assert restarted_monitor.spend_ready
+    assert (await api.request("GET")).json()["model"] == "fallback"
+
 
 _PERSONAL_CODEX = {"provider": "codex", "id": "gpt-6.2-sol", "extra_kwargs": {"auth_scope": "user"}, "tags": ["local"]}
 
 
-@pytest.mark.parametrize("allowed", ["yes", "policy-blocked", "budget-blocked"])
+@pytest.mark.parametrize("allowed", ["yes", "policy-blocked", "budget-blocked", "budget-pending"])
 async def test_signed_out_codex_fails_over_only_to_an_eligible_model(api: _Api, allowed: str) -> None:
     """The real Codex pipeline handles local login failure without sending a network request."""
     backup = _PRIMARY | {"id": "backup"}
@@ -494,9 +568,12 @@ async def test_signed_out_codex_fails_over_only_to_an_eligible_model(api: _Api, 
     if allowed == "policy-blocked":
         backup["tags"] = ["private"]
         options["ai_policy"] = {"default": ["local"]}
-    if allowed == "budget-blocked":
+    if allowed in {"budget-blocked", "budget-pending"}:
         backup["pricing"] = {"input": 1, "output": 1}
-        options["budgets"] = {"monthly_limit_usd": 0, "fallback_model": "budget"}
+        options["budgets"] = {
+            "monthly_limit_usd": 0 if allowed == "budget-blocked" else 10,
+            "fallback_model": "budget",
+        }
     config = api.publish(
         models={
             "default": _PERSONAL_CODEX | {"fallbacks": ["backup"]},
@@ -505,12 +582,12 @@ async def test_signed_out_codex_fails_over_only_to_an_eligible_model(api: _Api, 
         },
         **options,
     )
-    if allowed == "budget-blocked":
-        bind_test_embedded_runtime(
-            main.app,
-            budget_monitor=BudgetMonitor(runtime_paths=api.paths, config_provider=lambda: config),
-        )
-    api.build.side_effect = registry.build_model_provider
+    if config.budgets is not None:
+        monitor = BudgetMonitor(runtime_paths=api.paths, config_provider=lambda: config)
+        bind_test_embedded_runtime(main.app, budget_monitor=monitor)
+        if allowed != "budget-pending":
+            await monitor._scan(requested=True)
+    api.build.side_effect = _REAL_BUILD_MODEL_PROVIDER
     status = (await api.request("GET")).json()
     assert status["enabled"] is (allowed == "yes")
     assert status["model"] == ("backup" if allowed == "yes" else None)
@@ -530,6 +607,13 @@ async def test_signed_out_codex_fails_over_only_to_an_eligible_model(api: _Api, 
         {"provider": "groq", "id": "groq/compound"},
         {"provider": "openrouter", "id": "openai/gpt-5:online"},
         {"provider": "openrouter", "id": "openai/gpt-5:online", "api": "responses"},
+        {
+            "provider": "openai",
+            "id": "openai/gpt-5:online",
+            "api": "responses",
+            "api_key": "test-key",
+            "extra_kwargs": {"base_url": "https://openrouter.ai/api/v1/"},
+        },
         {"provider": "openrouter", "id": "openai/gpt-5", "extra_kwargs": {"models": ["openai/gpt-5:online"]}},
         {
             "provider": "google",
@@ -577,7 +661,7 @@ async def test_models_with_unavoidable_tools_are_neither_advertised_nor_built(
         return build_adapter(model, *args, **kwargs)
 
     monkeypatch.setattr(registry, "_build_adapter", only_build_eligible)
-    api.build.side_effect = registry.build_model_provider
+    api.build.side_effect = _REAL_BUILD_MODEL_PROVIDER
     status = (await api.request("GET")).json()
     assert (status["enabled"], status["model"]) == (True, "safe")
     result = await api.request("POST")

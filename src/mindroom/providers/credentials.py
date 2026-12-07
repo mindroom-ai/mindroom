@@ -50,6 +50,9 @@ _ALTERNATIVE_AUTH_KWARGS: dict[str, tuple[str, ...]] = {
 _KEYLESS_ROUTES = frozenset({"bedrock_claude", "claude_code", "codex", "kimi", "synthetic", "vertexai_claude"})
 
 
+# Native SDK fallbacks read these from the process, not from MindRoom's shared credential store.
+_SDK_NATIVE_CREDENTIAL_ENV = {"anthropic": ("ANTHROPIC_AUTH_TOKEN",), "google": ("GEMINI_API_KEY",)}
+
 _AUTH_HEADERS = frozenset({"authorization", "x-api-key"})
 # The OpenAI SDK routes with model API-key settings, not the Codex CLI credential route.
 _OPENAI_SDK_ROUTES = frozenset(
@@ -247,7 +250,7 @@ def missing_model_api_key_provider(config: Config, runtime_paths: RuntimePaths, 
     """Return the provider service a configured model needs a key for when none resolves, else None.
 
     A model needs no shared key when ``model_uses_own_credential`` holds; otherwise the shared
-    provider key (including its env-var-named twin) must resolve. Only providers that
+    provider key (including its env-var-named twin) or a native SDK process credential must resolve. Only providers that
     authenticate with one API key are checked, and unknown model names are left to config
     validation.
     """
@@ -261,4 +264,8 @@ def missing_model_api_key_provider(config: Config, runtime_paths: RuntimePaths, 
         return None
     if get_api_key_for_provider(provider, runtime_paths=runtime_paths):
         return None
+    for name in _SDK_NATIVE_CREDENTIAL_ENV.get(provider, ()):
+        value = runtime_paths.process_env.get(name, "").strip()
+        if value and not ENV_PLACEHOLDER_PATTERN.fullmatch(value):
+            return None
     return provider

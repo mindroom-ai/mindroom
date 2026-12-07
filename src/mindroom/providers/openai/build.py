@@ -11,6 +11,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal
+from urllib.parse import urlsplit
 from weakref import WeakKeyDictionary
 
 from mindroom.constants import PROVIDER_ENV_KEYS
@@ -810,8 +811,12 @@ def supports_tool_free_requests(model_config: ModelConfig, paths: RuntimePaths) 
     extra_kwargs = model_config.extra_kwargs or {}
     if (responses_route := _responses_route(model_config, paths)) is not None:
         # Responses tool declarations have an explicit off switch; OpenRouter can also opt into implicit search.
-        if responses_route != "openrouter":
+        if responses_route == "codex":
             return True
+        if responses_route == "openai":
+            endpoint = _route_base_url(route, extra_kwargs.get("client_params"), extra_kwargs.get("base_url"), paths)
+            if (urlsplit(endpoint).hostname or "").rstrip(".") != "openrouter.ai":
+                return True
         settings = settings_from_extra_kwargs(
             ResponsesSettings,
             extra_kwargs,
