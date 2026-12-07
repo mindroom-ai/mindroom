@@ -16,12 +16,17 @@ import aiohttp
 import google.auth.exceptions
 import httpx
 import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer
+from google import genai
+from google.genai import _api_client as genai_api_client
 from google.genai.types import GenerateContentConfig, HttpOptions, ResourceScope
 from google.oauth2.credentials import Credentials
 from pydantic import BaseModel
 
 from mindroom.agent_loop.model_loop import LoopHooks
 from mindroom.agent_loop.output_limit import OutputLimitPolicy
+from mindroom.ai_policy import AIPolicyError
 from mindroom.config.models import ModelConfig
 from mindroom.error_handling import describe_reply_error
 from mindroom.hooks.enrichment import runtime_enrichment_message
@@ -51,7 +56,7 @@ from mindroom.llm.provider import (
     TurnCompleted,
     UsageReported,
 )
-from mindroom.llm.request_context import bind_request_headers
+from mindroom.llm.request_context import bind_model_dispatch_check, bind_request_headers
 from mindroom.llm.request_identity import is_v2_stamp, request_prefixes
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.providers import credentials as provider_credentials
@@ -2166,6 +2171,83 @@ async def _stream_media(
 
 def _user_parts(server: _MediaServer) -> list[dict[str, Any]]:
     return normalized_request(server.model_requests()[-1])["body"]["contents"][0]["parts"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during", ["handshake", "retry"])
+async def test_gemini_checks_policy_before_sending_upload_bytes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    during: str,
+) -> None:
+    """The SDK must not send upload data under the grant it held before a handshake or retry wait."""
+    revoked = False
+    sent: list[bytes] = []
+
+    class RevokingServer(_MediaServer):
+        def __call__(self, request: httpx.Request) -> httpx.Response:
+            nonlocal revoked
+            if str(request.url) == _UPLOAD_SESSION:
+                sent.append(request.content)
+                if during == "retry" and len(sent) == 1:
+                    revoked = True
+                    return httpx.Response(503)  # No upload status: the SDK will retry the data.
+            response = super().__call__(request)
+            if during == "handshake" and str(request.url) == f"{_GEMINI_API}upload/v1beta/files":
+                revoked = True
+            return response
+
+    def check() -> None:
+        if revoked:
+            denial = AIPolicyError("chat", "models.gemini", ["local"], frozenset(), None)
+            raise denial
+
+    monkeypatch.setattr(genai_api_client, "INITIAL_RETRY_DELAY", 0)
+    path = tmp_path / "sound.wav"
+    path.write_bytes(b"binary attachment")
+    adapter = build_adapter(GEMINI, tmp_path, RevokingServer())
+    with bind_model_dispatch_check(check), pytest.raises(AIPolicyError, match=r"models\.gemini"):
+        await gemini_files.uploaded_file_uri(adapter._sdk_client(), path, "audio/wav", provider="Google")
+
+    assert revoked
+    assert sent == ([] if during == "handshake" else [path.read_bytes()])
+
+
+@pytest.mark.asyncio
+async def test_gemini_aiohttp_checks_policy_after_upload_handshake(tmp_path: Path) -> None:
+    """The SDK's default aiohttp transport also refuses the bytes after a policy reload."""
+    revoked = False
+    sent: list[bytes] = []
+
+    async def respond(request: web.Request) -> web.Response:
+        nonlocal revoked
+        if request.method == "GET":
+            return web.json_response({"error": {"code": 404, "message": "Not found"}}, status=404)
+        if request.headers.get("x-goog-upload-command") == "start":
+            await asyncio.sleep(0)
+            revoked = True
+            return web.json_response({}, headers={"x-goog-upload-url": str(request.url.with_path("/upload-body"))})
+        sent.append(await request.read())
+        return web.json_response({}, headers={"x-goog-upload-status": "final"})
+
+    def check() -> None:
+        if revoked:
+            denial = AIPolicyError("chat", "models.gemini", ["local"], frozenset(), None)
+            raise denial
+
+    path = tmp_path / "sound.wav"
+    path.write_bytes(b"binary attachment")
+    app = web.Application()
+    app.router.add_route("*", "/{tail:.*}", respond)
+    async with TestServer(app) as server:
+        sdk = genai.Client(api_key=GEMINI["api_key"], http_options=HttpOptions(base_url=str(server.make_url("/"))))
+        async with sdk.aio:
+            assert sdk._api_client._use_aiohttp()
+            with bind_model_dispatch_check(check), pytest.raises(AIPolicyError, match=r"models\.gemini"):
+                await gemini_files.uploaded_file_uri(sdk, path, "audio/wav", provider="Google")
+
+    assert revoked
+    assert sent == []
 
 
 @pytest.mark.asyncio

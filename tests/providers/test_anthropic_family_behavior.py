@@ -22,6 +22,7 @@ from pydantic import BaseModel
 from structlog.testing import capture_logs
 
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST, LoopHooks
+from mindroom.ai_policy import AIPolicyError
 from mindroom.budgets.pricing import model_prices, price_run_usage
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing
@@ -56,7 +57,7 @@ from mindroom.llm.provider import (
     UsageReported,
     complete,
 )
-from mindroom.llm.request_context import bind_request_headers
+from mindroom.llm.request_context import bind_model_dispatch_check, bind_request_headers
 from mindroom.llm.request_identity import is_v2_stamp, request_prefixes
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.loop_hooks import _prune_in_turn_tool_images_hook
@@ -3216,6 +3217,39 @@ class _RefreshFailingCredentials(Credentials):
 
     def refresh(self, request: object) -> None:  # noqa: ARG002 - google-auth passes its transport
         raise self.error
+
+
+@pytest.mark.asyncio
+async def test_vertex_rechecks_policy_after_token_refresh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A policy reload while the SDK refreshes a Vertex token keeps the prompt off the wire."""
+    revoked = False
+
+    class RefreshingCredentials(Credentials):
+        def refresh(self, request: object) -> None:
+            nonlocal revoked
+            del request
+            revoked = True
+            self.token = "refreshed-test-token"  # noqa: S105 - synthetic SDK credential
+
+    def check() -> None:
+        if revoked:
+            denial = AIPolicyError("chat", "models.vertex", ["local"], frozenset(), None)
+            raise denial
+
+    monkeypatch.setattr(google.auth, "default", lambda scopes: (RefreshingCredentials(token=None), "adc-project"))  # noqa: ARG005
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path, process_env={})
+    wire = Wire(sse_reply([{"type": "text", "text": "Hi."}]))
+    with isolated_provider_environment():
+        built = build_provider(
+            ModelConfig(provider="vertexai_claude", id="claude-sonnet-5-5", extra_kwargs={"region": "us-east5"}),
+            paths,
+        )
+
+    with bind_model_dispatch_check(check), pytest.raises(AIPolicyError, match=r"models\.vertex"):
+        await claude_turn(replace(built, http_client=wire.client), ModelRequest(messages=_user()))
+
+    assert revoked
+    assert wire.requests == []
 
 
 @pytest.mark.asyncio

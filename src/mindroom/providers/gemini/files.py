@@ -11,6 +11,7 @@ import asyncio
 import hashlib
 from typing import TYPE_CHECKING
 
+from aiohttp import TraceConfig
 from google.genai.errors import APIError
 from google.genai.types import FileState
 
@@ -20,6 +21,9 @@ from mindroom.llm.request_context import check_model_dispatch
 if TYPE_CHECKING:
     from pathlib import Path
 
+    import httpx
+    import httpx2
+    from aiohttp import ClientSession, TraceRequestHeadersSentParams
     from google.genai import Client
 
 _PROCESSING_POLL_SECONDS = 2.0
@@ -28,6 +32,46 @@ _MISSING_FILE_STATUSES = frozenset({403, 404})
 _ALREADY_EXISTS_STATUS = 409
 # Files API names are ``files/`` plus at most 40 lowercase alphanumeric characters.
 _NAME_LENGTH = 40
+_UPLOAD_COMMAND = "x-goog-upload-command"
+
+
+async def _check_aiohttp_upload(
+    _session: ClientSession,
+    _context: object,
+    params: TraceRequestHeadersSentParams,
+) -> None:
+    if params.headers.get(_UPLOAD_COMMAND, "").startswith("upload"):
+        check_model_dispatch()
+
+
+async def _check_httpx_upload(request: httpx.Request | httpx2.Request) -> None:
+    if request.headers.get(_UPLOAD_COMMAND, "").startswith("upload"):
+        check_model_dispatch()
+
+
+_UPLOAD_TRACE = TraceConfig()
+_UPLOAD_TRACE.on_request_headers_sent.append(_check_aiohttp_upload)
+_UPLOAD_TRACE.freeze()
+
+
+async def _guard_upload_requests(client: Client) -> None:
+    """Install a stateless hook on the SDK's actual transport, retaining its TLS, proxy, and pooling settings."""
+    # google-genai does not provide a per-upload send callback. Its pinned resumable uploader uses these same clients
+    # for every chunk and retry, long after the upload session was requested.
+    api = client._api_client
+    if api._use_aiohttp():
+        traces = (await api._get_aiohttp_session()).trace_configs
+        if _UPLOAD_TRACE not in traces:
+            traces.append(_UPLOAD_TRACE)
+        return
+    http = api._async_httpx_client
+    assert http is not None  # The non-Vertex Files API uses aiohttp or the async HTTPX client.
+    loop_client = getattr(http, "_client_for_running_loop", None)
+    if loop_client is not None and getattr(http, "_per_loop", False):
+        http = loop_client()
+    hooks = http.event_hooks["request"]
+    if _check_httpx_upload not in hooks:
+        hooks.append(_check_httpx_upload)
 
 
 def _content_name(path: Path, mime_type: str) -> str:
@@ -56,6 +100,7 @@ async def uploaded_file_uri(client: Client, path: Path, mime_type: str, *, provi
             raise
         file = None
     if file is None:
+        await _guard_upload_requests(client)
         check_model_dispatch()
         try:
             file = await client.aio.files.upload(file=path, config={"name": name, "mime_type": mime_type})

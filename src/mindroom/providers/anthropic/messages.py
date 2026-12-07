@@ -14,7 +14,7 @@ import functools
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, cast, override
 
 import anthropic
 from anthropic import NOT_GIVEN, AsyncAnthropic, AsyncAnthropicVertex
@@ -54,7 +54,7 @@ from mindroom.llm.provider import (
     hosted_tool_started,
     structured_output_tools,
 )
-from mindroom.llm.request_context import apply_request_headers
+from mindroom.llm.request_context import apply_request_headers, check_model_dispatch
 from mindroom.llm.request_identity import v2_digest, wire_context_key
 from mindroom.logging_config import get_logger
 from mindroom.model_defaults import ANTHROPIC_BASE_URL_DEFAULT
@@ -225,6 +225,15 @@ class _RequestBody:
     checkpoint_prefix: bool
     # The settings that change how messages render: native route, manual thinking, trailing user turn, earlier thinking.
     flags: tuple[object, ...]
+
+
+class _PolicyCheckedVertex(AsyncAnthropicVertex):
+    """Check after the SDK has authenticated the request, before it enters the HTTP transport."""
+
+    @override
+    async def _prepare_request(self, request: httpx2.Request) -> None:
+        await super()._prepare_request(request)
+        check_model_dispatch()
 
 
 @dataclass(slots=True)
@@ -732,9 +741,9 @@ class ClaudeProvider:
         SDK's own lookup would.
         """
         if "credentials" in kwargs or "access_token" in kwargs:
-            return AsyncAnthropicVertex(**kwargs)
+            return _PolicyCheckedVertex(**kwargs)
         credentials, project_id = self.google_credentials.load()
-        client = AsyncAnthropicVertex(credentials=credentials, **kwargs)
+        client = _PolicyCheckedVertex(credentials=credentials, **kwargs)
         if client.project_id is None:
             client.project_id = project_id
         return client
