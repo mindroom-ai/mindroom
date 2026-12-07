@@ -18,6 +18,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
+from mindroom.api import sandbox_exec
 from mindroom.api import sandbox_runner as sandbox_runner_module
 from mindroom.api import sandbox_runner_scripts as sandbox_runner_scripts_module
 from mindroom.api.sandbox_runner_app import app as sandbox_runner_app
@@ -1133,41 +1134,54 @@ def test_worker_script_launch_passes_the_entry_to_the_shim_launcher(
     assert entries == [entry]
 
 
-def test_worker_script_launch_exposes_cli_without_service_path(
+def test_worker_script_launch_exposes_cli_without_service_venv_overrides(
     runner_client: tuple[TestClient, Path],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The script environment resolves the CLI without inheriting the runner's service bin."""
+    """Hook exports cannot select the service venv or erase the worker shim's import path."""
     client, workspace = runner_client
     bash = shutil.which("bash")
     assert bash is not None
     service = tmp_path / "service-venv"
     service_bin = service / "bin"
+    service_site = str(service / "lib" / "site-packages")
     service_bin.mkdir(parents=True)
     monkeypatch.setattr(sys, "prefix", str(service))
     monkeypatch.setattr(sys, "base_prefix", str(tmp_path / "base-python"))
     monkeypatch.setenv("PATH", os.pathsep.join((str(service_bin), str(Path(bash).parent), os.defpath)))
+    monkeypatch.setattr(sandbox_exec, "_current_runtime_site_packages", lambda: [service_site])
     payload = _run_payload(workspace, run_id=f"script-{'4' * 32}", source="def main(args): return 1\n")
-    paths: list[str] = []
+    environments: list[dict[str, str]] = []
 
     async def launch(*_args: object, **kwargs: object) -> None:
         environment = kwargs["environment"]
         assert isinstance(environment, dict)
-        paths.append(environment["PATH"])
+        environments.append(environment)
 
     monkeypatch.setattr(sandbox_runner_scripts_module, "launch_supervised_script", launch)
     monkeypatch.setattr(sandbox_runner_scripts_module, "background_script_supervision_supported", lambda: True)
     # The workspace hook can replace PATH rather than merely prepend to it.
     hook = workspace / ".mindroom" / "worker-env.sh"
     hook.parent.mkdir(parents=True, exist_ok=True)
-    hook.write_text(f"export PATH={os.defpath}\n", encoding="utf-8")
+    (workspace / ".service-venv").symlink_to(service, target_is_directory=True)
+    hook.write_text(
+        f"export PATH=.service-venv/bin:{os.defpath}\n"
+        "export UV_PROJECT_ENVIRONMENT=.service-venv\n"
+        "export PYTHONHOME=.service-venv\n"
+        "export PYTHONPATH=.service-venv/hook-lib\n",
+        encoding="utf-8",
+    )
 
     response = client.post("/api/sandbox-runner/scripts/run", headers=_HEADERS, json=payload)
 
     assert response.json() == {"ok": True, "error": None}
-    (path,) = paths
-    assert str(service_bin) not in path.split(os.pathsep)
+    (environment,) = environments
+    assert not {"UV_PROJECT_ENVIRONMENT", "PYTHONHOME"} & environment.keys()
+    assert service_site in environment["PYTHONPATH"].split(os.pathsep)
+    assert ".service-venv/hook-lib" not in environment["PYTHONPATH"].split(os.pathsep)
+    path = environment["PATH"]
+    assert path.split(os.pathsep) == [*os.defpath.split(os.pathsep), str(tmp_path / "storage" / "agent_cli_bin")]
     for command in ("mindroom-agent", "apply_patch"):
         assert shutil.which(command, path=path) == str(tmp_path / "storage" / "agent_cli_bin" / command)
 

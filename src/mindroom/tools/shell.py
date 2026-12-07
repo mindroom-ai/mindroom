@@ -223,9 +223,13 @@ def _terminal_cwd(base_dir: Path | None, cwd: str | None) -> str | None:
     return str(folder)
 
 
-def _launch_env(env: dict[str, str], cwd: str | None) -> dict[str, str]:
+def _launch_env(env: dict[str, str], cwd: str | None, *, launcher_storage_root: Path | None = None) -> dict[str, str]:
     # Relative entries were left intact when composing the command environment.
-    return scrub_active_service_venv_env(env, cwd=Path(cwd).resolve() if cwd is not None else Path.cwd())
+    env = scrub_active_service_venv_env(env, cwd=Path(cwd).resolve() if cwd is not None else Path.cwd())
+    # Append after scrubbing so an exhausted PATH gets its system fallback first.
+    if launcher_storage_root is not None and (path := env.get("PATH")) is not None:
+        env["PATH"] = append_agent_cli_path(launcher_storage_root, path)
+    return env
 
 
 def _shell_directory_writable(directory: Path) -> bool:
@@ -505,7 +509,7 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             interactive: bool = False,
         ) -> dict[str, str]:
             """Return the environment a command runs with, from ``process_environ`` (by default this process's)."""
-            env = shell_subprocess_env(
+            return shell_subprocess_env(
                 self._runtime_env,
                 # The call's own environment: plugin hooks' changes and the response's CLI grant.
                 call_environment=current_tool_environment(),
@@ -517,10 +521,6 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                 in_sandbox_request=self._in_sandbox_request,
                 sandbox=self._sandbox,
             )
-            if self._in_sandbox_request and (path := env.get("PATH")) is not None:
-                # A prepared worker venv need not install MindRoom.
-                env["PATH"] = append_agent_cli_path(self._runtime_paths.storage_root, path)
-            return env
 
         def _resolve_workdir(self, workdir: str | None, env: Mapping[str, str]) -> str | None:
             """Resolve a command's cwd without restricting it to the workspace."""
@@ -570,9 +570,10 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             env = self._command_env(process_environ, interactive=True)
             env.update(TERM="xterm-256color", PROMPT_COMMAND=PROMPT_COMMAND, INPUTRC="/dev/null")
             launch_cwd = _terminal_cwd(self.base_dir, cwd)
+            launcher_storage_root = self._runtime_paths.storage_root if self._in_sandbox_request else None
             return TerminalLaunch(
                 argv=("bash", "--noprofile", "--norc", "-i"),
-                env=_launch_env(env, launch_cwd),
+                env=_launch_env(env, launch_cwd, launcher_storage_root=launcher_storage_root),
                 cwd=launch_cwd,
             )
 
@@ -600,7 +601,8 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                 raise ValueError(msg)
             env = self._command_env(process_environ)
             cwd = self._resolve_workdir(workdir, env)
-            env = _launch_env(env, cwd)
+            launcher_storage_root = self._runtime_paths.storage_root if self._in_sandbox_request else None
+            env = _launch_env(env, cwd, launcher_storage_root=launcher_storage_root)
             argv = shell_subprocess_args(normalize_shell_args(call["args"]), env)
             launch = TerminalLaunch(argv=tuple(argv), env=env, cwd=cwd)
             return launch, shell_call_timeout(kill_after)
@@ -815,13 +817,22 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                 # A sandboxed tilde never selects the host HOME as cwd.
                 cwd_env = {"HOME": str(local_policy.workspace)} if local_policy else subprocess_env
                 cwd = self._resolve_workdir(workdir, cwd_env)
-            except ValueError as exc:
+                subprocess_env = (
+                    await asyncio.to_thread(
+                        _launch_env,
+                        subprocess_env,
+                        cwd,
+                        launcher_storage_root=self._runtime_paths.storage_root,
+                    )
+                    if self._in_sandbox_request and local_policy is None and "PATH" in subprocess_env
+                    else _launch_env(subprocess_env, cwd)
+                )
+            except (OSError, ValueError) as exc:
                 refused = _not_started(f"Error: {exc}")
                 # Structured workflow calls need the not-started metadata in the result.
-                if named_worker and not structured_result_requested():
+                if isinstance(exc, ValueError) and named_worker and not structured_result_requested():
                     raise
                 return refused
-            subprocess_env = _launch_env(subprocess_env, cwd)
             argv = shell_subprocess_args(command_args, subprocess_env)
             log_root = self._resolved_workspace_dir or self._resolved_base_dir
             read_only = (

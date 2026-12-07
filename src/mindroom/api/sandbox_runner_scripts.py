@@ -23,7 +23,7 @@ from mindroom.api.sandbox_runner import (
 )
 from mindroom.bounded_bytes import ByteLimitExceededError, collect_bounded_bytes
 from mindroom.path_confinement import resolve_path_within_root
-from mindroom.runtime_env_policy import scrub_active_service_venv_path
+from mindroom.runtime_env_policy import scrub_active_service_venv_env, scrub_active_service_venv_path
 from mindroom.script_runs import launch_contract
 from mindroom.script_runs.models import script_run_id_from_worker_key, script_worker_key_for_run
 from mindroom.script_runs.supervised import (
@@ -298,7 +298,8 @@ async def run_script_in_worker(request: Request, payload: SandboxScriptRunReques
         socket_path = await asyncio.to_thread(ensure_shell_supervisor)
     except ShellSupervisorStartupError as exc:
         return SandboxScriptRunResponse(ok=False, error=str(exc))
-    environment = {**base_environment, **execution_environment}
+    # Scrub workspace-hook exports without dropping the shim's base PYTHONPATH.
+    environment = {**base_environment, **scrub_active_service_venv_env(execution_environment, cwd=workspace)}
     path = scrub_active_service_venv_path(environment.get("PATH", ""), cwd=workspace)
     environment["PATH"] = await asyncio.to_thread(append_agent_cli_path, runtime_paths.storage_root, path)
     refusal = await launch_supervised_script(

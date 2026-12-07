@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import venv
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,6 +14,7 @@ from typing import TYPE_CHECKING, cast
 
 import pytest
 
+from mindroom import agent_cli_launchers
 from mindroom.api import sandbox_exec, sandbox_runner
 from mindroom.constants import RuntimePaths, build_execution_tool_env, shell_extra_env_values
 from mindroom.runtime_env_policy import scrub_active_service_venv_path
@@ -254,8 +256,44 @@ def test_worker_shell_discovers_cli_without_service_venv(
     launcher_bin = runtime_paths.storage_root / "agent_cli_bin"
     for command in ("mindroom-agent", "apply_patch"):
         assert shutil.which(command, path=launch.env["PATH"]) == str(launcher_bin / command)
+        assert " -P -s -c " in (launcher_bin / command).read_text(encoding="utf-8")
     result = subprocess.run(launch.argv, cwd=launch.cwd, env=launch.env, capture_output=True, text=True, check=True)
     assert "mindroom-agent" in result.stdout
+
+
+@pytest.mark.asyncio
+async def test_worker_shell_falls_back_to_system_path_before_installing_cli(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An all-service PATH still finds bash, and launcher installation stays off the event loop."""
+    # NixOS does not have bash in /bin or /usr/bin.
+    if shutil.which("bash", path=os.defpath) is None:
+        bash = shutil.which("bash")
+        assert bash is not None
+        monkeypatch.setattr(os, "defpath", f"{os.defpath}{os.pathsep}{Path(bash).parent}")
+    service_env = _activate_service_venv(tmp_path, monkeypatch)
+    ensure_launcher = agent_cli_launchers._ensure_launcher
+    launcher_threads = []
+
+    def record_launcher_thread(bin_dir: Path, name: str, script: str) -> None:
+        launcher_threads.append(threading.get_ident())
+        ensure_launcher(bin_dir, name, script)
+
+    monkeypatch.setattr(agent_cli_launchers, "_ensure_launcher", record_launcher_thread)
+    runtime_paths = _runtime_paths(tmp_path, service_env | {"PATH": "service-venv/bin"})
+    tool = shell_tools()(
+        runtime_paths=runtime_paths,
+        base_dir=tmp_path,
+        allow_without_worker=True,
+        in_sandbox_request=True,
+    )
+
+    result = await tool.functions["run_shell_command"](["bash", "-c", 'printf "%s" "$PATH"'])
+
+    assert result == f"{os.defpath}{os.pathsep}{runtime_paths.storage_root / 'agent_cli_bin'}"
+    assert launcher_threads
+    assert threading.get_ident() not in launcher_threads
 
 
 @pytest.mark.parametrize("source", ["call", "workspace-hook"])

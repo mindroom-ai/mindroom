@@ -13,8 +13,8 @@ __all__ = ["append_agent_cli_path", "local_agent_cli_bin_dir"]
 
 def _ensure_launcher(bin_dir: Path, name: str, script: str) -> None:
     launcher = bin_dir / name
-    # -P keeps a checkout in the shell's working directory from shadowing the installed package.
-    contents = f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -P -c {shlex.quote(script)} "$@"\n'
+    # -P -s keeps both cwd and workspace user site-packages off sys.path.
+    contents = f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -P -s -c {shlex.quote(script)} "$@"\n'
     if launcher.is_file() and launcher.read_text(encoding="utf-8") == contents and os.access(launcher, os.X_OK):
         return
 
