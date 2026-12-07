@@ -619,11 +619,17 @@ class ToolJobRuntimeCoordinator:
 
     def _revocation_snapshot(self) -> tuple[object, ...]:
         config = self.config_provider()
+        try:
+            matrix_state = matrix_state_for_runtime(self.runtime_paths)
+        except Exception:
+            # Config-only revocations can still run without Matrix state.
+            logger.warning("Failed to load Matrix state for revocation snapshot; skipping cache", exc_info=True)
+            return ()
         return (
             config,
             self.agent_reply_memberships.snapshot,
             config_plugins(config, self.runtime_paths),
-            matrix_state_for_runtime(self.runtime_paths),
+            matrix_state,
             current_ai_policy_scope(),
         )
 

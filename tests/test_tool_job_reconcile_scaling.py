@@ -15,6 +15,8 @@ import nio
 import pytest
 
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
+from mindroom.config.access import ResponderAccessConfig
+from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
@@ -285,6 +287,56 @@ async def test_revocation_rechecks_pending_new_and_changed_authority(tmp_path: P
         await coord._reconcile()
         assert grants[:4] == ["steady", "pending", "desktop", "new"]
         await wait_for_status(rt, "steady", "cancelled")
+    finally:
+        await rt.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_revocation_cancels_removed_agent_job_when_matrix_state_is_unreadable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unreadable snapshot input must not keep a formerly authorized job running."""
+    owner = job_owner()
+    config = Config(
+        agents={
+            owner.agent_name: AgentConfig(
+                display_name="Parent",
+                tools=["workflow"],
+                access=ResponderAccessConfig(users=["@alice:test"], current_room_members=False),
+            ),
+        },
+    )
+    paths = test_runtime_paths(tmp_path)
+    coord = ToolJobRuntimeCoordinator(
+        paths,
+        lambda: config,
+        lambda _: None,
+        AgentReplyMembershipIndex(),
+        lambda: tool_job_journal(paths.storage_root),
+        stable_config_snapshots=True,
+    )
+    rt = await tool_job_runtime(tmp_path, grant=coord._grant)
+    coord._runtime = rt
+
+    async def blocked() -> BackgroundOutcome:
+        await asyncio.Event().wait()
+        raise AssertionError
+
+    try:
+        await _launch(rt, "job", owner, blocked, kind="workflow", toolkit_name="workflow")
+        await coord._reconcile()
+        entry = rt._entries["job"]
+        assert entry.revocation_epoch is not None
+        assert entry.job.status == "running"
+
+        unreadable_state = MagicMock(side_effect=OSError("unreadable state"))
+        monkeypatch.setattr(coord_module, "matrix_state_for_runtime", unreadable_state)
+        config = Config()
+        await coord._reconcile()
+
+        assert rt._revocation_snapshot == ()
+        assert entry.job.status in {"cancel_requested", "cancelled"}
     finally:
         await rt.shutdown()
 
