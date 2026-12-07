@@ -261,22 +261,36 @@ async def test_script_send_is_not_repeated_on_resume_and_inbox_replays(stack: Wo
 
 @pytest.mark.asyncio
 async def test_state_write_is_not_reapplied_on_resume_over_a_newer_value(stack: WorkflowStack) -> None:
-    """A replayed script state.set hits cache and never overwrites a newer value written later."""
-    await stack.result("@0", "state", {"op": "set", "key": "phase", "value": "v1"})
+    """Replayed state reads, writes, and conflicts return the original results on resume."""
+    key = "phase"
+    read = {"op": "get_versioned", "key": key}
+    write = {"op": "set", "key": key, "value": "initial", "expected_version": 0}
+    conflict = write | {"value": "ignored"}
+    missing = {"found": False, "value": None, "version": 0}
+    saved = {"key": key, "saved": True, "version": 1}
+    rejected = {"key": key, "saved": False, "conflict": True, "version": 1, "value": "initial"}
+    assert await stack.result("@0", "state", read) == missing
+    assert await stack.result("@1", "state", write) == saved
+    assert await stack.result("@2", "state", conflict) == rejected
     stack.child_script(
-        calls(tool_call("set_shared_state", "c1", key="phase", value="v2")),
+        calls(tool_call("set_shared_state", "c1", key=key, value="updated")),
         answer("updated"),
     )
     assert (
-        await stack.result("@1", "agent", {"prompt": "update", "name": "worker"}, meta={"name": "worker"}) == "updated"
+        await stack.result("@3", "agent", {"prompt": "update", "name": "worker"}, meta={"name": "worker"}) == "updated"
     )
-    assert peers.all_state(stack.store, stack.run_id) == {"phase": "v2"}
 
     await stack.finish_attempt(result="done")
     await stack.resume(stack.run_id)
-    replayed = await stack.submit("@0", "state", {"op": "set", "key": "phase", "value": "v1"})
-    assert replayed.cached is True
-    assert peers.all_state(stack.store, stack.run_id) == {"phase": "v2"}
+    for index, (request, expected) in enumerate(((read, missing), (write, saved), (conflict, rejected))):
+        replayed = await stack.submit(f"@{index}", "state", request)
+        assert replayed.cached is True
+        assert replayed.result == expected
+    assert peers.get_state(stack.store, stack.run_id, op_id="final", key=key) == {
+        "found": True,
+        "value": "updated",
+        "version": 2,
+    }
 
 
 @pytest.mark.asyncio
@@ -554,6 +568,30 @@ async def test_peer_tools_reach_only_the_childs_own_run(stack: WorkflowStack) ->
     )
     assert await stack.result("@0", "agent", {"prompt": "read state", "name": "spy"}, meta={"name": "spy"}) == "checked"
     assert _tool_outputs(model.requests[-1]) == [{}]
+
+
+@pytest.mark.asyncio
+async def test_child_tools_expose_versioned_shared_state(stack: WorkflowStack) -> None:
+    """An actual child can read a version, update it, and observe a stale-write conflict."""
+    key = "status"
+    model = stack.child_script(
+        calls(tool_call("get_shared_state", "read-missing", key=key)),
+        calls(tool_call("set_shared_state", "create", key=key, value="draft", expected_version=0)),
+        calls(tool_call("get_shared_state", "read-draft", key=key)),
+        calls(tool_call("set_shared_state", "publish", key=key, value="ready", expected_version=1)),
+        calls(tool_call("set_shared_state", "stale", key=key, value="outdated", expected_version=1)),
+        calls(tool_call("get_shared_state", "read-all")),
+        answer("done"),
+    )
+    assert await stack.result("@0", "agent", {"prompt": "Update the status"}) == "done"
+    assert _tool_outputs(model.requests[-1]) == [
+        {"key": key, "found": False, "value": None, "version": 0},
+        {"key": key, "saved": True, "version": 1},
+        {"key": key, "found": True, "value": "draft", "version": 1},
+        {"key": key, "saved": True, "version": 2},
+        {"key": key, "saved": False, "conflict": True, "version": 2, "value": "ready"},
+        {key: "ready"},
+    ]
 
 
 @pytest.mark.asyncio
@@ -1365,7 +1403,7 @@ async def test_workflow_peers_authorized_under_live_tool_job_runtime(stack: Work
     fe_msgs = json.loads(raw_outputs["frontend"][0])
     assert [m["text"] for m in fe_msgs["messages"]] == ["hello-fe"]
     fe_state = json.loads(raw_outputs["frontend"][1])
-    assert fe_state == {"key": "contract", "found": True, "value": {"v": 1}}
+    assert fe_state == {"key": "contract", "found": True, "value": {"v": 1}, "version": 1}
 
 
 async def _start_workflow_child(

@@ -1102,6 +1102,7 @@ _SCHEMA_STATEMENTS = (
         run_id TEXT NOT NULL REFERENCES workflow_runs(run_id) ON DELETE CASCADE,
         key TEXT NOT NULL,
         value_json TEXT NOT NULL,
+        version INTEGER NOT NULL DEFAULT 1,
         PRIMARY KEY (run_id, key)
     )
     """,
@@ -1219,11 +1220,23 @@ def _add_run_turn_restrictions(connection: sqlite3.Connection) -> None:
         connection.execute("ALTER TABLE workflow_runs ADD COLUMN turn_restrictions_json TEXT")
 
 
+# LEGACY_COMPAT: Workflow schema v4 and earlier stored unversioned shared state.
+# Legacy format: workflow_state has no version column; recorded peer results have no version.
+# Last legacy release: v2026.12.220; unreleased schema v5 versions shared state.
+# Handling: Start existing keys at version 1 without changing values or inventing versions for historical results.
+# Coverage: tests/test_workflow_run_store.py::test_migration_adds_state_versions_without_changing_recorded_results.
+def _add_state_version(connection: sqlite3.Connection) -> None:
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(workflow_state)")}
+    if "version" not in columns:
+        connection.execute("ALTER TABLE workflow_state ADD COLUMN version INTEGER NOT NULL DEFAULT 1")
+
+
 # Each entry upgrades the database by one schema version; the stored version is how many have run.
 _MIGRATIONS: tuple[Callable[[sqlite3.Connection], None] | None, ...] = (
     _create_schema,
     _add_log_attempt,
     None,  # v3 added hook_source; v4 can read it when already present but no longer creates it.
     _add_run_turn_restrictions,
+    _add_state_version,
 )
 SCHEMA_VERSION = len(_MIGRATIONS)

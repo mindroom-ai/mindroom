@@ -173,6 +173,45 @@ def main(args):
     assert (result.state, result.result, result.error) == (WorkflowRunState.COMPLETED, str(tmp_path.resolve()), None)
 
 
+@pytest.mark.asyncio
+async def test_workflow_sdk_shared_state_versions(tmp_path: Path) -> None:
+    """The real script gateway supports CAS while plain SDK reads and writes keep their return values."""
+    run = await run_workflow(
+        _config("workflow"),
+        agent="coder",
+        storage=tmp_path / "storage",
+        workdir=tmp_path,
+        source="""
+from mindroom.workflow import WorkflowError, state
+
+def main(args):
+    key = "count"
+    assert state.get(key, 42) == 42
+    assert state.get_versioned(key) == {"found": False, "value": None, "version": 0}
+    assert state.set(key, 7, expected_version=3) == {
+        "key": key, "saved": False, "conflict": True, "version": 0, "value": None,
+    }
+    try:
+        state.set(key, 7, expected_version=True)
+    except WorkflowError as exc:
+        assert "non-negative integer" in str(exc)
+    else:
+        raise AssertionError("bool was accepted")
+    assert state.set(key, None) is None
+    assert state.get(key, 42) is None
+    entry = state.get_versioned(key)
+    assert entry == {"found": True, "value": None, "version": 1}
+    assert state.set(key, 7, expected_version=entry["version"]) == {"key": key, "saved": True, "version": 2}
+    return state.get_versioned(key)
+""",
+    )
+    assert (run.state, run.result, run.error) == (
+        WorkflowRunState.COMPLETED,
+        {"found": True, "value": 7, "version": 2},
+        None,
+    )
+
+
 def _lineage(run: HeadlessRun) -> dict[str, str]:
     assert run.workflow_run_id is not None
     assert run.workflow_node_key is not None

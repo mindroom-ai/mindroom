@@ -25,6 +25,7 @@ from mindroom.turn_restrictions import (
     GitHubPRScope,
     TurnRestrictions,
 )
+from mindroom.workflow_runs import peers
 from mindroom.workflow_runs import store as store_module
 from mindroom.workflow_runs.graph import graph_rows
 from mindroom.workflow_runs.models import (
@@ -876,7 +877,7 @@ def test_migrations_run_in_order_from_version_zero(
     path = tmp_path / "w.sqlite3"
     store = open_store(path)
     store.reserve_run(_run())
-    assert _schema_version(path) == store_module.SCHEMA_VERSION == 4
+    assert _schema_version(path) == store_module.SCHEMA_VERSION == 5
 
     calls: list[str] = []
 
@@ -1235,7 +1236,7 @@ def test_migration_preserves_run_turn_restrictions(open_store: OpenStore, tmp_pa
         connection.execute("UPDATE workflow_schema SET version = ?", (schema,))
 
     migrated = open_store(path)
-    assert _schema_version(path) == 4
+    assert _schema_version(path) == store_module.SCHEMA_VERSION
     automation_denial = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}))
     assert migrated.get_run(_RUN_A).turn_restrictions == (automation_denial if schema == 3 else TurnRestrictions())
     migrated.reserve_run(_run(_RUN_B, turn_restrictions=automation_denial))
@@ -1374,3 +1375,109 @@ def test_workflow_run_authority(open_store: OpenStore, tmp_path: Path) -> None:
     with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute("UPDATE workflow_runs SET turn_restrictions_json = 'null'")
     assert reopened.get_run(run.run_id).turn_restrictions == _MALFORMED_TURN_RESTRICTIONS
+
+
+def test_migration_adds_state_versions_without_changing_recorded_results(open_store: OpenStore, tmp_path: Path) -> None:
+    """A v4 database retains state values and exact retry results, and its live rows start at version 1."""
+    path = tmp_path / "workflow.sqlite3"
+    with closing(WorkflowRunStore(path)) as legacy:
+        legacy.reserve_run(_run())
+    old_read = {"found": True, "value": "earlier"}
+    old_write = {"key": "phase", "saved": True}
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute("ALTER TABLE workflow_state DROP COLUMN version")
+        conn.execute("UPDATE workflow_schema SET version = 4")
+        conn.execute("INSERT INTO workflow_state VALUES (?, ?, ?)", (_RUN_A, "phase", '"latest"'))
+        conn.executemany(
+            "INSERT INTO workflow_peer_calls VALUES (?, ?, ?)",
+            [(_RUN_A, "old-read", json.dumps(old_read)), (_RUN_A, "old-write", json.dumps(old_write))],
+        )
+
+    store = open_store(path)
+    assert _schema_version(path) == store_module.SCHEMA_VERSION
+    assert peers.get_state(store, _RUN_A, op_id="old-read", key="phase") == old_read
+    assert peers.set_state(store, _RUN_A, op_id="old-write", key="phase", value="earlier") == old_write
+    assert peers.get_state(store, _RUN_A, op_id="new-read", key="phase") == {
+        "found": True,
+        "value": "latest",
+        "version": 1,
+    }
+    assert peers.set_state(store, _RUN_A, op_id="cas", key="phase", value="next", expected_version=1) == {
+        "key": "phase",
+        "saved": True,
+        "version": 2,
+    }
+    assert peers.get_state(open_store(path), _RUN_A, op_id="reopen", key="phase") == {
+        "found": True,
+        "value": "next",
+        "version": 2,
+    }
+
+
+@pytest.mark.parametrize("expected", [0, 1], ids=["create", "update"])
+def test_shared_state_only_one_concurrent_writer_wins(
+    open_store: OpenStore,
+    tmp_path: Path,
+    expected: int,
+) -> None:
+    """Two writers of the same version cannot both win; retries keep both original outcomes."""
+    store = open_store(tmp_path / "workflow.sqlite3")
+    store.reserve_run(_run())
+    if expected == 1:
+        assert peers.set_state(store, _RUN_A, op_id="seed", key="phase", value=None) == {
+            "key": "phase",
+            "saved": True,
+            "version": 1,
+        }
+    before = peers.get_state(store, _RUN_A, op_id="before", key="phase")
+    assert before == {"found": expected == 1, "value": None, "version": expected}
+    barrier = threading.Barrier(2, timeout=5)
+
+    def write(value: str) -> dict[str, object]:
+        return peers.set_state(store, _RUN_A, op_id=value, key="phase", value=value, expected_version=expected)
+
+    def contend(value: str) -> dict[str, object]:
+        barrier.wait()
+        return write(value)
+
+    values = ("left", "right")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = dict(zip(values, pool.map(contend, values), strict=True))
+    (winner,) = (value for value, result in results.items() if result["saved"])
+    (loser,) = (value for value in values if value != winner)
+    assert results[winner] == {"key": "phase", "saved": True, "version": expected + 1}
+    assert results[loser] == {
+        "key": "phase",
+        "saved": False,
+        "conflict": True,
+        "version": expected + 1,
+        "value": winner,
+    }
+    assert peers.get_state(store, _RUN_A, op_id="all") == {"phase": winner}
+
+    new_version = expected + 2
+    assert peers.set_state(store, _RUN_A, op_id="advance", key="phase", value="latest") == {
+        "key": "phase",
+        "saved": True,
+        "version": new_version,
+    }
+    assert write(winner) == results[winner]
+    assert write(loser) == results[loser]
+    assert peers.get_state(store, _RUN_A, op_id="before", key="phase") == before
+    assert peers.get_state(store, _RUN_A, op_id="fresh", key="phase") == {
+        "found": True,
+        "value": "latest",
+        "version": new_version,
+    }
+
+
+@pytest.mark.parametrize("expected_version", [True, False, -1, 1.0, "1"])
+def test_shared_state_rejects_invalid_versions(open_store: OpenStore, tmp_path: Path, expected_version: int) -> None:
+    """Invalid input does not write state or consume the operation ID."""
+    store = open_store(tmp_path / "workflow.sqlite3")
+    store.reserve_run(_run())
+    with pytest.raises(WorkflowRunStoreError, match="non-negative integer"):
+        peers.set_state(store, _RUN_A, op_id="attempt", key="phase", value="invalid", expected_version=expected_version)
+    with store.read_connection() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM workflow_state").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM workflow_peer_calls").fetchone()[0] == 0
