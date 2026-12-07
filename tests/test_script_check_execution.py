@@ -22,6 +22,7 @@ import httpx
 import nio
 import pytest
 from fastapi import FastAPI
+from structlog.testing import capture_logs
 
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.api.script_gateway import bind_script_tool_broker, serve_script_gateway_listener
@@ -1018,10 +1019,18 @@ async def test_script_check_prepare_timeout_defers_poll(tmp_path: Path, monkeypa
         h.bot.client.room_get_state.side_effect = stalled_room_state
         rule = _create_live_rule(h, "sc_slow_prepare", _SRC, runtime="monty")
         cp = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
-        outcome = await h.runner(rule, cp, h.ctx.config, 1000.0)
+        with capture_logs() as logs:
+            outcome = await h.runner(rule, cp, h.ctx.config, 1000.0)
         assert (outcome.status, outcome.error_code) == ("deferred", "prepare_timeout")
         assert outcome.error_message == "Script check preparation timed out."
         assert outcome.run_id is not None
+        assert {
+            "event": "script_check preparation timed out",
+            "log_level": "warning",
+            "trigger_id": rule.trigger_id,
+            "run_id": outcome.run_id,
+            "timeout_seconds": 0.01,
+        } in logs
 
         poller = ScriptCheckPoller(
             store=h.trig_store,
@@ -1070,10 +1079,14 @@ async def test_script_check_detached_launch_exception_is_retrieved(
                 await h.runner.stop()
                 assert not finished.is_set()
             finally:
-                release.set()
-                await asyncio.wait_for(finished.wait(), timeout=2.0)
+                with capture_logs() as logs:
+                    release.set()
+                    await asyncio.wait_for(finished.wait(), timeout=2.0)
             gc.collect()
             assert reported == []
+            assert any(
+                log["event"] == "script_check detached launch failed" and log["log_level"] == "warning" for log in logs
+            )
         finally:
             loop.set_exception_handler(previous_handler)
 

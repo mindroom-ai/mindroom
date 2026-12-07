@@ -103,7 +103,8 @@ async def _wait_for_launch_task(launch_task: asyncio.Task[ScriptRunRecord]) -> N
 
 def _consume_detached_launch_exception(task: asyncio.Task[ScriptRunRecord]) -> None:
     if not task.cancelled() and (exc := task.exception()) is not None:
-        logger.debug("script_check detached launch failed", exc_info=exc)
+        run_id = task.get_name().removeprefix("script_check_launch_")
+        logger.warning("script_check detached launch failed", run_id=run_id, exc_info=exc)
 
 
 async def _retire_and_prune(
@@ -499,12 +500,19 @@ class _ScriptCheckRunner:
     ) -> ScriptCheckTickOutcome:
         run_id = f"script-{uuid.uuid4().hex}"
         timeout_seconds = config.triggers.script_check_timeout_seconds
+        prepare_timeout_seconds = min(_PREPARE_TIMEOUT_SECONDS, float(timeout_seconds))
         try:
             prepared = await asyncio.wait_for(
                 self._prepare(rule, checkpoint, config, run_id),
-                timeout=min(_PREPARE_TIMEOUT_SECONDS, float(timeout_seconds)),
+                timeout=prepare_timeout_seconds,
             )
         except TimeoutError:
+            logger.warning(
+                "script_check preparation timed out",
+                trigger_id=rule.trigger_id,
+                run_id=run_id,
+                timeout_seconds=prepare_timeout_seconds,
+            )
             return ScriptCheckTickOutcome(
                 status="deferred",
                 run_id=run_id,
