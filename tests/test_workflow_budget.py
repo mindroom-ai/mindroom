@@ -218,6 +218,39 @@ async def test_nested_run_can_report_over_ancestor_cap_but_parent_cannot_start_m
 
 
 @pytest.mark.asyncio
+async def test_parent_budget_waits_for_agent_in_a_recovered_nested_run(stack: WorkflowStack) -> None:
+    """The child can do work after recovery even before replay reattaches the parent's launch call."""
+    await stack.start(**_LIMIT)
+    parent = stack.run_id
+    launch = tool_args("workflow", "workflow_write", action="start", source="def main(args): return 'inner'")
+    await stack.submit("@0", "tool", launch)
+    await stack.until(lambda: [run.state for run in stack.store.child_runs(parent)] == [WorkflowRunState.RUNNING])
+    [child] = stack.store.child_runs(parent)
+    await stack.restart()
+    assert frozenset(await stack.recover()) == {parent, child.run_id}
+
+    gate = asyncio.Event()
+    model = stack.child_script([Await(gate.wait), *_turn()], _turn(1.2))
+    stack.run_id = child.run_id
+    receipt = await stack.submit("@0", "agent", {"prompt": "Finish the nested work"})
+    await stack.until(lambda: len(model.requests) == 1)
+    stack.run_id = parent
+    assert await stack.result("@1", "agent", {"prompt": "Go over the cap"}) == "done"
+    await stack.maintain()
+    assert stack.store.get_run(parent).state is WorkflowRunState.RUNNING
+
+    gate.set()
+    stack.run_id = child.run_id
+    done = await stack.settled(receipt)
+    assert (done.state, done.result) == ("completed", "done")
+    assert stack.node_job("@0").status == "completed"
+
+    await stack.maintain()
+    await stack.until(lambda: stack.store.get_run(parent).state is WorkflowRunState.INTERRUPTED)
+    assert stack.store.get_run(parent).error == "Stopped at the cost limit ($1.80 of $1.00)."
+
+
+@pytest.mark.asyncio
 async def test_cost_limit_lets_running_calls_finish_starts_no_new_node_and_ends_interrupted(
     stack: WorkflowStack,
 ) -> None:
@@ -406,12 +439,39 @@ async def test_reload_interrupts_budget_refusal_after_unattached_agent_finishes(
     run = stack.store.get_run(stack.run_id)
     refused = stack.store.get_node(stack.run_id, "@0")
     assert run.attempt == 2
-    assert run.error is not None
-    assert run.error.startswith("Stopped at the cost limit")
+    assert run_usage(stack.store, stack.run_id)["cost_usd"] == pytest.approx(1.8)
+    assert run.error == "Stopped at the cost limit ($1.80 of $1.00)."
+    assert await stack.engine.delivery(run) == run.error
     assert refused is not None
     assert (refused.state, refused.handle) == (WorkflowNodeState.CANCELLED, None)
     assert _states(stack)["@1"] == "completed"
     assert stack.counting_tool.lines == ["once"]
+    assert len(model.requests) == 2
+
+
+@pytest.mark.asyncio
+async def test_timed_waiter_from_before_reload_cannot_interrupt_replay(stack: WorkflowStack) -> None:
+    """A timed wait survives a reload, but it cannot release a slot or check budget for the new attempt."""
+    await stack.start(**_LIMIT)
+    gate = asyncio.Event()
+    model = stack.child_script([Await(gate.wait), *_turn()], _turn(1.2))
+    first, second = {"prompt": "Timed work"}, {"prompt": "Go over the cap"}
+    await stack.submit("@0", "agent", first, {"timeout": 60})
+    timed_job = stack.node_job("@0").job_id
+    [waiter] = [task for task in stack.engine._runs[stack.run_id].tasks if task.get_name().endswith(timed_job)]
+    await stack.until(lambda: len(model.requests) == 1)
+    assert await stack.result("@1", "agent", second) == "done"
+
+    await stack.scripts.end(stack.attempt.run_id, ScriptRunState.INTERRUPTED, reason=PLUGIN_TOOLS_CHANGED)
+    assert await stack.maintain() == [stack.run_id]
+    gate.set()
+    await waiter
+
+    replayed = [await stack.submit(key, "agent", args) for key, args in (("@0", first), ("@1", second))]
+    assert [(node.state, node.cached) for node in replayed] == [("completed", True)] * 2
+    await stack.finish_attempt(result=[node.result for node in replayed])
+    run = stack.store.get_run(stack.run_id)
+    assert (run.attempt, run.state, run.result) == (2, WorkflowRunState.COMPLETED, ["done", "done"])
     assert len(model.requests) == 2
 
 

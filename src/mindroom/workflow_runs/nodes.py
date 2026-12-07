@@ -1102,9 +1102,9 @@ async def _run_tool_node(
         with suppress(SupersededAttemptError):
             await asyncio.to_thread(_settle_broker, engine, node, epoch, resolution)
             engine.wake_node(node.run_id, f"n{node.seq}")
-        await engine.release_slot(node.run_id, node.key)
+        await engine.release_slot(node.run_id, node.key, epoch)
     except BaseException:
-        engine.drop_slot(node.run_id, node.key)
+        engine.drop_slot(node.run_id, node.key, epoch=epoch)
         raise
 
 

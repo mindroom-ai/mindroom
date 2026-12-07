@@ -1069,9 +1069,9 @@ async def _run_agent_node(engine: WorkflowEngine, run: WorkflowRun, node: Workfl
     """Wait for the job of an agent node and settle the node as its turn ended, then wake the run's waiters."""
     try:
         await settle_agent(engine, run, node, epoch)
-        await engine.release_slot(node.run_id, node.key)
+        await engine.release_slot(node.run_id, node.key, epoch)
     except BaseException:
-        engine.drop_slot(node.run_id, node.key)
+        engine.drop_slot(node.run_id, node.key, epoch=epoch)
         raise
 
 

@@ -425,15 +425,6 @@ class WorkflowRunStore:
             ).fetchall()
         return frozenset(WorkflowNodeState(row["state"]) for row in rows)
 
-    def has_queued_nodes(self, run_id: str, attempt: int) -> bool:
-        """Return whether this attempt has a current node still queued for admission."""
-        with self.read_connection() as connection:
-            row = connection.execute(
-                "SELECT 1 FROM workflow_nodes WHERE run_id = ? AND stale = 0 AND state = 'queued' AND attempt = ? LIMIT 1",
-                (run_id, attempt),
-            ).fetchone()
-        return row is not None
-
     def settle_node(
         self,
         run_id: str,
