@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, cast
 
 import pytest
 
-from mindroom import agent_cli_launchers
+from mindroom import agent_cli_launchers, runtime_env_policy
 from mindroom.api import sandbox_exec, sandbox_runner
 from mindroom.constants import RuntimePaths, build_execution_tool_env, shell_extra_env_values
 from mindroom.runtime_env_policy import scrub_active_service_venv_path
@@ -356,6 +356,36 @@ def test_path_scrub_keeps_intentionally_empty_path_entries(service_env: dict[str
     service_bin = Path(service_env["VIRTUAL_ENV"]) / "bin"
     assert scrub_active_service_venv_path("") == ""
     assert scrub_active_service_venv_path(f"{service_bin}{os.pathsep}") == ""
+
+
+def test_path_scrub_skips_bin_stats_for_lexical_matches_and_relative_prepends(
+    monkeypatch: pytest.MonkeyPatch,
+    service_env: dict[str, str],
+) -> None:
+    """Neither an exact match nor a relative prepend without a cwd needs an inode lookup."""
+    prepends = ("worktree/bin", str(Path(service_env["VIRTUAL_ENV"]) / "bin"))
+
+    def unexpected_bin_ids(_bins: set[Path]) -> None:
+        pytest.fail("Unexpected inode lookup for a short-circuited PATH entry")
+
+    monkeypatch.setattr(runtime_env_policy, "_venv_bin_ids", unexpected_bin_ids)
+    assert runtime_env_policy.scrub_active_service_venv_path_prepends(prepends) == ("worktree/bin",)
+
+
+def test_path_scrub_uses_case_normalized_lexical_matches(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    service_env: dict[str, str],
+) -> None:
+    """On case-insensitive paths, drop the service spelling without also dropping its external target."""
+    service = Path(service_env["VIRTUAL_ENV"])
+    external_bin = tmp_path / "external-bin"
+    external_bin.mkdir()
+    (service / "Scripts").symlink_to(external_bin, target_is_directory=True)
+    monkeypatch.setattr(os.path, "normcase", str.lower)
+
+    path = os.pathsep.join(map(str, (service / "SCRIPTS", external_bin)))
+    assert scrub_active_service_venv_path(path) == str(external_bin)
 
 
 def test_path_scrub_stats_existing_entries_without_resolving(

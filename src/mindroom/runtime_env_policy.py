@@ -642,19 +642,22 @@ def _without_venv_bins(entries: tuple[str, ...], roots: frozenset[Path], cwd: Pa
             if _path_is_in_roots(candidate, roots)
         )
 
-    lexical_bins = {os.path.abspath(bin_path) for bin_path in bins}  # noqa: PTH100 - keep symlink spellings
-    bin_ids = _venv_bin_ids(bins)
+    lexical_bins = {os.path.normcase(os.path.abspath(bin_path)) for bin_path in bins}  # noqa: PTH100
+    bin_ids: set[tuple[int, int]] | None = None
 
     # PATH can contain worker-writable aliases. Recheck them on every scrub, only deduplicating within this one.
     @cache
     def keep(entry: str) -> bool:
+        nonlocal bin_ids
         if not os.path.isabs(entry):  # noqa: PTH117 - keep the hot path in strings
             if cwd is None:
                 return True
             entry = os.path.join(cwd, entry)  # noqa: PTH118 - keep the hot path in strings
         normalized = os.path.abspath(entry)  # noqa: PTH100 - lexical check before stat
-        if normalized in lexical_bins:
+        if os.path.normcase(normalized) in lexical_bins:
             return False
+        if bin_ids is None:
+            bin_ids = _venv_bin_ids(bins)
         # A parent segment must be traversed after any preceding symlink, not collapsed lexically.
         target = entry if normalized != entry and os.pardir in Path(entry).parts else normalized
         try:
