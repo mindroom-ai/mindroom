@@ -2630,7 +2630,7 @@ async def _build_updated_reactive_record(
         new_enabled, new_disabled_reason = True, None
     else:
         new_enabled = False
-        new_disabled_reason = existing.disabled_reason if not existing.enabled else "manual"
+        new_disabled_reason = "pr_closed" if existing.disabled_reason == "pr_closed" else "manual"
     return ReactiveTriggerRecord.model_validate(
         {
             **existing.model_dump(),

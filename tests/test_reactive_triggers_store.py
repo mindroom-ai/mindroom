@@ -1375,6 +1375,49 @@ def test_update_trigger_preserves_live_enabled_and_disabled_reason_by_default(tm
     assert (reenabled.enabled, reenabled.disabled_reason) == (True, None)
 
 
+@pytest.mark.parametrize(
+    ("live_reason", "requested_reason", "expected"),
+    [
+        ("once_consumed", "once_consumed", "manual"),
+        ("once_consumed", "manual", "manual"),
+        ("pr_closed", "manual", "pr_closed"),
+    ],
+)
+def test_update_explicit_disable_uses_live_reason_and_clears_manual_health(
+    tmp_path: Path,
+    live_reason: DisabledReason,
+    requested_reason: DisabledReason,
+    expected: DisabledReason,
+) -> None:
+    """Explicit updates stage consumed watches, without overwriting a terminal PR close or its notice."""
+    store = ReactiveTriggerStore(_runtime_paths(tmp_path))
+    rule = store.create_trigger(
+        _make_record(source=GitHubPRSourceSpec(repo="org/repo", number=1), once=live_reason == "once_consumed"),
+    )
+    cp = GitHubPRCheckpoint(updated_at=1000.0)
+    assert store.record_github_pr_error(
+        rule.trigger_id,
+        cp,
+        error_code="unavailable",
+        error_message=None,
+        expected_rule_uid=rule.rule_uid,
+    )
+    if live_reason == "pr_closed":
+        store.update_github_pr_checkpoint_and_enqueue(rule.trigger_id, cp, disable_reason="pr_closed")
+    else:
+        event = _make_event(source_type="github_pr", source_id="org/repo", kind="github_pr.update")
+        assert store.enqueue_firing(rule.trigger_id, event.event_id, event)
+        (firing,) = store.list_firings(trigger_id=rule.trigger_id)
+        assert store.claim_firing(firing.id, now=1000.0) == "claimed"
+
+    (notice,) = store.list_due_health_notices()
+    update = rule.model_copy(update={"enabled": False, "once": False, "disabled_reason": requested_reason})
+    staged = store.update_trigger(update, update_enabled=True)
+    assert staged is not None
+    assert staged.disabled_reason == expected
+    assert store.list_due_health_notices() == ([] if expected == "manual" else [notice])
+
+
 def test_schema_v1_migrates_to_v2_preserving_rows_and_rejects_unknown_version(tmp_path: Path) -> None:
     """Opening a schema v1 DB upgrades it cleanly to v2 without losing existing triggers or firings."""
     paths = _runtime_paths(tmp_path)

@@ -46,6 +46,7 @@ from mindroom.reactive_triggers import store as trigger_store_module
 from mindroom.reactive_triggers.models import (
     ExternalEventSourceSpec,
     GitHubPRCheckpoint,
+    GitHubPRSourceSpec,
     ReactiveTriggerRecord,
     RoomCursor,
     RoomMessageSourceSpec,
@@ -618,6 +619,51 @@ async def test_watch_thread_quota_counts_only_active_triggers(
             res = _payload(await tool.triggers_write(action="set_enabled", trigger_id="old-watch", enabled=True))
             assert res["status"] == "error"
             assert res["message"] == "Owner @owner:example.org reached reactive trigger limit (1)"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("reason", "expected"), [("once_consumed", "manual"), ("pr_closed", "pr_closed")])
+async def test_update_can_stage_a_consumed_watch_without_retiring_it(
+    tmp_path: Path,
+    reason: DisabledReason,
+    expected: DisabledReason,
+) -> None:
+    """Edits preserve retirement; explicitly disabling a consumed one-shot instead stages it for reuse."""
+    _record_rooms(tmp_path)
+    tool = TriggersTools()
+    store = ReactiveTriggerStore(_runtime_paths(tmp_path))
+    room = "!lobby:example.org"
+    room_source = RoomMessageSourceSpec(room_id=room)
+    source = GitHubPRSourceSpec(repo="org/repo", number=1) if reason == "pr_closed" else room_source
+    store.create_trigger(
+        ReactiveTriggerRecord(
+            trigger_id="retired-watch",
+            owner_user_id="@owner:example.org",
+            source=source,
+            target=TriggerTargetSpec(room_id=room, agent="watcher", prompt="Watch"),
+            enabled=False,
+            disabled_reason=reason,
+            once=reason == "once_consumed",
+            created_at=1000.0,
+            updated_at=1000.0,
+        ),
+    )
+    with tool_runtime_context(_context(tmp_path)):
+        edited = _payload(await tool.triggers_write(action="update", trigger_id="retired-watch", description="Edited"))
+        assert edited["status"] == "ok", edited
+        assert edited["trigger"]["disabled_reason"] == reason
+
+        staged = _payload(
+            await tool.triggers_write(action="update", trigger_id="retired-watch", once=False, enabled=False),
+        )
+        assert staged["status"] == "ok", staged
+        assert staged["trigger"]["disabled_reason"] == expected
+        assert staged["trigger"]["once"] is False
+
+    saved = store.get_trigger("retired-watch")
+    assert saved is not None
+    store.prune_old_firings(now=saved.updated_at + 31 * 86400)
+    assert store.get_trigger("retired-watch") == (saved if expected == "manual" else None)
 
 
 @pytest.mark.asyncio

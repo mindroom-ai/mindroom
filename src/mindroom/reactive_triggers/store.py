@@ -418,7 +418,9 @@ class ReactiveTriggerStore:
             if live is None:
                 return None
             effective_enabled = record.enabled if update_enabled else live.enabled
-            effective_disabled_reason = record.disabled_reason if update_enabled else live.disabled_reason
+            pause_reason = "pr_closed" if live.disabled_reason == "pr_closed" else "manual"
+            requested_reason = record.disabled_reason if record.enabled else pause_reason
+            effective_disabled_reason = requested_reason if update_enabled else live.disabled_reason
             persisted = record.model_copy(
                 update={
                     "rule_uid": live_uid,
@@ -477,7 +479,8 @@ class ReactiveTriggerStore:
                     refreshed_tag_present=refreshed_tag_present,
                 )
             script_check = isinstance(old, ScriptCheckSourceSpec) and isinstance(new, ScriptCheckSourceSpec)
-            if (live.enabled and not persisted.enabled) or (reenabling and not script_check):
+            manually_disabling = update_enabled and not persisted.enabled and persisted.disabled_reason == "manual"
+            if manually_disabling or (live.enabled and not persisted.enabled) or (reenabling and not script_check):
                 _clear_trigger_health(
                     conn,
                     persisted.trigger_id,
