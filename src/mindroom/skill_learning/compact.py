@@ -11,6 +11,7 @@ import stat
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -19,6 +20,7 @@ from mindroom.agent_loop.helper import complete_prompt
 from mindroom.ai_policy import AIPolicyError, with_agent_ai_policy_scope
 from mindroom.atomic_file import atomic_write_file_at
 from mindroom.constants import DEFAULT_COMPACTION_TIMEOUT_SECONDS, REDACTION_LOOKAHEAD_CHARS
+from mindroom.helper_usage import record_system_usage
 from mindroom.llm.errors import ProviderError
 from mindroom.path_confinement import open_directory_within_root, read_regular_file_within_root
 from mindroom.providers import registry
@@ -479,9 +481,9 @@ async def plan_compaction(
     opaque_bytes: int,
     *,
     identity: ToolExecutionIdentity | None,
+    on_usage: Callable[[HelperUsage], Awaitable[None]],
     timeout_seconds: float = DEFAULT_COMPACTION_TIMEOUT_SECONDS,
     may_retry: Callable[[], bool] = lambda: True,
-    on_usage: Callable[[HelperUsage], Awaitable[None]] | None = None,
 ) -> tuple[CompactedSkill, dict[str, bytes], SkillSize]:
     """Request and validate a replacement, allowing one repair within the original time budget."""
     clock = asyncio.get_running_loop().time
@@ -502,8 +504,7 @@ async def plan_compaction(
                 instructions=(_SKILL_COMPACT_PROMPT,),
                 schema=CompactedSkill,
             )
-            if on_usage is not None:
-                await on_usage(answer.usage)
+            await on_usage(answer.usage)
             return answer.content
 
         draft = await request(prompt)
@@ -645,6 +646,7 @@ async def compact_skills(
             opaque,
             opaque_bytes,
             identity=identity,
+            on_usage=partial(record_system_usage, runtime_paths=runtime_paths, kind="skill_learning"),
         )
         result.summary = redact_sensitive_text(plan.summary, max_length=500)
         result.diff = _diff(markdown.content, plan.skill_md)

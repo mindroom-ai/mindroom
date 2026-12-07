@@ -22,7 +22,14 @@ from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.constants import resolve_runtime_paths
-from mindroom.llm.errors import RateLimited
+from mindroom.llm.errors import (
+    QUOTA_EXHAUSTED,
+    TLS_CERTIFICATE_ERROR,
+    TOKENS_PER_MINUTE,
+    ContextWindowExceeded,
+    ProviderError,
+    RateLimited,
+)
 from mindroom.providers import registry
 from mindroom.providers.openai.schema import strict_response_schema
 from mindroom.redaction import REDACTED, REDACTION_FAILED
@@ -40,6 +47,7 @@ from mindroom.skill_learning.library import MAX_LEARNED_SKILL_TOTAL_BYTES, MAX_L
 from mindroom.skill_learning.tools import SkillChange, manage_skill_in_chat
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, build_requester_execution_identity
 from mindroom.usage.stats import collect_admin_usage
+from mindroom.usage.storage import SYSTEM_USAGE_ENTITY
 from tests.conftest import install_model_providers, seed_session_row
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, usage
 
@@ -876,24 +884,81 @@ async def test_cli_repairs_a_validation_refusal(
 
 
 @pytest.mark.asyncio
-async def test_auto_provider_throttle_does_not_penalize_selected_skill(
-    used_library: _Library,
+async def test_cli_dry_run_records_each_attempt_as_system_usage(
+    library: _Library,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Provider throttling needs a workspace delay, not a rotation through other skills."""
+    """An invalid first answer is billed before repair, without editing skill files."""
+    _skill(library.root)
+    before = _snapshot(library.root)
+
+    def request_usage() -> list[tuple[str, str | None, str, int]]:
+        report = collect_admin_usage(config=library.config, runtime_paths=library.paths, include_requests=True)
+        assert report.session_count == 0
+        return [(row.entity, row.user_id, row.kind, row.totals.input_tokens) for row in report.request_breakdown]
+
+    first = (SYSTEM_USAGE_ENTITY, None, "skill_learning", 100)
+    repaired = (SYSTEM_USAGE_ENTITY, None, "skill_learning", 150)
+
+    async def check_first_attempt() -> None:
+        assert request_usage() == [first]
+
+    model = ScriptedModel(
+        [
+            answer("not a plan", usage(100, 10)),
+            [Await(check_first_attempt), *answer(_plan().model_dump_json(), usage(150, 20))],
+        ],
+    )
+    install_model_providers(monkeypatch, {"default": model})
+
+    [preview] = await compact_skills(library.config, library.paths, "helper")
+
+    assert preview.status == "dry_run", preview.error
+    assert sorted(request_usage()) == [first, repaired]
+    assert _snapshot(library.root) == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "directory"),
+    [
+        pytest.param(RateLimited("Throttled", provider="Synthetic"), None, id="rate-limit"),
+        pytest.param(
+            ProviderError("Quota exhausted", provider="Synthetic", status_code=402, code=QUOTA_EXHAUSTED),
+            None,
+            id="quota-exhausted",
+        ),
+        pytest.param(
+            ProviderError("Untrusted certificate", provider="Synthetic", code=TLS_CERTIFICATE_ERROR),
+            None,
+            id="tls",
+        ),
+        pytest.param(
+            ContextWindowExceeded("Request exceeds tokens per minute", provider="Synthetic", code=TOKENS_PER_MINUTE),
+            "deploy-checks",
+            id="request-too-large",
+        ),
+    ],
+)
+async def test_auto_distinguishes_provider_failures_from_request_size(
+    used_library: _Library,
+    monkeypatch: pytest.MonkeyPatch,
+    error: ProviderError,
+    directory: str | None,
+) -> None:
+    """Only a failure that a smaller input could avoid should penalize the selected skill here."""
     _skill(used_library.root)
     _use(used_library.root, **{"deploy-checks": 0})
 
-    async def throttle() -> None:
-        msg = "Throttled"
-        raise RateLimited(msg, provider="Synthetic")
+    async def fail_request() -> None:
+        raise error
 
-    model = ScriptedModel([[Await(throttle)]])
+    model = ScriptedModel([[Await(fail_request)]])
     install_model_providers(monkeypatch, {"default": model})
     result = await _auto(used_library)
     assert len(model.requests) == 1
     assert result.status == "error"
-    assert result.directory is None
+    assert result.directory == directory
 
 
 @pytest.mark.asyncio
@@ -1133,19 +1198,27 @@ async def test_failed_backup_copy_never_evicts_a_complete_auto_backup(
     assert str(failure) in (result.error or "")
     assert _snapshot(backup_root) == before
     assert _snapshot(skill) == live_before
+    assert result.directory is None
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("publish_errno", "directory"),
+    [(errno.ENOSPC, None), (errno.EACCES, "deploy-checks")],
+    ids=["workspace-full", "skill-permission-error"],
+)
 async def test_auto_prunes_backups_even_when_every_publish_fails(
     used_library: _Library,
     monkeypatch: pytest.MonkeyPatch,
+    publish_errno: int,
+    directory: str | None,
 ) -> None:
     """Failed publication still makes a recovery backup; keep only the newest five."""
     root = used_library.root
     skill = _skill(root)
     original = (skill / "SKILL.md").read_bytes()
     _use(root, **{"deploy-checks": 0})
-    publish_error = OSError("Cannot publish replacement")
+    publish_error = OSError(publish_errno, os.strerror(publish_errno))
     monkeypatch.setattr(compaction, "_publish_replacement", Mock(side_effect=publish_error))
     stamps = [_NOW + timedelta(days=day) for day in range(7)]
     backup_root = root / ".backups" / "auto" / skill.name
@@ -1154,6 +1227,7 @@ async def test_auto_prunes_backups_even_when_every_publish_fails(
     for count, now in enumerate(stamps, start=1):
         result = await _auto(used_library, now=now)
         assert result.status == "error"
+        assert result.directory == directory
         assert str(publish_error) in (result.error or "")
         assert (skill / "SKILL.md").read_bytes() == original
         assert len(list(backup_root.iterdir())) == min(count, 5)

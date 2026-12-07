@@ -14,7 +14,14 @@ from typing import TYPE_CHECKING, Literal
 from mindroom.ai_policy import AIPolicyError, with_agent_ai_policy_scope
 from mindroom.background_tasks import run_blocking_until_complete, run_coroutine_until_complete
 from mindroom.helper_usage import HelperUsageOwner, record_helper_usage
-from mindroom.llm.errors import AuthenticationFailed, ProviderError, ProviderUnavailable, RateLimited
+from mindroom.llm.errors import (
+    QUOTA_EXHAUSTED,
+    TLS_CERTIFICATE_ERROR,
+    AuthenticationFailed,
+    ProviderError,
+    ProviderUnavailable,
+    RateLimited,
+)
 from mindroom.logging_config import get_logger
 from mindroom.path_confinement import open_directory_within_root
 from mindroom.redaction import redact_sensitive_text
@@ -276,7 +283,13 @@ async def compact_recent_oversized_skill(
     except (AIPolicyError, ProviderError, OSError, ValueError, SQLiteError) as exc:
         # TimeoutError is an OSError; SkillEditError is a ValueError.
         outcome.status = "changed" if isinstance(exc, compact.SkillChangedError) else "error"
-        if isinstance(exc, AIPolicyError | AuthenticationFailed | ProviderUnavailable | RateLimited | SQLiteError):
+        # Publication wraps the original OSError in a message pointing to the recovery backup.
+        storage_error = exc.__cause__ if isinstance(exc, SkillEditError) else exc
+        if (
+            isinstance(exc, AIPolicyError | AuthenticationFailed | ProviderUnavailable | RateLimited | SQLiteError)
+            or (isinstance(exc, ProviderError) and exc.code in {QUOTA_EXHAUSTED, TLS_CERTIFICATE_ERROR})
+            or (isinstance(storage_error, OSError) and storage_error.errno in {errno.ENOSPC, errno.EDQUOT, errno.EROFS})
+        ):
             # Trying a different skill won't resolve a workspace, storage, or provider failure.
             outcome.directory = None
         outcome.error = redact_sensitive_text(str(exc) or type(exc).__name__, max_length=500)
