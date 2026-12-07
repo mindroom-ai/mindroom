@@ -3060,23 +3060,64 @@ async def test_stalled_cdp_identification_does_not_hide_another_tab(
 
 
 @pytest.mark.asyncio
-async def test_failed_cdp_navigation_leaves_unchanged_user_document_alone(
+async def test_cdp_navigation_rejects_redirect_during_settle(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A pre-commit timeout does not turn an existing user URL into a refused redirect."""
+    """An explicit navigation checks where the page settles, not only where goto returns."""
+    page = _FakePage(url="https://example.org/user")
+    requested = "https://93.184.216.34/next"
+    provider = _LocalPlaywrightDesktopBrowser(mode="cdp", output_dir=tmp_path, cdp_url="ws://127.0.0.1:9222")
+    provider._browser = _FakeBrowser([_FakeContext([page])])
+
+    @asynccontextmanager
+    async def settle_with_redirect(_page: _FakePage, **_kwargs: object) -> AsyncIterator[None]:
+        yield
+        assert page.url == requested
+        page.url = "http://127.0.0.1/private-landing"
+
+    monkeypatch.setattr(pc, "browser_settle_scope", settle_with_redirect)
+    try:
+        [entry] = (await provider.execute("tabs", {})).payload["tabs"]
+        with pytest.raises(PlaywrightBrowserError, match="redirected to a destination blocked"):
+            await provider.execute("navigate", {"targetId": entry["targetId"], "targetUrl": requested})
+        assert page.url == "about:blank"
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timed_out", [False, True], ids=["aborted", "driver-timeout"])
+async def test_cdp_pre_commit_navigation_failure_distinguishes_abort_from_timeout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    timed_out: bool,
+) -> None:
+    """A driver deadline, unlike a confirmed abort, leaves an already-dispatched load unresolved."""
     page = _FakePage(url="http://127.0.0.1/private")
     provider = _LocalPlaywrightDesktopBrowser(mode="cdp", output_dir=tmp_path, cdp_url="ws://127.0.0.1:9222")
     provider._browser = _FakeBrowser([_FakeContext([page])])
-    goto = AsyncMock(side_effect=RuntimeError("Navigation timed out before commit"))
+    failure = PlaywrightTimeoutError("Timeout 30000ms exceeded.") if timed_out else PlaywrightError("net::ERR_ABORTED")
+    goto = AsyncMock(side_effect=failure)
     monkeypatch.setattr(page, "goto", goto)
     try:
         [entry] = (await provider.execute("tabs", {})).payload["tabs"]
         requested = "https://93.184.216.34/next"
-        with pytest.raises(PlaywrightActionOutcomeUnknownError, match="timed out before commit"):
+        with pytest.raises(PlaywrightActionOutcomeUnknownError):
             await provider.execute("navigate", {"targetId": entry["targetId"], "targetUrl": requested, "settleMs": 0})
         goto.assert_awaited_once_with(requested, wait_until="domcontentloaded", timeout=30_000)
-        assert (await provider.execute("tabs", {})).payload["tabs"] == [entry]
+        if timed_out:
+            # Chrome can commit after Playwright gives up waiting for it.
+            page.url = "http://127.0.0.1/late-commit"
+            with pytest.raises(PlaywrightBrowserError, match="admission policy"):
+                await provider.execute("snapshot", {"targetId": entry["targetId"]})
+            tabs = await provider.execute("tabs", {})
+            assert tabs.payload["tabs"] == []
+            assert not tabs.authoritative_empty_tabs
+            assert not page.is_closed()
+        else:
+            assert (await provider.execute("tabs", {})).payload["tabs"] == [entry]
     finally:
         await provider.close()
 

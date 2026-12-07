@@ -335,7 +335,10 @@ That includes HTTP redirect hops, except hops inside cross-site iframes in **Loc
 In **Local CDP** mode, popups and new tabs opened from an agent-owned tab are refused and closed, including sign-in popups and links you open in a new tab from that tab.
 If `open` or `navigate` still ends on a blocked destination, MindRoom returns an error instead of its title or content.
 It attempts to blank the tab and hides it from later reads if that fails.
+If the driver times out before confirming a commit, MindRoom hides the tab rather than navigating it again.
 MindRoom refuses newly observed agent-owned popups, even on allowed destinations, without exposing their documents or reopening their URLs.
+Refusing popups created while their opener is detached, including during **Pause**, requires extension 1.3.5 or later.
+Older extensions may report those popups as user tabs, making them visible to MindRoom.
 In either mode, a popup's initial requests and redirects may already have been sent before MindRoom can refuse it, even with `noopener`.
 A refused popup may remain open if MindRoom cannot close it.
 Use `open` for a fresh guarded tab if a previous tab cannot safely resume or a popup was refused.

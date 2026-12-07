@@ -47,6 +47,7 @@ from mindroom.desktop.local_browser_runtime import (
     LocalBrowserMode,
     browser_is_connected,
     install_browser_page_guards,
+    is_playwright_timeout,
     load_async_playwright,
     resolve_local_cdp_ws_url,
     resolve_profile_chromium_executable,
@@ -1092,6 +1093,8 @@ class _LocalPlaywrightDesktopBrowser:
                 if page in self._explicit_load_urls:
                     self._explicit_load_urls[page] = observed
             return page_snapshot.cached_tab_title(tab), observed
+        # Client-side redirects can still commit while the explicit navigation settles.
+        await self.reject_redirected_url(tab, url, blank=tab.active_dialog is None)
         return result
 
     async def _goto_explicit(self, tab: page_snapshot.BrowserTabState, url: str) -> None:
@@ -1103,10 +1106,16 @@ class _LocalPlaywrightDesktopBrowser:
         try:
             try:
                 await pc.goto_page(page, url)
-            except Exception:
-                # An unsuccessful load can already have committed. Don't refuse an unchanged user document.
+            except Exception as exc:
                 if page.url != before:
                     await self.reject_redirected_url(tab, url)
+                elif (
+                    is_playwright_timeout(exc)
+                    and quarantine is not None
+                    and (guard is None or guard.dispatches != dispatches)
+                ):
+                    # The driver stopped waiting; Chrome may still commit the already-dispatched navigation.
+                    quarantine()
                 raise
             await self.reject_redirected_url(tab, url)
         except asyncio.CancelledError:

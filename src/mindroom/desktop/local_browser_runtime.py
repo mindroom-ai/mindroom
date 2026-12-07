@@ -162,6 +162,15 @@ def load_async_playwright(*, override: Callable[[], Any] | None = None) -> Calla
     return pw_async_playwright
 
 
+def is_playwright_timeout(exc: Exception) -> bool:
+    """Distinguish a Playwright driver deadline from application errors without requiring Playwright."""
+    try:
+        from playwright.async_api import TimeoutError as PlaywrightTimeoutError  # noqa: PLC0415
+    except ImportError:
+        return False
+    return isinstance(exc, PlaywrightTimeoutError)
+
+
 async def start_local_playwright(manager: Any) -> Playwright:  # noqa: ANN401 - lazy entrypoint and test managers
     """Take ownership of the driver before awaiting Playwright's initialization handshake."""
     if not hasattr(manager, "_client"):
@@ -551,6 +560,7 @@ __all__ = [
     "browser_is_connected",
     "install_browser_page_guards",
     "is_playwright_installed",
+    "is_playwright_timeout",
     "load_async_playwright",
     "local_browser_runtime_available",
     "resolve_local_cdp_ws_url",
