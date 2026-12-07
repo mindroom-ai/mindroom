@@ -1787,6 +1787,7 @@ depends_on = [
     "mindroom.approval.tool_approval",
     "mindroom.credentials.manager",
     "mindroom.desktop.credentials",
+    "mindroom.matrix.state",
     "mindroom.mcp.toolkit",
     "mindroom.runtime_resolution",
     "mindroom.tool_system.agent_tools",

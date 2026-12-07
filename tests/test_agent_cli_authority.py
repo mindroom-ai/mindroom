@@ -93,7 +93,7 @@ def _runtime_context(tmp_path: Path, *, cli_registry: TurnToolRegistry | None = 
         make_test_tool_runtime_context(
             agent_name="helper",
             target=MessageTarget(
-                room_id="!room:example.test",
+                room_id="!room-a:example.test",
                 source_thread_id="$thread:example.test",
                 resolved_thread_id="$thread:example.test",
                 reply_to_event_id="$reply:example.test",
@@ -119,7 +119,7 @@ def _turn_context() -> ResponseTurnContext:
         run_id="generation-1",
         correlation_id="correlation-1",
         reply_to_event_id="$reply:example.test",
-        room_id="!room:example.test",
+        room_id="!room-a:example.test",
         thread_id="$thread:example.test",
         requester_id="@alice:example.test",
         matrix_run_metadata=None,
@@ -668,21 +668,30 @@ async def test_unrelated_approval_reload_allows_prepared_descriptions_but_refuse
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("agent_cli_api")
-async def test_minimal_turn_cli_call_survives_non_catalog_reloads(tmp_path: Path) -> None:
-    """Editing non-catalog settings (`timezone`, `judgments`, `rooms`, `defaults.markdown`, history limits) does not trigger RELOAD_STOPPED."""
+@pytest.mark.usefixtures("agent_cli_api", "enforce_turn_authorization")
+@pytest.mark.parametrize("edit", ["presentation", "accept_invites", "unrelated_room", "delegated_unrelated_room"])
+async def test_minimal_turn_cli_call_survives_non_catalog_reloads(tmp_path: Path, edit: str) -> None:
+    """An active minimal turn keeps its prepared tools after edits unrelated to its authority."""
     runtime = _runtime_context(tmp_path)
-    current = runtime.config.model_copy(deep=True)
-    current.timezone = "America/Los_Angeles"
-    current.judgments["fast"] = LLMJudgmentConfig(provider="llm", model="default")
-    current.rooms["lobby"] = RoomConfig(display_name="Lobby")
-    current.defaults.markdown = False
-    current.defaults.num_history_messages = 20
+    runtime.config.agents["helper"].rooms = [runtime.room_id, "!room-b:example.test"]
+    current = with_responder_access(runtime.config, "helper", users=[runtime.requester_id])
     runtime = replace(
         runtime,
         orchestrator=ready_runtime(runtime.config, runtime.runtime_paths),
         config_provider=lambda: current,
+        parent_turn_id="parent-turn" if edit == "delegated_unrelated_room" else None,
     )
+    reloaded = current.model_copy(deep=True)
+    if edit == "presentation":
+        reloaded.timezone = "America/Los_Angeles"
+        reloaded.judgments["fast"] = LLMJudgmentConfig(provider="llm", model="default")
+        reloaded.rooms["lobby"] = RoomConfig(display_name="Lobby")
+        reloaded.defaults.markdown = False
+        reloaded.defaults.num_history_messages = 20
+    elif edit == "accept_invites":
+        reloaded.agents["helper"].accept_invites = False
+    else:
+        reloaded.agents["helper"].rooms.remove("!room-b:example.test")
     catalog = _catalog(runtime)
 
     def calculate() -> str:
@@ -692,17 +701,17 @@ async def test_minimal_turn_cli_call_survives_non_catalog_reloads(tmp_path: Path
     async with response_cli_lifetime() as lifetime:
         owner = _bound_owner(catalog, lifetime, tmp_path, reload_ends_run=True)
         async with owner._window("bash") as window:
-            receipt = await owner.operation(
-                window=window,
-                operation=ToolCallOperation(
-                    operation="tools.call",
-                    call_id=uuid4(),
-                    toolkit="calculator",
-                    function="calculate",
-                ),
-            )
-            receipt = await settled_receipt(owner, receipt["call_id"])
-
-    assert receipt["status"] == "completed"
-    assert receipt["outcome"] == "42"
-    assert owner.control_calls == []
+            for config in (runtime.config, reloaded):
+                current = config
+                receipt = await owner.operation(
+                    window=window,
+                    operation=ToolCallOperation(
+                        operation="tools.call",
+                        call_id=uuid4(),
+                        toolkit="calculator",
+                        function="calculate",
+                    ),
+                )
+                receipt = await settled_receipt(owner, receipt["call_id"])
+                assert (receipt["status"], receipt["outcome"]) == ("completed", "42")
+                assert owner.control_calls == []

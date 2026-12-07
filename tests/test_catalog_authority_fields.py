@@ -40,9 +40,11 @@ from mindroom.config.plugin import PluginEntryConfig
 from mindroom.config.room_activity import AgentRoomActivityConfig, RoomActivityConfig
 from mindroom.config.skill_learning import SkillLearningConfig
 from mindroom.constants import RuntimePaths
+from mindroom.custom_tools import triggers
 from mindroom.custom_tools.scheduler import SchedulerTools
 from mindroom.mcp.config import MCPServerConfig
 from mindroom.message_target import MessageTarget
+from mindroom.reactive_triggers.store import ReactiveTriggerStoreError
 from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_system.agent_tool_calls import PreparedAgentToolCatalog
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
@@ -152,6 +154,7 @@ _NON_CATALOG_EDITS: dict[str, Callable[[Config], object]] = {
         "tool_trace_preview",
         ToolTracePreviewConfig(max_result_chars=256),
     ),
+    "agent.accept_invites": lambda c: setattr(c.agents["helper"], "accept_invites", False),
     "agent.automations": lambda c: setattr(c.agents["helper"], "automations", [DreamingAutomation()]),
     "agent.cold_cache": lambda c: setattr(c.agents["helper"], "cold_cache", ColdCacheConfig(enabled=True)),
     "agent.max_tool_calls_from_history": lambda c: setattr(c.agents["helper"], "max_tool_calls_from_history", 4),
@@ -229,7 +232,6 @@ _AUTHORITY_EDITS: dict[str, Callable[[Config], object]] = {
     ),
     "defaults.worker_scope": lambda c: setattr(c.defaults, "worker_scope", "user"),
     "defaults.worker_tools": lambda c: setattr(c.defaults, "worker_tools", ["shell"]),
-    "agent.accept_invites": lambda c: setattr(c.agents["helper"], "accept_invites", False),
     "agent.access": lambda c: setattr(
         c.agents["helper"],
         "access",
@@ -339,6 +341,29 @@ def test_security_and_tool_config_edits_invalidate_catalog_authority(tmp_path: P
     catalog = _catalog(replace(runtime, config_provider=lambda: current))
     with pytest.raises(PermissionError, match="no longer permits"):
         tool_owners.check_prepared_catalog_authority(catalog, key=ToolKey("calculator", "calculate"))
+
+
+def test_trigger_target_room_reload_uses_current_rooms(tmp_path: Path) -> None:
+    """The running turn may still act in its own room, but cannot create a trigger targeting the removed room."""
+    runtime = _runtime_context(tmp_path)
+    room_b = "!room-b:example.test"
+    runtime.config.agents["helper"].rooms = [runtime.room_id, room_b]
+    current = runtime.config.model_copy(deep=True)
+    current.agents["helper"].rooms.remove(room_b)
+    runtime = replace(runtime, config_provider=lambda: current)
+
+    def require_target(room_id: str) -> None:
+        triggers._require_target_room_configured_for_entity(
+            runtime,
+            agent_name="helper",
+            raw_room_id=room_id,
+            resolved_room_id=room_id,
+            current_room_id=runtime.room_id,
+        )
+
+    require_target(runtime.room_id)
+    with pytest.raises(ReactiveTriggerStoreError, match="must already be configured"):
+        require_target(room_b)
 
 
 @pytest.mark.asyncio

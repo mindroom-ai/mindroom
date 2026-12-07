@@ -2006,12 +2006,11 @@ def test_every_agent_and_team_field_is_classified_for_config_reload() -> None:
     assert set(AgentConfig.model_fields) >= _AGENT_LIVE_FIELDS
     assert set(AgentConfig.model_fields) - _AGENT_LIVE_FIELDS == {
         "display_name",
-        "accept_invites",
         "private",
         "matrix_username",
     }
     assert set(TeamConfig.model_fields) >= _TEAM_LIVE_FIELDS
-    assert set(TeamConfig.model_fields) - _TEAM_LIVE_FIELDS == {"display_name", "accept_invites"}
+    assert set(TeamConfig.model_fields) - _TEAM_LIVE_FIELDS == {"display_name"}
 
 
 def _update_helper(**fields: object) -> Callable[[dict[str, Any]], object]:
@@ -2075,11 +2074,19 @@ def test_config_update_plan_reconciles_the_rooms_of_an_agent_whose_contacts_are_
     assert (changed.restart, changed.reconcile_rooms) == (set(), set())
 
 
+@pytest.mark.parametrize(("section", "entity"), [("agents", "helper"), ("teams", "crew")])
+def test_accept_invites_edit_reconciles_rooms_without_restarting(section: str, entity: str) -> None:
+    """An invite policy change reconciles the same bot in place."""
+    plan = _entity_edit_plan(lambda data: data[section][entity].update(accept_invites=False))
+
+    assert plan.restart == set()
+    assert plan.reconcile_rooms == plan.live_updated == {entity}
+
+
 @pytest.mark.parametrize(
     ("change", "restarted"),
     [
         pytest.param(_update_helper(display_name="Helpful"), {"helper"}, id="display-name"),
-        pytest.param(_update_helper(accept_invites=False), {"helper"}, id="accept-invites"),
         pytest.param(lambda data: data["agents"]["other"].update(private={"per": "user"}), {"other"}, id="private"),
         pytest.param(_update_helper(tools=["shell", "desktop"]), {"helper"}, id="desktop"),
         pytest.param(_update_helper(tools=["shell", "mcp_docs"]), {"helper"}, id="mcp-tool"),
@@ -2089,7 +2096,6 @@ def test_config_update_plan_reconciles_the_rooms_of_an_agent_whose_contacts_are_
             id="inherited-desktop",
         ),
         pytest.param(lambda data: data["teams"]["crew"].update(display_name="Crew Two"), {"crew"}, id="team-name"),
-        pytest.param(lambda data: data["teams"]["crew"].update(accept_invites=False), {"crew"}, id="team-invites"),
     ],
 )
 def test_config_update_plan_restarts_only_entities_whose_startup_inputs_changed(
