@@ -2106,11 +2106,12 @@ async def test_workflow_help_teaches_the_sdk_and_lists_available_agents_models_a
 
     choices = "haiku (test-haiku), opus[*low|high] (test-opus)."
     catalog = f"(append @<level> for reasoning effort; * = default): {choices}"
-    assert write_description.endswith(f"\nAvailable models {catalog}")
+    source_description = functions["workflow_write"].parameters["properties"]["source"]["description"]
+    assert source_description.endswith(f"\nAvailable models {catalog}")
     assert "shell(cmd) -> .ok, .exit_code, .output." in write_description
     assert all(action in write_description for action in ("`start`", "`resume`", "`cancel`", "`save`"))
     assert "SDK:" not in write_description + read_description
-    assert choices not in read_description
+    assert choices not in write_description + read_description
     assert all(
         f"{name}(" in guide
         for name in (
@@ -2185,22 +2186,53 @@ async def test_workflow_help_teaches_the_sdk_and_lists_available_agents_models_a
     [None, {}, {"fast": ModelConfig(provider="anthropic", id="claude-haiku-5-5")}],
     ids=["no-config", "no-models", "configured-model"],
 )
-async def test_workflow_write_offers_models_only_when_configured(models: dict[str, ModelConfig] | None) -> None:
-    """Only the write schema grows, and only when the runtime config supplies models."""
+async def test_workflow_write_source_offers_models_only_when_configured(models: dict[str, ModelConfig] | None) -> None:
+    """Only the source parameter description grows, and only when the runtime config supplies models."""
     runtime_config = Config(models=models) if models is not None else None
     toolkit = WorkflowTools(runtime_config=runtime_config)
-    description = toolkit_offers(toolkit, "workflow_write").description
-    read = toolkit_offers(toolkit, "workflow_read")
+    base_toolkit = WorkflowTools()
+    base_write = toolkit_offers(base_toolkit, "workflow_write")
+    write = toolkit_offers(toolkit, "workflow_write")
+    source = write.parameters["properties"]["source"]
 
-    assert description is not None
-    assert read.description == toolkit_offers(WorkflowTools(), "workflow_read").description
+    assert write.description == base_write.description
+    assert write.description is not None
+    assert 'Call workflow_read(action="help")' in write.description
+    assert "available agents and models." in write.description
+    assert (
+        toolkit_offers(toolkit, "workflow_read").description
+        == toolkit_offers(base_toolkit, "workflow_read").description
+    )
     help_text = await toolkit.workflow_read(action="help")
     if models:
-        assert description.endswith("\nAvailable models: fast (claude-haiku-5-5).")
+        assert (
+            "For agent(..., model=...), use a configured name or name@level, not the ID in parentheses."
+            in source["description"]
+        )
+        assert source["description"].endswith("\nAvailable models: fast (claude-haiku-5-5).")
         assert "\nModels: fast (claude-haiku-5-5).\n" in help_text
     else:
-        assert "Available models" not in description
+        assert source == base_write.parameters["properties"]["source"]
         assert "\nModels: none configured.\n" in help_text
+
+
+def test_workflow_write_description_fits_claude_code_with_a_large_model_catalog() -> None:
+    """A large catalog stays in a copied source schema, outside Claude Code's 2048-character description limit."""
+    models = {
+        f"configured-model-{index:02d}": ModelConfig(provider="anthropic", id="claude-sonnet-5-5")
+        for index in range(64)
+    }
+    base = toolkit_offers(WorkflowTools(), "workflow_write")
+    base_source = dict(base.parameters["properties"]["source"])
+    write = WorkflowTools(runtime_config=Config(models=models)).offered_function(base)
+
+    assert write.description is not None
+    assert len(write.description) <= 2048
+    assert write.description == base.description
+    assert base.parameters["properties"]["source"] == base_source
+    catalog = write.parameters["properties"]["source"]["description"]
+    assert len(catalog) > 2048
+    assert all(f"{name} ({model.id})" in catalog for name, model in models.items())
 
 
 def test_offered_workflow_description_example_is_valid_python(stack: WorkflowStack) -> None:

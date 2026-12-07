@@ -1215,7 +1215,7 @@ agents:
     assert "MindRoom calls main(args)." in guide
     assert "send(to, text)" in guide
     assert "read_peer_messages" in guide
-    assert "Models: default." in guide
+    assert "Models: default (claude-test)." in guide
     assert "Agents you can run with agent_name=: deckhand." in guide
 
     class _FakeProvider:
