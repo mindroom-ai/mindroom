@@ -167,7 +167,7 @@ def _state_events(room: Room) -> list[dict[str, Any]]:
         {
             "type": kind,
             "state_key": key,
-            "sender": key if kind == "m.room.member" else "",
+            "sender": key if kind == "m.room.member" else "@plugin-testing-state:localhost",
             "content": content,
             "origin_server_ts": 0,
         }

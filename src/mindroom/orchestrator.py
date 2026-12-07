@@ -1342,10 +1342,8 @@ class _MultiAgentOrchestrator:
                 set_runtime_ready()
                 self._runtime_ready_event.set()
                 self.turn_recovery.schedule()
-                defer_service_bot_ready = (
-                    has_service_bot_ready_hooks(self.hook_registry)
-                    and time.monotonic() < first_sync_deadline
-                    and any(not bot.first_sync_complete for bot in maintenance_bots)
+                defer_service_bot_ready = has_service_bot_ready_hooks(self.hook_registry) and any(
+                    not bot.first_sync_complete for bot in maintenance_bots
                 )
                 emit_service_bot_ready = None if defer_service_bot_ready else service_bot_ready_emission(self)
 
@@ -1372,17 +1370,31 @@ class _MultiAgentOrchestrator:
         deadline: float,
     ) -> Callable[[], Awaitable[None]] | None:
         """Capture service readiness for the live fleet, rechecking for replacements within the startup deadline."""
-        while True:
-            async with apply_lock:
-                if runtime_shutdown_event.is_set() or not has_service_bot_ready_hooks(self.hook_registry):
-                    return None
-                unsynced = [
-                    bot for bot in self._running_bots_for_entities(self.agent_bots) if not bot.first_sync_complete
-                ]
-                if not unsynced or time.monotonic() >= deadline:
-                    return service_bot_ready_emission(self)
-            if not await self._wait_for_bot_first_syncs(runtime_shutdown_event, unsynced, deadline=deadline):
-                return None
+        emission: Callable[[], Awaitable[None]] | None = None
+
+        async def wait_and_capture() -> None:
+            nonlocal emission
+            while True:
+                async with apply_lock:
+                    if runtime_shutdown_event.is_set() or not has_service_bot_ready_hooks(self.hook_registry):
+                        return
+                    unsynced = [
+                        bot for bot in self._running_bots_for_entities(self.agent_bots) if not bot.first_sync_complete
+                    ]
+                    if not unsynced or time.monotonic() >= deadline:
+                        if unsynced:
+                            logger.warning(
+                                "service_bot_ready_first_sync_timeout",
+                                unsynced_count=len(unsynced),
+                                unsynced_bots=sorted(bot.agent_name for bot in unsynced),
+                            )
+                        emission = service_bot_ready_emission(self)
+                        return
+                await self._wait_for_bots_first_sync(unsynced, deadline)
+
+        if not await self._wait_for_startup_step(runtime_shutdown_event, wait_and_capture()):
+            return None
+        return emission
 
     def _first_sync_deadline(self) -> float:
         return time.monotonic() + matrix_sync_startup_timeout_seconds(self.runtime_paths)

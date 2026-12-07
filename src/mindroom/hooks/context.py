@@ -547,14 +547,20 @@ class HookContext:
             self.logger.warning("send_message called but no sender registered")
             return None
         resolved_extra_content = dict(extra_content or {})
-        resolved_extra_content.pop(ORIGINAL_SENDER_KEY, None)
         envelope = message_envelope_for_hook_context(self)
         if envelope is not None and envelope.origin.restrictions.is_restricted:
             restamp_derived_turn_restrictions(resolved_extra_content, envelope.origin.restrictions)
         if effective_requester_id is None and trigger_dispatch:
             effective_requester_id = mindroom_user_id(self.config, self.runtime_paths)
-        if effective_requester_id:
-            resolved_extra_content[ORIGINAL_SENDER_KEY] = effective_requester_id
+        # A Matrix edit's replacement content becomes the visible message after applying the edit.
+        layers = [resolved_extra_content]
+        if isinstance(replacement := resolved_extra_content.get("m.new_content"), dict):
+            resolved_extra_content["m.new_content"] = inner = dict(replacement)
+            layers.append(inner)
+        for layer in layers:
+            layer.pop(ORIGINAL_SENDER_KEY, None)
+            if effective_requester_id:
+                layer[ORIGINAL_SENDER_KEY] = effective_requester_id
         resolved_extra_content[HOOK_MESSAGE_RECEIVED_DEPTH_KEY] = _message_received_depth_for_hook_send(self)
         return await self.message_sender(
             room_id,

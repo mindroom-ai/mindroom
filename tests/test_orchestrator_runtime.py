@@ -6580,16 +6580,16 @@ async def test_service_ready_waits_for_a_replacement_bots_first_sync(tmp_path: P
     waits: asyncio.Queue[tuple[list[AgentBot], float | None]] = asyncio.Queue()
     emitted = asyncio.Event()
     joined: list[tuple[str, ...]] = []
-    wait_for_sync = orchestrator._wait_for_bot_first_syncs
+    wait_for_sync = orchestrator._wait_for_bots_first_sync
 
     @hook(EVENT_BOT_READY, scope="service")
     async def on_ready(ctx: AgentLifecycleContext) -> None:
         joined.append(ctx.joined_room_ids)
         emitted.set()
 
-    async def track_wait(shutdown: asyncio.Event, bots: list[AgentBot], *, deadline: float | None = None) -> bool:
+    async def track_wait(bots: list[AgentBot], deadline: float | None = None) -> None:
         waits.put_nowait((bots, deadline))
-        return await wait_for_sync(shutdown, bots, deadline=deadline)
+        await wait_for_sync(bots, deadline)
 
     async def replace_bot() -> None:
         original.running = False
@@ -6599,7 +6599,7 @@ async def test_service_ready_waits_for_a_replacement_bots_first_sync(tmp_path: P
     with (
         _matrix_free_startup(orchestrator),
         patch.object(orchestrator.agent_reply_memberships, "needs_refresh", return_value=refresh),
-        patch.object(orchestrator, "_wait_for_bot_first_syncs", side_effect=track_wait),
+        patch.object(orchestrator, "_wait_for_bots_first_sync", side_effect=track_wait),
     ):
         runtime = asyncio.create_task(orchestrator.start())
         try:
@@ -6622,6 +6622,67 @@ async def test_service_ready_waits_for_a_replacement_bots_first_sync(tmp_path: P
         finally:
             await orchestrator.stop()
             await asyncio.wait_for(runtime, SETTLE_TIMEOUT_SECONDS)
+
+
+@pytest.mark.asyncio
+async def test_shutdown_interrupts_service_ready_capture_blocked_on_apply_lock(tmp_path: Path) -> None:
+    """Shutdown cancels the deferred capture even if a reload still holds the apply lock."""
+    orchestrator, _config, _bot = _startup_waiting_for_first_sync(tmp_path)
+    apply_lock, shutdown, waiting_for_lock = asyncio.Lock(), asyncio.Event(), asyncio.Event()
+    acquire = apply_lock.acquire
+
+    async def track_acquire() -> bool:
+        waiting_for_lock.set()
+        return await acquire()
+
+    async with apply_lock:
+        with patch.object(apply_lock, "acquire", side_effect=track_acquire):
+            capture = asyncio.create_task(
+                orchestrator._capture_service_bot_ready_after_first_syncs(
+                    shutdown,
+                    apply_lock,
+                    deadline=orchestrator._first_sync_deadline(),
+                ),
+            )
+            try:
+                await asyncio.wait_for(waiting_for_lock.wait(), SETTLE_TIMEOUT_SECONDS)
+                assert not capture.done()
+                shutdown.set()
+                assert await asyncio.wait_for(capture, SETTLE_TIMEOUT_SECONDS) is None
+                assert apply_lock.locked()
+            finally:
+                capture.cancel()
+                await asyncio.gather(capture, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_service_ready_capture_logs_unsynced_bots_at_the_deadline(tmp_path: Path) -> None:
+    """Expiration emits a warning and still permits the service hook to run."""
+    orchestrator, _config, _bot = _startup_waiting_for_first_sync(tmp_path)
+    emitted = asyncio.Event()
+
+    @hook(EVENT_BOT_READY, scope="service")
+    async def on_ready(_ctx: AgentLifecycleContext) -> None:
+        emitted.set()
+
+    orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([_hook_plugin("test-plugin", [on_ready])])
+    with capture_logs() as logs:
+        emit = await orchestrator._capture_service_bot_ready_after_first_syncs(
+            asyncio.Event(),
+            asyncio.Lock(),
+            deadline=float("-inf"),
+        )
+    assert emit is not None
+    await emit()
+    assert emitted.is_set()
+    assert logs == [
+        {
+            "event": "service_bot_ready_first_sync_timeout",
+            "log_level": "warning",
+            "unsynced_count": 1,
+            "unsynced_bots": ["general"],
+        },
+    ]
 
 
 @pytest.mark.asyncio

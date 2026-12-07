@@ -116,6 +116,7 @@ A hook with `rooms` set never fires for `config:reloaded` or for custom events e
   `agents` cannot be set with this scope.
 - `"service"` runs the hook once per MindRoom process and is accepted only on `bot:ready` and `config:reloaded`.
   A service-scoped `bot:ready` hook runs once when MindRoom has started, not once per agent, and its `ctx.rooms` lists every configured room and `ctx.joined_room_ids` every room an agent, a team, or MindRoom's own account is in.
+  It waits for the bots' first sync, up to the startup sync timeout, and may run after `config:reloaded` if the config changes while bots are still syncing.
   Its `ctx.entity_name` and `ctx.entity_type` are both `"router"`.
   `agents` cannot be set with this scope.
 
@@ -721,9 +722,10 @@ ResponseResult(
 
 **`await ctx.send_message(room_id, text, *, thread_id=None, extra_content=None, trigger_dispatch=False, mentions=None, wake_mentioned=True, requester_id=None)`** sends a Matrix message and returns its event ID, or `None` when no sender is available.
 
-- For contexts that come from a message, the original human or configured bot-account requester is carried along, so routing, permissions, and memory attribution use that requester rather than the relaying bot.
+- Message, tool, schedule, reaction, approval, and compaction hooks preserve the requester already attached to their context, when present, so routing, permissions, and memory attribution use that requester rather than the relaying bot.
 - A hook without an existing requester can pass the Matrix user ID of a human or configured bot account as `requester_id`, for example when resuming work for a requester it previously authenticated.
-  Passing a different requester when the context already has one raises `ValueError`, and `extra_content` cannot set the requester.
+  Passing a different requester when the context already has one raises `ValueError`.
+  Caller-supplied `ORIGINAL_SENDER_KEY` (`com.mindroom.original_sender`) is ignored both in `extra_content` and in a Matrix edit's `m.new_content`.
 - In `schedule:fired`, omitting `thread_id` posts to `ctx.thread_id`, while an explicit `thread_id=None` posts at room level.
 - A plain send triggers agents only when it would as a normal message, for example when it mentions an agent.
 - `@name` mentions of agents and teams in `text` mention them, unless `mentions` lists the Matrix user IDs of everyone the message mentions.

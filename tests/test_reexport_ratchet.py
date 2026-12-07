@@ -50,7 +50,6 @@ def test_hooks_facade_exposes_only_supported_symbols() -> None:
         "TurnIntent",
         "TurnOrigin",
         "TurnTrust",
-        "build_hook_room_state_events_querier",
         "emit",
         "hook",
     }

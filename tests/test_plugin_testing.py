@@ -257,15 +257,27 @@ async def test_message_fires_the_hook_whose_send_lands_in_the_room(tmp_path: Pat
             rooms.append(plugin.add_room(ROOM, members={ALICE: "Alice"}))
             message = await plugin.fire("message:received", agent="helper", sender=ALICE, room=ROOM, body="hi")
             assert isinstance(message, MessageReceivedContext)
-            members = await message.query_room_state_events(ROOM, "m.room.member")
-            assert members is not None
-            assert members[ALICE].sender == ALICE
             messages.append(message)
 
     threaded, room_level = (room.sent for room in rooms)
     assert [(sent.text, sent.source) for sent in threaded] == [("Got: hi (shared)", "greeter:message:received")]
     assert threaded[0].thread_id == messages[0].envelope.source_event_id
     assert [sent.thread_id for sent in room_level] == [None]
+
+
+@pytest.mark.asyncio
+async def test_hook_reads_room_state_event_senders(plugin: LoadedPlugin) -> None:
+    """Membership keeps the member as sender; other state has a valid synthetic Matrix sender."""
+    plugin.add_room(ROOM, members={ALICE: "Alice"}, power_levels={"users": {ALICE: 100}})
+    ctx = await plugin.fire("message:received", agent="helper", sender=ALICE, room=ROOM, body="hi")
+    assert isinstance(ctx, MessageReceivedContext)
+    members = await ctx.query_room_state_events(ROOM, "m.room.member")
+    assert members is not None
+    assert members[ALICE].sender == ALICE
+    for event_type in ("m.room.power_levels", "m.room.history_visibility"):
+        events = await ctx.query_room_state_events(ROOM, event_type)
+        assert events is not None
+        assert events[""].sender == "@plugin-testing-state:localhost"
 
 
 @pytest.mark.asyncio

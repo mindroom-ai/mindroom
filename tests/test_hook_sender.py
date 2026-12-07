@@ -67,6 +67,7 @@ from mindroom.hooks.types import (
 from mindroom.hooks.types import HookMessageSender as SenderAlias
 from mindroom.inbound_turn_normalizer import DispatchPayload
 from mindroom.logging_config import get_logger
+from mindroom.matrix.client_visible_messages import resolve_latest_visible_messages
 from mindroom.matrix.provenance import stamped
 from mindroom.matrix.state import MatrixState
 from mindroom.matrix.users import INTERNAL_USER_ACCOUNT_KEY, AgentMatrixUser
@@ -488,6 +489,51 @@ async def test_hook_send_cannot_override_context_requester(tmp_path: Path) -> No
     assert await ctx.send_message(room_id, "continue", requester_id=requester, extra_content=extra) == "$hook"
     assert sender.await_args.args[4][ORIGINAL_SENDER_KEY] == requester
     assert extra == {ORIGINAL_SENDER_KEY: "@different:localhost"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_requester", [True, False], ids=["intrinsic-requester", "no-requester"])
+async def test_hook_edit_cannot_spoof_requester_in_replacement_content(tmp_path: Path, has_requester: bool) -> None:
+    """The sent edit and the folded visible message both use only the hook's effective requester."""
+    message_context = _message_received_context(tmp_path)
+    room_id = message_context.envelope.room_id
+    requester = message_context.envelope.requester_id if has_requester else None
+    ctx = (
+        message_context
+        if has_requester
+        else HookContext(EVENT_AGENT_STARTED, message_context.config, message_context.runtime_paths, "hook-edit")
+    )
+    client = make_matrix_client_mock()
+    ctx.message_sender = build_hook_message_sender(
+        client,
+        ctx.config,
+        ctx.runtime_paths,
+        conversation_reader=make_conversation_reader_mock(),
+    )
+    forged = "@different:localhost"
+    replacement = {"body": "updated", "msgtype": "m.text", ORIGINAL_SENDER_KEY: forged}
+    extra = {
+        ORIGINAL_SENDER_KEY: forged,
+        "m.new_content": replacement,
+        "m.relates_to": {"rel_type": "m.replace", "event_id": "$original"},
+    }
+    send = AsyncMock(return_value=delivered_matrix_event("$edit"))
+    with patch("mindroom.hooks.sender.send_matrix_message", send):
+        assert await ctx.send_message(room_id, "* updated", extra_content=extra) == "$edit"
+    wire = stamped(send.await_args.args[2], send.await_args.kwargs["provenance"])
+    matrix_sender = "@mindroom_code:localhost"
+    edit = nio.RoomMessageText.from_dict(
+        {"event_id": "$edit", "sender": matrix_sender, "origin_server_ts": 100, "content": wire},
+    )
+    visible = await resolve_latest_visible_messages([edit], client, trusted_sender_ids={matrix_sender})
+    assert visible["$original"].body == "updated"
+    for layer in (wire, wire["m.new_content"], visible["$original"].content):
+        if requester is None:
+            assert ORIGINAL_SENDER_KEY not in layer
+        else:
+            assert layer[ORIGINAL_SENDER_KEY] == requester
+    assert extra[ORIGINAL_SENDER_KEY] == forged
+    assert replacement[ORIGINAL_SENDER_KEY] == forged
 
 
 @pytest.mark.asyncio
