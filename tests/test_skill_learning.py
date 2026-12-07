@@ -101,7 +101,7 @@ from mindroom.turn_origin import TurnIntent
 from mindroom.usage.stats import collect_admin_usage
 from tests.conftest import bind_runtime_paths, delete_runs, install_model_providers, request_envelope, seed_session
 from tests.fakes.request_sizing import PlainRequestSizing
-from tests.fakes.scripted_model import ScriptedModel, answer, tool_call, usage
+from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call, usage
 from tests.fakes.token_counter import fake_token_counter
 from tests.reply_turn_helpers import runner_for
 from tests.tool_job_helpers import NewerMessageWaits
@@ -367,11 +367,11 @@ async def _review(
     *,
     after_run_id: str | None = None,
     progress: ReviewProgress | None = None,
-) -> None:
+) -> bool:
     """Exercise the editor directly with the seeded conversation, bypassing the scheduling gate."""
     session = create_session_storage("mind", config, paths, execution_identity=None).load_session("session")
     assert session is not None
-    await review_conversation(
+    return await review_conversation(
         config=config,
         runtime_paths=paths,
         agent_name="mind",
@@ -838,7 +838,7 @@ async def test_bot_messages_are_never_human_corrections(
     runner = _runner(paths)
     assert await _finish_turn(runner, config, run_id="r1") is None
     assert await _finish_turn(runner, config, run_id="r2") is None
-    review = AsyncMock()
+    review = AsyncMock(return_value=True)
     monkeypatch.setattr(runner_module, "review_conversation", review)
     task = await _finish_turn(runner, config, run_id="r3")
     assert task is not None
@@ -894,7 +894,7 @@ async def test_bot_only_turns_cannot_contribute_evidence_or_advance_watermarks(
     assert p3_signals([bot_turn, bot_edit], is_human_sender=is_human) == ()
     assert p3_signals([bot_turn, human_turn], is_human_sender=is_human) == ("human_correction",)
     _seed(config, paths, bot_turn, bot_edit, human_turn)
-    review = AsyncMock()
+    review = AsyncMock(return_value=True)
     monkeypatch.setattr(runner_module, "review_conversation", review)
     runner = _runner(paths)
     assert await _finish_turn(runner, config, run_id="bot") is None
@@ -1028,7 +1028,7 @@ async def test_optional_triage_fails_closed_and_labels_the_hypothesis(
     )
     editor = _model()
     install_model_providers(monkeypatch, {"default": editor, "filter": triage})
-    await _review(config, paths, after_run_id="r1")
+    assert await _review(config, paths, after_run_id="r1") is (response in {"NO_OP", "UPDATE"})
     [request] = triage.requests
     assert not request.tools
     assert request.output_schema is not None
@@ -1171,7 +1171,7 @@ async def test_review_watermarks_and_cooldowns_evict_the_oldest_updated_scope(
     config, paths = _learner(tmp_path)
     config.agents["mind"].skill_learning.cooldown_seconds = 0
     monkeypatch.setattr(runner_module, "_MAX_PENDING_CONVERSATIONS", 2)
-    monkeypatch.setattr(runner_module, "review_conversation", AsyncMock())
+    monkeypatch.setattr(runner_module, "review_conversation", AsyncMock(return_value=True))
     runner = _runner(paths)
     _seed(config, paths, _correction("a1"), _correction("a2"), session_id="a")
     _seed(config, paths, _correction("b1"), session_id="b")
@@ -1207,7 +1207,7 @@ async def test_turn_end_p3_gate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     assert p3_signals([run]) == (() if signal == "routine" else (signal,))
     _seed(config, paths, run)
     runner = _runner(paths)
-    review = AsyncMock()
+    review = AsyncMock(return_value=True)
     monkeypatch.setattr(runner_module, "review_conversation", review)
     task = await _finish_turn(runner, config)
     if signal == "routine":
@@ -1239,10 +1239,11 @@ async def test_only_background_candidates_load_session_history(
         loads.append(session_id)
         return load_session(storage, session_id)
 
-    async def review(*, transcript: str, **_kwargs: object) -> None:
+    async def review(*, transcript: str, **_kwargs: object) -> bool:
         assert "Session: 2 turns." in transcript  # Don't review turns after the run that qualified.
         started.set()
         await release.wait()
+        return True
 
     monkeypatch.setattr(ConversationStore, "load_session", load)
     monkeypatch.setattr(runner_module, "review_conversation", review)
@@ -1276,7 +1277,7 @@ async def test_retry_cue_requires_an_interrupted_run_in_history(
     prior = replace(_tool_turn("r1"), status=status)
     retry = _run("r2", Message(role="user", content="Try again, please."), _answered("OK."))
     _seed(config, paths, prior, retry, _tool_turn("r3"))
-    review = AsyncMock()
+    review = AsyncMock(return_value=True)
     monkeypatch.setattr(runner_module, "review_conversation", review)
     runner = _runner(paths)
     task = await _finish_turn(runner, config, run_id="r2")
@@ -1320,7 +1321,7 @@ async def test_repetition_after_interruption_schedules_review_without_a_foregrou
     _seed(config, paths, prior, current, _tool_turn("later"))
     load = MagicMock(side_effect=ConversationStore.load_session)
     monkeypatch.setattr(ConversationStore, "load_session", lambda storage, session_id: load(storage, session_id))
-    review = AsyncMock()
+    review = AsyncMock(return_value=True)
     monkeypatch.setattr(runner_module, "review_conversation", review)
 
     task = await _finish_turn(_runner(paths), config, run_id="r2")
@@ -1344,7 +1345,7 @@ async def test_separate_turn_errors_and_recovery_qualify_together(
     success = Message(role="tool", tool_name="check", content="Recovered.")
     first, second = _run("r1", failure), _run("r2", failure, success)
     _seed(config, paths, first, second)
-    review = AsyncMock()
+    review = AsyncMock(return_value=True)
     monkeypatch.setattr(runner_module, "review_conversation", review)
     runner = _runner(paths)
     assert await _finish_turn(runner, config, run_id="r1") is None
@@ -1386,7 +1387,7 @@ async def test_cooldown_survives_no_op_failure_and_timeout(
     clock = MagicMock()
     clock.monotonic.return_value = 100.0
     monkeypatch.setattr(runner_module, "time", clock)
-    review = AsyncMock(side_effect=outcome)
+    review = AsyncMock(return_value=True, side_effect=outcome)
     monkeypatch.setattr(runner_module, "review_conversation", review)
     compaction = AsyncMock(return_value=AutoCompactionOutcome("none"))
     monkeypatch.setattr(runner_module, "compact_recent_oversized_skill", compaction)
@@ -1425,7 +1426,7 @@ async def test_cooldown_is_per_conversation_and_private_instance_not_requester(
     """Shared threads have one cooldown; separate sessions and private instances have their own."""
     config, paths = _learner(tmp_path, private=private)
     runner = _runner(paths)
-    monkeypatch.setattr(runner_module, "review_conversation", AsyncMock())
+    monkeypatch.setattr(runner_module, "review_conversation", AsyncMock(return_value=True))
     _seed(config, paths, _correction("r1"), identity=ALICE)
     first = await _finish_turn(runner, config, identity=ALICE)
     assert first is not None
@@ -1628,7 +1629,7 @@ async def test_a_review_bills_discarded_output_even_without_retained_messages(
     )
     install_model_providers(monkeypatch, {"default": model})
 
-    await _review(config, paths)
+    assert await _review(config, paths) is retry
 
     assert len(model.requests) == (2 if retry else 1)
     if retry:
@@ -2312,8 +2313,9 @@ async def test_correction_during_cooldown_survives_notify_reload(
     clock.monotonic.return_value = 100.0
     monkeypatch.setattr(runner_module, "time", clock)
 
-    async def track_change(*, progress: ReviewProgress, **_kwargs: object) -> None:
+    async def track_change(*, progress: ReviewProgress, **_kwargs: object) -> bool:
         progress.changes["deploy-checks"] = "created"
+        return True
 
     review = AsyncMock(side_effect=track_change)
     send = AsyncMock(return_value=object())
@@ -2359,7 +2361,7 @@ async def test_superseded_review_retries_its_evidence_without_cooldown(
         started.set()
         await asyncio.Future()
 
-    review = AsyncMock(side_effect=block_first_review if while_running else None)
+    review = AsyncMock(return_value=True, side_effect=block_first_review if while_running else None)
     monkeypatch.setattr(runner_module, "review_conversation", review)
     runner = _runner(paths)
     task = await _finish_turn(runner, config)
@@ -2567,8 +2569,9 @@ async def test_invalidation_drains_earned_notices_before_they_send(
             await release.wait()
         return thread_id
 
-    async def review(*, progress: ReviewProgress, **_kwargs: object) -> None:
+    async def review(*, progress: ReviewProgress, **_kwargs: object) -> bool:
         progress.changes["deploy-checks"] = "created"
+        return True
 
     runner = _runner(paths, object())
     send = AsyncMock(return_value=object())
@@ -2621,8 +2624,9 @@ async def test_notice_send_guard_rechecks_lifetime_after_matrix_preparation(
     runner = _runner(paths, client)
     preparing, release = asyncio.Event(), asyncio.Event()
 
-    async def review(*, progress: ReviewProgress, **_kwargs: object) -> None:
+    async def review(*, progress: ReviewProgress, **_kwargs: object) -> bool:
         progress.changes["deploy-checks"] = "created"
+        return True
 
     async def prepare(_client: object, _room_id: str, content: dict[str, Any], **_kwargs: object) -> dict[str, Any]:
         preparing.set()
@@ -3177,6 +3181,45 @@ async def test_post_review_compaction_is_not_scheduled_when_review_exceeds_its_b
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("landed_edit", [False, True], ids=["no-retained-reply", "landed-edit"])
+async def test_post_review_compaction_after_a_budget_hook_stop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    landed_edit: bool,
+) -> None:
+    """A budget stop only blocks compaction when the review retained neither a reply nor an edit."""
+    config, paths = _learner(tmp_path, context_window=12_000)
+    metrics = usage(9_000, 30)
+    first_turn = (
+        calls(
+            tool_call("skill_manage", "create", action="create", name="deploy-checks", content=LEARNED),
+            metrics=metrics,
+        )
+        if landed_edit
+        else [
+            UsageReported(metrics),
+            TurnCompleted(
+                message=Message(role="assistant", reasoning_content="Thinking...", metrics=metrics),
+                stop_reason="output_limit",
+            ),
+        ]
+    )
+    model = ScriptedModel([first_turn])
+    install_model_providers(monkeypatch, {"default": model})
+    compact = AsyncMock(return_value=AutoCompactionOutcome("none"))
+    monkeypatch.setattr(runner_module, "compact_recent_oversized_skill", compact)
+    runner = _runner(paths)
+
+    await _complete_compaction_review(runner, config, "first")
+    await asyncio.gather(*(task for _, task in runner._compactions.values()))
+
+    assert len(model.requests) == 1
+    assert (_skills_root(config, paths) / "deploy-checks" / "SKILL.md").is_file() is landed_edit
+    assert compact.await_count == int(landed_edit)
+
+
+@pytest.mark.asyncio
 async def test_post_review_compaction_shares_workspace_cooldown_and_clears_backoff_on_reload(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -3189,7 +3232,7 @@ async def test_post_review_compaction_shares_workspace_cooldown_and_clears_backo
     runner = _runner(paths, client=object())
     clock = MagicMock()
     monkeypatch.setattr(runner_module, "time", clock)
-    monkeypatch.setattr(runner_module, "review_conversation", AsyncMock())
+    monkeypatch.setattr(runner_module, "review_conversation", AsyncMock(return_value=True))
     notice = AsyncMock()
     monkeypatch.setattr(runner_module, "send_message_result", notice)
     outcomes = iter(
@@ -3272,7 +3315,7 @@ async def test_shutdown_fences_and_drains_compaction_preparation(
         "_prepare_auto_compaction",
         _pause_compaction_step(auto_compact._prepare_auto_compaction, preparing, release),
     )
-    monkeypatch.setattr(runner_module, "review_conversation", AsyncMock())
+    monkeypatch.setattr(runner_module, "review_conversation", AsyncMock(return_value=True))
     await _complete_compaction_review(runner, config, "first")
     [(_, task)] = runner._compactions.values()
     try:
@@ -3313,7 +3356,7 @@ async def test_reload_drains_applied_compaction_and_preserves_workspace_cooldown
         [answer(_compaction_reply(name).model_dump_json()) for name in ("deploy-checks", "weekly-checks")],
     )
     install_model_providers(monkeypatch, {"default": model})
-    review = AsyncMock()
+    review = AsyncMock(return_value=True)
     logger = MagicMock()
     clock = MagicMock()
     clock.monotonic.return_value = 100
@@ -3373,7 +3416,7 @@ async def test_larger_context_thread_retries_a_truncation_skip_in_the_same_works
     short = ScriptedModel([])
     long = ScriptedModel([answer(_compaction_reply().model_dump_json())])
     install_model_providers(monkeypatch, {"short": short, "default": long})
-    monkeypatch.setattr(runner_module, "review_conversation", AsyncMock())
+    monkeypatch.setattr(runner_module, "review_conversation", AsyncMock(return_value=True))
 
     await _complete_compaction_review(runner, config, "short", identity=ALICE)
     await asyncio.gather(*(task for _, task in runner._compactions.values()))
@@ -3411,7 +3454,7 @@ async def test_invalidation_cancels_and_drains_compaction_but_a_new_turn_does_no
         pytest.fail("Compaction was not cancelled")
 
     compact = AsyncMock(side_effect=blocked)
-    monkeypatch.setattr(runner_module, "review_conversation", AsyncMock())
+    monkeypatch.setattr(runner_module, "review_conversation", AsyncMock(return_value=True))
     monkeypatch.setattr(runner_module, "compact_recent_oversized_skill", compact)
     for session in ("first", "second"):
         _seed(config, paths, _correction(session), session_id=session)

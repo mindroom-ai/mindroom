@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import errno
 import os
-import re
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -13,14 +12,12 @@ from functools import partial
 from sqlite3 import Error as SQLiteError
 from typing import TYPE_CHECKING, Literal
 
-from mindroom.agent_loop.helper import complete_prompt
 from mindroom.ai_policy import AIPolicyError, with_agent_ai_policy_scope
 from mindroom.background_tasks import run_blocking_until_complete, run_coroutine_until_complete
 from mindroom.helper_usage import HelperUsageOwner, record_helper_usage
 from mindroom.llm.errors import ProviderError
 from mindroom.logging_config import get_logger
 from mindroom.path_confinement import open_directory_within_root
-from mindroom.providers import registry as provider_registry
 from mindroom.redaction import redact_sensitive_text
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.skill_learning import compact
@@ -45,8 +42,6 @@ __all__ = ["AUTO_COMPACTION_COOLDOWN_SECONDS", "AutoCompactionOutcome", "compact
 
 logger = get_logger(__name__)
 AUTO_COMPACTION_COOLDOWN_SECONDS = 86_400
-_AUTO_BACKUP_KEEP = 5
-_BACKUP_STAMP = re.compile(r"[0-9]{8}T[0-9]{12}Z")
 
 
 @dataclass
@@ -78,7 +73,6 @@ class _PreparedSkill:
 def _has_recent_auto_backup(root_fd: int, now: datetime) -> bool:
     """Use auto backup timestamps as the workspace's durable cooldown marker."""
     cutoff = now - timedelta(seconds=AUTO_COMPACTION_COOLDOWN_SECONDS)
-    stamp_format = compact.BACKUP_STAMP_FORMAT
     with suppress(FileNotFoundError), open_directory_within_root(root_fd, compact.AUTO_BACKUP_DIR) as auto_fd:
         skills = workspace_entry_names(auto_fd, directories=True)
         if not skills.complete:
@@ -91,25 +85,9 @@ def _has_recent_auto_backup(root_fd: int, now: datetime) -> bool:
                     logger.warning("Cannot verify auto compaction cooldown: too many backups", directory=directory)
                     return True
                 for name in stamps.names:
-                    if not _BACKUP_STAMP.fullmatch(name):
-                        continue
-                    with suppress(ValueError):
-                        stamp = datetime.strptime(name, stamp_format).replace(tzinfo=UTC)
-                        if cutoff < stamp <= now and stamp.strftime(stamp_format) == name:
-                            return True
+                    if (stamp := compact.parse_backup_stamp(name)) is not None and cutoff < stamp <= now:
+                        return True
     return False
-
-
-def _prune_auto_backups(root_fd: int, directory: str) -> None:
-    path = f"{compact.AUTO_BACKUP_DIR}/{directory}"
-    with suppress(OSError), open_directory_within_root(root_fd, path) as backups_fd:
-        entries = workspace_entry_names(backups_fd, directories=True)
-        if not entries.complete:
-            return
-        stamps = [name for name in entries.names if _BACKUP_STAMP.fullmatch(name)]
-        for stamp in stamps[:-_AUTO_BACKUP_KEEP]:
-            with suppress(OSError, SkillEditError):
-                compact.remove_backup_tree(backups_fd, stamp)
 
 
 def _apply_auto_replacement(
@@ -125,10 +103,10 @@ def _apply_auto_replacement(
             live_fd = stack.enter_context(open_directory_within_root(root_fd, skill.directory))
         except OSError as exc:
             if exc.errno in {errno.ENOENT, errno.ENOTDIR, errno.ELOOP}:
-                raise SkillEditError(compact.CHANGED_ERROR) from exc
+                raise compact.SkillChangedError from exc
             raise
         if not os.path.samestat(os.fstat(live_fd), skill.dir_stat):
-            raise SkillEditError(compact.CHANGED_ERROR)
+            raise compact.SkillChangedError
         backup = compact.replace_skill_files(
             root_fd,
             live_fd,
@@ -139,7 +117,6 @@ def _apply_auto_replacement(
             skill.markdown,
             auto=True,
             now=now,
-            after_publish_attempt=partial(_prune_auto_backups, root_fd, skill.directory),
         )
         return skills_root / backup
 
@@ -227,16 +204,8 @@ async def compact_recent_oversized_skill(
             outcome.status = "cancelled"
             return outcome
         outcome.name, outcome.directory, outcome.before = prepared.markdown.name, prepared.directory, prepared.before
-        provider = provider_registry.build_model_provider(
-            config,
-            runtime_paths,
-            model_name,
-            execution_identity=identity,
-            purpose="memory",
-        )
-        instructions = (compact.SKILL_COMPACT_PROMPT,)
         answer = await asyncio.wait_for(
-            complete_prompt(provider, prepared.prompt, instructions=instructions, schema=compact.CompactedSkill),
+            compact.request_compaction_plan(config, runtime_paths, model_name, prepared.prompt, identity=identity),
             timeout=timeout_seconds,
         )
         await record_helper_usage(
@@ -278,6 +247,6 @@ async def compact_recent_oversized_skill(
             await run_coroutine_until_complete(apply())
     except (AIPolicyError, ProviderError, OSError, ValueError, SQLiteError) as exc:
         # TimeoutError is an OSError; SkillEditError is a ValueError.
-        outcome.status = "changed" if isinstance(exc, SkillEditError) and str(exc) == compact.CHANGED_ERROR else "error"
+        outcome.status = "changed" if isinstance(exc, compact.SkillChangedError) else "error"
         outcome.error = redact_sensitive_text(str(exc) or type(exc).__name__, max_length=500)
     return outcome

@@ -496,7 +496,7 @@ class SkillReviewRunner:
                 )
             if archived:
                 logger.info("Archived unused learned skills", archived=archived)
-            await asyncio.wait_for(
+            succeeded = await asyncio.wait_for(
                 review_conversation(
                     config=config,
                     runtime_paths=self.runtime_paths,
@@ -526,7 +526,7 @@ class SkillReviewRunner:
                 self._notices[task] = scope.agent
                 task.add_done_callback(lambda done: self._notices.pop(done, None))
         logger.info("Skill review finished", changed=sorted(progress.changes))
-        return None if progress.failed else skills_root
+        return skills_root if succeeded else None
 
     async def _notify(self, scope: _ReviewScope, progress: ReviewProgress, lifetime: object) -> None:
         """Tell the conversation which skills its review changed, like Hermes' self-improvement summary."""

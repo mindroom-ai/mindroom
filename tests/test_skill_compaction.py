@@ -33,7 +33,7 @@ from mindroom.skill_learning.auto_compact import (
     AutoCompactionOutcome,
     compact_recent_oversized_skill,
 )
-from mindroom.skill_learning.compact import BACKUP_STAMP_FORMAT, CompactedSkill, CompactedSupportFile, compact_skills
+from mindroom.skill_learning.compact import CompactedSkill, CompactedSupportFile, compact_skills
 from mindroom.skill_learning.library import MAX_LEARNED_SKILL_TOTAL_BYTES, MAX_LEARNED_SUPPORT_FILE_CHARS
 from mindroom.skill_learning.tools import SkillChange, manage_skill_in_chat
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, build_requester_execution_identity
@@ -50,6 +50,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
 
 _NOW = datetime(2026, 12, 1, tzinfo=UTC)
+_STAMP_FORMAT = "%Y%m%dT%H%M%S%fZ"
 _IDENTITY = ToolExecutionIdentity("matrix", "helper", "@user:example.test", "!room:example.test", None, None, "session")
 
 
@@ -817,7 +818,7 @@ async def test_auto_compacts_only_the_hottest_eligible_skill_and_prunes_its_back
     assert len(model.requests) == 1
     assert result.backup_path is not None
     assert result.backup_path.parent == auto_backups
-    assert result.backup_path.name == _NOW.strftime(BACKUP_STAMP_FORMAT)
+    assert result.backup_path.name == _NOW.strftime(_STAMP_FORMAT)
     assert (result.backup_path / "SKILL.md").read_bytes() == before["deploy-checks/SKILL.md"]
     assert sorted(p.name for p in auto_backups.iterdir()) == [
         *(f"202001{day:02d}T000000000000Z" for day in range(4, 8)),
@@ -867,7 +868,7 @@ async def test_auto_backup_enforces_workspace_cooldown_across_fresh_attempts(
     assert len(first_model.requests) == 1
 
     eligible_at = _NOW + timedelta(seconds=AUTO_COMPACTION_COOLDOWN_SECONDS)
-    future_stamp = (eligible_at + timedelta(days=1)).strftime(BACKUP_STAMP_FORMAT)
+    future_stamp = (eligible_at + timedelta(days=1)).strftime(_STAMP_FORMAT)
     (root / ".backups" / "auto" / "unrelated" / future_stamp).mkdir(parents=True)
     (root / ".backups" / "auto" / "unrelated" / "20261301T000000000000Z").mkdir()
     second_model = _install(monkeypatch, _plan(_markdown("other")))
@@ -893,12 +894,12 @@ async def test_failed_backup_copy_never_evicts_a_complete_auto_backup(
     _use(root, **{"deploy-checks": 0})
     backup_root = root / ".backups" / "auto" / skill.name
     for days in range(1, 6):
-        stamp = (_NOW - timedelta(days=days)).strftime(BACKUP_STAMP_FORMAT)
+        stamp = (_NOW - timedelta(days=days)).strftime(_STAMP_FORMAT)
         backup = backup_root / stamp
         backup.mkdir(parents=True)
         (backup / "SKILL.md").write_text(_markdown(body=f"Previous revision {days}."))
     before = _snapshot(backup_root)
-    incomplete = backup_root / _NOW.strftime(BACKUP_STAMP_FORMAT)
+    incomplete = backup_root / _NOW.strftime(_STAMP_FORMAT)
     failure = OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
 
     def fail_copy(fd: int, filename: str, *, file_mode: int, replace: bool) -> AbstractContextManager[BinaryIO]:
@@ -939,9 +940,47 @@ async def test_auto_prunes_backups_even_when_every_publish_fails(
         assert str(publish_error) in (result.error or "")
         assert (skill / "SKILL.md").read_bytes() == original
         assert len(list(backup_root.iterdir())) == min(count, 5)
-    assert sorted(entry.name for entry in backup_root.iterdir()) == [
-        now.strftime(BACKUP_STAMP_FORMAT) for now in stamps[-5:]
-    ]
+    assert sorted(entry.name for entry in backup_root.iterdir()) == [now.strftime(_STAMP_FORMAT) for now in stamps[-5:]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("publish_fails", [False, True], ids=["applied", "publish-failed"])
+async def test_auto_keeps_the_current_backup_even_with_future_stamps(
+    used_library: _Library,
+    monkeypatch: pytest.MonkeyPatch,
+    publish_fails: bool,
+) -> None:
+    """Clock skew must not delete the complete recovery copy returned or reported by this attempt."""
+    root = used_library.root
+    skill = _skill(root)
+    original = (skill / "SKILL.md").read_bytes()
+    _use(root, **{"deploy-checks": 0})
+    backup_root = root / ".backups" / "auto" / skill.name
+    future_stamps = [(_NOW + timedelta(days=day)).strftime(_STAMP_FORMAT) for day in range(1, 6)]
+    invalid_stamp = "20990230T000000000000Z"
+    for stamp in [*future_stamps, invalid_stamp]:
+        (backup_root / stamp).mkdir(parents=True)
+    publish_error = OSError("Cannot publish replacement")
+    if publish_fails:
+        monkeypatch.setattr(compaction, "_publish_replacement", Mock(side_effect=publish_error))
+    _install(monkeypatch)
+
+    result = await _auto(used_library)
+
+    if publish_fails:
+        assert result.status == "error"
+        assert result.error is not None
+        prefix = "Could not finish applying compaction; restore text files from "
+        assert result.error.startswith(prefix)
+        reported = result.error.removeprefix(prefix).removesuffix(f": {publish_error}")
+        backup = root / reported
+    else:
+        assert result.status == "applied", result.error
+        assert result.backup_path is not None
+        backup = result.backup_path
+    assert backup == backup_root / _NOW.strftime(_STAMP_FORMAT)
+    assert (backup / "SKILL.md").read_bytes() == original
+    assert {entry.name for entry in backup_root.iterdir()} == {backup.name, *future_stamps[1:], invalid_stamp}
 
 
 @pytest.mark.asyncio

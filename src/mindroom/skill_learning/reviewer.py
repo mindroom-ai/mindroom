@@ -37,7 +37,7 @@ from mindroom.tool_system.toolkits import adapt_toolkit
 from mindroom.turn_model import ModelScope, resolve_turn_model
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
     from pathlib import Path
 
     from mindroom.agent_loop.model_loop import LoopState, RequestDecision
@@ -170,7 +170,6 @@ async def _triage(
     owner: HelperUsageOwner,
     limit: int,
     sections: Sequence[tuple[str, str]],
-    progress: ReviewProgress,
 ) -> _TriageDecision | None:
     try:
         model = provider_registry.build_model_provider(
@@ -184,15 +183,9 @@ async def _triage(
         system = join_sections((prompt, output_format_prompt(model.capabilities, _TriageDecision)))
         evidence = _fit_evidence(model, limit, system, output_schema=_TriageDecision, sections=sections)
         if evidence is None:
-            progress.failed = True
             logger.info("Skill review triage prompt exceeds its input budget", budget_tokens=limit)
             return None
-        result = await complete_prompt(
-            model,
-            evidence,
-            instructions=(prompt,),
-            schema=_TriageDecision,
-        )
+        result = await complete_prompt(model, evidence, instructions=(prompt,), schema=_TriageDecision)
         await record_helper_usage(
             result.usage,
             owner=owner,
@@ -200,14 +193,10 @@ async def _triage(
             requester_id=identity.requester_id if identity is not None else None,
         )
     except Exception:
-        progress.failed = True
         logger.exception("Skill review triage failed")
         return None
     decision = result.content
-    if not isinstance(decision, _TriageDecision):
-        progress.failed = True
-        return None
-    return decision if decision.decision == "UPDATE" else None
+    return decision if isinstance(decision, _TriageDecision) else None
 
 
 def _context_tokens(config: Config, model: ModelProvider, model_name: str, metrics: RunMetrics) -> int:
@@ -225,11 +214,18 @@ def _context_tokens(config: Config, model: ModelProvider, model_name: str, metri
     )
 
 
-def _review_hooks(config: Config, model: ModelProvider, model_name: str, metrics: RunMetrics, limit: int) -> LoopHooks:
+def _review_hooks(
+    config: Config,
+    model: ModelProvider,
+    model_name: str,
+    metrics: RunMetrics,
+    limit: int,
+) -> tuple[LoopHooks, Callable[[], bool]]:
     spent = last_reported = last_estimate = 0
+    budget_stopped = False
 
     async def within_budget(state: LoopState) -> RequestDecision:
-        nonlocal spent, last_reported, last_estimate
+        nonlocal spent, last_reported, last_estimate, budget_stopped
         reported = _context_tokens(config, model, model_name, metrics)
         # Charge an estimate for requests whose provider omitted input usage.
         spent += (reported - last_reported) or last_estimate
@@ -237,15 +233,17 @@ def _review_hooks(config: Config, model: ModelProvider, model_name: str, metrics
         last_estimate = model.request_tokens(state.request())
         if spent + last_estimate <= limit:
             return SendRequest()
+        budget_stopped = True
         logger.info("Skill review reached its input budget", budget_tokens=limit, spent_tokens=spent)
         return EndRun()
 
     output_limit = OutputLimitPolicy()
-    return LoopHooks(
+    hooks = LoopHooks(
         before_request=(within_budget,),
         answer_tool_calls=output_limit.answer_tool_calls,
         retry_empty_output=output_limit.retry_empty_output,
     )
+    return hooks, lambda: budget_stopped
 
 
 @with_agent_ai_policy_scope
@@ -259,8 +257,8 @@ async def review_conversation(
     skills_root: Path,
     progress: ReviewProgress,
     transcript: str,
-) -> None:
-    """Review qualified conversation evidence, recording each skill write as it lands."""
+) -> bool:
+    """Report whether the review succeeded, recording each skill write as it lands."""
     storage = partial(create_session_storage, agent_name, config, runtime_paths, execution_identity=identity)
 
     standing = await asyncio.to_thread(build_standing_context_index, config, skills_root.parent, agent_name)
@@ -276,20 +274,13 @@ async def review_conversation(
     ]
     settings = config.agents[agent_name].skill_learning
     owner = HelperUsageOwner(storage_factory=storage, session_id=session_id)
-    if settings.triage_model is not None:
-        triage_limit = _input_limit(config, settings.triage_model, settings.max_input_tokens)
-        hypothesis = await _triage(
-            config,
-            runtime_paths,
-            settings.triage_model,
-            identity,
-            owner,
-            triage_limit,
-            sections,
-            progress,
-        )
+    if (triage_model := settings.triage_model) is not None:
+        triage_limit = _input_limit(config, triage_model, settings.max_input_tokens)
+        hypothesis = await _triage(config, runtime_paths, triage_model, identity, owner, triage_limit, sections)
         if hypothesis is None:
-            return
+            return False
+        if hypothesis.decision == "NO_OP":
+            return True
         proposed = redact_sensitive_text(
             (
                 f"Category: {hypothesis.category}\nTarget: {hypothesis.target_skill or '(none)'}"
@@ -319,13 +310,13 @@ async def review_conversation(
         if evidence is not None:
             break
     if evidence is None:
-        progress.failed = True
         logger.info("Skill review editor prompt exceeds its input budget", budget_tokens=limit)
-        return
+        return False
     messages = [Message(role="system", content=system)] if system else []
     messages.append(Message(role="user", content=evidence))
     initial_messages = len(messages)
     metrics = RunMetrics()
+    hooks, budget_stopped = _review_hooks(config, model, model_name, metrics, limit)
     record = RunRecord(
         run_id=uuid4().hex,
         session_id=session_id,
@@ -341,7 +332,7 @@ async def review_conversation(
             prepared_tools,
             record=record,
             run=RunContext(run_id=record.run_id, session=UnstoredSession(session_id)),
-            hooks=_review_hooks(config, model, model_name, metrics, limit),
+            hooks=hooks,
             max_tool_calls_per_turn=settings.max_tool_calls,
             request_template=replace(EMPTY_REQUEST, overrides=RequestOverrides(prompt_cache_ttl="5m")),
         ):
@@ -362,3 +353,4 @@ async def review_conversation(
         input_tokens=_context_tokens(config, model, model_name, metrics),
         cache_read_tokens=metrics.tokens.cache_read_tokens,
     )
+    return not (budget_stopped() and not progress.changes and not messages[initial_messages:])

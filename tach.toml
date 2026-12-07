@@ -16009,14 +16009,12 @@ visibility = ["mindroom.cli.skills", "mindroom.skill_learning.auto_compact"]
 [[modules]]
 path = "mindroom.skill_learning.auto_compact"
 depends_on = [
-    "mindroom.agent_loop.helper",
     "mindroom.ai_policy",
     "mindroom.background_tasks",
     "mindroom.helper_usage",
     "mindroom.llm",
     "mindroom.logging_config",
     "mindroom.path_confinement",
-    "mindroom.providers.registry",
     "mindroom.redaction",
     "mindroom.session_storage.agent_storage",
     "mindroom.skill_learning.compact",
