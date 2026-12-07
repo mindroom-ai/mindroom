@@ -316,13 +316,16 @@ def _next_poll_at(
     *,
     slowdown: float = 1.0,
 ) -> float | None:
+    state.pop("ci_suite_gate_poll_at", None)
     if source_spec.webhook_source_id is None:
         return now + poll_delay
     # The completing run's webhook can arrive before the suite is reported completed.
     attempts = state.get("ci_suite_gate_attempts", 0)
     if not attempts:
         return None
-    return now + min(_MAX_BACKOFF_SECONDS, _SUITE_GATE_RETRY_SECONDS * slowdown * (2 ** (attempts - 1)))
+    poll_at = now + min(_MAX_BACKOFF_SECONDS, _SUITE_GATE_RETRY_SECONDS * slowdown * (2 ** (attempts - 1)))
+    state["ci_suite_gate_poll_at"] = poll_at
+    return poll_at
 
 
 class GitHubPRPoller:

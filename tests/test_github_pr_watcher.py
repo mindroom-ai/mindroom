@@ -1098,6 +1098,7 @@ async def test_watch_pr_seeds_ci_pending_during_rerun(
         seed = _cp(store, tid)
         assert seed.state["last_ci_overall"] == "pending"
         assert seed.next_poll_at is not None
+        assert seed.state["ci_suite_gate_poll_at"] == seed.next_poll_at
         delay = seed.next_poll_at - seed.updated_at
         assert 0 < delay <= 60
 
@@ -1186,12 +1187,14 @@ async def test_webhook_poll_retries_when_suite_finishes_before_runs_refresh(
         assert await poller.poll_due_once(now=now) == 0
         gated = _cp(store, tid)
         assert (gated.state["last_ci_overall"], gated.state["checks_etag"]) == ("pending", None)
-        assert gated.next_poll_at == now + delay
+        assert gated.next_poll_at == gated.state["ci_suite_gate_poll_at"] == now + delay
 
         fake.set_json(checks, {"check_runs": [_chk(2, "unit", "failure", suite=10)]}, etag='"failing"')
         assert await poller.poll_due_once(now=now + delay) == 1
         assert [item["type"] for item in store.list_firings(trigger_id=tid)[0].event.data["items"]] == ["ci_failure"]
-        assert _cp(store, tid).next_poll_at is None
+        settled = _cp(store, tid)
+        assert settled.next_poll_at is None
+        assert "ci_suite_gate_poll_at" not in settled.state
 
 
 @pytest.mark.asyncio
@@ -1662,9 +1665,11 @@ async def test_watch_pr_action_governed_by_triggers_approval_rules(tmp_path: Pat
 
 
 @pytest.mark.asyncio
-async def test_service_reconciles_idle_webhook_watches_only_on_start(
+@pytest.mark.parametrize("suite_gated", [False, True], ids=["idle", "suite-gated"])
+async def test_service_reconciles_webhook_watches_only_on_start(  # noqa: PLR0915
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    suite_gated: bool,
 ) -> None:
     """Catch up after downtime without disturbing ineligible checkpoints or polling again on hot reload."""
     repo, tid = "org/owned", "startup"
@@ -1697,20 +1702,32 @@ async def test_service_reconciles_idle_webhook_watches_only_on_start(
         rule, seed = _rule(store, tid), _cp(store, tid)
         assert (seed.seeded, seed.next_poll_at) == (True, None)
         assert isinstance(rule.source, GitHubPRSourceSpec)
+        future_poll = seed.updated_at + 3_600
+        gate_state = {"ci_suite_gate_attempts": 9, "ci_suite_gate_poll_at": future_poll}
+        gated = seed.model_copy(update={"next_poll_at": future_poll, "state": seed.state | gate_state})
         untouched = {
-            "backoff": ({}, seed.model_copy(update={"next_poll_at": seed.updated_at + 3_600})),
+            "rate-limit-no-marker": ({}, seed.model_copy(update={"next_poll_at": future_poll})),
+            "rate-limit-backoff": ({}, gated.model_copy(update={"next_poll_at": future_poll + 60})),
+            "error-backoff": ({}, gated.model_copy(update={"consecutive_errors": 1})),
             "unseeded": ({}, seed.model_copy(update={"seeded": False})),
             "closed": ({}, seed.model_copy(update={"pr_state": "closed"})),
             "disabled": ({"enabled": False}, seed),
             "expired": ({"expires_at": seed.updated_at - 1}, seed),
             "poll-only": ({"source": rule.source.model_copy(update={"webhook_source_id": None})}, seed),
             "corrupt": ({}, seed),
+            "corrupt-checkpoint-idle": ({}, seed),
+            "corrupt-checkpoint-future": ({}, gated),
         }
         for name, (updates, checkpoint) in untouched.items():
             clone = rule.model_copy(update={"trigger_id": name, "rule_uid": name, **updates})
             store.create_trigger(clone, initial_github_pr_checkpoint=checkpoint)
+        other_rows_sql = "SELECT * FROM github_pr_checkpoints WHERE trigger_id != ? ORDER BY trigger_id"
         with closing(sqlite3.connect(store.db_path)) as conn, conn:
             conn.execute("UPDATE reactive_triggers SET spec_json = '{' WHERE trigger_id = 'corrupt'")
+            conn.execute(
+                "UPDATE github_pr_checkpoints SET checkpoint_json = '{' WHERE trigger_id LIKE 'corrupt-checkpoint-%'",
+            )
+            untouched_rows = conn.execute(other_rows_sql, (tid,)).fetchall()
 
         fake.calls.clear()
         fake.set_json(checks, {"check_runs": [_chk(1, "pytest", "failure")]}, etag='"failed"')
@@ -1721,19 +1738,26 @@ async def test_service_reconciles_idle_webhook_watches_only_on_start(
             assert store.list_firings(trigger_id=tid)[0].event.data["items"][0]["type"] == "ci_failure"
             assert _cp(store, tid).next_poll_at is None
 
+            if suite_gated:
+                current = _cp(store, tid)
+                store.upsert_github_pr_checkpoint(
+                    tid,
+                    current.model_copy(update={"next_poll_at": future_poll, "state": current.state | gate_state}),
+                )
             fake.calls.clear()
             fake.set_json(pr_path, _pr(repo, 5, merged=True), etag='"merged"')
             await service.sync(cfg)
             assert await asyncio.wait_for(polls.get(), timeout=5) == 0
             assert fake.calls == []
-            assert _cp(store, tid).next_poll_at is None
+            assert _cp(store, tid).next_poll_at == (future_poll if suite_gated else None)
 
             await service.stop()
             service.start()
             assert await asyncio.wait_for(polls.get(), timeout=5) == 1
             assert store.list_firings(trigger_id=tid)[0].event.kind == "github_pr.merged"
             assert _cp(store, tid).next_poll_at is None
-            assert {name: _cp(store, name) for name in untouched} == {name: cp for name, (_, cp) in untouched.items()}
+            with closing(sqlite3.connect(store.db_path)) as conn:
+                assert conn.execute(other_rows_sql, (tid,)).fetchall() == untouched_rows
         finally:
             await service.stop()
 
