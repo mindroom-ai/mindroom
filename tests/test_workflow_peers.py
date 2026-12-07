@@ -457,8 +457,13 @@ async def test_mail_only_continuation_handles_provider_context_rejection(
 
 
 @pytest.mark.asyncio
-async def test_ordinary_peer_delivery_retries_without_mail_on_context_rejection(stack: WorkflowStack) -> None:
-    """Size estimates cannot make an ordinary workflow step fail or acknowledge rejected mail."""
+@pytest.mark.parametrize("max_calls", [None, 1], ids=["unlimited", "one-call"])
+async def test_ordinary_peer_delivery_retries_without_mail_on_context_rejection(
+    stack: WorkflowStack,
+    max_calls: int | None,
+) -> None:
+    """An oversized inbox does not spend another logical step, even when both attempts report usage."""
+    stack.context.config.agents["watcher"].max_model_calls_per_turn = max_calls
     note = "Supporting detail"
     await stack.result("@0", "send", {"to": "reviewer", "text": note})
 
@@ -466,16 +471,21 @@ async def test_ordinary_peer_delivery_retries_without_mail_on_context_rejection(
         msg = "Request too large"
         raise ContextWindowExceeded(msg, provider="scripted")
 
-    model = stack.child_script([Await(reject_mail)], answer("done"))
+    rejected = [UsageReported(usage(20, 0), final=False), Await(reject_mail)]
+    model = stack.child_script(rejected, answer("done", usage(12, 4)))
     args = {"prompt": "Review the draft", "name": "reviewer"}
     assert await stack.result("@1", "agent", args, {"name": "reviewer"}) == "done"
     attempted, answered = model.requests
     assert _delivered_mail(attempted) == [note]
     assert not _delivered_mail(answered)
+    assert answered.messages == attempted.messages[:-1]
     assert _unread_texts(stack, "@1", "reviewer") == [note]
     child = delegation_child(stack.node_job("@1"))
     record = await read_child_run(child, stack.context.config, stack.context.runtime_paths)
     assert record is not None
+    assert record.model_calls == 1
+    assert record.metrics is not None
+    assert record.metrics.tokens.total_tokens == 36
     assert not _delivered_mail(record)
 
 

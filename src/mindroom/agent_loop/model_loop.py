@@ -401,7 +401,6 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
     earlier_prose = False
     retry_notice: Message | None = None
     continuation: ContinueText | None = None
-    omit_optional_input = False
     if resumed is not None:
         async for event in _answer_resumed(resumed, state, progress, hooks, nested_host):
             yield event
@@ -413,11 +412,7 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
                 break
             request = state.request()
             requires_input = continuation is not None and continuation.requires_optional_input
-            if (
-                not omit_optional_input
-                and hooks.optional_input is not None
-                and (extra := await hooks.optional_input(state)) is not None
-            ):
+            if hooks.optional_input is not None and (extra := await hooks.optional_input(state)) is not None:
                 request = replace(
                     request,
                     messages=(*request.messages, extra),
@@ -428,36 +423,48 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
                 break
             if _interrupted(hooks):
                 break
-            tracker = StreamTracker(identity)
-            turn: TurnCompleted | _StoppedBeforeOutput | _RetryRequest | None = None
             started_prose = False
             steer = (
                 control.stream_steer() if control is not None else hooks.stream_steer() if hooks.stream_steer else None
             )
-            events = _stream_turn(model, request, state, tracker, hooks, steer=steer, retry_notice=retry_notice)
-            async with closing_async_stream(events):
-                async for streamed in events:
-                    # No await or break between taking the turn and asking for the next event: _stream_turn settles
-                    # the usage of a turn it still holds, and _accept_turn counts a handed-off one.
-                    if isinstance(streamed, TurnCompleted | _StoppedBeforeOutput | _RetryRequest):
-                        turn = streamed
-                    elif isinstance(streamed, TextDelta) and streamed.text and not started_prose:
-                        started_prose = True
-                        yield replace(streamed, separate=True) if earlier_prose else streamed
-                    else:
-                        yield streamed
+            retrying_without_tail = False
+            while True:
+                tracker = StreamTracker(identity)
+                turn: _TurnResult | None = None
+                events = _stream_turn(
+                    model,
+                    request,
+                    state,
+                    tracker,
+                    hooks,
+                    steer=steer,
+                    retry_notice=retry_notice,
+                    retrying_without_tail=retrying_without_tail,
+                )
+                async with closing_async_stream(events):
+                    async for streamed in events:
+                        # _stream_turn settles usage until it hands off the turn, then _accept_turn counts it.
+                        if isinstance(streamed, TextDelta) and streamed.text and not started_prose:
+                            started_prose = True
+                            yield replace(streamed, separate=True) if earlier_prose else streamed
+                        elif isinstance(streamed, TextDelta | ReasoningDelta):
+                            yield streamed
+                        else:
+                            turn = streamed
+                if not isinstance(turn, _RetryWithoutOptionalInput):
+                    break
+                if _interrupted(hooks):
+                    turn = _StoppedBeforeOutput()
+                    break
+                # Retry the prepared request, not the model step that selected and sized the optional input.
+                request = request.without_optional_tail()
+                retrying_without_tail = True
         if isinstance(turn, _StoppedBeforeOutput):
             break
-        if isinstance(turn, _RetryRequest):
-            if turn.notice is None:
-                omit_optional_input = True
-            else:
-                retry_notice = turn.notice
+        if isinstance(turn, _RetryEmptyOutput):
+            retry_notice = turn.notice
             continue
         assert turn is not None
-        if omit_optional_input:
-            turn = replace(turn, omitted_optional_tail=True)
-        omit_optional_input = False
         retry_notice = None
         continuation = None
         message = turn.message
@@ -1018,12 +1025,17 @@ class _StoppedBeforeOutput:
 
 
 @dataclass(frozen=True, slots=True)
-class _RetryRequest:
-    """Retry an unaccepted request with a corrective notice, or without its optional input."""
+class _RetryEmptyOutput:
+    """Make another logical request with a corrective notice instead of accepting the assistant message."""
 
-    notice: Message | None = None
+    notice: Message
 
 
+class _RetryWithoutOptionalInput:
+    """Resend this logical request without the optional tail that did not fit."""
+
+
+type _TurnResult = TurnCompleted | _StoppedBeforeOutput | _RetryEmptyOutput | _RetryWithoutOptionalInput
 type _StreamItem = StreamEvent | _StoppedBeforeOutput | BaseException | None  # None is EOF.
 
 
@@ -1118,7 +1130,8 @@ async def _stream_turn(  # noqa: C901, PLR0912, PLR0915
     *,
     steer: StreamSteerHook | None,
     retry_notice: Message | None,
-) -> AsyncIterator[TextDelta | ReasoningDelta | TurnCompleted | _StoppedBeforeOutput | _RetryRequest]:
+    retrying_without_tail: bool,
+) -> AsyncIterator[TextDelta | ReasoningDelta | _TurnResult]:
     """Stream one request, yielding its deltas and then its finished turn.
 
     The finished turn records the identity of ``request`` (``llm.request_identity``), unless a pipeline stage answered
@@ -1131,10 +1144,11 @@ async def _stream_turn(  # noqa: C901, PLR0912, PLR0915
     record, budget, control = state.record, state.model_call_budget, hooks.turn_control
 
     def start_stream() -> AsyncIterator[StreamEvent]:
-        record.model_calls = budget._start_request() if budget is not None else (record.model_calls or 0) + 1
+        if not retrying_without_tail:
+            record.model_calls = budget._start_request() if budget is not None else (record.model_calls or 0) + 1
         if retry_notice is not None and request.optional_tail_id is None:
             state.staged_message_ids.remove(retry_notice.id)
-        if control is not None:
+        if control is not None and not retrying_without_tail:
             control.request_started()
         return model.stream(request)
 
@@ -1197,21 +1211,17 @@ async def _stream_turn(  # noqa: C901, PLR0912, PLR0915
             # Keep a per-request ledger entry without putting a billing-only assistant message into replay.
             carry_request_usage(record, billing_messages)
             _notify_usage_updated(hooks, state)
-            yield _RetryRequest(notice)
+            yield _RetryEmptyOutput(notice)
             return
         await _stamp_request_identity(model, request, turn)
         if retry_notice is not None:
             state.staged_message_ids.discard(retry_notice.id)
-        yield turn
+        yield replace(turn, omitted_optional_tail=True) if retrying_without_tail else turn
         # The consumer asked for more, so it holds the turn and accepts it before its next suspension point.
         handed_off = True
     except (ContextWindowExceeded, RequiredInputUnavailableError):
         if request.optional_tail_id is None or committed or (turn is not None and turn.message.tool_calls):
             raise
-        if not request.requires_optional_tail:
-            state.request_index += 1
-            if not state.can_request:
-                raise
         # Keep usage from declined routes without changing the answering model or replay history.
         billing_messages = []
         recorded_usage = _keep_unaccepted(billing_messages, record, turn, tracker, "", stamp_model=False)
@@ -1219,7 +1229,7 @@ async def _stream_turn(  # noqa: C901, PLR0912, PLR0915
         carry_request_usage(record, billing_messages)
         if recorded_usage:
             _notify_usage_updated(hooks, state)
-        yield _StoppedBeforeOutput() if request.requires_optional_tail else _RetryRequest()
+        yield _StoppedBeforeOutput() if request.requires_optional_tail else _RetryWithoutOptionalInput()
     finally:
         if not handed_off and _keep_unaccepted(state.messages, record, turn, tracker, "".join(shown)):
             _notify_usage_updated(hooks, state)
