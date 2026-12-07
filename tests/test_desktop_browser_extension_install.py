@@ -16,6 +16,7 @@ import pytest
 from mindroom.desktop.browser_extension_install import (
     _bundled_browser_extension_dir,
     _read_inspection_file,
+    _sync_browser_extension_dir,
     inspect_browser_extension,
     install_browser_extension,
 )
@@ -150,7 +151,7 @@ def test_inspection_closes_descriptor_when_manifest_is_a_directory(
     fd = os.open(tmp_path, os.O_RDONLY)
     try:
         with monkeypatch.context() as patch:
-            patch.setattr(os, "open", lambda *_args: fd)
+            patch.setattr(os, "open", lambda *_args, **_kwargs: fd)
             with pytest.raises((ValueError, IsADirectoryError)):
                 _read_inspection_file(tmp_path)
         with pytest.raises(OSError, match=os.strerror(errno.EBADF)):
@@ -158,3 +159,83 @@ def test_inspection_closes_descriptor_when_manifest_is_a_directory(
     finally:
         with suppress(OSError):
             os.close(fd)
+
+
+@pytest.mark.parametrize("entry", ["unrelated", "file", "linked-manifest", "wrong-id", "v2", "non-object"])
+def test_install_refuses_unrelated_destinations(tmp_path: Path, entry: str) -> None:
+    """Validation leaves unrelated entries and their directory identity untouched."""
+    dest = tmp_path / "extension"
+    if entry == "file":
+        dest.write_text("keep me")
+    else:
+        dest.mkdir()
+        manifest = dest / "manifest.json"
+        if entry == "linked-manifest":
+            manifest.symlink_to(_bundled_browser_extension_dir() / "manifest.json")
+        elif entry == "non-object":
+            manifest.write_text("[]")
+        elif entry != "unrelated":
+            data = json.loads((_bundled_browser_extension_dir() / "manifest.json").read_bytes())
+            data.update({"key": "YWJj"} if entry == "wrong-id" else {"manifest_version": 2})
+            manifest.write_text(json.dumps(data))
+        (dest / "keep").write_text("keep me")
+    before = {p: p.lstat().st_ino for p in tmp_path.rglob("*")}
+
+    with pytest.raises(ValueError, match="Refusing to replace"):
+        install_browser_extension(home=tmp_path, extension_dir=dest)
+
+    assert {p: p.lstat().st_ino for p in tmp_path.rglob("*")} == before
+    assert (dest if entry == "file" else dest / "keep").read_text() == "keep me"
+
+
+def test_install_accepts_empty_destination_and_valid_upgrade(tmp_path: Path) -> None:
+    """An empty directory and a recognized MindRoom extension are both replaceable."""
+    dest = tmp_path / "extension"
+    dest.mkdir()
+    _sync_browser_extension_dir(dest)
+    (dest / "obsolete").touch()
+    _sync_browser_extension_dir(dest)
+    assert not (dest / "obsolete").exists()
+    assert (dest / "manifest.json").is_file()
+    assert list(tmp_path.iterdir()) == [dest]
+
+
+@pytest.mark.parametrize("obstructed", [False, True])
+def test_install_does_not_delete_unrelated_directory_that_appears_during_staging(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    obstructed: bool,
+) -> None:
+    """A directory moved into backup must be validated even when the initial path was missing."""
+    dest = tmp_path / "extension"
+    copytree, rename = shutil.copytree, Path.rename
+
+    def copy_with_racing_destination(src: Path, staging: Path) -> Path:
+        with monkeypatch.context() as real:
+            real.setattr(shutil, "copytree", copytree)
+            result = copytree(src, staging)
+        dest.mkdir()
+        (dest / "unrelated").write_text("keep me")
+        return result
+
+    def move_with_obstruction(path: Path, target: Path) -> Path:
+        result = rename(path, target)
+        if path == dest and obstructed:
+            dest.mkdir()
+            (dest / "winner").touch()
+        return result
+
+    monkeypatch.setattr(shutil, "copytree", copy_with_racing_destination)
+    monkeypatch.setattr(Path, "rename", move_with_obstruction)
+    with pytest.raises(ValueError, match="Refusing to replace"):
+        _sync_browser_extension_dir(dest)
+
+    assert not list(tmp_path.glob(".extension.staging-*"))
+    if obstructed:
+        [backup] = tmp_path.glob(".extension.backup-*")
+        assert (dest / "winner").is_file()
+        assert (backup / "unrelated").read_text() == "keep me"
+    else:
+        assert not list(tmp_path.glob(".extension.backup-*"))
+        assert (dest / "unrelated").read_text() == "keep me"

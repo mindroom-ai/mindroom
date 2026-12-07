@@ -87,6 +87,10 @@ class LocalBrowserActionHost(Protocol):
         """Sync live contexts and pages."""
         ...
 
+    def tab_is_admitted(self, tab: page_snapshot.BrowserTabState) -> bool:
+        """Check whether document observations may be returned for a specific Page."""
+        ...
+
     async def list_tabs(self) -> list[dict[str, Any]]:
         """List open tabs for status/tabs responses."""
         ...
@@ -404,7 +408,7 @@ async def _run_console(host: LocalBrowserActionHost, parameters: dict[str, objec
     else:
         await host.sync_contexts()
     entries = page_snapshot.collect_console(
-        host.registry.tabs,
+        {target_id: tab for target_id, tab in host.registry.tabs.items() if host.tab_is_admitted(tab)},
         target_id=requested_target_id,
         level=level,
         selected_tab=selected_tab,
@@ -665,9 +669,10 @@ async def run_tab_state(
         return BrowserProviderResult(payload)
     await host.sync_contexts()
     tabs = await host.list_tabs()
+    active_id = host.registry.active_target_id
     payload = {
         **host.base_payload(action, running=True),
-        "activeTargetId": host.registry.active_target_id,
+        "activeTargetId": active_id if any(tab["targetId"] == active_id for tab in tabs) else None,
         "tabs": tabs,
     }
     if include_tab_count:

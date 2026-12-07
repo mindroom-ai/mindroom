@@ -36,7 +36,7 @@ from mindroom.path_confinement import open_directory_within_root
 from mindroom.server_fetch_url import ServerFetchUrlError, is_loopback_url_target, validate_server_fetch_url
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Callable
 
     from playwright.async_api import Browser, CDPSession, Page, Playwright
 
@@ -44,7 +44,7 @@ type LocalBrowserMode = Literal["extension", "profile", "cdp"]
 
 _ALL_WEBSOCKETS_PATTERN = re.compile(r".*")
 _PAUSED_REQUEST_TASKS: set[asyncio.Task[None]] = set()
-_CURRENT_DOCUMENT_BLOCK_TIMEOUT_SECONDS = 1.0
+_WORKER_BLOCK_TIMEOUT_SECONDS = 1.0
 _LOOPBACK_BLOCKED_GUIDANCE = (
     "Localhost/loopback URLs are blocked by the desktop browser policy. "
     "Enable `Allow localhost & loopback` in Settings -> This Mac -> Browser Control, "
@@ -325,34 +325,27 @@ async def install_browser_page_guards(
     hops Playwright routes never see. Extension mode leaves it off because its relay checks those requests on
     the tab's single debugger session.
     """
-    page_route = getattr(page, "route", None)
-    if callable(page_route):
-        await page_route(
-            "**/*",
-            lambda route: continue_or_abort_browser_fetch(
-                route,
-                allow_private_networks=allow_private_networks,
-                allow_loopback=allow_loopback,
-                resolve_hostnames=resolve_hostnames,
-            ),
-        )
-    page_route_ws = getattr(page, "route_web_socket", None)
-    if callable(page_route_ws):
-        await page_route_ws(
-            _ALL_WEBSOCKETS_PATTERN,
-            lambda ws_route: continue_or_abort_browser_websocket(
-                ws_route,
-                allow_private_networks=allow_private_networks,
-                allow_loopback=allow_loopback,
-                resolve_hostnames=resolve_hostnames,
-            ),
-        )
-    if callable(add_init_script := getattr(page, "add_init_script", None)):
-        await add_init_script(BROWSER_WORKER_BLOCK_SCRIPT)
-    new_cdp_session = getattr(getattr(page, "context", None), "new_cdp_session", None)
-    if not callable(new_cdp_session):
-        return
-    session: CDPSession = await new_cdp_session(page)
+    await page.route(
+        "**/*",
+        lambda route: continue_or_abort_browser_fetch(
+            route,
+            allow_private_networks=allow_private_networks,
+            allow_loopback=allow_loopback,
+            resolve_hostnames=resolve_hostnames,
+        ),
+    )
+    await page.route_web_socket(
+        _ALL_WEBSOCKETS_PATTERN,
+        lambda ws_route: continue_or_abort_browser_websocket(
+            ws_route,
+            allow_private_networks=allow_private_networks,
+            allow_loopback=allow_loopback,
+            resolve_hostnames=resolve_hostnames,
+        ),
+    )
+    await page.add_init_script(BROWSER_WORKER_BLOCK_SCRIPT)
+    session = await page.context.new_cdp_session(page)
+    keep_session = False
     try:
         if intercept_redirects:
             session.on(
@@ -375,32 +368,33 @@ async def install_browser_page_guards(
         await session.send("Network.setBypassServiceWorker", {"bypass": True})
         # Arm request checks first so a slow frame cannot delay them.
         await _block_workers_in_current_documents(page, session)
-    except BaseException:
-        with suppress(Exception):
-            await session.detach()
-        raise
-    if not intercept_redirects:
-        # Bypass outlives this extra session on the shared extension debugger session, so drop it.
-        with suppress(Exception):
-            await session.detach()
+        keep_session = intercept_redirects
+    finally:
+        if not keep_session:
+            # Only a successful Fetch guard needs to retain its CDP session.
+            with suppress(Exception):
+                await session.detach()
 
 
 async def _block_workers_in_current_documents(page: Page, session: CDPSession) -> None:
-    """Block workers in documents loaded before the init script existed, such as an adopted popup's."""
-    # The page session reaches the main frame even when Playwright has not seen its context yet, as on a
-    # tab reattached after an extension reconnect, where ``frame.evaluate`` would wait for a new document.
-    # Each run is bounded because an open dialog pauses the page until someone answers it.
-    main_frame = getattr(page, "main_frame", None)
-    runs = [session.send("Runtime.evaluate", {"expression": BROWSER_WORKER_BLOCK_SCRIPT})]
-    runs += [
-        frame.evaluate(BROWSER_WORKER_BLOCK_SCRIPT) for frame in getattr(page, "frames", ()) if frame is not main_frame
-    ]
-
-    async def bounded(run: Awaitable[object]) -> None:
-        with suppress(Exception):
-            await asyncio.wait_for(run, _CURRENT_DOCUMENT_BLOCK_TIMEOUT_SECONDS)
-
-    await asyncio.gather(*(bounded(run) for run in runs))
+    """Verify worker locks on a fresh blank or a reattached ordinary owned tab."""
+    # CDP reaches the main frame even if Playwright has not seen its execution context after reattach.
+    msg = "Could not verify the desktop browser worker guard."
+    async with asyncio.timeout(_WORKER_BLOCK_TIMEOUT_SECONDS):
+        response = await session.send(
+            "Runtime.evaluate",
+            {"expression": BROWSER_WORKER_BLOCK_SCRIPT, "returnByValue": True},
+        )
+        if (
+            not isinstance(response, dict)
+            or "exceptionDetails" in response
+            or not isinstance(result := response.get("result"), dict)
+            or result.get("value") is not True
+        ):
+            raise RuntimeError(msg)
+        for frame in page.frames:
+            if frame is not page.main_frame and await frame.evaluate(BROWSER_WORKER_BLOCK_SCRIPT) is not True:
+                raise RuntimeError(msg)
 
 
 def _spawn_paused_request_check(

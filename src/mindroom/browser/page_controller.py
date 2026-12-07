@@ -159,12 +159,18 @@ class BrowserTabRegistry:
             live_pages=live_pages,
         )
 
-    async def list_tabs(self, *, title_timeout_seconds: float = TAB_TITLE_TIMEOUT_SECONDS) -> list[dict[str, Any]]:
+    async def list_tabs(
+        self,
+        *,
+        title_timeout_seconds: float = TAB_TITLE_TIMEOUT_SECONDS,
+        include: Callable[[BrowserTabState], bool] | None = None,
+    ) -> list[dict[str, Any]]:
         """List all live tabs and prune closed ones."""
         return await list_tabs(
             self,
             title_timeout_seconds=title_timeout_seconds,
             fallback_active_on_close=self.fallback_active_on_close,
+            include=include,
         )
 
     def clear(self, *, retire: bool = True) -> None:
@@ -351,13 +357,16 @@ async def list_tabs(
     *,
     title_timeout_seconds: float = TAB_TITLE_TIMEOUT_SECONDS,
     fallback_active_on_close: bool = True,
+    include: Callable[[BrowserTabState], bool] | None = None,
 ) -> list[dict[str, Any]]:
     """Return metadata for live tabs while pruning closed ones."""
-    payload_tabs: list[dict[str, Any]] = []
+    payload_tabs: list[tuple[BrowserTabState, dict[str, Any]]] = []
     stale: dict[str, BrowserTabState] = {}
     for target_id, tab in list(state.tabs.items()):
         if tab.page.is_closed():
             stale[target_id] = tab
+            continue
+        if include is not None and not include(tab):
             continue
         entry: dict[str, Any] = {
             "active": target_id == state.active_target_id,
@@ -372,11 +381,11 @@ async def list_tabs(
             entry["title"] = title
             if title is None:
                 entry["unresponsive"] = True
-        payload_tabs.append(entry)
+        payload_tabs.append((tab, entry))
     for target_id, tab in stale.items():
         if state.tabs.get(target_id) is tab:
             remove_tab(state, target_id, fallback_active=fallback_active_on_close)
-    return payload_tabs
+    return [entry for tab, entry in payload_tabs if include is None or include(tab)]
 
 
 async def _handle_dialog(tab: BrowserTabState, dialog: Dialog) -> None:

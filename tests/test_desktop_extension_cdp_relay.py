@@ -411,10 +411,7 @@ async def test_extension_e2e_dialog_protection_oopif_child_sessions_and_private_
             )
             try:
                 await strict_provider.execute("start", {})
-                context = await strict_provider._primary_context()
-                guarded_page = await context.new_page()
-                strict_provider.owned_pages.add(guarded_page)
-                await strict_provider._install_page_route(guarded_page)
+                guarded_page = (await strict_provider.open_tab(focus=True)).page
                 await guarded_page.set_content("<html><body>strict-ext-tab</body></html>")
                 expected_close = {"event": "close", "code": 1008, "reason": "Destination blocked"}
                 assert (
@@ -462,8 +459,7 @@ async def _stop_with_unclosable_tab(
     with pytest.raises(PlaywrightBrowserError, match="not running"):
         await provider.execute("close", {"targetId": target_id})
     started = await provider.execute("start", {})
-    tab = next(tab for tab in _listed_tabs(started) if tab["targetId"] == target_id)
-    assert (tab["owned"], tab["attached"]) == (True, False)
+    assert all(tab["targetId"] != target_id for tab in _listed_tabs(started))  # Not observed before readmission.
 
 
 @pytest.mark.asyncio
@@ -542,29 +538,34 @@ async def test_page_guard_callers_share_inflight_installation(tmp_path: Path) ->
         await release.wait()
 
     route, route_websocket = AsyncMock(), AsyncMock(side_effect=install_websocket_route)
+    cdp = Mock(send=AsyncMock(return_value={"result": {"value": True}}), detach=AsyncMock())
     page = cast(
         "Page",
         Mock(
+            is_closed=Mock(return_value=False),
             route=route,
             route_web_socket=route_websocket,
             add_init_script=AsyncMock(),
             frames=[],
-            context=Mock(new_cdp_session=AsyncMock(return_value=Mock(send=AsyncMock(), detach=AsyncMock()))),
+            context=Mock(new_cdp_session=AsyncMock(return_value=cdp)),
         ),
     )
     provider = _LocalPlaywrightDesktopBrowser(
-        mode="extension",
+        mode="cdp",
         output_dir=tmp_path,
-        extension_hub=BrowserExtensionHub(),
+        cdp_url="http://localhost:9222",
     )
+
+    provider.owned_pages.add(page)
+    tab = provider.registry.tabs[provider.registry.register(page)]
 
     async def join_installation() -> None:
         waiting.set()
-        await provider._install_page_route(page)
+        await provider._await_admission(tab)
 
     try:
         async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
-            first = tasks.create_task(provider._install_page_route(page))
+            first = tasks.create_task(provider._await_admission(tab))
             await installing.wait()
             second = tasks.create_task(join_installation())
             await waiting.wait()
@@ -582,60 +583,37 @@ async def test_page_guard_callers_share_inflight_installation(tmp_path: Path) ->
 
 
 @pytest.mark.asyncio
-async def test_extension_e2e_guards_new_agent_popup_without_targeting_it(
+@pytest.mark.parametrize("allowed", [True, False], ids=["allowed-landing", "blocked-landing"])
+async def test_extension_e2e_refuses_owned_popup(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    allowed: bool,
 ) -> None:
-    """A v1.2 popup attach installs both network guards without a browser action targeting the popup."""
-    server_hits: list[bytes] = []
-    server = await asyncio.start_server(_make_loopback_http_ws_handler(server_hits), "127.0.0.1", 0)
+    """Relay popup provenance refuses the initial document regardless of destination policy."""
+    server = await asyncio.start_server(_make_loopback_http_ws_handler([]), "127.0.0.1", 0)
     port = server.sockets[0].getsockname()[1]
-    base_url = f"http://127.0.0.1:{port}"
-    # The popup itself must land on an allowed destination, or MindRoom blanks it once adopted.
+    host = "public-popup.example.test" if allowed else "127.0.0.1"
+    popup_url = f"http://{host}:{port}/popup"
     _patch_fake_dns(monkeypatch, {"public-popup.example.test": "93.184.216.34"})
     async with (
         server,
         extension_e2e_harness(
             tmp_path,
             allow_private_networks=False,
-            extra_chromium_args=(
-                "--no-proxy-server",
-                "--host-resolver-rules=MAP public-popup.example.test 127.0.0.1",
-                f"--unsafely-treat-insecure-origin-as-secure=http://public-popup.example.test:{port}",
-            ),
+            extra_chromium_args=("--no-proxy-server", "--host-resolver-rules=MAP public-popup.example.test 127.0.0.1"),
         ) as (_hub, sim, provider),
     ):
-        await provider.execute("start", {})
-        context = await provider._primary_context()
-        opener = await context.new_page()
+        opener = (await provider.open_tab(focus=True)).page
+        monkeypatch.setattr(type(opener), "opener", AsyncMock(return_value=None))
         [opener_tab_id] = sim.attached_tab_ids
-        popup_url = f"http://public-popup.example.test:{port}/popup"
-        async with context.expect_page() as popup_info:
+        async with opener.context.expect_page() as popup_info:
             await opener.evaluate("url => { window.open(url); }", popup_url)
             await sim.attach_agent_popup(opener_tab_id, popup_url)
         popup = await popup_info.value
-        assert await popup.opener() is opener
-        await wait_for_condition(lambda: popup in provider.owned_pages)
-        await wait_for_condition(lambda: not provider._background_tasks)
-
-        assert popup.url == popup_url
-        # Adoption also blocks workers in the popup's already loaded document.
-        assert await popup.evaluate(
-            """async () => {
-                let registered = "resolved";
-                try { await navigator.serviceWorker.register("/sw.js"); } catch (err) { registered = err.name; }
-                return {registered, sharedWorker: typeof SharedWorker};
-            }""",
-        ) == {"registered": "SecurityError", "sharedWorker": "undefined"}
-        # Probe from the page, bypassing action dispatch. The loopback server allows CORS, so only a MindRoom
-        # guard stops these cross-origin requests.
-        assert (await _probe_page_fetch(popup, f"{base_url}/probe")).startswith("blocked:")
-        assert await _probe_page_websocket(popup, f"ws://127.0.0.1:{port}/ws") == {
-            "event": "close",
-            "code": 1008,
-            "reason": "Destination blocked",
-        }
-        assert not any(b" /probe " in hit or b" /ws " in hit for hit in server_hits)
+        await wait_for_condition(popup.is_closed)
+        assert popup not in provider._guarded_pages
+        assert all("/popup" not in tab["url"] for tab in _listed_tabs(await provider.execute("tabs", {})))
 
 
 @pytest.mark.asyncio
@@ -680,8 +658,6 @@ async def test_extension_e2e_guards_popup_reattach_before_listing(
                 target_id in provider.registry.tabs and provider.registry.tabs[target_id].page.url == f"{base_url}/"
             ),
         )
-        assert sim.list_tabs_calls == 0
-
         result = await provider.execute(
             "act",
             {
@@ -873,7 +849,7 @@ async def test_extension_binds_pages_by_current_cdp_identity() -> None:
     assert await bind_page(closed_page) is None
     second_page, popup, first_page = page_for(8), page_for(9, owned=True, opener="t-7"), page_for(7)
     assert await bind_page(second_page) == second
-    assert controller.has_known_ownership(second)
+    assert await controller.resolve_ownership(second, cast("Page", second_page))
     assert not controller.is_target_owned(second)
     popup_id = await bind_page(popup)
     assert popup_id not in {None, first, second}
@@ -2355,10 +2331,9 @@ async def test_explicit_read_rechecks_unbound_page_for_announced_tab(
         call_timeout_seconds=1,
         extension_hub=Mock(spec=BrowserExtensionHub, active_peer=relay.peer),
     )
-    relay._emit_attached(session)
     other = relay._register_tab_session(8, {"targetInfo": {"targetId": "other"}})
     relay._emit_attached(other)
-    relay.list_tabs = AsyncMock(return_value=[{"tabId": 7, "attachable": True}])
+    relay.list_tabs = AsyncMock(return_value=[{"tabId": 7, "attachable": True, "agentCreated": False}])
     extension = provider._extension
     assert extension is not None
     extension.relay = relay
@@ -2368,9 +2343,11 @@ async def test_explicit_read_rechecks_unbound_page_for_announced_tab(
     cdp = AsyncMock()
     monkeypatch.setattr(context, "new_cdp_session", AsyncMock(return_value=cdp), raising=False)
     cdp.send.return_value = {}
-    await provider.sync_contexts()  # The ordinary event path could not prove this Page.
     [tab] = await provider.list_tabs()
     target_id = tab["targetId"]
+    relay._emit_attached(session)
+    await provider.sync_contexts()  # The ordinary event path could not prove this Page.
+    assert await provider.list_tabs() == []
     cdp.send.return_value = await relay._handle_session_command(other.session_id, "Target.getTargetInfo", {})
     with pytest.raises(PlaywrightBrowserError):
         await provider.execute("console", {"targetId": target_id})
@@ -2489,8 +2466,7 @@ async def test_extension_e2e_reconnect_and_teardown_cleanup(tmp_path: Path, *, s
             await sim.connect_uds()
             await wait_for_condition(lambda: hub.active_peer is not None)
             tabs = _listed_tabs(await provider.execute("tabs", {}))
-            temp_tab = next(t for t in tabs if t["targetId"] == temp_id)
-            assert (temp_tab["owned"], temp_tab["attached"]) == (True, False)
+            assert all(tab["targetId"] != temp_id for tab in tabs)
             await provider.execute("snapshot", {"targetId": user_id})
             await provider.execute("snapshot", {"targetId": kept_id})
             if scoped_cleanup:

@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     from playwright.async_api import Page
 
     from mindroom.browser import page_controller as pc
+    from mindroom.browser.page_snapshot import BrowserTabState
     from mindroom.desktop.browser_extension_hub import BrowserExtensionHub
 
 _EXTENSION_ATTACH_PAGE_TIMEOUT_SECONDS = 15.0
@@ -37,6 +38,8 @@ class ExtensionBrowserController:
         call_timeout_seconds: float = 90.0,
         scoped_cleanup: bool = False,
         is_closing: Callable[[], bool] = lambda: False,
+        on_page_bound: Callable[[BrowserTabState], object] = lambda _: None,
+        is_admitted: Callable[[BrowserTabState], bool] | None = None,
         allow_private_networks: bool = False,
         allow_loopback: bool = False,
     ) -> None:
@@ -48,6 +51,8 @@ class ExtensionBrowserController:
         self._known_tab_ids: set[int] = set()
         self._known_tab_browser: str | None = None
         self._is_closing = is_closing
+        self._on_page_bound, self._is_admitted = on_page_bound, is_admitted
+        self._blocked_tab_ids: set[int] = set()
         self.relay: ExtensionCDPRelay | None = None
         self.user_disconnected = False
 
@@ -104,6 +109,7 @@ class ExtensionBrowserController:
         browser = peer.instance_id or peer.peer_id
         if browser != self._known_tab_browser:
             self._known_tab_ids = set()
+            self._blocked_tab_ids = set()
             self._known_tab_browser = browser
         relay = ExtensionCDPRelay(
             self._hub,
@@ -113,6 +119,7 @@ class ExtensionBrowserController:
             known_tab_ids=self._known_tab_ids if self._scoped_cleanup else None,
             on_tab_detached=lambda tab, _: self._drop_tab(relay, tab, retire=False),
             on_tab_removed=lambda tab: self._drop_tab(relay, tab),
+            on_owned_popup=self._blocked_tab_ids.add,
             on_peer_disconnect=lambda: on_relay_invalidated(relay),
             allow_private_networks=self._allow_private_networks,
             allow_loopback=self._allow_loopback,
@@ -149,9 +156,38 @@ class ExtensionBrowserController:
         """Return the last ownership reported by Chrome for a known target."""
         return self._target_ownership.get(target_id, False)
 
-    def has_known_ownership(self, target_id: str) -> bool:
-        """Return whether Chrome has confirmed ownership for this target."""
-        return target_id in self._target_ownership
+    async def resolve_ownership(self, target_id: str, page: Page) -> bool:
+        """Verify ownership of the exact bound Page before using it for admission."""
+        if target_id not in self._target_ownership and (relay := self.relay) is not None:
+            # LEGACY_COMPAT: extension v1.1.0 attach omits agentCreated; recover it from tabs.list.
+            tab_id = self._target_id_to_chrome_tab.get(target_id)
+            for raw in await relay.list_tabs():
+                if raw.get("tabId") == tab_id and isinstance(owned := raw.get("agentCreated"), bool):
+                    if self.is_bound(target_id, page):
+                        self._target_ownership[target_id] = owned
+                    break
+        return self.is_bound(target_id, page) and target_id in self._target_ownership
+
+    def has_popup_provenance(self, target_id: str) -> bool:
+        """Check the relay's opener metadata even if Playwright no longer has an opener Page."""
+        return (
+            self.relay is not None
+            and (tab_id := self._target_id_to_chrome_tab.get(target_id)) is not None
+            and self.relay.tab_has_opener(tab_id)
+        )
+
+    def is_target_blocked(self, target_id: str) -> bool:
+        """Check the Chrome tab identity, not the transient Page or debugger attachment."""
+        return self._target_id_to_chrome_tab.get(target_id) in self._blocked_tab_ids
+
+    def set_target_blocked(self, target_id: str, page: Page, *, blocked: bool) -> None:
+        """Quarantine a Chrome tab across rebinds; a stale Page cannot clear the decision."""
+        if (tab := self._registry.tabs.get(target_id)) is not None and tab.page is page:
+            tab_id = self._target_id_to_chrome_tab[target_id]
+            if blocked:
+                self._blocked_tab_ids.add(tab_id)
+            else:
+                self._blocked_tab_ids.discard(tab_id)
 
     def is_bound(self, target_id: str, page: Page) -> bool:
         """Check cached proof against the live relay without another browser round trip."""
@@ -217,6 +253,7 @@ class ExtensionBrowserController:
             self._on_bound_page_closed(relay, chrome_tab_id, target_id, page)
 
         page.on("close", on_close)
+        self._on_page_bound(self._registry.tabs[target_id])
         if (ready := self._page_ready.get(chrome_tab_id)) is not None:
             ready.set()
         return target_id
@@ -359,7 +396,7 @@ class ExtensionBrowserController:
             if chrome_tab_id not in seen_chrome_ids and self._chrome_tab_to_target_id.get(chrome_tab_id) == target_id:
                 self._drop_tab(relay, chrome_tab_id)
 
-    def _catalogue_target(self, tab_id: int, *, attachable: bool, owned: bool) -> str | None:
+    def _catalogue_target(self, tab_id: int, *, attachable: bool, owned: bool | None) -> str | None:
         target_id = self._chrome_tab_to_target_id.get(tab_id)
         if target_id not in self._registry.tabs:
             if not attachable:
@@ -367,17 +404,17 @@ class ExtensionBrowserController:
                     self.unattached_tab_ids.pop(target_id, None)
                 return None
             target_id = self._remember_unattached_tab(tab_id)
-        self._target_ownership[target_id] = owned
-        if (tab := self._registry.tabs.get(target_id)) is not None:
-            tab.owns_tab = owned
+        if isinstance(owned, bool):
+            self._target_ownership[target_id] = owned
+            if (tab := self._registry.tabs.get(target_id)) is not None:
+                tab.owns_tab = owned
         return target_id
 
-    async def list_tabs(self) -> list[dict[str, Any]]:
+    async def list_tabs(self) -> list[dict[str, Any]]:  # noqa: C901 - merge verified Pages with the Chrome catalogue
         """List attached Playwright tabs alongside attachable unattached extension tabs."""
         relay = self.relay
-        bound_tabs = await self._registry.list_tabs()
-        bound_by_id = {str(entry["targetId"]): entry for entry in bound_tabs}
         if relay is None:
+            bound_tabs = await self._registry.list_tabs(include=self._is_admitted)
             return [{**entry, "active": False, "attached": True, "owned": False} for entry in bound_tabs]
 
         known_tabs = self._chrome_tab_to_target_id.copy()
@@ -389,6 +426,10 @@ class ExtensionBrowserController:
             msg = "Browser extension relay changed while listing tabs."
             raise PlaywrightBrowserError(msg)
 
+        bound_tabs = await self._registry.list_tabs(include=self._is_admitted)
+        bound_by_id = {str(entry["targetId"]): entry for entry in bound_tabs}
+        if relay is not self.relay:
+            return []
         seen_chrome_ids: set[int] = set()
         emitted_bound_ids: set[str] = set()
         combined: list[dict[str, Any]] = []
@@ -397,18 +438,21 @@ class ExtensionBrowserController:
             if isinstance(tab_id, bool) or not isinstance(tab_id, int):
                 continue
             seen_chrome_ids.add(tab_id)
-            owned = raw.get("agentCreated") is True
+            ownership = raw.get("agentCreated")
+            owned = ownership is True
             # Per-tab active means browser foreground, not the agent's activeTargetId.
             active = bool(raw.get("active", False))
             attachable = bool(raw.get("attachable", False))
-            target_id = self._catalogue_target(tab_id, attachable=attachable, owned=owned)
-            if target_id is None:
+            target_id = self._catalogue_target(tab_id, attachable=attachable, owned=ownership)
+            if target_id is None or tab_id in self._blocked_tab_ids:
                 continue
             if target_id in self._registry.tabs:
                 if target_id in bound_by_id:
                     emitted_bound_ids.add(target_id)
                     combined.append({**bound_by_id[target_id], "active": active, "attached": True, "owned": owned})
-            elif attachable:
+            elif attachable and (
+                self._is_admitted is None or (ownership is False and not relay.has_announced_page(tab_id))
+            ):
                 combined.append(
                     {
                         "active": active,
@@ -425,9 +469,18 @@ class ExtensionBrowserController:
         combined.extend(
             {**entry, "active": False, "attached": True, "owned": False}
             for entry in bound_tabs
-            if str(entry["targetId"]) not in emitted_bound_ids and str(entry["targetId"]) in self._registry.tabs
+            if str(entry["targetId"]) not in emitted_bound_ids
+            and str(entry["targetId"]) in self._registry.tabs
+            and not self.is_target_blocked(str(entry["targetId"]))
         )
-        return combined
+        if self._is_admitted is None:
+            return combined
+        return [
+            entry
+            for entry in combined
+            if not entry["attached"]
+            or ((tab := self._registry.tabs.get(str(entry["targetId"]))) is not None and self._is_admitted(tab))
+        ]
 
     def _on_bound_page_closed(self, relay: ExtensionCDPRelay, tab: int, target: str, page: Page) -> None:
         if (

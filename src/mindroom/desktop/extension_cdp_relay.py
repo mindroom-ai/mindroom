@@ -87,6 +87,7 @@ class ExtensionCDPRelay:
         known_tab_ids: set[int] | None = None,
         on_tab_detached: Callable[[int, str], None] | None = None,
         on_tab_removed: Callable[[int], None] | None = None,
+        on_owned_popup: Callable[[int], None] | None = None,
         on_peer_disconnect: Callable[[], None] | None = None,
         allow_private_networks: bool = False,
         allow_loopback: bool = False,
@@ -97,6 +98,7 @@ class ExtensionCDPRelay:
         self._scoped_cleanup = scoped_cleanup
         self._on_tab_detached, self._on_tab_removed = on_tab_detached, on_tab_removed
         self._on_peer_disconnect = on_peer_disconnect
+        self._on_owned_popup = on_owned_popup
         self._token = secrets.token_urlsafe(32)
         self._runner: web.AppRunner | None = None
         self._port: int | None = None
@@ -287,6 +289,11 @@ class ExtensionCDPRelay:
         session = self._tab_sessions.get(chrome_tab_id)
         return session.agent_created if session is not None else None
 
+    def tab_has_opener(self, chrome_tab_id: int) -> bool:
+        """Return whether the debugger or the popup event identified an opener."""
+        session = self._tab_sessions.get(chrome_tab_id)
+        return session is not None and bool(session.target_info.get("openerId"))
+
     async def _attach_via_rpc(
         self,
         method: str,
@@ -340,7 +347,9 @@ class ExtensionCDPRelay:
         self._known_tab_ids.add(tab_id)
         if self._stopped or self._invalidated:
             return None
-        return self._attach_from_payload(result, announce=method == "tabs.create")
+        if method == "tabs.create":
+            return self._attach_from_payload({**result, "agentCreated": True}, announce=True)
+        return self._attach_from_payload(result)
 
     async def _await_attachment(self, setup: Coroutine[Any, Any, _TabSession]) -> _TabSession:
         def settled(done: asyncio.Task[_TabSession]) -> None:
@@ -839,8 +848,15 @@ class ExtensionCDPRelay:
     def _attach_popup(self, payload: dict[str, Any]) -> None:
         # The hub broadcasts popup events; only relays attached to the opener share the popup.
         opener_id = payload.get("openerTabId")
-        if _is_int(opener_id) and opener_id in self._tab_sessions:
-            self._attach_from_payload(payload)
+        if _is_int(opener_id) and (opener := self._tab_sessions.get(opener_id)) is not None:
+            if (
+                self._on_owned_popup is not None
+                and payload.get("agentCreated", opener.agent_created) is True
+                and _is_int(tab_id := payload.get("tabId"))
+            ):
+                self._on_owned_popup(tab_id)
+            if (session := self._attach_from_payload(payload)) is not None:
+                session.target_info.setdefault("openerId", opener.target_id)
 
     def _handle_debugger_event(self, source: dict[str, Any], cdp_method: str, cdp_params: dict[str, Any]) -> None:
         tab_id = source.get("tabId")

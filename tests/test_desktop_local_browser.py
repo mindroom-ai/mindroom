@@ -140,6 +140,9 @@ class _FakePage:
         self.goto_error: Exception | None = None
         self.pdf_bytes = PDF_BYTES
         self.context: _FakeContext | None = None
+        self.main_frame = self
+        self.frames = [self]
+        self.init_scripts: list[str] = []
 
     def on(self, event: str, handler: Any) -> None:  # noqa: ANN401
         self._listeners.setdefault(event, []).append(handler)
@@ -165,6 +168,9 @@ class _FakePage:
 
     async def route_web_socket(self, pattern: Any, handler: Any) -> None:  # noqa: ANN401
         self.ws_routes.append((pattern, handler))
+
+    async def add_init_script(self, script: str) -> None:
+        self.init_scripts.append(script)
 
     async def opener(self) -> _FakePage | None:
         return self._opener_page
@@ -261,6 +267,9 @@ class _FakeContext:
 
     async def route(self, pattern: str, handler: Any) -> None:  # noqa: ANN401
         self.routes.append((pattern, handler))
+
+    async def new_cdp_session(self, _page: _FakePage) -> Any:  # noqa: ANN401
+        return SimpleNamespace(send=AsyncMock(return_value={"result": {"value": True}}), detach=AsyncMock(), on=Mock())
 
     async def new_page(self) -> _FakePage:
         page = _FakePage()
@@ -612,28 +621,6 @@ async def test_cdp_mode_attaches_existing_tabs_preserves_ids_and_does_not_disrup
     owned_ws_route.close.assert_awaited_once_with(code=1008, reason="Destination blocked")
     owned_ws_route.connect_to_server.assert_not_called()
 
-    # Popups opened by a bridge-owned tab inherit ownership, dialog handling, and private-network HTTP + WS guards.
-    popup_page = _FakePage(url="https://example.com/popup", title_text="Popup", opener_page=owned_page)
-    context.add_external_page(popup_page)
-    await asyncio.gather(*provider._background_tasks)
-    assert popup_page in provider.owned_pages
-    assert len(popup_page.routes) == 1
-    assert len(popup_page.ws_routes) == 1
-    popup_route = SimpleNamespace(
-        request=SimpleNamespace(url="http://127.0.0.1:8080/internal"),
-        abort=AsyncMock(),
-        continue_=AsyncMock(),
-    )
-    await popup_page.routes[0][1](popup_route)
-    popup_route.abort.assert_awaited_once_with("blockedbyclient")
-    popup_ws_route = SimpleNamespace(
-        url="ws://127.0.0.1:8080/popup-secret",
-        close=AsyncMock(),
-        connect_to_server=Mock(),
-    )
-    await popup_page.ws_routes[0][1](popup_ws_route)
-    popup_ws_route.close.assert_awaited_once_with(code=1008, reason="Destination blocked")
-    popup_ws_route.connect_to_server.assert_not_called()
     owned_dialog = SimpleNamespace(
         type="alert",
         message="Owned alert",
@@ -2131,11 +2118,7 @@ def _make_loopback_http_ws_handler(
 
 
 async def _open_guarded_cdp_page(provider: _LocalPlaywrightDesktopBrowser, html: str) -> Any:  # noqa: ANN401
-    await provider.execute("start", {})
-    context = await provider._primary_context()
-    page = await context.new_page()
-    provider.owned_pages.add(page)
-    await provider._install_page_route(page)
+    page = (await provider.open_tab(focus=True)).page
     await page.set_content(html)
     return page
 
@@ -2912,6 +2895,7 @@ def _install_fake_extension_page_identity(
                 return_value={
                     "targetInfo": {"targetId": str(context.pages.index(page) + 1)},
                     "mindroomAttachmentId": "fixture-session",
+                    "result": {"value": True},
                 },
             ),
             detach=AsyncMock(),
@@ -2921,6 +2905,8 @@ def _install_fake_extension_page_identity(
     relay.peer.instance_id = "fixture-instance"
     relay.tab_for_page_identity = lambda target, _: int(target)
     relay.tab_ownership = lambda _tab: owned
+    relay.tab_has_opener = lambda _tab: False
+    relay.has_announced_page = lambda _tab: False
     if not hasattr(relay, "list_tabs"):
         relay.list_tabs = AsyncMock(return_value=[])
     return new_cdp_session
@@ -2952,6 +2938,146 @@ def _install_fake_extension_start(
 
     monkeypatch.setattr(extension, "start_relay", start_relay)
     return provider, relay
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["cdp", "extension"])
+async def test_owned_popup_is_never_observable_during_or_after_refused_admission(  # noqa: PLR0915 - one admission lifecycle
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    """A shared admission survives cancelled readers, a failed close, and a replacement Page."""
+    context = _FakeContext()
+    manager = _FakePlaywrightManager(cdp_browser=_FakeBrowser([context]))
+    monkeypatch.setattr("mindroom.desktop.local_browser._async_playwright", lambda: manager)
+    if mode == "extension":
+        provider, relay = _install_fake_extension_start(monkeypatch, tmp_path, context)
+        relay.tab_ownership = lambda tab_id: tab_id == 1
+    else:
+        provider = _LocalPlaywrightDesktopBrowser(mode="cdp", output_dir=tmp_path, cdp_url="http://localhost:9222")
+        provider._browser = manager.cdp_browser
+        relay = None
+    opener_pending, classify, close_pending, finish_close = (asyncio.Event() for _ in range(4))
+    popup = _FakePage(url="https://example.com/refused-popup", title_text="Refused popup")
+
+    async def opener() -> _FakePage:
+        opener_pending.set()
+        await classify.wait()
+        return owned.page
+
+    async def close() -> None:
+        close_pending.set()
+        await finish_close.wait()
+        msg = "Browser would not close the popup"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(popup, "opener", AsyncMock(side_effect=opener))
+    monkeypatch.setattr(popup, "close", AsyncMock(side_effect=close))
+
+    async def denied(action: str, **params: object) -> None:
+        with pytest.raises(PlaywrightBrowserError, match="admission policy"):
+            await provider.execute(action, {"targetId": popup_id, **params})
+
+    async def assert_omitted() -> None:
+        for action in ("tabs", "status", "start"):
+            assert all(tab["targetId"] != popup_id for tab in (await provider.execute(action, {})).payload["tabs"])
+        assert (await provider.execute("console", {})).payload["entries"] == []
+
+    try:
+        owned = await provider.open_tab(focus=True)
+        if relay is not None:
+            relay.list_tabs.return_value = [{"tabId": i, "attachable": True, "agentCreated": i == 1} for i in (1, 2)]
+        context.add_external_page(popup)
+        async with asyncio.timeout(3), asyncio.TaskGroup() as group:
+            await opener_pending.wait()
+            popup_id = next(t.target_id for t in provider.registry.tabs.values() if t.page is popup)
+            popup.emit("console", SimpleNamespace(type="log", location={}, text="Do not disclose"))
+            readers = [group.create_task(denied(action)) for action in ("snapshot", "screenshot", "console")]
+            readers.append(group.create_task(denied("act", request={"kind": "evaluate", "fn": "() => 42"})))
+            await assert_omitted()
+            assert all(not reader.done() for reader in readers)
+            readers[0].cancel()
+            classify.set()
+            await close_pending.wait()
+            await denied("snapshot")  # Refusal is visible even though close is still pending.
+            await assert_omitted()
+            finish_close.set()
+        assert popup.is_closed() is False
+        popup.opener.assert_awaited_once()
+        popup.close.assert_awaited_once()
+        await denied("snapshot")  # Rescan cannot reclassify the same Page as a user tab.
+        if (extension := provider._extension) is not None:
+            extension._drop_tab(relay, 2, retire=False)
+            replacement = _FakePage(url=popup.url)
+            context.pages.remove(popup)
+            context.add_external_page(replacement)  # Same Chrome identity, no opener and no agentCreated flag.
+            await asyncio.gather(*provider._background_tasks, return_exceptions=True)
+            assert provider.registry.tabs[popup_id].page is replacement
+            await denied("snapshot")
+            await assert_omitted()
+        assert popup.actions == []
+    finally:
+        finish_close.set()
+        await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_failed_opener_lookup_never_admits_a_user_tab(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failed classification stays unavailable rather than being treated as an absent opener."""
+    page = _FakePage(url="https://example.com/unclassified")
+    monkeypatch.setattr(page, "opener", AsyncMock(side_effect=RuntimeError("opener lookup failed")))
+    context = _FakeContext([page])
+    provider = _LocalPlaywrightDesktopBrowser(mode="cdp", output_dir=tmp_path, cdp_url="http://localhost:9222")
+    provider._browser = _FakeBrowser([context])
+    try:
+        assert (await provider.execute("start", {})).payload["tabs"] == []
+        [target_id] = provider.registry.tabs
+        with pytest.raises(PlaywrightBrowserError, match="admission policy"):
+            await provider.execute("snapshot", {"targetId": target_id})
+        page.opener.assert_awaited_once()
+        assert not page.is_closed()
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owned", [True, False])
+async def test_failed_redirect_blanking_does_not_leak_or_close_the_tab(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    owned: bool,
+) -> None:
+    """Never disclose the terminal document or close a tab if redirect cleanup fails."""
+    _install_public_url_validator(monkeypatch)
+    context = _FakeContext()
+    provider = _LocalPlaywrightDesktopBrowser(mode="cdp", output_dir=tmp_path, cdp_url="http://localhost:9222")
+    provider._browser = _FakeBrowser([context])
+    try:
+        if owned:
+            tab = await provider.open_tab(focus=True)
+        else:
+            await context.new_page()
+            await provider.sync_contexts()
+            [tab] = provider.registry.tabs.values()
+        page = tab.page
+
+        async def redirect(url: str, **_kwargs: object) -> None:
+            if url == "about:blank":
+                msg = "Could not blank the private document"
+                raise RuntimeError(msg)
+            page.url = "http://127.0.0.1/private-landing"
+
+        monkeypatch.setattr(page, "goto", redirect)
+        with pytest.raises(PlaywrightBrowserError, match=r"^Navigation was redirected to a destination blocked"):
+            await provider.execute("navigate", {"targetId": tab.target_id, "targetUrl": "https://example.com/"})
+        assert not page.is_closed()
+        with pytest.raises(PlaywrightBrowserError, match="admission policy"):
+            await provider.execute("snapshot", {"targetId": tab.target_id})
+        assert (await provider.execute("tabs", {})).payload["tabs"] == []
+    finally:
+        await provider.close()
 
 
 @pytest.mark.asyncio
@@ -3172,7 +3298,8 @@ async def test_extension_detach_does_not_answer_kept_tab_dialog(
     provider, relay = _install_fake_extension_start(monkeypatch, tmp_path, context)
     try:
         opener = await provider.open_tab(focus=False)
-        popup = _FakePage(opener_page=opener.page)
+        popup = _FakePage()
+        relay.tab_ownership = lambda tab_id: tab_id == 1  # A kept user tab, not an owned popup.
         dialog = Mock(
             type="prompt",
             message="Fixture prompt",

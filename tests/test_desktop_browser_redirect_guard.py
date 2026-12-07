@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import suppress
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, Mock
 
@@ -12,11 +11,18 @@ import pytest
 
 from mindroom.browser import fetch_guard
 from mindroom.browser.fetch_guard import BROWSER_WORKER_BLOCK_SCRIPT, browser_paused_request_blocked
+from mindroom.desktop import local_browser_runtime
 from mindroom.desktop.browser_contract import PlaywrightBrowserError
 from mindroom.desktop.local_browser import _LocalPlaywrightDesktopBrowser
 from mindroom.desktop.local_browser_runtime import install_browser_page_guards
 from tests.desktop_extension_sim import extension_e2e_harness, wait_for_condition
-from tests.test_desktop_local_browser import _launch_cdp_chromium, _patch_fake_dns, _probe_page_fetch
+from tests.test_desktop_local_browser import (
+    _FakeBrowser,
+    _FakeContext,
+    _launch_cdp_chromium,
+    _patch_fake_dns,
+    _probe_page_fetch,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -38,16 +44,17 @@ self.addEventListener("fetch", (event) => {
   if (new URL(event.request.url).pathname === "/probe") event.respondWith(new Response("from-sw"));
 });
 """
-_OWNED_WORKER_STATE_JS = """async () => {
-  let registered = "resolved";
-  try { await navigator.serviceWorker.register("/sw.js"); } catch (err) { registered = err.name; }
-  return {
-    registered,
-    registrations: (await navigator.serviceWorker.getRegistrations()).length,
-    controlled: navigator.serviceWorker.controller !== null,
-    sharedWorker: typeof SharedWorker,
-    probe: await (await fetch("/probe")).text(),
+_OWNED_WORKER_STATE_JS = """() => {
+  const locks = {register: undefined, getRegistration: undefined, getRegistrations: undefined,
+                ready: undefined, controller: null};
+  const locked = (object, key, value) => {
+    const d = Object.getOwnPropertyDescriptor(object, key);
+    return d && "value" in d && d.value === value && !d.writable && !d.configurable;
   };
+  const sw = navigator.serviceWorker;
+  return locked(globalThis, "SharedWorker", undefined) && Object.entries(locks).every(([key, value]) =>
+    locked(ServiceWorkerContainer.prototype, key, value) && locked(sw, key, value) && sw[key] === value
+  );
 }"""
 
 
@@ -102,24 +109,6 @@ _PROBE_XHR_JS = """(url) => new Promise((resolve) => {
   xhr.onerror = () => resolve("blocked");
   xhr.send();
 })"""
-_POPUP_WORKER_STATE_JS = """async () => {
-  let registered = "resolved";
-  try { await navigator.serviceWorker.register("/sw.js"); } catch (err) { registered = err.name; }
-  return {registered, sharedWorker: typeof SharedWorker};
-}"""
-
-_RESTORE_WORKERS_JS = """() => {
-  const result = [];
-  try {
-    Object.defineProperty(ServiceWorkerContainer.prototype, "register", { value: () => Promise.resolve() });
-    result.push("redefined");
-  } catch {
-    result.push("locked");
-  }
-  globalThis.SharedWorker = function SharedWorker() {};
-  result.push(typeof SharedWorker);
-  return result;
-}"""
 
 
 def _chromium_args(*extra: str) -> tuple[str, ...]:
@@ -205,10 +194,10 @@ async def test_page_guard_cdp_session_is_detached_unless_it_intercepts(
         if method == fail_on:
             msg = f"{method} failed"
             raise RuntimeError(msg)
-        return {}
+        return {"result": {"value": True}} if method == "Runtime.evaluate" else {}
 
     session = Mock(send=AsyncMock(side_effect=send), detach=AsyncMock(), on=Mock())
-    frame = Mock(evaluate=AsyncMock())
+    frame = Mock(evaluate=AsyncMock(return_value=True))
     main_frame = Mock(evaluate=AsyncMock())
     page = Mock(
         main_frame=main_frame,
@@ -228,7 +217,10 @@ async def test_page_guard_cdp_session_is_detached_unless_it_intercepts(
     main_frame.evaluate.assert_not_awaited()
     if fail_on is None:
         frame.evaluate.assert_awaited_once()
-        session.send.assert_any_await("Runtime.evaluate", {"expression": BROWSER_WORKER_BLOCK_SCRIPT})
+        session.send.assert_any_await(
+            "Runtime.evaluate",
+            {"expression": BROWSER_WORKER_BLOCK_SCRIPT, "returnByValue": True},
+        )
     else:
         # Request checks are armed before the bounded document pass, so a failed setup never reaches it.
         frame.evaluate.assert_not_awaited()
@@ -262,7 +254,7 @@ async def test_reject_redirected_url_blanks_only_blocked_cdp_destinations(
         allow_loopback=allow_loopback,
         headless=True,
     )
-    page = SimpleNamespace(url=final_url, goto=AsyncMock())
+    page = Mock(url=final_url, goto=AsyncMock())
     if blanked:
         with pytest.raises(PlaywrightBrowserError, match="redirected to a destination blocked"):
             await provider.reject_redirected_url(page, "http://93.184.216.34/start")  # type: ignore[arg-type]
@@ -349,13 +341,10 @@ async def test_cdp_owned_tab_bypasses_service_workers_while_user_tab_stays_exemp
 
                 opened = await provider.execute("open", {"targetUrl": f"{public}/owned"})
                 owned_page = provider.registry.tabs[str(opened.payload["targetId"])].page
-                assert await owned_page.evaluate(_OWNED_WORKER_STATE_JS) == {
-                    "registered": "SecurityError",
-                    "registrations": 0,
-                    "controlled": False,
-                    "sharedWorker": "undefined",
-                    "probe": "from-network",
-                }
+                assert await owned_page.evaluate(_OWNED_WORKER_STATE_JS) is True
+                assert await owned_page.evaluate(BROWSER_WORKER_BLOCK_SCRIPT) is True
+                assert await owned_page.evaluate(_OWNED_WORKER_STATE_JS) is True
+                assert await owned_page.evaluate("async () => (await fetch('/probe')).text()") == "from-network"
 
                 # A redirect on the user tab still reaches the server, but its blocked result is never returned.
                 hits.clear()
@@ -413,91 +402,94 @@ async def test_extension_owned_tab_blocks_redirect_hops_to_loopback_in_real_chro
     assert results[True] == ([_PERMISSIVE_OUTCOMES] * 4, ["/secret"] * 16)
 
 
-async def _open_owned_popup(provider: _LocalPlaywrightDesktopBrowser, opener: Page, url: str) -> Page:
-    """Open a popup from an owned tab and wait until MindRoom has adopted and guarded it."""
-    async with opener.expect_popup() as popup_info:
-        await opener.evaluate("(url) => { window.open(url); }", url)
-    popup = await popup_info.value
-    await wait_for_condition(lambda: popup in provider._guarded_pages)
-    return popup
-
-
 @pytest.mark.asyncio
-async def test_cdp_owned_popup_landing_on_blocked_destination_is_blanked_in_real_chromium(
+@pytest.mark.parametrize("landing", ["/allowed", "/r302"])
+async def test_cdp_refuses_owned_popup_in_real_chromium(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    landing: str,
 ) -> None:
-    """A popup's first load still runs unguarded, but an owned popup that lands on a blocked page is blanked."""
+    """Even a popup on an allowed origin cannot be retrofitted into an admitted tab."""
     hits: list[str] = []
     server = await asyncio.start_server(_make_redirect_handler(hits), "127.0.0.1", 0)
     public = f"http://{_PUBLIC_HOST}:{server.sockets[0].getsockname()[1]}"
     _patch_fake_dns(monkeypatch, {_PUBLIC_HOST: "93.184.216.34"})
-    final_urls: dict[bool, str] = {}
-    try:
-        async with _launch_cdp_chromium(tmp_path, "about:blank", name="popup", extra_args=_chromium_args()) as cdp_url:
-            for allow_loopback in (False, True):
-                provider = _LocalPlaywrightDesktopBrowser(
-                    mode="cdp",
-                    output_dir=tmp_path / f"popup-out-{allow_loopback}",
-                    cdp_url=cdp_url,
-                    allow_loopback=allow_loopback,
-                )
-                try:
-                    await provider.execute("start", {})
-                    opened = await provider.execute("open", {"targetUrl": f"{public}/opener"})
-                    opener = provider.registry.tabs[str(opened.payload["targetId"])].page
-                    hits.clear()
-                    popup = await _open_owned_popup(provider, opener, f"{public}/r302")
-                    if not allow_loopback:
-                        await wait_for_condition(lambda popup=popup: popup.url == "about:blank")
-                    final_urls[allow_loopback] = popup.url
-                    assert _secret_hits(hits) == ["/secret"]
-                finally:
-                    await provider.close()
-    finally:
-        server.close()
-        await server.wait_closed()
-
-    assert final_urls[False] == "about:blank"
-    # Permissive control: the same popup keeps its loopback destination.
-    assert final_urls[True].endswith("/secret")
+    async with server, _launch_cdp_chromium(tmp_path, "about:blank", name="popup", extra_args=_chromium_args()) as url:
+        provider = _LocalPlaywrightDesktopBrowser(mode="cdp", output_dir=tmp_path, cdp_url=url)
+        try:
+            opened = await provider.execute("open", {"targetUrl": f"{public}/opener"})
+            opener = provider.registry.tabs[str(opened.payload["targetId"])].page
+            async with opener.expect_popup() as popup_info:
+                await opener.evaluate("url => { window.open(url); }", f"{public}{landing}")
+            popup = await popup_info.value
+            await wait_for_condition(popup.is_closed)
+            assert popup not in provider._guarded_pages
+            assert all(tab.page is not popup for tab in provider.registry.tabs.values())
+            assert hits.count(landing) == 1
+        finally:
+            await provider.close()
 
 
 @pytest.mark.asyncio
-async def test_cdp_adopted_popup_cannot_start_workers_in_its_current_document(
+@pytest.mark.parametrize("failure", ["exception", "non-true", "timeout", "child"])
+async def test_owned_page_worker_verification_failure_leaves_it_unadmitted(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    failure: str,
+) -> None:
+    """Incomplete CDP or child-frame verification is never enough to admit an owned Page."""
+    context = _FakeContext()
+    provider = _LocalPlaywrightDesktopBrowser(mode="cdp", output_dir=tmp_path, cdp_url="http://localhost:9222")
+    provider._browser = _FakeBrowser([context])
+
+    async def send(method: str, _params: object = None) -> dict[str, Any]:
+        if method != "Runtime.evaluate":
+            return {}
+        if failure == "timeout":
+            await asyncio.Event().wait()
+        return {
+            "exception": {"exceptionDetails": {}, "result": {"value": True}},
+            "non-true": {"result": {"value": 1}},
+        }.get(failure, {"result": {"value": True}})
+
+    session = Mock(send=AsyncMock(side_effect=send), detach=AsyncMock(), on=Mock())
+    monkeypatch.setattr(context, "new_cdp_session", AsyncMock(return_value=session))
+    monkeypatch.setattr(local_browser_runtime, "_WORKER_BLOCK_TIMEOUT_SECONDS", 0.05)
+    page = await context.new_page()
+    if failure == "child":
+        page.frames.append(Mock(evaluate=AsyncMock(return_value=False)))
+    provider.owned_pages.add(page)
+    try:
+        await provider.sync_contexts()
+        [target_id] = provider.registry.tabs
+        with pytest.raises(PlaywrightBrowserError, match="admission policy"):
+            await provider.execute("snapshot", {"targetId": target_id})
+        assert page not in provider._guarded_pages
+        assert await provider.list_tabs() == []
+        session.detach.assert_awaited_once()
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_worker_script_rejects_conflicting_own_property_in_real_chromium(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """Adoption blocks workers in the popup's already loaded document, while an unguarded user tab keeps them."""
-    hits: list[str] = []
-    server = await asyncio.start_server(_make_redirect_handler(hits), "127.0.0.1", 0)
-    public = f"http://{_PUBLIC_HOST}:{server.sockets[0].getsockname()[1]}"
+    """A conflicting own property cannot be hidden by locking only the prototype."""
+    server = await asyncio.start_server(_make_redirect_handler([]), "127.0.0.1", 0)
+    url = f"http://{_PUBLIC_HOST}:{server.sockets[0].getsockname()[1]}"
     _patch_fake_dns(monkeypatch, {_PUBLIC_HOST: "93.184.216.34"})
-    extra_args = _chromium_args(f"--unsafely-treat-insecure-origin-as-secure={public}")
-    try:
-        async with _launch_cdp_chromium(tmp_path, f"{public}/user", name="popup-sw", extra_args=extra_args) as cdp_url:
-            provider = _LocalPlaywrightDesktopBrowser(mode="cdp", output_dir=tmp_path / "out", cdp_url=cdp_url)
-            try:
-                await provider.execute("start", {})
-                _user_id, user_page = await _wait_for_user_tab(provider)
-                opened = await provider.execute("open", {"targetUrl": f"{public}/opener"})
-                opener = provider.registry.tabs[str(opened.payload["targetId"])].page
-                popup = await _open_owned_popup(provider, opener, f"{public}/popup")
-                assert popup.url == f"{public}/popup"
-                blocked = {"registered": "SecurityError", "sharedWorker": "undefined"}
-                assert await popup.evaluate(_POPUP_WORKER_STATE_JS) == blocked
-                # Running the block again on the same document keeps it and does not throw.
-                await popup.evaluate(BROWSER_WORKER_BLOCK_SCRIPT)
-                assert await popup.evaluate(_POPUP_WORKER_STATE_JS) == blocked
-                # Page scripts can neither redefine nor overwrite the blocked APIs.
-                assert await popup.evaluate(_RESTORE_WORKERS_JS) == ["locked", "undefined"]
-                # Control: the unguarded user tab on the same origin can still use both worker kinds.
-                assert await user_page.evaluate(_POPUP_WORKER_STATE_JS) == {
-                    "registered": "resolved",
-                    "sharedWorker": "function",
-                }
-            finally:
-                await provider.close()
-    finally:
-        server.close()
-        await server.wait_closed()
+    args = _chromium_args(f"--unsafely-treat-insecure-origin-as-secure={url}")
+    async with server, _launch_cdp_chromium(tmp_path, f"{url}/user", name="worker-conflict", extra_args=args) as cdp:
+        provider = _LocalPlaywrightDesktopBrowser(mode="cdp", output_dir=tmp_path, cdp_url=cdp)
+        try:
+            await provider.execute("start", {})
+            _, page = await _wait_for_user_tab(provider)
+            await page.evaluate("""() => { Object.defineProperty(navigator.serviceWorker, "register", {
+                value: () => {}, writable: false, configurable: false,
+            }); }""")
+            with pytest.raises(RuntimeError, match="verify the desktop browser worker guard"):
+                await install_browser_page_guards(page)
+        finally:
+            await provider.close()

@@ -1379,3 +1379,22 @@ def test_install_browser_extension_exits_nonzero_on_partial_registration(
     assert "Chrome:" in result.stderr
     assert "Chromium:" in result.stdout
     assert installable.is_file()
+
+
+@pytest.mark.parametrize("error_type", [ValueError, OSError])
+def test_install_browser_extension_reports_literal_stderr_without_success(
+    monkeypatch: pytest.MonkeyPatch,
+    error_type: type[Exception],
+) -> None:
+    """Validation and filesystem failures are rendered literally on stderr."""
+    message = "Cannot replace [bold]destination[/bold]"
+    monkeypatch.setattr(
+        "mindroom.desktop.browser_extension_install.install_browser_extension",
+        MagicMock(side_effect=error_type(message)),
+    )
+
+    result = runner.invoke(desktop_app, ["install-browser-extension"])
+
+    assert result.exit_code == 1
+    assert result.stderr == f"Could not install browser extension: {message}\n"
+    assert result.stdout == ""

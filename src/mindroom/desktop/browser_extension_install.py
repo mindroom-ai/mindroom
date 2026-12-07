@@ -128,10 +128,11 @@ def _bundled_browser_extension_dir() -> Path:
     raise FileNotFoundError(msg)
 
 
-def _read_inspection_file(path: Path) -> bytes:
+def _read_inspection_file(path: Path, *, dir_fd: int | None = None) -> bytes:
     # These paths are user-owned; never block on a FIFO or read unbounded input.
     limit = 65_536
-    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags | (os.O_NOFOLLOW if dir_fd is not None else 0), dir_fd=dir_fd)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             msg = "Not a regular file."
@@ -146,8 +147,8 @@ def _read_inspection_file(path: Path) -> bytes:
     return raw
 
 
-def _read_manifest(path: Path) -> dict[str, object]:
-    manifest = json.loads(_read_inspection_file(path))
+def _read_manifest(path: Path, *, dir_fd: int | None = None) -> dict[str, object]:
+    manifest = json.loads(_read_inspection_file(path, dir_fd=dir_fd))
     if not isinstance(manifest, dict):
         msg = "Manifest is not a JSON object."
         raise ValueError(msg)  # noqa: TRY004 - malformed file contents, not the caller's type
@@ -257,6 +258,33 @@ def _build_chrome_web_store_zip(output_path: Path, *, source_dir: Path | None = 
     return output_path
 
 
+def _validate_extension_destination(path: Path) -> None:
+    msg = f"Refusing to replace {path}: expected an empty directory or an existing MindRoom extension."
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(mode):
+        return  # Replace the link itself; never inspect its referent.
+    if not stat.S_ISDIR(mode):
+        raise ValueError(msg)
+
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            with os.scandir(fd) as entries:
+                if next(entries, None) is None:
+                    return
+            manifest = _read_manifest(Path("manifest.json"), dir_fd=fd)
+        finally:
+            os.close(fd)
+        if manifest.get("manifest_version") == 3 and _manifest_extension_id(manifest) == MINDROOM_BROWSER_EXTENSION_ID:
+            return
+    except (OSError, RecursionError, ValueError):
+        pass
+    raise ValueError(msg)
+
+
 def _sync_browser_extension_dir(
     dest_dir: Path | None = None,
     *,
@@ -275,6 +303,7 @@ def _sync_browser_extension_dir(
 
     dest = _default_user_extension_dir() if dest_dir is None else dest_dir.expanduser()
     target = dest.parent.resolve() / dest.name  # Replace a destination symlink, not its referent.
+    _validate_extension_destination(target)
     target.parent.mkdir(parents=True, exist_ok=True)
     staging = target.parent / f".{target.name}.staging-{uuid4().hex[:8]}"
     backup = target.parent / f".{target.name}.backup-{uuid4().hex[:8]}"
@@ -286,21 +315,20 @@ def _sync_browser_extension_dir(
         if target.exists() or target.is_symlink():
             target.rename(backup)
             moved_old = True
+            _validate_extension_destination(backup)  # Validate the moved entry, not what was present before staging.
         staging.rename(target)
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
-        if moved_old and (backup.exists() or backup.is_symlink()):
-            if not (target.exists() or target.is_symlink()):
-                backup.rename(target)
-            elif backup.is_symlink():
-                backup.unlink(missing_ok=True)
-            else:
-                shutil.rmtree(backup, ignore_errors=True)
+        if moved_old and not (target.exists() or target.is_symlink()):
+            backup.rename(target)
+        # If another entry obstructs rollback, leave the backup intact.
         raise
-    if backup.is_symlink():
-        backup.unlink(missing_ok=True)
-    elif moved_old:
-        shutil.rmtree(backup, ignore_errors=True)
+    if moved_old:
+        _validate_extension_destination(backup)
+        if backup.is_symlink():
+            backup.unlink(missing_ok=True)
+        else:
+            shutil.rmtree(backup, ignore_errors=True)
     return target
 
 

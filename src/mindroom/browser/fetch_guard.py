@@ -38,22 +38,21 @@ _WS_BLOCKED_CLOSE_REASON = "Destination blocked"
 # ``service_workers="block"`` approach, plus a CDP-level paused request check. The properties stay
 # non-configurable so page scripts cannot restore them, and a second run on the same document is a no-op.
 BROWSER_WORKER_BLOCK_SCRIPT = """(() => {
-  const define = (target, name, descriptor) => {
-    const locked = "value" in descriptor ? { ...descriptor, writable: false } : descriptor;
-    try { Object.defineProperty(target, name, { ...locked, configurable: false }); } catch {}
+  const lock = (target, name, value) => {
+    Object.defineProperty(target, name, { value, writable: false, configurable: false });
   };
-  const container = globalThis.ServiceWorkerContainer && ServiceWorkerContainer.prototype;
-  if (container) {
-    const blocked = () => Promise.reject(new DOMException("Service workers are blocked by the desktop browser policy.", "SecurityError"));
-    define(container, "register", { value: blocked });
-    define(container, "getRegistration", { value: () => Promise.resolve(undefined) });
-    define(container, "getRegistrations", { value: () => Promise.resolve([]) });
-    define(container, "ready", { get: () => new Promise(() => {}) });
-    define(container, "controller", { get: () => null });
+  if (typeof ServiceWorkerContainer !== "undefined") {
+    const container = navigator.serviceWorker;
+    for (const [name, value] of Object.entries({
+      register: undefined, getRegistration: undefined, getRegistrations: undefined,
+      ready: undefined, controller: null,
+    })) {
+      lock(ServiceWorkerContainer.prototype, name, value);
+      if (container) lock(container, name, value);
+    }
   }
-  if ("SharedWorker" in globalThis) {
-    define(globalThis, "SharedWorker", { value: undefined });
-  }
+  if ("SharedWorker" in globalThis) lock(globalThis, "SharedWorker", undefined);
+  return true;
 })();"""
 # A page can open many connections to hostnames whose nameservers never answer. Browser lookups therefore
 # run on their own threads, so they cannot exhaust the default executor the rest of the runtime shares, and each
