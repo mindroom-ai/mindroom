@@ -717,12 +717,20 @@ class ReactiveTriggerStore:
             return int(conn.execute(sql, (now, now, *ids)).rowcount)
 
     def nudge_idle_webhook_github_pr_checkpoints(self, *, now: float) -> int:
-        """Schedule a catch-up poll for idle webhook watches without replacing pending polls or backoff."""
+        """Schedule catch-up for idle or healthy suite-gated webhook watches without replacing due polls or backoff."""
         with self._write_transaction() as conn:
             cursor = conn.execute(
                 """
                 UPDATE github_pr_checkpoints AS cp SET next_poll_at = ?, updated_at = ?
-                WHERE cp.next_poll_at IS NULL AND cp.seeded = 1 AND EXISTS (
+                WHERE cp.seeded = 1 AND CASE WHEN json_valid(cp.checkpoint_json) THEN
+                    cp.next_poll_at IS NULL OR (
+                        cp.next_poll_at > ?
+                        AND COALESCE(json_extract(cp.checkpoint_json, '$.consecutive_errors'), 0) = 0
+                        AND json_extract(cp.checkpoint_json, '$.state.ci_suite_gate_poll_at') IS NOT NULL
+                        AND ABS(cp.next_poll_at -
+                                CAST(json_extract(cp.checkpoint_json, '$.state.ci_suite_gate_poll_at') AS REAL)) < 1e-6
+                    )
+                END AND EXISTS (
                     SELECT 1 FROM reactive_triggers rt WHERE rt.trigger_id = cp.trigger_id
                     AND rt.source_type = 'github_pr' AND rt.enabled = 1
                     AND (rt.expires_at IS NULL OR rt.expires_at > ?)
@@ -733,7 +741,7 @@ class ReactiveTriggerStore:
                     END
                 )
                 """,
-                (now, now, now),
+                (now, now, now, now),
             )
             return int(cursor.rowcount)
 
@@ -803,8 +811,8 @@ class ReactiveTriggerStore:
                 live is not None
                 and live.next_poll_at is not None
                 and poll_started_at is not None
-                and cp.next_poll_at is None
                 and live.next_poll_at > poll_started_at
+                and (cp.next_poll_at is None or live.next_poll_at < cp.next_poll_at)
             ):
                 cp.next_poll_at = live.next_poll_at
             _upsert_github_pr_checkpoint(conn, trigger_id, cp)
