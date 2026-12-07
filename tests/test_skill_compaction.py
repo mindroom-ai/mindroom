@@ -949,7 +949,18 @@ async def test_cli_repairs_a_validation_refusal(
     assert (skill / "SKILL.md").read_text() == valid.skill_md
     if first == "invalid-path":
         assert (skill / "references/runbook.md").read_text() == "Keep this rule."
-    initial, repair = [request.messages[-1].get_content_string() for request in model.requests]
+    initial_request, repair_request = model.requests
+    for request in (initial_request, repair_request):
+        assert request.overrides.prompt_cache is False
+        assert request.overrides.prompt_cache_ttl is None
+        system = request.messages[0]
+        assert system.role == "system"
+        assert (
+            "For an existing skill, keep its `description` verbatim unless it no longer accurately "
+            "tells the agent when to load the skill." in system.get_content_string()
+        )
+    initial = initial_request.messages[-1].get_content_string()
+    repair = repair_request.messages[-1].get_content_string()
     assert repair.startswith(initial + "\n\nRepair")
     feedback = repair[len(initial) :]
     assert f"{len(draft.skill_md):,} SKILL.md characters" in feedback
