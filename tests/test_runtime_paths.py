@@ -12,7 +12,6 @@ import pytest
 
 from mindroom import constants
 from mindroom.runtime_env_policy import CONTROL_STATE_PATH_ENV
-from mindroom.tool_system.worker_routing import agent_state_root_path
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -80,22 +79,6 @@ def test_runtime_paths_pickle_and_copy(tmp_path: Path) -> None:
             snapshot.process_env["PROCESS_KEY"] = "mutated"
         with pytest.raises(TypeError):
             snapshot.env_file_values["DOTENV_KEY"] = "mutated"
-
-
-def test_storage_root_resolution_is_pinned_to_the_runtime_snapshot(tmp_path: Path) -> None:
-    """Worker routing and primary records share a canonical operator-owned root."""
-    target = tmp_path / "volume"
-    target.mkdir()
-    alias = tmp_path / "storage"
-    alias.symlink_to(target, target_is_directory=True)
-    paths = constants.RuntimePaths(tmp_path / "config.yaml", tmp_path, tmp_path / ".env", alias)
-    agent_root = agent_state_root_path(paths, "helper")
-    assert agent_root == target.resolve() / "agents/helper"
-
-    alias.unlink()
-    assert agent_state_root_path(paths, "helper") == agent_root
-    assert constants.primary_records_dir(agent_root, paths) == target.resolve() / "tracking/agents/helper"
-    assert agent_state_root_path(replace(paths), "helper") == alias.resolve() / "agents/helper"
 
 
 def test_control_state_defaults_under_storage_root(tmp_path: Path) -> None:

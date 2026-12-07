@@ -488,11 +488,6 @@ class RuntimePaths:
         return value.strip().lower() in {"1", "true", "yes", "on"}
 
     @cached_property
-    def resolved_storage_root(self) -> Path:
-        """Canonicalize the operator-owned storage root once; never cache resolution of its descendants."""
-        return self.storage_root.expanduser().resolve()
-
-    @cached_property
     def env_digest(self) -> str:
         """Return a digest of every env input this snapshot resolves against, computed once per snapshot."""
         inputs = {
@@ -524,7 +519,7 @@ def resolve_session_state_root(state_root: Path, runtime_paths: RuntimePaths) ->
     if state_root == runtime_paths.storage_root:
         return session_storage_root
     session_storage_root = session_storage_root.resolve()
-    canonical_storage_root = runtime_paths.resolved_storage_root
+    canonical_storage_root = runtime_paths.storage_root.expanduser().resolve()
     canonical_state_root = state_root.expanduser().resolve()
     try:
         relative_state_root = canonical_state_root.relative_to(canonical_storage_root)
@@ -1238,8 +1233,8 @@ def primary_records_dir(state_root: Path, runtime_paths: RuntimePaths) -> Path:
     The Kubernetes sandbox runner sidecar mounts `agents` and `private_instances` read-write,
     so these records keep the state root's storage-relative path below the tracking directory, which no worker mounts.
     """
-    storage_root = runtime_paths.resolved_storage_root
-    return storage_root / "tracking" / state_root.relative_to(storage_root)
+    # The configured path is fixed, but its canonical target can change when storage moves.
+    return tracking_dir(runtime_paths) / state_root.relative_to(runtime_paths.storage_root.expanduser().resolve())
 
 
 def encryption_keys_dir(runtime_paths: RuntimePaths) -> Path:

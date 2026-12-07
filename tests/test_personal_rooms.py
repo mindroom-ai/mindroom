@@ -2293,6 +2293,24 @@ def test_durable_write_revalidates_mutated_import_attestation(tmp_path: Path) ->
     assert not path.exists()
 
 
+def test_retained_personal_rooms_follows_moved_storage(tmp_path: Path) -> None:
+    """A storage move behind the configured path must not hide existing room records."""
+    paths = test_runtime_paths(tmp_path)
+    record = PersonalRoomRecord(
+        user_id="@alice:localhost",
+        alias="#personal:localhost",
+        source_room_id="!lobby:localhost",
+        room_id="!personal:localhost",
+    )
+    write_personal_room(personal_room_record_path(paths, "helper", record.user_id), record)
+    assert retained_personal_rooms(paths, "helper") == {record.room_id}
+
+    moved = paths.storage_root.rename(tmp_path / "moved-storage")
+    paths.storage_root.symlink_to(moved, target_is_directory=True)
+
+    assert retained_personal_rooms(paths, "helper") == {record.room_id}
+
+
 def test_forged_record_in_a_worker_mounted_state_root_is_never_read(tmp_path: Path) -> None:
     """Sandbox runners write agents/, so a hook-dispatch welcome planted there never reaches the bot account."""
     paths = test_runtime_paths(tmp_path)
