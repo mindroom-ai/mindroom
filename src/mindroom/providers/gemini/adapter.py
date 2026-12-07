@@ -248,16 +248,7 @@ class GeminiProvider:
                 server_tool_parts=self._sends_server_tool_parts(request),
                 fallback_model=request.fallback_model,
             )
-            # Dispatch hooks run only after the request's media is ready.
-            _, injected = apply_request_headers({})
-            routing = None
-            if injected:
-                _apply_generation_headers(config, injected)
-                routing = cache_route_stamp(
-                    self.cache_route_key,
-                    self._cache_route_key(injected),
-                    warm_only=request.overrides.warm_cache_only,
-                )
+            routing = self._dispatch_routing(config, warm_only=request.overrides.warm_cache_only)
             # The request dicts use google-genai's field names; the SDK validates them into its types.
             call = {"model": self.identity.id, "contents": cast("Any", contents), "config": cast("Any", config or None)}
             await request.on_send(_sent_body(call))
@@ -297,6 +288,23 @@ class GeminiProvider:
             stop_reason=resolved_stop,
             raw_stop_reason=reply.finish_reason if resolved_stop in ABNORMAL_STOP_REASONS else None,
         )
+
+    def _dispatch_routing(
+        self,
+        config: dict[str, Any] | GenerateContentConfig,
+        *,
+        warm_only: bool,
+    ) -> str | None:
+        """Apply dynamic headers after media is ready and report any routing change."""
+        _, injected = apply_request_headers({})
+        if not injected:
+            return None
+        if isinstance(config, dict):
+            options = config["http_options"]
+            options["headers"] = merge_gemini_headers(options.get("headers"), injected)
+        elif (http_options := config.http_options) is not None:
+            http_options.headers = merge_gemini_headers(http_options.headers, injected)
+        return cache_route_stamp(self.cache_route_key, self._cache_route_key(injected), warm_only=warm_only)
 
     def _request_config(
         self,
@@ -453,15 +461,6 @@ def _cache_body_overrides(extra_body: Mapping[str, Any]) -> dict[str, Any]:
         else:
             body.pop("generationConfig")
     return body
-
-
-def _apply_generation_headers(config: dict[str, Any] | GenerateContentConfig, injected: Mapping[str, str]) -> None:
-    """Overlay dispatch headers on the request-local HTTP options, typed for a tool-free request."""
-    if isinstance(config, dict):
-        options = config["http_options"]
-        options["headers"] = merge_gemini_headers(options.get("headers"), injected)
-    elif (http_options := config.http_options) is not None:
-        http_options.headers = merge_gemini_headers(http_options.headers, injected)
 
 
 def _sent_body(call: Mapping[str, Any]) -> dict[str, Any]:
