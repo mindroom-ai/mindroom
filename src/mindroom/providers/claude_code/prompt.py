@@ -27,11 +27,12 @@ def _text(text: str) -> dict[str, Any]:
     return {"type": "text", "text": text}
 
 
-def _blocks(parts: Sequence[PromptPart], provider: str) -> list[dict[str, Any]]:
+def _blocks(parts: Sequence[PromptPart], provider: str, *, log_payloads: bool = True) -> list[dict[str, Any]]:
     return [
         block
         for part in parts
-        if (block := _text(part) if isinstance(part, str) else image_block(part, provider)) is not None
+        if (block := _text(part) if isinstance(part, str) else image_block(part, provider, log_payloads=log_payloads))
+        is not None
     ]
 
 
@@ -46,37 +47,52 @@ def _merged(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return merged
 
 
-def rebuild_input(messages: Sequence[Message], provider: str) -> tuple[str, list[dict[str, Any]]]:
+def rebuild_input(
+    messages: Sequence[Message],
+    provider: str,
+    *,
+    log_payloads: bool = True,
+) -> tuple[str, list[dict[str, Any]]]:
     """Render the system prompt and one user message that give a new Claude Code process ``messages``."""
     system, history, current = session_prompt.checkpoint_parts(messages, called_name)
-    blocks = _blocks(history, provider) + (_blocks(current, provider) or [_text(session_prompt.CONTINUE_TEXT)])
+    blocks = _blocks(history, provider, log_payloads=log_payloads) + (
+        _blocks(current, provider, log_payloads=log_payloads) or [_text(session_prompt.CONTINUE_TEXT)]
+    )
     return system, _merged(blocks)
 
 
-def _mcp_images(message: Message, provider: str) -> list[dict[str, Any]]:
-    blocks = _blocks(message.images or (), provider)
+def _mcp_images(message: Message, provider: str, *, log_payloads: bool = True) -> list[dict[str, Any]]:
+    blocks = _blocks(message.images or (), provider, log_payloads=log_payloads)
     return [{"type": "image", "data": b["source"]["data"], "mimeType": b["source"]["media_type"]} for b in blocks]
 
 
-def _mcp_result(message: Message, provider: str) -> dict[str, Any]:
+def _mcp_result(message: Message, provider: str, *, log_payloads: bool = True) -> dict[str, Any]:
     result = tool_result_view(message)
     text = result.content if isinstance(result.content, str) else json.dumps(result.content)
-    return {"content": [_text(text), *_mcp_images(message, provider)], "isError": result.is_error}
+    return {
+        "content": [_text(text), *_mcp_images(message, provider, log_payloads=log_payloads)],
+        "isError": result.is_error,
+    }
 
 
 def plan_continuation(
     answer: Answer,
     tail: Sequence[Message],
     provider: str,
+    *,
+    log_payloads: bool = True,
 ) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]] | None:
     """Render the waiting MCP results or new user blocks, or None if the process must be rebuilt."""
     plan = session_prompt.plan_continuation(answer, tail)
     if plan is None:
         return None
     if plan.results:
-        results = {call_id: _mcp_result(message, provider) for call_id, message in plan.results.items()}
+        results = {
+            call_id: _mcp_result(message, provider, log_payloads=log_payloads)
+            for call_id, message in plan.results.items()
+        }
         if plan.media is not None:
-            results[answer.call_ids[0]]["content"] += _mcp_images(plan.media, provider)
+            results[answer.call_ids[0]]["content"] += _mcp_images(plan.media, provider, log_payloads=log_payloads)
         return results, []
-    blocks = _blocks(session_prompt.user_parts(plan.users), provider)
+    blocks = _blocks(session_prompt.user_parts(plan.users), provider, log_payloads=log_payloads)
     return ({}, _merged(blocks)) if blocks else None

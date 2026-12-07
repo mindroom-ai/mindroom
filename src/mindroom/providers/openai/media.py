@@ -32,21 +32,27 @@ __all__ = [
 ]
 
 
-def _image_url(image: Image, provider: str) -> str | None:
+def _image_url(image: Image, provider: str, *, log_payloads: bool = True) -> str | None:
     if image.url is not None:
         return image.url
     if image.filepath is None:
         data = image.content
     else:
-        data = read_media_bytes(image.filepath, media_id=image.id, kind="image", provider=provider)
+        data = read_media_bytes(
+            image.filepath,
+            media_id=image.id,
+            kind="image",
+            provider=provider,
+            log_payloads=log_payloads,
+        )
     if data is None:
         return None
     return f"data:{image_mime_type(image, data)};base64,{base64.b64encode(data).decode('utf-8')}"
 
 
-def chat_image_part(image: Image, *, provider: str) -> dict[str, Any] | None:
+def chat_image_part(image: Image, *, provider: str, log_payloads: bool = True) -> dict[str, Any] | None:
     """Return a Chat Completions ``image_url`` part, or None for an empty file."""
-    url = _image_url(image, provider)
+    url = _image_url(image, provider, log_payloads=log_payloads)
     if url is None:
         return None
     part: dict[str, Any] = {"type": "image_url", "image_url": {"url": url}}
@@ -55,9 +61,9 @@ def chat_image_part(image: Image, *, provider: str) -> dict[str, Any] | None:
     return part
 
 
-def responses_image_part(image: Image, *, provider: str) -> dict[str, Any] | None:
+def responses_image_part(image: Image, *, provider: str, log_payloads: bool = True) -> dict[str, Any] | None:
     """Return a Responses ``input_image`` part, with ``detail`` at the top level as that API expects."""
-    url = _image_url(image, provider)
+    url = _image_url(image, provider, log_payloads=log_payloads)
     if url is None:
         return None
     part: dict[str, Any] = {"type": "input_image", "image_url": url}
@@ -66,12 +72,18 @@ def responses_image_part(image: Image, *, provider: str) -> dict[str, Any] | Non
     return part
 
 
-def chat_audio_part(audio: Audio, *, provider: str) -> dict[str, Any] | None:
+def chat_audio_part(audio: Audio, *, provider: str, log_payloads: bool = True) -> dict[str, Any] | None:
     """Return a Chat Completions ``input_audio`` part, or None for audio without bytes or a format."""
     if audio.content:
         data, audio_format = audio.content, audio.format or "wav"
     elif audio.filepath is not None:
-        data = read_media_bytes(audio.filepath, media_id=audio.id, kind="audio", provider=provider)
+        data = read_media_bytes(
+            audio.filepath,
+            media_id=audio.id,
+            kind="audio",
+            provider=provider,
+            log_payloads=log_payloads,
+        )
         audio_format = audio.format or Path(audio.filepath).suffix.lstrip(".")
     else:
         return None
@@ -94,37 +106,49 @@ def _video_mime_type(video: Video) -> str:
     return "video/mp4"
 
 
-def _video_url(video: Video, provider: str) -> str | None:
+def _video_url(video: Video, provider: str, *, log_payloads: bool = True) -> str | None:
     if video.url is not None:
         return video.url
     if video.filepath is None:
         data = video.content
     else:
-        data = read_media_bytes(video.filepath, media_id=video.id, kind="video", provider=provider)
+        data = read_media_bytes(
+            video.filepath,
+            media_id=video.id,
+            kind="video",
+            provider=provider,
+            log_payloads=log_payloads,
+        )
     if not data:
         return None
     return f"data:{_video_mime_type(video)};base64,{base64.b64encode(data).decode('utf-8')}"
 
 
-def chat_video_part(video: Video, *, provider: str) -> dict[str, Any] | None:
+def chat_video_part(video: Video, *, provider: str, log_payloads: bool = True) -> dict[str, Any] | None:
     """Return a Chat Completions ``video_url`` part, or None for an empty video."""
-    url = _video_url(video, provider)
+    url = _video_url(video, provider, log_payloads=log_payloads)
     if url is None:
         return None
     return {"type": "video_url", "video_url": {"url": url}}
 
 
-def responses_video_part(video: Video, *, provider: str) -> dict[str, Any] | None:
+def responses_video_part(video: Video, *, provider: str, log_payloads: bool = True) -> dict[str, Any] | None:
     """Return a Responses ``input_video`` part, or None for an empty video."""
-    url = _video_url(video, provider)
+    url = _video_url(video, provider, log_payloads=log_payloads)
     if url is None:
         return None
     return {"type": "input_video", "video_url": url}
 
 
-def _content_bytes(file: File, provider: str) -> bytes | None:
+def _content_bytes(file: File, provider: str, *, log_payloads: bool = True) -> bytes | None:
     if file.filepath is not None:
-        return read_media_bytes(file.filepath, media_id=file.id, kind="file", provider=provider)
+        return read_media_bytes(
+            file.filepath,
+            media_id=file.id,
+            kind="file",
+            provider=provider,
+            log_payloads=log_payloads,
+        )
     if isinstance(file.content, str):
         return file.content.encode("utf-8")
     return file.content
@@ -159,24 +183,24 @@ def _file_part_data_url(file: File, name: str, data: bytes) -> str:
     return f"data:{mime_type};base64,{base64.b64encode(data).decode('utf-8')}"
 
 
-def chat_file_part(file: File, *, provider: str) -> dict[str, Any] | None:
+def chat_file_part(file: File, *, provider: str, log_payloads: bool = True) -> dict[str, Any] | None:
     """Return a Chat Completions ``file`` part with an inline data URL, or None for a file without bytes or an empty one.
 
     It is named and typed as a Responses file part is (``file_part_name``, ``_file_part_data_url``).
     """
     name = file_part_name(file, chat=True)
-    data = _content_bytes(file, provider)
+    data = _content_bytes(file, provider, log_payloads=log_payloads)
     if data is None:
         return None
     return {"type": "file", "file": {"filename": name, "file_data": _file_part_data_url(file, name, data)}}
 
 
-def responses_file_part(file: File, *, provider: str) -> dict[str, Any] | None:
+def responses_file_part(file: File, *, provider: str, log_payloads: bool = True) -> dict[str, Any] | None:
     """Return a Responses ``input_file`` part, a URL reference or inline data, or None when neither is available."""
     name = file_part_name(file, chat=False)
     if file.url:
         return {"type": "input_file", "file_url": file.url}
-    data = _content_bytes(file, provider)
+    data = _content_bytes(file, provider, log_payloads=log_payloads)
     if data is None:
         return None
     return {"type": "input_file", "filename": name, "file_data": _file_part_data_url(file, name, data)}

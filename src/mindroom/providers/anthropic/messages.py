@@ -649,6 +649,7 @@ class ClaudeProvider:
             append_trailing_user_message=trailing_user,
             earlier_thinking=earlier_thinking,
             provider=self.identity.provider,
+            log_payloads=request.log_payloads,
         )
         body: dict[str, Any] = {"model": self.identity.id, "messages": conversation.messages, **params}
         if tools:

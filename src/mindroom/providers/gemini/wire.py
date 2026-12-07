@@ -102,10 +102,12 @@ class MediaRoute:
 
     ``upload(path, mime_type)`` sends a local file through the Files API and returns its URI; it is None on
     Vertex AI, which has no Files API. ``provider`` names the adapter in the errors for media that cannot be sent.
+    ``log_payloads`` carries the request's application logging policy into off-thread local reads.
     """
 
     provider: str
     upload: Callable[[Path, str], Awaitable[str]] | None
+    log_payloads: bool = True
 
 
 async def format_contents(
@@ -341,7 +343,15 @@ async def _local_part(
     """
     file_path = Path(path)
     limit = _INLINE_MEDIA_LIMIT_BYTES
-    read = partial(read_media_file, file_path, media_id=media_id, kind=kind, provider=route.provider, limit=limit)
+    read = partial(
+        read_media_file,
+        file_path,
+        media_id=media_id,
+        kind=kind,
+        provider=route.provider,
+        limit=limit,
+        log_payloads=route.log_payloads,
+    )
     if (local := await asyncio.to_thread(read)) is None:
         return None
     size, data = local

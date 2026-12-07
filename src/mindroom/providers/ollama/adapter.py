@@ -152,7 +152,8 @@ class OllamaProvider:
     async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
         """Send one streamed chat request and yield its events."""
         messages = [
-            await _format_message(message, self.identity.provider) for message in with_joined_system(request.messages)
+            await _format_message(message, self.identity.provider, log_payloads=request.log_payloads)
+            for message in with_joined_system(request.messages)
         ]
         # Authored ``request_params`` merge over MindRoom's fields, as on the other routes; the adapter needs streaming.
         call: dict[str, Any] = {
@@ -295,14 +296,18 @@ def _typed_property(schema: Any) -> Any:  # noqa: ANN401 - any JSON schema node
     return {**typed, **{key: value for key, value in schema.items() if key != "anyOf"}}
 
 
-async def _format_message(message: Message, provider: str) -> dict[str, Any]:
+async def _format_message(message: Message, provider: str, *, log_payloads: bool = True) -> dict[str, Any]:
     """Return one chat message; images are read off the event loop, and the pipeline downloaded those at a URL.
 
     An image that cannot be read raises ``InvalidRequest``, so the media fallback replaces it with its note.
     """
     formatted = _message_dict(message)
     if message.role == "user":
-        images = [data for image in message.images or () if (data := await _image_bytes(image, provider))]
+        images = [
+            data
+            for image in message.images or ()
+            if (data := await _image_bytes(image, provider, log_payloads=log_payloads))
+        ]
         if images:
             formatted["images"] = images
     return formatted
@@ -335,10 +340,17 @@ def _message_dict(message: Message) -> dict[str, Any]:
     return formatted
 
 
-async def _image_bytes(image: Image, provider: str) -> bytes | None:
+async def _image_bytes(image: Image, provider: str, *, log_payloads: bool = True) -> bytes | None:
     if image.filepath is None:
         return image.content
-    read = partial(read_media_bytes, image.filepath, media_id=image.id, kind="image", provider=provider)
+    read = partial(
+        read_media_bytes,
+        image.filepath,
+        media_id=image.id,
+        kind="image",
+        provider=provider,
+        log_payloads=log_payloads,
+    )
     return await asyncio.to_thread(read)
 
 

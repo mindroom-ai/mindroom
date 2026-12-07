@@ -97,7 +97,11 @@ class GitHubCopilotProvider:
 
     def _token_parts(self, request: ModelRequest, start: int, parts: RequestParts) -> None:
         if request.messages[start:] or not start:
-            system, prompt, _ = rebuild_input(request.messages[start:], self.identity.provider)
+            system, prompt, _ = rebuild_input(
+                request.messages[start:],
+                self.identity.provider,
+                log_payloads=request.log_payloads,
+            )
             parts.text(system)
             parts.text(prompt)
         if not start and not disables_tools(request.tool_choice):
@@ -118,7 +122,13 @@ class GitHubCopilotProvider:
         answer = session.answer
         if answer is None or tuple(session.requests) != answer.call_ids or not _still_waiting(session):
             return False
-        plan = await asyncio.to_thread(plan_continuation, answer, tail, session.provider)
+        plan = await asyncio.to_thread(
+            plan_continuation,
+            answer,
+            tail,
+            session.provider,
+            log_payloads=request.log_payloads,
+        )
         if plan is None or not _still_waiting(session):
             return False
         results, prompt, attachments = plan
@@ -192,6 +202,7 @@ class GitHubCopilotProvider:
                     rebuild_input,
                     request.messages,
                     self.identity.provider,
+                    log_payloads=request.log_payloads,
                 )
                 session = self._superseded(request, session)
                 session = await SESSIONS.start(

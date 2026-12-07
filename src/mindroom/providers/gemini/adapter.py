@@ -243,7 +243,7 @@ class GeminiProvider:
             config = self._request_config(request, system_text(request.messages) or None)
             contents = await format_contents(
                 request.messages,
-                MediaRoute(provider, upload),
+                MediaRoute(provider, upload, log_payloads=request.log_payloads),
                 # A decision request asks for no server-side tool parts (``without_tool_selection``).
                 server_tool_parts=self._sends_server_tool_parts(request),
                 fallback_model=request.fallback_model,

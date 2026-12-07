@@ -267,6 +267,7 @@ class ChatAdapter:
             provider=self.identity.provider,
             fallback_model=request.fallback_model,
             plain_text=request.overrides.plain_text,
+            log_payloads=request.log_payloads,
         )
 
     def _request_kwargs(self, request: ModelRequest, *, for_dispatch: bool = False) -> dict[str, Any]:

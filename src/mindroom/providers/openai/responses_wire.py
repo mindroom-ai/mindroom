@@ -267,7 +267,7 @@ def request_replay(
     )
 
 
-def _prompt_item(message: Message, provider: str) -> dict[str, Any]:
+def _prompt_item(message: Message, provider: str, *, log_payloads: bool = True) -> dict[str, Any]:
     """Return a system or user message as a Responses input message with its images, videos, and files."""
     item: dict[str, Any] = {"role": "developer" if message.role == "system" else "user"}
     if message.content is not None:
@@ -275,10 +275,16 @@ def _prompt_item(message: Message, provider: str) -> dict[str, Any]:
     if message.images and isinstance(message.content, str):
         item["content"] = [
             {"type": "input_text", "text": message.content},
-            *(part for image in message.images if (part := responses_image_part(image, provider=provider)) is not None),
+            *(
+                part
+                for image in message.images
+                if (part := responses_image_part(image, provider=provider, log_payloads=log_payloads)) is not None
+            ),
         ]
     if video_parts := [
-        part for video in message.videos or () if (part := responses_video_part(video, provider=provider)) is not None
+        part
+        for video in message.videos or ()
+        if (part := responses_video_part(video, provider=provider, log_payloads=log_payloads)) is not None
     ]:
         content = item.get("content")
         # A copy, so the stored message's own content list never takes the video parts.
@@ -291,7 +297,9 @@ def _prompt_item(message: Message, provider: str) -> dict[str, Any]:
         # A copy, so the stored message's own content list never takes the file parts.
         parts: list[Any] = [*content] if isinstance(content, list) else [{"type": "input_text", "text": content or ""}]
         parts.extend(
-            part for file in message.files if (part := responses_file_part(file, provider=provider)) is not None
+            part
+            for file in message.files
+            if (part := responses_file_part(file, provider=provider, log_payloads=log_payloads)) is not None
         )
         item["content"] = parts
     return item
@@ -314,7 +322,7 @@ def _assistant_items(message: Message, index: int, replay: ResponsesReplay) -> l
     return assistant_replay_items(message, replay.native_route, encrypted=encrypted)
 
 
-def _input_items(replay: ResponsesReplay, provider: str) -> list[Any]:
+def _input_items(replay: ResponsesReplay, provider: str, *, log_payloads: bool = True) -> list[Any]:
     """Convert the messages a request sends to Responses input items, under the tool-call ids the request sends.
 
     Another provider's calls carry ids outside the Responses rule, so every message converts after the ids are
@@ -325,7 +333,7 @@ def _input_items(replay: ResponsesReplay, provider: str) -> list[Any]:
     items: list[Any] = []
     for index, message in enumerate(canonical[replay.sent_from :], start=replay.sent_from):
         if message.role in {"user", "system"}:
-            items.append(_prompt_item(message, provider))
+            items.append(_prompt_item(message, provider, log_payloads=log_payloads))
         elif message.role == "tool":
             result = tool_result_view(message)
             if result.call_id:
@@ -368,12 +376,13 @@ def _responses_input(
     cache_system_prompt: bool,
     explicit_breakpoint: bool,
     provider: str,
+    log_payloads: bool = True,
 ) -> list[Any]:
     """Return the ``input`` items for one request.
 
     ``provider`` names the adapter in the error for an attachment file that cannot be read.
     """
-    formatted = _input_items(replay, provider)
+    formatted = _input_items(replay, provider, log_payloads=log_payloads)
     if cache_system_prompt and explicit_breakpoint:
         formatted = _with_system_prefix_breakpoint(formatted)
     return formatted
@@ -542,6 +551,7 @@ def responses_request_kwargs(
         cache_system_prompt=settings.cache_system_prompt and request.overrides.prompt_cache,
         explicit_breakpoint=wire.explicit_breakpoint,
         provider=provider,
+        log_payloads=request.log_payloads,
     )
     if request.compact_on_demand:
         formatted_input.append({"type": "compaction_trigger"})

@@ -265,6 +265,7 @@ def _chat_message(
     *,
     wrap_gemini_tool_results: bool = False,
     fallback_model: str | None = None,
+    log_payloads: bool = True,
 ) -> dict[str, Any]:
     if message.meta.prompt_update:
         # Only a request to a route that takes one where it stands holds one (``pipeline.prompt_hold``).
@@ -278,10 +279,26 @@ def _chat_message(
     if message.role == "assistant" and wire.replays_reasoning_content:
         values["reasoning_content"] = message.reasoning_content
     formatted = {key: value for key, value in values.items() if value is not None}
-    images = [part for image in message.images or () if (part := chat_image_part(image, provider=provider)) is not None]
-    audio = [part for clip in message.audio or () if (part := chat_audio_part(clip, provider=provider)) is not None]
-    videos = [part for video in message.videos or () if (part := chat_video_part(video, provider=provider)) is not None]
-    files = [part for file in message.files or () if (part := chat_file_part(file, provider=provider)) is not None]
+    images = [
+        part
+        for image in message.images or ()
+        if (part := chat_image_part(image, provider=provider, log_payloads=log_payloads)) is not None
+    ]
+    audio = [
+        part
+        for clip in message.audio or ()
+        if (part := chat_audio_part(clip, provider=provider, log_payloads=log_payloads)) is not None
+    ]
+    videos = [
+        part
+        for video in message.videos or ()
+        if (part := chat_video_part(video, provider=provider, log_payloads=log_payloads)) is not None
+    ]
+    files = [
+        part
+        for file in message.files or ()
+        if (part := chat_file_part(file, provider=provider, log_payloads=log_payloads)) is not None
+    ]
     if images or audio or videos or files:
         content = formatted.get("content")
         text = [{"type": "text", "text": content}] if isinstance(content, str) else list(content or [])
@@ -345,6 +362,7 @@ def _chat_messages(
     fold_tool_context_gauge: bool,
     wrap_gemini_tool_results: bool = False,
     fallback_model: str | None = None,
+    log_payloads: bool = True,
 ) -> list[dict[str, Any]]:
     """Return the request's messages: the system prompt joined, in the wire's ``system_role``, and foreign ids fitted."""
     canonical = reformat_tool_call_ids(with_joined_system(messages), "chat")
@@ -374,6 +392,7 @@ def _chat_messages(
                 provider,
                 wrap_gemini_tool_results=wrap_gemini_tool_results,
                 fallback_model=fallback_model,
+                log_payloads=log_payloads,
             ),
         )
     return sent
@@ -558,6 +577,7 @@ def chat_request_kwargs(
     provider: str,
     fallback_model: str | None = None,
     plain_text: bool = False,
+    log_payloads: bool = True,
 ) -> dict[str, Any]:
     """Return the ``chat.completions.create`` keyword arguments for one streamed request.
 
@@ -595,6 +615,7 @@ def chat_request_kwargs(
             fold_tool_context_gauge=folds_chat_tool_context_gauge(wire, body, model_id),
             wrap_gemini_tool_results=wraps_openrouter_gemini_tool_results(wire, body, model_id),
             fallback_model=fallback_model,
+            log_payloads=log_payloads,
         ),
         **disable_tool_selection(params, tool_choice),
     }

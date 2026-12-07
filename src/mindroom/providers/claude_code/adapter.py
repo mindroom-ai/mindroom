@@ -62,7 +62,7 @@ class ClaudeCodeProvider:
         """Count the rendered prompt text and the schemas of tools the route offers."""
         messages = request.messages[start:]
         if messages or not start:
-            system, blocks = rebuild_input(messages, self.identity.provider)
+            system, blocks = rebuild_input(messages, self.identity.provider, log_payloads=request.log_payloads)
             parts.text(system)
             # Media already count by allowance, before the renderer sees the messages.
             for block in blocks:
@@ -105,7 +105,13 @@ class ClaudeCodeProvider:
         try:
             if not tail or session.answer is None or request.portable_replay or session.broken() is not None:
                 return False
-            plan = await asyncio.to_thread(plan_continuation, session.answer, tail, self.identity.provider)
+            plan = await asyncio.to_thread(
+                plan_continuation,
+                session.answer,
+                tail,
+                self.identity.provider,
+                log_payloads=request.log_payloads,
+            )
             if plan is None:
                 return False
             results, blocks = plan
@@ -128,7 +134,12 @@ class ClaudeCodeProvider:
         tools = () if no_tools else request.tools
         messages = request.messages
         try:
-            system, blocks = await asyncio.to_thread(rebuild_input, messages, self.identity.provider)
+            system, blocks = await asyncio.to_thread(
+                rebuild_input,
+                messages,
+                self.identity.provider,
+                log_payloads=request.log_payloads,
+            )
             if not no_tools:
                 # A decision request, unlike an ordinary turn, must not retire the conversation's processes.
                 held = {call["id"] for message in messages for call in message.tool_calls or ()}

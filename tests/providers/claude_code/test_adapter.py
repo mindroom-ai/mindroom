@@ -76,6 +76,7 @@ from tests.providers.claude_code.support import (
 from tests.providers.golden_support import pipeline_provider
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from pathlib import Path
 
     from mindroom.llm.provider import StreamEvent
@@ -1335,11 +1336,16 @@ async def test_a_process_that_starts_over_holds_the_slot_of_the_one_it_replaces_
     asked = await complete(provider, ModelRequest(messages=messages, tools=[LOOKUP]))
     rendering, rendered = threading.Event(), threading.Event()
 
-    def held(*args: Any) -> Any:  # noqa: ANN401
+    def held(
+        messages: Sequence[Message],
+        provider: str,
+        *,
+        log_payloads: bool = True,
+    ) -> tuple[str, list[dict[str, Any]]]:
         if not rendering.is_set():
             rendering.set()
             rendered.wait(10)
-        return rebuild_input(*args)
+        return rebuild_input(messages, provider, log_payloads=log_payloads)
 
     monkeypatch.setattr(adapter_module, "rebuild_input", held)
     messages += [asked.message, result("toolu_a", "LILAC-HERON")]

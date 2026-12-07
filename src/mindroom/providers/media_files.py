@@ -26,12 +26,13 @@ def read_media_file(
     kind: str,
     provider: str,
     limit: int | None = None,
+    log_payloads: bool = True,
 ) -> tuple[int, bytes] | None:
     """Return a local attachment's size and bytes: all of them, or only its header when it is larger than ``limit``.
 
     None is for an empty file, which the request leaves out. ``kind`` names the attachment in the warning and the
     error, ``media_id`` is the id of its media item, which the error names as rejected, and ``provider`` is the
-    adapter that raises it.
+    adapter that raises it. ``log_payloads=False`` keeps paths and exception text out of application diagnostics.
     """
     try:
         file_path = Path(path)
@@ -41,16 +42,26 @@ def read_media_file(
             size = os.fstat(stream.fileno()).st_size
             data = stream.read() if limit is None or size <= limit else stream.read(IMAGE_HEADER_BYTES)
     except OSError as error:
-        logger.warning("media_file_unreadable", kind=kind, path=str(path), error=str(error))
+        if log_payloads:
+            logger.warning("media_file_unreadable", kind=kind, path=str(path), error=str(error))
+        else:
+            logger.warning("media_file_unreadable", kind=kind, error_type=type(error).__name__)
         msg = f"The {kind} attachment could not be read"
         raise InvalidRequest(msg, provider=provider, rejected_media=frozenset({media_id})) from error
     if not size:
-        logger.warning("media_file_empty", kind=kind, path=str(path))
+        logger.warning("media_file_empty", kind=kind, **({"path": str(path)} if log_payloads else {}))
         return None
     return size, data
 
 
-def read_media_bytes(path: str | Path, *, media_id: str, kind: str, provider: str) -> bytes | None:
+def read_media_bytes(
+    path: str | Path,
+    *,
+    media_id: str,
+    kind: str,
+    provider: str,
+    log_payloads: bool = True,
+) -> bytes | None:
     """Return a local attachment's bytes, or None for an empty file (``read_media_file``)."""
-    read = read_media_file(path, media_id=media_id, kind=kind, provider=provider)
+    read = read_media_file(path, media_id=media_id, kind=kind, provider=provider, log_payloads=log_payloads)
     return None if read is None else read[1]
