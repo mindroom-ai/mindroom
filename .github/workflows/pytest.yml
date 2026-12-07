@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   test:
-    # The 3.13 full suite is split by test file into three shards so a lost runner loses only a third of the run.
+    # The 3.13 full suite is split by test file into six shards to shorten runs and limit the impact of a lost runner.
     name: test (${{ matrix.python-version }}${{ matrix.shard && format(', shard {0}', matrix.shard) || '' }})
     # Trusted upstream runs use Blacksmith runners: 16 vCPUs per 3.13 shard and 4 vCPUs for 3.14.
     # Fork repositories and fork PRs use GitHub-hosted ubuntu-latest for both versions.
@@ -33,16 +33,20 @@ jobs:
       matrix:
         include:
           - python-version: "3.13"
-            shard: "1/3"
+            shard: "1/6"
           - python-version: "3.13"
-            shard: "2/3"
+            shard: "2/6"
           - python-version: "3.13"
-            shard: "3/3"
+            shard: "3/6"
+          - python-version: "3.13"
+            shard: "4/6"
+          - python-version: "3.13"
+            shard: "5/6"
+          - python-version: "3.13"
+            shard: "6/6"
           - python-version: "3.14"
     env:
       UV_PYTHON: ${{ matrix.python-version }}
-      # Desktop tests isolate HOME; the installer and pytest must use the same browser cache.
-      PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/.venv/playwright-browsers
 
     steps:
       - uses: actions/checkout@v5
@@ -60,6 +64,7 @@ jobs:
           uv sync --all-extras
 
       - name: Install just for recipe regression tests
+        if: matrix.python-version == '3.13'
         uses: taiki-e/install-action@v2
         with:
           tool: just@1.58.0
@@ -70,15 +75,18 @@ jobs:
 
       # Content-bundle init scripts must also run with BusyBox applets; those tests fail in CI without it.
       # The voice message tests need ffmpeg and ffprobe and are skipped without them.
-      - name: Install missing system tools for tests
+      - name: Detect missing system tools
+        id: missing_tools
+        if: matrix.python-version == '3.13'
         run: |
+          set -euo pipefail
           packages=()
           # Ubuntu 26.04 runners pre-install busybox-static, whose standalone/prefer-applets build ignores PATH overrides.
           empty_path="$(mktemp -d)"
           trap 'rmdir "$empty_path" 2>/dev/null || true' EXIT
           if ! busybox_path="$(command -v busybox)" \
-            || env PATH="$empty_path" "$busybox_path" sh -c 'command -v find >/dev/null 2>&1' \
-            || env PATH="$empty_path" "$busybox_path" find "$empty_path" -prune -exec stat {} + >/dev/null 2>&1; then
+            || PATH="$empty_path" "$busybox_path" sh -c 'command -v find >/dev/null 2>&1' \
+            || PATH="$empty_path" "$busybox_path" find "$empty_path" -prune -exec stat {} + >/dev/null 2>&1; then
             packages+=(busybox)
           fi
           if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
@@ -87,18 +95,89 @@ jobs:
           command -v git-lfs >/dev/null || packages+=(git-lfs)
           command -v rg >/dev/null || packages+=(ripgrep)
           command -v lsof >/dev/null || packages+=(lsof)
-          if ((${#packages[@]})); then
-            sudo apt-get update && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${packages[@]}"
+          if ((${#packages[@]} == 0)); then
+            printf 'packages=\ncache_key=\n' >> "$GITHUB_OUTPUT"
+            exit 0
           fi
+          sorted_packages="$(printf '%s\n' "${packages[@]}" | LC_ALL=C sort | paste -sd ' ' -)"
+          . /etc/os-release
+          printf 'packages=%s\ncache_key=apt-tools-%s-%s-%s-%s-%s\n' \
+            "$sorted_packages" "$RUNNER_OS" "$RUNNER_ARCH" "$RUNNER_ENVIRONMENT" "$VERSION_ID" "${sorted_packages// /-}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache APT archives for test tools
+        id: apt_tools_cache
+        if: matrix.python-version == '3.13' && steps.missing_tools.outputs.packages != ''
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/apt-tools-cache
+          key: ${{ steps.missing_tools.outputs.cache_key }}
+
+      - name: Install missing system tools for tests
+        if: matrix.python-version == '3.13' && steps.missing_tools.outputs.packages != ''
+        env:
+          MISSING_PACKAGES: ${{ steps.missing_tools.outputs.packages }}
+        run: |
+          set -euo pipefail
+          IFS=' ' read -r -a packages <<< "$MISSING_PACKAGES"
+          cache_dir="$RUNNER_TEMP/apt-tools-cache"
+
+          tools_available() {
+            local tool
+            for tool in "${packages[@]}"; do
+              case "$tool" in
+                ripgrep) tool=rg ;;
+                ffmpeg) command -v ffprobe >/dev/null || return 1 ;;
+              esac
+              command -v "$tool" >/dev/null || return 1
+            done
+          }
+
+          shopt -s nullglob
+          debs=("$cache_dir"/*.deb)
+          if ((${#debs[@]})); then
+            # Never downgrade runner libraries from a cache built on an older image.
+            if sudo dpkg -i --refuse-downgrade "${debs[@]}" && tools_available; then
+              exit 0
+            fi
+            echo '::warning::Cached APT install failed; retrying with current packages.'
+            sudo rm -rf -- "$cache_dir"
+            sudo apt-get update
+            # dpkg may have left packages unpacked but not configured.
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --fix-broken --no-install-recommends "${packages[@]}"
+          else
+            mkdir -p "$cache_dir/partial"
+            sudo apt-get update
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+              -o Dir::Cache::Archives="$cache_dir" -o APT::Keep-Downloaded-Packages=true "${packages[@]}"
+            sudo rm -rf -- "$cache_dir/partial" "$cache_dir/lock"
+            sudo chown -R "$(id -u):$(id -g)" "$cache_dir"
+            sudo chmod -R a+rX "$cache_dir"
+          fi
+          tools_available || { echo '::error::Expected test tools are still missing after APT install.'; exit 1; }
 
       # The root-squash cases run the init in an unprivileged user namespace, which Ubuntu's AppArmor blocks by default.
       - name: Allow unprivileged user namespaces for content-bundle script tests
+        if: matrix.python-version == '3.13'
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
 
-      # The live unpacked extension test needs full Chromium, not branded Chrome or the headless shell.
-      - name: Install Playwright Chromium for unpacked extension tests
+      - name: Configure Playwright browser cache
         if: matrix.python-version == '3.13'
-        run: uv run playwright install --with-deps --no-shell chromium
+        # Keep the installer and pytest on the same path even when tests isolate HOME or uv replaces .venv.
+        run: printf 'PLAYWRIGHT_BROWSERS_PATH=%s/playwright-browsers\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+
+      - name: Cache Playwright Chromium
+        id: playwright_cache
+        if: matrix.python-version == '3.13'
+        uses: actions/cache@v5
+        with:
+          path: ${{ env.PLAYWRIGHT_BROWSERS_PATH }}
+          key: playwright-chromium-${{ runner.os }}-${{ runner.arch }}-${{ runner.environment }}-${{ hashFiles('uv.lock') }}
+
+      # The live unpacked extension test needs full Chromium, not branded Chrome or the headless shell.
+      # Blacksmith's Ubuntu image already has the Chromium runtime libraries; skip the slow APT pass from --with-deps.
+      - name: Install Playwright Chromium for unpacked extension tests
+        if: matrix.python-version == '3.13' && steps.playwright_cache.outputs.cache-hit != 'true'
+        run: uv run playwright install --no-shell chromium
 
       - name: Run full suite shard ${{ matrix.shard }} on Python 3.13
         if: matrix.python-version == '3.13'
