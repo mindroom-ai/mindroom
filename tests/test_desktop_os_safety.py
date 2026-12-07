@@ -8,7 +8,7 @@ import sys
 import threading
 import time
 from collections import OrderedDict, UserList
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -28,6 +28,7 @@ from mindroom.desktop.accessibility import (
     DesktopApp,
     DesktopRect,
     DesktopWindowInfo,
+    InputDestination,
     KeyboardTarget,
     _MacAccessibilityBackend,
     _ScreenshotOnlyAccessibilityBackend,
@@ -474,13 +475,13 @@ def test_provider_and_accessibility_block_primary_screen_capture_and_input(monke
     with pytest.raises(AccessibilityError, match=r"Primary-screen access is blocked.*com\.apple\.Passwords"):
         backend.prepare_capture(PRIMARY_SCREEN_APP_ID, state.state_id)
     with pytest.raises(AccessibilityError, match=r"Primary-screen access is blocked.*com\.apple\.Passwords"):
-        backend.prepare_fallback(PRIMARY_SCREEN_APP_ID, state.state_id)
+        backend.prepare_fallback(InputDestination(PRIMARY_SCREEN_APP_ID, state.state_id))
     with pytest.raises(AccessibilityError, match=r"Primary-screen access is blocked.*com\.apple\.Passwords"):
-        backend.prepare_keyboard(PRIMARY_SCREEN_APP_ID, state.state_id)
+        backend.prepare_keyboard(InputDestination(PRIMARY_SCREEN_APP_ID, state.state_id))
 
     # 2. Keyboard guard fails mid-input if a security prompt appears after prepare_keyboard succeeded.
     visible_protected = None
-    kb_target = backend.prepare_keyboard(PRIMARY_SCREEN_APP_ID, state.state_id)
+    kb_target = backend.prepare_keyboard(InputDestination(PRIMARY_SCREEN_APP_ID, state.state_id))
     kb_target.guard()
     visible_protected = "com.apple.LocalAuthentication.UIAgent"
     with pytest.raises(AccessibilityError, match=r"Primary-screen access is blocked.*LocalAuthentication\.UIAgent"):
@@ -690,17 +691,15 @@ async def test_bridge_holds_display_sleep_assertion_only_during_control_executio
         def click_element(
             self,
             *,
-            app_id: str,
-            state_id: str,
+            destination: InputDestination,
             element_index: int,
             click_count: int = 1,
-            modifiers: list[str] | tuple[str, ...] = (),
+            modifiers: Sequence[str] = (),
             is_interrupted: Callable[[], bool] | None = None,
         ) -> None:
             events.append("click_element")
             super().click_element(
-                app_id=app_id,
-                state_id=state_id,
+                destination=destination,
                 element_index=element_index,
                 click_count=click_count,
                 modifiers=modifiers,
@@ -1159,17 +1158,15 @@ def _make_escape_bridge(
         def click_element(
             self,
             *,
-            app_id: str,
-            state_id: str,
+            destination: InputDestination,
             element_index: int,
             click_count: int = 1,
-            modifiers: list[str] | tuple[str, ...] = (),
+            modifiers: Sequence[str] = (),
             is_interrupted: Callable[[], bool] | None = None,
         ) -> None:
             armed_during_click.append(bool(bridge_ref[0].local_status()["escape_kill_switch_armed"]))
             super().click_element(
-                app_id=app_id,
-                state_id=state_id,
+                destination=destination,
                 element_index=element_index,
                 click_count=click_count,
                 modifiers=modifiers,
@@ -1382,24 +1379,18 @@ def _make_macos_chunked_input_bridge(
 
         def prepare_keyboard(
             self,
-            app_id: str,
-            _state_id: str,
-            *,
-            allow_window_fallback: bool = False,
+            destination: InputDestination,
         ) -> KeyboardTarget:
-            del allow_window_fallback
+            app_id = destination.app_id
             if app_id == PRIMARY_SCREEN_APP_ID:
                 return KeyboardTarget(guard=lambda: None, process_id=None, window_id=None, window=None)
             return KeyboardTarget(guard=lambda: None, process_id=42, window_id=77, window=WINDOW)
 
         def prepare_fallback(
             self,
-            app_id: str,
-            _state_id: str,
-            *,
-            allow_window_fallback: bool = False,
+            destination: InputDestination,
         ) -> AccessibilityCapture:
-            del allow_window_fallback
+            app_id = destination.app_id
             if app_id == PRIMARY_SCREEN_APP_ID:
                 return AccessibilityCapture(
                     replace(STATE, app_id=app_id, window_id=None),
@@ -2594,7 +2585,7 @@ def test_provider_paste_aborts_on_escape_and_restores_clipboard(monkeypatch: pyt
         return True
 
     fake_ax = SimpleNamespace(
-        prepare_keyboard=lambda _app, _sid, **_kw: KeyboardTarget(
+        prepare_keyboard=lambda _destination: KeyboardTarget(
             guard=lambda: None,
             process_id=42,
             window_id=7,
@@ -2611,7 +2602,12 @@ def test_provider_paste_aborts_on_escape_and_restores_clipboard(monkeypatch: pyt
     # (a) Interrupted before clipboard write: clipboard is never touched.
     initial_count = pb.changeCount()
     with pytest.raises(UserInterruptedError) as pre_exc:
-        provider.paste(app_id=APP_ID, state_id="s1", text="payload", fmt="text", is_interrupted=lambda: True)
+        provider.paste(
+            destination=InputDestination(APP_ID, "s1"),
+            text="payload",
+            fmt="text",
+            is_interrupted=lambda: True,
+        )
     assert pre_exc.value.input_sent is False
     assert pb.changeCount() == initial_count
     assert paste_sent is False
@@ -2626,8 +2622,7 @@ def test_provider_paste_aborts_on_escape_and_restores_clipboard(monkeypatch: pyt
 
     with pytest.raises(UserInterruptedError) as mid_exc:
         provider.paste(
-            app_id=APP_ID,
-            state_id="s1",
+            destination=InputDestination(APP_ID, "s1"),
             text="payload",
             fmt="text",
             is_interrupted=_interrupt_after_write,
@@ -2939,22 +2934,18 @@ async def test_bridge_stop_keeps_escape_monitor_and_sleep_assertion_armed_until_
         def type_text(
             self,
             *,
-            app_id: str,
-            state_id: str,
+            destination: InputDestination,
             text: str,
             element_index: int | None = None,
-            allow_window_fallback: bool = False,
             allow_value_change: bool = False,
             is_interrupted: Callable[[], bool] | None = None,
         ) -> None:
             loop.call_soon_threadsafe(worker_entered.set)
             assert worker_release.wait(timeout=5.0)
             super().type_text(
-                app_id=app_id,
-                state_id=state_id,
+                destination=destination,
                 text=text,
                 element_index=element_index,
-                allow_window_fallback=allow_window_fallback,
                 allow_value_change=allow_value_change,
                 is_interrupted=is_interrupted,
             )
@@ -3042,11 +3033,10 @@ async def test_bridge_batch_access_refusal_skips_follow_up(
         def click_element(
             self,
             *,
-            app_id: str,
-            state_id: str,
+            destination: InputDestination,
             element_index: int,
             click_count: int = 1,
-            modifiers: list[str] | tuple[str, ...] = (),
+            modifiers: Sequence[str] = (),
             is_interrupted: Callable[[], bool] | None = None,
         ) -> None:
             nonlocal locked
@@ -3054,8 +3044,7 @@ async def test_bridge_batch_access_refusal_skips_follow_up(
                 # Simulate a lower-layer refusal on the second step; the bridge's own target is still allowed.
                 backend.get_app_state(blocked_app)
             super().click_element(
-                app_id=app_id,
-                state_id=state_id,
+                destination=destination,
                 element_index=element_index,
                 click_count=click_count,
                 modifiers=modifiers,
@@ -3158,16 +3147,14 @@ def _make_multi_controller_escape_bridge(
         def click_element(
             self,
             *,
-            app_id: str,
-            state_id: str,
+            destination: InputDestination,
             element_index: int,
             click_count: int = 1,
-            modifiers: list[str] | tuple[str, ...] = (),
+            modifiers: Sequence[str] = (),
             is_interrupted: Callable[[], bool] | None = None,
         ) -> None:
             super().click_element(
-                app_id=app_id,
-                state_id=state_id,
+                destination=destination,
                 element_index=element_index,
                 click_count=click_count,
                 modifiers=modifiers,
