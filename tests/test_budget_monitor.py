@@ -897,16 +897,24 @@ async def test_a_config_reload_rescans_only_when_it_changes_what_a_scan_counts(
 async def test_turning_budgets_off_and_on_again_rescans(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Replies add nothing while budgets are off, so the spend counted before them is stale once budgets are back on."""
     monitor, scans, current = await _started(tmp_path, monkeypatch, {ALICE: 9.0})
-    current[0] = _config().model_copy(update={"budgets": None})
+    enabled = current[0]
+    assert monitor.spend_ready_for(enabled)
+    current[0] = enabled.model_copy(update={"budgets": None})
     await monitor.sync(current[0])
     await _quiet()
     assert scans.calls == 1
 
-    current[0] = _config()
-    await monitor.sync(current[0])
-
-    await _until(lambda: scans.calls == 2)
-    await monitor.stop()
+    scans.release.clear()
+    try:
+        current[0] = enabled
+        await monitor.sync(current[0])
+        await _until(lambda: scans.calls == 2)
+        assert not monitor.spend_ready_for(enabled)
+        scans.release.set()
+        await _until(lambda: monitor.spend_ready_for(enabled))
+    finally:
+        scans.release.set()
+        await monitor.stop()
 
 
 def test_the_scan_fingerprint_follows_what_a_scan_reads_not_how_the_config_is_written(tmp_path: Path) -> None:

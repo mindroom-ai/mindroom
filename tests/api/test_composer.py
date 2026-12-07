@@ -617,6 +617,43 @@ async def test_pricing_hot_reload_waits_for_a_matching_spend_scan(api: _Api) -> 
     assert (await api.request("POST")).json()["model"] == "fallback"
 
 
+async def test_reenabled_budgets_wait_for_a_new_spend_scan(api: _Api, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Usage recorded with budgets off counts after the recount, even if the same prices are restored."""
+    paid = _PRIMARY | {"id": api.provider.identity.id, "pricing": {"input": 100, "output": 100}}
+    models = {"default": paid, "fallback": _PRIMARY}
+    enabled = api.publish(models=models, budgets={"monthly_limit_usd": 0.0005, "fallback_model": "fallback"})
+    config = enabled
+    monitor = BudgetMonitor(runtime_paths=api.paths, config_provider=lambda: config)
+    bind_test_embedded_runtime(main.app, budget_monitor=monitor)
+    # Control when the queued scan completes without introducing a timing dependency in the API assertions.
+    monkeypatch.setattr(monitor._loop, "start", lambda: None)
+    await monitor.sync(config)
+    await monitor._scan(requested=True)
+    assert monitor.spend_ready_for(enabled)
+    assert (await api.request("GET")).json()["model"] == "default"
+
+    config = api.publish(models=models)
+    await monitor.sync(config)
+    assert not monitor.spend_ready_for(enabled)
+    api.provider.metrics = MessageMetrics(tokens=TokenCounts(input_tokens=10, total_tokens=10))
+    assert (await api.request("POST")).json()["model"] == "default"
+
+    config = enabled
+    publish_api_config(main.app, config)
+    await monitor.sync(config)
+    assert not monitor.spend_ready_for(config)
+    api.build.reset_mock()
+    status = (await api.request("GET")).json()
+    assert (status["enabled"], status["model"]) == (False, None)
+    assert (await api.request("POST")).status_code == 503
+    api.build.assert_not_called()
+
+    await monitor._scan(requested=True)
+    assert monitor.spend_ready_for(config)
+    assert (await api.request("GET")).json()["model"] == "fallback"
+    assert (await api.request("POST")).json()["model"] == "fallback"
+
+
 _PERSONAL_CODEX = {"provider": "codex", "id": "gpt-6.2-sol", "extra_kwargs": {"auth_scope": "user"}, "tags": ["local"]}
 
 

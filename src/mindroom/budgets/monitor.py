@@ -248,7 +248,13 @@ class BudgetMonitor:
         self._loop = SupervisedLoop("budget_monitor", self._run)
 
     async def sync(self, config: Config) -> None:
-        """Start the refresh loop once; rescan on the first sync and when ``config`` changes what a scan counts."""
+        """Refresh when enabled and forget the last scan when budgets are disabled."""
+        if config.budgets is None:
+            self._snapshot = self._snapshot_fingerprint = self._synced_fingerprint = None
+            self._wake.clear()
+            # An in-flight scan predates usage recorded with budgets off and must not publish after re-enable.
+            await self._loop.stop()
+            return
         fingerprint = _scan_fingerprint(config, self.runtime_paths)
         previous, self._synced_fingerprint = self._synced_fingerprint, fingerprint
         self._loop.start()
@@ -397,7 +403,7 @@ class BudgetMonitor:
 
     async def _scan(self, *, requested: bool) -> None:
         config = self.config_provider()
-        if config is None:
+        if config is None or config.budgets is None:
             return
         # The scan covers the replies recorded until now. A reply that finishes while it runs stays counted until the
         # next scan, though the scan may already have read its usage; that counts it twice for a while, which only
