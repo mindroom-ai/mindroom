@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, Mock
 
 import nio
 import pytest
+from nio.durable.transport import HttpError
 
 from mindroom.matrix.http_media import download_encrypted_http_body, upload_encrypted_http_body
 from mindroom.matrix.http_protocol import EncryptedHttpBody, HttpProtocolError
@@ -129,6 +130,19 @@ async def test_n9_declared_size_overrun_hits_streaming_limit_before_decryption()
     with pytest.raises(HttpProtocolError) as exceeded:
         await download_encrypted_http_body(client, body, max_bytes=48, timeout_seconds=1)
     assert exceeded.value.code == "body_too_large"
+    release.assert_called_once()
+
+
+async def test_non_success_media_download_uses_download_error() -> None:
+    body = EncryptedHttpBody.from_content(MXC_BODY)
+    client, release = _stream(b'{"errcode":"M_NOT_FOUND"}')
+    client.send.return_value.status = 404
+
+    with pytest.raises(HttpProtocolError) as failed:
+        await download_encrypted_http_body(client, body, max_bytes=48, timeout_seconds=1)
+
+    assert failed.value.code == "mxc_download_failed"
+    assert isinstance(failed.value.__cause__, HttpError)
     release.assert_called_once()
 
 

@@ -63,6 +63,7 @@ logger = get_logger(__name__)
 _BODY_BUDGET = 32 * 1024 * 1024
 _MXC_TIMEOUT_SECONDS = MXC_IO_MAX_TIMEOUT_MS / 1000
 _NOTICE_INTERVAL = 2.0
+_RETRY_AFTER_MS = int(_NOTICE_INTERVAL * 1000)
 _NOTICE_CONCURRENCY = 8
 _RATE_USERS = 1024
 type _Key = tuple[str, str, str]
@@ -312,10 +313,8 @@ class MatrixHttpReceiver:
         except TimeoutError:
             response = _error(target, key, "timeout")
         except HttpProtocolError as exc:
-            if exc.code == "overloaded":
-                self._notice(event, pin, target, key, exc.code)
-                return
-            response = _error(target, key, exc.code)
+            retry_after_ms = _RETRY_AFTER_MS if exc.code == "overloaded" else None
+            response = _error(target, key, exc.code, retry_after_ms=retry_after_ms)
         except ToDeviceDroppedError:
             raise
         except Exception as exc:
@@ -432,7 +431,7 @@ class MatrixHttpReceiver:
     ) -> None:
         async def send() -> None:
             async with asyncio.timeout(5):
-                await self._reply(event, pin, _error(target, key, code, retry_after_ms=2000))
+                await self._reply(event, pin, _error(target, key, code, retry_after_ms=_RETRY_AFTER_MS))
 
         target.send_notice(key, send, start_task=self.start_task)
 

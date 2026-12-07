@@ -544,6 +544,11 @@ Matrix sync callback
 | `credentials/policy.py` | Each credential service's placement per worker scope, and whether workers may receive it by grant or lease |
 | `credentials/environment.py` | Credentials the environment declares (provider keys, bootstrap values, seeds), read by the primary under its saved ones |
 | `matrix/` | Matrix protocol integration (client, users, rooms, presence, provisioning, message formatting) |
+| `matrix/authenticated_user.py` | Olm-authenticated Matrix identity carried in the internal ASGI scope |
+| `matrix/http_protocol.py` | HTTP-over-Matrix discovery and request/reply envelopes, validation, and wire limits |
+| `matrix/http_asgi.py` | In-process dispatch to the client API with a fresh ASGI scope and bounded response collection |
+| `matrix/http_media.py` | Bounded upload and download of encrypted MXC sidecars for HTTP bodies |
+| `matrix/http_receiver.py` | Olm peer discovery, request admission, byte budgeting, and encrypted replies |
 | `matrix/room_history_reads.py` | Bounded Matrix history scans for delivery recovery; re-exports the room thread readers |
 | `matrix/room_thread_pages.py` | Wire-preserving Matrix page reads and classification of reply-less roots |
 | `matrix/room_thread_reads.py` | Bounded thread-root enumeration, merged pagination, and recent replies |
@@ -651,6 +656,7 @@ Matrix sync callback
 | `media_inputs.py` | Shared media-input container passed across bot, teams, and AI layers |
 | `http_validation.py` | Shared 422 handler for the dashboard API, sandbox runner, and plugin routes that returns FastAPI's validation error detail without the rejected request values |
 | `api/` | FastAPI REST API (dashboard, credentials, OpenAI-compatible endpoint) |
+| `api/client_api.py` | Built-in client routes shared with direct HTTP and the isolated HTTP-only app for Matrix |
 | `api/app_state.py` | One API app's state: what it owns itself, and the one `EmbeddedRuntime` value `mindroom run` lends it while it serves |
 | `api/auth_user.py` | The typed login of one API request and the one rule for which Matrix user it acts as |
 | `api/open_access.py` | Host allow-list and browser-origin guard for requests served without a credential (open dashboard auth, unauthenticated `/v1`) |

@@ -63,18 +63,22 @@ async def test_two_bots_share_admission_and_drain_cancels_stragglers(
             await arrived.get()
     await bots[0].receive({**raw, "request_id": "held-0"})  # duplicate in flight
     await bots[0].receive({**raw, "request_id": "refused"})
-    await bots[1].receive({**raw, "request_id": "throttled"})
+    await bots[1].receive({**raw, "request_id": "next"})
     await asyncio.sleep(0)
     assert bots[0].reply()["request_id"] == "refused"
     assert bots[0].reply()["error"]["code"] == "overloaded"
     assert bots[0].reply()["error"]["retry_after_ms"] > 0
-    bots[1].client.encrypted_to_device.assert_not_awaited()
+    if bytes_budget:
+        assert bots[1].reply() == {**bots[0].reply(), "request_id": "next"}
+    else:
+        bots[1].client.encrypted_to_device.assert_not_awaited()
     await target.drain(timeout_seconds=0)
     assert cancelled == admitted
     assert all(task.cancelled() for task in tasks)
     assert not target.request_admission.active
     assert target._try_reserve_bytes(32 * 1024 * 1024)
     target._release_bytes(32 * 1024 * 1024)
+    bots[1].client.encrypted_to_device.reset_mock()
     await bots[1].receive(GET_REQUEST)
     bots[1].client.encrypted_to_device.assert_not_awaited()
 

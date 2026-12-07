@@ -182,6 +182,32 @@ async def test_room_hello_rechecks_steward_after_joined_members_lookup(paths: Ru
     bot.client.encrypted_to_device.assert_not_awaited()
 
 
+async def test_admitted_byte_overload_replies_after_a_recent_notice(paths: RuntimePaths) -> None:
+    target = MatrixHttpTarget(unexpected_asgi, EPOCH)
+    target.request_admission.max_user_in_flight = 1
+    bot = make_bot(target, paths)
+
+    held = bot.schedule(GET_REQUEST)
+    assert held is not None
+    assert bot.schedule({**GET_REQUEST, "request_id": "refused"}) is None
+    held.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await held
+    notice = bot.reply()
+    assert notice["request_id"] == "refused"
+    assert notice["error"]["code"] == "overloaded"
+
+    assert target._try_reserve_bytes(32 * 1024 * 1024)
+    admitted = bot.schedule(POST_REQUEST)
+    assert admitted is not None
+    await admitted
+
+    reply = bot.reply()
+    assert reply["request_id"] == POST_REQUEST["request_id"]
+    assert reply["error"]["code"] == "overloaded"
+    assert reply["error"]["retry_after_ms"] == 2000
+
+
 @pytest.mark.parametrize(
     ("change", "error"),
     [

@@ -8,7 +8,7 @@ import asyncio
 
 import nio
 from aiohttp import ClientError
-from nio.durable.transport import ResponseTooLarge, Transport
+from nio.durable.transport import HttpError, ResponseTooLarge, Transport
 
 from mindroom.matrix.http_protocol import MEDIA_MIMETYPE, EncryptedHttpBody, HttpProtocolError
 from mindroom.matrix.media import decrypt_media_bytes, prepare_media_upload, upload_content_uri, upload_media_bytes
@@ -61,7 +61,7 @@ async def download_encrypted_http_body(
             )
     except ResponseTooLarge as exc:
         raise HttpProtocolError("body_too_large") from exc
-    except (ClientError, nio.LocalProtocolError, TimeoutError) as exc:
+    except (ClientError, HttpError, nio.LocalProtocolError, TimeoutError) as exc:
         raise HttpProtocolError("mxc_download_failed") from exc
     try:
         payload = decrypt_media_bytes(encrypted, key=body.key.k, sha256=body.hashes.sha256, iv=body.iv)
