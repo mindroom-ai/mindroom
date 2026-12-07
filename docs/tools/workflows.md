@@ -459,6 +459,16 @@ A script can start agents and runs through `tool()` as well.
 - An agent whose turn had ended before a restart is counted for the attempt that started it, not for the one that read its answer.
 - Each call that asked a model shows its own `usage` in `nodes`.
 
+`breakdown` covers the whole run, regardless of the `nodes` filter.
+
+- `by_phase` shows usage, call counts by state, and the wall-clock span from the first call's start to the last call's end; the end and duration stay `null` while any call in the phase is active.
+- `by_model` groups usage by configured model name, including any `@effort` suffix; `null` means the model was not recorded.
+  `nested` rolls up child runs' usage, and its `calls` counts child runs with usage rather than their individual calls.
+- `earlier attempts` holds usage from calls no longer in the current run view; in `by_phase`, it also includes child runs no longer shown.
+  Other child runs contribute to the phase of their group without adding to its call count.
+- Each grouping shows up to 20 buckets by cost and folds the rest into `other`, preserving the run-wide usage totals.
+  `top_nodes` shows up to five current calls with usage, highest cost first.
+
 ### Cost Limit
 
 Nothing caps what a run costs unless its start names a limit: `workflow_write(action="start", ..., max_cost_usd=5)`.

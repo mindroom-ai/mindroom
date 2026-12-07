@@ -3,34 +3,45 @@
 from __future__ import annotations
 
 import math
+from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, replace
+from datetime import UTC, datetime
+from itertools import chain
+from operator import itemgetter
 from sys import float_info
 from typing import TYPE_CHECKING, Any
 
 from mindroom.delegation.state import SubagentPersona
-from mindroom.workflow_runs.models import WorkflowRunState
-from mindroom.workflow_runs.store import WorkflowRunStoreError
+from mindroom.workflow_runs.models import LIVE_NODE_STATES, NAME_CHARS, WorkflowRunState
+from mindroom.workflow_runs.store import WorkflowRunStoreError, sum_usage
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Iterable, Iterator, Mapping, Sequence
 
     from mindroom.tool_system.runtime_context import ToolExecutionContext
-    from mindroom.workflow_runs.models import WorkflowRun
-    from mindroom.workflow_runs.store import UsageSummary, WorkflowRunStore
+    from mindroom.workflow_runs.models import WorkflowNode, WorkflowRun
+    from mindroom.workflow_runs.store import UsageSummary, UsageTotals, WorkflowRunStore
 
 __all__ = [
     "WorkflowLimits",
     "budget_exceeded",
     "ceiling",
+    "duration_seconds",
     "fits_ceiling",
     "limit_reached",
     "run_usage",
+    "run_usage_with_breakdown",
     "usd",
     "validate_max_cost_usd",
 ]
 
 _OVER_BUDGET = "Stopped at the cost limit (${spent} of ${limit})."
 _FILTERED_TURN = "A turn that is limited to some of its agent's tools cannot start or resume a workflow."
+_USAGE_FIELDS = ("input_tokens", "output_tokens", "tool_calls", "cost_usd")
+_EARLIER = "earlier attempts"
+_BUCKET_LIMIT = 20
+type _UsageRow = dict[str, Any]
+type _ChildUsage = tuple[WorkflowRun, _UsageRow]
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,19 +125,163 @@ def run_usage(
     """
     run = store.get_run(run_id)
     summary = root_summary or store.usage_summary(run_id, attempt=run.attempt)
-    used: dict[str, Any] = {**summary.totals, "attempt_cost_usd": summary.attempt_cost_usd}
-    for child in store.child_runs(run_id):
-        inner = run_usage(store, child.run_id)
-        for name in ("input_tokens", "output_tokens", "tool_calls", "cost_usd"):
+    return _run_usage(store, run, summary, _child_usage(store, run_id))
+
+
+def _child_usage(store: WorkflowRunStore, run_id: str) -> Iterator[_ChildUsage]:
+    return ((child, run_usage(store, child.run_id)) for child in store.child_runs(run_id))
+
+
+def _run_usage(
+    store: WorkflowRunStore,
+    run: WorkflowRun,
+    summary: UsageSummary,
+    children: Iterable[_ChildUsage],
+) -> _UsageRow:
+    used: _UsageRow = {**summary.totals, "attempt_cost_usd": summary.attempt_cost_usd}
+    for child, inner in children:
+        for name in _USAGE_FIELDS:
             used[name] += inner[name]
         used["cost_unknown"] = used["cost_unknown"] or inner["cost_unknown"]
-        group = store.get_node(run_id, f"{child.parent_node_key}/{child.run_id}")
+        group = store.get_node(run.run_id, f"{child.parent_node_key}/{child.run_id}")
         if group is not None and group.attempt == run.attempt:
             if group.generation == 1:
                 used["attempt_cost_usd"] += inner["cost_usd"]
             elif child.state is not WorkflowRunState.STARTING:
                 used["attempt_cost_usd"] += inner["attempt_cost_usd"]
     return used
+
+
+def run_usage_with_breakdown(
+    store: WorkflowRunStore,
+    run_id: str,
+    summary: UsageSummary,
+    listed: Sequence[WorkflowNode],
+) -> tuple[_UsageRow, dict[str, list[_UsageRow]]]:
+    """Read nested usage once for the totals and the breakdown of non-stale calls and past spend."""
+    run = store.get_run(run_id)
+    children = list(_child_usage(store, run_id))
+    return _run_usage(store, run, summary, children), _breakdown(summary.by_node, listed, children)
+
+
+def _breakdown(
+    by_node: Mapping[str, UsageTotals],
+    listed: Sequence[WorkflowNode],
+    children: Sequence[_ChildUsage],
+) -> dict[str, list[_UsageRow]]:
+    phase_calls: defaultdict[str | None, list[WorkflowNode]] = defaultdict(list)
+    phase_usage: defaultdict[str | None, list[UsageTotals]] = defaultdict(list)
+    model_usage: defaultdict[str | None, list[UsageTotals | None]] = defaultdict(list)
+    top: list[tuple[WorkflowNode, UsageTotals]] = []
+    residual = dict(by_node)
+    children_by_group = {f"{child.parent_node_key}/{child.run_id}": used for child, used in children}
+    for node in listed:
+        phase = _short_name(node.phase)
+        if node.kind == "group":
+            if (inner := children_by_group.pop(node.key, None)) is not None:
+                phase_calls.setdefault(phase, [])
+                phase_usage[phase].append(inner)
+            continue
+        phase_calls[phase].append(node)
+        used = residual.pop(node.key, None)
+        model = node.links.get("model")
+        if model is not None or used is not None:
+            model_usage[_short_name(model)].append(used)
+        if used is not None:
+            phase_usage[phase].append(used)
+            if _has_usage(used):
+                top.append((node, used))
+
+    phases = [_phase_row(phase, nodes, phase_usage[phase]) for phase, nodes in phase_calls.items()]
+    models: list[_UsageRow] = [
+        {"model": model, "calls": len(entries), **sum_usage(entry for entry in entries if entry is not None)}
+        for model, entries in model_usage.items()
+    ]
+    # Synthetic rows live outside the real-name maps, even when their displayed names match.
+    stale_children = [used for used in children_by_group.values() if _has_usage(used)]
+    if residual or stale_children:
+        phases.append(_phase_row(_EARLIER, (), chain(residual.values(), stale_children)))
+    if residual:
+        models.append({"model": _EARLIER, "calls": 0, **sum_usage(residual.values())})
+    if nested := [used for _, used in children if _has_usage(used)]:
+        models.append({"model": "nested", "calls": len(nested), **sum_usage(nested)})
+
+    # Stable sorting breaks ties in phase order of first appearance.
+    phases.sort(key=lambda row: (-row["cost_usd"], -row["calls"]))
+    models.sort(key=lambda row: (-row["cost_usd"], -row["calls"], str(row["model"])))
+    top.sort(key=lambda pair: (-pair[1]["cost_usd"], -pair[1]["tool_calls"], pair[0].seq))
+    return {
+        "by_phase": _bounded_rows(phases, "phase"),
+        "by_model": _bounded_rows(models, "model"),
+        "top_nodes": [
+            {
+                "id": f"n{node.seq}",
+                "label": node.label[:NAME_CHARS],
+                "phase": _short_name(node.phase),
+                "model": node.links.get("model"),
+                "status": node.state.value,
+                **used,
+                "duration_seconds": duration_seconds(node.started_at, node.ended_at),
+            }
+            for node, used in top[:5]
+        ],
+    }
+
+
+def _has_usage(used: UsageTotals) -> bool:
+    return any(used[name] > 0 for name in _USAGE_FIELDS) or bool(used["cost_unknown"])
+
+
+def _short_name(name: str | None) -> str | None:
+    return name[:NAME_CHARS] if name is not None else None
+
+
+def _bounded_rows(rows: list[_UsageRow], name: str) -> list[_UsageRow]:
+    if len(rows) <= _BUCKET_LIMIT:
+        return rows
+    rest = rows[_BUCKET_LIMIT:]
+    other: _UsageRow = _phase_row("other", (), rest) if name == "phase" else {"model": "other", **sum_usage(rest)}
+    other["calls"] = sum(row["calls"] for row in rest)
+    if name == "phase":
+        for row in rest:
+            other["states"].update(row["states"])
+    return [*rows[:_BUCKET_LIMIT], other]
+
+
+def _phase_row(phase: str | None, calls: Sequence[WorkflowNode], entries: Iterable[UsageTotals]) -> _UsageRow:
+    states = Counter(node.state.value for node in calls)
+    start = _phase_time(node.started_at for node in calls)
+    end = None if LIVE_NODE_STATES.intersection(states) else _phase_time((node.ended_at for node in calls), latest=True)
+    return {
+        "phase": phase,
+        "calls": len(calls),
+        "states": states,
+        **sum_usage(entries),
+        "started_at": start,
+        "ended_at": end,
+        "duration_seconds": duration_seconds(start, end),
+    }
+
+
+def _phase_time(stamps: Iterable[str | None], *, latest: bool = False) -> str | None:
+    # Treat offset-free timestamps as UTC for ordering, but keep the original text on the wire.
+    dates = ((date if date.tzinfo else date.replace(tzinfo=UTC), text) for text in stamps if (date := _timestamp(text)))
+    return (max if latest else min)(dates, key=itemgetter(0), default=(None, None))[1]
+
+
+def _timestamp(text: str | None) -> datetime | None:
+    try:
+        return datetime.fromisoformat(text) if text is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def duration_seconds(started_at: str | None, ended_at: str | None) -> float | None:
+    """Return elapsed wall-clock seconds from the stored timestamps, if both are usable."""
+    start, end = _timestamp(started_at), _timestamp(ended_at)
+    if start is None or end is None or (start.tzinfo is None) != (end.tzinfo is None):
+        return None
+    return round(max(0.0, (end - start).total_seconds()), 3)
 
 
 def validate_max_cost_usd(value: object) -> float | None:

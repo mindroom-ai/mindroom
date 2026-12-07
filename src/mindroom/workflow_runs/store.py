@@ -54,6 +54,7 @@ __all__ = [
     "matches_detached_owner",
     "owned_run",
     "redact_json_text",
+    "sum_usage",
 ]
 
 _BUSY_TIMEOUT_SECONDS = 10
@@ -556,12 +557,12 @@ class WorkflowRunStore:
                 by_key.setdefault(row["key"], []).append(used)
             if "sub:" not in str(row["turn"]) and (cost := used.get("cost_usd")) is not None:
                 turn_costs.append(cost)
-        totals = _totals(all_entries)
-        attempt_cost = float(totals["cost_usd"]) if attempt is None else float(_totals(attempt_entries)["cost_usd"])
+        totals = sum_usage(all_entries)
+        attempt_cost = float(totals["cost_usd"]) if attempt is None else float(sum_usage(attempt_entries)["cost_usd"])
         return UsageSummary(
             totals=totals,
             attempt_cost_usd=attempt_cost,
-            by_node={key: _totals(entries) for key, entries in by_key.items()},
+            by_node={key: sum_usage(entries) for key, entries in by_key.items()},
             turn_costs=turn_costs,
         )
 
@@ -987,7 +988,7 @@ def _reservation_digest(run: WorkflowRun) -> str:
     )
 
 
-def _totals(entries: Iterable[dict[str, Any]]) -> UsageTotals:
+def sum_usage(entries: Iterable[dict[str, Any]]) -> UsageTotals:
     """Sum usage entries; an entry without a price makes the cost a lower bound."""
     totals: UsageTotals = {
         "input_tokens": 0,

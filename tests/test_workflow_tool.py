@@ -25,7 +25,7 @@ from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.agents import _apply_tool_approval_capability
 from mindroom.config.agent import AgentConfig
 from mindroom.config.models import BackgroundToolJobsConfig, ModelConfig
-from mindroom.custom_tools.workflow import WorkflowTools, _duration_seconds
+from mindroom.custom_tools.workflow import WorkflowTools
 from mindroom.delegation import lifecycle
 from mindroom.delegation.state import SubagentPersona
 from mindroom.hooks.decorators import hook
@@ -47,7 +47,7 @@ from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import ToolGate
 from mindroom.tool_system.toolkits import adapt_toolkit, toolkit_function_names
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY, TurnRestrictions
-from mindroom.workflow_runs.limits import WorkflowLimits, ceiling
+from mindroom.workflow_runs.limits import WorkflowLimits, ceiling, duration_seconds
 from mindroom.workflow_runs.models import WorkflowRunState
 from mindroom.workflow_runs.start import reserve_workflow
 from tests.access_schema_support import with_responder_access
@@ -1788,7 +1788,7 @@ async def test_node_timing_agrees_in_list_and_detail_views(stack: WorkflowStack)
 )
 def test_duration_seconds(started_at: str | None, ended_at: str | None, expected: float | None) -> None:
     """Elapsed time is rounded, nonnegative, and absent when the timestamps cannot yield a duration."""
-    assert _duration_seconds(started_at, ended_at) == expected
+    assert duration_seconds(started_at, ended_at) == expected
 
 
 @pytest.mark.asyncio

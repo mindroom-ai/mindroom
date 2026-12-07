@@ -3887,6 +3887,7 @@ expose = [
     "DispatchHandle",
     "LIVE_NODE_STATES",
     "LIVE_RUN_STATES",
+    "NAME_CHARS",
     "NodeReceipt",
     "NodeRequest",
     "RECHECK_SECONDS",
@@ -3930,6 +3931,7 @@ expose = [
     "matches_detached_owner",
     "owned_run",
     "redact_json_text",
+    "sum_usage",
 ]
 
 [[modules]]
@@ -4110,9 +4112,11 @@ expose = [
     "WorkflowLimits",
     "budget_exceeded",
     "ceiling",
+    "duration_seconds",
     "fits_ceiling",
     "limit_reached",
     "run_usage",
+    "run_usage_with_breakdown",
     "usd",
     "validate_max_cost_usd",
 ]
