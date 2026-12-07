@@ -539,13 +539,23 @@ class DesktopApp:
         return {"id": self.app_id, "name": self.name, "running": self.running}
 
 
-_app_scope: ContextVar[Callable[[], bool] | None] = ContextVar("desktop_app_scope", default=None)
+@dataclass(frozen=True, slots=True)
+class _CommandAppScope:
+    computer_scope: Callable[[], bool]
+    input_refusal: Callable[[str], AppAccessRefusal | str | None] | None
+
+
+_app_scope: ContextVar[_CommandAppScope | None] = ContextVar("desktop_app_scope", default=None)
 
 
 @contextmanager
-def desktop_app_scope(computer_scope: Callable[[], bool]) -> Iterator[None]:
-    """Bind a live grant query to this command and its asyncio.to_thread workers, not to the backend."""
-    token = _app_scope.set(computer_scope)
+def desktop_app_scope(
+    computer_scope: Callable[[], bool],
+    *,
+    input_refusal: Callable[[str], AppAccessRefusal | str | None] | None = None,
+) -> Iterator[None]:
+    """Bind live observation and input policy to this command and its asyncio.to_thread workers."""
+    token = _app_scope.set(_CommandAppScope(computer_scope, input_refusal))
     try:
         yield
     finally:
@@ -554,8 +564,8 @@ def desktop_app_scope(computer_scope: Callable[[], bool]) -> Iterator[None]:
 
 def _computer_scope_active() -> bool:
     """Read live scope at the point of use, defaulting to saved apps outside a bridge command."""
-    query = _app_scope.get()
-    return query is not None and query()
+    scope = _app_scope.get()
+    return scope is not None and scope.computer_scope()
 
 
 def app_access_refusal(
@@ -3708,6 +3718,14 @@ def require_safe_app_access(app_id: str | None = None, *, input_posted: bool = F
         raise error_type(refusal)
 
 
+def require_app_input_access(app_id: str, *, input_posted: bool) -> None:
+    """Require the command's live grant and target scope, independently of observation permission."""
+    scope = _app_scope.get()
+    if scope is not None and scope.input_refusal is not None and (refusal := scope.input_refusal(app_id)):
+        error_type = AccessibilityActionOutcomeUnknownError if input_posted else AccessibilityError
+        raise error_type(refusal)
+
+
 def _application_name(application: _RunningApplication, app_id: str) -> str:
     return (
         _bounded_public_label(application.localizedName()) or _bounded_public_label(app_id) or app_id[:_MAX_TEXT_LENGTH]
@@ -4233,6 +4251,7 @@ __all__ = [
     "desktop_app_scope",
     "matches_wait_condition",
     "rect_inside",
+    "require_app_input_access",
     "require_safe_app_access",
     "state_fingerprint",
 ]

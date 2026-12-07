@@ -936,7 +936,7 @@ class DesktopBridge:
         return self.grant_local_control(duration_seconds, computer=computer, controller_key=controller_key)
 
     def revoke_local_control(self, controller_key: str | None = None) -> dict[str, object]:
-        """Revoke new input and its computer scope immediately without interrupting active actions."""
+        """Drop live control and its computer scope immediately without cancelling active workers."""
         if controller_key is not None:
             self._require_controller(controller_key)
         with self._control_lock:
@@ -1104,7 +1104,10 @@ class DesktopBridge:
             },
         )
         scope = (
-            desktop_app_scope(lambda: self._computer_scope(controller_key))
+            desktop_app_scope(
+                lambda: self._computer_scope(controller_key),
+                input_refusal=lambda app_id: self._app_input_refusal(app_id, controller_key),
+            )
             if command.action in DESKTOP_APP_ACTIONS or command.action == "list_apps"
             else nullcontext()
         )
@@ -2790,6 +2793,13 @@ class DesktopBridge:
             computer_control_ended=computer_control_ended,
             check_screen=check_screen,
         )
+
+    def _app_input_refusal(self, app_id: str, controller_key: str) -> AppAccessRefusal | str | None:
+        with self._control_lock:
+            return self._app_access_refusal(app_id, controller_key, check_screen=False) or self._control_policy_error(
+                controller_key,
+                esc_interruptible=False,
+            )
 
     def _observation_allowed(self, app_id: str, controller_key: str) -> bool:
         return app_targetable(app_id, self.policy.allowed_app_ids, all_apps=self._computer_scope(controller_key))

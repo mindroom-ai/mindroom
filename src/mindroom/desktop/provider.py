@@ -27,6 +27,7 @@ from mindroom.desktop.accessibility import (
     app_access_refusal,
     create_accessibility_backend,
     rect_inside,
+    require_app_input_access,
     require_safe_app_access,
 )
 from mindroom.desktop.displays import DisplayGeometry, DisplayMappingError, display_for_region, macos_displays
@@ -771,6 +772,7 @@ class PyAutoGuiDesktopProvider:
         self,
         target: KeyboardTarget,
         *,
+        app_id: str,
         process_id: int,
         text: str,
         is_interrupted: Callable[[], bool] | None,
@@ -809,7 +811,7 @@ class PyAutoGuiDesktopProvider:
             target_pid,
             resolved_window_id,
             text,
-            before_chunk=_interruptible_chunk_guard(target, is_interrupted, guard=chunk_guard),
+            before_chunk=_interruptible_chunk_guard(target, is_interrupted, app_id=app_id, guard=chunk_guard),
         )
 
     def type_text(
@@ -853,9 +855,15 @@ class PyAutoGuiDesktopProvider:
                 allow_value_change=allow_value_change,
             )
         if sys.platform == "darwin" and target.process_id is not None:
-            self._type_text_background(target, process_id=target.process_id, text=text, is_interrupted=is_interrupted)
+            self._type_text_background(
+                target,
+                app_id=app_id,
+                process_id=target.process_id,
+                text=text,
+                is_interrupted=is_interrupted,
+            )
             return
-        chunk_guard = _interruptible_chunk_guard(target, is_interrupted)
+        chunk_guard = _interruptible_chunk_guard(target, is_interrupted, app_id=app_id)
         if sys.platform == "darwin":
             _type_macos_unicode(text, before_chunk=chunk_guard)
         else:
@@ -1886,6 +1894,7 @@ def _interruptible_chunk_guard(
     target: KeyboardTarget,
     is_interrupted: Callable[[], bool] | None,
     *,
+    app_id: str,
     guard: Callable[[], None] | None = None,
 ) -> Callable[[], None]:
     check = target if guard is None else guard
@@ -1894,9 +1903,9 @@ def _interruptible_chunk_guard(
         if is_interrupted is not None and is_interrupted():
             raise UserInterruptedError(input_sent=target.input_started)
         check()
-        if target.process_id is not None:
-            # Check after AX revalidation; Primary Screen handles policy in its own guard.
-            require_safe_app_access(input_posted=target.input_started)
+        # Lock state may change during AX or visibility checks, even with no app PID.
+        require_safe_app_access(input_posted=target.input_started)
+        require_app_input_access(app_id, input_posted=target.input_started)
         if is_interrupted is not None and is_interrupted():
             raise UserInterruptedError(input_sent=target.input_started)
         target.mark_input_started()
