@@ -203,6 +203,8 @@ class MindRoomEmbedder(EmbedderClient):
 
         async def embed_one(text: str) -> list[float]:
             async with slots:
+                if self._check_policy is not None:
+                    self._check_policy()
                 return (await embedder.aembed([text], purpose="query"))[0]
 
         return list(await asyncio.gather(*(embed_one(text) for text in input_data_list)))

@@ -26,6 +26,7 @@ from mindroom.approval import manager as approval_manager
 from mindroom.config.models import ModelPricing
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.recovery import read_child_run
+from mindroom.delegation.state import SPENT_RUNS_KEY
 from mindroom.dispatch_source import REACTIVE_TRIGGER_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
 from mindroom.live_frames import subagents as subagent_frames
@@ -49,6 +50,7 @@ from mindroom.workflow_runs.agent_nodes import works as agent_nodes_works
 from mindroom.workflow_runs.graph import graph_rows
 from mindroom.workflow_runs.models import DispatchHandle, WorkflowNodeState, WorkflowRunState
 from mindroom.workflow_runs.store import SupersededAttemptError
+from mindroom.workflow_runs.structured import SCHEMA_TURNS
 from tests.conftest import SETTLE_TIMEOUT_SECONDS, install_model_providers
 from tests.delegation_helpers import offered_tools
 from tests.fakes.scripted_model import Await, answer, calls, tool_call, usage
@@ -69,6 +71,11 @@ if TYPE_CHECKING:
     from pathlib import Path
     from typing import Literal
 
+    from mindroom.config.main import Config
+    from mindroom.constants import RuntimePaths
+    from mindroom.delegation.recovery import ChildToolEvidence
+    from mindroom.delegation.state import DelegationChild
+    from mindroom.llm.runs import RunRecord
     from mindroom.tool_jobs.runtime import BackgroundJob, BackgroundOutcome, JobGrant
     from mindroom.workflow_runs.models import WorkflowNode
 
@@ -607,12 +614,68 @@ async def test_agent_whose_record_cannot_be_read_after_it_wrote_is_not_run_again
     assert (waited.claim is not None, waited.job.consumed) == (True, read == "finds nothing")
     await stack.jobs.release_wait(waited.job.job_id, waited.claim)
     unknown_spend = [{"cost_usd": 0.000014, "cost_unknown": True}]
+    if read == "finds nothing":
+        unknown_spend[0]["mutation_unknown"] = True
     assert stack.store.tree_usage_entries(stack.run_id) == unknown_spend
     await stack.end_attempt(ScriptRunState.FAILED)
     await stack.resume(stack.run_id)
     again = await stack.submit("@0", "agent", _PROMPT)
     assert (again.state, _node(stack).generation, stack.counting_tool.lines) == ("failed", 1, ["a"])
     assert stack.store.tree_usage_entries(stack.run_id) == unknown_spend
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("valid", [False, True], ids=["schema-exhausted", "valid-answer"])
+async def test_continued_agent_with_missing_spent_run_is_not_safe_to_replay(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    valid: bool,
+) -> None:
+    """Only a valid answer settles a continued node whose earlier turn's effects cannot be read."""
+    stack.continues = lambda job: job.kind == "delegation"
+    request = _PROMPT | {"schema": {"type": "boolean"}}
+    first = stack.child_script(
+        calls(tool_call("append", "c1", line="a")),
+        [Await(asyncio.Event().wait), *answer("never")],
+    )
+    await stack.submit("@0", "agent", request)
+    await stack.until(lambda: len(first.requests) == 2)
+    before = stack.node_job("@0")
+    spent = delegation_child(before).run_id
+    await stack.restart()
+    continued = stack.child_script(*(answer("true" if valid else "no JSON") for _ in range(SCHEMA_TURNS)))
+
+    async def read(
+        turn: DelegationChild,
+        config: Config,
+        paths: RuntimePaths,
+        *,
+        tool_evidence: ChildToolEvidence | None = None,
+    ) -> RunRecord | None:
+        return None if turn.run_id == spent else await read_child_run(turn, config, paths, tool_evidence=tool_evidence)
+
+    monkeypatch.setattr(agent_nodes, "read_child_run", read)
+    await stack.continue_agents()
+    (job,) = _node_jobs(stack)
+    assert (job.job_id, job.adapter[SPENT_RUNS_KEY]) == (before.job_id, [spent])
+    assert await stack.recover() == [stack.run_id]
+    if valid:
+        assert await stack.result("@0", "agent", request) is True
+        assert _node(stack).state is WorkflowNodeState.COMPLETED
+        return
+
+    with pytest.raises(NodeFailed) as failed:
+        await stack.result("@0", "agent", request)
+    assert (failed.value.kind, _node(stack).state, len(continued.requests)) == (
+        "indeterminate",
+        WorkflowNodeState.INDETERMINATE,
+        SCHEMA_TURNS,
+    )
+    await stack.end_attempt(ScriptRunState.FAILED)
+    await stack.resume(stack.run_id)
+    again = await stack.submit("@0", "agent", request)
+    assert (again.state, _node(stack).generation, stack.counting_tool.lines) == ("failed", 1, ["a"])
 
 
 @pytest.mark.asyncio

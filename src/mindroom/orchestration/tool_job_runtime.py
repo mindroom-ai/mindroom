@@ -298,6 +298,7 @@ class ToolJobRuntimeCoordinator:
         config = self.config_provider()
         self._journal = journal = self.journal_provider()
         self._instance = instance = pin_background_tool_jobs(config, self.runtime_paths)
+        instance.authorize_execution = self._authorize_execution
         # With background jobs off, saved jobs wait untouched for the next enabled start, which reports them.
         if instance.settings.enabled:
             store = journal.tool_jobs(uuid4().hex)

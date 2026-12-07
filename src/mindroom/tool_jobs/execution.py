@@ -300,6 +300,20 @@ def _default_wait(function: ToolFunction, *, job_kind: str | None = None) -> flo
     return shell_job_wait_seconds(function.registered_toolkit, function.name)
 
 
+def bind_inline_call_authority(tools: Mapping[str, JobTool]) -> ToolMiddleware:
+    """Bind a sandboxed call for the pre-body grant check without applying job admission or arguments."""
+
+    async def bind(call: ToolCall, call_next: ToolNext) -> object:
+        context = get_tool_runtime_context()
+        if context is None or (tool := tools.get(call.function.name)) is None:
+            return await call_next(call.arguments)
+        exact = JobCall(tool=tool, arguments=call.arguments, context=call.context, team=False)
+        with authorized_tool_call(context.execution_identity, exact):
+            return await call_next(call.arguments)
+
+    return bind
+
+
 def with_job_admission(actor: JobActor | None, inner: Sequence[ToolMiddleware]) -> tuple[ToolMiddleware, ...]:
     """Return the actor's tool-call policy ``inner`` with job admission outermost, the policy the loop runs.
 

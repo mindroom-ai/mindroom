@@ -5,30 +5,40 @@ from __future__ import annotations
 import json
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock
 
 import pytest
 from structlog.testing import capture_logs
 
+from mindroom.agents import create_agent
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.models import ToolConfigEntry
 from mindroom.config.plugin import PluginEntryConfig
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import EVENT_TOOL_BEFORE_CALL
 from mindroom.tool_jobs.authorization import authority_snapshot
+from mindroom.tool_jobs.execution import agent_tool_middleware
 from mindroom.tool_jobs.execution_authority import (
     JobCall,
     JobTool,
     authorized_tool_call,
     check_current_execution_authority,
 )
-from mindroom.tool_jobs.instances import pin_background_tool_jobs, release_background_tool_jobs
+from mindroom.tool_jobs.instances import get_background_runtime, pin_background_tool_jobs, release_background_tool_jobs
 from mindroom.tool_jobs.runtime import JobAccessError, register_background_runtime
 from mindroom.tool_system import plugins as plugins_module
-from mindroom.tool_system.invocation import ToolCallContext
+from mindroom.tool_system.invocation import ToolCallContext, run_tool_call
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.plugins import ConfigPlugins, config_plugins, prepare_plugins, publish_plugins
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
+from mindroom.turn_model import TurnModel
+from mindroom.workers.models import WorkerSandboxConfig
 from tests.conftest import publish_test_plugins, test_runtime_paths
 from tests.delegation_helpers import _delegate_runtime_context
+from tests.fakes.scripted_model import ScriptedModel
 from tests.tool_job_helpers import (
     ResolvingMembership,
     completed_delegation_job,
@@ -42,6 +52,7 @@ from tests.tool_job_helpers import (
 if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.hooks.context import ToolBeforeCallContext
     from mindroom.orchestration.tool_job_runtime import ToolJobRuntimeCoordinator
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
@@ -197,6 +208,77 @@ async def test_execution_authorizers_are_scoped_to_runtime(tmp_path: Path) -> No
     finally:
         await first_runtime.shutdown()
         await second_runtime.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_sandbox_child_rechecks_shell_grant_after_hooks_with_jobs_disabled(tmp_path: Path) -> None:
+    """Revoking a retained worker proxy's grant during its before-call hook blocks entry into its body."""
+    config = managed_team_config(tmp_path)
+    config.background_tool_jobs.enabled = False
+    worker = config.agents["worker"]
+    worker.worker_scope = "user_agent"
+    worker.tools = worker.worker_tools = ["shell"]
+    revoked = config.model_copy(deep=True)
+    revoked.agents["worker"].tools = revoked.agents["worker"].worker_tools = []
+    live = config
+    coordinator = team_coordinator(tmp_path, config)
+    coordinator.config_provider = lambda: live
+    paths = coordinator.runtime_paths
+
+    @hook(EVENT_TOOL_BEFORE_CALL)
+    async def revoke(context: ToolBeforeCallContext) -> None:
+        nonlocal live
+        if context.arguments["args"] == "echo revoke":
+            live = revoked
+
+    plugin = SimpleNamespace(
+        name="revoke",
+        discovered_hooks=(revoke,),
+        discovered_automations=(),
+        plugin_order=0,
+        entry_config=PluginEntryConfig(path="./plugins/revoke"),
+    )
+    registry = HookRegistry.from_plugins([plugin])
+    owner = replace(completed_delegation_job().owner, agent_name="worker", transport_agent_name="lead")
+    context = _delegate_runtime_context(
+        config,
+        paths,
+        execution_identity=owner,
+        agent_name="worker",
+        hook_registry=registry,
+    )
+    await coordinator.initialize()
+    try:
+        build = create_agent(
+            "worker",
+            config,
+            paths,
+            owner,
+            knowledge=None,
+            model=TurnModel("default", "default", None, False),
+            provider=ScriptedModel([]),
+            plugins=config_plugins(config, paths),
+            delegation_depth=1,
+            worker_sandbox=WorkerSandboxConfig(),
+        )
+        assert get_background_runtime(paths) is None
+        assert build.tool_jobs is None
+        assert "job" not in build.spec.functions
+        shell = build.spec.functions["run_shell_command"]
+        assert "background_after" not in shell.parameters["properties"]
+        body = AsyncMock(return_value="ran")
+        shell = replace(shell, entrypoint=body)
+        call = ToolCallContext(run_id="run", session_id=owner.session_id, user_id=owner.requester_id)
+        middleware = agent_tool_middleware(build)
+        with tool_runtime_context(replace(context, config_provider=lambda: live)):
+            allowed = await run_tool_call(shell, {"args": "echo ok"}, call, middleware=middleware)
+            result = await run_tool_call(shell, {"args": "echo revoke"}, call, middleware=middleware)
+        assert allowed.succeeded, allowed.error
+        assert live is revoked
+        assert isinstance(result.error, JobAccessError)
+        body.assert_awaited_once_with(args="echo ok")
+    finally:
+        await coordinator.stop()
 
 
 def test_mid_turn_plugin_api_version_mismatch_reports_plugin_not_loaded(tmp_path: Path) -> None:

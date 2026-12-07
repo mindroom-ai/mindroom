@@ -16,6 +16,7 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.constants import resolve_runtime_paths
+from mindroom.embeddings.errors import EmbedderRequestError
 from mindroom.embeddings.health_state import capture_embedder_health_recorder
 from mindroom.embeddings.openai_embedder import OpenAIEmbedder
 from mindroom.knowledge_graph import clients
@@ -299,6 +300,41 @@ async def test_embedder_bounds_concurrent_requests_without_batch_support() -> No
     texts = ["x" * (index % 5 + 1) for index in range(60)]
     assert await MindRoomEmbedder(_Counting()).create_batch(texts) == [[float(len(text))] for text in texts]
     assert peak == clients._EMBED_CONCURRENCY
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sends_batches", [False, True], ids=["per-text", "batch-fallback"])
+async def test_queued_embeddings_recheck_policy_before_sending(sends_batches: bool) -> None:
+    """Only the requests already in flight may finish after revocation."""
+    capacity = clients._EMBED_CONCURRENCY
+    full = asyncio.Event()
+    release = asyncio.Event()
+    sent: list[str] = []
+
+    async def embed(texts: list[str], *, purpose: str) -> list[list[float]]:
+        assert purpose == "query"
+        if len(texts) > 1:
+            msg = "Wrong number of vectors"
+            raise EmbedderRequestError(msg, kind="cardinality")
+        sent.extend(texts)
+        if len(sent) == capacity:
+            full.set()
+        await release.wait()
+        return [[1.0]]
+
+    def check_policy() -> None:
+        if release.is_set():
+            msg = "Embedding grant revoked"
+            raise PermissionError(msg)
+
+    embedder = MindRoomEmbedder(SimpleNamespace(sends_batches=sends_batches, aembed=embed), check_policy=check_policy)
+    texts = [str(index) for index in range(capacity + 2)]
+    batch = asyncio.create_task(embedder.create_batch(texts))
+    await asyncio.wait_for(full.wait(), timeout=5)
+    release.set()
+    with pytest.raises(PermissionError, match="grant revoked"):
+        await asyncio.wait_for(batch, timeout=5)
+    assert sent == texts[:capacity]
 
 
 @pytest.mark.asyncio

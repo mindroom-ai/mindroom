@@ -12121,7 +12121,7 @@ from = ["mindroom.tool_system.runtime_context"]
 [[interfaces]]
 expose = ["live_config_context"]
 from = ["mindroom.tool_system.runtime_context"]
-visibility = ["mindroom.api.openai_compat"]
+visibility = ["mindroom.api.openai_compat", "mindroom.teams"]
 
 [[interfaces]]
 from = ["mindroom.tool_system.runtime_context"]
@@ -13658,6 +13658,7 @@ depends_on = [
     "mindroom.providers.pipeline",
     "mindroom.providers.synthetic_adapter",
     "mindroom.tool_system.context_scope",
+    "mindroom.tool_system.runtime_context",
     "mindroom.budgets.monitor",
     "mindroom.logging_config",
     "mindroom.providers.reasoning",
@@ -15084,6 +15085,7 @@ expose = [
     "agent_tool_middleware",
     "approval_can_run_as_job",
     "assembled_job_tools",
+    "bind_inline_call_authority",
     "job_definitions_hook",
     "offered_definitions",
     "wait_mode",

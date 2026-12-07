@@ -99,7 +99,7 @@ from mindroom.tool_jobs.notices import turn_start_job_context_messages
 from mindroom.tool_jobs.settings import background_tool_jobs_enabled
 from mindroom.tool_system.context_bound_streams import closing_async_stream, context_bound_async_stream
 from mindroom.tool_system.events import FailedReply, StructuredStreamChunk
-from mindroom.tool_system.runtime_context import detached_tool_scope
+from mindroom.tool_system.runtime_context import detached_tool_scope, live_config_context
 from mindroom.tool_system.worker_routing import execution_channel
 from mindroom.turn_model import ModelScope, TurnModel, resolve_team_turn_models, resolve_turn_model
 
@@ -1118,8 +1118,17 @@ def team_response_stream(
     """
     config = spec.orchestrator.config
     assert config is not None
+
+    @contextmanager
+    def turn_scope() -> Iterator[None]:
+        with (
+            live_config_context(lambda: spec.orchestrator.config),
+            team_ai_policy_scope(config, spec.agent_names, team_name=spec.configured_team_name),
+        ):
+            yield
+
     return context_bound_async_stream(
-        context_factory=lambda: team_ai_policy_scope(config, spec.agent_names, team_name=spec.configured_team_name),
+        context_factory=turn_scope,
         stream_factory=lambda: _team_response_stream(spec, ctx, config, sinks),
     )
 

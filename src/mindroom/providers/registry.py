@@ -10,7 +10,13 @@ from __future__ import annotations
 from functools import cache, partial
 from typing import TYPE_CHECKING, Any, cast, get_args
 
-from mindroom.ai_policy import check_tags_allowed, current_ai_policy_scope, model_tags, rebind_ai_policy_scope
+from mindroom.ai_policy import (
+    check_tags_allowed,
+    current_ai_policy_scope,
+    model_tags,
+    rebind_ai_policy_scope,
+    refresh_active_ai_policy_scope,
+)
 from mindroom.config.models import (
     fallback_references,
     split_model_reference,
@@ -55,6 +61,7 @@ from mindroom.providers.synthetic_adapter import build_provider as build_synthet
 from mindroom.requester_identity import canonical_human_requester_id
 from mindroom.token_counting.families import counter_for_model
 from mindroom.tool_system.context_scope import current_budget_monitor, current_requester_id
+from mindroom.tool_system.runtime_context import live_runtime_config
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Sequence
@@ -195,12 +202,25 @@ def _model_denial(
     *,
     site: str,
     consequence: str = "refused",
+    live: Config | None = None,
 ) -> AIPolicyError | None:
+    tags = model_tags(config.models, model_name)
+    if live is not None and live is not config:
+        base_name, _ = split_model_reference(model_name)
+        pinned, current = config.models.get(base_name), live.models.get(base_name)
+        # New tags or tags on a replacement route cannot authorize the retained provider.
+        tags = (
+            tuple(tag for tag in tags if tag in current.tags)
+            if pinned is not None
+            and current is not None
+            and pinned.configured_destination() == current.configured_destination()
+            else ()
+        )
     return check_tags_allowed(
-        config.ai_policy,
+        (live or config).ai_policy,
         purpose=purpose,
         destination=f"models.{model_name}",
-        tags=model_tags(config.models, model_name),
+        tags=tags,
         site=site,
         consequence=consequence,
     )
@@ -280,13 +300,15 @@ def _build_model_provider(
         bound_requester = execution_identity.requester_id if execution_identity is not None else None
 
         def allow_fallback(candidate_ref: str) -> bool:
-            with rebind_ai_policy_scope(bound_scope):
+            live = live_runtime_config() or config
+            with rebind_ai_policy_scope(bound_scope), refresh_active_ai_policy_scope(live):
                 if _model_denial(
                     config,
                     candidate_ref,
                     purpose,
                     site="model_fallback",
                     consequence="excluded_fallback",
+                    live=live,
                 ):
                     return False
             return config.budgets is None or _budget_allows_fallback(
@@ -442,8 +464,9 @@ def _build_single_provider(
     )
 
     def stream_in_scope(inner: ModelProvider, request: ModelRequest) -> AsyncIterator[StreamEvent]:
-        with rebind_ai_policy_scope(bound_scope):
-            if denial := _model_denial(config, model_name, purpose, site="model_provider"):
+        live = live_runtime_config() or config
+        with rebind_ai_policy_scope(bound_scope), refresh_active_ai_policy_scope(live):
+            if denial := _model_denial(config, model_name, purpose, site="model_provider", live=live):
                 raise denial
         return inner.stream(request)
 

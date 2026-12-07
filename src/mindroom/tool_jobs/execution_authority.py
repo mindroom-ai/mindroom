@@ -12,7 +12,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
-from mindroom.tool_jobs.instances import get_background_runtime
+from mindroom.tool_jobs.instances import get_execution_authorizer
 from mindroom.tool_system.context_scope import get_tool_runtime_context
 
 if TYPE_CHECKING:
@@ -119,8 +119,7 @@ def check_current_execution_authority(*, arguments: Mapping[str, Any] | None = N
     if current is None:
         return
     context = get_tool_runtime_context()
-    runtime = get_background_runtime(context.runtime_paths) if context is not None else None
-    if runtime is not None:
+    if context is not None and (authorize := get_execution_authorizer(context.runtime_paths)) is not None:
         # Only the entering call is checked with its accepted arguments; an enclosing grant keeps its own call's.
         accepted = arguments if arguments is not None and current.entering else current.call.arguments
-        runtime.authorize_execution(current.owner, current.call.tool, accepted)
+        authorize(current.owner, current.call.tool, accepted)
