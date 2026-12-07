@@ -511,6 +511,12 @@ class _NativeDesktopHost:
                         recovery="Check that the controller device exists and matches the pinned key, then retry.",
                         retryable=True,
                     ) from exc
+            key = controller_journal_key(entry.controller)
+            if _find_controller(current, key) is None:
+                if slot.runtime is None:
+                    retire_offline_controller(slot.runtime_paths.storage_root, key)
+                else:
+                    slot.runtime.retire_controller(key)
             saved = _save_slot_config(slot, updated, expected_revision)
             if runtime is not None and slot.runtime is runtime:
                 runtime.update_controllers(saved)
@@ -1129,8 +1135,16 @@ class _NativeBridgeRuntime:
         return self._required_bridge().kill_local_shell_handle(handle)
 
     async def verify_controller(self, entry: NativeControllerEntry) -> None:
-        """Verify one pinned controller device on this running Matrix client."""
-        await self._required_session().verify_controller(entry.controller)
+        """Verify one pinned controller device if a Matrix client is still running."""
+        if (session := self._live_session()) is not None:
+            await session.verify_controller(entry.controller)
+
+    def retire_controller(self, controller_key: str) -> None:
+        """Retire residual work before publishing a new pairing of this pin."""
+        if (session := self._live_session()) is not None:
+            session.bridge.retire_controller(controller_key)
+        else:
+            retire_offline_controller(self._runtime_paths.storage_root, controller_key)
 
     def update_controllers(self, config: NativeDesktopConfig) -> dict[str, object] | None:
         """Hot-reload live controllers, or return None once the journal is no longer open."""

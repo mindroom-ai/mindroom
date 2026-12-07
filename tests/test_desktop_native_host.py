@@ -39,6 +39,7 @@ from mindroom.desktop.bridge import DesktopBridge
 from mindroom.desktop.bridge_session import DesktopBridgeSessionDeps
 from mindroom.desktop.cloudflare_access import CloudflareAccessHeaders
 from mindroom.desktop.command_journal import DesktopCommandJournal, DesktopCommandJournalError, controller_journal_key
+from mindroom.desktop.file_actions import execute_file
 from mindroom.desktop.filesystem import DesktopFilesystem, DesktopFilesystemError
 from mindroom.desktop.login_method import DesktopLoginMethod
 from mindroom.desktop.media import download_encrypted_media
@@ -83,7 +84,7 @@ from mindroom.desktop.shell import DesktopShell, DesktopShellError, DesktopShell
 from mindroom.desktop.sso import _SsoCallbackHandler
 from mindroom.file_locks import advisory_file_lock, file_lock_is_held
 from mindroom.matrix.device_identity import PinnedMatrixDevice
-from mindroom.matrix.olm_to_device import OlmToDeviceError
+from mindroom.matrix.olm_to_device import OlmToDeviceError, OlmToDeviceSendAbortedError
 from mindroom.shell.process import ManagedProcess
 from tests.conftest import SETTLE_TIMEOUT_SECONDS
 from tests.desktop_helpers import (
@@ -228,6 +229,9 @@ class FakeRuntime:
 
     async def verify_controller(self, entry: object) -> None:
         _ = entry
+
+    def retire_controller(self, _controller_key: str) -> None:
+        pass
 
     def update_controllers(self, config: NativeDesktopConfig) -> dict[str, object]:
         _ = config
@@ -1749,18 +1753,12 @@ async def test_fault_status_reports_the_draining_action_until_the_bridge_has_sto
     """After a transport failure, the app sees the action still finishing, then the fault once it has drained."""
     entered, release = asyncio.Event(), asyncio.Event()
 
-    class HeldActionBridge(DesktopBridge):
-        async def _process(
-            self,
-            command: DesktopCommand,
-            command_fingerprint: str,
-            controller_key: str | None = None,
-        ) -> DesktopResponse | None:
-            entered.set()
-            await release.wait()
-            return await super()._process(command, command_fingerprint, controller_key)
+    async def hold_action(files: DesktopFilesystem | None, command: DesktopCommand) -> dict[str, object]:
+        entered.set()
+        await release.wait()
+        return await execute_file(files, command)
 
-    monkeypatch.setattr("mindroom.desktop.bridge_session.DesktopBridge", HeldActionBridge)
+    monkeypatch.setattr("mindroom.desktop.bridge.execute_file", hold_action)
     owner = offline_runtime_session.owner
     owner.source = source = FailingSource()
     runtime = offline_runtime_session.runtime(runtime_paths(tmp_path), _folder_config(empty_selected_root))
@@ -3039,11 +3037,13 @@ async def test_upsert_and_remove_controller_actions(
 
     # Hot-add controller 2 while running: verifies on Matrix, keeps controller 1's handle alive, routes to ctrl_2.
     fail_verify[0] = False
+    bridge._journal.queue_response(DesktopResponse("old", "old-session", True), key_2)
     live = _result_account(await host.handle(_upsert_request(4, ctrl_2)))
-    assert (verified, [entry["controller_key"] for entry in live["config"]["controllers"]]) == (
-        [ctrl_2],
-        [key_1, key_2],
-    )
+    assert (
+        verified,
+        [entry["controller_key"] for entry in live["config"]["controllers"]],
+        bridge._journal._pending_responses(key_2),
+    ) == ([ctrl_2], [key_1, key_2], [])
     assert [h["handle"] for h in _account_status(host)["shell"]["handles"]] == [handle_1]
     await bridge.on_to_device_event(_status_event(ctrl_2, "@bob:example.org", "helper"))
     await bridge._execute_pending(shell_starts=False)
@@ -3066,109 +3066,75 @@ async def test_upsert_and_remove_controller_actions(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("unpair", [True, False], ids=["last-controller-removed", "ordinary-stop"])
-async def test_native_shutdown_flushes_only_still_paired_outcomes(
+@pytest.mark.parametrize("mode", ["stop", "last-live", "stopped", "drained-runtime"])
+async def test_native_stop_and_unpair_settle_outbox_at_its_owner(  # noqa: PLR0915
     bridge_transport: AsyncMock,
     offline_runtime_session: _OfflineMatrix,
     tmp_path: Path,
     empty_selected_root: Path,
-    unpair: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
 ) -> None:
-    """Unpair retires the outbox before shutdown, but an ordinary Stop still flushes it."""
-    config = _folder_config(empty_selected_root)
-    _seed_config(tmp_path, config.to_payload())
+    """Ordinary Stop flushes; unpair retires queued work and outcomes whether the journal is live or not."""
+    monkeypatch.setattr("mindroom.desktop.bridge_session.DesktopBridge", ManualBridge)
+    _seed_config(tmp_path, _folder_config(empty_selected_root).to_payload())
+    path = native_config_path(_account_root(tmp_path))
+    config = load_native_config(path)
     host = _offline_host(tmp_path, offline_runtime_session)
-    await host.handle(_request("start"))
-    bridge = offline_runtime_session.bridge()
     controller = config.controller
     key = controller_journal_key(controller)
-    path = bridge.journal_path
-    assert path is not None
     command = DesktopCommand.from_content(
         _status_event(controller, "@person:example.org", "assistant").source["content"],
     )
-    response = DesktopResponse(command.request_id, command.session_id, True, {})
-    try:
-        # Seed a completed receipt without waking the background delivery worker.
-        bridge._journal.admit(command, "test-fingerprint", key)
-        bridge._journal.remember_response(command, "test-fingerprint", response, key)
-        assert bridge._journal.pending_responses_with_controller()
-        if unpair:
-            await host.handle(_request("remove_controller", expected_revision=config.revision + 1, controller_key=key))
-            bridge_transport.assert_not_awaited()
-        else:
-            await host.handle(_request("stop"))
-            bridge_transport.assert_awaited_once()
-            assert bridge_transport.await_args.args[1] == controller
-        with closing(DesktopCommandJournal.load(path, controller_key=key)) as journal:
-            assert journal.pending_responses_with_controller() == []
-            assert journal.get(command.request_id, key).response == response
-    finally:
-        await host.shutdown()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["last-live", "stopped", "drained-runtime"])
-async def test_unpair_then_repair_cannot_revive_old_journal_work(  # noqa: PLR0915 - exercise the same end-to-end restart
-    bridge_transport: AsyncMock,
-    offline_runtime_session: _OfflineMatrix,
-    tmp_path: Path,
-    empty_selected_root: Path,
-    mode: str,
-) -> None:
-    """Removing a controller revokes queued work and its former outbox even if the runtime is gone."""
-    config = _folder_config(empty_selected_root)
-    _seed_config(tmp_path, config.to_payload())
-    path = native_config_path(_account_root(tmp_path))
-    host = _offline_host(tmp_path, offline_runtime_session)
+    finished = replace(command, request_id="finished", sequence=2)
+    response = DesktopResponse(finished.request_id, finished.session_id, True, {})
     try:
         await host.handle(_request("start"))
         bridge = offline_runtime_session.bridge()
-        controller = config.controller
-        key = controller_journal_key(controller)
-        queued = DesktopCommand.from_content(
-            _status_event(controller, "@person:example.org", "assistant").source["content"],
-        )
-        finished = replace(queued, request_id="finished", sequence=2)
-        bridge._journal.admit(queued, "queued-fingerprint", key)
-        bridge._journal.admit(finished, "finished-fingerprint", key)
-        response = DesktopResponse(finished.request_id, finished.session_id, True, {})
-        bridge._journal.remember_response(finished, "finished-fingerprint", response, key)
+        bridge._journal.admit(command, "queued", key)
+        bridge._journal.remember_response(finished, "finished", response, key)
         if mode != "last-live":
-            bridge_transport.side_effect = OlmToDeviceError("transport unavailable")
-            if mode == "stopped":
-                await host.handle(_request("stop"))
+            bridge_transport.side_effect = (
+                [OlmToDeviceSendAbortedError("rescope"), None] if mode == "stop" else OlmToDeviceError("offline")
+            )
+            if mode == "drained-runtime":
+                await host._slots.accounts[_ACCOUNT_KEY].runtime._required_session().close()
             else:
-                runtime = host._slots.accounts[_ACCOUNT_KEY].runtime
-                assert isinstance(runtime, _NativeBridgeRuntime)
-                await runtime._required_session().close()
-            bridge_transport.assert_awaited()
+                await host.handle(_request("stop"))
+            assert bridge_transport.await_count == (2 if mode == "stop" else 1)
+            assert bridge_transport.await_args.args[1] == controller
             bridge_transport.reset_mock(side_effect=True)
-
-        saved = load_native_config(path)
-        await host.handle(_request("remove_controller", expected_revision=saved.revision, controller_key=key))
-        bridge_transport.assert_not_awaited()
-        unpaired = load_native_config(path)
-        assert not unpaired.controllers
-        # Save a new pairing of the same pin and restart, retaining the private journal.
-        new_entry = replace(saved.controllers[0], pairing_id=None)
-        repair = replace(config, controllers=(), revision=unpaired.revision, enabled=False)
-        repair = replace(repair.with_upserted_controller(new_entry), enabled=True)
-        save_native_config(path, repair, expected_revision=unpaired.revision)
-        await host.handle(_request("start"))
-        reopened = offline_runtime_session.bridge()
-        await reopened._execute_pending(shell_starts=False)
-        assert not await reopened._deliver_pending()
-        bridge_transport.assert_not_awaited()
-        receipt = reopened._journal.get(queued.request_id, key)
-        assert receipt is not None
-        assert receipt.state == "completed"
-        assert receipt.response is not None
-        assert not receipt.response.ok
-        assert receipt.response.result["action_outcome"] == "not_sent"
-        assert receipt.command_fingerprint == "queued-fingerprint"
-        assert reopened._journal.sequence_error(queued, key) is not None
-        assert reopened._journal.get(finished.request_id, key).response == response
+        if mode != "stop":
+            await host.handle(_request("remove_controller", expected_revision=config.revision, controller_key=key))
+            bridge_transport.assert_not_awaited()
+        with closing(DesktopCommandJournal.load(bridge.journal_path, controller_key=key)) as journal:
+            assert not journal.has_pending_responses()
+            assert journal.get(finished.request_id).response == response
+            receipt = journal.get(command.request_id)
+            assert receipt.command_fingerprint == "queued"
+            assert receipt.state == ("queued" if mode == "stop" else "completed")
+            if mode != "stop":
+                assert receipt.response.result["action_outcome"] == "not_sent"
+            if mode == "last-live":
+                # Recreate the residual outbox of a removal whose config was saved before retirement.
+                journal.queue_response(response)
+                residual = replace(command, request_id="residual", sequence=3)
+                journal.admit(residual, "residual")
+        if mode == "last-live":
+            await host.handle(_upsert_request(config.revision + 1, controller))
+            paired = load_native_config(path)
+            save_native_config(
+                path,
+                replace(config, revision=paired.revision, controllers=paired.controllers),
+                expected_revision=paired.revision,
+            )
+            await host.handle(_request("start"))
+            reopened = offline_runtime_session.bridge()
+            await reopened._execute_pending(shell_starts=False)
+            await reopened._deliver_pending()
+            bridge_transport.assert_not_awaited()
+            assert reopened._journal.get(residual.request_id, key).response.result["action_outcome"] == "not_sent"
+            assert reopened._journal.get(finished.request_id, key).response == response
     finally:
         await host.shutdown()
 

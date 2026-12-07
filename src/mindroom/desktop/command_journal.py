@@ -15,7 +15,6 @@ from mindroom.desktop.legacy_command_journal import parse_legacy_records
 from mindroom.desktop.protocol import DesktopCommand, DesktopResponse
 
 if TYPE_CHECKING:
-    from collections.abc import Collection
     from pathlib import Path
 
     from mindroom.matrix.device_identity import PinnedMatrixDevice
@@ -45,14 +44,15 @@ def controller_journal_key(controller: PinnedMatrixDevice) -> str:
     return json.dumps([controller.user_id, controller.device_id, controller.ed25519])
 
 
-def retire_offline_controller(storage_root: Path, controller_key: str) -> bool:
-    """Retire a removed controller's work even when the desktop bridge is not running."""
+def retire_offline_controller(storage_root: Path, controller_key: str) -> None:
+    """Retire a removed controller's work when no bridge owns the journal."""
     path = desktop_journal_path(storage_root)
-    if not _existing_private_journal(path):
-        return False
-    # Unbound legacy receipts belong to the primary controller at ordinary startup, not the removed pin.
-    with closing(DesktopCommandJournal.load(path, controller_key=controller_key)) as journal:
-        return journal.retire_controller(controller_key)
+    if _existing_private_journal(path):
+        # Do not create a journal or import unbound legacy receipts under the removed pin.
+        database = sqlite3.connect(f"{path.resolve().as_uri()}?mode=rw", uri=True)
+        with closing(DesktopCommandJournal(database)) as journal:
+            journal._initialize()
+            journal.retire_controller(controller_key, settle_started=True)
 
 
 def check_controller_binding(storage_root: Path) -> None:
@@ -399,13 +399,13 @@ class DesktopCommandJournal:
             ):
                 msg = "Desktop command already has a different outcome."
                 raise DesktopCommandJournalError(msg)
-            self._complete_command(key, command.request_id, response, delivered=delivered)
+            self._complete_command(key, response, delivered=delivered)
 
-    def _complete_command(self, key: str, request_id: str, response: DesktopResponse, *, delivered: bool) -> None:
+    def _complete_command(self, key: str, response: DesktopResponse, *, delivered: bool) -> None:
         delivery_id = self._queue_response(response, key, delivered=delivered)
         self._database.execute(
             "UPDATE commands SET state='completed',delivery_id=? WHERE controller_key=? AND request_id=?",
-            (delivery_id, key, request_id),
+            (delivery_id, key, response.request_id),
         )
 
     def _queue_response(self, response: DesktopResponse, controller_key: str, *, delivered: bool = False) -> str:
@@ -459,41 +459,36 @@ class DesktopCommandJournal:
 
     def response_is_pending(self, delivery_id: str) -> bool:
         """Check that a response in a delivery snapshot has not been retired."""
-        return (
-            self._database.execute(
-                "SELECT 1 FROM responses WHERE delivery_id=? AND delivered=0",
-                (delivery_id,),
-            ).fetchone()
-            is not None
-        )
+        query = "SELECT 1 FROM responses WHERE delivery_id=? AND delivered=0"
+        return self._database.execute(query, (delivery_id,)).fetchone() is not None
 
-    def retire_controller(self, controller_key: str, *, exclude_request_ids: Collection[str] = ()) -> bool:
-        """Retire removed-controller work without erasing execution or replay history."""
+    def has_pending_responses(self) -> bool:
+        """Check whether the delivery worker has more work, without loading receipts."""
+        return self._database.execute("SELECT 1 FROM responses WHERE delivered=0 LIMIT 1").fetchone() is not None
+
+    def retire_controller(self, controller_key: str, *, settle_started: bool = False) -> None:
+        """Retire delivery and settle unsent work (and interrupted work if no executor owns it)."""
         with self._database:
-            changed = (
-                self._database.execute(
-                    "UPDATE responses SET delivered=1 WHERE controller_key=? AND delivered=0",
-                    (controller_key,),
-                ).rowcount
-                > 0
-            )
-            for entry in self.queued(controller_key):
+            self._database.execute("UPDATE responses SET delivered=1 WHERE controller_key=?", (controller_key,))
+            unfinished = self.queued(controller_key)
+            if settle_started:
+                unfinished.extend(self.started(controller_key))
+            for entry in unfinished:
                 command = entry.command
                 assert command is not None
-                if command.request_id in exclude_request_ids:
-                    continue
+                if entry.state == "started":
+                    outcome, error = "unknown", "Desktop command was interrupted before its outcome was recorded."
+                else:
+                    outcome, error = "not_sent", "Desktop controller was removed before the command was sent."
                 response = DesktopResponse(
-                    request_id=command.request_id,
-                    session_id=command.session_id,
-                    ok=False,
-                    result={"action_outcome": "not_sent"},
-                    error="Desktop controller was removed before the command was sent.",
+                    command.request_id,
+                    command.session_id,
+                    False,
+                    {"action_outcome": outcome},
+                    error,
                 )
-                self._complete_command(controller_key, command.request_id, response, delivered=True)
-                changed = True
-            if changed:
-                self._prune_delivered_responses()
-        return changed
+                self._complete_command(controller_key, response, delivered=True)
+            self._prune_delivered_responses()
 
     def _prune_delivered_responses(self) -> None:
         self._database.execute(

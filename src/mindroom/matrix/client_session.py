@@ -33,12 +33,10 @@ from mindroom.startup_errors import PermanentStartupError
 from mindroom.tls_trust import verifying_ssl_context
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterable, Iterator, Mapping
+    from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator, Mapping
     from pathlib import Path
 
     from nio.client.async_client import AsyncDataT
-    from nio.durable.client import DurableSync
-    from nio.durable.crypto import CryptoRequest
 
 
 logger = get_logger(__name__)
@@ -52,10 +50,6 @@ class _ScopedToDeviceSend:
     client: MindRoomAsyncClient
     tx_id: str
     authorize: Callable[[], bool]
-
-    def check(self) -> None:
-        if not self.authorize():
-            raise MatrixToDeviceSendAbortedError
 
 
 _SCOPED_TO_DEVICE_SEND: ContextVar[_ScopedToDeviceSend | None] = ContextVar("matrix_scoped_to_device", default=None)
@@ -218,57 +212,38 @@ class MindRoomAsyncClient(nio.AsyncClient):
         scope = _ScopedToDeviceSend(self, f"{_SCOPED_TO_DEVICE_PREFIX}{delivery_digest or uuid4()}", authorize)
         token = _SCOPED_TO_DEVICE_SEND.set(scope)
         try:
-            scope.check()
             yield scope.tx_id
         finally:
             _SCOPED_TO_DEVICE_SEND.reset(token)
 
-    def _scoped_to_device(self, tx_id: str | None = None) -> _ScopedToDeviceSend | None:
+    def _scoped_to_device(self, tx_id: str) -> _ScopedToDeviceSend | None:
         scope = _SCOPED_TO_DEVICE_SEND.get()
-        return scope if scope is not None and scope.client is self and (tx_id is None or scope.tx_id == tx_id) else None
+        return scope if scope is not None and scope.client is self and scope.tx_id == tx_id else None
 
-    @staticmethod
-    def _retire_durable_request(session: DurableSync, request: CryptoRequest) -> None:
-        # Consume the unsendable ciphertext just as nio would consume an acknowledged
-        # request; only the application journal retries it.
-        outbound = session._outbound
-        with outbound.transaction():
-            _, observations = outbound.crypto.apply(request, {})
-            if observations:
-                session._publish_records(tuple(freeze_event(_SyncItem("to_device", event)) for event in observations))
-        session._changed.set()
-
-    def retire_pending_encrypted_to_device(self) -> None:
-        """Drop any retained encrypted to-device ciphertext from the desktop store before crypto I/O."""
+    def retire_pending_encrypted_to_device(self, expected_tx_id: str | None = None) -> None:
+        """Retire a denied transaction, or any retained pinned ciphertext on desktop-store open."""
         if (session := self._durable_session) is not None:
-            crypto = session._outbound.crypto
-            if (pending := crypto._pending()) is not None and crypto.encrypted_fingerprint() is not None:
-                self._retire_durable_request(session, pending[0])
-
-    def _authorize_to_device_handoff(self, tx_id: str) -> None:
-        if (scope := self._scoped_to_device(tx_id)) is not None and scope.authorize():
-            return
-        if (session := self._durable_session) is not None:
-            pending = session._outbound.crypto._pending()
-            if pending is not None and pending[0].request_id == tx_id:
-                self._retire_durable_request(session, pending[0])
-        elif self._pending_encrypted_to_device is not None and self._pending_encrypted_to_device[0] == tx_id:
+            outbound = session._outbound
+            if (pending := outbound.crypto._pending()) is None:
+                return
+            request = pending[0]
+            matches = (
+                outbound.crypto.encrypted_fingerprint() is not None
+                if expected_tx_id is None
+                else request.request_id == expected_tx_id
+            )
+            if not matches:
+                return
+            # Consume the request as nio would on acknowledgment, without rewinding Olm.
+            with outbound.transaction():
+                _, observations = outbound.crypto.apply(request, {})
+                if observations:
+                    session._publish_records(
+                        tuple(freeze_event(_SyncItem("to_device", event)) for event in observations),
+                    )
+            session._changed.set()
+        elif self._pending_encrypted_to_device is not None and self._pending_encrypted_to_device[0] == expected_tx_id:
             self._pending_encrypted_to_device = None
-        raise MatrixToDeviceSendAbortedError
-
-    async def keys_query(self, user_set: Iterable[str] | None = None) -> nio.KeysQueryResponse | nio.KeysQueryError:
-        """Recheck after nio reads and applies the response body on ordinary clients."""
-        response = await super().keys_query(user_set)
-        if (scope := self._scoped_to_device()) is not None:
-            scope.check()
-        return response
-
-    async def keys_claim(self, user_set: dict[str, Iterable[str]]) -> nio.KeysClaimResponse | nio.KeysClaimError:
-        """Recheck after nio reads and applies the response body on ordinary clients."""
-        response = await super().keys_claim(user_set)
-        if (scope := self._scoped_to_device()) is not None:
-            scope.check()
-        return response
 
     async def send(
         self,
@@ -283,20 +258,10 @@ class MindRoomAsyncClient(nio.AsyncClient):
         if self._process_shutdown_transport_fenced:
             raise _MatrixTransportShutdownError
         endpoint, _, tx_id = path.partition("?")[0].rpartition("/")
-        scoped_tx_id = (
-            tx_id
-            if method == "PUT"
-            and endpoint.endswith("/sendToDevice/m.room.encrypted")
-            and tx_id.startswith(_SCOPED_TO_DEVICE_PREFIX)
-            else None
-        )
-        if (
-            scoped_tx_id is not None
-            and self._durable_session is not None
-            and self._scoped_to_device(scoped_tx_id) is None
-        ):
-            # Let nio retire this abandoned request in its own transaction,
-            # without blocking unrelated key verification or maintenance.
+        scoped = method.upper() == "PUT" and endpoint.endswith("/sendToDevice/m.room.encrypted")
+        scoped_tx_id = tx_id if scoped and tx_id.startswith(_SCOPED_TO_DEVICE_PREFIX) else None
+        if scoped_tx_id and self._durable_session and self._scoped_to_device(scoped_tx_id) is None:
+            # A durable drain that doesn't own this scope retires the request in nio's own transaction.
             return cast("aiohttp.ClientResponse", _RetiredScopedResponse())
         custom_headers = self.config.custom_headers
         if isinstance(custom_headers, _AsyncRequestHeaders):
@@ -359,6 +324,21 @@ class MindRoomAsyncClient(nio.AsyncClient):
         # aiohttp treats a nonpositive or absent total as unbounded.
         deadline = monotonic() + total if total is not None and total > 0 else None
         hop_timeout = request_timeout
+
+        async def authorize_attempt(
+            req: aiohttp.ClientRequest,
+            send: aiohttp.ClientHandlerType,
+        ) -> aiohttp.ClientResponse:
+            # Aiohttp can also retry a disconnected PUT inside request(), after our redirect check.
+            if self._process_shutdown_transport_fenced:
+                raise _MatrixTransportShutdownError
+            assert scoped_tx_id is not None
+            scope = self._scoped_to_device(scoped_tx_id)
+            if scope is None or not scope.authorize():
+                self.retire_pending_encrypted_to_device(scoped_tx_id)
+                raise MatrixToDeviceSendAbortedError
+            return await send(req)
+
         while True:
             if deadline is not None:
                 remaining = deadline - monotonic()
@@ -372,8 +352,6 @@ class MindRoomAsyncClient(nio.AsyncClient):
                     sock_read=request_timeout.sock_read,
                     ceil_threshold=request_timeout.ceil_threshold,
                 )
-            if scoped_tx_id is not None:
-                self._authorize_to_device_handoff(scoped_tx_id)
             response = await self.client_session.request(
                 method,
                 url,
@@ -383,6 +361,7 @@ class MindRoomAsyncClient(nio.AsyncClient):
                 trace_request_ctx=trace_context,
                 timeout=hop_timeout,
                 allow_redirects=allow_redirects,
+                middlewares=(authorize_attempt,) if scoped_tx_id is not None else None,
             )
             if allow_redirects or not remaining_redirects or response.status not in _REDIRECT_STATUSES:
                 return response

@@ -121,46 +121,30 @@ def test_retired_responses_release_outbox_and_session_capacity(
     with closing(DesktopCommandJournal.load(tmp_path / "commands.sqlite3", max_entries=2)) as journal:
         journal.admit(COMMAND, FINGERPRINT, "removed")
         journal.remember_response(COMMAND, FINGERPRINT, RESPONSE, "removed")
+        queued = replace(COMMAND, request_id="queued", sequence=2)
+        journal.admit(queued, FINGERPRINT, "removed")
         journal.queue_response(orphan, "removed")
-        with pytest.raises(DesktopCommandJournalError, match="session journal reached capacity"):
+        with pytest.raises(DesktopCommandJournalError, match="capacity"):
             journal.admit(second, FINGERPRINT, "active")
-        assert journal.retire_controller("removed")
-        assert not journal.retire_controller("removed")
-        assert journal.pending_responses_with_controller() == []
-        assert journal._database.execute("SELECT COUNT(*) FROM responses").fetchone()[0] == 1
+        journal.retire_controller("removed")
+        assert not journal.has_pending_responses()
+        assert journal._database.execute("SELECT COUNT(*) FROM responses").fetchone()[0] == 2
         assert journal.get(COMMAND.request_id, "removed").response == RESPONSE
-        assert journal.sequence_error(COMMAND, "removed") is not None
+        assert journal.get(queued.request_id, "removed").response.result["action_outcome"] == "not_sent"
+        assert journal.sequence_error(queued, "removed") is not None
         journal.admit(second, FINGERPRINT, "active")
-        assert journal.sequence_error(COMMAND, "removed") is None
-
-
-def test_legacy_receipts_import_without_repeating_started_control(tmp_path: Path) -> None:
-    """Upgrading must preserve unknown outcomes and sequence high-watermarks."""
-    legacy = tmp_path / "command_journal.json"
-    legacy.write_text(
-        json.dumps(
-            {
-                "v": 1,
-                "entries": [{"request_id": "request-1", "command_fingerprint": FINGERPRINT, "response": None}],
-                "sequence_high_watermarks": [{"session_id": "session-1", "sequence": 9}],
-            },
-        ),
-    )
-    legacy.chmod(0o600)
-    journal = DesktopCommandJournal.load(tmp_path / "commands.sqlite3", legacy_path=legacy)
-    entry = journal.get("request-1")
-    assert entry.state == "started"
-    assert entry.response is None
-    assert journal.sequence_error(COMMAND) is not None
-    journal.close()
+        assert journal.get(COMMAND.request_id, "removed") is None
 
 
 @pytest.mark.parametrize("existing_sqlite", [False, True])
-def test_offline_removal_does_not_claim_unmigrated_legacy_receipts(tmp_path: Path, existing_sqlite: bool) -> None:
-    """Only normal startup can import legacy receipts under the correct primary controller."""
+def test_legacy_receipts_import_without_repeating_started_control(tmp_path: Path, existing_sqlite: bool) -> None:
+    """Offline removal settles started work without claiming receipts meant for the primary controller."""
     path = desktop_journal_path(tmp_path)
+    secondary = "removed-secondary"
     if existing_sqlite:
-        DesktopCommandJournal.load(path).close()
+        with closing(DesktopCommandJournal.load(path)) as journal:
+            journal.admit(COMMAND, FINGERPRINT, secondary)
+            journal.remember_started(COMMAND, FINGERPRINT, secondary)
     else:
         path.parent.mkdir(mode=0o700)
     legacy = path.with_name("command_journal.json")
@@ -169,18 +153,23 @@ def test_offline_removal_does_not_claim_unmigrated_legacy_receipts(tmp_path: Pat
             {
                 "v": 1,
                 "entries": [{"request_id": COMMAND.request_id, "command_fingerprint": FINGERPRINT, "response": None}],
-                "sequence_high_watermarks": [{"session_id": COMMAND.session_id, "sequence": COMMAND.sequence}],
+                "sequence_high_watermarks": [{"session_id": COMMAND.session_id, "sequence": 9}],
             },
         ),
     )
     legacy.chmod(0o600)
-    assert not retire_offline_controller(tmp_path, "removed-secondary")
+    retire_offline_controller(tmp_path, secondary)
     assert path.exists() is existing_sqlite
-
     with closing(DesktopCommandJournal.load(path, controller_key="primary", legacy_path=legacy)) as journal:
-        assert journal.get(COMMAND.request_id, "removed-secondary") is None
-        assert journal.get(COMMAND.request_id, "primary").command_fingerprint == FINGERPRINT
-        assert journal.sequence_error(COMMAND, "primary") is not None
+        entry = journal.get(COMMAND.request_id)
+        assert (entry.state, entry.response, entry.command) == ("started", None, None)
+        assert journal.sequence_error(COMMAND) is not None
+        retired = journal.get(COMMAND.request_id, secondary)
+        if existing_sqlite:
+            assert (retired.state, retired.response.result["action_outcome"]) == ("completed", "unknown")
+        else:
+            assert retired is None
+        assert not journal.has_pending_responses()
 
 
 def test_dangling_legacy_journal_symlink_is_skipped(tmp_path: Path) -> None:

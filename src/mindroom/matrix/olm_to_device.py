@@ -18,6 +18,7 @@ from mindroom.matrix.client_session import MatrixToDeviceSendAbortedError, MindR
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Hashable, Mapping
+    from contextlib import AbstractContextManager
 
     from nio.crypto import OlmDevice
 
@@ -89,9 +90,11 @@ async def send_encrypted_to_device(
 ) -> None:
     """Let NIO own pinned encryption and retries, optionally gated by live policy."""
     message = nio.ToDeviceMessage(event_type, target.user_id, target.device_id, dict(content))
-    if authorize is None:
-        scope = nullcontext(None)
-    elif isinstance(client, MindRoomAsyncClient):
+    scope: AbstractContextManager[str | None] = nullcontext(None)
+    if authorize is not None:
+        if not isinstance(client, MindRoomAsyncClient):
+            msg = "Scoped encrypted delivery requires MindRoomAsyncClient."
+            raise OlmToDeviceError(msg)
         digest = None
         if delivery_key is not None:
             canonical = json.dumps(
@@ -101,13 +104,9 @@ async def send_encrypted_to_device(
             )
             digest = sha256(canonical.encode()).hexdigest()[:32]
         scope = client.scoped_to_device_send(authorize, delivery_digest=digest)
-    else:
-        msg = "Scoped encrypted delivery requires MindRoomAsyncClient."
-        raise OlmToDeviceError(msg)
     try:
         with scope as tx_id:
-            transaction = {} if tx_id is None else {"tx_id": tx_id}
-            response = await client.encrypted_to_device(message, recipient_ed25519=target.ed25519, **transaction)
+            response = await client.encrypted_to_device(message, recipient_ed25519=target.ed25519, tx_id=tx_id)
     except MatrixToDeviceSendAbortedError as exc:
         msg = "Live authorization changed before encrypted Matrix delivery."
         raise OlmToDeviceSendAbortedError(msg) from exc
