@@ -91,6 +91,7 @@ from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import EXPLICIT_CONFIRMATION_APPROVAL_TYPE
 from mindroom.turn_model import ModelScope, resolve_turn_model
 from mindroom.turn_origin import TurnIntent
+from mindroom.turn_restrictions import restamp_derived_turn_restrictions
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
@@ -325,7 +326,7 @@ def continuation_model(config: Config, runtime_paths: RuntimePaths, continuation
     )
 
 
-async def _continue_persisted_agent(  # noqa: C901, PLR0915 - settle the resumed run and its possible follow-up
+async def _continue_persisted_agent(  # noqa: C901, PLR0912, PLR0915 - settle the resumed run and its possible follow-up
     build: AgentBuild,
     continuation: ApprovalContinuation,
     persisted: RunRecord,
@@ -348,6 +349,11 @@ async def _continue_persisted_agent(  # noqa: C901, PLR0915 - settle the resumed
 
     ``subagent_cost`` collects what the resumed turn's subagents cost, and its reply reports it.
     """
+    if tool_context.turn_restrictions.no_tools:
+        # The resumed run reuses the paused record; persist the effective policy with the new outcome.
+        metadata = dict(persisted.metadata or {})
+        restamp_derived_turn_restrictions(metadata, tool_context.turn_restrictions)
+        persisted = replace(persisted, metadata=metadata)
     model_name = ctx.active_model_name
     assert model_name is not None
     on_usage_updated = None

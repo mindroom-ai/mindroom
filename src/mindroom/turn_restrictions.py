@@ -5,13 +5,14 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, replace
 from typing import TYPE_CHECKING
 
 from mindroom.constants import HOOK_SOURCE_KEY, TURN_RESTRICTIONS_KEY
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Mapping
+    from collections.abc import Callable, Iterable
     from sqlite3 import Row
 
 __all__ = [
@@ -28,10 +29,12 @@ __all__ = [
     "authenticated_content_denials",
     "decode_stored_turn_restrictions",
     "default_capability_denial_message",
+    "draft_reopen_tombstone",
     "encode_stored_turn_restrictions",
     "extract_derived_turn_restrictions",
     "from_legacy_hook_source",
     "github_allowed_repos_digest",
+    "is_draft_reopen_tombstone",
     "parse_turn_restrictions",
     "restamp_derived_turn_restrictions",
     "turn_restrictions_from_trusted_content",
@@ -58,7 +61,10 @@ class GitHubPRScope:
 
 @dataclass(frozen=True, slots=True)
 class TurnRestrictions:
-    """Capabilities denied by the turn's inputs, with at most one bound PR exception."""
+    """Monotonic limits from the turn's inputs: capability denials or tool-free operation.
+
+    A capability denial can carry one bound PR exception; ``no_tools`` disables all tools and allows no exception.
+    """
 
     denied: frozenset[str] = frozenset()
     github_pr_scope: GitHubPRScope | None = None
@@ -141,6 +147,22 @@ _MALFORMED_TURN_RESTRICTIONS = TurnRestrictions(
     frozenset({ALL_CAPABILITIES, AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY}),
     no_tools=True,
 )
+
+_DRAFT_REOPEN_TOMBSTONE: dict[str, object] = {TURN_RESTRICTIONS_KEY: TurnRestrictions(no_tools=True).to_dict()}
+
+
+def draft_reopen_tombstone() -> dict[str, object]:
+    """Build the provenance-only state that clears a resolved thread on a draft wake."""
+    return _DRAFT_REOPEN_TOMBSTONE.copy()
+
+
+def is_draft_reopen_tombstone(content: Mapping[str, object]) -> bool:
+    """Match a draft reopen, without treating numeric truth values as a provenance stamp."""
+    return (
+        content == _DRAFT_REOPEN_TOMBSTONE
+        and isinstance(policy := content.get(TURN_RESTRICTIONS_KEY), Mapping)
+        and policy.get("no_tools") is True
+    )
 
 
 def github_allowed_repos_digest(allowed_repos: Iterable[str]) -> str:

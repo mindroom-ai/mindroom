@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import httpx2
 
-from mindroom.llm.errors import ToolFreeRequestUnsupported, WarmCacheUnavailableError
+from mindroom.llm.errors import WarmCacheUnavailableError
 from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import system_texts
 from mindroom.llm.provider import ToolCallReady
@@ -25,6 +25,8 @@ from mindroom.providers.extra_kwargs import sdk_request_body, settings_params
 from mindroom.providers.openai.adapter_common import (
     SDKClients,
     dynamic_routing_headers,
+    native_tool_kind,
+    reject_native_tools,
     request_settings,
     uses_openai_local_tokenizer,
     with_large_fields_untyped,
@@ -38,7 +40,6 @@ from mindroom.providers.openai.chat_wire import (
     chat_stop_reason,
     chat_turn_error,
     folds_chat_tool_context_gauge,
-    native_tool_kind,
     wraps_openrouter_gemini_tool_results,
 )
 from mindroom.providers.openai.errors import provider_error, rejected_media, sdk_failures
@@ -47,7 +48,6 @@ from mindroom.providers.openai.openrouter_cache import (
     request_kwargs_with_prompt_cache,
     takes_automatic_markers,
 )
-from mindroom.providers.tool_policy import disables_tools
 from mindroom.token_counting.families import counter_for_model
 from mindroom.token_counting.requests import RequestParts, route_request_tokens
 
@@ -284,13 +284,8 @@ class ChatAdapter:
         kwargs, injected = apply_request_headers(
             await asyncio.to_thread(self._request_kwargs, request, for_dispatch=True),
         )
-        native = native_tool_kind(kwargs, self.identity.id)
-        if disables_tools(request.tool_choice) and native is not None:
-            # Refuse at send time, not during history sizing, so the configured fallback chain can take over.
-            msg = (
-                f"This model cannot run with tools disabled (native {native}). Configure a tool-free model or fallback."
-            )
-            raise ToolFreeRequestUnsupported(msg, provider=self.identity.provider)
+        native = native_tool_kind(kwargs, self.identity.id, chat_completions=True)
+        reject_native_tools(request.tool_choice, native, provider=self.identity.provider)
         timer.decode_unreliable = native is not None
         dynamic = dynamic_routing_headers(kwargs, injected, tracked=self.settings.routing_headers()) if injected else {}
         cache_routing = (

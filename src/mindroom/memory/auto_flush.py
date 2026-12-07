@@ -25,7 +25,7 @@ from mindroom.constants import tracking_dir
 from mindroom.contacts.turns import contact_session_check
 from mindroom.durable_write import write_json_file_durable
 from mindroom.helper_usage import HelperUsageOwner, record_helper_usage
-from mindroom.history.conversation_text import one_line, utterances
+from mindroom.history.conversation_text import is_draft_run, one_line, utterances
 from mindroom.history.session_runs import (
     DELEGATION_SESSION_PREFIX,
     Cursor,
@@ -52,7 +52,6 @@ from mindroom.requester_identity import agent_instances
 from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
-from mindroom.turn_restrictions import extract_derived_turn_restrictions
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -176,7 +175,7 @@ def _progress(
 
 def _run_lines(run: AnyRunRecord) -> list[str]:
     """Return what was said in one turn as the ``speaker: text`` lines auto-flush extracts memories from."""
-    if extract_derived_turn_restrictions(run.metadata or {}).no_tools:
+    if is_draft_run(run):
         return []  # Do not send draft input or output to a background model with its own tool policy.
     lines: list[str] = []
     for said in utterances(run):

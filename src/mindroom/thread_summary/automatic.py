@@ -544,12 +544,8 @@ async def _untitled_prompt(
         for message in state.ordinary_messages
         if message.event_id in prompt_event_ids or not is_managed_entity_id(message.sender, config, runtime_paths)
     ]
-    prompt_message = next((message for message in ordinary if message.event_id in prompt_event_ids), None)
-    if prompt_message is None or any(
-        _is_no_tools_input(message, config, runtime_paths, room_id)
-        for message in ordinary
-        if message.event_id in prompt_event_ids
-    ):
+    prompts = [message for message in ordinary if message.event_id in prompt_event_ids]
+    if not prompts or any(_is_no_tools_input(message, config, runtime_paths, room_id) for message in prompts):
         return None
     # An edit keeps a message's event ID but changes its text, so the prompt
     # this title would be made from is no longer what the thread shows.
@@ -561,7 +557,7 @@ async def _untitled_prompt(
     # Resolution lives in room state, which a history read cannot see.
     if await _thread_is_resolved(client, room_id, thread_id):
         return None
-    return prompt_message
+    return prompts[0]
 
 
 def _is_no_tools_input(
@@ -749,8 +745,8 @@ async def maybe_generate_thread_summary(  # noqa: C901, PLR0911
 ) -> None:
     """Generate an early summary, then one final title check with one-shot initial tags, then stop.
 
-    A passive pass counts only projected messages and needs at least two eligible inputs. With a delivered response, ``retitle``
-    summarizes regardless of count for a message that changes the subject, such as a call's notes. A pinned or
+    A passive pass counts only projected messages and needs at least two eligible inputs. With a delivered response,
+    ``retitle`` summarizes regardless of count for a message that changes the subject, such as a call's notes. A pinned or
     resolved thread keeps its title all the same. Retitles use global AI policy unless explicitly overridden.
     """
     refreshed_tag_vocabulary = await _refresh_tag_vocabulary(client, room_id, config, runtime_paths)

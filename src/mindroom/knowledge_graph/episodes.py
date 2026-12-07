@@ -20,12 +20,11 @@ from mindroom.automations.steps import AUTOMATION_HOOK_PREFIX, is_automation_hoo
 from mindroom.config.knowledge_graph import KNOWLEDGE_GRAPH_SOURCE_ID
 from mindroom.constants import HOOK_SOURCE_RUN_METADATA_KEY
 from mindroom.delegation.state import DELEGATION_FUNCTIONS
-from mindroom.history.conversation_text import one_line, run_requester, utterances
+from mindroom.history.conversation_text import is_draft_run, one_line, run_requester, utterances
 from mindroom.history.session_runs import DELEGATION_SESSION_PREFIX
 from mindroom.knowledge.search import KNOWLEDGE_SEARCH_TOOL_NAME
 from mindroom.knowledge_graph.store import EpisodeInput, EpisodeKind
 from mindroom.redaction import redact_sensitive_data, redact_sensitive_text
-from mindroom.turn_restrictions import extract_derived_turn_restrictions
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -252,7 +251,7 @@ def newest_display_names(turns: Sequence[LoggedRun]) -> dict[str, str]:
     return {
         said.sender: said.display_name
         for turn in turns
-        if not extract_derived_turn_restrictions(turn.run.metadata or {}).no_tools
+        if not is_draft_run(turn.run)
         for said in utterances(turn.run)
         if said.sender is not None and said.display_name is not None
     }
@@ -269,7 +268,7 @@ def _episode_items(
     speaker: Callable[[str | None], KnownEntity],
 ) -> list[tuple[str, str | None, KnownEntity]]:
     """Return a run's lines of one kind with who said each or called its tool, and the call each tool result lists."""
-    if extract_derived_turn_restrictions(run.metadata or {}).no_tools:
+    if is_draft_run(run):
         return []  # Drafts are not evidence for background extraction.
     if episode_kind == "conversation":
         spoken = [(speaker(said.sender), said.unredacted) for said in utterances(run)]

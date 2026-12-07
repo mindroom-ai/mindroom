@@ -46,7 +46,7 @@ from mindroom.tool_system.events import CollectedStreamPresentation
 from mindroom.tool_system.tool_access import ToolKey
 from mindroom.turn_continuation import continuation_decision_from_tools
 from mindroom.turn_origin import TurnIntent
-from mindroom.turn_restrictions import NO_TOOLS_DENIAL_MESSAGE
+from mindroom.turn_restrictions import NO_TOOLS_DENIAL_MESSAGE, restamp_derived_turn_restrictions
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -104,6 +104,10 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
     # An approval resumes in the scope store it was saved in.
     assert store is not None
     persisted = deepcopy(persisted)
+    if runtime_context.turn_restrictions.no_tools:
+        metadata = dict(persisted.metadata or {})
+        restamp_derived_turn_restrictions(metadata, runtime_context.turn_restrictions)
+        persisted.metadata = metadata
     approved = tuple(call for call in continuation.calls if call.approved)
     external = payload.external_requirement
     state = DelegationState.from_metadata(persisted.metadata)

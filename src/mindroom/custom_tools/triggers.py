@@ -1301,7 +1301,7 @@ class TriggersTools(Toolkit):
 
         Reactive IDs auto-generate; `room_id`, `target_room_id`, and `target_agent` default to current. `target_thread_id` defaults to current thread in current room (same-room `watch_room`: `'origin'`); `'room'` means main timeline. `new_thread=True` starts a thread (group via `thread_key`); `reopen_on_fire` clears `resolved`.
         `silent=True` wakes without a chat message; `NO_REPLY` suppresses visible output only in this mode. It cannot be combined with `new_thread=True`: use `target_thread_id="room"` or a fixed thread.
-        `draft_only=True` disables all tools for the wake. It requires a visible wake and defaults `reopen_on_fire=True`. `watch_pr` defaults to draft-only when polling, not with a configured webhook.
+        `draft_only=True` disables all tools for the wake. It requires a visible wake and defaults `reopen_on_fire=True`. `watch_pr` defaults to draft-only when polling, not with a configured webhook. A silent polled PR watch requires explicit `draft_only=False`.
         Limits: `once`, `max_fires_per_hour` (10), `cooldown_seconds` (0), `expires_in_hours` (<=8760).
         Tool-less triage: `triage_instructions`, `triage_judgment` (alias in `judgments`; omit on create or pass `''` to use `judgments.default`), `triage_threshold` (0..1; default 0.8).
         """

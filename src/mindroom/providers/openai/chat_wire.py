@@ -67,7 +67,6 @@ __all__ = [
     "deepseek_request_thinks",
     "folds_chat_tool_context_gauge",
     "function_definition",
-    "native_tool_kind",
     "sdk_call_kwargs",
     "wraps_openrouter_gemini_tool_results",
 ]
@@ -75,8 +74,6 @@ __all__ = [
 # The two SDK endpoints the OpenAI family calls: ``chat.completions.create`` and ``responses.create``.
 type _SDKEndpoint = Literal["chat", "responses"]
 
-# Groq Compound runs hosted tools on its own, which a decision that must not run tools cannot allow.
-_GROQ_COMPOUND_MODELS = frozenset({"groq/compound", "groq/compound-mini", "compound-beta", "compound-beta-mini"})
 # Cerebras rejects parallel tool calls on this model.
 _CEREBRAS_SERIAL_TOOL_MODEL = "llama-4-scout-17b-16e-instruct"
 # Routes that stream usage in the last chunk unasked; Cerebras does not take the ``stream_options`` that ask for it.
@@ -459,31 +456,6 @@ def _deepseek_thinking(params: dict[str, Any], settings: ChatSettings) -> None:
         params.pop("reasoning_effort", None)
     switch = {"type": "enabled" if settings.use_thinking else "disabled"}
     params["extra_body"] = {"thinking": switch, **(params.get("extra_body") or {})}
-
-
-def native_tool_kind(params: Mapping[str, Any], model_id: str) -> str | None:
-    """Name the hosted search or tools a Chat request can run regardless of ``tool_choice``."""
-    extra_body = params.get("extra_body")
-    sources = [params, extra_body] if isinstance(extra_body, Mapping) else [params]
-    model_ids = [model_id, *(str(source.get("model", "")) for source in sources)]
-    if any(candidate.casefold() in _GROQ_COMPOUND_MODELS for candidate in model_ids) or any(
-        source.get("compound_custom") is not None for source in sources
-    ):
-        return "Groq Compound tools"
-    model_ids.extend(str(candidate) for source in sources for candidate in source.get("models") or [])
-    if any(source.get("web_search_options") is not None for source in sources) or any(
-        marker in candidate.casefold() for candidate in model_ids for marker in ("-search-api", "-search-preview")
-    ):
-        return "Chat Completions search"
-    plugins = (
-        extra_body.get("plugins", params.get("plugins")) if isinstance(extra_body, Mapping) else params.get("plugins")
-    )
-    if any("online" in candidate.casefold().split(":")[1:] for candidate in model_ids) or any(
-        isinstance(plugin, Mapping) and plugin.get("id") == "web" and plugin.get("enabled") is not False
-        for plugin in plugins or []
-    ):
-        return "OpenRouter search"
-    return None
 
 
 def _add_tools(

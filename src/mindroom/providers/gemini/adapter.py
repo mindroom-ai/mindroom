@@ -187,7 +187,7 @@ class GeminiProvider:
     def context_key(self, request: ModelRequest) -> str | None:
         """Fingerprint the effective generation config and body overrides that can change cache accounting."""
         extra_body = self.settings.effective_http_extra_body()
-        if "contents" in extra_body or (disables_tools(request.tool_choice) and extra_body):
+        if "contents" in extra_body:
             return None
         try:
             config = self._request_config(replace(request, messages=()), None)
@@ -224,7 +224,7 @@ class GeminiProvider:
     async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
         """Send one streamed ``generateContent`` request and yield its events.
 
-        Media uploads happen first, so their SDK and transport errors are normalized too.
+        Validate the config before uploading media; normalize SDK and transport errors from both calls.
         """
         timer = TurnTimer(text_decode_only=True)
         reply = GeminiReply()
@@ -240,13 +240,6 @@ class GeminiProvider:
         # The client, which ``client_params`` can switch to Vertex AI, names the route; Vertex AI has no Files API.
         upload = None if client.vertexai else partial(uploaded_file_uri, client, provider=provider)
         try:
-            contents, system_instruction = await format_contents(
-                request.messages,
-                MediaRoute(provider, upload),
-                # A decision request asks for no server-side tool parts (``without_tool_selection``).
-                server_tool_parts=self._sends_server_tool_parts(request),
-                fallback_model=request.fallback_model,
-            )
             _, injected = apply_request_headers({})
             routing = (
                 cache_route_stamp(
@@ -257,7 +250,14 @@ class GeminiProvider:
                 if injected
                 else None
             )
-            config = self._request_config(request, system_instruction, injected)
+            config = self._request_config(request, system_text(request.messages) or None, injected)
+            contents = await format_contents(
+                request.messages,
+                MediaRoute(provider, upload),
+                # A decision request asks for no server-side tool parts (``without_tool_selection``).
+                server_tool_parts=self._sends_server_tool_parts(request),
+                fallback_model=request.fallback_model,
+            )
             # The request dicts use google-genai's field names; the SDK validates them into its types.
             call = {"model": self.identity.id, "contents": cast("Any", contents), "config": cast("Any", config or None)}
             await request.on_send(_sent_body(call))

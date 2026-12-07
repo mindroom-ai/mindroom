@@ -42,7 +42,6 @@ from mindroom.constants import (
     STREAM_STATUS_KEY,
     STREAM_STATUS_PENDING,
     TURN_INTENT_RUN_METADATA_KEY,
-    TURN_RESTRICTIONS_KEY,
 )
 from mindroom.contacts.turns import contact_kickoff_item, contact_room, contact_turn_instructions, contact_turn_tools
 from mindroom.conversation_resolver import DegradedThreadHistoryError, read_fresh_thread_history
@@ -168,7 +167,7 @@ from mindroom.turn_model import (
 from mindroom.turn_origin import SenderKind, TurnIntent
 from mindroom.turn_plan import has_turn_planners, resolve_turn_plan
 from mindroom.turn_record import FixedReply, RevisionSnapshotChangedError
-from mindroom.turn_restrictions import TurnRestrictions
+from mindroom.turn_restrictions import TurnRestrictions, restamp_derived_turn_restrictions
 
 from .delivery_gateway import (
     FinalDeliveryRequest,
@@ -268,7 +267,7 @@ def _turn_run_metadata(request: ResponseRequest) -> dict[str, Any]:
     if (automation_origin := envelope.origin.effective_automation_origin) is not None:
         recorded[AUTOMATION_ORIGIN_RUN_METADATA_KEY] = automation_origin
     if envelope.origin.restrictions.no_tools:
-        recorded[TURN_RESTRICTIONS_KEY] = envelope.origin.restrictions.derived().to_dict()
+        restamp_derived_turn_restrictions(recorded, envelope.origin.restrictions)
     return recorded
 
 
@@ -464,12 +463,13 @@ def _skill_learning_enabled(config: Config, agent_name: str) -> bool:
 
 
 def _requested_by_a_person(origin: TurnOrigin, config: Config, runtime_paths: RuntimePaths) -> bool:
-    """Whether this turn can trigger a skill review: not a job follow-up, automation, or another agent's request."""
+    """Whether a person requested a non-draft turn that can trigger a skill review."""
     return (
         origin.requester_kind == SenderKind.USER
         and origin.intent in (TurnIntent.USER_MESSAGE, TurnIntent.ROUTER_HANDOFF)
         and not is_automation_source_kind(origin.source_kind)
         and origin.effective_automation_origin is None
+        and not origin.restrictions.no_tools
         and origin.requester_id not in persisted_bot_user_ids(runtime_paths)
         and is_human_requester_id(origin.requester_id, config, runtime_paths)
     )
@@ -2826,6 +2826,8 @@ class ResponseRunner:
     ) -> str:
         """Let a judge move a thread whose prompt cache went cold to the agent's cheap model."""
         resolved_model = runtime_model.model_name
+        if request.response_envelope.origin.restrictions.no_tools:
+            return resolved_model
         config = self.deps.runtime.config
         agent = config.agents.get(self.deps.agent_name)
         if (

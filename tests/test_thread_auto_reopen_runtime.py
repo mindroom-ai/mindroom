@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import itertools
 import json
+import time
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -15,11 +16,12 @@ import pytest
 from nio.durable import RecordKind, SyncBatch, SyncRecord
 from structlog.testing import capture_logs
 
+from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.approval.continuation_runner import ApprovalContinuationRunner
 from mindroom.bot import AgentBot
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
-from mindroom.constants import RESOLVED_IN_TURN_KEY, STREAM_STATUS_KEY, STREAM_STATUS_STREAMING
+from mindroom.constants import RESOLVED_IN_TURN_KEY, STREAM_STATUS_KEY, STREAM_STATUS_STREAMING, TURN_RESTRICTIONS_KEY
 from mindroom.custom_tools.thread_move import _mark_source_moved
 from mindroom.custom_tools.thread_resolution import ThreadResolutionTools
 from mindroom.event_journal.models import AdmissionFacts, IngestionBatchAdmission
@@ -30,6 +32,14 @@ from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.message_target import MessageTarget
 from mindroom.orchestration.thread_auto_reopen_runtime import ThreadAutoReopenCoordinator
 from mindroom.orchestrator import _MultiAgentOrchestrator
+from mindroom.reactive_triggers.models import (
+    ReactiveTriggerRecord,
+    ThreadCheckpoint,
+    ThreadTagSourceSpec,
+    TriggerTargetSpec,
+)
+from mindroom.reactive_triggers.service import ReactiveTriggerService
+from mindroom.reactive_triggers.store import ReactiveTriggerStore
 from mindroom.response_runner import ResponseRunner
 from mindroom.response_turn import CompletedApprovalRun
 from mindroom.streaming import _StreamingResponse
@@ -45,6 +55,7 @@ from mindroom.tool_system.runtime_context import (
     tool_runtime_context,
     tool_runtime_model_context,
 )
+from mindroom.turn_restrictions import TurnRestrictions, is_draft_reopen_tombstone
 from tests.conftest import (
     bind_runtime_paths,
     make_conversation_reader_mock,
@@ -53,6 +64,7 @@ from tests.conftest import (
     runtime_paths_for,
     test_runtime_paths,
 )
+from tests.identity_helpers import entity_ids
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
@@ -130,11 +142,17 @@ class _FakeRoomState:
         bot.client.room_put_state = AsyncMock(side_effect=put_state)
 
 
-def _bot(state: _FakeRoomState, *room_ids: str, power: int = 50, name: str | None = None) -> MagicMock:
+def _bot(
+    state: _FakeRoomState,
+    *room_ids: str,
+    power: int = 50,
+    name: str | None = None,
+    user_id: str | None = None,
+) -> MagicMock:
     idx = next(_BOT_NUMBERS)
     bot = MagicMock(agent_name=name or f"bot{idx}", running=True)
     bot.client = MagicMock(spec=nio.AsyncClient)
-    bot.client.user_id = f"@mindroom_bot{idx:04}:localhost"
+    bot.client.user_id = user_id or f"@mindroom_bot{idx:04}:localhost"
     bot.client.rooms = {rid: nio.MatrixRoom(rid, bot.client.user_id) for rid in room_ids}
     for room in bot.client.rooms.values():
         room.power_levels.defaults.state_default = 50
@@ -197,6 +215,66 @@ async def test_open_resolved_older_equal_and_sibling_tags(tmp_path: Path) -> Non
     await _settle()
     assert state.tags[resolved_key] == {}
     assert state.tags[blocked_key]["set_by"] == HUMAN
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("managed", [False, True], ids=["untrusted-claim", "managed-draft"])
+async def test_timeline_reopen_carries_authenticated_draft_policy_to_thread_watch(
+    tmp_path: Path,
+    *,
+    managed: bool,
+) -> None:
+    """A coalesced ordinary reply cannot downgrade a draft's tombstone or the downstream thread watch."""
+    config = _config(tmp_path)
+    paths = runtime_paths_for(config)
+    state = _FakeRoomState()
+    key = state.set_tag(ROOT)
+    bot = _bot(state, ROOM, name="code", user_id=entity_ids(config, paths)["code"].full_id)
+    bots = {"code": bot}
+    coordinator = ThreadAutoReopenCoordinator(paths, lambda: config, lambda: bots)
+    store = ReactiveTriggerStore(paths)
+    service = ReactiveTriggerService(
+        runtime_paths=paths,
+        config_provider=lambda: config,
+        bots=lambda: bots,
+        memberships=AgentReplyMembershipIndex(),
+        store=store,
+    )
+    now = time.time()
+    store.create_trigger(
+        ReactiveTriggerRecord(
+            trigger_id="watch-reopen",
+            owner_user_id=HUMAN,
+            source=ThreadTagSourceSpec(room_id=ROOM, thread_id=ROOT, transition="removed"),
+            target=TriggerTargetSpec(agent="code", room_id=ROOM, thread_id=ROOT, prompt="Report the change"),
+            created_at=now,
+            updated_at=now,
+        ),
+        initial_checkpoint=ThreadCheckpoint(tag_present=True, state_event_id="$resolved", updated_at=now),
+    )
+
+    sender = bot.client.user_id if managed else HUMAN
+    stamp = {TURN_RESTRICTIONS_KEY: TurnRestrictions(no_tools=True).to_dict()}
+    coordinator.observe_timeline_event(ROOM, _reply(sender=sender, extra=stamp))
+    coordinator.observe_timeline_event(ROOM, _reply(ts=3_000, event_id="$ordinary"))
+    await _settle()
+
+    tombstone = state.tags[key]
+    assert is_draft_reopen_tombstone(tombstone) is managed
+    bot.client.room_put_state.assert_awaited_once()
+    await service.observe_state_event(
+        ROOM,
+        {
+            "type": THREAD_TAGS_EVENT_TYPE,
+            "state_key": key,
+            "content": tombstone,
+            "event_id": "$put",
+            "sender": bot.client.user_id,
+        },
+    )
+    [firing] = store.list_due_firings()
+    assert firing.event.kind == "thread_tag.removed"
+    assert firing.event.no_tools is managed
 
 
 @pytest.mark.asyncio

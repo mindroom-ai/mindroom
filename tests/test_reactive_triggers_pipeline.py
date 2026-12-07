@@ -71,9 +71,10 @@ from mindroom.reactive_triggers.models import (
 )
 from mindroom.reactive_triggers.store import ReactiveTriggerStore, ReactiveTriggerStoreError
 from mindroom.reactive_triggers.triage import TriageOutcome, evaluate_triage
-from mindroom.thread_tags import ThreadTagsError, ThreadTagsPermissionError
+from mindroom.thread_tags import ThreadTagsError, ThreadTagsPermissionError, reopen_thread_if_resolved
 from tests.conftest import bind_runtime_paths, loop_runs_while_blocked, runtime_paths_for, test_runtime_paths
 from tests.matrix_state_helpers import save_matrix_state
+from tests.trigger_store_helpers import refuse_resolved_tag_write
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Collection
@@ -1863,6 +1864,8 @@ async def test_dispatch_reactive_trigger_reopen_on_fire_flows(  # noqa: PLR0915
         events_order.append("send")
         return DeliveredMatrixEvent(event_id="$sent-root", content_sent={})
 
+    bot = _bot()
+
     async def run(rule: ReactiveTriggerRecord, firing: FiringRecord) -> DispatchResult:
         events_order.clear()
         return await dispatch_reactive_trigger(
@@ -1870,7 +1873,7 @@ async def test_dispatch_reactive_trigger_reopen_on_fire_flows(  # noqa: PLR0915
             firing=firing,
             triage_reason=None,
             store=store,
-            target_bot=_bot(),
+            target_bot=bot,
             config=config,
             runtime_paths=runtime_paths,
             memberships=memberships,
@@ -1956,10 +1959,14 @@ async def test_dispatch_reactive_trigger_reopen_on_fire_flows(  # noqa: PLR0915
         assert (await run(fixed_rule, _firing(trigger_id="reopen_fixed"))).status == "delivered"
     assert events_order == ["send"]
     assert any(entry.get("log_level") == "warning" and entry.get("trigger_id") == "reopen_fixed" for entry in logs)
+    monkeypatch.setattr("mindroom.reactive_triggers.dispatch.reopen_thread_if_resolved", reopen_thread_if_resolved)
+    bot.client.user_id = "@mindroom_research:localhost"
+    refuse_resolved_tag_write(bot.client, _ROOM_B, "$fixed-root", requester=_OWNER)
     assert await run(draft_rule, fixed_firing) == DispatchResult(
         status="failed",
         reason="reopen_thread_permission_denied",
     )
+    bot.client.room_put_state.assert_awaited_once()
     assert events_order == []
     monkeypatch.setattr(
         "mindroom.reactive_triggers.dispatch.reopen_thread_if_resolved",

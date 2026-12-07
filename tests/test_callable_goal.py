@@ -33,6 +33,7 @@ from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision
 from mindroom.event_journal.approval_continuations import ApprovalFailure
 from mindroom.final_delivery import AwaitingApproval, Completed, FinalDeliveryOutcome, TurnProgress
 from mindroom.goal_mode import GOAL_CONTINUATION_NOTICE_TEXT
+from mindroom.history.conversation_text import is_draft_run
 from mindroom.history.run_checkpoint import link_response_event, recover_interrupted_turn
 from mindroom.history.storage import remove_history_of_redacted_events
 from mindroom.history.types import HistoryScope
@@ -418,6 +419,10 @@ async def test_minimal_native_goal_resume_respects_tool_policy(
 
         assert isinstance(result.ending, Completed)
         assert result.final_visible_body == "The saved call did not run."
+        store = create_session_storage("helper", runtime.config, runtime.runtime_paths, runtime.execution_identity)
+        resumed = store.get_run(ready.run_id)
+        assert resumed is not None
+        assert is_draft_run(resumed)
         _, request = model.requests
         assert request.tool_choice == "none"
         assert request.tools == ()

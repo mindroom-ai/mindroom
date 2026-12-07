@@ -3963,6 +3963,50 @@ async def test_responses_decisions_disable_authored_hosted_tools(tmp_path: Path,
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("suffix", "params"),
+    [
+        (":online", {}),
+        ("", {"plugins": [{"id": "web"}]}),
+        ("", {"extra_body": {"web_search_options": {}}}),
+    ],
+    ids=["online-model", "web-plugin", "web-search-options"],
+)
+async def test_openrouter_responses_refuses_non_disableable_search(
+    tmp_path: Path,
+    suffix: str,
+    params: dict[str, Any],
+) -> None:
+    """OpenRouter search options can run independently of the Responses tool selector."""
+    config = {
+        **_OPENROUTER_RESPONSES,
+        "id": _OPENROUTER_RESPONSES["id"] + suffix,
+        "extra_kwargs": {"base_url": "https://openrouter.ai/api/v1", "request_params": params},
+    }
+    built = _Built(tmp_path, config, _decision_reply("responses"))
+
+    with pytest.raises(ToolFreeRequestUnsupported, match="OpenRouter search"):
+        await _turn(built, ModelRequest(messages=[_user()], tool_choice="none"))
+    assert built.requests == []
+
+
+@pytest.mark.asyncio
+async def test_openrouter_responses_disables_ordinary_hosted_tools(tmp_path: Path) -> None:
+    """The hosted tools declared in the Responses tool list still respect its selector."""
+    tools = [{"type": "web_search"}]
+    config = {
+        **_OPENROUTER_RESPONSES,
+        "extra_kwargs": {"base_url": "https://openrouter.ai/api/v1", "request_params": {"tools": tools}},
+    }
+    built = _Built(tmp_path, config, _decision_reply("responses"))
+
+    await _turn(built, ModelRequest(messages=[_user()], tool_choice="none"))
+
+    assert built.body()["tool_choice"] == "none"
+    assert built.body()["tools"] == tools
+
+
+@pytest.mark.asyncio
 async def test_responses_decisions_keep_the_deferred_tool_search_prefix(tmp_path: Path) -> None:
     request = ModelRequest(
         messages=[_user()],

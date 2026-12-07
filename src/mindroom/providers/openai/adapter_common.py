@@ -3,27 +3,72 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
+from mindroom.llm.errors import ToolFreeRequestUnsupported
 from mindroom.model_defaults import OPENAI_BASE_URL_DEFAULT
+from mindroom.providers.tool_policy import disables_tools
 from mindroom.providers.wire_options import merge_headers, non_secret_routing_headers
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Mapping
+    from collections.abc import Callable, Collection
 
     from openai import AsyncOpenAI
 
-    from mindroom.llm.provider import Capabilities, RequestOverrides
+    from mindroom.llm.provider import Capabilities, RequestOverrides, ToolChoice
     from mindroom.providers.openai.settings import ChatSettings, ResponsesSettings
 
 __all__ = [
     "SDKClients",
     "dynamic_routing_headers",
+    "native_tool_kind",
+    "reject_native_tools",
     "request_settings",
     "uses_openai_local_tokenizer",
     "with_large_fields_untyped",
 ]
+
+
+# Groq Compound runs hosted tools on its own, which a decision that must not run tools cannot allow.
+_GROQ_COMPOUND_MODELS = frozenset({"groq/compound", "groq/compound-mini", "compound-beta", "compound-beta-mini"})
+
+
+def native_tool_kind(params: Mapping[str, Any], model_id: str, *, chat_completions: bool = False) -> str | None:
+    """Name hosted tools a Chat or OpenRouter Responses request can run regardless of ``tool_choice``."""
+    extra_body = params.get("extra_body")
+    sources = [params, extra_body] if isinstance(extra_body, Mapping) else [params]
+    model_ids = [model_id, *(str(source.get("model", "")) for source in sources)]
+    if chat_completions and (
+        any(candidate.casefold() in _GROQ_COMPOUND_MODELS for candidate in model_ids)
+        or any(source.get("compound_custom") is not None for source in sources)
+    ):
+        return "Groq Compound tools"
+    model_ids.extend(str(candidate) for source in sources for candidate in source.get("models") or [])
+    if any(source.get("web_search_options") is not None for source in sources) or (
+        chat_completions
+        and any(
+            marker in candidate.casefold() for candidate in model_ids for marker in ("-search-api", "-search-preview")
+        )
+    ):
+        return "Chat Completions search" if chat_completions else "OpenRouter search"
+    plugins = (
+        extra_body.get("plugins", params.get("plugins")) if isinstance(extra_body, Mapping) else params.get("plugins")
+    )
+    if any("online" in candidate.casefold().split(":")[1:] for candidate in model_ids) or any(
+        isinstance(plugin, Mapping) and plugin.get("id") == "web" and plugin.get("enabled") is not False
+        for plugin in plugins or []
+    ):
+        return "OpenRouter search"
+    return None
+
+
+def reject_native_tools(tool_choice: ToolChoice | None, native: str | None, *, provider: str) -> None:
+    """Refuse at dispatch, not during history sizing, so the configured fallback chain can take over."""
+    if disables_tools(tool_choice) and native is not None:
+        msg = f"This model cannot run with tools disabled (native {native}). Configure a tool-free model or fallback."
+        raise ToolFreeRequestUnsupported(msg, provider=provider)
 
 
 def dynamic_routing_headers(

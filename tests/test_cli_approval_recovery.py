@@ -46,6 +46,7 @@ from mindroom.delegation.cost import SubagentCost
 from mindroom.dispatch_source import ScheduledHistoryBudget
 from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, CallKey, approval_arguments_digest
 from mindroom.goal_mode import GOAL_CONTINUATION_NOTICE_TEXT, GOAL_INSTRUCTIONS
+from mindroom.history.conversation_text import is_draft_run
 from mindroom.history.storage import read_fold_basis, update_pruned_tool_outputs
 from mindroom.history.summary_message import compaction_summary_message, is_scope_summary, summary_follows
 from mindroom.history.types import HistoryScope
@@ -784,6 +785,9 @@ async def test_restart_resolves_hidden_call_and_never_replays_parent(
     assert ((control_result if control else "action result") if executed else denial) in notice
     saved = store.get_run("run")
     assert saved is not None
+    assert is_draft_run(saved) is no_tools
+    assert is_draft_run(replace(persisted, metadata=follow_up.ctx.matrix_run_metadata)) is no_tools
+    assert persisted.metadata == {"source": "original"}
     assert saved.metadata["mindroom_replay_state"] == "interrupted"
     assert all(not message.tool_calls for message in saved.messages)
     assert saved.messages[0].role == "user"

@@ -197,10 +197,8 @@ def is_transient_status(status: int | None) -> bool:
     return status in _TRANSIENT_CLIENT_STATUSES or status in _SERVER_ERROR_RANGE
 
 
-def fails_over(error: ProviderError | RequiredInputUnavailableError) -> bool:
+def fails_over(error: ProviderError) -> bool:
     """Return whether ``error`` means the provider cannot serve now, so another model may answer the request."""
-    if isinstance(error, RequiredInputUnavailableError):
-        return False
     if error.code in {QUOTA_EXHAUSTED, TOKENS_PER_MINUTE, TLS_CERTIFICATE_ERROR}:
         return True
     if isinstance(error, ContextWindowExceeded):

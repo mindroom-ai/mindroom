@@ -483,6 +483,10 @@ def _check_room_source_sender(
     return None if sender_allowed else DispatchResult(status="skipped", reason="source_sender_not_authorized")
 
 
+def _wake_disallows_tools(rule: ReactiveTriggerRecord, firing: FiringRecord) -> bool:
+    return rule.target.draft_only or firing.event.no_tools
+
+
 async def dispatch_reactive_trigger(
     *,
     rule: ReactiveTriggerRecord,
@@ -533,7 +537,7 @@ async def dispatch_reactive_trigger(
                 rule.target.room_id,
                 visible_thread_id,
                 requester_user_id=rule.owner_user_id,
-                no_tools=rule.target.draft_only or firing.event.no_tools,
+                no_tools=_wake_disallows_tools(rule, firing),
             )
         except Exception as exc:
             logger.warning(
@@ -865,7 +869,7 @@ def _build_dispatch_content(
         ):
             denied |= DENY_ALL.denied
         restrictions = TurnRestrictions(denied=denied)
-    if rule.target.draft_only or firing.event.no_tools:
+    if _wake_disallows_tools(rule, firing):
         restrictions = TurnRestrictions.combine((restrictions, TurnRestrictions(no_tools=True)))
     if rule.target.silent:
         extra_content.update(

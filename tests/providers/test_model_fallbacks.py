@@ -42,6 +42,7 @@ from mindroom.llm.errors import (
     ToolFreeRequestUnsupported,
     fails_over,
 )
+from mindroom.llm.media import File, Image
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import (
@@ -62,6 +63,7 @@ from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.providers.anthropic.prompt_cache import prepare_request_body
 from mindroom.providers.credentials import model_with_dashboard_key
 from mindroom.providers.errors import classify_provider_error
+from mindroom.providers.gemini import wire as gemini_wire
 from mindroom.providers.openai.chat_wire import ChatWire, chat_request_kwargs
 from mindroom.providers.openai.errors import provider_error
 from mindroom.providers.openai.response_replay import RESPONSE_OUTPUT_KEY
@@ -564,7 +566,10 @@ async def test_a_fallback_whose_context_window_the_request_exceeds_is_skipped() 
 async def test_tool_free_reply_fails_over_without_sending_the_incompatible_request(
     tmp_path: Path,
     route: Literal["chat-search", "gemini-cache"],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    request = _request().without_tools()
+
     def unexpected_send(_request: object) -> Never:
         pytest.fail("The incompatible route must not send a request")
 
@@ -581,6 +586,11 @@ async def test_tool_free_reply_fails_over_without_sending_the_incompatible_reque
             unexpected_send,
         )
     else:
+        monkeypatch.setattr(gemini_wire, "_INLINE_MEDIA_LIMIT_BYTES", 4)
+        path = tmp_path / "large.pdf"
+        path.write_bytes(b"%PDF-1.7")
+        attachment = File(filepath=str(path), mime_type="application/pdf")
+        request = replace(request, messages=[replace(request.messages[0], files=[attachment])])
         primary = build_gemini_adapter(
             {
                 "provider": "google",
@@ -592,7 +602,6 @@ async def test_tool_free_reply_fails_over_without_sending_the_incompatible_reque
             unexpected_send,
         )
 
-    request = _request().without_tools()
     provider = pipeline_provider(primary)
     assert RequestSizer(provider, configured_provider=None).size(request).tokens > 0
     with pytest.raises(ToolFreeRequestUnsupported) as exc:
@@ -611,7 +620,27 @@ async def test_tool_free_reply_fails_over_without_sending_the_incompatible_reque
     assert sent.tools == ()
     assert sent.deferred_tools == DeferredTools()
     assert sent.prompt_hold is None
+    assert sent.messages[0].files == request.messages[0].files
     assert route not in fallback_stage._COOLDOWN_UNTIL
+
+
+@pytest.mark.asyncio
+async def test_media_fallback_does_not_retry_a_tool_free_refusal() -> None:
+    rejection = ToolFreeRequestUnsupported("Native search cannot be disabled", provider="primary")
+    primary = _Model("primary", [[rejection], _answer("primary", "Unexpected media retry")])
+    fallback = _Model("fallback", [_answer("fallback", "Draft reply")])
+    provider = WrappedProvider(
+        pipeline_provider(primary),
+        partial(fallback_stream, model_name="primary", chain=_chain(fallback), cooldown_key="primary"),
+    )
+    image = Image(content=b"image data", format="png")
+    message = Message(role="user", content="Describe the image", images=[image])
+    request = ModelRequest(messages=[message]).without_tools()
+
+    assert _text(await drain(provider, request)) == "Draft reply"
+    [attempt], [sent] = primary.requests, fallback.requests
+    assert attempt.messages[0].images == sent.messages[0].images == [image]
+    assert sent.tool_choice == "none"
 
 
 @pytest.mark.asyncio

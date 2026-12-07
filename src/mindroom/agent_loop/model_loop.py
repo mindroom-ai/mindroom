@@ -890,9 +890,10 @@ async def _answer_resumed(
 ) -> AsyncIterator[ToolStarted | ToolProgress | ToolCompleted | TextDelta]:
     """Answer the requirements a resume decided, in order, as the rest of the batch the run paused in.
 
-    Approved calls run from their stored arguments and announce themselves as tool events; denied calls answer with
-    their note; external results answer as they are. The approved calls and external results count toward their
-    tools' failures as a batch's calls that ran do; the paused batch counted none of them, since a gate pauses every
+    Approved calls run from their stored arguments and announce themselves as tool events, unless the resumed turn
+    disables tools, in which case they answer with a refusal without dispatching. Denied calls answer with their note;
+    external results answer as they are. Calls that ran and external results count toward their tools' failures as in
+    any batch; the paused batch counted none of them, since a gate pauses every
     call of its function. The run then stops, pauses, or continues as after any batch: a member that paused once more
     leaves the record waiting, so the loop sends no request.
     """

@@ -1731,6 +1731,7 @@ depends_on = [
     "mindroom.delegation.cost",
     "mindroom.error_handling",
     "mindroom.history.run_checkpoint",
+    "mindroom.turn_restrictions",
 ]
 visibility = ["mindroom.approval.continuation_runner"]
 
@@ -5822,6 +5823,7 @@ depends_on = [
     "mindroom.thread_tags",
     "mindroom.logging_config",
     "mindroom.requester_identity",
+    "mindroom.turn_restrictions",
 ]
 
 [[modules]]
@@ -6793,7 +6795,6 @@ visibility = ["mindroom.memory.functions"]
 [[modules]]
 path = "mindroom.memory.auto_flush"
 depends_on = [
-    "mindroom.turn_restrictions",
     "mindroom.ai_policy",
     "mindroom.constants",
     "mindroom.contacts.turns",
@@ -8240,7 +8241,6 @@ visibility = ["mindroom.orchestrator"]
 [[modules]]
 path = "mindroom.thread_tags"
 depends_on = [
-    "mindroom.constants",
     "mindroom.matrix.history_visibility",
     "mindroom.matrix.joined_members",
     "mindroom.matrix.room_power",
@@ -13517,6 +13517,7 @@ depends_on = [
     "mindroom.llm",
     "mindroom.prompt_message_tags",
     "mindroom.turn_origin",
+    "mindroom.turn_restrictions",
 ]
 visibility = [
     "mindroom.execution_preparation",
@@ -16394,7 +16395,6 @@ depends_on = [
     "mindroom.knowledge.search",
     "mindroom.knowledge_graph.store",
     "mindroom.redaction",
-    "mindroom.turn_restrictions",
 ]
 
 [[modules]]

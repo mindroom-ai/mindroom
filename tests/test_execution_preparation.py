@@ -93,6 +93,7 @@ from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
+    from contextlib import AbstractContextManager
 
     import httpx
 
@@ -160,6 +161,20 @@ def _bound_agent_config(tmp_path: Path, *, tools: tuple[str, ...] = ()) -> tuple
         },
     )
     return bind_runtime_paths(config, runtime_paths), runtime_paths
+
+
+def _turn_scope(config: Config, runtime_paths: RuntimePaths, *, no_tools: bool) -> AbstractContextManager[None]:
+    return detached_requester_context(
+        DetachedRequesterContext(
+            "@alice:localhost",
+            config,
+            runtime_paths,
+            isolated_membership_index(),
+            lambda: config,
+            None,
+            turn_restrictions=TurnRestrictions(no_tools=no_tools),
+        ),
+    )
 
 
 def _build(config: Config, runtime_paths: RuntimePaths) -> AgentBuild:
@@ -825,16 +840,7 @@ async def test_no_tools_turn_forces_compaction_without_gemini_grounding(
     set_force_compaction(storage, session=session, forced=True)
     scope_context = ScopeSessionContext(scope, storage, session, "session-1", lambda: storage)
     build = _build(config, runtime_paths)
-    authority = DetachedRequesterContext(
-        "@alice:localhost",
-        config,
-        runtime_paths,
-        isolated_membership_index(),
-        lambda: config,
-        None,
-        turn_restrictions=TurnRestrictions(no_tools=True),
-    )
-    with detached_requester_context(authority):
+    with _turn_scope(config, runtime_paths, no_tools=True):
         prepared = await _prepare_agent_execution_context_for_test(
             make_turn_context("test_agent", reply_to_event_id="$draft"),
             scope_context=scope_context,
@@ -1153,16 +1159,7 @@ async def test_prepare_agent_execution_context_sizes_history_by_the_requests_sta
         lambda **_kwargs: PreparedHistoryState(replays_persisted_history=False, native_history=None),
     )
 
-    authority = DetachedRequesterContext(
-        "@alice:localhost",
-        config,
-        runtime_paths,
-        isolated_membership_index(),
-        lambda: config,
-        None,
-        turn_restrictions=TurnRestrictions(no_tools=no_tools),
-    )
-    with detached_requester_context(authority):
+    with _turn_scope(config, runtime_paths, no_tools=no_tools):
         prepared = await _prepare_agent_execution_context_for_test(
             make_turn_context(
                 "test_agent",
@@ -1275,16 +1272,7 @@ async def test_bound_team_execution_context_estimates_the_messages_as_sent(
     team_id = "@mindroom_team:localhost"
 
     leader_tool = ToolSpec(name="delegate", description="Delegate", parameters={}, strict=False)
-    authority = DetachedRequesterContext(
-        "@alice:localhost",
-        config,
-        runtime_paths,
-        isolated_membership_index(),
-        lambda: config,
-        None,
-        turn_restrictions=TurnRestrictions(no_tools=no_tools),
-    )
-    with detached_requester_context(authority):
+    with _turn_scope(config, runtime_paths, no_tools=no_tools):
         prepared = await prepare_bound_team_run_context(
             make_turn_context(
                 "test_agent",

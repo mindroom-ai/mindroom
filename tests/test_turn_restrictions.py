@@ -31,8 +31,10 @@ from mindroom.turn_restrictions import (
     GitHubPRScope,
     TurnRestrictions,
     default_capability_denial_message,
+    draft_reopen_tombstone,
     from_legacy_hook_source,
     github_allowed_repos_digest,
+    is_draft_reopen_tombstone,
     parse_turn_restrictions,
     turn_restrictions_from_trusted_content,
 )
@@ -146,21 +148,42 @@ def test_legacy_is_read_only_without_typed_metadata() -> None:
     )
 
 
-@pytest.mark.parametrize("required", ["plugin:charge", (AUTOMATION_WRITE_CAPABILITY, "plugin:charge")])
-def test_trusted_matrix_null_denies_every_capability(required: str | tuple[str, ...]) -> None:
-    """Neither a built-in denial nor a plugin denial can be waived under a malformed policy."""
+def test_draft_reopen_tombstone_requires_a_boolean_stamp() -> None:
+    """Recognize only the canonical tombstone with a real boolean flag."""
+    tombstone = draft_reopen_tombstone()
+    assert is_draft_reopen_tombstone(tombstone)
+    assert draft_reopen_tombstone() is not tombstone
+    assert not is_draft_reopen_tombstone({TURN_RESTRICTIONS_KEY: {"denied": [], "no_tools": 1}})
+    assert not is_draft_reopen_tombstone({**tombstone, "note": "not a removal"})
+
+
+def test_trusted_matrix_null_denies_every_capability() -> None:
+    """A malformed restriction stamp disables all tools, including tools without a declared capability."""
     policy = turn_restrictions_from_trusted_content({TURN_RESTRICTIONS_KEY: None})
     assert policy.denies_all
     assert policy.no_tools
     assert all(policy.denies(name) for name in (AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY, "plugin:charge"))
+
+    @tool
+    def mutate() -> None:
+        """Use a tool with no named capability."""
+
+    assert check_turn_restrictions(policy, function=adapt_callable(mutate), arguments={}, runtime_context=Mock()) == (
+        NO_TOOLS_DENIAL_MESSAGE
+    )
+
+
+@pytest.mark.parametrize("required", ["plugin:charge", (AUTOMATION_WRITE_CAPABILITY, "plugin:charge")])
+def test_wildcard_denial_cannot_be_waived_by_a_verifier(required: str | tuple[str, ...]) -> None:
+    """A blanket capability denial blocks plugin capabilities without asking the verifier."""
     verifier = Mock(return_value=None)
 
     @tool(required_capability=required, capability_verifier=verifier)
     def mutate() -> None:
         """Use the plugin capability."""
 
-    assert check_turn_restrictions(policy, function=adapt_callable(mutate), arguments={}, runtime_context=Mock()) == (
-        NO_TOOLS_DENIAL_MESSAGE
+    assert check_turn_restrictions(DENY_ALL, function=adapt_callable(mutate), arguments={}, runtime_context=Mock()) == (
+        default_capability_denial_message("plugin:charge")
     )
     verifier.assert_not_called()
 

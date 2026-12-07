@@ -114,8 +114,8 @@ async def format_contents(
     *,
     server_tool_parts: bool,
     fallback_model: str | None = None,
-) -> tuple[list[dict[str, Any]], str | None]:
-    """Return the request contents and the system instruction for ``messages``, their system prompt as one text.
+) -> list[dict[str, Any]]:
+    """Return the request contents for ``messages``, excluding the separately sent system instruction.
 
     Local media is read off the event loop; a file or video URL goes for Gemini to fetch, and the pipeline downloaded
     every other URL (``Capabilities.url_media``). Media that cannot be sent raises ``InvalidRequest``, so the media
@@ -158,7 +158,7 @@ async def format_contents(
         # Gemini 4 rejects a last user turn that ends with anything but its function responses, as a request ending
         # with a model turn, so the text and media that follow tool results go before them.
         content["parts"].sort(key=lambda part: "function_response" in part)
-    return contents, system_text(messages) or None
+    return contents
 
 
 def gemini_request_parts(
@@ -506,9 +506,6 @@ def without_tool_selection(
     if generation_config.cached_content:
         # Cached content may contain native tools that this request cannot inspect.
         msg = "Cannot disable tools in Gemini cached content. Configure a tool-free model or fallback."
-        raise ToolFreeRequestUnsupported(msg, provider=provider)
-    if generation_config.http_options is not None and generation_config.http_options.extra_body:
-        msg = "Cannot disable tools with Gemini body overrides. Configure a tool-free model or fallback."
         raise ToolFreeRequestUnsupported(msg, provider=provider)
     # Function-calling NONE does not disable grounding or other native tools.
     declaration_tools: list[Tool] = [

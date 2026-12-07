@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import replace
 from typing import TYPE_CHECKING, cast
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import nio
 import pytest
@@ -17,12 +17,14 @@ from mindroom.config.models import ModelConfig
 from mindroom.constants import CONTINUED_RUNS_METADATA_KEY, TURN_RESTRICTIONS_KEY
 from mindroom.event_journal.approval_cards import ApprovalDecisionMetadata
 from mindroom.event_journal.models import EventClass, EventKind
+from mindroom.history.conversation_text import is_draft_run
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.types import EVENT_REACTION_RECEIVED, EVENT_TURN_RESOLVE_PLAN, TurnPlan
 from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.owner_run_options import OwnerRun, OwnerRunOption, restore_owner_run
 from mindroom.reply_lifecycle import ReplyState, SpanOutcome
+from mindroom.skill_learning.transcript import build_session_digest
 from mindroom.tool_system.runtime_context import require_tool_runtime_context
 from mindroom.turn_record import SourceDisposition, SourceEventMetadata, TurnRecord
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, UNRESTRICTED, GitHubPRScope, TurnRestrictions
@@ -72,12 +74,14 @@ async def _original(
         request = replace(
             request,
             prompt=goal,
-            response_envelope=replace(
-                request.response_envelope,
-                body=goal,
-                origin=replace(request.response_envelope.origin, restrictions=restrictions),
-            ),
+            response_envelope=replace(request.response_envelope, body=goal),
             disposition=SourceDisposition.GOAL,
+        )
+    if restrictions.is_restricted:
+        envelope = request.response_envelope
+        request = replace(
+            request,
+            response_envelope=replace(envelope, origin=replace(envelope.origin, restrictions=restrictions)),
         )
     store = turn.bot._turn_store
     record = await store.get_turn_record("$event")
@@ -216,6 +220,49 @@ async def test_rerun_creates_a_new_reply_and_durable_deduplication_survives_task
     await _emit(turn.bot, rerun_reply.event_id, event_id="$another-reaction")
     assert [result.status for result in requests[-2:]] == ["unsupported_target", "unsupported_target"]
     assert len(turn.models["other"].requests) == 1
+
+
+async def test_draft_reply_rerun_stays_out_of_skill_reviews(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A person may rerun a draft, but its new turn still offers no tools and supplies no learning evidence."""
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=False,
+        scripts={"default": [answer("Draft."), answer("Revised.")]},
+    )
+    turn.bot.config.agents["general"].skill_learning.enabled = True
+    reviews = Mock(maybe_review=AsyncMock())
+    monkeypatch.setattr(turn.bot.orchestrator, "_skill_reviews", reviews)
+    # A normal turn on this route could use minimal mode.
+    monkeypatch.setattr("mindroom.turn_plan.minimal_mode_problems", lambda *_args: ())
+    original = await _original(turn, restrictions=TurnRestrictions(no_tools=True))
+    plans: list[TurnPlanContext] = []
+
+    @hook(EVENT_REACTION_RECEIVED)
+    async def rerun(ctx: ReactionReceivedContext) -> None:
+        assert (await ctx.request_rerun()).accepted
+
+    @hook(EVENT_TURN_RESOLVE_PLAN)
+    async def plan(ctx: TurnPlanContext) -> TurnPlan:
+        plans.append(ctx)
+        return TurnPlan(agent_mode="minimal")
+
+    _publish_hooks(turn.bot, [rerun, plan])
+    await _emit(turn.bot, original)
+    await turn.runner.inbox.wait_for_source_owned_inbox_responses()
+    assert await wait_for_background_tasks(SETTLE_TIMEOUT_SECONDS, owner=turn.runner.deps.runtime)
+
+    [planned] = plans
+    assert planned.is_rerun
+    assert not planned.minimal_mode_available
+    assert planned.available_tools == ()
+    assert [request.tool_choice for request in turn.models["default"].requests] == ["none", "none"]
+    assert "Revised." in turn.homeserver.bodies
+    reviews.maybe_review.assert_not_awaited()
+    runs = stored_runs(turn.bot.config, turn.bot.runtime_paths, _target(thread_id="$root").session_id)
+    assert len(runs) == 2
+    assert all(is_draft_run(run) for run in runs)
+    assert build_session_digest(runs) == build_session_digest([])
 
 
 @pytest.mark.parametrize("restart", [False, True], ids=["uninterrupted", "restart-after-completion"])

@@ -15,7 +15,6 @@ from weakref import WeakValueDictionary
 import nio
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-from mindroom.constants import TURN_RESTRICTIONS_KEY
 from mindroom.logging_config import get_logger
 from mindroom.matrix.history_visibility import filter_event_ids
 from mindroom.matrix.joined_members import read_joined_members
@@ -24,7 +23,7 @@ from mindroom.matrix.room_reconciliation import read_room_creators
 from mindroom.matrix.room_thread_pages import room_thread_mode_from_state_events
 from mindroom.matrix.room_thread_reads import enumerate_room_thread_root_ids
 from mindroom.matrix.state_failures import StateFailure, state_failure
-from mindroom.turn_restrictions import TurnRestrictions
+from mindroom.turn_restrictions import draft_reopen_tombstone, is_draft_reopen_tombstone
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable
@@ -473,16 +472,9 @@ def parse_thread_tag_state_key(state_key: object) -> tuple[str, str] | None:
     return thread_root_id, tag
 
 
-def _draft_reopen_tombstone() -> dict[str, object]:
-    return {TURN_RESTRICTIONS_KEY: TurnRestrictions(no_tools=True).to_dict()}
-
-
 def is_thread_tag_tombstone(content: Mapping[str, object]) -> bool:
     """Recognize an empty removal or the provenance-only removal emitted by a draft reopen."""
-    if not content:
-        return True
-    policy = content.get(TURN_RESTRICTIONS_KEY)
-    return isinstance(policy, Mapping) and policy.get("no_tools") is True and content == _draft_reopen_tombstone()
+    return not content or is_draft_reopen_tombstone(content)
 
 
 def _thread_tag_record_content(record: ThreadTagRecord) -> dict[str, object]:
@@ -558,11 +550,8 @@ async def _put_thread_tag_state(
     no_tools: bool = False,
 ) -> None:
     """Write one tag state event and fail on Matrix errors."""
-    if record is not None:
-        content = _thread_tag_record_content(record)
-    else:
-        # Observers can follow a removal even if the wake never posts or the process restarts.
-        content = _draft_reopen_tombstone() if no_tools else {}
+    # Observers can follow a draft removal even if the wake never posts or the process restarts.
+    content = _thread_tag_record_content(record) if record is not None else draft_reopen_tombstone() if no_tools else {}
     response = await client.room_put_state(
         room_id=room_id,
         event_type=THREAD_TAGS_EVENT_TYPE,
@@ -573,6 +562,8 @@ async def _put_thread_tag_state(
         return
 
     msg = f"{error_prefix} for {thread_root_id} tag {tag!r} in {room_id}: {response}"
+    if state_failure(response) is StateFailure.REFUSED:
+        raise ThreadTagsPermissionError(msg)
     raise ThreadTagsError(msg)
 
 

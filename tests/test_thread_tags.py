@@ -43,6 +43,7 @@ from mindroom.thread_tags import (
     set_thread_tags_if_empty,
     snooze_until,
 )
+from tests.trigger_store_helpers import refuse_resolved_tag_write
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable
@@ -2600,6 +2601,20 @@ async def test_remove_thread_tag_with_an_expected_record_returns_when_the_tag_is
     )
     assert state.tags == {}
     client.room_put_state.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_reopen_thread_reports_homeserver_permission_refusal() -> None:
+    """A state PUT can be refused even when the preceding membership and power checks succeed."""
+    client = AsyncMock()
+    client.user_id = "@mindroom_general:localhost"
+    room, root, requester = "!room:localhost", "$thread-root:localhost", "@alice:localhost"
+    refuse_resolved_tag_write(client, room, root, requester=requester)
+
+    with pytest.raises(ThreadTagsPermissionError, match="M_FORBIDDEN"):
+        await reopen_thread_if_resolved(client, room, root, requester_user_id=requester, no_tools=True)
+
+    client.room_put_state.assert_awaited_once()
 
 
 @pytest.mark.asyncio
