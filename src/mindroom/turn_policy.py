@@ -21,6 +21,7 @@ from mindroom.contacts.turns import contact_room, unmentioned_message_answerer
 from mindroom.dispatch_source import ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND, ScheduledHistoryBudget
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.event_journal.identity import journal_principal_id
+from mindroom.event_journal.room_claims import COMMAND_CLAIM_PURPOSE
 from mindroom.managed_room_notice import managed_room_notice, responder_display_names
 from mindroom.matrix.room_membership import cached_joined_member_ids
 from mindroom.matrix.rooms import is_dm_room
@@ -199,6 +200,7 @@ class TurnPolicy:
                 self.deps.runtime_paths,
                 current_sender_id=requester_user_id,
                 room_id=room_id,
+                command_event_ids=context.command_event_ids,
             )
         )
 
@@ -561,6 +563,11 @@ class TurnPolicy:
             allow_direct_private_agents=not dispatch.routed_team,
         )
 
+    async def has_command_claim(self, room_id: str, event_id: str) -> bool:
+        """An existing room-wide claim identifies a command even if its spelling no longer parses."""
+        journal = self.deps.runtime.orchestrator.event_journal_store()
+        return await journal.room_event_owner(room_id, event_id, COMMAND_CLAIM_PURPOSE) is not None
+
     async def aims_command_at_me(
         self,
         room: nio.MatrixRoom,
@@ -622,10 +629,10 @@ class TurnPolicy:
         owner = self._select_response_owner(aimed_at)
         journal = self.deps.runtime.orchestrator.event_journal_store()
         if owner is None:
-            saved = await journal.room_event_owner(room.room_id, source_event_id, "command") or ""
+            saved = await journal.room_event_owner(room.room_id, source_event_id, COMMAND_CLAIM_PURPOSE) or ""
         else:
             claim = owner.full_id + (_UNTARGETED if is_untargeted else "")
-            saved = await journal.claim_room_event(room.room_id, source_event_id, "command", claim)
+            saved = await journal.claim_room_event(room.room_id, source_event_id, COMMAND_CLAIM_PURPOSE, claim)
         if saved.removesuffix(_UNTARGETED) != me.full_id or me not in (owner, *candidates):
             return False
         return not saved.endswith(_UNTARGETED) or self._routing_admits(
@@ -709,6 +716,7 @@ class TurnPolicy:
             membership_index=self.deps.agent_reply_memberships,
             available_responders_in_room=available_responders,
             room_id=room.room_id,
+            command_event_ids=context.command_event_ids,
         ):
             self.deps.logger.info("Skipping routing: thread already requires explicit responder targeting")
             return ignore
@@ -1101,6 +1109,7 @@ class TurnPolicy:
             available_responders_in_room=available_responders_in_room,
             agents_in_thread=agents_in_thread,
             require_resolved_membership=True,
+            command_event_ids=context.command_event_ids,
         )
         if not agent_response_decision.should_respond and agent_is_responder_candidate:
             if (

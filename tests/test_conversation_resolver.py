@@ -156,6 +156,7 @@ def _resolver(
             matrix_id=registry.current_id("general"),
             relations=relations or make_relation_lookup(),
             conversation_reader=conversation_reader or _conversation_reader(),
+            claimed_command_events=AsyncMock(return_value=frozenset()),
         ),
     )
 
@@ -780,6 +781,7 @@ async def _resolver_on_a_cold_journal(
                 agent_name="general",
                 matrix_id=registry.current_id("general"),
                 relations=RelationLookup(store=principal, runtime=runtime),
+                claimed_command_events=store.command_events_among,
                 conversation_reader=ConversationReader(
                     store=principal,
                     hydrator=ConversationHydrator(

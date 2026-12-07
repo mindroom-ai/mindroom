@@ -1,6 +1,6 @@
 """Plugin loading: the one plugin generation a process publishes, and each config's view of it.
 
-A process publishes one ``PluginGeneration``: the module instances, tools, hooks, automations, skill directories, OAuth
+A process publishes one ``PluginGeneration``: the module instances, tools, hooks, commands, automations, skill directories, OAuth
 callbacks, and HTTP routes of the plugins it loaded. An operation captures ``config_plugins(config, runtime_paths)``
 once and reads every plugin fact it needs from that value, so a publication during the operation never mixes two
 generations.
@@ -24,6 +24,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 from mindroom.automations.registry import iter_module_automations
+from mindroom.command_registry import BUILTIN_COMMAND_REGISTRY, CommandRegistry, iter_module_commands
 from mindroom.config.plugin import PluginEntryConfig  # noqa: TC001
 from mindroom.egress_broker.env import egress_tool_unavailable
 from mindroom.hooks.decorators import iter_module_hooks
@@ -49,6 +50,7 @@ if TYPE_CHECKING:
     from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
     from mindroom.automations.registry import CheckFn
+    from mindroom.command_registry import RegisteredPluginCommand
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.hooks.types import HookCallback
@@ -137,6 +139,7 @@ class _LoadedPlugin:
     tools: Mapping[str, ToolMetadata]
     discovered_hooks: tuple[HookCallback, ...]
     discovered_automations: tuple[CheckFn, ...]
+    discovered_commands: tuple[RegisteredPluginCommand, ...]
     oauth_callback: Callable[..., object] | None
     # The plugin's router as an app of its own, built by staged loads (the primary's and the CLI checks'); worker loads
     # never import a routes module.
@@ -292,6 +295,12 @@ class ConfigPlugins:
             seen_roots.add(root)
             configured.append(_ConfiguredPlugin(entry, plugin_order, root, self.generation.plugins.get(root)))
         return tuple(configured)
+
+    @cached_property
+    def commands(self) -> CommandRegistry:
+        """Return the command catalog for the plugins this config actually loaded."""
+        loaded = self.loaded_plugins
+        return _compile_commands(loaded) if loaded else BUILTIN_COMMAND_REGISTRY
 
     @cached_property
     def tools(self) -> ToolRegistry:
@@ -780,7 +789,12 @@ def preload_plugins(config: Config, runtime_paths: RuntimePaths) -> bool:
     Returns False when one of them did not load, which leaves this process unfit to fork from.
     """
     with _PLUGIN_LOCK:
-        plugins, skipped, _ = _load_plugins(config, runtime_paths, previous=None, primary_modules=False)
+        plugins, skipped, _ = _load_plugins(
+            config,
+            runtime_paths,
+            previous=None,
+            primary_modules=False,
+        )
         if not skipped:
             publish_plugins(_installed_generation(plugins))
     return not skipped
@@ -793,8 +807,9 @@ def candidate_tool_registry(
     """Return the tools a candidate config can build and the plugins that failed to load, changing nothing live.
 
     A plugin the published generation loaded from unchanged source is not executed again. A new or changed one
-    executes under a separate module namespace, which is removed afterwards with any task it started. The check holds
-    the plugin lock, so no live load publishes plugins or imports their modules meanwhile.
+    executes in fresh module instances under the package's import name or a temporary path-plugin namespace.
+    Those instances are removed and their tasks cancelled afterwards. The check holds the plugin lock so that no
+    other plugin load runs meanwhile.
     """
     import mindroom.tools  # noqa: F401, PLC0415 - built-ins register before any plugin may collide with them.
 
@@ -802,19 +817,28 @@ def candidate_tool_registry(
         plugin_bases, skipped = plugin_imports.collect_plugin_bases(config.plugins, runtime_paths)
         unresolved = {plugin.path for plugin in skipped}
         plugin_tools: dict[str, tuple[str, ToolMetadata]] = {}
+        plugin_commands: list[RegisteredPluginCommand] = []
         unavailable: dict[str, ToolMetadata] = {}
         # These caches assume symlinks are not retargeted during candidate validation.
         resolved_files: dict[str, str] = {}
         dir_cache: dict[str, str] = {}
-        for plugin_base, plugin_entry in plugin_bases:
-            loaded = _PUBLISHED.plugins.get(plugin_base.root)
-            if loaded is not None and _loaded_from_current_source(loaded, plugin_base):
+        for collected, plugin_entry in plugin_bases:
+            loaded = _PUBLISHED.plugins.get(collected.root)
+            if loaded is not None and _loaded_from_current_source(loaded, collected):
                 tools: Mapping[str, ToolMetadata] = loaded.tools
+                commands = loaded.discovered_commands
             else:
+                plugin_base = plugin_imports.outside_other_plugins(collected)
                 registrations: dict[str, ToolMetadata] = {}
                 completed: list[str] = []
                 try:
-                    _execute_candidate_plugin(plugin_base, registrations, completed, resolved_files, dir_cache)
+                    commands = _execute_candidate_plugin(
+                        plugin_base,
+                        registrations,
+                        completed,
+                        resolved_files,
+                        dir_cache,
+                    )
                 except (Exception, SystemExit) as exc:
                     skipped.append(_skipped_plugin(plugin_entry, plugin_base, exc))
                     if plugin_base.tools_module_path is not None and "tools" not in completed:
@@ -823,7 +847,9 @@ def candidate_tool_registry(
                     unavailable.update(registrations)
                     continue
                 tools = registrations
-            _add_plugin_tools(plugin_tools, plugin_base.name, tools)
+            _add_plugin_tools(plugin_tools, collected.name, tools)
+            plugin_commands.extend(commands)
+        CommandRegistry(plugin_commands)
         registry = compose_tool_registry(
             {name: metadata for name, (_, metadata) in plugin_tools.items()},
             _mcp_tool_entries(config.mcp_servers),
@@ -847,18 +873,19 @@ def _execute_candidate_plugin(
     completed: list[str],
     resolved_files: dict[str, str],
     dir_cache: dict[str, str],
-) -> None:
-    """Execute one plugin's modules under a fresh namespace as loading it does, collecting its tools module's tools.
+) -> tuple[RegisteredPluginCommand, ...]:
+    """Execute fresh module instances, registering the plugin's tools and discovering its commands.
 
-    Set aside the plugin's installed absolute-name modules so their imports register tools afresh. Afterwards remove
-    the candidate modules, cancel their tasks, and restore the installed modules. Modules under the canonical prefix
-    that another thread imports meanwhile stay.
+    Package plugins use their normal import names, setting aside installed modules; path plugins get a temporary prefix.
+    Afterwards remove the candidate modules, cancel their tasks, and restore the installed modules.
+    Modules under the canonical prefix that another thread imports meanwhile stay.
     """
     prefix = f"{CANDIDATE_PLUGIN_MODULE_PREFIX}{next(_CANDIDATE_NAMESPACES)}_"
     existing = _imported_from_root(plugin.root, set(), resolved_files, dir_cache)
     _remove_modules(existing)
     loaded_before = set(sys.modules)
     try:
+        command_modules: list[ModuleType] = []
         # A file that serves several kinds executes once, and each kind it serves is checked on that module.
         for kind, module_path in (
             ("tools", plugin.tools_module_path),
@@ -870,12 +897,25 @@ def _execute_candidate_plugin(
                 continue
             if kind == "tools":
                 registrations.update(entry.registrations)
-            elif kind == "oauth":
+            if kind == "oauth":
                 _oauth_provider_callback(entry.module)
+            else:
+                command_modules.append(entry.module)
             completed.append(kind)
+        return iter_module_commands(*command_modules, plugin_name=plugin.name)
     finally:
+        # Absolute imports of a nested plugin may have introduced its package ancestors outside plugin.root.
+        # Remove the newly imported package tree as well, without evicting any already live ancestor.
+        packages = ()
+        if plugin.package is not None:
+            parts = plugin.package.split(".")
+            for depth in range(1, len(parts) + 1):
+                package = ".".join(parts[:depth])
+                if package not in loaded_before:
+                    packages = (package,)
+                    break
         candidate_modules = {
-            **_modules_named((), prefix),
+            **{name: module for name, module in _modules_named(packages, prefix).items() if name not in loaded_before},
             **_imported_from_root(plugin.root, loaded_before, resolved_files, dir_cache),
         }
         _remove_modules(candidate_modules)
@@ -947,6 +987,10 @@ def _plugin_source(plugin: plugin_imports.PluginBase) -> tuple[tuple[Path, float
         return None
 
 
+def _compile_commands(plugins: Iterable[_LoadedPlugin]) -> CommandRegistry:
+    return CommandRegistry(item for plugin in plugins for item in plugin.discovered_commands)
+
+
 def _load_plugins(
     config: Config,
     runtime_paths: RuntimePaths,
@@ -966,16 +1010,22 @@ def _load_plugins(
     installed_modules = _canonical_plugin_modules()
     installed_cache = dict(plugin_imports.MODULE_IMPORT_CACHE)
     try:
-        loaded = _load_each_plugin(config, runtime_paths, previous=previous, primary_modules=primary_modules)
+        plugins, skipped, replaced = _load_each_plugin(
+            config,
+            runtime_paths,
+            previous=previous,
+            primary_modules=primary_modules,
+        )
+        _compile_commands(plugins.values())
         if raise_on_required_skipped:
-            raise_if_required_plugin_skipped(config, loaded[1])
+            raise_if_required_plugin_skipped(config, skipped)
     except BaseException:
         installed = {id(module) for module in installed_modules.values()}
         _cancel_module_tasks(module for module in _canonical_plugin_modules().values() if id(module) not in installed)
         _install_canonical_modules(installed_modules, installed_cache)
         raise
     else:
-        return loaded
+        return plugins, skipped, replaced
 
 
 def _load_each_plugin(
@@ -1095,6 +1145,10 @@ def _materialize_plugin(plugin: plugin_imports.PluginBase, *, primary_modules: b
         tools=tools_entry.registrations if tools_entry is not None else MappingProxyType({}),
         discovered_hooks=tuple(iter_module_hooks(hooks_module)) if hooks_module is not None else (),
         discovered_automations=tuple(iter_module_automations(hooks_module)) if hooks_module is not None else (),
+        discovered_commands=iter_module_commands(
+            *(entry.module for entry in (tools_entry, hooks_entry) if entry is not None),
+            plugin_name=plugin.name,
+        ),
         oauth_callback=_oauth_provider_callback(oauth_entry.module) if oauth_entry is not None else None,
         routes_app=routes_app,
         routes_error=routes_error,
@@ -1354,14 +1408,13 @@ def _load_plugin_module(
     """Execute one plugin module once per load, or return the instance this load already has.
 
     Another of the plugin's modules may have imported it already, and executing it again would leave that importer a
-    copy of its own. The canonical ``prefix`` installs the module and caches it, under the name Python's import system
-    gives a package plugin's module, so importing it by that name whenever returns it; another prefix executes it
-    under a separate namespace, with its relative imports, and caches nothing.
+    copy of its own. Use Python's import name for package plugins, including when a candidate load has set aside
+    the installed package. For path plugins use the supplied namespace. Only canonical loads cache modules.
     """
     if module_path is None:
         return None
     canonical = prefix == PLUGIN_MODULE_PREFIX
-    import_name = plugin_imports.import_name(plugin, module_path) if canonical else None
+    import_name = plugin_imports.import_name(plugin, module_path)
     module_name = import_name or plugin_imports.module_name(plugin.name, plugin.root, module_path, prefix)
     if (loaded := _loaded_module(module_name, canonical=canonical)) is not None:
         return loaded

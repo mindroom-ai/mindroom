@@ -2,17 +2,24 @@
 
 from __future__ import annotations
 
+import time
+from collections import OrderedDict
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 import nio
 from aiohttp import ClientError
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Awaitable, Callable, Hashable, Mapping
 
     from nio.crypto import OlmDevice
 
     from mindroom.matrix.device_identity import PinnedMatrixDevice
+
+
+type _ToDeviceCallback = Callable[[nio.AuthenticatedToDeviceEvent], Awaitable[None]]
+type ToDeviceCallbackWrapper = Callable[[_ToDeviceCallback], Callable[..., Awaitable[None]]]
 
 
 class OlmToDeviceError(RuntimeError):
@@ -96,6 +103,18 @@ def authenticated_sender_is_current(client: nio.AsyncClient, event: nio.ToDevice
     )
 
 
+def pinned_authenticated_sender(
+    client: nio.AsyncClient,
+    event: nio.AuthenticatedToDeviceEvent,
+    pin_type: type[PinnedMatrixDevice],
+) -> PinnedMatrixDevice | None:
+    """Pin the authenticated sender if still current, using the receiver's device identity type."""
+    if not authenticated_sender_is_current(client, event):
+        return None
+    identity = event.authenticated_sender
+    return pin_type(identity.user_id, identity.device_id, identity.ed25519)
+
+
 def authenticated_sender_matches(
     client: nio.AsyncClient,
     event: nio.AuthenticatedToDeviceEvent,
@@ -112,10 +131,68 @@ def authenticated_sender_matches(
     )
 
 
+@dataclass(kw_only=True)
+class ToDeviceAdmission[Request: Hashable]:
+    """Bound queued work and completed-request rates independently for one receiver."""
+
+    window_seconds: float
+    max_in_flight: int
+    max_user_in_flight: int
+    max_user_requests: int
+    max_rate_users: int
+    active: dict[tuple[str, str, Request], tuple[float, PinnedMatrixDevice]] = field(default_factory=dict, init=False)
+    rates: OrderedDict[str, list[float]] = field(default_factory=OrderedDict, init=False)
+
+    def reserve(self, key: tuple[str, str, Request], target: PinnedMatrixDevice) -> str | None:
+        """Reserve the request until its callback releases it, or return a refusal reason key."""
+        user_id = key[0]
+        if key in self.active:
+            return "duplicate_in_flight"
+        if len(self.active) >= self.max_in_flight:
+            return "rate_limited_global"
+        # One user may log in many devices, but they all share the same budget.
+        if sum(sender == user_id for sender, _, _ in self.active) >= self.max_user_in_flight:
+            return "rate_limited_user_inflight"
+        now = time.monotonic()
+        cutoff = now - self.window_seconds
+        while self.rates and next(iter(self.rates.values()))[-1] <= cutoff:
+            self.rates.popitem(last=False)
+        if user_id not in self.rates and len(self.rates) >= self.max_rate_users:
+            return "rate_limited_global_users"
+        recent = [stamp for stamp in self.rates.get(user_id, []) if stamp > cutoff]
+        if len(recent) >= self.max_user_requests:
+            return "rate_limited_user_window"
+        self.rates[user_id] = [*recent, now]
+        self.rates.move_to_end(user_id)
+        self.active[key] = (now + self.window_seconds, target)
+        return None
+
+
+def register_admitted_to_device_callback(
+    client: nio.AsyncClient,
+    *,
+    admit: Callable[[nio.AuthenticatedToDeviceEvent], bool],
+    on_event: _ToDeviceCallback,
+    callback_wrapper: ToDeviceCallbackWrapper,
+) -> None:
+    """Admit synchronously before the task wrapper schedules any work."""
+    wrapped = callback_wrapper(on_event)
+
+    async def callback(event: nio.AuthenticatedToDeviceEvent) -> None:
+        if admit(event):
+            await wrapped(event)
+
+    client.add_to_device_callback(callback, nio.AuthenticatedToDeviceEvent)
+
+
 __all__ = [
     "OlmToDeviceError",
+    "ToDeviceAdmission",
+    "ToDeviceCallbackWrapper",
     "authenticated_sender_is_current",
     "authenticated_sender_matches",
+    "pinned_authenticated_sender",
+    "register_admitted_to_device_callback",
     "resolve_pinned_device",
     "send_encrypted_to_device",
 ]

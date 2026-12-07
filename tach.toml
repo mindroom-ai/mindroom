@@ -7262,12 +7262,15 @@ depends_on = [
 path = "mindroom.matrix.guarded_rooms"
 depends_on = []
 visibility = [
+    "mindroom.command_turn_executor",
+    "mindroom.commands.handler",
     "mindroom.contacts.policy",
     "mindroom.hooks.execution",
     "mindroom.custom_tools.matrix_conversation_operations",
     "mindroom.ingress_validation",
     "mindroom.matrix.client_delivery",
     "mindroom.response_runner",
+    "mindroom.turns.ingress",
     "mindroom.voice.ingress",
     "mindroom.voice.visible_voice_echo",
 ]
@@ -7275,6 +7278,7 @@ visibility = [
 [[modules]]
 path = "mindroom.ingress_validation"
 depends_on = [
+    "mindroom.tool_system.plugins",
     "mindroom.commands.desktop_commands",
     "mindroom.commands.parsing",
     "mindroom.dispatch_handoff",
@@ -7540,6 +7544,7 @@ visibility = [
     "mindroom.desktop.client",
     "mindroom.desktop.pairing_receiver",
     "mindroom.matrix_rtc.key_transport",
+    "mindroom.command_catalog_receiver",
     "mindroom.model_catalog_receiver",
     "mindroom.usage.limits_receiver",
 ]
@@ -8656,6 +8661,7 @@ depends_on = [
     "mindroom.reply_turn.inbox",
     "mindroom.response_lifecycle",
     "mindroom.tool_jobs.client_cancel",
+    "mindroom.command_catalog_receiver",
     "mindroom.model_catalog_receiver",
     "mindroom.usage.limits_receiver",
     "mindroom.tool_jobs.follow_ups",
@@ -9177,8 +9183,15 @@ depends_on = [
 ]
 
 [[modules]]
+path = "mindroom.command_registry"
+depends_on = ["mindroom.commands.parsing", "mindroom.tool_system.plugin_imports"]
+
+[[modules]]
 path = "mindroom.commands.handler"
 depends_on = [
+    "mindroom.command_registry",
+    "mindroom.matrix.guarded_rooms",
+    "mindroom.plugin_context",
     "mindroom.runtime_resolution",
     "mindroom.tool_system.worker_routing",
     "mindroom.workflow_runs.answers",
@@ -9554,6 +9567,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.plugin_api"
 depends_on = [
+    "mindroom.command_registry",
     "mindroom.agent_loop.helper",
     "mindroom.config.main",
     "mindroom.constants",
@@ -10343,6 +10357,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.tool_system.plugins"
 depends_on = [
+    "mindroom.command_registry",
     "mindroom.egress_broker.env",
     "mindroom.http_validation",
     "mindroom.automations.registry",
@@ -10704,6 +10719,9 @@ visibility = [
 [[modules]]
 path = "mindroom.command_turn_executor"
 depends_on = [
+    "mindroom.command_registry",
+    "mindroom.matrix.guarded_rooms",
+    "mindroom.tool_system.plugins",
     "mindroom.model_selection",
     "mindroom.commands.handler",
     "mindroom.commands.parsing",
@@ -10850,6 +10868,7 @@ depends_on = [
     "mindroom.inbound_turn_normalizer",
     "mindroom.matrix.client_visible_messages",
     "mindroom.matrix.event_info",
+    "mindroom.matrix.guarded_rooms",
     "mindroom.matrix.message_content",
     "mindroom.matrix.thread_membership",
     "mindroom.matrix.transport_progress",
@@ -12016,6 +12035,7 @@ expose = [
 ]
 from = ["mindroom.tool_system.plugin_imports"]
 visibility = [
+    "mindroom.command_registry",
     "mindroom.tool_system.plugins",
 ]
 exclusive = true
@@ -14414,6 +14434,18 @@ depends_on = [
 [[modules]]
 path = "mindroom.model_catalog"
 depends_on = ["mindroom.matrix.identity", "mindroom.logging_config"]
+
+[[modules]]
+path = "mindroom.command_catalog_receiver"
+depends_on = [
+    "mindroom.authorization",
+    "mindroom.logging_config",
+    "mindroom.matrix.device_identity",
+    "mindroom.matrix.joined_members",
+    "mindroom.matrix.olm_to_device",
+    "mindroom.tool_system.plugins",
+]
+visibility = ["mindroom.bot"]
 
 [[modules]]
 path = "mindroom.model_catalog_receiver"

@@ -42,10 +42,10 @@ from mindroom.matrix.thread_membership import (
 )
 from mindroom.message_target import MessageTarget
 from mindroom.runtime_protocols import SupportsClientConfig  # noqa: TC001
-from mindroom.thread_utils import analyze_message_mentions, merge_mention_analyses
+from mindroom.thread_utils import analyze_message_mentions, local_thread_history, merge_mention_analyses
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Sequence
+    from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 
     import nio
     import structlog
@@ -85,6 +85,7 @@ class MessageContext:
     requires_model_history_refresh: bool = False
     unjoined_mentioned_agents: list[MatrixID] = field(default_factory=list)
     raw_mentioned_agent_groups: tuple[tuple[MatrixID, ...], ...] = ()
+    command_event_ids: frozenset[str] = frozenset()
 
     @property
     def mention_groups(self) -> Sequence[Sequence[MatrixID]]:
@@ -133,6 +134,7 @@ class ConversationResolverDeps:
     matrix_id: MatrixID
     conversation_reader: ConversationReader
     relations: RelationLookup
+    claimed_command_events: Callable[[str, tuple[str, ...]], Awaitable[frozenset[str]]]
 
 
 @dataclass
@@ -514,8 +516,16 @@ class ConversationResolver:
         mentions = merge_mention_analyses(facts)
         if mentions.am_i_mentioned:
             self.deps.logger.info("Mentioned", event_id=event.event_id, room_id=room.room_id)
+        command_event_ids: frozenset[str] = frozenset()
+        if thread_history and thread_history.is_full_history and not is_thread_history_degraded(thread_history):
+            # Command claims are room-wide in the journal, unlike per-bot turn records. This also covers silent replies.
+            command_event_ids = await self.deps.claimed_command_events(
+                room.room_id,
+                tuple(msg.event_id for msg in local_thread_history(thread_history, room.room_id)),
+            )
         return MessageContext(
             am_i_mentioned=mentions.am_i_mentioned,
+            command_event_ids=command_event_ids,
             is_thread=thread_id is not None,
             thread_id=thread_id,
             thread_history=() if thread_history is None else thread_history,

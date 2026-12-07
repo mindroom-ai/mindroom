@@ -169,6 +169,7 @@ async def _guard(
         classify=lambda sender, source: _classify(sender, source, requester_for=requester_for),
         is_handled=AsyncMock(side_effect=lambda event_ids: frozenset(event_ids) & frozenset(handled_event_ids)),
         for_another_participant=_for_bob,
+        has_command_claim=AsyncMock(return_value=False),
         logger=structlog.get_logger("test"),
         # ``Any`` only to satisfy the structlog stub's bound-logger type.
     )  # type: ignore[no-any-return]
@@ -218,6 +219,7 @@ async def test_history_and_journal_share_requester_turn_eligibility(
         classify=_classify,
         is_handled=AsyncMock(side_effect=lambda event_ids: frozenset(event_ids) if handled else frozenset()),
         for_another_participant=_for_bob,
+        has_command_claim=AsyncMock(return_value=False),
         logger=structlog.get_logger("test"),
     )
     from_journal = await _guard(

@@ -125,6 +125,7 @@ class World:
                 matrix_id=launch_id,
                 conversation_reader=make_conversation_reader_mock(),
                 relations=make_relation_lookup(),
+                claimed_command_events=AsyncMock(return_value=frozenset()),
             ),
         )
         target = resolver.build_message_target(

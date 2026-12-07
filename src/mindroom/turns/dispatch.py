@@ -710,12 +710,16 @@ class TurnDispatcher:
         event = prepared.turn.event
         visible_responses = self.deps.visible_responses
         if prepared.turn.command is not None:
+            facts = prepared.turn.facts
             command_owned = await self.deps.command_executor.execute_if_owned(
                 room=room,
                 event=event,
                 requester_user_id=requester_user_id,
-                acts_for_requester=prepared.turn.facts.acts_for_requester,
+                acts_for_requester=facts.acts_for_requester,
+                contact_owner_substituted=facts.contact_owner_substituted,
+                has_turn_restrictions=facts.restrictions.is_restricted,
                 command=prepared.turn.command,
+                plugins=facts.command_plugins,
                 dispatch=prepared.dispatch,
                 handled_turn=prepared.handled_turn,
             )
@@ -752,6 +756,7 @@ class TurnDispatcher:
                 classify=partial(self.deps.ingress.classify_source, room_id=room.room_id),
                 is_handled=partial(self.deps.turn_store.handled_among, room.room_id),
                 for_another_participant=partial(self._for_another_participant, room),
+                has_command_claim=partial(self.deps.turn_policy.has_command_claim, room.room_id),
                 logger=self.deps.logger,
             )
             if may_be_superseded and not newer_turn_found:
@@ -984,6 +989,7 @@ class TurnDispatcher:
                     message=turn.event.body if turn.media_events else None,
                     requester_user_id=prepared.dispatch.requester_user_id,
                     restrictions=turn.facts.restrictions,
+                    command_event_ids=prepared.dispatch.context.command_event_ids,
                     extra_content=extra_content,
                     media_events=list(turn.media_events) or None,
                     handled_turn=prepared.handled_turn,
@@ -1010,6 +1016,7 @@ class TurnDispatcher:
             classify=partial(self.deps.ingress.classify_source, room_id=room.room_id),
             is_handled=partial(self.deps.turn_store.handled_among, room.room_id),
             for_another_participant=partial(self._for_another_participant, room),
+            has_command_claim=partial(self.deps.turn_policy.has_command_claim, room.room_id),
             logger=self.deps.logger,
         )
 

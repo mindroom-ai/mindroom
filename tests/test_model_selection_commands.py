@@ -301,6 +301,8 @@ async def test_other_runtime_target_never_owns_checkpoint(tmp_path: Path, wrong_
         dispatch=MagicMock(target=MessageTarget.resolve(ROOM, "$root", "$command")),
         handled_turn=TurnRecord.create(["$command"]),
         acts_for_requester=False,
+        contact_owner_substituted=False,
+        has_turn_restrictions=False,
     )
     assert owned is False
     assert await harness.turn_store.get_turn_record("$command") is None
@@ -332,6 +334,8 @@ async def test_structured_selection_runs_on_the_runtime_it_names(tmp_path: Path)
             ),
             handled_turn=TurnRecord.create(["$command"]),
             acts_for_requester=False,
+            contact_owner_substituted=False,
+            has_turn_restrictions=False,
         )
     assert owned is True
     execute.assert_awaited_once()
@@ -360,6 +364,8 @@ async def test_a_command_is_aimed_by_its_requester_mentions_and_thread(tmp_path:
             ),
             handled_turn=TurnRecord.create(["$command"]),
             acts_for_requester=False,
+            contact_owner_substituted=False,
+            has_turn_restrictions=False,
         )
     assert owned is False
     aims.assert_awaited_once_with(

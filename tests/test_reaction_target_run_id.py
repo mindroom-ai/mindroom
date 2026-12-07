@@ -133,7 +133,16 @@ async def test_reaction_hook_resolves_run_id_without_matrix_reads(
     reader = ConversationReader(store=principal, hydrator=ConversationHydrator(principal, runtime, _OWNER))
     relations = RelationLookup(principal, runtime)
     resolver = ConversationResolver(
-        ConversationResolverDeps(runtime, logger, paths, "test", MatrixID.parse(_OWNER), reader, relations),
+        ConversationResolverDeps(
+            runtime=runtime,
+            logger=logger,
+            runtime_paths=paths,
+            agent_name="test",
+            matrix_id=MatrixID.parse(_OWNER),
+            conversation_reader=reader,
+            relations=relations,
+            claimed_command_events=journal_store.command_events_among,
+        ),
     )
     seen: list[tuple[str | None, str | None]] = []
 

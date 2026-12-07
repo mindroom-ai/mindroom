@@ -5763,6 +5763,7 @@ async def test_replay_guard_does_not_supersede_non_interactive_origin_turns() ->
         classify=lambda sender, _source: make_ingress_facts(sender, sender_entity_name="general"),
         is_handled=AsyncMock(return_value=frozenset()),
         for_another_participant=AsyncMock(return_value=False),
+        has_command_claim=AsyncMock(return_value=False),
         logger=MagicMock(),
     )
 
@@ -5811,6 +5812,7 @@ async def test_full_history_replay_guard_ignores_visible_router_voice_echo() -> 
         ),
         is_handled=AsyncMock(return_value=frozenset()),
         for_another_participant=AsyncMock(return_value=False),
+        has_command_claim=AsyncMock(return_value=False),
         logger=MagicMock(),
     )
 
