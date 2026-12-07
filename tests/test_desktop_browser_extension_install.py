@@ -52,8 +52,8 @@ def test_install_stages_update_from_read_only_bundle(tmp_path: Path) -> None:
     source.chmod(0o555)
     try:
         installed = install_browser_extension(home=tmp_path / "home", platform="linux", source_dir=source)
-        stamp = (installed.extension_dir / "mindroom-install-stamp.txt").read_text(encoding="ascii")
-        assert stamp.startswith(f"{installed.inspection['bundled_version']}:")
+        assert (installed.extension_dir / "manifest.json").read_bytes() == (source / "manifest.json").read_bytes()
+        assert installed.inspection["installed_version"] == installed.inspection["bundled_version"]
         assert installed.extension_dir.stat().st_mode & stat.S_IWUSR
         assert stat.S_IMODE(source.stat().st_mode) == 0o555
     finally:

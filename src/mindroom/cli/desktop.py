@@ -1247,6 +1247,10 @@ def desktop_install_browser_extension(
         "Next step: install MindRoom Browser Control from the Chrome Web Store above, or use 'Load unpacked' "
         "in chrome://extensions or brave://extensions with Developer mode enabled, then select the Extension directory.",
     )
+    _print_plain(
+        "Already using the unpacked extension? Choose Reload in its popup. If there is no prompt, "
+        "reload it once from your browser's extensions page.",
+    )
 
 
 __all__ = [

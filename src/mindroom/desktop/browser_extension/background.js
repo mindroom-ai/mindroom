@@ -38,7 +38,6 @@ let port = null;
 let instanceId;
 let relayConnected = false;
 let hubBundledVersion = null;
-let hubStagedUpdate = null;
 let isActivePeer = false;
 let paused = false;
 let browserName = "Chromium";
@@ -616,7 +615,6 @@ async function handleRpc(method, params = {}) {
 
 function updateHubInfo(message = {}) {
   hubBundledVersion = typeof message.bundledExtensionVersion === "string" ? message.bundledExtensionVersion : null;
-  hubStagedUpdate = message.stagedUpdate ?? null;
   isActivePeer = message.activePeer === true;
   chrome.runtime.sendMessage?.({ t: "hubInfoChanged" })?.catch(() => {});
 }
@@ -765,16 +763,32 @@ chrome.tabGroups?.onRemoved?.addListener(async (group) => {
   if (changed) persistTabOwnership();
 });
 
+function isNewerVersion(candidate, current) {
+  if (typeof candidate !== "string" || !/^(0|[1-9]\d{0,4})(\.(0|[1-9]\d{0,4})){0,3}$/.test(candidate)) return false;
+  const next = candidate.split(".").map(Number);
+  if (next.some((part) => part > 65535)) return false;
+  const running = current.split(".").map(Number);
+  for (let i = 0; i < 4; i++) {
+    const diff = (next[i] ?? 0) - (running[i] ?? 0);
+    if (diff) return diff > 0;
+  }
+  return false;
+}
+
 async function availableReloadVersion() {
-  const update = hubStagedUpdate;
-  if (typeof update?.version !== "string" || typeof update.stamp !== "string") return null;
+  const running = chrome.runtime.getManifest();
+  if (!running.key) return null;
   try {
-    // This URL belongs to the running extension, not the helper's shared unpacked directory.
-    const response = await fetch(chrome.runtime.getURL("mindroom-install-stamp.txt"), { cache: "no-store" });
-    if (response.ok && await response.text() === `${update.version}:${update.stamp}` && hubStagedUpdate === update) {
-      return update.version;
+    // getSelf needs no management permission. Store installs update through the browser.
+    if ((await chrome.management.getSelf()).installType !== "development") return null;
+    // Chat and the CLI can each replace this file while Chromium still runs the cached manifest.
+    const response = await fetch(chrome.runtime.getURL("manifest.json"), { cache: "no-store" });
+    if (!response.ok) return null;
+    const staged = await response.json();
+    if (staged?.manifest_version === 3 && staged.key === running.key && isNewerVersion(staged.version, running.version)) {
+      return staged.version;
     }
-  } catch { /* Web Store and unmanaged installs need not have a stamp. */ }
+  } catch { /* The staged manifest may be absent or incomplete during installation. */ }
   return null;
 }
 
@@ -801,6 +815,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     switch (message?.action) {
       case "getStatus":
         return await buildPopupStatus();
+      case "checkReload":
+        return { reloadVersion: await availableReloadVersion() };
       case "togglePause": {
         paused = !paused;
         try { await (localStorageArea ?? sessionStorageArea)?.set({ [PAUSED_STORAGE_KEY]: paused }); } catch { /* best-effort */ }

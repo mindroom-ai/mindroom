@@ -20,12 +20,14 @@ import httpx
 import pytest
 from PIL import Image
 from playwright.async_api import Error as PlaywrightError
+from playwright.async_api import async_playwright
 
 from mindroom.browser.cdp_session import detach_cdp_session
 from mindroom.browser.page_controller import BrowserTabRegistry
-from mindroom.browser.page_snapshot import record_active_dialog
+from mindroom.browser.page_snapshot import give_chromium_a_short_tmpdir, record_active_dialog
 from mindroom.desktop.browser_contract import PlaywrightBrowserError
 from mindroom.desktop.browser_extension_hub import BrowserExtensionHub, ExtensionPeer, ExtensionRPCError
+from mindroom.desktop.browser_extension_install import _bundled_browser_extension_dir
 from mindroom.desktop.extension_cdp_relay import ExtensionCDPRelay
 from mindroom.desktop.filesystem import DesktopFilesystem
 from mindroom.desktop.local_browser import _LocalPlaywrightDesktopBrowser
@@ -33,6 +35,7 @@ from mindroom.desktop.local_browser_extension import ExtensionBrowserController
 from tests.desktop_extension_sim import (
     SimulatedChromeExtension,
     extension_e2e_harness,
+    find_chromium_binary,
     launch_headless_chromium,
     start_fixture_http_server,
     wait_for_condition,
@@ -1316,7 +1319,7 @@ _BG_CREATE_ENV_JS = r"""
 const fs = require("fs"), vm = require("vm");
 const assert = require("node:assert/strict");
 
-function createEnv({ withTabGroups = true, existingGroups = [], windowTypes = {}, groupFailModes = [], sharedTabs, sharedGroups, sessionStore, localStore, onWindowsGet, failLocalRemove = false, readInstallStamp = () => null } = {}) {
+function createEnv({ withTabGroups = true, existingGroups = [], windowTypes = {}, groupFailModes = [], sharedTabs, sharedGroups, sessionStore, localStore, onWindowsGet, failLocalRemove = false, installType = "development", readDiskManifest = () => null } = {}) {
   const tabs = sharedTabs || new Map([[1, { id: 1, windowId: 1, active: true, url: "https://user.example", title: "User Tab" }]]);
   let nextTabId = Math.max(9, ...tabs.keys()) + 1;
   const groups = sharedGroups || new Map(existingGroups.map((g) => [g.id, { ...g }]));
@@ -1351,8 +1354,9 @@ function createEnv({ withTabGroups = true, existingGroups = [], windowTypes = {}
       onCreated: makeEv(listeners.created), onUpdated: makeEv(listeners.updated), onRemoved: makeEv(listeners.removed),
     },
     windows: { get: async (id) => { if (onWindowsGet) await onWindowsGet(id); return { id, type: windowTypes[id] || "normal" }; }, update: async () => {} },
+    management: { getSelf: async () => ({ installType }) },
     runtime: {
-      getManifest: () => ({ version: "1.1" }),
+      getManifest: () => ({ version: "1.1", key: "unpacked-key" }),
       getURL: (path) => `chrome-extension://test/${path}`,
       reload: () => { calls.reload++; sessionStore?.clear(); },
       connectNative: () => port,
@@ -1412,10 +1416,10 @@ function createEnv({ withTabGroups = true, existingGroups = [], windowTypes = {}
   const sandbox = {
     TextEncoder, TextDecoder, URL, crypto, btoa, atob, clearTimeout,
     fetch: async (url, options) => {
-      assert.equal(url, "chrome-extension://test/mindroom-install-stamp.txt");
+      assert.equal(url, "chrome-extension://test/manifest.json");
       assert.equal(options.cache, "no-store");
-      const stamp = readInstallStamp();
-      return { ok: stamp !== null, text: async () => stamp };
+      const manifest = readDiskManifest();
+      return { ok: manifest !== null, json: async () => manifest };
     },
     setTimeout: (fn) => { fn(); return 0; },
     setInterval: () => 0, clearInterval: noop, navigator: { userAgent: "Chrome/135" }, chrome,
@@ -1470,7 +1474,7 @@ _BG_TAB_GROUPS_HARNESS = (
 (async () => {
   const e1 = createEnv({
     localStore: new Map(),
-    readInstallStamp: () => "1.2.0:staged",
+    readDiskManifest: () => ({ manifest_version: 3, version: "1.2.0", key: "unpacked-key" }),
     windowTypes: { 1: "normal", 2: "popup" },
     groupFailModes: ["Tabs cannot be edited right now (user may be dragging a tab)."],
   });
@@ -1575,8 +1579,8 @@ _BG_TAB_GROUPS_HARNESS = (
   let current = false;
   let attached = false;
   await e1.api.handleIncomingMessage({ t: "relay_status", connected: true });
-  await e1.api.handleIncomingMessage({ t: "hub_info", stagedUpdate: { version: "1.2.0", stamp: "staged" } });
   const popupSandbox = {
+    setInterval: () => 0,
     document: { getElementById: (id) => domIds[id], createElement: (tag) => makeEl(tag) },
     chrome: {
       runtime: {
@@ -2020,9 +2024,8 @@ async def test_extension_reload_preserves_pause_instance_and_live_tab_ownership(
         + r"""
 (async () => {
   const sessionStore = new Map(), localStore = new Map();
-  const first = createEnv({ sessionStore, localStore, readInstallStamp: () => "1.2.0:staged" });
+  const first = createEnv({ sessionStore, localStore, readDiskManifest: () => ({ manifest_version: 3, version: "1.2.0", key: "unpacked-key" }) });
   await first.api.handleIncomingMessage({ t: "relay_status", connected: true });
-  await first.api.handleIncomingMessage({ t: "hub_info", stagedUpdate: { version: "1.2.0", stamp: "staged" } });
   const agent = await first.api.handleRpc("tabs.create", { url: "https://agent.example" });
   const kept = await first.api.handleRpc("tabs.create", { url: "https://kept.example" });
   const stale = await first.api.handleRpc("tabs.create", { url: "https://stale.example" });
@@ -2154,26 +2157,26 @@ async def test_extension_uses_hub_info_and_coalesces_debugger_attach() -> None:
 
 
 @pytest.mark.asyncio
-async def test_reload_staging_is_verified_by_each_connected_extension() -> None:
-    """Only the extension whose running directory contains the staged files can reload."""
+async def test_reload_is_verified_against_each_extensions_own_manifest() -> None:
+    """An unpacked update is independent of the installer; store and unchanged copies cannot reload it."""
     await _run_extension_js_harness(
         _BG_CREATE_ENV_JS
         + r"""
 (async () => {
-  let managedStamp = "1.1:old";
-  const managed = createEnv({ localStore: new Map(), readInstallStamp: () => managedStamp });
-  const store = createEnv({ localStore: new Map() });
-  const otherUnpacked = createEnv({ localStore: new Map(), readInstallStamp: () => "1.2.0:other" });
+  const manifest = (version, key = "unpacked-key") => ({ manifest_version: 3, version, key });
+  let staged = manifest("1.1.0");
+  const managed = createEnv({ localStore: new Map(), readDiskManifest: () => staged });
+  const store = createEnv({ localStore: new Map(), installType: "normal", readDiskManifest: () => staged });
+  const otherUnpacked = createEnv({ localStore: new Map(), readDiskManifest: () => manifest("1.1") });
   const peers = [managed, store, otherUnpacked];
   for (const peer of peers) {
     await peer.api.handleIncomingMessage({ t: "relay_status", connected: true });
     assert.equal((await peer.popupMsg({ action: "getStatus" })).status.reloadVersion, null);
   }
 
-  managedStamp = "1.2.0:staged";
-  const info = { t: "hub_info", stagedUpdate: { version: "1.2.0", stamp: "staged" } };
-  for (const peer of peers) await peer.api.handleIncomingMessage(info);
-  assert.equal((await managed.popupMsg({ action: "getStatus" })).status.reloadVersion, "1.2.0");
+  // Chat copies the newer bundle, without a stamp or a message from the helper.
+  staged = manifest("1.10.0");
+  assert.equal((await managed.popupMsg({ action: "checkReload" })).status.reloadVersion, "1.10.0");
   for (const peer of [store, otherUnpacked]) {
     assert.equal((await peer.popupMsg({ action: "getStatus" })).status.reloadVersion, null);
     assert(!(await peer.popupMsg({ action: "reloadExtension" })).ok);
@@ -2181,13 +2184,63 @@ async def test_reload_staging_is_verified_by_each_connected_extension() -> None:
   }
   assert((await managed.popupMsg({ action: "reloadExtension" })).ok);
   assert.equal(managed.calls.reload, 1);
-  managedStamp = null; // A stale popup may still show the button briefly.
-  assert(!(await managed.popupMsg({ action: "reloadExtension" })).ok);
-  assert.equal(managed.calls.reload, 1);
+  // A stale popup must not trigger Reload after the update is removed or replaced.
+  for (const replacement of [null, manifest("1.0"), manifest("1.2", "another-key"), manifest("1.99999")]) {
+    staged = replacement;
+    assert(!(await managed.popupMsg({ action: "reloadExtension" })).ok);
+    assert.equal(managed.calls.reload, 1);
+  }
   console.log("{}");
 })();
 """,
     )
+
+
+@pytest.mark.asyncio
+async def test_unpacked_popup_detects_chat_first_update_in_chromium(tmp_path: Path) -> None:
+    """Copy only the bundle files, just as Chat can do without a running helper."""
+    executable = find_chromium_binary()
+    if executable is None:
+        pytest.skip("Chromium binary required for a live unpacked extension")
+    bundle = _bundled_browser_extension_dir()
+    installed = shutil.copytree(bundle, tmp_path / "extension")
+    manifest_file = installed / "manifest.json"
+    manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+    manifest_file.write_text(json.dumps({**manifest, "version": "1.0.0"}), encoding="utf-8")
+
+    launch_options: dict[str, Any] = {}
+    give_chromium_a_short_tmpdir(launch_options)
+    async with async_playwright() as playwright:
+        context = await playwright.chromium.launch_persistent_context(
+            tmp_path / "profile",
+            executable_path=executable,
+            args=[f"--disable-extensions-except={installed}", f"--load-extension={installed}", "--no-sandbox"],
+            ignore_default_args=["--disable-extensions"],
+            timeout=10_000,
+            **launch_options,
+        )
+        try:
+            worker = next(iter(context.service_workers), None) or await context.wait_for_event(
+                "serviceworker",
+                timeout=10_000,
+            )
+            popup = await context.new_page()
+            await popup.goto(worker.url.rsplit("/", 1)[0] + "/popup.html")
+            await popup.locator("#version-label").filter(has_text="v1.0.0").wait_for()
+            assert not await popup.locator("#update-banner").is_visible()
+
+            shutil.copytree(bundle, installed, dirs_exist_ok=True)
+
+            await (
+                popup.locator("#update-text")
+                .filter(has_text=f"Extension v{manifest['version']} available")
+                .wait_for(
+                    timeout=10_000,
+                )
+            )
+            assert await popup.locator("#version-label").inner_text() == "v1.0.0"
+        finally:
+            await context.close()
 
 
 @pytest.mark.asyncio

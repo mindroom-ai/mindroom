@@ -284,7 +284,7 @@ Restricted pages, such as browser settings and the Chrome Web Store, cannot be a
   Start computer access in MindRoom Chat or run `mindroom desktop run` with browser control enabled.
 - **Updates**: Chrome Web Store installs update automatically through the browser.
   For an unpacked install in the default folder, start computer access with **Browser extension** enabled or run `mindroom desktop install-browser-extension` to sync newer files.
-  Then click **Reload** when the update banner appears in the popup. If there is no banner after syncing, reload the unpacked extension from the browser's extensions page.
+  Then click **Reload** when the update banner appears in the popup. If the running unpacked version predates this check and shows no banner, reload it once from the browser's extensions page. Later updates can be detected directly from the unpacked files, whether Chat or the CLI staged them.
 
 See [`browser`](web-scraping-and-browser.md#browser) for desktop target configuration and supported actions, and the [Privacy Policy](../privacy.md#browser-extension) for what data the extension handles.
 To allow loopback destinations (`localhost`, `*.localhost`, `127.0.0.1`, `[::1]`) in the [desktop browser network checks](#security-model) without also allowing other private destinations, turn on **Allow localhost and loopback sites** in **Settings → This Mac → Browser Control** or set `browser.allow_loopback: true` in the desktop native config and restart the desktop bridge.

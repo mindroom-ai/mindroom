@@ -27,7 +27,7 @@ from mindroom.desktop.native_messaging_framing import (
 
 logger = logging.getLogger(__name__)
 
-_STAGED_UPDATE_FILE = "mindroom-install-stamp.txt"
+_LEGACY_INSTALL_STAMP_FILE = "mindroom-install-stamp.txt"
 
 _MACOS_CHROME_HOST_DIR_PARTS = ("Library", "Application Support", "Google", "Chrome", "NativeMessagingHosts")
 _MACOS_BROWSER_HOST_DIRS: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -230,7 +230,7 @@ def _build_chrome_web_store_zip(output_path: Path, *, source_dir: Path | None = 
     files = {}
     for file in src.rglob("*"):
         rel = file.relative_to(src)
-        if rel.as_posix() == _STAGED_UPDATE_FILE or any(part.startswith(".") for part in rel.parts):
+        if rel.as_posix() == _LEGACY_INSTALL_STAMP_FILE or any(part.startswith(".") for part in rel.parts):
             continue
         if file.is_file() and file.absolute() != output:
             files[rel.as_posix()] = file
@@ -283,8 +283,6 @@ def _sync_browser_extension_dir(
         shutil.copytree(src, staging)
         # copytree preserves the top-level mode, which can be read-only in packaged builds.
         staging.chmod(stat.S_IMODE(staging.stat().st_mode) | stat.S_IWUSR)
-        # Publish a new proof with the files. The browser can read it only from its own extension directory.
-        (staging / _STAGED_UPDATE_FILE).write_text(f"{_manifest_version(manifest)}:{uuid4().hex}", encoding="ascii")
         if target.exists() or target.is_symlink():
             target.rename(backup)
             moved_old = True
@@ -304,19 +302,6 @@ def _sync_browser_extension_dir(
     elif moved_old:
         shutil.rmtree(backup, ignore_errors=True)
     return target
-
-
-def staged_browser_extension_update() -> tuple[str, str] | None:
-    """Read the version and proof staged together in the default unpacked directory."""
-    try:
-        version, _, stamp = (
-            _read_inspection_file(_default_user_extension_dir() / _STAGED_UPDATE_FILE).decode().partition(":")
-        )
-    except (OSError, RuntimeError, ValueError):
-        return None
-    if _version_tuple(version) and re.fullmatch(r"[0-9a-f]{32}", stamp):
-        return version, stamp
-    return None
 
 
 def _installed_browser_extension_version() -> str | None:
@@ -610,6 +595,5 @@ __all__ = [
     "inspect_browser_extension",
     "install_browser_extension",
     "is_extension_version_outdated",
-    "staged_browser_extension_update",
     "sync_installed_browser_extension",
 ]

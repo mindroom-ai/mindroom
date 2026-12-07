@@ -143,7 +143,7 @@ def test_extension_manifest_key_permissions_and_icons() -> None:
 
     assert manifest["manifest_version"] == 3
     assert manifest["name"] == "MindRoom Browser Control"
-    assert manifest["version"] == bundled_browser_extension_version() == "1.3.3"
+    assert manifest["version"] == bundled_browser_extension_version() == "1.3.4"
     assert manifest["minimum_chrome_version"] == "125"
     assert manifest["homepage_url"] == "https://mindroom.chat"
     assert manifest["permissions"] == ["debugger", "tabs", "tabGroups", "nativeMessaging", "alarms", "storage"]
@@ -922,8 +922,7 @@ async def test_browser_session_start_autosyncs_only_outdated_installed_extension
     *,
     updated: bool,
 ) -> None:
-    """Refresh unpacked files and tell existing peers to reload only once the update is staged."""
-    monkeypatch.setattr("mindroom.desktop.browser_extension_hub._INSTALLED_VERSION_CHECK_SECONDS", 0.05)
+    """Refresh outdated managed unpacked files without touching other copies."""
     source = shutil.copytree(_bundled_browser_extension_dir(), tmp_path / "bundle")
     manifest_file = source / "manifest.json"
     manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
@@ -961,12 +960,6 @@ async def test_browser_session_start_autosyncs_only_outdated_installed_extension
     async with AsyncExitStack() as resources:
         await hub.start()
         resources.push_async_callback(hub.stop)
-        reader = None
-        if updated:
-            assert version is not None
-            reader, writer = await _connect_raw_peer(hub.socket_path, extension_version=version)
-            resources.callback(writer.close)
-            assert (await _read_shim_message(reader))["outdated"] is False
         session = await start_desktop_bridge_session(
             config,
             SAVED_SESSION,
@@ -976,11 +969,6 @@ async def test_browser_session_start_autosyncs_only_outdated_installed_extension
             deps=offline_session_deps(FakeMatrixOwner()),
         )
         resources.push_async_callback(session.close)
-        if reader is not None:
-            candidate = await _read_shim_message(reader)
-            assert candidate["outdated"] is False
-            stamp = (dest / "mindroom-install-stamp.txt").read_text(encoding="ascii")
-            assert stamp == f"1.3.1:{candidate['stagedUpdate']['stamp']}"
         if version is None:
             assert not dest.parent.exists()
         else:
@@ -991,35 +979,6 @@ async def test_browser_session_start_autosyncs_only_outdated_installed_extension
         if layout == "copy-failure":
             assert "Failed to sync installed browser extension" in caplog.text
             assert not list(dest.parent.glob(f".{dest.name}.staging-*"))
-
-
-@pytest.mark.asyncio
-async def test_hub_notifies_connected_peer_when_install_stages_newer_files(
-    short_sock_dir: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """An installer outside the hub can stage an update without restarting the connected browser."""
-    monkeypatch.setattr("mindroom.desktop.browser_extension_hub._INSTALLED_VERSION_CHECK_SECONDS", 0.05)
-    hub = BrowserExtensionHub(socket_path=short_sock_dir / "run" / "relay.sock", bundled_extension_version="1.99.0")
-    await hub.start()
-    try:
-        reader, writer = await _connect_raw_peer(hub.socket_path, extension_version="1.2.0")
-        try:
-            assert (await _read_shim_message(reader))["outdated"] is False
-            assert hub.status_summary()["outdated"] is True  # Older than the bundle, but not reloadable yet.
-
-            installed = await asyncio.to_thread(install_browser_extension)
-            candidate = await _read_shim_message(reader)
-            assert candidate["bundledExtensionVersion"] == "1.99.0"
-            assert candidate["outdated"] is False
-            assert candidate["stagedUpdate"]["version"] == installed.inspection["installed_version"]
-            await asyncio.to_thread(shutil.rmtree, installed.extension_dir)
-            assert "stagedUpdate" not in await _read_shim_message(reader)
-        finally:
-            writer.close()
-            await writer.wait_closed()
-    finally:
-        await hub.stop()
 
 
 def test_installer_atomic_sync_manifests_and_cli_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1083,6 +1042,7 @@ def test_installer_atomic_sync_manifests_and_cli_command(tmp_path: Path, monkeyp
     cli_result = CliRunner().invoke(desktop_app, ["install-browser-extension"])
     assert cli_result.exit_code == 0, cli_result.output
     assert MINDROOM_BROWSER_EXTENSION_ID in cli_result.output
+    assert "reload it once from your browser's extensions page" in " ".join(cli_result.output.split())
     assert f"Chrome Web Store: {MINDROOM_CHROME_WEB_STORE_URL}" in cli_result.output.splitlines()
     assert "Chromium" in cli_result.output
     assert "Vivaldi" in cli_result.output
