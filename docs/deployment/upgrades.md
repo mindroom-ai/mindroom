@@ -33,6 +33,8 @@ MindRoom records each storage volume's format in `tracking/storage_format.json`.
 - **Storage older than the release supports** stops startup before migration. Stop all writers and back up the volumes. Start each bridge release named in the error, in order, with the same configuration and volumes. Wait for startup to finish and confirm the expected format stamp on each volume before moving to the next release. Then start the desired release. Use the same hops for restored backups.
 - **Storage newer than the release supports** also stops startup. Install a release that supports the stored version or restore the coordinated backup from before the upgrade. Downgrading in place is unsupported, even if the older binary predates the format check.
 
+The format gate protects `mindroom run`; offline utilities such as `mindroom journal adopt` are not covered. A storage root configured as a broken symlink is reported as corrupt rather than silently recreated.
+
 Run `mindroom doctor` to see each volume's format and any needed upgrade hops. It does not write format stamps and skips checks that could modify storage when a volume is incompatible or corrupt. Do not delete or edit a stamp to bypass a refusal. Fix inaccessible paths or invalid symlinks, or restore a known-good backup.
 
 ## Upgrading to the top-level `judgments` registry

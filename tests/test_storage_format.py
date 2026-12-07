@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import sqlite3
 import stat
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
@@ -200,7 +199,8 @@ def test_unreadable_indicator_is_corrupt_only_without_known_state(tmp_path: Path
         with pytest.raises(StorageFormatError, match="Permission denied"):
             finalize_storage_format(paths)
         assert not (paths.storage_root / _STAMP).exists()
-        _write(paths.storage_root / "matrix_state.yaml")
+        # The scan reaches this sibling even though the first agent could not be listed.
+        _write(paths.storage_root / "agents" / "zebra" / "sessions" / "state.db")
         assert inspect_storage_format(paths)[0].status == "older_supported"
     finally:
         retired.chmod(0o700)
@@ -423,33 +423,6 @@ async def test_startup_gate_runs_before_migrations_probe_and_lock(tmp_path: Path
     assert not (paths.storage_root / "credentials").exists()
 
 
-@pytest.mark.asyncio
-async def test_retryable_pre_and_post_migrations_withhold_the_stamp(tmp_path: Path) -> None:
-    """Propagate actual migration failures and stamp the same installation after repair."""
-    paths = _paths(tmp_path / "data")
-    root = paths.storage_root
-    snapshot = _write(root / "subagent_sessions" / "broken.json", b"{}")
-    gateway = _write(root / "mcp_gateway" / "oauth.sqlite3", b"not a database")
-    flush = _write(
-        root / "tracking" / "memory_auto_flush.json",
-        b'{"scopes":{"agents/gone":{"session":{"marker":[1,"r"]}}}}',
-    )
-    pre = await prepare_runtime_storage(paths)
-    post = await prepare_configured_storage(paths, Config())
-    assert any("subagent_snapshots: receipt withheld" in blocker for blocker in pre)
-    # The current SQLite path must diagnose the legacy DB rather than treat it as absent.
-    assert f"mcp_gateway_oauth: {sqlite3.DatabaseError.__name__}" in pre
-    assert post == ("auto_flush: unresolved legacy cursors in agents/gone",)
-    assert finalize_storage_format(paths, blockers=(*pre, *post))[0].status == "older_supported"
-    assert not (root / _STAMP).exists()
-    snapshot.unlink()
-    gateway.unlink()
-    flush.unlink()
-    assert not await prepare_runtime_storage(paths)
-    assert not await prepare_configured_storage(paths, Config())
-    assert finalize_storage_format(paths)[0].status == "current"
-
-
 def test_cli_run_refuses_storage_before_setup_or_pairing(tmp_path: Path) -> None:
     """A noninteractive first-run must not create config on incompatible storage."""
     root = tmp_path / "data"
@@ -535,60 +508,73 @@ async def test_fresh_split_startup_does_not_stamp_before_finalization(
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
-async def test_fresh_storage_is_not_stamped_when_separate_replay_migration_fails(tmp_path: Path) -> None:
-    """A fresh primary volume can still depend on external legacy state that startup cannot migrate."""
+@pytest.mark.parametrize(
+    ("filename", "permissions", "blocker"),
+    [
+        ("external_triggers/replay.json", 0o500, "external_trigger_replay: delivery replay store is unavailable"),
+        ("external_triggers/replay.json", 0, "external_trigger_replay: delivery replay store is unavailable"),
+        ("slack/watches.json", 0, "slack_watches: could not import watches.json (PermissionError)"),
+    ],
+)
+async def test_inaccessible_separate_control_state_withholds_the_stamp(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    filename: str,
+    permissions: int,
+    blocker: str,
+) -> None:
+    """An inaccessible legacy input must not look absent even on Python 3.14."""
     control = tmp_path / "control"
     paths = resolve_runtime_paths(
         config_path=tmp_path / "config.yaml",
         storage_path=tmp_path / "data",
         process_env={"MINDROOM_CONTROL_STATE_PATH": str(control)},
     )
-    payload = b'{"nonces": {}, "events": {}}\n'
-    replay = _write(control / "external_triggers" / "replay.json", payload)
+    payload = b'{"nonces": {}, "events": {}, "watches": {}}\n'
+    legacy = _write(control / filename, payload)
     initial = check_storage_format(paths)
     assert initial[0].status == "fresh"
-    replay.parent.chmod(0o500)
+
+    is_file = type(legacy).is_file
+
+    def suppress_permission_errors(path: Path, *, follow_symlinks: bool = True) -> bool:
+        # Match Python 3.14 on 3.13, too; the migration must use the error-preserving lstat probe.
+        try:
+            return is_file(path, follow_symlinks=follow_symlinks)
+        except PermissionError:
+            return False
+
+    monkeypatch.setattr(type(legacy), "is_file", suppress_permission_errors)
+    legacy.parent.chmod(permissions)
     try:
-        blockers = await prepare_runtime_storage(paths)
+        pre = await prepare_runtime_storage(paths)
+        post = await prepare_configured_storage(paths, Config())
     finally:
-        replay.parent.chmod(0o700)
-    assert blockers == ("external_trigger_replay: delivery replay store is unavailable",)
+        legacy.parent.chmod(0o700)
+    assert (*pre, *post) == (blocker,)
     with capture_logs() as logs:
-        finalize_storage_format(paths, blockers=blockers, initial_statuses=initial)
+        finalize_storage_format(paths, blockers=(*pre, *post), initial_statuses=initial)
     assert [entry["event"] for entry in logs] == ["storage_format_stamp_withheld"]
-    assert replay.read_bytes() == payload
+    assert legacy.read_bytes() == payload
     assert not initial[0].stamp_path.exists()
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("legacy_access", [False, True])
-async def test_config_owned_avatars_and_doctor_locks_do_not_trip_the_raised_floor(
+def test_doctor_created_roster_lock_does_not_trip_the_raised_floor(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    legacy_access: bool,
 ) -> None:
-    """An authored avatar or doctor-created roster lock is not evidence of a pre-v1 install."""
+    """A legacy access check creates a roster lock but leaves storage fresh for the next boot."""
     root = tmp_path / "data"
-    config = root / "config.yaml"
-    if legacy_access:
-        _write(
-            config,
-            b"memory:\n  backend: none\nmodels:\n  default:\n    provider: openai\n    id: test-model\n"
-            b"agents:\n  demo:\n    display_name: Demo\n"
-            b"authorization:\n  global_users: ['@reader:example.org']\n",
-        )
-    else:
-        _write(config, b"agents: {}\nmemory:\n  backend: none\n")
-        _write(root / "avatars" / "operator.png", b"config-owned avatar bytes")
+    config = _write(
+        root / "config.yaml",
+        b"memory:\n  backend: none\nmodels:\n  default:\n    provider: openai\n    id: test-model\n"
+        b"agents:\n  demo:\n    display_name: Demo\n"
+        b"authorization:\n  global_users: ['@reader:example.org']\n",
+    )
     _set_floor(monkeypatch)
     monkeypatch.setattr(httpx, "get", Mock(return_value=httpx.Response(200, json={"versions": ["v1.11"]})))
-    for _ in range(2):
-        result = CliRunner().invoke(app, ["doctor", "--config", str(config), "--storage-path", str(root)])
-        assert result.exit_code == 0, result.output
-        assert "Storage format: fresh" in result.output
-    if legacy_access:
-        assert (root / "tracking" / "personal_agents.lock").is_file()
+    result = CliRunner().invoke(app, ["doctor", "--config", str(config), "--storage-path", str(root)])
+    assert result.exit_code == 0, result.output
+    assert (root / "tracking" / "personal_agents.lock").is_file()
     paths = resolve_runtime_paths(config_path=config, storage_path=root, process_env={})
-    initial = check_storage_format(paths)
-    blockers = await prepare_runtime_storage(paths)
-    assert finalize_storage_format(paths, blockers=blockers, initial_statuses=initial)[0].status == "current"
+    assert check_storage_format(paths)[0].status == "fresh"

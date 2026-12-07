@@ -14,14 +14,14 @@
 from __future__ import annotations
 
 import sqlite3
+import stat
 from functools import partial
 from typing import TYPE_CHECKING, Any
-
-from cryptography.exceptions import InvalidTag
 
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.constants import AGENT_NAME_PATTERN
 from mindroom.credentials.manager import (
+    CredentialsUnreadableError,
     get_runtime_credentials_manager,
     primary_runtime_credential_document_path,
     verifiable_primary_runtime_agent_scopes,
@@ -64,8 +64,8 @@ def _legacy_document(store: CredentialsManager | None, *, blockers: list[str] | 
     if store is None:
         return None
     try:
-        return store.load_credentials(_SERVICE)
-    except (OSError, TypeError, ValueError, InvalidTag) as exc:
+        return store.read_saved_credentials(_SERVICE)
+    except (CredentialsUnreadableError, OSError, TypeError, ValueError) as exc:
         if blockers is not None:
             blockers.append(f"spotify_credentials: could not read {store.get_credentials_path(_SERVICE)}")
         # An unreadable old document must not keep the scope from connecting again.
@@ -131,8 +131,10 @@ def _legacy_scopes(root: Path, config: Config, blockers: list[str] | None) -> li
     for name in (None, *sorted(names)):
         try:
             path = primary_runtime_credential_document_path(root, _SERVICE, agent_name=name)
-            if path.is_file(follow_symlinks=False) and path.resolve() == path:
+            if stat.S_ISREG(path.lstat().st_mode) and path.resolve() == path:
                 found.append(name)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
         except (OSError, RuntimeError) as exc:
             if blockers is not None:
                 blockers.append(f"spotify_credentials: could not check scope {name or 'primary'}")

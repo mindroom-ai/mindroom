@@ -17,10 +17,11 @@ from typer.testing import CliRunner
 from mindroom.cli.config import activate_cli_runtime
 from mindroom.cli.config_bundle import initialize_runtime_bundle
 from mindroom.cli.main import app
-from mindroom.config.bundle import install_config_bundle
+from mindroom.config.bundle import _tree_digest, install_config_bundle
 from mindroom.config.main import Config
 from mindroom.config.reload_status import ConfigReloadStatus
 from mindroom.config.runtime import load_config
+from mindroom.storage_format import StorageFormatError, check_storage_format
 from tests.conftest import make_config_reload_lifecycle, normalize_console_output
 
 if TYPE_CHECKING:
@@ -706,3 +707,47 @@ def test_run_bootstrap_replaces_old_incompatible_storage_configuration(
     assert revision.exit_code == 0, revision.output
     assert started == [target.parent / "compatible"]
     assert json.loads((target / ".mindroom-bundle.json").read_text())["revision"] == "two"
+
+
+@pytest.mark.parametrize("governing_bundle", ["candidate", "active", "pending"])
+def test_helm_bootstrap_does_not_touch_an_incompatible_storage_volume(
+    tmp_path: Path,
+    governing_bundle: str,
+) -> None:
+    """Refuse before creating the rotation lock or touching an interrupted publication."""
+    root = tmp_path / "storage"
+    target = root / "active"
+    pending = root / ".active.pending"
+    retired = root / ".active.retired"
+    source = tmp_path / "source"
+    governing = {"candidate": source, "active": target, "pending": pending}[governing_bundle]
+    source.mkdir()
+    (source / "config.yaml").write_text("agents: {}\n")
+    (source / ".env").write_text("MINDROOM_STORAGE_PATH=../compatible\n")
+    if governing_bundle != "candidate":
+        governing.mkdir(parents=True)
+        (governing / "config.yaml").write_text("agents: {}\n")
+        (governing / ".mindroom-bundle.json").write_text('{"revision":"one"}\n')
+    (governing / ".env").write_text("MINDROOM_STORAGE_PATH=..\n")
+    if governing_bundle == "pending":
+        retired.mkdir()
+        (retired / "config.yaml").write_text("# retired revision\n")
+        (root / ".active.transaction").write_text(
+            json.dumps({"pending": _tree_digest(pending), "retired": _tree_digest(retired)}),
+        )
+    tracking = root / "tracking"
+    tracking.mkdir(parents=True)
+    (tracking / "storage_format.json").write_text('{"format_version":2}\n')
+    before = {path.relative_to(root): path.read_bytes() if path.is_file() else None for path in root.rglob("*")}
+    with pytest.raises(StorageFormatError, match="has storage format v2"):
+        install_config_bundle(
+            source,
+            target,
+            initialize_only=True,
+            revision="one",
+            process_env={},
+            storage_preflight=check_storage_format,
+        )
+    assert not (root / ".active.lock").exists()
+    assert not list(root.glob(".active.stage-*"))
+    assert {path.relative_to(root): path.read_bytes() if path.is_file() else None for path in root.rglob("*")} == before

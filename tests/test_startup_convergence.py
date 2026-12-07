@@ -951,7 +951,7 @@ async def test_post_config_adopts_local_git_and_slack_without_starting_their_ser
         await main(log_level="INFO", runtime_paths=paths, api=False)
 
 
-@pytest.mark.parametrize("failure", [None, "bind", "read", "preparation"])
+@pytest.mark.parametrize("failure", [None, "bind", "read", "pre_config", "post_config"])
 async def test_runtime_finalizes_after_journal_binding_and_ledger_import(tmp_path: Path, failure: str | None) -> None:
     """A clean import stamps before serving; refusal or retryable I/O leaves v0 for the next start."""
     paths = _paths(tmp_path)
@@ -971,8 +971,13 @@ async def test_runtime_finalizes_after_journal_binding_and_ledger_import(tmp_pat
     malformed = _write(root / "tracking" / "malformed_responded.json", {})
     malformed.write_text("{")
     stamp = root / "tracking" / "storage_format.json"
-    if failure == "preparation":
-        _write(root / "mcp_gateway" / "oauth.sqlite3", "unreadable database")
+    if failure == "pre_config":
+        _write(root / "subagent_sessions" / "broken.json", {})
+    elif failure == "post_config":
+        _write(
+            root / "tracking" / "memory_auto_flush.json",
+            {"scopes": {"agents/gone": {"session": {"marker": [1, "r"]}}}},
+        )
 
     class ReachedBotStartupError(Exception):
         pass

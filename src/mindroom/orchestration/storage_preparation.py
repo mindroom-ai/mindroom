@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import sqlite3
+import stat
 from functools import partial
 from typing import TYPE_CHECKING
 
 from mindroom.attachments.storage import migrate_legacy_attachments
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.credentials.legacy_tool_credentials import migrate_tool_credential_defaults
+from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.delegation.legacy_snapshots import migrate_subagent_sessions
 from mindroom.delivery_replay import DeliveryReplayStoreError
 from mindroom.external_triggers.store import external_trigger_replay_store
@@ -41,6 +43,19 @@ __all__ = ["prepare_configured_storage", "prepare_runtime_storage"]
 logger = get_logger(__name__)
 
 
+def _unreadable_env_copies(runtime_paths: RuntimePaths) -> bool:
+    credentials = runtime_paths.storage_root / "credentials"
+    try:
+        if not stat.S_ISDIR(credentials.stat().st_mode):
+            return False
+        return get_runtime_credentials_manager(runtime_paths).unreadable_env_copy_count > 0
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError as exc:
+        logger.warning("Could not check for old environment credential copies", error_type=type(exc).__name__)
+        return True
+
+
 async def prepare_runtime_storage(
     runtime_paths: RuntimePaths,
     *,
@@ -57,6 +72,8 @@ async def prepare_runtime_storage(
     await migrate_state_root_records(runtime_paths, blockers=blockers)
     await migrate_subagent_sessions(runtime_paths, blockers=blockers)
     await migrate_tool_credential_defaults(runtime_paths, blockers=blockers)
+    if await run_blocking_until_complete(_unreadable_env_copies, runtime_paths):
+        blockers.append("legacy_env_credentials: unreadable stored credential documents")
     await migrate_knowledge_index_state(runtime_paths)
     await run_blocking_until_complete(retire_state_root_worker_mounts, runtime_paths)
     if runtime_paths.control_state_root is not None:

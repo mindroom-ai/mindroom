@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import stat
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -122,17 +123,24 @@ def _archive_legacy_watches_file(watches_path: Path) -> None:
 #   `watches.json` to `watches.json.migrated` only after commit.
 # Coverage: tests/slack/test_event_source.py::test_migrate_legacy_slack_watches_and_replay_roots_once;
 # tests/test_startup_convergence.py::test_post_config_adopts_local_git_and_slack_without_starting_their_services.
+def _has_legacy_watches(watches_path: Path) -> bool:
+    try:
+        return stat.S_ISREG(watches_path.lstat().st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+
+
 def migrate_legacy_slack_watches(runtime_paths: RuntimePaths, store: ReactiveTriggerStore, config: Config) -> int:
     """Import legacy ``watches.json`` rules and unexpired replay watch thread roots once, then archive the file."""
     control_state_root = runtime_paths.control_state_root
     if control_state_root is None:
         return 0
     watches_path = control_state_root / "slack" / "watches.json"
-    if not watches_path.exists():
+    if not _has_legacy_watches(watches_path):
         return 0
 
     with advisory_file_lock(watches_path.with_name("watches.json.lock")):
-        if not watches_path.exists():
+        if not _has_legacy_watches(watches_path):
             return 0
         if store.has_migration(_LEGACY_MIGRATION_NAME):
             _archive_legacy_watches_file(watches_path)
@@ -184,7 +192,7 @@ async def migrate_startup_slack_watches(
 def _migrate_existing_watches(runtime_paths: RuntimePaths, config: Config, blockers: list[str] | None) -> None:
     control_root = runtime_paths.control_state_root
     try:
-        if control_root is None or not (control_root / "slack" / "watches.json").is_file(follow_symlinks=False):
+        if control_root is None or not _has_legacy_watches(control_root / "slack" / "watches.json"):
             return
         migrate_legacy_slack_watches(runtime_paths, ReactiveTriggerStore(runtime_paths), config)
     except Exception as exc:

@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 import stat
-from contextlib import closing
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -19,7 +18,7 @@ from mindroom.path_confinement import open_directory_within_root, read_regular_f
 from mindroom.startup_errors import PermanentStartupError
 
 if TYPE_CHECKING:
-    from collections.abc import Generator, Mapping, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     from mindroom.constants import RuntimePaths
 
@@ -191,50 +190,39 @@ def _dir_has_non_noise_entries(parent_fd: int, name: str, *, ignore: frozenset[s
         return bool(_non_noise_entries(directory) - ignore)
 
 
-def _state_indicators(root_fd: int, label: _Volume) -> Generator[str | OSError]:
-    primary = label == "storage"
-    for name in _PRIMARY_SENTINELS if primary else (_UPGRADE_SENTINEL,):
-        try:
-            if _entry_mode(root_fd, name) is not None:
-                yield name
-        except OSError as exc:
-            yield exc
-    for name in _PRIMARY_DIRS if primary else _SESSION_DIRS:
-        try:
-            if _dir_has_non_noise_entries(root_fd, name):
-                yield f"{name}/"
-        except OSError as exc:
-            yield exc
-    if primary:
-        yield from _agent_indicators(root_fd)
+def _find_state_indicator(root_fd: int, label: _Volume) -> str | None:  # noqa: C901 - ordered evidence scan
+    unreadable: OSError | None = None
 
+    def probe[T, **P](check: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T | None:
+        nonlocal unreadable
+        try:
+            return check(*args, **kwargs)
+        except OSError as exc:
+            unreadable = unreadable or exc
+            return None
 
-def _agent_indicators(root_fd: int) -> Generator[str | OSError]:
-    try:
+    def find_agent_state() -> str | None:
         mode = _entry_mode(root_fd, "agents")
         if mode is None:
-            return
+            return None
         if not stat.S_ISDIR(mode):
-            yield "agents/"
-            return
+            return "agents/"
         with open_directory_within_root(root_fd, "agents") as agents:
             for name in sorted(_non_noise_entries(agents)):
-                try:
-                    if _dir_has_non_noise_entries(agents, name, ignore=frozenset({"workspace"})):
-                        yield f"agents/{name}"
-                except OSError as exc:
-                    yield exc
-    except OSError as exc:
-        yield exc
+                if probe(_dir_has_non_noise_entries, agents, name, ignore=frozenset({"workspace"})):
+                    return f"agents/{name}"
+        return None
 
-
-def _find_state_indicator(root_fd: int, label: _Volume) -> str | None:
-    unreadable = None
-    with closing(_state_indicators(root_fd, label)) as indicators:
-        for match in indicators:
-            if isinstance(match, str):
-                return match
-            unreadable = unreadable or match
+    primary = label == "storage"
+    for name in _PRIMARY_SENTINELS if primary else (_UPGRADE_SENTINEL,):
+        if probe(_entry_mode, root_fd, name) is not None:
+            return name
+    for name in _PRIMARY_DIRS if primary else _SESSION_DIRS:
+        if probe(_dir_has_non_noise_entries, root_fd, name):
+            return f"{name}/"
+    if primary and (match := probe(find_agent_state)) is not None:
+        return match
+    # An unreadable candidate only makes the volume corrupt if no positive indicator was found.
     if unreadable is not None:
         raise unreadable
     return None
