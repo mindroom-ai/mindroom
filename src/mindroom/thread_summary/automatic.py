@@ -749,7 +749,7 @@ async def maybe_generate_thread_summary(  # noqa: C901, PLR0911
 ) -> None:
     """Generate an early summary, then one final title check with one-shot initial tags, then stop.
 
-    A passive pass counts only projected messages and needs at least two. With a delivered response, ``retitle``
+    A passive pass counts only projected messages and needs at least two eligible inputs. With a delivered response, ``retitle``
     summarizes regardless of count for a message that changes the subject, such as a call's notes. A pinned or
     resolved thread keeps its title all the same. Retitles use global AI policy unless explicitly overridden.
     """
@@ -804,17 +804,20 @@ async def maybe_generate_thread_summary(  # noqa: C901, PLR0911
         if not retitle and state.initial_enrichment_complete:
             baselines.mark_finalized(room_id, thread_id)
             return
-        threshold = max(
-            schedule.PASSIVE_THREAD_SUMMARY_MIN_MESSAGES if delivered_response is None else 0,
-            baselines.next_threshold(room_id, thread_id, config),
-        )
         # A later eligible pass can title the thread, but the model must not see restricted inputs.
         title_inputs = [
             message
             for message in state.ordinary_messages
             if not _is_no_tools_input(message, config, runtime_paths, room_id)
         ]
-        if not title_inputs or ((not retitle or delivered_response is None) and len(title_inputs) < threshold):
+        # The first title needs enough eligible context. Later passes compare ordinary-message counts,
+        # matching the baseline persisted on the previous title notice.
+        cadence_count = message_count if baselines.count(room_id, thread_id) > 0 else len(title_inputs)
+        passive = delivered_response is None
+        minimum_inputs = schedule.PASSIVE_THREAD_SUMMARY_MIN_MESSAGES if passive else 1
+        if len(title_inputs) < minimum_inputs or (
+            (not retitle or passive) and cadence_count < baselines.next_threshold(room_id, thread_id, config)
+        ):
             return
         if await _thread_is_resolved(client, room_id, thread_id):
             logger.debug(
