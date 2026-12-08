@@ -12,6 +12,7 @@ from contextlib import closing, suppress
 from dataclasses import asdict
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
@@ -882,11 +883,11 @@ async def test_attempt_revocation_of_a_script_waiting_inline(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("in_flight", [False, True], ids=["recovery-launch", "inline-launch"])
+@pytest.mark.parametrize("launch_order", ["recovery-launch", "before-revocation", "after-revocation"])
 async def test_recovery_waits_for_reload_before_starting_a_nested_run(
     stack: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
-    in_flight: bool,
+    launch_order: str,
 ) -> None:
     """A child handed off before its first attempt can start once reload reopens launch admission."""
     parent = await stack.start(_SOURCE)
@@ -895,13 +896,14 @@ async def test_recovery_waits_for_reload_before_starting_a_nested_run(
     ensure_budget = stack.engine.ensure_run_budget
 
     async def pause_child_launch(run: WorkflowRun) -> None:
-        if run.parent_run_id is not None:
+        if run.parent_run_id is not None and not launch_entered.done():
             task = asyncio.current_task()
             assert task is not None
             launch_entered.set_result(task)
             await release_launch.wait()
         await ensure_budget(run)
 
+    in_flight = launch_order != "recovery-launch"
     with monkeypatch.context() as patch:
         if in_flight:
             patch.setattr(stack.engine, "ensure_run_budget", pause_child_launch)
@@ -915,9 +917,14 @@ async def test_recovery_waits_for_reload_before_starting_a_nested_run(
         stack.scripts.refuse_launch = ScriptRuntimeNotReadyError(
             "Background script runtime reconciliation is in progress.",
         )
+        if launch is not None and launch_order == "before-revocation":
+            release_launch.set()
+            waiting = await launch
+            assert (waiting.state, waiting.attempt, waiting.error) == (WorkflowRunState.STARTING, 0, None)
+            assert stack.engine.attended(child.owner)
         await _retire_attempts(stack, parent, reason=PLUGIN_TOOLS_CHANGED)
         assert not stack.engine.attended(child.owner)
-        if launch is not None:
+        if launch is not None and launch_order == "after-revocation":
             release_launch.set()
             await launch
 
@@ -974,6 +981,30 @@ async def test_stopping_a_recovered_parent_follows_the_current_resume_owner(stac
     assert await stack.maintain() == []
     expected = WorkflowRunState.RUNNING if history == "taken-again" else WorkflowRunState.CANCELLED
     assert stack.store.get_run(child.run_id).state is expected
+
+
+@pytest.mark.asyncio
+async def test_stale_group_does_not_stop_a_child_resumed_independently(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If the group missed its child's terminal write, it still does not own the child's next attempt."""
+    parent = await stack.start(_SOURCE)
+    start = tool_args("workflow", "workflow_write", action="start", source=_SOURCE)
+    call = await stack.submit("@0", "tool", start)
+    child = await _nested(stack, parent.run_id)
+    with monkeypatch.context() as patch:
+        patch.setattr(stack.engine, "_settle_group", AsyncMock())
+        await _report(stack, child.run_id, "Original report")
+    assert (await stack.settled(call)).state == "completed"
+    assert _group(stack, child).state is _RUNNING
+
+    await stack.call("workflow_write", action="resume", run_id=child.run_id)
+    await stack.until(lambda: stack.store.get_run(child.run_id).state is WorkflowRunState.RUNNING)
+    assert (await stack.engine.cancel(parent.run_id, reason="Stopped.")).state is WorkflowRunState.CANCELLED
+
+    assert stack.store.get_run(child.run_id).state is WorkflowRunState.RUNNING
+    assert _group(stack, child).state is _CANCELLED
 
 
 @pytest.mark.asyncio

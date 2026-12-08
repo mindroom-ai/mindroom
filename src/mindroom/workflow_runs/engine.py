@@ -66,6 +66,7 @@ from mindroom.workflow_runs.models import (
     WorkflowNodeState,
     WorkflowRun,
     WorkflowRunState,
+    nested_owner_parent,
 )
 from mindroom.workflow_runs.recovery import NO_ACCESS
 from mindroom.workflow_runs.replay import CALLING_NODE, OUT_OF_TIME, OWNER_NOT_READY, RUN_ENDED, TIMED_PREFIX, receipt
@@ -854,8 +855,7 @@ class WorkflowEngine:
         The engine owns a launch once it began: a caller that goes away leaves no process its run does not name, and
         only the engine's stop ends a launch, which leaves the run starting for the next primary. The run also stays
         as it is, for whoever launches it to try again, while `admit` cannot answer, when the script runtime refuses
-        a replay, or when the script runtime is not ready and a job or recovery can retry the launch, including
-        when an inline launch was handed off.
+        a replay, or when the script runtime is not ready and a job, nested caller or recovery can try again.
         """
         if self.closed:
             return await run_blocking_until_complete(self.store.get_run, run_id)
@@ -918,8 +918,14 @@ class WorkflowEngine:
                     if not run_state.refused:
                         logger.warning("workflow_launch_refused", run_id=run_id, error=str(exc))
                     run_state.refused = True
+                    # Reload fences launches before revoking the parent, so a nested run need not be handed off yet.
                     if replay or (
-                        isinstance(exc, ScriptRuntimeNotReadyError) and (run.job_id is not None or retry_not_ready())
+                        isinstance(exc, ScriptRuntimeNotReadyError)
+                        and (
+                            run.job_id is not None
+                            or nested_owner_parent(run.owner, run.parent_run_id) is not None
+                            or retry_not_ready()
+                        )
                     ):
                         if needs_binding:
                             self.unbind_run_budget(run_id)
