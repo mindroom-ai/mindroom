@@ -55,6 +55,7 @@ from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.ai import ai_response
 from mindroom.ai_run_metadata import ai_run_error_from_metadata
 from mindroom.background_tasks import run_coroutine_until_complete, wait_for_future_until_complete
+from mindroom.config.database import StoreDatabaseConfig
 from mindroom.constants import AI_RUN_METADATA_KEY
 from mindroom.delegation.lifecycle import detached_child_run_scope, running_child_run
 from mindroom.delegation.steering import MAX_STEERING_CHARS, SteeringMailbox
@@ -624,6 +625,9 @@ async def _open_session(
     async with AsyncExitStack() as stack:
         root = Path(stack.enter_context(headless_storage(storage)))
         config, paths, workdir, identity, local = validate(storage=root, temporary_storage=storage is None)
+        if storage is None and config.session_storage.backend == "postgres":
+            # Closing the invocation can delete its SQLite files, not rows in a shared database.
+            config = config.model_copy(update={"session_storage": StoreDatabaseConfig()})
         name = identity.agent_name
         scope = HistoryScope(kind="team" if name in config.teams else "agent", scope_id=name)
         if session_database_settings(paths, config).backend == "postgres":

@@ -550,6 +550,19 @@ def test_validate_config_returns_the_config_or_names_every_problem(tmp_path: Pat
     ]
 
 
+def test_validate_config_preserves_postgres_settings_without_storage() -> None:
+    """Only a running invocation may override storage; preflight preserves the configured target."""
+    session_storage = {
+        "backend": "postgres",
+        "postgres_schema": "headless_sessions",
+        "expected_generation": "12345678-1234-5678-9abc-0123456789ab",
+    }
+
+    validated = validate_config(_config() | {"session_storage": session_storage}, agent="coder")
+
+    assert validated.session_storage.model_dump(exclude_unset=True) == session_storage
+
+
 # A program that imports MindRoom as a library: argv is its structlog setup, a plugin directory, and a storage.
 _LIBRARY_PROGRAM = """
 import sys
