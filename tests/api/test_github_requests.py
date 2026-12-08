@@ -27,6 +27,7 @@ from mindroom.constants import resolve_runtime_paths
 from mindroom.credentials import manager as credentials_manager
 from mindroom.credentials.manager import credential_layers, get_runtime_credentials_manager
 from mindroom.http_validation import validation_error_response
+from mindroom.matrix import http_receiver
 from mindroom.oauth.credential_lifecycle import (
     load_oauth_credentials_snapshot_sync,
     oauth_credentials_usable,
@@ -35,6 +36,8 @@ from mindroom.oauth.credential_lifecycle import (
 from mindroom.oauth.github import github_oauth_provider
 from mindroom.oauth.providers import OAuthProviderError
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, resolve_worker_target
+from tests.matrix.http_receiver_support import EPOCH, NOW, make_bot
+from tests.matrix.http_wire_fixtures import POST_REQUEST
 from tests.oauth_test_utils import corrupt_oauth_credential_payload, publish_oauth_credentials, serve_token_endpoint
 from tests.support.matrix_http import matrix_http_client, matrix_identity
 
@@ -79,6 +82,7 @@ def paths(tmp_path: Path) -> RuntimePaths:
         config_path=tmp_path / "config.yaml",
         storage_path=tmp_path / "mindroom_data",
         process_env={
+            "MATRIX_HOMESERVER": "https://example.org",
             "MINDROOM_PUBLIC_URL": "https://mindroom.example.org",
             "MINDROOM_COMPUTER_ALLOWED_ORIGINS": f'["{CLIENT_ORIGIN}"]',
             "GITHUB_ACCESS_TOKEN": SHARED_TOKEN,
@@ -258,6 +262,26 @@ def test_github_proxy_accepts_matrix_identity(app: FastAPI, paths: RuntimePaths,
     assert malformed.status_code == 422
     assert malformed.json() == {"error": "github_request_invalid"}
     assert github.requests == [upstream]
+
+
+@pytest.mark.asyncio
+async def test_matrix_carrier_dispatches_github_post(
+    app: FastAPI,
+    paths: RuntimePaths,
+    github: GitHubPeer,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Matrix HTTP POST receives the proxy response for the authenticated user's connection."""
+    connect(paths, ALICE)
+    monkeypatch.setattr(http_receiver, "now_ms", lambda: NOW)
+    bot = make_bot(http_receiver.MatrixHttpTarget(create_client_api_app(app), EPOCH), paths, user=ALICE)
+    body = json.dumps({"method": "GET", "path": "/repos/octo/hello/pulls"}).encode()
+    await bot.receive({**POST_REQUEST, "path": "/api/github/request", "body_b64": base64.b64encode(body).decode()})
+    reply = bot.reply()
+    assert reply["status"] == 200
+    assert json.loads(base64.b64decode(reply["body_b64"])) == {"status": 200, "body": {"ok": True}, "headers": {}}
+    (upstream,) = github.requests
+    assert upstream.url.path == "/repos/octo/hello/pulls"
 
 
 def test_status_reports_the_users_own_connection_and_login(

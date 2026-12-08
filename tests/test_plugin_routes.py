@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import threading
@@ -26,9 +27,12 @@ from mindroom.config.main import Config
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import RuntimePaths, resolve_runtime_paths
 from mindroom.http_validation import validation_error_response
+from mindroom.matrix.http_receiver import MatrixHttpTarget
 from mindroom.plugin_check import check_plugin
 from mindroom.tool_system.plugin_imports import PLUGIN_API_VERSION, PluginValidationError
 from mindroom.tool_system.plugins import dispose_plugins, prepare_plugins, publish_plugins, refresh_plugins
+from tests.matrix.http_receiver_support import EPOCH, make_bot
+from tests.matrix.http_wire_fixtures import GET_REQUEST
 from tests.runtime_fixture_helpers import bind_runtime_paths
 from tests.support.matrix_http import matrix_http_client, matrix_identity
 from tests.support.plugins import publish_test_plugins
@@ -201,8 +205,25 @@ async def dashboard(_: Annotated[object, Depends(verify_user)]) -> None:
 @router.get("/admin-only", dependencies=[Depends(require_platform_administrator)])
 @router.get("/admin", dependencies=[Depends(require_platform_administrator), Depends(require_client_user)])
 @router.get("/dashboard", dependencies=[Depends(require_client_user), Depends(dashboard)])
+@router.get("/jobs/latest", dependencies=[Depends(require_platform_administrator)])
+@router.post("/preferences", dependencies=[Depends(require_platform_administrator)])
 async def excluded() -> str:
     return "direct only"
+
+
+@router.get("/jobs/{job_id}", dependencies=[Depends(require_client_user)])
+async def job(job_id: str) -> str:
+    return job_id
+
+
+@router.get("/preferences", dependencies=[Depends(require_client_user)])
+async def preferences() -> dict:
+    return {}
+
+
+@router.get("/stream-link", dependencies=[Depends(require_client_user)])
+async def stream_link(request: Request) -> str:
+    return str(request.url_for("stream"))
 
 
 @router.websocket("/stream", dependencies=[Depends(require_client_user)])
@@ -262,7 +283,7 @@ def _config(tmp_path: Path, *names: str) -> tuple[Config, RuntimePaths]:
     runtime_paths = resolve_runtime_paths(
         config_path=config_path,
         storage_path=tmp_path / "mindroom_data",
-        process_env={"MATRIX_HOMESERVER": "http://localhost:8008", "MINDROOM_NAMESPACE": ""},
+        process_env={"MATRIX_HOMESERVER": "https://example.org", "MINDROOM_NAMESPACE": ""},
     )
     config = bind_runtime_paths(Config(plugins=[f"./plugins/{name}" for name in names or ("demo",)]), runtime_paths)
     return config, runtime_paths
@@ -565,6 +586,41 @@ def test_matrix_http_hides_excluded_plugin_routes(matrix_plugin_app: FastAPI) ->
         pytest.fail("The Matrix HTTP plugin mount accepted a websocket")
     assert denied.value.status_code == 404
     assert denied.value.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.parametrize(("method", "path"), [("GET", "jobs/latest"), ("POST", "preferences")])
+def test_matrix_http_rejects_excluded_full_matches(matrix_plugin_app: FastAPI, method: str, path: str) -> None:
+    """The first full match determines whether to deny, even if another route matches the path."""
+    alice = matrix_http_client(matrix_plugin_app, matrix_identity(ALICE))
+    response = alice.request(method, f"/api/plugins/demo/{path}")
+    assert response.status_code == 404
+    assert response.json() == {"detail": "Not Found"}
+    assert response.headers["cache-control"] == "no-store"
+
+
+def test_matrix_http_keeps_admitted_matches_and_url_lookup(matrix_plugin_app: FastAPI) -> None:
+    """An excluded route cannot hide an admitted method or break URL lookup for direct-only companions."""
+    alice = matrix_http_client(matrix_plugin_app, matrix_identity(ALICE))
+    base = "/api/plugins/demo"
+    assert alice.get(f"{base}/jobs/123").json() == "123"
+    assert alice.get(f"{base}/preferences").json() == {}
+    wrong_method = alice.patch(f"{base}/preferences")
+    assert wrong_method.status_code == 405
+    assert wrong_method.headers["allow"] == "GET"
+    assert alice.get(f"{base}/stream-link").json() == "ws://testserver/api/plugins/demo/stream"
+    assert alice.get(f"{base}/admin-only/", follow_redirects=False).status_code == 404
+    assert alice.get(f"{base}/preferences/", follow_redirects=False).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_matrix_carrier_dispatches_plugin_route(matrix_plugin_app: FastAPI) -> None:
+    """A real receiver passes the authenticated Matrix user to a dynamically published route."""
+    paths = config_lifecycle.require_api_state(matrix_plugin_app).snapshot.runtime_paths
+    bot = make_bot(MatrixHttpTarget(matrix_plugin_app, EPOCH), paths, user=ALICE)
+    await bot.receive({**GET_REQUEST, "path": "/api/plugins/demo/wrapped"})
+    reply = bot.reply()
+    assert reply["status"] == 200
+    assert json.loads(base64.b64decode(reply["body_b64"])) == ALICE
 
 
 def test_matrix_http_plugin_routes_follow_reload(matrix_plugin_app: FastAPI, tmp_path: Path) -> None:

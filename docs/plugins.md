@@ -1160,6 +1160,7 @@ Over Olm-encrypted Matrix HTTP, HTTP routes work automatically when their FastAP
 The verified Matrix user replaces the bearer session; the room checks still run. No manifest setting is needed.
 Routes whose dependency tree includes [`require_platform_administrator`](#people-agents-and-administrators) or dashboard `verify_user` are excluded even if they also require a client user.
 Unauthenticated or custom-auth-only routes, WebSockets, mounts, and plugin origin apps are not exposed over Matrix HTTP. Excluded routes return `404 Not Found`.
+Use the exact route path, including any trailing slash, because plugin routes do not redirect slash variants over Matrix HTTP.
 
 Each plugin's router runs in that FastAPI app of its own, served under `/api/plugins/<name>/`:
 

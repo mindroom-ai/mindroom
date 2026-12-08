@@ -327,6 +327,7 @@ A plugin's `routes_module` router is served under `/api/plugins/<plugin>/` by th
 Over Olm-encrypted Matrix HTTP, plugin HTTP routes are admitted automatically if their FastAPI dependency tree includes `require_client_user`, `require_room_member`, `require_room_reader`, or `require_room_messenger`, and neither `require_platform_administrator` nor dashboard `verify_user`.
 The verified Olm identity takes the place of the bearer session without bypassing the route's room checks.
 Unauthenticated and custom-auth-only routes, excluded admin and dashboard routes, WebSockets, mounted sub-apps, and plugin origin apps are not exposed over Matrix HTTP.
+If the first matching HTTP route is excluded, the request returns 404 without falling through to another handler.
 Workers never import a routes module, as long as it is its own file that the plugin's tools and hooks modules do not import.
 Plugin routes share the dashboard's origin, so a route that returned `text/html` or other content a browser renders, built from untrusted input, could run script with the dashboard's signed-in session.
 MindRoom does not filter what plugin routes return, so they must answer with JSON; as a backstop, direct HTTP responses under `/api/plugins/` carry `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox; default-src 'none'`, replacing whatever the route set.
