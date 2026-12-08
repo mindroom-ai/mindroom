@@ -360,6 +360,32 @@ async def test_boxd_detects_a_destroyed_cached_machine(
 
 
 @pytest.mark.asyncio
+async def test_boxd_discards_stale_directory_change() -> None:
+    """A directory lookup on a lost machine cannot overwrite the reset cwd."""
+    client = _FakeBoxd()
+    tool = _tool(client)
+    machine = _Machine("old", "old", "running", tool._labels())
+    client.machines.machines = [machine]
+    started, finish = asyncio.Event(), asyncio.Event()
+
+    async def chunks() -> AsyncIterator[OutputChunk]:
+        started.set()
+        await finish.wait()
+        yield OutputChunk(b"/home/boxd/project\n", False)
+
+    client.machines.streams = [_ExecStream(chunks())]
+    async with asyncio.TaskGroup() as group:
+        pending_cd = group.create_task(tool.boxd_files("change_directory", path="project"))
+        await started.wait()
+        machine.status = "destroyed"
+        assert json.loads(await tool.boxd_run("shell", command="pwd"))["status"] == "error"
+        finish.set()
+
+    assert tool._working_directory == "/home/boxd"
+    assert json.loads(pending_cd.result())["status"] == "error"
+
+
+@pytest.mark.asyncio
 async def test_boxd_waits_for_a_migrating_machine() -> None:
     """A migrating machine must be ready before a command is dispatched."""
     client = _FakeBoxd(_FakeMachines(machines=[_Machine("moving", "moving", "migrating", os="windows")]))

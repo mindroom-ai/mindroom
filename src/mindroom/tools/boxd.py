@@ -315,6 +315,12 @@ class _BoxdTools(Toolkit):
         target = self._resolve_path(raw_dir)
         command = ["/bin/sh", "-c", 'cd -P -- "$1" && pwd -P', "mindroom", target]
         result = await self._exec(machine_id, command, cwd="/", include_env=False)
+        if self._machine_id != machine_id:
+            msg = (
+                f"boxd machine {machine_id} is no longer active; working directory was not updated. "
+                "Retry to use the current machine."
+            )
+            raise RuntimeError(msg)
         if result.exit_code != 0:
             return f"Error: Directory {target} not found"
         directory = result.stdout.removesuffix("\n")

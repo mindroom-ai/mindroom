@@ -189,18 +189,21 @@ Machines follow the agent's `worker_scope`: without one or with `shared`, each a
 Machine lookup is partitioned by `org`, `region`, `machine_name_prefix`, and `worker_scope`, and matches all configured `machine_labels`, so removing a label filter can still match an existing machine.
 `created-by` and `mindroom-worker` are reserved by MindRoom and cannot be set in `machine_labels`.
 If multiple MindRoom installations use one boxd account, give each a distinct `machine_name_prefix` or a different value for the same `machine_labels` key to keep their machines separate.
-Machines created from scratch are isolated from other machines in the boxd organization and have no platform-injected credentials.
-Machines created with `from_snapshot` also have no platform-injected credentials, but can inherit named networks, files, and credentials from the snapshot itself.
+Machines created from scratch are isolated from other machines in the boxd organization: they do not join organization networks or receive boot-time credentials.
+In exec and SSH sessions, boxd still injects [organization environment variables and secrets](https://docs.boxd.sh/guides/env-secrets) whose scope matches the machine (`all`, `private` on private machines, or `shared` on shared machines).
+Machines created with `from_snapshot` receive the same matching variables and secrets and can also inherit named networks, files, and credentials from the snapshot itself.
 An explicit `machine_id` uses that existing machine's networking and credentials.
 The tool looks up that ID in the configured `region`, or in `BOXD_REGION` if set, otherwise in `fra`.
 The API key stays in MindRoom and is never sent to the machine.
 A machine in standby wakes on the next call; a stopped machine is started.
 The tool never deletes machines, so delete the ones you no longer need in the boxd console.
 The working directory starts at `/home/boxd` and lasts for the current toolkit build: one text reply, or across turns of a voice call until the agent build is rebuilt.
+If an auto-managed machine is deleted, the next call resets the working directory to `/home/boxd` and returns an error, so a retry starts there on a fresh machine.
 Change it with `boxd_files(action="change_directory", ...)` or a standalone `boxd_run(action="shell", command="cd <directory>")` call with a literal directory path.
 Expansions such as `cd ~` and compound commands run in Bash without changing the saved working directory.
 Use `action="shell"` to run TypeScript or other runtimes installed on the machine.
-A command still running after `timeout` seconds is stopped, a command or code run with more than 64 MiB of combined stdout and stderr returns an error instead of its output, and `boxd_inspect(action="read_file", ...)` refuses files larger than 64 MiB.
+After `timeout` seconds, MindRoom cancels the exec stream so boxd terminates the command's remote process group; detached background processes outside that group may keep running.
+A command or code run with more than 64 MiB of combined stdout and stderr returns an error instead of its output, and `boxd_inspect(action="read_file", ...)` refuses files larger than 64 MiB.
 It fails to load when no API key is available, reporting `boxd API key is required.`
 
 | Option | Type | Default | Notes |
