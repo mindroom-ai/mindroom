@@ -72,6 +72,7 @@ if TYPE_CHECKING:
     from pathlib import Path
     from typing import Literal
 
+    from mindroom.config.database import ResolvedStoreDatabase
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.recovery import ChildToolEvidence
@@ -84,11 +85,15 @@ _PROMPT: dict[str, object] = {"prompt": "Say hi"}
 
 
 @pytest_asyncio.fixture
-async def stack(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[WorkflowStack]:
+async def stack(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    workflow_database: ResolvedStoreDatabase,
+) -> AsyncIterator[WorkflowStack]:
     """The harness with the real job runtime, scripted agents and one started run; no tool asks for approval."""
     monkeypatch.setattr(engine_module, "RECHECK_SECONDS", 0.05)
     monkeypatch.setattr(agent_nodes, "RECHECK_SECONDS", 0.05)
-    with workflow_stack(tmp_path, extra_tools=("workflow",), require_approval=()) as stack:
+    with workflow_stack(tmp_path, database=workflow_database, extra_tools=("workflow",), require_approval=()) as stack:
         await stack.open_jobs()
         stack.script_agents(monkeypatch)
         await stack.start()
@@ -354,7 +359,7 @@ async def test_failed_node_reruns_on_resume_as_a_new_job(
     if before_run:
         assert not model.requests
         assert DELEGATION_VETOED_KEY not in first.adapter
-        assert stack.store.tree_usage_entries(stack.run_id) == [{"cost_usd": None, "cost_unknown": True}]
+        assert stack.tree_usage_entries() == [{"cost_usd": None, "cost_unknown": True}]
     await stack.end_attempt(ScriptRunState.FAILED)
     await stack.resume(stack.run_id)
     stack.child_script(answer("ok"))
@@ -511,7 +516,7 @@ async def test_job_that_was_never_started_ends_its_call_as_safe_to_run_again(
     )
     assert "A resume runs it again" in str(stopped.value)
     assert _node_jobs(stack) == []
-    assert stack.store.tree_usage_entries(stack.run_id) == []
+    assert stack.tree_usage_entries() == []
     await stack.end_attempt(ScriptRunState.FAILED)
     await stack.resume(stack.run_id)
     stack.child_script(answer("second try"))
@@ -636,12 +641,12 @@ async def test_agent_whose_record_cannot_be_read_after_it_wrote_is_not_run_again
     assert (waited.claim is not None, waited.job.consumed) == (True, read == "finds nothing")
     await stack.jobs.release_wait(waited.job.job_id, waited.claim)
     unknown_spend = [{"cost_usd": 0.000014, "cost_unknown": True}]
-    assert stack.store.tree_usage_entries(stack.run_id) == unknown_spend
+    assert stack.tree_usage_entries() == unknown_spend
     await stack.end_attempt(ScriptRunState.FAILED)
     await stack.resume(stack.run_id)
     again = await stack.submit("@0", "agent", _PROMPT)
     assert (again.state, _node(stack).generation, stack.counting_tool.lines) == ("failed", 1, ["a"])
-    assert stack.store.tree_usage_entries(stack.run_id) == unknown_spend
+    assert stack.tree_usage_entries() == unknown_spend
 
 
 @pytest.mark.asyncio
@@ -684,7 +689,7 @@ async def test_continued_agent_with_missing_spent_run_is_not_safe_to_replay(
     if valid:
         assert await stack.result("@0", "agent", request) is True
         assert _node(stack).state is WorkflowNodeState.COMPLETED
-        assert unknown_spent in stack.store.tree_usage_entries(stack.run_id)
+        assert unknown_spent in stack.tree_usage_entries()
         return
 
     with pytest.raises(NodeFailed) as failed:
@@ -694,7 +699,7 @@ async def test_continued_agent_with_missing_spent_run_is_not_safe_to_replay(
         WorkflowNodeState.INDETERMINATE,
         SCHEMA_TURNS,
     )
-    assert unknown_spent in stack.store.tree_usage_entries(stack.run_id)
+    assert unknown_spent in stack.tree_usage_entries()
     await stack.end_attempt(ScriptRunState.FAILED)
     await stack.resume(stack.run_id)
     again = await stack.submit("@0", "agent", request)
@@ -716,7 +721,7 @@ async def test_veto_before_a_workflow_child_starts_records_no_spend(
     with pytest.raises(NodeFailed, match="Blocked by policy"):
         await stack.result("@0", "agent", _PROMPT)
     assert not model.requests
-    assert not stack.store.tree_usage_entries(stack.run_id)
+    assert not stack.tree_usage_entries()
 
 
 @pytest.mark.asyncio
@@ -739,7 +744,7 @@ async def test_job_that_was_started_and_is_gone_leaves_its_call_indeterminate(
     assert "job record is no longer retained" in str(receipt.error["message"])
     assert "A resume runs it again" not in str(receipt.error["message"])
     assert (_node(stack).state, _node(stack).generation) == (WorkflowNodeState.INDETERMINATE, 1)
-    assert stack.store.tree_usage_entries(stack.run_id) == [{"cost_usd": None, "cost_unknown": True}]
+    assert stack.tree_usage_entries() == [{"cost_usd": None, "cost_unknown": True}]
 
 
 @pytest.mark.asyncio
@@ -1117,14 +1122,14 @@ async def test_agent_whose_job_wrote_before_its_handle_was_stamped_is_not_run_ag
 
     assert _node(stack).state is WorkflowNodeState.INDETERMINATE
     unknown_spend = [{"cost_usd": None, "cost_unknown": True}]
-    assert stack.store.tree_usage_entries(stack.run_id) == unknown_spend
+    assert stack.tree_usage_entries() == unknown_spend
     monkeypatch.undo()
     await stack.resume(stack.run_id)
     stack.child_script(calls(tool_call("append", "two", line="once")), answer("recorded"))
     with pytest.raises(NodeFailed):
         await stack.result("@0", "agent", request)
     assert stack.counting_tool.lines == ["once"]
-    assert stack.store.tree_usage_entries(stack.run_id) == unknown_spend
+    assert stack.tree_usage_entries() == unknown_spend
 
 
 @pytest.mark.asyncio

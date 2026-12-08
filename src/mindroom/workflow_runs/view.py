@@ -153,11 +153,11 @@ class RunViews:
     _task: asyncio.Task[None] | None = None
     _loop: asyncio.AbstractEventLoop | None = None
 
-    def start(self) -> None:
+    async def start(self) -> None:
         """Follow the store's writes from now on, and show each run whose card does not say how it ended."""
         self._loop = asyncio.get_running_loop()
         self.engine.store.on_change = self._changed
-        for run_id in self.engine.store.unshown_runs():
+        for run_id in await asyncio.to_thread(self.engine.store.unshown_runs):
             self._mark(run_id)
         self._task = asyncio.create_task(self._serve(), name="workflow_views")
 

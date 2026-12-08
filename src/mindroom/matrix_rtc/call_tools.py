@@ -448,6 +448,7 @@ class _CallResponseTracker:
                     self.execution_identity,
                 ),
                 functools.partial(self._persist, state, spoken_text, original_status),
+                session_id=state.session_id,
             )
 
     def _pop(self, token: str | None) -> _CallAgentRunState | None:

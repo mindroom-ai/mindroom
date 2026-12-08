@@ -12,7 +12,6 @@ from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from functools import partial
-from pathlib import Path
 from sys import float_info
 from threading import Lock
 from time import monotonic
@@ -56,7 +55,11 @@ from mindroom.agent_loop.model_loop import (
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.ai import ai_response
 from mindroom.ai_run_metadata import ai_run_error_from_metadata
-from mindroom.background_tasks import run_coroutine_until_complete, wait_for_future_until_complete
+from mindroom.background_tasks import (
+    run_blocking_until_complete,
+    run_coroutine_until_complete,
+    wait_for_future_until_complete,
+)
 from mindroom.budgets.monitor import is_priced_model
 from mindroom.budgets.pricing import model_prices, price_run_usage
 from mindroom.budgets.run_budget import (
@@ -65,11 +68,12 @@ from mindroom.budgets.run_budget import (
     run_cost_budget_scope,
     validate_child_budget_fraction,
 )
+from mindroom.config.database import StoreDatabaseConfig
 from mindroom.constants import AI_RUN_METADATA_KEY
 from mindroom.delegation.lifecycle import detached_child_run_scope, running_child_run
 from mindroom.delegation.steering import MAX_STEERING_CHARS, SteeringMailbox
 from mindroom.entity_resolution import persist_offline_entity_accounts
-from mindroom.history.session_context import scope_session_database_path
+from mindroom.history.session_context import create_scope_session_storage, scope_session_database_path
 from mindroom.history.types import HistoryScope
 from mindroom.hooks.context import HookBindings
 from mindroom.hooks.registry import HookRegistryState
@@ -88,6 +92,7 @@ from mindroom.providers.model_http_client import aclose_model_http_client
 from mindroom.redaction import redact_sensitive_text
 from mindroom.response_turn import TurnSinks, detached_turn_context
 from mindroom.script_runs.manager import ScriptRunManagerError
+from mindroom.session_storage.agent_storage import session_database_settings
 from mindroom.tool_jobs.instances import background_runtime_scope
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.output_files import tool_workdir
@@ -108,6 +113,7 @@ from mindroom.workflow_runs.structured import SchemaError, check_schema, extract
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator
     from contextlib import AbstractContextManager
+    from pathlib import Path
     from types import TracebackType
 
     from pydantic import JsonValue
@@ -658,12 +664,12 @@ class _TurnControl:
         self.steering.seal()
 
 
-_OPEN_CONVERSATIONS: set[tuple[Path, str]] = set()
+_OPEN_CONVERSATIONS: set[tuple[Path | str, str]] = set()
 _OPEN_CONVERSATIONS_LOCK = Lock()
 
 
 @contextmanager
-def _reserve_conversation(database: Path, session_id: str) -> Iterator[None]:
+def _reserve_conversation(database: Path | str, session_id: str) -> Iterator[None]:
     """Keep one session owner per conversation, even on different event loops in this process."""
     key = database, session_id
     with _OPEN_CONVERSATIONS_LOCK:
@@ -686,16 +692,32 @@ async def _open_session(
     minimal: bool = False,
 ) -> _OpenSession:
     async with AsyncExitStack() as stack:
-        root = Path(stack.enter_context(headless_storage(storage)))
+        root = stack.enter_context(headless_storage(storage))
         config, paths, workdir, identity, local = validate(storage=root, temporary_storage=storage is None)
+        if storage is None and "postgres" in (config.session_storage.backend, config.workflow_runs.backend):
+            # Closing the invocation can delete its SQLite files, not rows in a shared database.
+            config = config.model_copy(
+                update={"session_storage": StoreDatabaseConfig(), "workflow_runs": StoreDatabaseConfig()},
+            )
         name = identity.agent_name
-        database = scope_session_database_path(
-            scope=HistoryScope(kind="team" if name in config.teams else "agent", scope_id=name),
-            config=config,
-            runtime_paths=paths,
-            execution_identity=identity,
-        )
-        stack.enter_context(_reserve_conversation(database.resolve(), session_id))
+        scope = HistoryScope(kind="team" if name in config.teams else "agent", scope_id=name)
+        if session_database_settings(paths, config).backend == "postgres":
+            store = await asyncio.to_thread(
+                create_scope_session_storage,
+                scope=scope,
+                config=config,
+                runtime_paths=paths,
+                execution_identity=identity,
+            )
+            database = store.identity_key
+        else:
+            database = scope_session_database_path(
+                scope=scope,
+                config=config,
+                runtime_paths=paths,
+                execution_identity=identity,
+            ).resolve()
+        stack.enter_context(_reserve_conversation(database, session_id))
         plugins = load_and_check_plugins(config, paths, identity, local, minimal=minimal)
         persist_offline_entity_accounts(config, paths)
         authority = await stack.enter_async_context(_requester_context(config, paths, identity, plugins=plugins))
@@ -801,9 +823,10 @@ class _RunTeamOptions(_RuntimeOptions, total=False):
 class HeadlessSession:
     """An async context manager for sequential, steerable turns in one headless conversation.
 
-    Omit storage for an invocation-owned temporary directory. An optional approval callback decides only the
-    foreground call it receives; it cannot pause a run for approval in another process. A cost limit counts known
-    spend across sends and their descendants. It is checked between requests, so in-flight calls can overshoot it.
+    Omit storage for invocation-local SQLite history and workflow runs in a temporary directory. Configured PostgreSQL
+    stores are used only with an explicit storage path. An optional approval callback decides only the foreground call
+    it receives; it cannot pause a run for approval in another process. A cost limit counts known spend across sends
+    and their descendants. It is checked between requests, so in-flight calls can overshoot it.
     """
 
     def __init__(
@@ -838,10 +861,10 @@ class HeadlessSession:
             validated_config,
             config,
             agent=agent,
-            config_dir=None if config_dir is None else Path(config_dir),
+            config_dir=config_dir,
             toolkits=toolkits,
             hooks=hooks,
-            workdir=None if workdir is None else Path(workdir),
+            workdir=workdir,
             requester_id=requester_id,
             minimal=minimal,
             session_id=self._session_id,
@@ -1440,10 +1463,10 @@ async def run_team(
             validated_config,
             config,
             agent=team,
-            config_dir=None if config_dir is None else Path(config_dir),
+            config_dir=config_dir,
             toolkits=toolkits,
             hooks=hooks,
-            workdir=None if workdir is None else Path(workdir),
+            workdir=workdir,
             requester_id=requester_id,
             minimal=False,
             session_id=session_id,
@@ -1536,14 +1559,14 @@ async def run_workflow(
     config: Mapping[str, Any],
     *,
     agent: str,
-    storage: Path,
-    config_dir: Path | None = None,
+    storage: str | Path,
+    config_dir: str | Path | None = None,
     toolkits: Sequence[Toolkit] | Mapping[str, Sequence[Toolkit]] = (),
     hooks: Sequence[HookCallback] = (),
     source: str | None = None,
     name: str | None = None,
     args: Mapping[str, JsonValue] | None = None,
-    workdir: Path | None = None,
+    workdir: str | Path | None = None,
     requester_id: str | None = None,
     request_headers: RequestHeadersSpec | None = None,
     max_concurrent: int = 16,
@@ -1590,6 +1613,6 @@ async def run_workflow(
                         wall_deadline=wall_deadline,
                         recover_storage=True,
                     ) as (run, store):
-                        return _workflow_result(run, store)
+                        return await run_blocking_until_complete(_workflow_result, run, store)
     except (ScriptRunManagerError, WorkflowRunStoreError) as exc:
         raise HeadlessConfigError([str(exc)]) from exc

@@ -7,6 +7,7 @@ from pathlib import Path
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from structlog.testing import capture_logs
 
 from mindroom import constants
 from mindroom.api import main
@@ -460,6 +461,34 @@ def test_connect_reports_provider_outage_without_saving(
     assert response.status_code == 502
     assert "HTTP 503" in response.json()["detail"]
     assert _credentials(client).load_credentials("openrouter") is None
+
+
+def test_connect_rejects_provider_redirect_without_saving(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A provider redirect is never followed or treated as verification."""
+    requests: list[str] = []
+
+    def redirect(request: httpx.Request) -> httpx.Response:
+        requests.append(str(request.url))
+        return httpx.Response(307, headers={"Location": "https://example.org/verify"})
+
+    _mock_provider(monkeypatch, redirect)
+
+    with capture_logs() as logs:
+        response = client.post(
+            "/api/provider-setup/connect",
+            json={"provider": "openrouter", "api_key": _OPENROUTER_KEY},
+        )
+
+    assert response.status_code == 502
+    assert requests == ["https://openrouter.ai/api/v1/key"]
+    assert "HTTP 307" in response.json()["detail"]
+    assert _credentials(client).load_credentials("openrouter") is None
+    assert any(log["event"] == "provider_key_check_failed" for log in logs)
+    assert _OPENROUTER_KEY not in response.text + caplog.text + repr(logs)
 
 
 def test_connect_rejects_blank_key_and_unknown_provider(client: TestClient) -> None:

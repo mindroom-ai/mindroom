@@ -14,6 +14,7 @@ import {
   oauthStatus,
   pressInDialog,
 } from "@/test/egressServiceTestKit";
+import { mockOAuthBroadcast } from "@/test/oauthBroadcast";
 import { Connections } from "./Connections";
 import type {
   AgentConnections,
@@ -410,6 +411,7 @@ beforeEach(() => installApi());
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 describe("connections", () => {
@@ -636,8 +638,9 @@ describe("connections", () => {
   });
 
   it.each([undefined, "account_required"])(
-    "completes service authorization with MCP availability %s",
+    "completes service authorization via broadcast with MCP availability %s",
     async (unavailableReason) => {
+      const broadcast = mockOAuthBroadcast();
       const popup = {
         closed: false,
         close: vi.fn(),
@@ -663,6 +666,7 @@ describe("connections", () => {
             provider: "mail",
             auth_url: "https://auth.example.com/start",
             completion_origin: window.location.origin,
+            flow_id: "mail-flow",
           });
         },
       });
@@ -676,22 +680,13 @@ describe("connections", () => {
         expect(popup.location.href).toBe("https://auth.example.com/start"),
       );
       connected = true;
-      act(() =>
-        window.dispatchEvent(
-          new MessageEvent("message", {
-            origin: window.location.origin,
-            source: popup as unknown as Window,
-            data: {
-              type: "mindroom-oauth",
-              provider: "mail",
-              status: "connected",
-            },
-          }),
-        ),
-      );
+      const statePath = "/api/connections/agents/personal/state";
+      const stateReads = requests(statePath);
+      act(() => broadcast.send("mail", "connected", "mail-flow"));
       expect(
         await screen.findByRole("button", { name: "Disconnect for Mail" }),
       ).toBeEnabled();
+      expect(requests(statePath)).toBe(stateReads + 1);
     },
   );
 
@@ -701,6 +696,8 @@ describe("connections", () => {
   ])(
     "reads the status once when the popup closes without answering, and treats connected=%s as the answer",
     async (connectedAfter, expectedButton) => {
+      const broadcast = mockOAuthBroadcast();
+      vi.spyOn(document, "hasFocus").mockReturnValue(true);
       const popup = {
         closed: false,
         close: vi.fn(),
@@ -720,6 +717,7 @@ describe("connections", () => {
             provider: "mail",
             auth_url: "https://auth.example.com/start",
             completion_origin: window.location.origin,
+            flow_id: "mail-flow",
           }),
       });
       render(<Connections />);
@@ -743,7 +741,15 @@ describe("connections", () => {
       // One read to decide; a connection also reloads the portal's own status.
       if (connectedAfter)
         expect(statusReads - readsBefore).toBeGreaterThanOrEqual(1);
-      else expect(statusReads - readsBefore).toBe(1);
+      else {
+        expect(statusReads - readsBefore).toBe(1);
+        // A COOP-severed popup can still finish after the watcher reported cancellation.
+        connected = true;
+        act(() => broadcast.send("mail", "connected", "mail-flow"));
+        expect(
+          await screen.findByRole("button", { name: "Disconnect for Mail" }),
+        ).toBeEnabled();
+      }
     },
   );
 

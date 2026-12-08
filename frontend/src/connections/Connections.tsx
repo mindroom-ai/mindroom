@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
+import { subscribeOAuthConnected } from "@/lib/oauthCompletion";
 import { ConnectedClients } from "./ConnectedClients";
 import { ConnectionsHeader } from "./ConnectionsHeader";
 import { AgentTable } from "./AgentTable";
@@ -105,7 +106,11 @@ export function Connections() {
   // An account change reloads every agent's state, whose API key counts can
   // depend on the same account, and the tool statuses together.
   const [refreshVersion, setRefreshVersion] = useState(0);
-  const refresh = () => setRefreshVersion((version) => version + 1);
+  const refresh = useCallback(
+    () => setRefreshVersion((version) => version + 1),
+    [],
+  );
+  useEffect(() => subscribeOAuthConnected(() => refresh()), [refresh]);
   const { agents, onAccountStatus } = useAgentStates(
     connections,
     refreshVersion,

@@ -786,6 +786,7 @@ async def test_reload_does_not_report_an_unclean_over_budget_drain(stack: Workfl
     await stack.until(lambda: len(model.requests) == 1)
     if blocker == "failed-agent":
         assert (await stack.submit(sibling, "agent", other_work)).state == "running"
+        await stack.until(lambda: len(model.requests) == 2)
     else:
         assert (await stack.submit(sibling, "sleep", {"seconds": 600})).state == "waiting"
 

@@ -19,7 +19,8 @@ import {
   withAgentExecutionScope,
 } from "@/lib/api";
 import { watchOAuthCompletion } from "@/lib/oauthCompletion";
-import {
+import type {
+  IntegrationConnectOptions,
   IntegrationProvider,
   IntegrationScope,
   IntegrationStatus,
@@ -52,6 +53,7 @@ export function oauthIntegrationProvider(
   providerId: string,
   displayName: string,
 ) {
+  const cancellationMessage = `${displayName} authorization was cancelled`;
   const url = (
     action: "connect" | "disconnect" | "status",
     scope?: IntegrationScope,
@@ -60,8 +62,12 @@ export function oauthIntegrationProvider(
   const post = async (
     action: "connect" | "disconnect",
     scope?: IntegrationScope,
+    signal?: AbortSignal,
   ) => {
-    const response = await fetch(url(action, scope), { method: "POST" });
+    const response = await fetch(url(action, scope), {
+      method: "POST",
+      signal,
+    });
     if (!response.ok) {
       throw new Error(
         await apiErrorMessageFromResponse(
@@ -76,7 +82,12 @@ export function oauthIntegrationProvider(
   const openAuthWindow = (
     authUrl: string,
     expectedCompletionOrigin: string,
+    flowId: string | null,
+    scope?: IntegrationScope,
+    signal?: AbortSignal,
+    options?: IntegrationConnectOptions,
   ): Promise<void> => {
+    if (signal?.aborted) throw new Error(cancellationMessage);
     const authWindow = window.open(authUrl, "_blank", "width=500,height=700");
     if (!authWindow) {
       throw new Error("OAuth popup was blocked");
@@ -85,21 +96,24 @@ export function oauthIntegrationProvider(
       watchOAuthCompletion(authWindow, {
         provider: () => providerId,
         expectedOrigin: () => expectedCompletionOrigin,
+        flowId: () => flowId,
         pollIntervalMs: 1000,
-        cancellationMessage: `${displayName} authorization was cancelled`,
+        signal,
+        timeoutMessage: `${displayName} authorization timed out. Try connecting again.`,
+        cancellationMessage,
+        confirmConnected: options?.reauthorize
+          ? undefined
+          : async () =>
+              (await integration.loadStatus(scope)).status === "connected",
         onSettled: (error) => {
-          if (error) {
-            reject(error);
-            return;
-          }
-          if (!authWindow.closed) authWindow.close();
-          resolve();
+          if (error) reject(error);
+          else resolve();
         },
       });
     });
   };
 
-  return {
+  const integration = {
     async loadStatus(scope?: IntegrationScope) {
       const fallback = `Failed to load ${displayName} OAuth status.`;
       try {
@@ -147,14 +161,23 @@ export function oauthIntegrationProvider(
       }
     },
 
-    async connect(scope?: IntegrationScope) {
-      const data = await (await post("connect", scope)).json();
+    async connect(
+      scope?: IntegrationScope,
+      signal?: AbortSignal,
+      options?: IntegrationConnectOptions,
+    ) {
+      if (signal?.aborted) throw new Error(cancellationMessage);
+      const data = await (await post("connect", scope, signal)).json();
       if (typeof data.auth_url !== "string" || data.auth_url.length === 0) {
         throw new Error(`Failed to connect ${displayName}`);
       }
       await openAuthWindow(
         data.auth_url,
         oauthCompletionOrigin(data.completion_origin),
+        typeof data.flow_id === "string" ? data.flow_id : null,
+        scope,
+        signal,
+        options,
       );
     },
 
@@ -162,6 +185,7 @@ export function oauthIntegrationProvider(
       await post("disconnect", scope);
     },
   } satisfies IntegrationProvider;
+  return integration;
 }
 
 /** A provider card whose OAuth provider shares its ID. */

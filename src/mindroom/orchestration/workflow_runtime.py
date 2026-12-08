@@ -17,7 +17,7 @@ from mindroom.workflow_runs.agent_nodes import AgentRuntime
 from mindroom.workflow_runs.engine import WorkflowEngine
 from mindroom.workflow_runs.recovery import recover_runs
 from mindroom.workflow_runs.start import workflow_limits
-from mindroom.workflow_runs.store import WorkflowRunStore
+from mindroom.workflow_runs.store import open_workflow_run_store
 from mindroom.workflow_runs.view import RunViews
 
 if TYPE_CHECKING:
@@ -52,7 +52,7 @@ class WorkflowRuntimeLifecycle:
         self.engine.served_by = self._served_by
         self.script_runtime.after_reconcile = self._maintain
         if self.views is not None:
-            self.views.start()
+            await self.views.start()
 
     async def _maintain(self) -> None:
         """Settle the runs whose attempts ended, then delete the runs that ended before the script runtime's retention.
@@ -70,7 +70,7 @@ class WorkflowRuntimeLifecycle:
                 cutoff = datetime.now(UTC) - timedelta(seconds=self.script_runtime.retention_seconds)
                 # A report that a job has not saved as its own end is kept, also while nobody can say which those are.
                 undelivered = undelivered_workflow_jobs(paths)
-                await asyncio.to_thread(self.engine.store.prune, utc_timestamp(cutoff), undelivered)
+                await asyncio.to_thread(self.engine.store.prune, utc_timestamp(cutoff), undelivered, keep_headless=True)
         except Exception:
             logger.exception("workflow_maintenance_pass_failed")
 
@@ -134,8 +134,7 @@ def build_workflow_runtime(
     reply_open: Callable[[str, str, str], Awaitable[bool]] | None = None,
 ) -> WorkflowRuntimeLifecycle:
     """Construct the workflow store, beside the script store, and the engine on the script runtime's manager and broker."""
-    control_root = script_runtime.store.database_path.parents[1]
-    store = WorkflowRunStore(control_root / "workflow_runs" / "workflow_runs.sqlite3")
+    store = open_workflow_run_store(script_runtime.runtime_paths, config=script_runtime.config_provider())
     engine = WorkflowEngine(store, script_runtime.manager, script_runtime.broker)
 
     def client(account: str) -> nio.AsyncClient | None:

@@ -691,7 +691,7 @@ async def compact_skills(
             opaque,
             opaque_bytes,
             identity=identity,
-            on_usage=partial(record_system_usage, runtime_paths=runtime_paths, kind="skill_learning"),
+            on_usage=partial(record_system_usage, runtime_paths=runtime_paths, config=config, kind="skill_learning"),
         )
         result.summary = redact_sensitive_text(plan.summary, max_length=500)
         result.diff = _diff(markdown.content, plan.skill_md)

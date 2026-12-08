@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, cast
 from mindroom.ai import run_delegated_child_response
 from mindroom.ai_policy import entity_ai_policy_scope
 from mindroom.ai_run_metadata import merge_usage, prior_usage_by_run, turn_usage
+from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.budgets.limits import remaining_cost_usd, validate_max_cost_usd
 from mindroom.budgets.pricing import model_prices, price_provider_calls, price_run_usage
 from mindroom.budgets.run_budget import (
@@ -465,7 +466,7 @@ def _prepare_turn_spec(
     return target, child, spec
 
 
-def _owning_job(run: WorkflowRun, *, store: WorkflowRunStore, jobs: ToolJobRuntime) -> BackgroundJob | None:
+async def _owning_job(run: WorkflowRun, *, store: WorkflowRunStore, jobs: ToolJobRuntime) -> BackgroundJob | None:
     """Find the owning job, walking nested runs when needed."""
     current: WorkflowRun | None = run
     seen: set[str] = set()
@@ -477,7 +478,7 @@ def _owning_job(run: WorkflowRun, *, store: WorkflowRunStore, jobs: ToolJobRunti
         if current.parent_run_id is None:
             break
         try:
-            current = store.get_run(current.parent_run_id)
+            current = await asyncio.to_thread(store.get_run, current.parent_run_id)
         except ValueError:
             break
     return None
@@ -526,6 +527,7 @@ async def launch_child(
     correction_cap_usd: float | None = None,
     made: bool = False,
     follow_up: DelegationChild | None = None,
+    session: WorkflowNode | None = None,
     jobs: ToolJobRuntime | None = None,
 ) -> WorkflowNode:
     """Start the job of one agent turn of *run* in its owner's live context, and return the node with its handle.
@@ -548,7 +550,9 @@ async def launch_child(
     if isinstance(context, str) or runtime is None:
         raise AgentNodeError(context if isinstance(context, str) else NO_AGENTS)
     store, job_runtime = engine.store, jobs or runtime.jobs
-    session = store.get_node(run.run_id, node.session_key) if node.session_key else None
+    session = session or (
+        await asyncio.to_thread(store.get_node, run.run_id, node.session_key) if node.session_key else None
+    )
     source = session.request if session is not None else node.request
     raw_turn = node.request.get("turn", 1)
     first_turn = node.kind != "turn" or (isinstance(raw_turn, int) and not isinstance(raw_turn, bool) and raw_turn == 1)
@@ -565,9 +569,8 @@ async def launch_child(
         prompt = f"{first_prompt(node)}\n\n{correction}"
     source_kind, silent = None, False
     if isinstance(context, ToolRuntimeContext):
-        if (owning := _owning_job(run, store=store, jobs=job_runtime)) is not None and (
-            (owning.source_kind, owning.silent) != (context.source_kind, context.silent)
-        ):
+        owning = await _owning_job(run, store=store, jobs=job_runtime)
+        if owning is not None and ((owning.source_kind, owning.silent) != (context.source_kind, context.silent)):
             context = replace(context, source_kind=owning.source_kind, silent=owning.silent)
         source_kind, silent = context.source_kind, context.silent
 
@@ -1099,6 +1102,7 @@ async def dispatch_agent(
     *,
     timeout: float | None,  # noqa: ASYNC109 - seconds of work the turn gets, not a call deadline.
     follow_up: DelegationChild | None = None,
+    session: WorkflowNode | None = None,
 ) -> NodeReceipt:
     """Start the job of an agent node and wait for it as the engine's own task; a refusal is the node's end.
 
@@ -1107,7 +1111,15 @@ async def dispatch_agent(
     node is tried again.
     """
     try:
-        node = await launch_child(engine, run, node, run.epoch, timeout=timeout, follow_up=follow_up)
+        node = await launch_child(
+            engine,
+            run,
+            node,
+            run.epoch,
+            timeout=timeout,
+            follow_up=follow_up,
+            session=session,
+        )
     except AgentNodeError as exc:
         # Nothing ran. The node is saved already when the job runtime refused the job it names.
         return await engine.refuse_dispatch(node, run.epoch, {"kind": "refused", "message": str(exc)})
@@ -1115,7 +1127,7 @@ async def dispatch_agent(
         # The start failed in some other way, or the request was cancelled. A node that names its job already
         # is settled from that job, which ran nothing if it never started; the request itself fails, and the
         # script's SDK sends it again.
-        saved = engine.store.get_node(run.run_id, node.key)
+        saved = await run_blocking_until_complete(engine.store.get_node, run.run_id, node.key)
         if saved is not None and saved.generation == node.generation and saved.handle is not None:
             wait_for_agent(engine, run, saved, run.epoch)
         raise
@@ -1274,10 +1286,10 @@ async def _correct(
     One that may not start is the node's end, which is returned. While that cannot be decided the turn waits,
     or raises `ScriptRuntimeUnavailableError` without *block*.
     """
-    saved = engine.store.get_node(node.run_id, node.key)
+    saved = await asyncio.to_thread(engine.store.get_node, node.run_id, node.key)
     current = saved.handle if saved is not None and saved.generation == node.generation else None
     handle = current or cast("DispatchHandle", node.handle)
-    session = engine.store.get_node(run.run_id, node.session_key) if node.session_key else None
+    session = await asyncio.to_thread(engine.store.get_node, run.run_id, node.session_key) if node.session_key else None
     source = session.request if session is not None else node.request
     cap = validate_max_cost_usd(source.get("max_cost_usd"))
     if cap is not None:
@@ -1290,11 +1302,8 @@ async def _correct(
     while True:
         left = handle.work_left if handle.work_until is None else max(0.0, handle.work_until - time.time())
         try:
-            reason = await asyncio.to_thread(
-                budget_exceeded,
-                engine.store,
-                engine.store.get_run(node.run_id),
-            )
+            current_run = await asyncio.to_thread(engine.store.get_run, node.run_id)
+            reason = await asyncio.to_thread(budget_exceeded, engine.store, current_run)
             if reason is not None:
                 mark_workflow_budget_stopped(run.run_id)
                 stopped: Outcome = WorkflowNodeState.CANCELLED, None, {"kind": "cancelled", "message": reason}
@@ -1309,6 +1318,7 @@ async def _correct(
                 correction=correction,
                 correction_cap_usd=cap,
                 made=made,
+                session=session,
             )
         except ScriptRuntimeUnavailableError:
             if not block:
@@ -1346,16 +1356,16 @@ async def node_waits(
     await engine.notify(node.run_id)
 
 
-def node_prompt(engine: WorkflowEngine, run_id: str, key: str | None, generation: int | None) -> str | None:
+async def node_prompt(engine: WorkflowEngine, run_id: str, key: str | None, generation: int | None) -> str | None:
     """Return the prompt of the agent call that is *generation* of the node at *key*, while it waits for its agent.
 
     None once the call has an outcome, was replaced, or went with its run: nothing waits for its job any more.
     """
-    node = engine.store.get_node(run_id, key) if key else None
+    node = await asyncio.to_thread(engine.store.get_node, run_id, key) if key else None
     live = node is not None and node.generation == generation and node.state in LIVE_NODE_STATES
     if live and (runtime := engine.agents()) is not None:
         # A Stop of the run's own job ends the run at its next pass: until then nothing of the run goes on.
-        owner = engine.store.get_run(run_id).job_id
+        owner = (await asyncio.to_thread(engine.store.get_run, run_id)).job_id
         job = runtime.jobs.retained_job(owner) if owner is not None else None
         live = job is None or job.status not in _STOPPED_JOB_STATUSES
     if node is None or not live or not isinstance(node.request.get("prompt"), str):

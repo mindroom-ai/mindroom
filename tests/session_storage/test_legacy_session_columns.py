@@ -28,12 +28,12 @@ from mindroom.constants import resolve_runtime_paths
 from mindroom.history.types import HistoryScope
 from mindroom.session_storage import legacy_session_columns, preflight
 from mindroom.session_storage.agent_storage import create_state_storage, prepare_conversation_database
+from mindroom.session_storage.codec import decoded_mapping
 from mindroom.session_storage.legacy_agno3_conversion import migrate_conversation_storage
 from mindroom.session_storage.legacy_conversion_backup import ConversionSpaceError, leave_write_ahead_log
 from mindroom.session_storage.legacy_session_columns import _BACKUP_SUFFIX
 from mindroom.session_storage.preflight import session_storage_preflight
 from mindroom.session_storage.schema import LOG_VERSION, SESSION_COLUMNS, TableNames
-from mindroom.session_storage.store import decoded_mapping
 from mindroom.usage.storage import SYSTEM_USAGE_OWNER, SYSTEM_USAGE_STORAGE_NAME
 from tests.session_storage.layout_3_readers import observe_database
 from tests.storage_oracle.determinism import deterministic

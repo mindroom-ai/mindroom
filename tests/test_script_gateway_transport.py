@@ -3,15 +3,20 @@
 from __future__ import annotations
 
 import ast
+import errno
 import json
 import socket
+import ssl
 import subprocess
 import sys
 import threading
+import traceback
 from contextlib import contextmanager
+from http.client import BadStatusLine, IncompleteRead, RemoteDisconnected
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import TYPE_CHECKING
+from urllib.error import URLError
 
 import pytest
 
@@ -376,15 +381,50 @@ def test_http_error_parses_payload_detail_and_sent_bytes(
     assert err.reason
 
 
-def test_unreachable_gateway_raises_transport_error(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Connection failures translate to GatewayTransportError."""
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        unused_port = sock.getsockname()[1]
-    _configure(monkeypatch, tmp_path, gateway_url=f"http://127.0.0.1:{unused_port}/api/script-gateway")
+@pytest.mark.parametrize(
+    ("failure", "diagnosis"),
+    [
+        (lambda secret: URLError(TimeoutError(secret)), "URLError / TimeoutError (timed out)"),
+        (
+            lambda secret: URLError(ConnectionRefusedError(errno.ECONNREFUSED, secret)),
+            "URLError / ConnectionRefusedError (ECONNREFUSED)",
+        ),
+        (lambda secret: OSError(errno.EHOSTUNREACH, secret), "OSError (EHOSTUNREACH)"),
+        (lambda secret: socket.gaierror(socket.EAI_AGAIN, secret), "gaierror (DNS lookup failed)"),
+        (lambda secret: ssl.SSLError(secret), "SSLError (TLS error)"),
+        (RemoteDisconnected, "RemoteDisconnected"),
+        (BadStatusLine, "BadStatusLine"),
+        (lambda secret: IncompleteRead(secret.encode(), 20), "IncompleteRead"),
+        (URLError, "URLError / unclassified failure"),
+    ],
+)
+def test_transport_errors_classify_without_printing_raw_cause(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    failure: Callable[[str], Exception],
+    diagnosis: str,
+) -> None:
+    """Even the full traceback must omit URL, request data and raw exception text."""
+    url = "https://private.example/gateway"
+    token_path = _configure(monkeypatch, tmp_path, gateway_url=url)
+    transport = ScriptGatewayTransport(timeout_seconds=5.0)
+    canaries = [_TOKEN, str(token_path), url, "private-header", "private-body", "private-path"]
+    timeouts: list[float] = []
 
-    with pytest.raises(GatewayTransportError):
-        ScriptGatewayTransport(timeout_seconds=2.0).request_json("GET", "run")
+    def fail(*_args: object, timeout: float) -> None:
+        timeouts.append(timeout)
+        raise failure("\n".join(canaries))
+
+    monkeypatch.setattr(transport._opener, "open", fail)
+    header, body, path = canaries[-3:]
+    for options in ({}, {"timeout_seconds": 0.25}):
+        with pytest.raises(GatewayTransportError) as caught:
+            transport.request_json("POST", path, body, headers={"X-Test": header}, **options)
+        assert str(caught.value) == f"Script gateway transport failed: {diagnosis}"
+        assert caught.value.__cause__ is None
+        traceback_text = "".join(traceback.format_exception(caught.value))
+        assert all(canary not in traceback_text for canary in canaries)
+    assert timeouts == [5.0, 0.25]
 
 
 @pytest.mark.parametrize("raw_body", [b"not json", b"\xff\xfe"])

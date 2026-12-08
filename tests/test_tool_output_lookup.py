@@ -259,7 +259,7 @@ def test_lookup_uses_one_sqlite_snapshot(store: ConversationStore, monkeypatch: 
     with closing(sqlite3.connect(store.path)) as connection:
         assert connection.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
     _seed(store, _run("a", _result("a")), marks={"a": 2})
-    real_connect = store_module._connect_read_only_by_name
+    real_connect = store_module.connect_read_only_by_name
     commits: list[int] = []
 
     def connect(path: Path) -> sqlite3.Connection | None:
@@ -274,7 +274,7 @@ def test_lookup_uses_one_sqlite_snapshot(store: ConversationStore, monkeypatch: 
         connection.set_authorizer(before_query)
         return connection
 
-    monkeypatch.setattr(store_module, "_connect_read_only_by_name", connect)
+    monkeypatch.setattr(store_module, "connect_read_only_by_name", connect)
     assert _lookup(store, "call-a")[0] == "ok"
     assert commits
     assert _lookup(store, "call-a") == _MISS

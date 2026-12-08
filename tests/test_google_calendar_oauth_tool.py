@@ -5,12 +5,15 @@
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 from datetime import datetime
-from typing import TYPE_CHECKING
-from unittest.mock import MagicMock
+from typing import TYPE_CHECKING, Literal
+from unittest.mock import MagicMock, call
 
 import pytest
 from google.oauth2.credentials import Credentials as GoogleOAuthCredentials
+from googleapiclient.errors import HttpError
+from httplib2 import Response
 
 from mindroom import constants
 from mindroom import tools as _mindroom_tools  # noqa: F401  # registers built-in tool metadata
@@ -26,6 +29,7 @@ from tests.oauth_test_utils import publish_oauth_credentials
 
 if TYPE_CHECKING:
     from pathlib import Path
+    from typing import Any
 
 
 def _runtime_paths(tmp_path: Path, extra_env: dict[str, str] | None = None) -> constants.RuntimePaths:
@@ -86,6 +90,11 @@ def test_google_calendar_public_method_returns_structured_connect_instruction(tm
     assert result["provider"] == "google_calendar"
     assert "/api/oauth/google_calendar/authorize?connect_token=" in result["connect_url"]
 
+    result = _invite(tool)
+
+    assert result["oauth_connection_required"] is True
+    assert result["provider"] == "google_calendar"
+
 
 def test_google_calendar_loads_tokens_from_oauth_service(tmp_path: Path) -> None:
     credentials_manager = CredentialsManager(tmp_path / "credentials")
@@ -124,6 +133,7 @@ def test_google_calendar_default_config_enables_write_methods(tmp_path: Path) ->
     assert set(toolkit_offers(tool, "google_calendar_write").parameters["properties"]["action"]["enum"]) == {
         "create_event",
         "update_event",
+        "add_attendees",
         "delete_event",
         "quick_add_event",
         "move_event",
@@ -151,6 +161,7 @@ def test_google_calendar_allow_update_enables_write_methods(tmp_path: Path) -> N
     assert set(toolkit_offers(tool, "google_calendar_write").parameters["properties"]["action"]["enum"]) == {
         "create_event",
         "update_event",
+        "add_attendees",
         "delete_event",
         "quick_add_event",
         "move_event",
@@ -198,6 +209,7 @@ def test_google_calendar_allow_update_false_overrides_explicit_write_flags(tmp_p
         allow_update=False,
         create_event=True,
         update_event=True,
+        add_attendees=True,
         delete_event=True,
         quick_add_event=True,
         move_event=True,
@@ -403,10 +415,14 @@ def test_google_calendar_explicit_none_toggles_disable_operations(tmp_path: Path
         credentials_manager=CredentialsManager(tmp_path / "credentials"),
         creds=_write_capable_calendar_creds(),
         create_event=None,
+        add_attendees=False,
     )
     offered = toolkit_offers(partial_write_tool, "google_calendar_write")
     assert "create_event" not in offered.parameters["properties"]["action"]["enum"]
     assert "update_event" in offered.parameters["properties"]["action"]["enum"]
+    assert "add_attendees" not in offered.parameters["properties"]["action"]["enum"]
+    assert {"occurrence_start", "send_updates"}.isdisjoint(offered.parameters["properties"])
+    assert "disabled" in json.loads(partial_write_tool.google_calendar_write(action="add_attendees"))["error"]
     assert "disabled" in json.loads(partial_write_tool.google_calendar_write(action="create_event"))["error"]
 
 
@@ -455,3 +471,325 @@ def test_google_calendar_default_max_results_caps_provider_requests_at_20(tmp_pa
     event_max_results = [call.kwargs["maxResults"] for call in service.events.return_value.list.call_args_list]
     assert event_max_results == [20, 20]
     assert service.calendarList.return_value.list.call_args.kwargs["maxResults"] == 20
+
+
+@pytest.fixture
+def calendar_events(tmp_path: Path) -> tuple[GoogleCalendarTools, MagicMock]:
+    tool = GoogleCalendarTools(
+        runtime_paths=_runtime_paths(tmp_path),
+        credentials_manager=CredentialsManager(tmp_path / "credentials"),
+        creds=_write_capable_calendar_creds(),
+    )
+    service = MagicMock()
+    tool.service = service
+    events = service.events.return_value
+    events.patch.return_value.headers = {}
+    return tool, events
+
+
+def _invite(tool: GoogleCalendarTools, **overrides: Any) -> dict[str, Any]:  # noqa: ANN401
+    arguments = {"action": "add_attendees", "event_id": "event", "attendees": ["guest@example.com"], **overrides}
+    return json.loads(tool.google_calendar_write(**arguments))
+
+
+@pytest.mark.parametrize("policy", [None, "none", "all", "externalOnly"])
+def test_add_attendees_merges_without_replacing_guest_metadata(
+    calendar_events: tuple[GoogleCalendarTools, MagicMock],
+    policy: Literal["none", "all", "externalOnly"] | None,
+) -> None:
+    tool, events = calendar_events
+    guest = {
+        "email": "Owner@example.com",
+        "displayName": "Owner",
+        "responseStatus": "accepted",
+        "optional": True,
+        "comment": "I'll be there",
+        "additionalGuests": 1,
+        "organizer": True,
+        "resource": False,
+    }
+    existing = [guest, {"id": "room", "resource": True}]
+    target = {"etag": '"v1"', "attendees": existing, "recurringEventId": "series"}
+    events.get.return_value.execute.return_value = target
+    before = deepcopy(target)
+    merged = [*before["attendees"], {"email": "New@example.com"}, {"email": "Last@example.com"}]
+    updated = {**target, "attendees": merged, "etag": '"v2"'}
+    events.patch.return_value.execute.return_value = updated
+
+    result = _invite(
+        tool,
+        event_id="instance",
+        send_updates=policy,
+        attendees=[
+            " owner@example.com ",
+            "New@example.com",
+            "OWNER@example.com",
+            "new@example.com",
+            "Last@example.com",
+        ],
+    )
+
+    events.get.assert_called_once_with(calendarId="primary", eventId="instance")
+    events.instances.assert_not_called()
+    events.patch.assert_called_once_with(
+        calendarId="primary",
+        eventId="instance",
+        body={"attendees": merged},
+        sendUpdates=policy or "none",
+    )
+    assert events.patch.return_value.headers == {"If-Match": '"v1"'}
+    assert events.patch.call_args.kwargs["body"]["attendees"][0] is not guest
+    assert target == before
+    assert result == {
+        "event": updated,
+        "target_event_id": "instance",
+        "added_attendees": ["New@example.com", "Last@example.com"],
+        "skipped_attendees": ["owner@example.com", "new@example.com"],
+        "send_updates": policy or "none",
+        "updated": True,
+    }
+
+
+def test_add_attendees_noop_does_not_patch_or_notify(calendar_events: tuple[GoogleCalendarTools, MagicMock]) -> None:
+    tool, events = calendar_events
+    target = {"etag": '"v1"', "attendees": [{"email": "Guest@example.com"}], "recurrence": ["RRULE:FREQ=DAILY"]}
+    events.get.return_value.execute.return_value = target
+
+    assert _invite(
+        tool,
+        event_id="series",
+        attendees=["guest@example.com", "GUEST@example.com"],
+        send_updates="all",
+    ) == {
+        "event": target,
+        "target_event_id": "series",
+        "added_attendees": [],
+        "skipped_attendees": ["guest@example.com"],
+        "send_updates": "none",
+        "updated": False,
+    }
+    events.instances.assert_not_called()
+    events.patch.assert_not_called()
+
+
+@pytest.mark.parametrize("scenario", ["merge", "already added", "persistent conflict"])
+def test_add_attendees_retries_one_precondition_failure(
+    calendar_events: tuple[GoogleCalendarTools, MagicMock],
+    scenario: str,
+) -> None:
+    tool, events = calendar_events
+    fresh_guests = [{"email": "Concurrent@example.com", "responseStatus": "accepted"}]
+    if scenario == "already added":
+        fresh_guests.append({"email": "GUEST@example.com"})
+    fresh = {"etag": '"v2"', "attendees": fresh_guests}
+    events.get.return_value.execute.side_effect = [{"etag": '"v1"'}, fresh]
+    conflict = HttpError(Response({"status": "412"}), b"Precondition Failed")
+    first, retry = MagicMock(headers={}), MagicMock(headers={})
+    first.execute.side_effect = conflict
+    merged = [*fresh_guests, {"email": "guest@example.com"}]
+    updated = {"etag": '"v3"', "attendees": merged}
+    retry.execute.return_value = updated
+    if scenario == "persistent conflict":
+        retry.execute.side_effect = conflict
+    events.patch.side_effect = [first, retry]
+
+    result = _invite(tool, send_updates="all")
+
+    assert events.get.call_args_list == [call(calendarId="primary", eventId="event")] * 2
+    assert first.headers == {"If-Match": '"v1"'}
+    first.execute.assert_called_once_with()
+    if scenario == "already added":
+        assert events.patch.call_count == 1
+        assert result == {
+            "event": fresh,
+            "target_event_id": "event",
+            "added_attendees": [],
+            "skipped_attendees": ["guest@example.com"],
+            "send_updates": "none",
+            "updated": False,
+        }
+    else:
+        assert events.patch.call_count == 2
+        events.patch.assert_called_with(
+            calendarId="primary",
+            eventId="event",
+            body={"attendees": merged},
+            sendUpdates="all",
+        )
+        assert retry.headers == {"If-Match": '"v2"'}
+        retry.execute.assert_called_once_with()
+        if scenario == "persistent conflict":
+            assert "412" in result["error"]
+        else:
+            assert result["event"] == updated
+            assert result["added_attendees"] == ["guest@example.com"]
+            assert result["updated"] is True
+
+
+@pytest.mark.parametrize("after_conflict", [False, True])
+@pytest.mark.parametrize(
+    ("event", "error"),
+    [
+        ({"etag": '"v1"', "status": "cancelled"}, "cancelled"),
+        ({"etag": '"v1"', "attendeesOmitted": True}, "omitted"),
+        ({}, "etag"),
+        ({"etag": " "}, "etag"),
+    ],
+)
+def test_add_attendees_refuses_unsafe_target(
+    calendar_events: tuple[GoogleCalendarTools, MagicMock],
+    event: dict[str, object],
+    error: str,
+    after_conflict: bool,
+) -> None:
+    tool, events = calendar_events
+    events.get.return_value.execute.side_effect = [{"etag": '"v0"'}, event] if after_conflict else [event]
+    events.patch.return_value.execute.side_effect = HttpError(Response({"status": "412"}), b"Precondition Failed")
+
+    result = _invite(tool)
+
+    assert error in result["error"]
+    assert events.patch.call_count == int(after_conflict)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "error"),
+    [
+        ({"event_id": " "}, "event_id"),
+        ({"attendees": None}, "attendees"),
+        ({"attendees": []}, "attendees"),
+        ({"attendees": "guest@example.com"}, "attendees"),
+        ({"attendees": [None]}, "attendees"),
+        ({"attendees": ["good@example.com", "not-an-email"]}, "email"),
+        ({"attendees": ["Name <guest@example.com>"]}, "email"),
+        ({"send_updates": ""}, "send_updates"),
+        ({"send_updates": "external"}, "send_updates"),
+        ({"occurrence_start": "2026-02-30"}, "occurrence_start"),
+        ({"occurrence_start": "2026-06-12T25:00:00Z"}, "occurrence_start"),
+        ({"notify_attendees": False}, "notify_attendees"),
+        ({"title": ""}, "title"),
+        ({"start_date": "2026-06-12"}, "start_date"),
+        ({"add_google_meet_link": False}, "add_google_meet_link"),
+        ({"action": "update_event", "send_updates": "none"}, "send_updates"),
+        ({"action": "delete_event", "occurrence_start": "2026-06-12"}, "occurrence_start"),
+    ],
+)
+def test_add_attendees_validates_arguments_before_google_requests(
+    calendar_events: tuple[GoogleCalendarTools, MagicMock],
+    kwargs: dict[str, Any],
+    error: str,
+) -> None:
+    tool, events = calendar_events
+    assert error in _invite(tool, **kwargs)["error"]
+    assert events.mock_calls == []
+
+
+@pytest.mark.parametrize(
+    ("occurrence_start", "original", "different_original", "query_start"),
+    [
+        (
+            "2026-06-12T16:00:00Z",
+            {"dateTime": "2026-06-12T09:00:00-07:00"},
+            {"dateTime": "2026-06-12T09:00:00Z"},
+            "2026-06-12T16:00:00+00:00",
+        ),
+        (
+            "2026-06-12T09:00:00",
+            {"dateTime": "2026-06-12T16:00:00Z"},
+            {"date": "2026-06-12"},
+            "2026-06-12T16:00:00+00:00",
+        ),
+        ("2026-06-12", {"date": "2026-06-12"}, {"dateTime": "2026-06-12T00:00:00Z"}, "2026-06-12"),
+    ],
+)
+def test_add_attendees_resolves_moved_occurrence_across_pages_and_reads_canonical_instance(
+    calendar_events: tuple[GoogleCalendarTools, MagicMock],
+    occurrence_start: str,
+    original: dict[str, str],
+    different_original: dict[str, str],
+    query_start: str,
+) -> None:
+    tool, events = calendar_events
+    master = {"recurrence": ["RRULE:FREQ=WEEKLY"], "start": {**original, "timeZone": "America/Los_Angeles"}}
+    existing = {"email": "canonical@example.com", "responseStatus": "tentative"}
+    events.get.return_value.execute.side_effect = [master, {"etag": '"instance-etag"', "attendees": [existing]}]
+    # Moved from Friday to Monday, outside a one-day window around the original start.
+    moved_start = {field: value.replace("2026-06-12", "2026-06-15") for field, value in original.items()}
+    events.instances.return_value.execute.side_effect = [
+        {
+            "items": [{"id": "wrong", "start": original, "originalStartTime": different_original}],
+            "nextPageToken": "next",
+        },
+        {"items": [{"id": "instance", "start": moved_start, "originalStartTime": original}]},
+    ]
+    events.patch.return_value.execute.return_value = {"id": "instance"}
+
+    result = _invite(tool, event_id="series", occurrence_start=occurrence_start)
+
+    assert result["target_event_id"] == "instance"
+    assert events.get.call_args_list == [
+        call(calendarId="primary", eventId=event_id) for event_id in ("series", "instance")
+    ]
+    filters = {"calendarId": "primary", "eventId": "series", "originalStart": query_start, "showDeleted": True}
+    assert events.instances.call_args_list == [call(**filters), call(**filters, pageToken="next")]
+    events.patch.assert_called_once_with(
+        calendarId="primary",
+        eventId="instance",
+        body={"attendees": [existing, {"email": "guest@example.com"}]},
+        sendUpdates="none",
+    )
+    assert events.patch.return_value.headers == {"If-Match": '"instance-etag"'}
+
+
+@pytest.mark.parametrize(
+    ("master", "occurrence_start", "error"),
+    [
+        ({}, "2026-06-12", "series master"),
+        ({"recurrence": ["RRULE:FREQ=DAILY"], "recurringEventId": "parent"}, "2026-06-12", "series master"),
+        ({"recurrence": ["RRULE:FREQ=DAILY"]}, "2026-06-12T09:00:00", "offset"),
+        (
+            {"recurrence": ["RRULE:FREQ=DAILY"], "start": {"timeZone": "America/Los_Angeles"}},
+            "2026-11-01T01:30:00",
+            "ambiguous",
+        ),
+        (
+            {"recurrence": ["RRULE:FREQ=DAILY"], "start": {"timeZone": "America/Los_Angeles"}},
+            "2026-03-08T02:30:00",
+            "nonexistent",
+        ),
+    ],
+)
+def test_add_attendees_rejects_invalid_occurrence_target(
+    calendar_events: tuple[GoogleCalendarTools, MagicMock],
+    master: dict[str, object],
+    occurrence_start: str,
+    error: str,
+) -> None:
+    tool, events = calendar_events
+    events.get.return_value.execute.return_value = master
+    result = _invite(tool, event_id="event", occurrence_start=occurrence_start)
+    assert error in result["error"]
+    events.instances.assert_not_called()
+    events.patch.assert_not_called()
+
+
+@pytest.mark.parametrize("scenario", ["no match", "multiple", "cancelled"])
+def test_add_attendees_requires_exactly_one_active_occurrence(
+    calendar_events: tuple[GoogleCalendarTools, MagicMock],
+    scenario: str,
+) -> None:
+    tool, events = calendar_events
+    events.get.return_value.execute.return_value = {"recurrence": ["RRULE:FREQ=DAILY"]}
+    match = {"id": "instance", "originalStartTime": {"date": "2026-06-12"}}
+    pages = {
+        "no match": [{"items": [{**match, "originalStartTime": {"date": "2026-06-13"}}]}],
+        "multiple": [{"items": [match], "nextPageToken": "next"}, {"items": [{**match, "id": "other"}]}],
+        "cancelled": [{"items": [{**match, "status": "cancelled"}]}],
+    }
+    events.instances.return_value.execute.side_effect = pages[scenario]
+
+    result = _invite(tool, event_id="series", occurrence_start="2026-06-12")
+
+    assert scenario in result["error"].lower()
+    events.get.assert_called_once_with(calendarId="primary", eventId="series")
+    events.patch.assert_not_called()

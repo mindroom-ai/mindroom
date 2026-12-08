@@ -41,6 +41,7 @@ def migrate_ingestion_progress(
     translate_markers: _MarkerTranslator,
     *,
     blockers: list[str] | None = None,
+    defer: bool = False,
 ) -> int:
     """Convert the legacy progress files, resolving graphs only once a file needs migration."""
     pending = [] if blockers is None else blockers
@@ -55,6 +56,13 @@ def migrate_ingestion_progress(
 
     migrated = 0
     for path, state, legacy in _legacy_graphs(directory, pending):
+        if defer:
+            pending.append(
+                f"knowledge_graph: could not read {path}"
+                if state is None
+                else f"knowledge_graph: start with session_storage.backend=sqlite to convert {path}",
+            )
+            continue
         history = sum(entry.old_marker for entry in legacy.values())
         active = (state is None or history > 0) and is_active(path.stem)
         if state is None:

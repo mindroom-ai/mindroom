@@ -6,14 +6,14 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
-from mindroom.budgets.pricing import format_cost_usd, run_cost_usd
+from mindroom.budgets.pricing import format_cost_usd, run_cost_summary
 from mindroom.constants import (
     AI_RUN_METADATA_KEY,
     AI_RUN_METADATA_VERSION,
     PRIOR_USAGE_BY_RUN_METADATA_KEY,
     PRIOR_USAGE_RUN_METADATA_KEY,
 )
-from mindroom.delegation.cost import merge_by_key, received_subagent_cost_usd, stored_by_id
+from mindroom.delegation.cost import merge_by_key, received_cost_breakdown, received_reply_cost_unknown, stored_by_id
 from mindroom.llm.messages import is_own_model_message
 from mindroom.llm.usage import RunMetrics
 from mindroom.model_usage import (
@@ -41,7 +41,7 @@ __all__ = [
     "ReplyUsage",
     "ai_run_error_from_metadata",
     "ai_run_extra_content_from_metadata",
-    "ai_run_metrics_fields",
+    "ai_run_metrics_summary",
     "build_ai_run_metadata_content",
     "build_prepared_history_metadata_content",
     "build_streaming_ai_run_metadata_content",
@@ -415,23 +415,24 @@ def build_streaming_ai_run_metadata_content(config: Config, model_name: str) -> 
 PROVISIONAL_METRIC_KEYS = ("usage", "cost", "context", "tools")
 
 
-def ai_run_metrics_fields(
+def ai_run_metrics_summary(
     *,
     config: Config,
     model_name: str,
-    model: str | None,
-    model_provider: str | None,
-    answering_model_name: str | None,
+    model: str | None = None,
+    model_provider: str | None = None,
+    answering_model_name: str | None = None,
     prices: Mapping[tuple[str, str], PricedModel],
-    metrics: RunMetrics | None,
-    prior_usage: Sequence[RunMetrics],
-    messages: Sequence[Message] | None,
-    prepared_history: PreparedHistoryState | None,
+    metrics: RunMetrics | None = None,
+    prior_usage: Sequence[RunMetrics] = (),
+    messages: Sequence[Message] | None = None,
+    prepared_history: PreparedHistoryState | None = None,
     prepared_context_tokens: int | None = None,
-    subagents_usd: float | None,
-    include_duration: bool,
-) -> dict[str, Any]:
-    """Build the shared ``model``, ``usage``, ``cost``, and ``context`` fields for provisional and terminal payloads."""
+    subagents_usd: float | None = None,
+    include_duration: bool = False,
+    workflows_usd: float | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """Build shared reply metrics and report whether any of the reply's own spend is unpriced."""
     total_metrics = turn_usage(prior_usage, metrics)
     resolved_model_name = answering_model_name or model_name
     model_config = config.models.get(resolved_model_name)
@@ -453,12 +454,19 @@ def ai_run_metrics_fields(
         ).to_wire(include_duration=include_duration)
     ):
         fields["usage"] = usage
-    cost = run_cost_usd(total_metrics, model_provider=model_provider, model_id=model_id, prices=prices)
+    cost, own_cost_unknown = run_cost_summary(
+        total_metrics,
+        model_provider=model_provider,
+        model_id=model_id,
+        prices=prices,
+    )
     cost_payload: dict[str, str] = {}
     if cost is not None:
         cost_payload["usd"] = format_cost_usd(cost)
     if subagents_usd is not None:
         cost_payload["subagents_usd"] = format_cost_usd(subagents_usd)
+    if workflows_usd is not None:
+        cost_payload["workflows_usd"] = format_cost_usd(workflows_usd)
     if cost_payload:
         fields["cost"] = cost_payload
     context = _reply_context_tokens_from_messages(
@@ -471,7 +479,7 @@ def ai_run_metrics_fields(
     )
     if context_payload := _build_context_payload(context, model_config):
         fields["context"] = context_payload
-    return fields
+    return fields, own_cost_unknown
 
 
 def build_terminal_note_ai_run_metadata_content(
@@ -494,9 +502,11 @@ def build_terminal_note_ai_run_metadata_content(
         payload["model"] = dict(resolved_model)
     if provisional is not None:
         if "workflow_run_id" in provisional:
-            for key in ("run_id", "session_id", "workflow_run_id", "cost_unknown"):
+            for key in ("run_id", "session_id", "workflow_run_id"):
                 if key in provisional:
                     payload[key] = provisional[key]
+        if "cost_unknown" in provisional:
+            payload["cost_unknown"] = provisional["cost_unknown"]
         for key in PROVISIONAL_METRIC_KEYS:
             value = provisional.get(key)
             if isinstance(value, Mapping):
@@ -537,29 +547,35 @@ def build_ai_run_metadata_content(
     `context_run` is the run whose last own model request's context the reply reports: the reply's run, or a team's
     leader run, whose members' requests each held a context of their own.
     `prices` maps recorded (provider, model ID) identities to prices for the reply's cost, which covers the reply's own
-    model requests. What the subagent turns whose results the turn received cost is published beside it, read from the
-    turn running in this context when this builds: an approval resume makes its builder before its calls run.
+    model requests. Subagent and workflow spend is published beside it, read from the turn running in this context
+    when this builds: an approval resume makes its builder before its calls run.
     """
+    subagents_usd, workflows_usd = received_cost_breakdown()
+    metrics_payload, own_cost_unknown = ai_run_metrics_summary(
+        config=config,
+        model_name=model_name,
+        model=model,
+        model_provider=model_provider,
+        answering_model_name=answering_model_name,
+        prices=prices,
+        metrics=metrics,
+        prior_usage=prior_usage,
+        messages=context_run.messages if context_run is not None else None,
+        prepared_history=prepared_history,
+        subagents_usd=subagents_usd,
+        workflows_usd=workflows_usd,
+        include_duration=True,
+    )
     payload: dict[str, Any] = {
         "version": AI_RUN_METADATA_VERSION,
         "run_id": run_id,
         "session_id": session_id,
         "status": status.value.lower(),
-        **ai_run_metrics_fields(
-            config=config,
-            model_name=model_name,
-            model=model,
-            model_provider=model_provider,
-            answering_model_name=answering_model_name,
-            prices=prices,
-            metrics=metrics,
-            prior_usage=prior_usage,
-            messages=context_run.messages if context_run is not None else None,
-            prepared_history=prepared_history,
-            subagents_usd=received_subagent_cost_usd(),
-            include_duration=True,
-        ),
+        **metrics_payload,
     }
+    has_cost = "cost" in payload
+    if (own_cost_unknown and has_cost) or received_reply_cost_unknown(has_cost=has_cost):
+        payload["cost_unknown"] = True
     if prepared_history is not None:
         payload.update(_prepared_history_payload(prepared_history))
     payload["tools"] = {"count": tool_count}

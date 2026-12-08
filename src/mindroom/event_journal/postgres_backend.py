@@ -15,6 +15,8 @@ from typing import TYPE_CHECKING, Any, LiteralString, cast
 import psycopg
 from psycopg.rows import dict_row
 
+from mindroom.postgres_utils import default_keepalive_kwargs
+
 from .offloading import ThreadOffload, settled
 from .schema import POSTGRES_DIALECT, SchemaDialect, render
 from .upgrades import upgrade_schema
@@ -40,16 +42,6 @@ _HOLD_SERVER_KEEPALIVES: tuple[LiteralString, ...] = (
     "SET tcp_keepalives_interval = 10",
     "SET tcp_keepalives_count = 3",
 )
-# Every connection's client side. A connection cut off without a reset fails
-# within a minute instead of blocking until TCP gives up, and the keepalive
-# traffic keeps a middlebox from expiring an idle connection.
-_CLIENT_KEEPALIVES: dict[str, Any] = {
-    "keepalives": 1,
-    "keepalives_idle": 30,
-    "keepalives_interval": 10,
-    "keepalives_count": 3,
-    "tcp_user_timeout": 60_000,
-}
 
 
 def _statement(sql: str) -> LiteralString:
@@ -151,8 +143,8 @@ class PostgresBackend:
         except BaseException:
             backend._writer.close()
             raise
-        backend._pool = [backend._connect() for _ in range(_POOL_SIZE)]
-        backend._recovery_reader = backend._connect()
+        backend._pool = [backend._connect(read_only=True) for _ in range(_POOL_SIZE)]
+        backend._recovery_reader = backend._connect(read_only=True)
         backend._writes = WriteQueue(
             apply=backend._apply_write,
             offload=backend._offload,
@@ -169,11 +161,16 @@ class PostgresBackend:
                 self._readers.put_nowait(connection)
         return self._readers
 
-    def _connect(self) -> psycopg.Connection[tuple[Any, ...]]:
+    def _connect(self, *, read_only: bool = False) -> psycopg.Connection[tuple[Any, ...]]:
         # The row factory is chosen per cursor rather than per connection: it
         # is the only place both psycopg and the type checker agree on the
         # resulting row type.
-        return psycopg.connect(self.database_url, autocommit=False, **_CLIENT_KEEPALIVES)
+        connection = psycopg.connect(self.database_url, autocommit=False, **default_keepalive_kwargs(self.database_url))
+        if read_only:
+            # Put both modes in every BEGIN, independent of the server or role defaults.
+            connection.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
+            connection.read_only = True
+        return connection
 
     def _create_schema(self) -> None:
         with self._writer.cursor(row_factory=dict_row) as cursor:
@@ -192,7 +189,9 @@ class PostgresBackend:
         return await self._writes.write(operation)
 
     def _apply_write(self, operations: list[Operation[Any]]) -> list[WriteOutcome]:
-        """Commit queued writes in one transaction, each in a savepoint so one that fails rolls back alone."""
+        """Commit queued writes together, using savepoints only when failures must be isolated."""
+        if len(operations) == 1:
+            return [self._apply_single(operations[0])]
         try:
             with self._writer.cursor(row_factory=dict_row) as cursor:
                 outcomes = [self._apply_one(cursor, operation) for operation in operations]
@@ -202,11 +201,36 @@ class PostgresBackend:
         self._writer.commit()
         return outcomes
 
+    def _apply_single(self, operation: Operation[Any]) -> WriteOutcome:
+        try:
+            with self._writer.cursor(row_factory=dict_row) as cursor:
+                transaction = _PostgresTransaction(cursor)
+                result = operation(transaction)
+        except Exception as error:
+            if self._writer.broken:
+                raise
+            self._writer.rollback()
+            return WriteOutcome(error=error)
+        except BaseException:
+            self._writer.rollback()
+            raise
+        # A callback can swallow a SQL error; COMMIT would silently roll back its writes.
+        if self._writer.info.transaction_status == psycopg.pq.TransactionStatus.INERROR:
+            self._writer.rollback()
+            return WriteOutcome(
+                error=psycopg.errors.InFailedSqlTransaction(
+                    "current transaction is aborted, commands ignored until end of transaction block",
+                ),
+            )
+        self._writer.commit()
+        return WriteOutcome(result=result, signals=tuple(transaction.signals))
+
     def _apply_one(self, cursor: psycopg.Cursor[dict[str, Any]], operation: Operation[Any]) -> WriteOutcome:
         cursor.execute("SAVEPOINT journal_write")
         transaction = _PostgresTransaction(cursor)
         try:
             result = operation(transaction)
+            cursor.execute("RELEASE SAVEPOINT journal_write")
         except Exception as error:
             if self._writer.broken:
                 # The error took the connection, and the batch with it.
@@ -214,7 +238,6 @@ class PostgresBackend:
             cursor.execute("ROLLBACK TO SAVEPOINT journal_write")
             cursor.execute("RELEASE SAVEPOINT journal_write")
             return WriteOutcome(error=error)
-        cursor.execute("RELEASE SAVEPOINT journal_write")
         return WriteOutcome(result=result, signals=tuple(transaction.signals))
 
     async def read[T](self, operation: Operation[T]) -> T:
@@ -255,10 +278,9 @@ class PostgresBackend:
         connection: psycopg.Connection[tuple[Any, ...]],
         operation: Operation[T],
     ) -> T:
-        """Run one read so all its statements see the snapshot its first one took, as READ COMMITTED does not."""
+        """Run one read in the connection's REPEATABLE READ, READ ONLY transaction."""
         try:
             with connection.cursor(row_factory=dict_row) as cursor:
-                cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
                 return operation(_PostgresTransaction(cursor))
         finally:
             connection.rollback()
@@ -294,7 +316,7 @@ class PostgresBackend:
         key = int.from_bytes(hashlib.sha256(identity.encode()).digest()[:8], "big", signed=True)
 
         def take() -> psycopg.Connection[tuple[Any, ...]] | None:
-            session = psycopg.connect(self.database_url, autocommit=True, **_CLIENT_KEEPALIVES)
+            session = psycopg.connect(self.database_url, autocommit=True, **default_keepalive_kwargs(self.database_url))
             try:
                 for statement in _HOLD_SERVER_KEEPALIVES:
                     session.execute(statement)

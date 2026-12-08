@@ -73,6 +73,7 @@ if TYPE_CHECKING:
     from pathlib import Path
     from typing import Any
 
+    from mindroom.config.database import ResolvedStoreDatabase
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.cost import DirectChildRun
@@ -105,11 +106,15 @@ def _wire(turn: _Turn, stack: WorkflowStack) -> ToolRuntimeContext:
 
 
 @pytest_asyncio.fixture
-async def direct(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[tuple[_Turn, WorkflowStack]]:
+async def direct(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    workflow_database: ResolvedStoreDatabase,
+) -> AsyncIterator[tuple[_Turn, WorkflowStack]]:
     """Use the real reply, job and workflow stores; tests play the workflow process over its existing gateway seam."""
     monkeypatch.setattr(manager, "background_script_supervision_supported", lambda: True)
     turn = await _turn(tmp_path / "bot", monkeypatch, streaming=True, scripts={"default": []}, tools=("workflow",))
-    with workflow_stack(tmp_path / "workflow") as stack:
+    with workflow_stack(tmp_path / "workflow", database=workflow_database) as stack:
         _wire(turn, stack)
         await stack.open_jobs()
         try:
@@ -185,7 +190,7 @@ async def test_reply_owned_watch_workflow_persists_restrictions_for_its_child(
     stack.script_agents(monkeypatch, provider=pipeline_provider)
     task = await _start(turn, stack, restrictions=restrictions)
     try:
-        with closing(WorkflowRunStore(stack.store.database_path)) as reopened:
+        with closing(WorkflowRunStore.from_database(stack.database, sqlite_path=stack.store.database_path)) as reopened:
             run = reopened.get_run(stack.run_id)
         assert run.job_id is None
         assert run.turn_restrictions == stack.attempt.turn_restrictions == restrictions
@@ -274,7 +279,7 @@ async def test_parallel_and_nested_attempt_evidence_is_not_billed_to_reply(
     payload = _payload(turn)
     assert not telemetry.cost_unknown
     assert "cost_unknown" not in payload
-    assert "usd" not in payload["cost"]
+    assert payload["cost"] == {"workflows_usd": "0.000028"}
     assert "model" not in payload
     storage = turn.runner.deps.state_writer.create_storage(stack.context.execution_identity)
     assert telemetry.run_id is not None
@@ -360,7 +365,7 @@ async def test_workflow_settles_attempt_cost_once(
     stack.script_agents(monkeypatch, provider=pipeline_provider)
     task = await _start(turn, stack)
     assert await stack.result("@0", "agent", {"prompt": "Work."}, {"name": "draft"}) == "Done."
-    [entry] = stack.store.tree_usage_entries(stack.run_id)
+    [entry] = stack.tree_usage_entries()
     [attempt] = entry["provider_calls"]
     cost = input_tokens / 1_000_000
     assert attempt.get("cost_usd") == (cost if input_tokens else None)
@@ -404,7 +409,7 @@ async def test_workflow_reply_keeps_gemini_provisional_spend_and_redacts_node_na
     label = f"Review api_key={sample}"
     key, meta = ("@0", {"name": label}) if named else (f"{label}@0", {})
     assert await stack.result(key, "agent", {"prompt": "Work."}, meta) == "Done."
-    [entry] = stack.store.tree_usage_entries(stack.run_id)
+    [entry] = stack.tree_usage_entries()
     assert entry["cost_usd"] == pytest.approx(0.12)
     assert entry["tool_calls"] == 1
     assert entry["cost_unknown"] is True
@@ -413,6 +418,50 @@ async def test_workflow_reply_keeps_gemini_provisional_spend_and_redacts_node_na
     assert report.subagents_cost_usd == pytest.approx(Decimal("0.12"))
     assert [call.cost_usd for call in report.provider_calls] == [0.10, 0.02]
     assert {call.node_name for call in report.provider_calls} == {"Review api_key=***redacted***"}
+
+
+async def test_direct_reply_includes_its_script_resume_but_not_an_independent_one(
+    direct: tuple[_Turn, WorkflowStack],
+) -> None:
+    """The reply counts its script's start and resume, but not another turn taking their run."""
+    turn, stack = direct
+    _, ended = _planner(turn)
+    task = await _start(turn, stack)
+    outer = stack.run_id
+    node = await stack.submit("@0", "tool", tool_args("workflow", "workflow_write", action="start", source=_SOURCE))
+    inner = await _nested(stack, outer)
+    stack.store.add_usage(inner.run_id, "@0", 1, 1, 1, {"cost_usd": 0.25, "tokens": {"input_tokens": 7}})
+    await _report(stack, inner.run_id, "Nested result.")
+    assert (await stack.settled(node)).state == "completed"
+
+    resume = tool_args("workflow", "workflow_write", action="resume", run_id=inner.run_id)
+    resumed = await stack.submit("@1", "tool", resume)
+    await stack.until(lambda: stack.store.get_run(inner.run_id).state is WorkflowRunState.RUNNING)
+    stack.store.add_usage(inner.run_id, "@0", 2, 1, 2, {"cost_usd": 0.125, "tokens": {"input_tokens": 11}})
+    await _report(stack, inner.run_id, "Resumed by the outer script.")
+    assert (await stack.settled(resumed)).state == "completed"
+
+    async with asyncio.TaskGroup() as tasks:
+        independent = tasks.create_task(stack.call("workflow_write", action="resume", run_id=inner.run_id, depth=1))
+        await stack.until(lambda: stack.store.get_run(inner.run_id).state is WorkflowRunState.RUNNING)
+        stack.store.add_usage(
+            inner.run_id,
+            "@0",
+            3,
+            1,
+            3,
+            {"cost_usd": 0.5, "cost_unknown": True, "tokens": {"input_tokens": 19}},
+        )
+        await _report(stack, inner.run_id, "Resumed independently.")
+    assert independent.result() == "Resumed independently."
+
+    report = await _finish_and_read_run(stack, task, ended)
+    assert report.subagents_cost_usd == Decimal("0.375")
+    assert report.tokens == TokenCounts(input_tokens=18)
+    assert not report.cost_unknown
+    payload = _payload(turn)
+    assert payload["cost"] == {"workflows_usd": "0.375"}
+    assert "cost_unknown" not in payload
 
 
 @pytest.mark.parametrize("entry_flag", [True, False], ids=["ledger-flag", "unpriced-attempt"])
@@ -620,7 +669,7 @@ async def test_minimal_workflow_agent_accounts_for_its_direct_cli_delegation(
     [call] = delegated.provider_calls
     assert call.workflow_run_id is None
     expected = {call.provider_attempt_id, *(item.provider_attempt_id for item in record.provider_calls)}
-    [usage_entry] = [entry for entry in stack.store.tree_usage_entries(stack.run_id) if "provider_calls" in entry]
+    [usage_entry] = [entry for entry in stack.tree_usage_entries() if "provider_calls" in entry]
     assert {item["provider_attempt_id"] for item in usage_entry["provider_calls"]} == expected
     assert usage_entry["tokens"]["input_tokens"] == 13
     report = await _finish_and_read_run(stack, task, ended)

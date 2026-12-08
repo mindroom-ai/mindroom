@@ -31,7 +31,11 @@ from mindroom.hooks.types import EVENT_TOOL_RESULT_TRANSFORM
 from mindroom.llm.errors import ProviderError
 from mindroom.orchestration.workflow_runtime import WorkflowRuntimeLifecycle
 from mindroom.script_runs.broker import ScriptBrokerAuthenticationError, ScriptToolCallRequest, _shell_exit_completes
-from mindroom.script_runs.launch_contract import digest_arguments
+from mindroom.script_runs.launch_contract import (
+    WORKFLOW_FINISH_ACK_LOST_EXIT_CODE,
+    WORKFLOW_GATEWAY_UNREACHABLE_EXIT_CODE,
+    digest_arguments,
+)
 from mindroom.script_runs.manager import ScriptRunLimits
 from mindroom.script_runs.models import (
     ScriptCallRecord,
@@ -935,6 +939,42 @@ async def test_failed_exit_after_a_success_report_fails_the_run(stack: WorkflowS
 
     run = await stack.engine.wait(stack.run_id)
     assert (run.state, run.error) == (WorkflowRunState.FAILED, "Segmentation fault")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("exit_code", "reported", "report_error"),
+    [
+        (WORKFLOW_FINISH_ACK_LOST_EXIT_CODE, True, None),
+        (WORKFLOW_FINISH_ACK_LOST_EXIT_CODE, True, "saved failure"),
+        (WORKFLOW_FINISH_ACK_LOST_EXIT_CODE, False, None),
+        (WORKFLOW_GATEWAY_UNREACHABLE_EXIT_CODE, False, None),
+    ],
+)
+async def test_gateway_retry_exit_only_honors_a_saved_report_for_lost_finish_ack(
+    stack: WorkflowStack,
+    exit_code: int,
+    reported: bool,
+    report_error: str | None,
+) -> None:
+    """Otherwise the attempt fails and preserves its terminal diagnostic after noisy stdout."""
+    if reported:
+        result = None if report_error else "done"
+        await nodes_module.finish(stack.engine, stack.attempt, result=result, error=report_error)
+    diagnostic = "Script gateway reconnect deadline exhausted: URLError / TimeoutError (timed out)"
+    output = f"{'x' * 5000}\n{diagnostic}"
+    await stack.scripts.end(stack.attempt.run_id, ScriptRunState.FAILED, output=output, exit_code=exit_code)
+    await stack.settle()
+
+    run = await stack.engine.wait(stack.run_id)
+    if reported and exit_code == WORKFLOW_FINISH_ACK_LOST_EXIT_CODE:
+        expected = WorkflowRunState.COMPLETED if report_error is None else WorkflowRunState.FAILED
+        assert (run.state, run.error) == (expected, report_error)
+    else:
+        assert run.state == WorkflowRunState.FAILED
+        assert run.error is not None
+        assert run.error.endswith(f"\n{diagnostic}")
+        assert len(run.error) == 4096
 
 
 @pytest.mark.asyncio

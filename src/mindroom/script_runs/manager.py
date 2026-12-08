@@ -385,6 +385,7 @@ class ScriptRunManager:
         resource_profile: ScriptResourceProfileName | None = None,
         limits: ScriptRunLimits | None = None,
         workflow_run_id: str | None = None,
+        fresh_attempt: bool = False,
         run_id: str | None = None,
         script_check_rule_uid: str | None = None,
         max_runtime_seconds: int | None = None,
@@ -393,6 +394,7 @@ class ScriptRunManager:
 
         With *workflow_run_id* or *script_check_rule_uid*, placement follows workflow_placement, launch grants stay
         empty (live tools are checked per call), and the run is hidden from plain-script listings and limits.
+        A workflow's *fresh_attempt* opts into a shorter initial gateway handshake.
         """
         try:
             run_kind = script_run_kind(workflow_run_id, script_check_rule_uid)
@@ -482,6 +484,7 @@ class ScriptRunManager:
                 run=run,
                 source=source_bytes,
                 token=token,
+                fresh_attempt=fresh_attempt and run_kind == "workflow",
                 max_concurrent_runs=effective_limits.max_concurrent_runs,
                 worker_spec=worker_spec,
             )
@@ -536,6 +539,7 @@ class ScriptRunManager:
         run: ScriptRunRecord,
         source: bytes,
         token: str,
+        fresh_attempt: bool,
         max_concurrent_runs: int,
         worker_spec: WorkerSpec | None,
     ) -> ScriptRunRecord:
@@ -559,12 +563,19 @@ class ScriptRunManager:
                 if created.cancel_requested_at is not None:
                     return await self._complete_cancel_before_spawn(created)
                 if worker_spec is None:
-                    return await self._launch_local(context, run=run, source=source, token=token)
+                    return await self._launch_local(
+                        context,
+                        run=run,
+                        source=source,
+                        token=token,
+                        fresh_attempt=fresh_attempt,
+                    )
                 return await self._launch_worker(
                     context,
                     run=run,
                     source=source,
                     token=token,
+                    fresh_attempt=fresh_attempt,
                     worker_spec=worker_spec,
                 )
             except _AmbiguousLaunchError as exc:
@@ -798,6 +809,7 @@ class ScriptRunManager:
         run: ScriptRunRecord,
         source: bytes,
         token: str,
+        fresh_attempt: bool,
         worker_spec: WorkerSpec,
     ) -> ScriptRunRecord:
         backend = self.worker_backend
@@ -816,7 +828,14 @@ class ScriptRunManager:
             return await self._complete_cancel_before_spawn(assigned)
         workspace = _worker_workspace(context, worker)
         await self._record_snapshot_locator(run, workspace)
-        await asyncio.to_thread(_write_snapshot, workspace, run.run_id, source=source, token=token)
+        await asyncio.to_thread(
+            _write_snapshot,
+            workspace,
+            run.run_id,
+            source=source,
+            token=token,
+            fresh_attempt=fresh_attempt,
+        )
         ready = await asyncio.to_thread(self.store.get_run, run.run_id)
         if ready.cancel_requested_at is not None:
             return await self._complete_cancel_before_spawn(ready)
@@ -890,6 +909,7 @@ class ScriptRunManager:
         run: ScriptRunRecord,
         source: bytes,
         token: str,
+        fresh_attempt: bool,
     ) -> ScriptRunRecord:
         workspace = await asyncio.to_thread(context.agent_workspace_root, create=True)
         await self._record_snapshot_locator(run, workspace)
@@ -899,6 +919,7 @@ class ScriptRunManager:
             run.run_id,
             source=source,
             token=token,
+            fresh_attempt=fresh_attempt,
         )
         ready = await asyncio.to_thread(self.store.get_run, run.run_id)
         if ready.cancel_requested_at is not None:
@@ -1323,8 +1344,15 @@ def _snapshot_locator(storage_root: Path, workspace: Path, run_id: str) -> str:
         raise ScriptRunManagerError(msg) from exc
 
 
-def _write_snapshot(workspace: Path, run_id: str, *, source: bytes, token: str) -> ScriptSnapshot:
-    """Publish one run's source and capability in a fresh directory below the workspace."""
+def _write_snapshot(
+    workspace: Path,
+    run_id: str,
+    *,
+    source: bytes,
+    token: str,
+    fresh_attempt: bool = False,
+) -> ScriptSnapshot:
+    """Publish one run's launch snapshot in a fresh directory below the workspace."""
     relative_dir = launch_contract.snapshot_dir(run_id)
     workspace.mkdir(parents=True, exist_ok=True)
     with open_directory_within_root(workspace, relative_dir.parent, create=True, mode=0o700) as parent_fd:
@@ -1333,6 +1361,8 @@ def _write_snapshot(workspace: Path, run_id: str, *, source: bytes, token: str) 
     capability_path = relative_dir / launch_contract.CAPABILITY_FILE_NAME
     write_file_within_root(workspace, source_path, source, exclusive=True)
     write_file_within_root(workspace, capability_path, token.encode("utf-8"), exclusive=True)
+    if fresh_attempt:
+        write_file_within_root(workspace, relative_dir / launch_contract.FRESH_ATTEMPT_FILE_NAME, b"", exclusive=True)
     return ScriptSnapshot(root=workspace, source=workspace / source_path, capability=workspace / capability_path)
 
 

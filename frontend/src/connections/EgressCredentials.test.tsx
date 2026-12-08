@@ -1,4 +1,5 @@
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -19,6 +20,7 @@ import {
   ruleSummaries,
   storedLimit,
 } from "@/test/egressServiceTestKit";
+import { mockOAuthBroadcast } from "@/test/oauthBroadcast";
 import { EgressCredentials } from "./EgressCredentials";
 import type {
   AuthoredEgressService,
@@ -87,6 +89,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 /** The page with every agent opened, as their rows start closed. */
@@ -326,7 +329,8 @@ describe("egress credentials page", () => {
     ).toBeInTheDocument();
   });
 
-  it("reloads the listing after an account is connected and disconnected", async () => {
+  it.each([true, false])("refreshes on broadcast (local=%s)", async (local) => {
+    const broadcast = mockOAuthBroadcast();
     let connected = false;
     const popup = {
       closed: false,
@@ -342,7 +346,8 @@ describe("egress credentials page", () => {
         return json({
           provider: "github",
           auth_url: "https://github.com/login/oauth/authorize",
-          completion_origin: "https://portal.example.com",
+          completion_origin: window.location.origin,
+          flow_id: "github-flow",
         });
       if (path.endsWith("/disconnect")) {
         connected = false;
@@ -370,27 +375,25 @@ describe("egress credentials page", () => {
       });
     });
     await renderPage();
-    fireEvent.click(
-      await screen.findByRole("button", {
-        name: "Connect GitHub for Agent Keys for GitHub",
-      }),
-    );
-    await waitFor(() =>
-      expect(popup.location.href).toBe(
-        "https://github.com/login/oauth/authorize",
-      ),
-    );
+    if (local) {
+      fireEvent.click(
+        await screen.findByRole("button", {
+          name: "Connect GitHub for Agent Keys for GitHub",
+        }),
+      );
+      await waitFor(() =>
+        expect(popup.location.href).toBe(
+          "https://github.com/login/oauth/authorize",
+        ),
+      );
+    }
     connected = true;
-    window.dispatchEvent(
-      new MessageEvent("message", {
-        origin: "https://portal.example.com",
-        source: popup as unknown as Window,
-        data: {
-          type: "mindroom-oauth",
-          provider: "github",
-          status: "connected",
-        },
-      }),
+    act(() =>
+      broadcast.send(
+        "github",
+        "connected",
+        local ? "github-flow" : "other-flow",
+      ),
     );
     expect(await screen.findByText("octocat")).toBeInTheDocument();
     expect(

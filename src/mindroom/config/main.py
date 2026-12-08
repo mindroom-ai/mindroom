@@ -38,6 +38,7 @@ from mindroom.config.approval import ToolApprovalConfig
 from mindroom.config.auth import AuthorizationConfig
 from mindroom.config.budgets import BudgetsConfig  # noqa: TC001
 from mindroom.config.calls import CallsConfig, CascadedCallProfile, LiveCallProfile
+from mindroom.config.database import DatabaseDefaultsConfig, StoreDatabaseConfig
 from mindroom.config.egress_broker import EgressBrokerConfig
 from mindroom.config.email_invites import EmailInvitesConfig
 from mindroom.config.judgment import DEFAULT_JUDGMENT, DISABLED_JUDGMENT, JudgmentConfig, LLMJudgmentConfig
@@ -361,6 +362,7 @@ class Config(BaseModel):
     _personal_agent_call_agents: dict[str, str] = PrivateAttr(default_factory=dict)
     _generated_agent_dumps: dict[str, dict[str, Any]] = PrivateAttr(default_factory=dict)
     _generated_agents: dict[str, GeneratedAgentInfo] = PrivateAttr(default_factory=dict)
+    _reserved_created_agent_names: frozenset[str] = PrivateAttr(default=frozenset())
     _personal_agents_added_agents_section: bool = PrivateAttr(default=False)
 
     egress_broker: EgressBrokerConfig = Field(
@@ -465,6 +467,18 @@ class Config(BaseModel):
     event_journal: EventJournalConfig = Field(
         default_factory=EventJournalConfig,
         description="Durable Matrix event-journal store",
+    )
+    database: DatabaseDefaultsConfig = Field(
+        default_factory=DatabaseDefaultsConfig,
+        description="Shared PostgreSQL defaults for session storage and workflow runs (not the event journal)",
+    )
+    session_storage: StoreDatabaseConfig = Field(
+        default_factory=StoreDatabaseConfig,
+        description="Session storage database settings, pinned at startup",
+    )
+    workflow_runs: StoreDatabaseConfig = Field(
+        default_factory=StoreDatabaseConfig,
+        description="Workflow run database settings, pinned at startup",
     )
     matrix_sync: MatrixSyncConfig = Field(
         default_factory=MatrixSyncConfig,
@@ -1204,6 +1218,15 @@ class Config(BaseModel):
         self._personal_agent_instances = instances
         self._personal_agent_call_templates = call_templates
         self._personal_agent_call_agents = call_agents
+
+    def record_reserved_created_agent_names(self, names: frozenset[str]) -> None:
+        """Retain names reserved by the roster, including created agents skipped during expansion."""
+        self._reserved_created_agent_names = names
+
+    @property
+    def reserved_created_agent_names(self) -> frozenset[str]:
+        """Names that cannot belong to future personal agents, even when absent from config.agents."""
+        return self._reserved_created_agent_names
 
     def record_generated_agents(self, generated: dict[str, GeneratedAgentInfo], *, added_agents_section: bool) -> None:
         """Keep the generated agents that validated and their dumps for authored serialization."""

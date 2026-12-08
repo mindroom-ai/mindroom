@@ -139,6 +139,7 @@ class ConversationStateWriter:
         await run_session_storage_operation(
             partial(self.create_storage, execution_identity, scope=scope),
             lambda storage: link_response_event(storage, session_id, run_id, response_event_id),
+            session_id=session_id,
         )
 
     async def recover_interrupted_turn(
@@ -165,4 +166,5 @@ class ConversationStateWriter:
                 natively=natively,
                 owner_run_invocation=owner_run_invocation,
             ),
+            session_id=session_id,
         )

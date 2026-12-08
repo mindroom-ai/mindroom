@@ -164,7 +164,7 @@ async def continued_subagent_job(  # noqa: C901 - one restart decision from reco
         carried_cost=carried_cost,
     )
     if not isinstance(spec, str):
-        _record_continuation_adapter(
+        await _record_continuation_adapter(
             spec,
             job,
             child,
@@ -222,7 +222,7 @@ def _authorize_continuation(
     return sandbox_refusal if sandbox_refusal is not None else authorized
 
 
-def _record_continuation_adapter(
+async def _record_continuation_adapter(
     spec: JobSpec,
     job: BackgroundJob,
     child: DelegationChild,
@@ -245,7 +245,7 @@ def _record_continuation_adapter(
         spec.adapter[SPENT_RUNS_KEY] = [*dict.fromkeys([*job.adapter.get(SPENT_RUNS_KEY, ()), child.run_id])]
         # The run keeps the call's prompt, so the job, whose every snapshot repeats its adapter, keeps a mark
         # in its place.
-        asked = workflow_call_prompt(child) or _CALL_PROMPT_MARK
+        asked = await workflow_call_prompt(child) or _CALL_PROMPT_MARK
         spec.adapter[_PROMPT_KEY] = prompt.replace(asked, _CALL_PROMPT_MARK)
     else:
         spec.adapter[_RECEIPTS_KEY] = carried_cost.receipts.copy()
@@ -270,7 +270,7 @@ async def _continued_cost(
         _, own_usd, usage_unknown = child_own_usage(run, config)
         own_unknown |= usage_unknown
         ran = {**dict.fromkeys(prior_usage_by_run(run.metadata)), run.run_id: run.metadata}
-        received = await carried_job_cost(ran, runtime.delegation_jobs)
+        received = await carried_job_cost(ran, runtime.receipt_jobs)
         cost.add(received.receipts)
         cost.received.update(received.received)
         if own_usd is not None:
@@ -303,7 +303,7 @@ async def _sent_or_resumed(
             "its paused turn cannot be resumed" if owners is None or run is None else (child.task, (run, owners), run)
         )
     run = await read_child_run(child, config, runtime_paths)
-    prompt = _continuation_prompt(job, child, run, config)
+    prompt = await _continuation_prompt(job, child, run, config)
     if prompt is None:
         return "its turn's run holds calls recovery could not finish, as a run paused for a decision or a subagent does"
     return prompt, None, run
@@ -331,12 +331,12 @@ async def _stopped_turn(job: BackgroundJob, config: Config, runtime_paths: Runti
     # Only the call of a workflow run waits here from a wait for approvals, with the turn that asked still paused.
     if not interrupted_by_restart(child) and not (child.status == "paused" and waited_for_approval(job)):
         return f"its turn ended {child.status} before the restart settled it"
-    if child.workflow_run_id is not None and workflow_call_prompt(child) is None:
+    if child.workflow_run_id is not None and await workflow_call_prompt(child) is None:
         return "the call of its workflow run has an outcome already, or its run is gone"
     return child
 
 
-def _continuation_prompt(
+async def _continuation_prompt(
     job: BackgroundJob,
     child: DelegationChild,
     run: RunRecord | None,
@@ -350,9 +350,10 @@ def _continuation_prompt(
     continuation note, what it was sent, and an account of its run's calls: the child's history limits apply to the
     recovered run as to any turn, and may leave out both.
     """
-    sent = job.adapter.get(_PROMPT_KEY) or original_prompt(child)
+    original = await original_prompt(child)
+    sent = job.adapter.get(_PROMPT_KEY) or original
     if child.workflow_run_id is not None:
-        sent = sent.replace(_CALL_PROMPT_MARK, original_prompt(child))
+        sent = sent.replace(_CALL_PROMPT_MARK, original)
     if child.delegation_id != delegation_child(job).delegation_id:
         return sent
     if run is None:

@@ -32,6 +32,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.config.main import Config
+    from mindroom.session_storage.store import ConversationStore
 
 __all__ = ["check_exploration"]
 
@@ -54,6 +55,7 @@ class _Lead:
 
 def _collect_leads(
     ctx: AutomationContext,
+    storage: ConversationStore,
     *,
     since: int,
     read_through: dict[str, int],
@@ -67,12 +69,6 @@ def _collect_leads(
     check, or, before any check recorded it, with the turns created after ``since``. Also return whether any
     conversation was updated after ``since``, and the log's end at this check.
     """
-    storage = create_session_storage(
-        ctx.agent_name,
-        ctx.config,
-        ctx.runtime_paths,
-        execution_identity=ctx.execution_identity,
-    )
     # Read before the conversations, so every turn stored after this check's reads takes a place after it.
     checked_end = storage.log_end()
     automation_thread_ids = automation_threads(ctx.runtime_paths)
@@ -128,10 +124,10 @@ def _without_mentions(text: str) -> str:
     return text.replace("@", "\uff20")
 
 
-def _state(ctx: AutomationContext) -> tuple[float | None, dict[str, int], int | None]:
+def _state(path: Path) -> tuple[float | None, dict[str, int], int | None]:
     """Return the check time of the last finished exploration, each conversation's place read through, and the log's end."""
     try:
-        state = json.loads((ctx.state_dir / _STATE_FILE).read_text(encoding="utf-8"))
+        state = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return None, {}, None
     # LEGACY_COMPAT: Exploration state without conversation places.
@@ -156,12 +152,22 @@ def check_exploration(ctx: AutomationContext) -> Ask | None:
         msg = f"exploration cannot run the {entry.name} entry"
         raise ValueError(msg)  # noqa: TRY004 - the runner turns ValueError into a visible notice
     now = time.time()
-    last_run_at, read_through, log_end = _state(ctx)
+    storage = create_session_storage(
+        ctx.agent_name,
+        ctx.config,
+        ctx.runtime_paths,
+        execution_identity=ctx.execution_identity,
+    )
+    namespace = storage.sequence_namespace
+    state_dir = ctx.state_dir if namespace is None else ctx.state_dir / namespace
+    state_path = state_dir / _STATE_FILE
+    last_run_at, read_through, log_end = _state(state_path)
     revisit_due = last_run_at is None or now - last_run_at >= entry.revisit_days * _DAY_SECONDS
     # Update times are whole seconds, so the second of the last check is listed again rather than missed.
     since = int(last_run_at) - 1 if last_run_at is not None else int(now) - entry.revisit_days * _DAY_SECONDS
     leads, active, checked_end = _collect_leads(
         ctx,
+        storage,
         since=since,
         read_through=read_through,
         log_end=log_end,
@@ -178,11 +184,11 @@ def check_exploration(ctx: AutomationContext) -> Ask | None:
         fix_step=ctx.config.get_prompt("EXPLORATION_FIX_STEP") if fixes else "",
         fix_exception=ctx.config.get_prompt("EXPLORATION_FIX_EXCEPTION") if fixes else "",
     )
-    return Ask(prompt, new_thread=True, then=partial(_after_run, ctx.state_dir, now, read_through, checked_end))
+    return Ask(prompt, new_thread=True, then=partial(_after_run, state_path, now, read_through, checked_end))
 
 
 def _after_run(
-    state_dir: Path,
+    state_path: Path,
     checked_at: float,
     read_through: dict[str, int],
     log_end: int,
@@ -195,7 +201,7 @@ def _after_run(
     The run is recorded only once it ends, so a prompt that never posted offers the same leads next time.
     """
     write_json_file_durable(
-        state_dir / _STATE_FILE,
+        state_path,
         {"last_run_at": checked_at, "sessions": read_through, "log_end": log_end},
     )
     notice = "⚠️ Exploration did not finish within an hour." if timed_out else "🔭 Exploration ended."

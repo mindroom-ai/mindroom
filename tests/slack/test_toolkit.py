@@ -29,7 +29,9 @@ from mindroom.slack import files as slack_files
 from mindroom.slack.oauth import slack_oauth_provider
 from mindroom.tool_system.invocation import ToolCallContext, run_tool_call
 from mindroom.tool_system.plugins import config_plugins
+from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
+from mindroom.tool_system.settings import offered_functions
 from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
 from mindroom.tool_system.toolkits import adapt_toolkit, with_offered_instructions
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, resolve_worker_target
@@ -1365,6 +1367,23 @@ def test_write_false_hides_write_functions(paths: RuntimePaths) -> None:
     assert _write_names(_tools(paths)) == {"slack_send", "slack_manage"}
     assert _write_names(_tools(paths, write=False)) == set()
     assert set(_tools(paths, write=False).functions) == {"slack_read"}
+
+
+def test_read_only_slack_function_preview_validates_filters() -> None:
+    metadata = builtin_tool_registry().entries["slack"]
+    assert offered_functions(metadata, {})[0] == {"slack_read", "slack_send", "slack_manage"}
+    assert offered_functions(metadata, {"write": False})[0] == {"slack_read"}
+    assert offered_functions(
+        metadata,
+        {"write": False, "exclude_tools": ["slack_send", "slack_manage"]},
+        validate_filters=True,
+    )[0] == {"slack_read"}
+    with pytest.raises(ValueError, match="not present in the toolkit: slack_manage, slack_send"):
+        offered_functions(
+            metadata,
+            {"write": False, "include_tools": ["slack_send", "slack_manage"]},
+            validate_filters=True,
+        )
 
 
 def test_instructions_name_the_mirrored_reply_only_for_a_project_agent_offered_slack_send(paths: RuntimePaths) -> None:

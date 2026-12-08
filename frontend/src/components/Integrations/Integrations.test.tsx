@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import {
   render,
   screen,
@@ -8,7 +8,12 @@ import {
   within,
 } from "@testing-library/react";
 import { Integrations } from "./Integrations";
+import type {
+  IntegrationConnectOptions,
+  IntegrationScope,
+} from "./integrations/types";
 import { useConfigStore } from "@/store/configStore";
+import { mockOAuthBroadcast } from "@/test/oauthBroadcast";
 import type { Agent, AgentPoliciesByAgent } from "@/types/config";
 
 type ToolFixture = {
@@ -304,7 +309,11 @@ vi.mock("./integrations/index", async (importOriginal) => ({
   oauthIntegrationProvider: (providerId: string, displayName: string) => {
     mockOAuthProviderCreated(providerId, displayName);
     return {
-      connect: (scope?: unknown) => mockOAuthConnect(providerId, scope),
+      connect: (
+        scope?: IntegrationScope,
+        signal?: AbortSignal,
+        options?: IntegrationConnectOptions,
+      ) => mockOAuthConnect(providerId, scope, signal, options),
       disconnect: (scope?: unknown) => mockOAuthDisconnect(providerId, scope),
       loadStatus: (scope?: unknown) => mockOAuthLoadStatus(providerId, scope),
     };
@@ -322,6 +331,46 @@ vi.mock("./integrations/homeassistant", () => ({
     loadStatus: mockHomeAssistantLoadStatus,
   },
 }));
+
+async function connectDrivePopup(
+  driveCard: HTMLElement,
+  authorization: { flow_id?: string; completion_origin?: string } = {},
+  buttonName: "Connect" | "Edit" = "Connect",
+) {
+  const { oauthIntegrationProvider } = await vi.importActual<
+    typeof import("./integrations/index")
+  >("./integrations/index");
+  mockOAuthConnect.mockImplementationOnce(
+    (
+      id: string,
+      scope?: IntegrationScope,
+      signal?: AbortSignal,
+      options?: IntegrationConnectOptions,
+    ) =>
+      oauthIntegrationProvider(id, "Google Drive").connect(
+        scope,
+        signal,
+        options,
+      ),
+  );
+  const popup = { closed: false, close: vi.fn() };
+  const open = vi
+    .spyOn(window, "open")
+    .mockReturnValue(popup as unknown as Window);
+  const response = Response.json({
+    auth_url: "https://accounts.example.test/auth",
+    ...authorization,
+  });
+  const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(response);
+  vi.stubGlobal("fetch", fetchMock);
+  await act(async () => {
+    fireEvent.click(
+      within(driveCard).getByRole("button", { name: buttonName }),
+    );
+  });
+  expect(open).toHaveBeenCalledOnce();
+  return { popup, fetchMock };
+}
 
 describe("Integrations", () => {
   beforeEach(() => {
@@ -345,6 +394,11 @@ describe("Integrations", () => {
       }),
     );
     useConfigStore.setState({ agents: [], agentPoliciesByAgent: {} });
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
   });
 
   it("should render integrations list", async () => {
@@ -1521,6 +1575,8 @@ describe("Integrations", () => {
       expect(mockOAuthConnect).toHaveBeenCalledExactlyOnceWith(
         "google_drive",
         privateScope,
+        expect.any(AbortSignal),
+        { reauthorize: false },
       );
     });
     expect(mockOAuthLoadStatus).toHaveBeenCalledWith(
@@ -1533,6 +1589,115 @@ describe("Integrations", () => {
       }),
     );
   });
+
+  it("cancels the pending OAuth popup when leaving Tools without reloading or showing an error", async () => {
+    const { unmount } = render(<Integrations />);
+    const driveCard = await findCard("Google Drive");
+    mockOAuthLoadStatus.mockClear();
+
+    vi.useFakeTimers();
+    const { popup } = await connectDrivePopup(driveCard);
+    expect(vi.getTimerCount()).toBeGreaterThan(0);
+    const signal: AbortSignal = mockOAuthConnect.mock.calls[0][2];
+    expect(signal.aborted).toBe(false);
+
+    await act(async () => unmount());
+
+    expect(signal.aborted).toBe(true);
+    expect(popup.close).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+    expect(mockOAuthLoadStatus).not.toHaveBeenCalled();
+    expect(mockToast).not.toHaveBeenCalled();
+  });
+
+  it("keeps an Edit popup pending on focus return until the new OAuth flow answers", async () => {
+    const broadcast = mockOAuthBroadcast();
+    oauthStatus("google_drive", { status: "connected" });
+    render(<Integrations />);
+    const driveCard = await findCard("Google Drive");
+    const edit = within(driveCard).getByRole("button", { name: "Edit" });
+    mockOAuthLoadStatus.mockClear();
+    const { popup, fetchMock } = await connectDrivePopup(
+      driveCard,
+      { flow_id: "new-flow" },
+      "Edit",
+    );
+
+    // The status endpoint would report the old connection, not this flow's outcome.
+    fetchMock.mockResolvedValueOnce(Response.json({ connected: true }));
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    expect(popup.close).not.toHaveBeenCalled();
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(edit).toBeDisabled();
+    expect(mockOAuthLoadStatus).not.toHaveBeenCalled();
+
+    act(() => broadcast.send("google_drive", "cancelled", "old-flow"));
+    expect(edit).toBeDisabled();
+    await act(async () =>
+      broadcast.send("google_drive", "connected", "new-flow"),
+    );
+    expect(edit).toBeEnabled();
+    expect(mockOAuthLoadStatus).toHaveBeenCalledWith(
+      "google_drive",
+      sharedScope,
+    );
+    expect(popup.close).not.toHaveBeenCalled();
+    expect(mockToast).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])(
+    "reloads Tools after late sign-in (split origin: %s)",
+    async (splitOrigin) => {
+      const broadcast = mockOAuthBroadcast();
+      render(<Integrations />);
+      const driveCard = await findCard("Google Drive");
+      mockOAuthLoadStatus.mockClear();
+      vi.useFakeTimers();
+      const { popup, fetchMock } = await connectDrivePopup(driveCard, {
+        flow_id: "drive-flow",
+        completion_origin: splitOrigin
+          ? "https://backend.example.test"
+          : window.location.origin,
+      });
+
+      fetchMock.mockResolvedValueOnce(Response.json({ connected: false }));
+      await act(async () => {
+        popup.closed = true;
+        window.dispatchEvent(new Event("focus"));
+      });
+      expect(mockToast).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: "Action Failed",
+          description: "Google Drive authorization was cancelled",
+        }),
+      );
+      expect(
+        within(driveCard).getByRole("button", { name: "Connect" }),
+      ).toBeEnabled();
+      expect(mockOAuthLoadStatus).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(1);
+
+      oauthStatus("google_drive", { status: "connected" });
+      await act(async () => {
+        if (splitOrigin) {
+          fetchMock.mockResolvedValueOnce(Response.json({ connected: true }));
+          window.dispatchEvent(new Event("focus"));
+        } else {
+          broadcast.send("google_drive", "connected", "drive-flow");
+        }
+      });
+      expect(mockOAuthLoadStatus).toHaveBeenCalledWith(
+        "google_drive",
+        sharedScope,
+      );
+      expect(
+        within(driveCard).getByRole("button", { name: "Disconnect" }),
+      ).toBeEnabled();
+      expect(vi.getTimerCount()).toBe(0);
+    },
+  );
 
   it("disconnects a scoped OAuth connection for the selected agent", async () => {
     oauthStatus("google_drive", { status: "connected" });
@@ -1644,7 +1809,12 @@ describe("Integrations", () => {
     );
 
     await waitFor(() => {
-      expect(mockOAuthConnect).toHaveBeenCalledWith("acme_drive", sharedScope);
+      expect(mockOAuthConnect).toHaveBeenCalledWith(
+        "acme_drive",
+        sharedScope,
+        expect.any(AbortSignal),
+        { reauthorize: false },
+      );
     });
     // The card reloads its status once the connection flow finishes.
     await waitFor(() => {

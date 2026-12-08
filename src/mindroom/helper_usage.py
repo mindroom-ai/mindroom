@@ -17,6 +17,7 @@ from mindroom.usage.storage import SYSTEM_USAGE_OWNER, SYSTEM_USAGE_STORAGE_NAME
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
+    from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.history.session_context import ScopeSessionContext
     from mindroom.llm.runs import RunRecord
@@ -95,6 +96,7 @@ async def record_helper_usage(
             usage=usage,
             initial_session=owner.initial_session,
         ),
+        session_id=owner.session_id,
     )
 
 
@@ -104,8 +106,9 @@ async def record_system_usage(
     runtime_paths: RuntimePaths,
     kind: IndependentUsageKind,
     requester_id: str | None = None,
+    config: Config | None = None,
 ) -> None:
-    """Persist one provider result under an admin-only, content-free source, with its requester when known."""
+    """Persist a provider result under an admin-only source; pass config when startup hasn't pinned a backend."""
     try:
         session_root = resolve_session_state_root(runtime_paths.storage_root, runtime_paths)
         owner = HelperUsageOwner(
@@ -113,6 +116,8 @@ async def record_system_usage(
                 SYSTEM_USAGE_STORAGE_NAME,
                 session_root / SYSTEM_USAGE_STORAGE_NAME,
                 SYSTEM_USAGE_OWNER,
+                runtime_paths=runtime_paths,
+                config=config,
             ),
             session_id=kind,
             initial_session=new_scope_session(session_id=kind, scope=SYSTEM_USAGE_OWNER),

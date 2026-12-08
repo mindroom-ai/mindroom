@@ -3,6 +3,7 @@ import { ChevronDown, ChevronRight, RefreshCw } from "lucide-react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { subscribeOAuthConnected } from "@/lib/oauthCompletion";
 import {
   PASSED_THROUGH,
   accountReuseDescription,
@@ -834,6 +835,7 @@ export function EgressCredentials() {
     void load();
     return () => request.current?.abort();
   }, [load]);
+  useEffect(() => subscribeOAuthConnected(() => void load()), [load]);
 
   // Without the presets the rows only leave out Add another account.
   useEffect(() => {

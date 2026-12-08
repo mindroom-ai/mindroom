@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import re
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.budgets.pricing import format_cost_usd
 from mindroom.matrix.client_delivery import build_edit_event_content, edit_message_result, send_message_result
@@ -304,10 +304,10 @@ async def answer_question(
     while the call waits. A question with options takes one of them as *option*, any other one free *text*.
     """
     try:
-        run = engine.store.get_run(run_id)
+        run = await asyncio.to_thread(engine.store.get_run, run_id)
     except WorkflowRunNotFoundError:
         return "no_longer_open"
-    node = engine.store.node_by_id(run_id, node_id)
+    node = await asyncio.to_thread(engine.store.node_by_id, run_id, node_id)
     if sender != run.owner_user_id or (room_id, thread_id) != (run.room_id, run.thread_root_event_id):
         return "not_for_you" if sender != run.owner_user_id else "wrong_place"
     if node is None or node.kind != "ask" or card_event_id != node.links.get("event_id"):
@@ -346,7 +346,7 @@ async def handle_workflow_answer(
         return None
     workflows = engine()
     try:
-        run = workflows.store.get_run(run_id)
+        run = await asyncio.to_thread(workflows.store.get_run, run_id)
     except WorkflowRunNotFoundError:
         return None
     if workflows.served_by(run) != agent_name:
@@ -395,11 +395,17 @@ async def answer_command(engine: WorkflowEngine, *, room_id: str, thread_id: str
     probe = _ANSWER.fullmatch(f"{answer} x") if named is None and answer else None
     if not answer or (probe is not None and probe.group(1)):
         return "Use !answer <id> <answer>."
+    runs = await asyncio.to_thread(
+        engine.store.list_runs,
+        owner_user_id=sender,
+        room_id=room_id,
+        include_finished=False,
+    )
     matches = [
-        (qid, run.run_id, node.key)
-        for run in engine.store.list_runs(owner_user_id=sender, room_id=room_id, include_finished=False)
+        (qid, run.run_id, node.key, node.generation)
+        for run in runs
         if run.thread_root_event_id == thread_id
-        for node in engine.store.nodes(run.run_id, light=True)
+        for node in await asyncio.to_thread(engine.store.nodes, run.run_id, light=True)
         if _open(node) and named in {None, (qid := question_id(run.run_id, node.seq, node.generation))}
     ]
     if not matches:
@@ -410,14 +416,15 @@ async def answer_command(engine: WorkflowEngine, *, room_id: str, thread_id: str
             if named is None
             else "Several questions are open. Answer on the card of the one you mean."
         )
-    qid, run_id, key = matches[0]
-    node = cast("WorkflowNode", engine.store.get_node(run_id, key))
+    qid, run_id, key, generation = matches[0]
+    node = await asyncio.to_thread(engine.store.get_node, run_id, key)
+    if node is None or node.generation != generation:
+        return f"Question {qid} is no longer open."
     options = _options(node)
     if options:
         number = int(answer) if len(answer) <= 6 and answer.isdecimal() else 0
         answer = options[number - 1] if 0 < number <= len(options) else answer
         if answer not in options:
             return f"Answer with one of: {options_text(options)}"
-    if not await engine.answer(run_id, node.key, node.generation, answer):
-        return f"Question {qid} is no longer open."
-    return f"Answered {qid}: {answer}."
+    accepted = await engine.answer(run_id, node.key, node.generation, answer)
+    return f"Answered {qid}: {answer}." if accepted else f"Question {qid} is no longer open."

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import secrets
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from html import escape
@@ -30,7 +31,7 @@ from mindroom.api.config_lifecycle import snapshot_oauth_providers
 from mindroom.api.credentials_oauth_flows import (
     consume_pending_oauth_request,
     issue_pending_oauth_state,
-    pending_oauth_opener_origin,
+    pending_oauth_opener_notice,
     pending_oauth_state_browser_auth_source,
 )
 from mindroom.api.credentials_target import (
@@ -136,6 +137,7 @@ logger = get_logger(__name__)
 # What a popup's OAuth page posts to the page that opened it, which then stops waiting.
 _OAUTH_OPENER_MESSAGE_TYPE = "mindroom-oauth"
 _OAUTH_POPUP_CLOSE_DELAY_MS = 1500
+_OAUTH_FLOW_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _OAUTH_CANCELLED_MESSAGE = "You cancelled. Nothing was connected."
 _OAUTH_STALE_CONNECTION_MESSAGE = (
     "This OAuth connection changed before the request completed. Start the connection again from the dashboard "
@@ -157,6 +159,7 @@ class OAuthConnectResponse(BaseModel):
     provider: str
     auth_url: str
     completion_origin: str
+    flow_id: str | None = None
 
 
 class OAuthStatusResponse(BaseModel):
@@ -337,6 +340,7 @@ async def _issue_authorization_url(
     connect_target: OAuthConnectTarget | None = None,
     credential_service: str | None = None,
     include_optional_scopes: bool = False,
+    record_opener_origin: bool = False,
 ) -> OAuthConnectResponse:
     conversation_context = None
     if connect_target is not None:
@@ -364,6 +368,7 @@ async def _issue_authorization_url(
             browser_user_required=connect_target is None or connect_target.binding.worker_scope != "shared",
             credential_service=credential_service,
             include_optional_scopes=include_optional_scopes,
+            record_opener_origin=record_opener_origin,
         )
 
 
@@ -425,10 +430,17 @@ async def _authorization_response(
     credential_service: str | None = None,
     group_members: Sequence[Mapping[str, str]] = (),
     include_optional_scopes: bool = False,
+    record_opener_origin: bool = False,
 ) -> OAuthConnectResponse:
     """Issue the pending state of one authorization request and return the provider URL that carries it."""
     endpoints = await provider.runtime_endpoints(runtime_paths)
     code_verifier = provider.issue_pkce_code_verifier()
+    opener_origin = (
+        _validated_opener_origin(request.headers.get("origin"), provider, runtime_paths)
+        if record_opener_origin
+        else None
+    )
+    flow_id = secrets.token_urlsafe(12) if record_opener_origin else None
     state = issue_pending_oauth_state(
         request,
         provider.id,
@@ -437,8 +449,8 @@ async def _authorization_response(
         code_verifier=code_verifier,
         token_url=endpoints.token_url,
         browser_user_required=browser_user_required,
-        # The page that started the flow, so the popup's last page can tell it how the flow ended.
-        opener_origin=_validated_opener_origin(request.headers.get("origin"), provider, runtime_paths),
+        opener_origin=opener_origin,
+        flow_id=flow_id,
         credential_service=credential_service,
         group_members=group_members,
         include_optional_scopes=include_optional_scopes,
@@ -451,7 +463,12 @@ async def _authorization_response(
         include_optional_scopes=include_optional_scopes,
     )
     completion_origin = _oauth_success_origin(provider, runtime_paths)
-    return OAuthConnectResponse(provider=provider.id, auth_url=auth_url, completion_origin=completion_origin)
+    return OAuthConnectResponse(
+        provider=provider.id,
+        auth_url=auth_url,
+        completion_origin=completion_origin,
+        flow_id=flow_id,
+    )
 
 
 async def _credential_context_binding_payload(context: OAuthCredentialContext) -> dict[str, str]:
@@ -773,6 +790,7 @@ class _OpenerNotice:
 
     provider_id: str
     opener_origin: str | None = None
+    flow_id: str | None = None
 
 
 def _opener_notice_script(
@@ -781,18 +799,38 @@ def _opener_notice_script(
     *,
     auto_close: bool = True,
 ) -> str:
-    """Return page script that tells the popup's opener how the flow ended, then closes the popup after a moment.
+    """Notify the opener at its recorded origin, or a same-origin opener if none was recorded, never `*`.
 
-    The message goes to the opener origin the flow recorded, else to the page's own origin, never to `*`, so only a
-    MindRoom page that opened the popup (the Connections page or the dashboard) can read it. On its own origin the
-    page posts only to a same-origin opener: one opened from a chat link, or from no page, stays open so its text can
-    be read. A recorded origin of another MindRoom host cannot be checked that way, as the opener is cross-origin.
-    Without `auto_close`, the popup stays open after telling its opener, for a page whose text the opener cannot show.
+    When COOP severs the opener, a same-origin UI flow can still notify its page by broadcast. A successful UI popup
+    can close even without notifying the opener, which can check its status. Otherwise, leave an unreported outcome
+    or a result with details the opener cannot show (`auto_close=False`) open so the text can be read.
     """
     message = {"type": _OAUTH_OPENER_MESSAGE_TYPE, "status": status, "provider": notice.provider_id}
-    close = f"\n        window.setTimeout(() => window.close(), {_OAUTH_POPUP_CLOSE_DELAY_MS});" if auto_close else ""
+    if notice.flow_id is not None:
+        message["flow_id"] = notice.flow_id
+    has_ui_flow = notice.opener_origin is not None and notice.flow_id is not None
+    broadcast = (
+        """ else if (mindroomTarget === window.location.origin && typeof BroadcastChannel === "function") {
+        try {
+          const mindroomChannel = new BroadcastChannel("mindroom-oauth");
+          mindroomChannel.postMessage(mindroomMessage);
+          mindroomChannel.close();
+          mindroomNotified = true;
+        } catch (error) {}
+      }"""
+        if has_ui_flow
+        else ""
+    )
+    close = ""
+    if auto_close:
+        schedule_close = f"window.setTimeout(() => window.close(), {_OAUTH_POPUP_CLOSE_DELAY_MS});"
+        if status == "connected" and has_ui_flow:
+            close = f"\n      {schedule_close}"
+        else:
+            close = f"\n      if (mindroomNotified) {{\n        {schedule_close}\n      }}"
     return f"""
       const mindroomTarget = {_script_json(notice.opener_origin)} || window.location.origin;
+      const mindroomMessage = {_script_json(message)};
       let mindroomOpener = null;
       try {{
         if (
@@ -805,9 +843,11 @@ def _opener_notice_script(
       }} catch (error) {{
         // Another site opened this window; it can neither read the message nor show the outcome.
       }}
+      let mindroomNotified = false;
       if (mindroomOpener) {{
-        mindroomOpener.postMessage({_script_json(message)}, mindroomTarget);{close}
-      }}"""
+        mindroomOpener.postMessage(mindroomMessage, mindroomTarget);
+        mindroomNotified = true;
+      }}{broadcast}{close}"""
 
 
 def _oauth_browser_error_response(
@@ -845,20 +885,19 @@ def _validated_opener_origin(origin: str | None, provider: OAuthProvider, runtim
 def _opener_notice(request: Request, provider_id: str, *, from_state: bool = False) -> _OpenerNotice | None:
     """Return the notice for a page answering `request`: a registered provider, at a validated opener origin.
 
-    The origin is the request's own Origin header, or with `from_state` the one the callback's pending state recorded.
-    That state is read, never consumed, so this works before the callback is handled and for a refusal of it.
+    Only a callback reads the origin and flow ID from pending state, without consuming it. A refused chat link is
+    not a UI popup, even if the browser sent an Origin header.
     An unknown provider gets none, so a page names only a real provider, never other URL text.
     """
     try:
         provider, runtime_paths = _load_provider(request, provider_id)
     except _UnknownOAuthProviderError:
         return None
-    origin = (
-        pending_oauth_opener_origin(request, provider.id, request.query_params.get("state"))
-        if from_state
-        else request.headers.get("origin")
-    )
-    return _OpenerNotice(provider.id, _validated_opener_origin(origin, provider, runtime_paths))
+    if not from_state:
+        return _OpenerNotice(provider.id)
+    state = request.query_params.get("state")
+    origin, flow_id = pending_oauth_opener_notice(request, provider.id, state)
+    return _OpenerNotice(provider.id, _validated_opener_origin(origin, provider, runtime_paths), flow_id)
 
 
 def _oauth_browser_error_message(exc: HTTPException) -> str:
@@ -944,6 +983,7 @@ async def start_connect(
         agent_name=agent_name,
         credential_service=credential_service,
         include_optional_scopes=include_optional_scopes,
+        record_opener_origin=True,
     )
 
 
@@ -969,6 +1009,7 @@ async def start_group_connect(
             agent_name=agent_name,
             payload=None,
             group_members=group_members,
+            record_opener_origin=True,
         )
 
 
@@ -1178,15 +1219,21 @@ async def success(
     request: Request,
     _user: Annotated[AuthUser, Depends(verify_user)],
     opener_origin: str | None = None,
+    flow_id: str | None = None,
 ) -> HTMLResponse:
     """Signal OAuth completion to the dashboard popup opener, at `opener_origin` when it is an allowed origin."""
     provider, runtime_paths = _load_provider(request, provider_id)
-    return _oauth_success_response(provider, _validated_opener_origin(opener_origin, provider, runtime_paths))
+    notice = _OpenerNotice(
+        provider.id,
+        _validated_opener_origin(opener_origin, provider, runtime_paths),
+        flow_id if flow_id is not None and _OAUTH_FLOW_ID_PATTERN.fullmatch(flow_id) else None,
+    )
+    return _oauth_success_response(provider, notice)
 
 
 def _oauth_success_response(
     provider: OAuthProvider,
-    opener_origin: str | None,
+    notice: _OpenerNotice,
     *,
     missing_capabilities: tuple[str, ...] = (),
 ) -> HTMLResponse:
@@ -1202,7 +1249,7 @@ def _oauth_success_response(
         message,
         tone="success",
         script=_opener_notice_script(
-            _OpenerNotice(provider.id, opener_origin),
+            notice,
             "connected",
             auto_close=not missing_capabilities,
         ),
@@ -1265,10 +1312,13 @@ def _group_callback_response(outcome: _GroupCallbackOutcome, notice: _OpenerNoti
     )
 
 
-def _success_redirect_url(provider: OAuthProvider, runtime_paths: RuntimePaths, opener_origin: str | None) -> str:
-    """Return the success page URL, carrying the flow's opener origin for the page to post to."""
+def _success_redirect_url(provider: OAuthProvider, runtime_paths: RuntimePaths, notice: _OpenerNotice) -> str:
+    """Return the success page URL, carrying the flow's notice details when available."""
     url = oauth_success_redirect_url(provider, runtime_paths)
-    return url if opener_origin is None else f"{url}?{urlencode({'opener_origin': opener_origin})}"
+    query = {
+        key: value for key, value in {"opener_origin": notice.opener_origin, "flow_id": notice.flow_id}.items() if value
+    }
+    return f"{url}?{urlencode(query)}" if query else url
 
 
 async def _store_callback_credentials(
@@ -1411,7 +1461,7 @@ async def callback(provider_id: str, request: Request) -> Response:
     The provider sends the browser here, so every refusal, a cancelled authorization included, is a page the popup
     can show, with the same status as the JSON error would have had.
     """
-    # Read before handling, which consumes the state that recorded the opener's origin.
+    # Read before handling, which consumes the state that recorded the notice details.
     notice = _opener_notice(request, provider_id, from_state=True)
     error = request.query_params.get("error")
     if error:
@@ -1450,12 +1500,12 @@ async def _handle_callback(provider_id: str, request: Request, notice: _OpenerNo
     except OAuthCredentialConflictError:
         return _oauth_browser_error_response(_OAUTH_STALE_CONNECTION_MESSAGE, status_code=409, notice=notice)
 
-    opener_origin = notice.opener_origin if notice is not None else None
+    notice = notice or _OpenerNotice(provider.id)
     if isinstance(completed, _GroupCallbackOutcome):
-        return _group_callback_response(completed, _OpenerNotice(provider.id, opener_origin))
+        return _group_callback_response(completed, notice)
     if not completed.dashboard_flow or completed.missing_capabilities:
-        return _oauth_success_response(provider, opener_origin, missing_capabilities=completed.missing_capabilities)
-    return RedirectResponse(url=_success_redirect_url(provider, runtime_paths, opener_origin))
+        return _oauth_success_response(provider, notice, missing_capabilities=completed.missing_capabilities)
+    return RedirectResponse(url=_success_redirect_url(provider, runtime_paths, notice))
 
 
 @router.get("/{provider_id}/client-metadata.json")

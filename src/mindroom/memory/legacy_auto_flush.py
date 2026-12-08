@@ -46,15 +46,10 @@ def migrate_auto_flush_progress(
     new_conversation: Callable[[], FlushConversationState],
     *,
     blockers: list[str] | None = None,
+    defer: bool = False,
 ) -> int:
-    """Remove the old queue and atomically convert existing, safely resolvable cursors."""
-    try:
-        remove_legacy_flush_queue(runtime_paths.storage_root)
-    except OSError as exc:
-        if blockers is not None:
-            blockers.append("auto_flush: could not remove legacy queue")
-        logger.warning("Could not remove the legacy memory auto-flush queue", error_type=type(exc).__name__)
-
+    """Remove the old queue and convert resolvable cursors, or report the pending work."""
+    _prepare_legacy_flush_queue(runtime_paths.storage_root, blockers, defer=defer)
     try:
         try:
             if stat.S_ISLNK(path.parent.lstat().st_mode) or not stat.S_ISREG(path.lstat().st_mode):
@@ -65,7 +60,20 @@ def migrate_auto_flush_progress(
         if not isinstance(state, dict) or not isinstance(state.get("scopes"), dict):
             logger.warning("Invalid memory auto-flush progress", path=str(path))
             return 0
-        migrated = _migrate_flush_scopes(state, config, runtime_paths, scopes_for_agents, new_conversation, blockers)
+        legacy = _legacy_flush_entries(state["scopes"])
+        if defer:
+            if blockers is not None and any(legacy.values()):
+                blockers.append(f"auto_flush: start with session_storage.backend=sqlite to convert {path}")
+            return 0
+        migrated = _migrate_flush_scopes(
+            state,
+            legacy,
+            config,
+            runtime_paths,
+            scopes_for_agents,
+            new_conversation,
+            blockers,
+        )
         if migrated:
             write_json_file_durable(path, state, strict_atomic_replace=True)
             logger.info("Migrated memory auto-flush progress", migrated_count=migrated)
@@ -75,6 +83,29 @@ def migrate_auto_flush_progress(
         logger.warning("Could not migrate memory auto-flush progress", path=str(path), error_type=type(exc).__name__)
         return 0
     return migrated
+
+
+def _prepare_legacy_flush_queue(storage_root: Path, blockers: list[str] | None, *, defer: bool) -> None:
+    if not defer:
+        try:
+            remove_legacy_flush_queue(storage_root)
+        except OSError as exc:
+            if blockers is not None:
+                blockers.append("auto_flush: could not remove legacy queue")
+            logger.warning("Could not remove the legacy memory auto-flush queue", error_type=type(exc).__name__)
+        return
+    if blockers is None:
+        return
+    for name in _QUEUE_FILENAMES:
+        path = storage_root / name
+        try:
+            path.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            blockers.append(f"auto_flush: could not inspect {path}")
+        else:
+            blockers.append(f"auto_flush: start with session_storage.backend=sqlite to remove {path}")
 
 
 def _needs_session_log(entry: dict[str, Any]) -> bool:
@@ -151,23 +182,27 @@ def _migration_scopes(
     return configured
 
 
+def _legacy_flush_entries(scopes: dict[str, Any]) -> dict[str, dict[str, dict[str, Any]]]:
+    return {
+        key: {
+            sid: entry
+            for sid, entry in conversations.items()
+            if isinstance(entry, dict) and ("marker" in entry or "recheck_at" in entry)
+        }
+        for key, conversations in scopes.items()
+        if isinstance(conversations, dict)
+    }
+
+
 def _migrate_flush_scopes(
     state: dict[str, Any],
+    legacy: dict[str, dict[str, dict[str, Any]]],
     config: Config,
     runtime_paths: RuntimePaths,
     scopes_for_agents: Callable[[Config, RuntimePaths, list[str]], list[FlushScope]],
     new_conversation: Callable[[], FlushConversationState],
     blockers: list[str] | None,
 ) -> int:
-    legacy = {
-        key: {
-            sid: entry
-            for sid, entry in conversations.items()
-            if isinstance(entry, dict) and ("marker" in entry or "recheck_at" in entry)
-        }
-        for key, conversations in state["scopes"].items()
-        if isinstance(conversations, dict)
-    }
     configured = (
         _migration_scopes(config, runtime_paths, scopes_for_agents, blockers)
         if any(_needs_session_log(entry) for entries in legacy.values() for entry in entries.values())

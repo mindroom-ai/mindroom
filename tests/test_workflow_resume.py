@@ -22,8 +22,17 @@ from mindroom.script_runs.reasons import PLUGIN_TOOLS_CHANGED, RUNTIME_RESTARTED
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs import nodes as nodes_module
 from mindroom.workflow_runs.limits import WorkflowLimits
-from mindroom.workflow_runs.models import DispatchHandle, NodeRequest, WorkflowNode, WorkflowNodeState, WorkflowRunState
+from mindroom.workflow_runs.models import (
+    LIVE_RUN_STATES,
+    DispatchHandle,
+    NodeRequest,
+    WorkflowNode,
+    WorkflowNodeState,
+    WorkflowRunState,
+)
 from mindroom.workflow_runs.store import SupersededAttemptError, WorkflowRunStoreError
+from tests.fakes.scripted_model import Await, answer
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.test_tool_result_transform import _broken, _registry
 from tests.workflow_helpers import HeldWrite, NodeFailed, WorkflowStack, set_run, tool_args, workflow_stack
 
@@ -52,7 +61,7 @@ async def stack(tmp_path: Path) -> AsyncIterator[WorkflowStack]:
 
 async def _resume(stack: WorkflowStack, state: ScriptRunState = ScriptRunState.FAILED, **options: object) -> None:
     """End the attempt, if it still runs, and start the next one as a person's resume does."""
-    if stack.store.get_run(stack.run_id).state is WorkflowRunState.RUNNING:
+    if stack.store.get_run(stack.run_id).state in LIVE_RUN_STATES:
         await stack.end_attempt(state)
     await stack.resume(stack.run_id, **options)  # type: ignore[arg-type]
 
@@ -69,17 +78,42 @@ async def _group(stack: WorkflowStack, key: str, members: list[str]) -> NodeRece
 
 
 @pytest.mark.asyncio
-async def test_resume_reuses_saved_results_and_runs_only_what_failed(stack: WorkflowStack) -> None:
+@pytest.mark.parametrize("duplicate_submit", [False, True], ids=["receipt", "duplicate-submit"])
+async def test_resume_reuses_saved_results_and_runs_only_what_failed(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    duplicate_submit: bool,
+) -> None:
     """A finished write is not made again; the call that was refused before its tool runs as its next generation."""
     assert await stack.result("@0", "tool", _A) == "appended"
+    releasing, continue_release = asyncio.Event(), asyncio.Event()
+    release_slot = stack.engine.release_slot
+    failed_epoch = stack.store.get_run(stack.run_id).epoch
+
+    async def held_release(run_id: str, key: str, epoch: int) -> None:
+        if (key, epoch) == ("@1", failed_epoch):
+            releasing.set()
+            await continue_release.wait()
+        await release_slot(run_id, key, epoch)
+
+    monkeypatch.setattr(stack.engine, "release_slot", held_release)
     approved = stack.resolver.decision
     stack.resolver.decision = ToolApprovalDecision(approved=False, reason="Not now.")
-    with pytest.raises(NodeFailed) as denied:
-        await stack.result("@1", "tool", _B)
-    assert denied.value.kind == "denied"
-
-    stack.resolver.decision = approved
-    await _resume(stack)
+    try:
+        submitted = await stack.submit("@1", "tool", _B)
+        await asyncio.wait_for(releasing.wait(), SETTLE_TIMEOUT_SECONDS)
+        # The denial is durable but the node task has yet to update the run. A waiter can read without a wake.
+        assert stack.store.get_run(stack.run_id).state is WorkflowRunState.WAITING
+        if duplicate_submit:
+            denied = await stack.submit("@1", "tool", _B)
+        else:
+            denied = await nodes_module.node_receipt(stack.engine, stack.attempt, submitted.id, wait=0)
+        assert stack.store.get_run(stack.run_id).state is WorkflowRunState.RUNNING
+        assert (denied.state, (denied.error or {}).get("kind")) == ("failed", "denied")
+        stack.resolver.decision = approved
+        await _resume(stack)
+    finally:
+        continue_release.set()
 
     first = await stack.submit("@0", "tool", _A)
     assert (first.cached, first.state, first.result) == (True, "completed", "appended")
@@ -247,6 +281,46 @@ async def test_unsettled_node_of_a_dead_attempt_is_read_from_its_handle_before_a
 
     assert (receipt.state, receipt.result, receipt.cached) == ("completed", "appended", True)
     assert stack.counting_tool.lines == ["a"]
+
+
+@pytest.mark.asyncio
+async def test_replaying_finished_waiting_agent_restates_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cached agent receipt lets the replayed workflow count working time again."""
+    with workflow_stack(tmp_path, extra_tools=("workflow",)) as stack:
+        await stack.open_jobs()
+        try:
+            stack.continues = lambda job: job.kind == "delegation"
+            stack.script_agents(monkeypatch)
+            await stack.start()
+            request: dict[str, object] = {"prompt": "Say hi"}
+            first = stack.child_script([Await(asyncio.Event().wait), *answer("not reached")])
+            await stack.submit("@0", "agent", request)
+            await stack.until(lambda: bool(first.requests))
+            epoch = stack.store.get_run(stack.run_id).epoch
+            # The primary stopped before it saw the job leave its approval wait.
+            node = _node(stack, "@0")
+            await stack.engine.stamp(node, epoch, state=WorkflowNodeState.WAITING, waiting_on="approval")
+
+            await stack.restart()
+            assert await stack.recover() == [stack.run_id]
+            # Recompute the run's state while the inherited node is still waiting.
+            await stack.engine.notify(stack.run_id)
+            stack.child_script(answer("done"))
+            await stack.continue_agents()
+            await stack.until(lambda: stack.node_job("@0").status != "running")
+            assert stack.node_job("@0").status == "completed"
+            assert _node(stack, "@0").state is WorkflowNodeState.WAITING
+            assert stack.store.get_run(stack.run_id).state is WorkflowRunState.WAITING
+
+            receipt = await stack.submit("@0", "agent", request)
+
+            assert (receipt.state, receipt.cached, receipt.result) == (WorkflowNodeState.COMPLETED, True, "done")
+            assert stack.store.get_run(stack.run_id).state is WorkflowRunState.RUNNING
+        finally:
+            await stack.close()
 
 
 @pytest.mark.asyncio

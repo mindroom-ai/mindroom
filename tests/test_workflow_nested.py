@@ -17,6 +17,7 @@ import pytest
 import pytest_asyncio
 
 from mindroom.approval.tool_approval import ToolApprovalDecision
+from mindroom.budgets.run_budget import RunCostBudget, run_cost_budget_scope
 from mindroom.config.models import ModelPricing
 from mindroom.custom_tools.attachment_helpers import resolve_context_thread_id
 from mindroom.delegation.background import delegation_child
@@ -31,12 +32,13 @@ from mindroom.workflow_runs import nodes as nodes_module
 from mindroom.workflow_runs.limits import WorkflowLimits, receive_workflow_attempt_cost, run_usage
 from mindroom.workflow_runs.models import LIVE_RUN_STATES, WorkflowNodeState, WorkflowRunState
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
-from tests.workflow_helpers import NodeFailed, WorkflowStack, tool_args, workflow_stack
+from tests.workflow_helpers import NodeFailed, WorkflowStack, set_run, tool_args, workflow_stack
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
     from pathlib import Path
 
+    from mindroom.config.database import ResolvedStoreDatabase
     from mindroom.workflow_runs.models import WorkflowNode, WorkflowRun
 
 _PROMPT = {"prompt": "Run the nested workflow."}
@@ -57,20 +59,35 @@ async def _opened(stack: WorkflowStack, monkeypatch: pytest.MonkeyPatch) -> Asyn
 
 
 @pytest_asyncio.fixture
-async def stack(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[WorkflowStack]:
+async def stack(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    workflow_database: ResolvedStoreDatabase,
+) -> AsyncIterator[WorkflowStack]:
     """The harness with the real job runtime and scripted agents on a priced model; no tool asks for an approval."""
-    options = {"other_agents": ("helper",), "delegate_to": ("helper",), "pricing": ModelPricing(input=1, output=2)}
-    with workflow_stack(tmp_path, extra_tools=("workflow",), require_approval=(), **options) as stack:
+    with workflow_stack(
+        tmp_path,
+        database=workflow_database,
+        extra_tools=("workflow",),
+        require_approval=(),
+        other_agents=("helper",),
+        delegate_to=("helper",),
+        pricing=ModelPricing(input=1, output=2),
+    ) as stack:
         async for opened in _opened(stack, monkeypatch):
             yield opened
 
 
 @pytest_asyncio.fixture
-async def gated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[WorkflowStack]:
+async def gated(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    workflow_database: ResolvedStoreDatabase,
+) -> AsyncIterator[WorkflowStack]:
     """The same harness, whose operator asks before an agent or a run is started, and whose owner may delegate."""
     asks = ("run_subagent", "workflow_write")
     options = {"other_agents": ("helper",), "delegate_to": ("helper",), "require_approval": asks}
-    with workflow_stack(tmp_path, extra_tools=("workflow",), **options) as stack:
+    with workflow_stack(tmp_path, database=workflow_database, extra_tools=("workflow",), **options) as stack:
         async for opened in _opened(stack, monkeypatch):
             yield opened
 
@@ -278,6 +295,32 @@ async def test_recovery_does_not_launch_a_nested_run_of_an_unattended_reply(
 
 
 @pytest.mark.asyncio
+async def test_one_recovery_pass_stops_an_explicitly_resumed_child_of_an_orphan_reply(stack: WorkflowStack) -> None:
+    """An explicit resume is not covered by the already-completed group handle of the original start."""
+    root = await stack.start(_SOURCE, owner="turn:reply:delivery")
+    start = tool_args("workflow", "workflow_write", action="start", source=_SOURCE)
+    started = await stack.submit("@0", "tool", start)
+    child = await _nested(stack, root.run_id)
+    await _report(stack, child.run_id, "Original child report")
+    assert (await stack.settled(started)).state == "completed"
+    assert _group(stack, child).state is _COMPLETED
+
+    resume = tool_args("workflow", "workflow_write", action="resume", run_id=child.run_id)
+    await stack.submit("@1", "tool", resume)
+    await stack.until(lambda: stack.store.get_run(child.run_id).state is WorkflowRunState.RUNNING)
+    assert stack.store.get_run(child.run_id).attempt == 2
+
+    async def reply_closed(entity: str, reply_id: str, delivery_id: str) -> bool:
+        assert (entity, reply_id, delivery_id) == (root.agent_name, "reply", "delivery")
+        return False
+
+    await stack.restart(kill=True)
+    assert await stack.maintain(reply_open=reply_closed) == []
+    assert stack.store.get_run(root.run_id).state is WorkflowRunState.INTERRUPTED
+    assert stack.store.get_run(child.run_id).state is WorkflowRunState.INTERRUPTED
+
+
+@pytest.mark.asyncio
 async def test_maintenance_leaves_a_nested_run_resumed_as_a_separate_job(stack: WorkflowStack) -> None:
     """A later explicit resume owns the run, regardless of its historical parent."""
     root = await stack.start(_SOURCE, owner="turn:reply:delivery")
@@ -407,10 +450,19 @@ async def test_independent_resume_receives_only_new_spend_from_formerly_nested_r
 
     stack.child_script(answer("new spend", usage(200_000, 0)))
     cost = SubagentCost()
+    budget = RunCostBudget(1.0)
+    budget.register_child("caller", None, None)
     async with asyncio.TaskGroup() as group:
-        with receiving_subagent_cost(cost):
+        with receiving_subagent_cost(cost), run_cost_budget_scope(budget):
             report = group.create_task(
-                stack.call("workflow_write", depth=1, action="resume", run_id=nested.run_id, rerun=["n1"]),
+                stack.call(
+                    "workflow_write",
+                    depth=1,
+                    action="resume",
+                    run_id=nested.run_id,
+                    call_id="resume",
+                    rerun=["n1"],
+                ),
             )
         await stack.until(lambda: report.done() or stack.store.get_run(nested.run_id).attempt == 2)
         stack.run_id = nested.run_id
@@ -421,7 +473,19 @@ async def test_independent_resume_receives_only_new_spend_from_formerly_nested_r
     run = stack.store.get_run(nested.run_id)
     assert (run.parent_run_id, run.state, run.result) == (parent, WorkflowRunState.COMPLETED, "resumed")
     assert cost.receipts == {run.budget_scope_key: pytest.approx(0.20)}
+    assert cost.workflows_usd == pytest.approx(0.20)
+    assert budget.child_spend_usd == pytest.approx(0.20)
+    budget.restore_child_receipts("caller", cost.receipts, unknown=cost.unknown)
+    assert budget.child_spend_usd == pytest.approx(0.20)
     assert run_usage(stack.store, run.run_id)["cost_usd"] == pytest.approx(0.50)
+
+    set_run(stack.store, run.run_id, owner="later-invocation", state=WorkflowRunState.STARTING)
+    stack.store.add_usage(run.run_id, "@0", 3, 1, 3, {"cost_usd": 0.125})
+    replay = SubagentCost()
+    with receiving_subagent_cost(replay):
+        original = await stack.call("workflow_write", depth=1, action="resume", run_id=run.run_id, call_id="resume")
+    assert "resumed" in original
+    assert replay.workflows_usd == pytest.approx(0.20)
 
 
 @pytest.mark.asyncio

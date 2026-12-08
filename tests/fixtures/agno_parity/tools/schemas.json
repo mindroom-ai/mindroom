@@ -6995,7 +6995,7 @@
       },
       {
         "name": "google_calendar_write",
-        "description": "Create, update, move, RSVP to, or delete Google Calendar events.\n- `create_event`: create event (`start_date`, `end_date`, optional `title`, `description`, `location`, `timezone` default UTC, `attendees`, `add_google_meet_link`, `notify_attendees` default False)\n- `update_event`: update `event_id` (`title`, `start_date`, `end_date`, `description`, `location`, `timezone`, `attendees`, `notify_attendees` default False)\n- `delete_event`: delete `event_id` (optional `notify_attendees` default True)\n- `quick_add_event`: create event from natural-language `text`\n- `move_event`: move `event_id` to `destination_calendar_id` (optional `notify_attendees` default False)\n- `respond_to_event`: set RSVP on `event_id` (`response`: `accepted`, `declined`, or `tentative`)",
+        "description": "Create, update, move, RSVP to, or delete Google Calendar events.\n- `create_event`: create event (`start_date`, `end_date`, optional `title`, `description`, `location`, `timezone` default UTC, `attendees`, `add_google_meet_link`, `notify_attendees` default False)\n- `update_event`: update `event_id` (`title`, `start_date`, `end_date`, `description`, `location`, `timezone`, `attendees`, `notify_attendees` default False)\n- `add_attendees`: append email addresses in `attendees` to `event_id` without replacing guests (optional `occurrence_start`: original ISO date or datetime of an occurrence on a series master; `send_updates`: `all`, `externalOnly`, or `none` by default)\n- `delete_event`: delete `event_id` (optional `notify_attendees` default True)\n- `quick_add_event`: create event from natural-language `text`\n- `move_event`: move `event_id` to `destination_calendar_id` (optional `notify_attendees` default False)\n- `respond_to_event`: set RSVP on `event_id` (`response`: `accepted`, `declined`, or `tentative`)",
         "parameters": {
           "type": "object",
           "properties": {
@@ -7004,6 +7004,7 @@
               "enum": [
                 "create_event",
                 "update_event",
+                "add_attendees",
                 "delete_event",
                 "quick_add_event",
                 "move_event",
@@ -7055,6 +7056,17 @@
                 "accepted",
                 "declined",
                 "tentative"
+              ]
+            },
+            "occurrence_start": {
+              "type": "string"
+            },
+            "send_updates": {
+              "type": "string",
+              "enum": [
+                "all",
+                "externalOnly",
+                "none"
               ]
             },
             "mindroom_output_path": {

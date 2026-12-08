@@ -19,6 +19,7 @@ __all__ = [
     "ATTEMPT_DURABLE_WAITS",
     "LIVE_NODE_STATES",
     "LIVE_RUN_STATES",
+    "NESTED_CALLER_OWNER_PREFIX",
     "RECHECK_SECONDS",
     "SERVED_RUN_STATES",
     "TERMINAL_RUN_STATES",
@@ -31,6 +32,7 @@ __all__ = [
     "WorkflowRun",
     "WorkflowRunState",
     "display_run_status",
+    "nested_owner_parent",
     "new_workflow_run_id",
     "validated_workflow_run_id",
 ]
@@ -55,6 +57,20 @@ SERVED_RUN_STATES = frozenset({WorkflowRunState.RUNNING, WorkflowRunState.WAITIN
 _INDENTED_REPORT_BYTES = 64 * 1024
 # How long a waiter sleeps before it reads the store or a job again, with or without a wake.
 RECHECK_SECONDS = 1.0
+
+
+NESTED_CALLER_OWNER_PREFIX = "nested-caller:"
+
+
+def nested_owner_parent(owner: str | None, parent_run_id: str | None) -> str | None:
+    """Return the enclosing workflow run ID for a nested or script-resumed owner, if any."""
+    if not owner:
+        return None
+    if owner.startswith(NESTED_CALLER_OWNER_PREFIX):
+        return owner.removeprefix(NESTED_CALLER_OWNER_PREFIX).partition(":")[0] or None
+    if owner.startswith("nested:"):
+        return parent_run_id
+    return None
 
 
 class WorkflowNodeState(StrEnum):
@@ -202,7 +218,9 @@ class WorkflowNode:
     ended_at: str | None = None
     result: object | None = None
     result_file: str | None = None
-    """Set when the result was too large for the row: the file's path relative to the store's directory."""
+    """A spill identifier when the result was too large for the row (a relative file path on SQLite)."""
+    result_size_bytes: int | None = None
+    """Encoded size of a PostgreSQL spill, available without reading the chunks."""
     error: dict[str, object] | None = None
     links: dict[str, str] = field(default_factory=dict)
     """IDs of what the node made (`job_id`, `event_id`, etc.) or a sleep node's UTC `wake_at`."""

@@ -6,6 +6,7 @@ import json
 import time
 from typing import TYPE_CHECKING, Any
 
+from mindroom.session_storage.codec import decoded_mapping
 from mindroom.session_storage.legacy_agno2_runs import (
     has_blob_column,
     insert_run_entry,
@@ -26,7 +27,6 @@ from mindroom.session_storage.legacy_scope_metadata import (
     scope_states,
 )
 from mindroom.session_storage.schema import quote_identifier, table_names
-from mindroom.session_storage.store import decoded_mapping
 
 if TYPE_CHECKING:
     import sqlite3

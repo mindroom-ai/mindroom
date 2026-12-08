@@ -239,7 +239,7 @@ def encode_stored_turn_restrictions(restrictions: TurnRestrictions) -> str | Non
     return json.dumps(payload, separators=(",", ":")) if payload is not None else None
 
 
-def decode_stored_turn_restrictions(row: Row) -> TurnRestrictions:
+def decode_stored_turn_restrictions(row: Row | Mapping[str, object]) -> TurnRestrictions:
     """Read a run's policy; only SQL NULL can fall back to legacy provenance."""
     raw = row["turn_restrictions_json"]
     if raw is None:

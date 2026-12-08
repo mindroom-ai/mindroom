@@ -169,7 +169,7 @@ async def read_child_run(
             raise RuntimeError(msg)
         return response if tool_evidence is None else _with_child_evidence(storage, response, session_id, tool_evidence)
 
-    return await run_session_storage_operation(storage, read)
+    return await run_session_storage_operation(storage, read, session_id=session_id)
 
 
 async def paused_for_approval(child: DelegationChild, config: Config, paths: RuntimePaths) -> RunRecord | None:
@@ -280,6 +280,7 @@ async def interrupt_child(
             await run_session_storage_operation(
                 partial(open_child_storage, config, runtime_paths, child_execution_identity(child)),
                 persist,
+                session_id=child.session_id,
             )
     if response is not None:
         # What the cut-short turn spent stands as its cost, which the turn that receives its job's result adds.
@@ -338,6 +339,7 @@ async def cancel_approval_delegations(
             execution_identity=continuation.execution_identity,
         ),
         lambda opened: (opened, opened.get_run(continuation.run_id)),
+        session_id=continuation.session_id,
     )
     if response is not None and bool((response.metadata or {}).get(DELEGATION_STATE_KEY)):
         await _cancel_delegations(response, config=config, runtime_paths=runtime_paths, reason=reason)
@@ -346,4 +348,5 @@ async def cancel_approval_delegations(
         await run_session_storage_operation(
             lambda: storage,
             lambda opened: opened.patch_run_metadata(continuation.session_id, run_id, changes),
+            session_id=continuation.session_id,
         )
