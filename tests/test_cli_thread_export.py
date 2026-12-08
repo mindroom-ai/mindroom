@@ -13,7 +13,7 @@ from mindroom.cli.main import _threads_export
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", [200, 307, 401, 409, 503])
+@pytest.mark.parametrize("status", [200, 307, 401, 409, 502, 503])
 async def test_export_cli_http_contract(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: int) -> None:
     """Pass auth and installation identity, and surface runtime failures without fallback."""
     paths = constants.resolve_primary_runtime_paths(
@@ -42,6 +42,8 @@ async def test_export_cli_http_contract(tmp_path: Path, monkeypatch: pytest.Monk
                 headers={"Location": "https://localhost:9001/api/threads/export"},
                 text="<html>Proxy redirect page</html>",
             )
+        if status == 502:
+            return httpx.Response(status, text="   \n")
         return httpx.Response(
             status,
             json={"output_dir": str(tmp_path / "exports")} if status == 200 else {"detail": "unavailable"},
@@ -64,7 +66,10 @@ async def test_export_cli_http_contract(tmp_path: Path, monkeypatch: pytest.Monk
     if status == 200:
         assert (await request).output_dir == tmp_path / "exports"
     else:
-        error = r"\(307\): Temporary Redirect$" if status == 307 else rf"\({status}\)"
+        error = {
+            307: r"\(307\): Temporary Redirect$",
+            502: r"\(502\): Bad Gateway$",
+        }.get(status, rf"\({status}\): unavailable$")
         with pytest.raises(RuntimeError, match=error):
             await request
     assert len(calls) == 1
