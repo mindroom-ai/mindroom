@@ -19,11 +19,7 @@ concurrency:
 jobs:
   plan:
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
     outputs:
-      mode: ${{ steps.plan.outputs.mode }}
-      reason: ${{ steps.plan.outputs.reason }}
       run_313: ${{ steps.plan.outputs.run_313 }}
       run_314: ${{ steps.plan.outputs.run_314 }}
       publish_map: ${{ github.repository == 'mindroom-ai/mindroom' && steps.plan.outputs.publish_map || 'false' }}
@@ -288,10 +284,8 @@ jobs:
 
   save-tia-map:
     needs: [plan, test]
-    if: success() && needs.plan.outputs.publish_map == 'true' && github.repository == 'mindroom-ai/mindroom' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: needs.plan.outputs.publish_map == 'true' && github.repository == 'mindroom-ai/mindroom' && github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
     steps:
       - uses: actions/checkout@v5
         with:
@@ -318,8 +312,6 @@ jobs:
     needs: [plan, test, test-314]
     if: always()
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
     steps:
       - name: Require all planned pytest jobs to pass
         env:

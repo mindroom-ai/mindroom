@@ -67,11 +67,13 @@ _TESTS_314 = {
 }
 
 
+def _files(root: Path, folder: str, pattern: str) -> set[str]:
+    return {path.relative_to(root).as_posix() for path in (root / folder).rglob(pattern) if path.is_file()}
+
+
 def discover_tests(root: Path) -> set[str]:
     """Match pytest's testpaths and python_files, except for known helper-only files."""
-    return {
-        path.relative_to(root).as_posix() for path in (root / "tests").rglob("test_*.py") if path.is_file()
-    } - _NON_TEST_MODULES
+    return _files(root, "tests", "test_*.py") - _NON_TEST_MODULES
 
 
 def _read_map(path: Path) -> dict:
@@ -166,7 +168,7 @@ def _runtime_nodes(tree: ast.AST) -> Iterator[tuple[ast.AST, bool]]:
                 )
 
 
-_ATTRIBUTE_CALLS = {"getattr", "hasattr", "setattr", "delattr", "object"}
+_ATTRIBUTE_CALLS = {"getattr", "hasattr", "setattr", "delattr"}
 
 
 def _record_module_access(
@@ -183,12 +185,12 @@ def _record_module_access(
                 break
             requested[module].add(attr)
             module = f"{module}.{attr}"
+        if module not in modules:
+            continue
+        if member is None:
+            yield modules[module]
         else:
-            if module in modules:
-                if member is None:
-                    yield modules[module]
-                else:
-                    requested[module].add(member)
+            requested[module].add(member)
 
 
 def _function_bindings(
@@ -198,11 +200,9 @@ def _function_bindings(
 ) -> dict[str, set[str]]:
     # A parameter is not the imported module, unless a function can rebind it with an import.
     shadowed = {arg.arg for arg in ast.iter_child_nodes(args) if isinstance(arg, ast.arg)} - local_imports
-    return (
-        {name: targets for name, targets in bindings.items() if name not in shadowed}
-        if shadowed & bindings.keys()
-        else bindings
-    )
+    if shadowed.isdisjoint(bindings):
+        return bindings
+    return {name: targets for name, targets in bindings.items() if name not in shadowed}
 
 
 def _module_reads(
@@ -232,7 +232,7 @@ def _module_reads(
             case ast.Call(
                 func=ast.Name(id=op) | ast.Attribute(attr=op),
                 args=[(ast.Name() | ast.Attribute()) as expr, ast.Constant(value=str(member)), *rest],
-            ) if op in _ATTRIBUTE_CALLS:
+            ) if op in _ATTRIBUTE_CALLS or (op == "object" and isinstance(node.func, ast.Attribute)):
                 pending.extend((child, scope) for child in (node.func, *rest, *node.keywords))
             case ast.Name() | ast.Attribute():
                 expr = node
@@ -309,38 +309,33 @@ def _imports(
 
 
 def _propagate_module_readers(
-    bindings: dict[str, list[tuple[str, str, str]]],
+    bindings: dict[str, list[tuple[str, str]]],
     requested: dict[str, set[str]],
     dynamic: dict[str, set[str]],
 ) -> None:
     for path, exports in bindings.items():
         module = _module(path)
-        for local, imported, dependency in exports:
-            if f"{module}.{local}" != imported and not requested[module].isdisjoint((local, "*")):
+        for local, dependency in exports:
+            if f"{module}.{local}" != _module(dependency) and not requested[module].isdisjoint((local, "*")):
                 dynamic[dependency].add(path)  # A requested alias has no physical module to resolve.
 
     pending = set(dynamic)
     while pending:
         path = pending.pop()
         readers = dynamic[path]
-        for _, _, dependency in bindings.get(path, ()):
+        for _, dependency in bindings.get(path, ()):
             if not readers <= dynamic[dependency]:
                 dynamic[dependency].update(readers)
                 pending.add(dependency)
 
 
 def _importers(root: Path, paths: set[str]) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
-    existing = {
-        p.relative_to(root).as_posix()
-        for folder in ("src", "tests")
-        for p in (root / folder).rglob("*.py")
-        if p.is_file()
-    }
-    modules = {_module(path): path for path in existing | paths}
+    existing = _files(root, "src", "*.py") | _files(root, "tests", "*.py")
+    modules = {_module(path): path for path in (*sorted(paths), *sorted(existing))}
     requested: dict[str, set[str]] = defaultdict(set)
     runtime: dict[str, set[str]] = defaultdict(set)
     dynamic: dict[str, set[str]] = defaultdict(set)
-    bindings: dict[str, list[tuple[str, str, str]]] = defaultdict(list)
+    bindings: dict[str, list[tuple[str, str]]] = defaultdict(list)
     exposed: dict[str, set[tuple[str, str, bool]]] = defaultdict(set)
     for path in existing:
         module = _module(path)
@@ -358,7 +353,7 @@ def _importers(root: Path, paths: set[str]) -> tuple[dict[str, set[str]], dict[s
                         # Defer implicit re-exports until all import requests are known.
                         exposed[dependency].add((path, local, package or local == "*" or local in used))
                         if local != "*" and target in (imported, bound):
-                            bindings[path].append((local, target, dependency))
+                            bindings[path].append((local, dependency))
                 target = target.rpartition(".")[0]
     _propagate_module_readers(bindings, requested, dynamic)
     module_level = {}
@@ -437,15 +432,18 @@ def _selection(root: Path, args: argparse.Namespace, tests: set[str], data: dict
         return "full", "Missing or invalid Python 3.13 TIA map", tests
     try:
         changed = _changes(root, args.event, args.before, args.head, data["sha"])
-    except (ValueError, subprocess.CalledProcessError) as exc:
-        reason = str(exc) if isinstance(exc, ValueError) else "Cannot verify the diff base or TIA map ancestry"
-        return "full", reason, tests
-    if invalidators := (changed & _GLOBAL) | {p for p in changed if fnmatchcase(p, "tests/*/conftest.py")}:
-        return "full", f"Global invalidator {min(invalidators)!r}", tests
-    selected, reason = _select(root, changed, tests, data["files"])
-    if selected and args.event == "push":
-        return "full", f"Main push runs the full suite ({reason})", tests
-    return ("skip" if not selected else "full" if selected == tests else "tia"), reason, selected
+    except ValueError as exc:
+        reason = str(exc)
+    except subprocess.CalledProcessError:
+        reason = "Cannot verify the diff base or TIA map ancestry"
+    else:
+        if invalidators := (changed & _GLOBAL) | {p for p in changed if fnmatchcase(p, "tests/*/conftest.py")}:
+            return "full", f"Global invalidator {min(invalidators)!r}", tests
+        selected, reason = _select(root, changed, tests, data["files"])
+        if selected and args.event == "push":
+            return "full", f"Main push runs the full suite ({reason})", tests
+        return ("skip" if not selected else "full" if selected == tests else "tia"), reason, selected
+    return "full", reason, tests
 
 
 def _pack(ordered: list[str], weights: dict[str, float], count: int) -> tuple[list[list[str]], list[float]]:

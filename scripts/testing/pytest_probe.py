@@ -1,4 +1,4 @@
-"""Record per-test execution and audit edges on Python 3.13 and merge full CI shard artifacts."""
+"""Record per-test-file execution and audit edges on Python 3.13 and merge full CI shard artifacts."""
 
 from __future__ import annotations
 
@@ -49,8 +49,24 @@ _AUDIT_INSTALLED = False
 
 
 def _dispatch_audit(event: str, args: tuple) -> None:
-    if (probe := _ACTIVE_PROBE) is not None:
-        probe._on_audit(event, args)
+    if (probe := _ACTIVE_PROBE) is None or (row := probe.active) is None:
+        return
+    # A warm worker daemon can dispatch child work without another spawn.
+    if event in _SPAWN_EVENTS or (event == "socket.connect" and len(args) > 1 and isinstance(args[1], (str, bytes))):
+        row["spawns_subprocess"] = True  # Never inspect the spawn details.
+    elif event == "open" or event in _DIRECTORY_EVENTS:
+        raw = "." if event == "os.scandir" and args[0] is None else args[0]
+        if not isinstance(raw, (str, bytes, os.PathLike)):
+            return
+        try:
+            absolute = os.path.abspath(os.fsdecode(raw))  # noqa: PTH100 - lexical, no per-event filesystem lookup.
+        except (OSError, TypeError, ValueError):
+            return  # E.g. a test removed its current directory.
+        path = "." if absolute == str(probe.root) else absolute.removeprefix(probe.prefix)
+        if path == absolute or path.endswith(".pyc") or not _IGNORED_DIRS.isdisjoint(path.split("/")):
+            return
+        if probe.files.get(path) is not row:
+            row["opened" if event == "open" else "dirs"].add(path)
 
 
 def _claim_tool() -> int:
@@ -74,12 +90,11 @@ class _Probe:
         self.prefix = f"{root}/"
         prefix = self.prefix
         self.relative = cache(lambda filename: filename.removeprefix(prefix))
-        self.monitor = sys.monitoring
         tool = _claim_tool()
         self.tool: int | None = tool
         global _AUDIT_INSTALLED, _ACTIVE_PROBE
         try:
-            self.monitor.register_callback(tool, self.monitor.events.PY_START, self._start)
+            sys.monitoring.register_callback(tool, sys.monitoring.events.PY_START, self._start)
             if not _AUDIT_INSTALLED:
                 sys.addaudithook(_dispatch_audit)
                 _AUDIT_INSTALLED = True
@@ -91,43 +106,21 @@ class _Probe:
     def _start(self, code: CodeType, _offset: int) -> object:
         if (row := self.active) is None:
             return None  # Do not disable a location that may first run between tests.
-        if code.co_name == "spawnv_passfds" and code.co_filename.replace("\\", "/").endswith("multiprocessing/util.py"):
+        if code.co_name == "spawnv_passfds" and code.co_filename.endswith("multiprocessing/util.py"):
             row["spawns_subprocess"] = True
             return None  # multiprocessing spawn bypasses the subprocess audit events.
         path = self.relative(code.co_filename)
         if path != self.current and path.startswith(("src/", "tests/")) and path.endswith(".py"):
             row["executed"].add(path)
-        return self.monitor.DISABLE
-
-    def _on_audit(self, event: str, args: tuple) -> None:
-        if (row := self.active) is None:
-            return
-        # A warm worker daemon can dispatch child work without another spawn.
-        if event in _SPAWN_EVENTS or (
-            event == "socket.connect" and len(args) > 1 and isinstance(args[1], (str, bytes))
-        ):
-            row["spawns_subprocess"] = True  # Never inspect the spawn details.
-        elif event == "open" or event in _DIRECTORY_EVENTS:
-            raw = "." if event == "os.scandir" and args[0] is None else args[0]
-            if not isinstance(raw, (str, bytes, os.PathLike)):
-                return
-            try:
-                absolute = os.path.abspath(os.fsdecode(raw))  # noqa: PTH100 - lexical, no per-event filesystem lookup.
-            except (OSError, TypeError, ValueError):
-                return  # E.g. a test removed its current directory.
-            path = "." if absolute == str(self.root) else absolute.removeprefix(self.prefix)
-            if path == absolute or path.endswith(".pyc") or not _IGNORED_DIRS.isdisjoint(path.split("/")):
-                return
-            if self.files.get(path) is not row:
-                row["opened" if event == "open" else "dirs"].add(path)
+        return sys.monitoring.DISABLE
 
     def pytest_runtest_logstart(self, nodeid: str) -> None:
         path = nodeid.split("::", 1)[0]
         if not self.current and self.tool is not None:
-            self.monitor.set_events(self.tool, self.monitor.events.PY_START)
+            sys.monitoring.set_events(self.tool, sys.monitoring.events.PY_START)
         if path != self.current:
             self.current = path
-            self.monitor.restart_events()  # Work stealing can revisit a file after running another.
+            sys.monitoring.restart_events()  # Work stealing can revisit a file after running another.
         self.active = self.files[path]
 
     def pytest_runtest_logfinish(self) -> None:
@@ -144,9 +137,9 @@ class _Probe:
         if _ACTIVE_PROBE is self:
             _ACTIVE_PROBE = None
         if (tool := self.tool) is not None:
-            self.monitor.set_events(tool, 0)
-            self.monitor.register_callback(tool, self.monitor.events.PY_START, None)
-            self.monitor.free_tool_id(tool)
+            sys.monitoring.set_events(tool, 0)
+            sys.monitoring.register_callback(tool, sys.monitoring.events.PY_START, None)
+            sys.monitoring.free_tool_id(tool)
             self.tool = None
 
     def pytest_sessionfinish(self) -> None:
@@ -162,28 +155,28 @@ def pytest_configure(config: pytest.Config) -> None:
     if _ACTIVE_PROBE is not None:
         return  # Nested pytest runs belong to the active outer test, not a second report.
     worker = getattr(config, "workerinput", None)
-    if (output := os.environ.get("MINDROOM_TIA_OUT")) and (
-        worker is not None or not config.getoption("numprocesses", 0)
-    ):
-        # Resolve before tests replace temporary roots or change the current directory.
-        target = Path(output).resolve() / f"{(worker or {}).get('workerid', 'master')}.json"
-        import pytest  # noqa: PLC0415 - the merge CLI is stdlib-only.
+    output = os.environ.get("MINDROOM_TIA_OUT")
+    if not output or (worker is None and config.getoption("numprocesses", 0)):
+        return
+    # Resolve before tests replace temporary roots or change the current directory.
+    target = Path(output).resolve() / f"{(worker or {}).get('workerid', 'master')}.json"
+    import pytest  # noqa: PLC0415 - the merge CLI is stdlib-only.
 
-        class Probe(_Probe):
-            @pytest.hookimpl(hookwrapper=True)
-            def pytest_make_collect_report(self, collector: pytest.Collector) -> Iterator[None]:
-                module = collector if isinstance(collector, pytest.Module) else collector.getparent(pytest.Module)
-                prev = self.active
-                if module is not None and (path := module.path.resolve()).is_relative_to(self.root / "tests"):
-                    self.active = self.files[path.relative_to(self.root).as_posix()]
-                try:
-                    yield
-                finally:
-                    self.active = prev
+    class Probe(_Probe):
+        @pytest.hookimpl(hookwrapper=True)
+        def pytest_make_collect_report(self, collector: pytest.Collector) -> Iterator[None]:
+            module = collector.getparent(pytest.Module)
+            prev = self.active
+            if module is not None and (path := module.path.resolve()).is_relative_to(self.root / "tests"):
+                self.active = self.files[path.relative_to(self.root).as_posix()]
+            try:
+                yield
+            finally:
+                self.active = prev
 
-        probe = Probe(config.rootpath.resolve(), target)
-        config.add_cleanup(probe.close)
-        config.pluginmanager.register(probe)
+    probe = Probe(config.rootpath.resolve(), target)
+    config.add_cleanup(probe.close)
+    config.pluginmanager.register(probe)
 
 
 def _under(path: str, dirs: set[str]) -> bool:

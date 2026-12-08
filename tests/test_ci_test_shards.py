@@ -28,15 +28,31 @@ def _git(root: Path, *args: str) -> str:
     ).strip()
 
 
+def _init_repo(tmp_path: Path) -> Path:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-qb", "main")
+    return repo
+
+
+def _merge_into_main(repo: Path, head: str) -> None:
+    _git(repo, "switch", "-q", "main")
+    _git(repo, "merge", "-q", "--no-ff", head)
+
+
 def _write(root: Path, path: str, content: str) -> None:
     target = root / path
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(dedent(content), encoding="utf-8")
 
 
+def _write_sources(root: Path, sources: dict[str, str]) -> None:
+    for path, source in sources.items():
+        _write(root, path, source)
+
+
 def _commit(root: Path, changes: dict[str, str]) -> str:
-    for path, content in changes.items():
-        _write(root, path, content)
+    _write_sources(root, changes)
     _git(root, "add", "-A")
     _git(root, "commit", "-qm", "fixture snapshot")
     return _git(root, "rev-parse", "HEAD")
@@ -99,7 +115,11 @@ def test_real_full_plan_is_a_disjoint_partition(tmp_path: Path) -> None:
     """An ordinary test file belongs to exactly one non-empty shard; helper files do not run."""
     outputs = _plan(ROOT, tmp_path / "outputs", "workflow_dispatch")
     inventory = pytest_plan.discover_tests(ROOT)
-    selected = _selected(outputs)
+    matrix = json.loads(outputs["matrix"])["include"]
+    shards = [row["files"] for row in matrix]
+    selected = [path for shard in shards for path in shard]
+    assert all(shards)
+    assert [row["shard_index"] for row in matrix] == list(range(1, int(outputs["shard_total"]) + 1))
     assert outputs["mode"] == "full"
     assert outputs["run_314"] == "true"
     assert outputs["shard_total"] == "6"
@@ -184,8 +204,7 @@ def test_qualified_and_dynamic_reads_follow_only_the_relevant_reexports(
         "typing": prefix + "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    vars(facade)\n",
         "unrelated": "def test_ok(): pass\n",
     }
-    for name, source in sources.items():
-        _write(tmp_path, f"tests/test_{name}.py", source)
+    _write_sources(tmp_path, {f"tests/test_{name}.py": source for name, source in sources.items()})
     tests = pytest_plan.discover_tests(tmp_path)
     matched = pytest_plan._python_tests(tmp_path, {impl, other}, tests, {impl: {"tests/test_impl.py"}})
     assert matched[impl] == {f"tests/test_{name}.py" for name in opaque.keys() | {"api", "impl", "typing"}}
@@ -227,8 +246,7 @@ def test_reexported_modules_preserve_direct_and_transitive_consumers(tmp_path: P
         """,
         "tests/test_other.py": "from pkg.other_impl import OTHER\ndef test_other(): assert OTHER == 9\n",
     }
-    for path, source in sources.items():
-        _write(tmp_path, path, source)
+    _write_sources(tmp_path, sources)
     tests = pytest_plan.discover_tests(tmp_path)
     matched = pytest_plan._python_tests(tmp_path, {impl, inner, other}, tests, {impl: {"tests/test_impl.py"}})
     public = {"tests/test_api.py", "tests/test_public.py"}
@@ -267,8 +285,7 @@ def test_module_values_propagate_through_reexports_but_not_typing_edges(tmp_path
         """,
         "tests/test_consumer.py": "from forward import go\n",
     }
-    for path, source in sources.items():
-        _write(tmp_path, path, source)
+    _write_sources(tmp_path, sources)
     files = {
         "tests/test_consumer.py": _row("src/forward.py"),
         "tests/test_typing.py": _row("src/typing_only.py"),
@@ -344,9 +361,7 @@ def test_untracked_subprocess_python_fails_closed(tmp_path: Path, path: str) -> 
 
 def test_pr_selects_execution_static_and_new_test_edges(tmp_path: Path) -> None:
     """Mix mapped hits, relative imports, data and zero-hit modules, and paths absent at either end."""
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    _git(repo, "init", "-qb", "main")
+    repo = _init_repo(tmp_path)
     runnable = "def test_ok(): pass\n"
     base = _commit(
         repo,
@@ -383,9 +398,9 @@ def test_pr_selects_execution_static_and_new_test_edges(tmp_path: Path) -> None:
             "tests/test_fresh.py": "from pkg.new import fresh\n" + runnable,
         },
     )
-    _git(repo, "switch", "-q", "main")
-    _git(repo, "merge", "-q", "--no-ff", head)
-    files = {path: _row() for path in pytest_plan.discover_tests(repo)}
+    _merge_into_main(repo, head)
+    inventory = pytest_plan.discover_tests(repo)
+    files = {path: _row() for path in inventory}
     for name in ("fresh", "new_name", "unmapped"):
         del files[f"tests/test_{name}.py"]
     files.update(
@@ -425,25 +440,22 @@ def test_pr_selects_execution_static_and_new_test_edges(tmp_path: Path) -> None:
     )
     # Both module-scope imports reach the runtime consumer independently.
     for name in ("data", "zero"):
-        selected, _ = pytest_plan._select(repo, {f"src/pkg/{name}.py"}, pytest_plan.discover_tests(repo), files)
+        selected, _ = pytest_plan._select(repo, {f"src/pkg/{name}.py"}, inventory, files)
         assert "tests/test_via_importer.py" in selected
-    selected, reason = pytest_plan._select(repo, {"tests/unknown_helper.py"}, pytest_plan.discover_tests(repo), files)
-    assert selected == pytest_plan.discover_tests(repo)
+    selected, reason = pytest_plan._select(repo, {"tests/unknown_helper.py"}, inventory, files)
+    assert selected == inventory
     assert "No tracked test consumers" in reason
 
 
 def test_stale_map_covers_both_intervals_and_pushes_are_full_or_skip(tmp_path: Path) -> None:
     """Exercise stale cache ancestry, manual override, a docs push, and a proven no-op."""
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    _git(repo, "init", "-qb", "main")
+    repo = _init_repo(tmp_path)
     files = {f"tests/test_{name}.py": _row() for name in ("agents_md", "docs_frontmatter", "other")}
     cached = _commit(repo, dict.fromkeys(files, "def test_ok(): pass\n"))
     before = _commit(repo, {"docs/guide.md": "New docs\n"})
     _git(repo, "switch", "-qc", "pr", cached)
     pr_head = _commit(repo, {"AGENTS.md": "New guide\n"})
-    _git(repo, "switch", "-q", "main")
-    _git(repo, "merge", "-q", "--no-ff", pr_head)
+    _merge_into_main(repo, pr_head)
     tia_map = tmp_path / "tia.json.gz"
     _map(tia_map, cached, files)
     output = tmp_path / "outputs"
@@ -485,16 +497,13 @@ def test_314_runs_for_a_targeted_tool_test(tmp_path: Path) -> None:
     command = next(line for line in workflow.splitlines() if "uv run pytest tests/" in line)
     assert set(re.findall(r"tests/\S+\.py", command)) == pytest_plan._TESTS_314
 
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    _git(repo, "init", "-qb", "main")
+    repo = _init_repo(tmp_path)
     tool = min(pytest_plan._TESTS_314)
     runnable = "def test_ok(): pass\n"
     base = _commit(repo, {tool: runnable, "tests/test_other.py": runnable})
     _git(repo, "switch", "-qc", "pr")
     head = _commit(repo, {tool: runnable + "# changed\n"})
-    _git(repo, "switch", "-q", "main")
-    _git(repo, "merge", "-q", "--no-ff", head)
+    _merge_into_main(repo, head)
     tia_map = tmp_path / "tia.json.gz"
     _map(tia_map, base, {path: _row() for path in pytest_plan.discover_tests(repo)})
     outputs = _plan(repo, tmp_path / "outputs", "pull_request", "--tia-map", str(tia_map))
@@ -593,25 +602,26 @@ def test_open_and_directory_edges_also_apply_to_non_python() -> None:
     assert selected == set(files) - {"tests/test_spawner.py"}
 
 
+def _probe_env(output: Path) -> dict[str, str]:
+    return {
+        **os.environ,
+        "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+        "PYTEST_ADDOPTS": "",
+        "PYTHONPATH": str(ROOT),
+        "MINDROOM_TIA_OUT": str(output),
+    }
+
+
 def _merge_command(root: Path, input_dir: Path, output: Path, count: int) -> list[str]:
+    command = [sys.executable, "-S", "-m", "scripts.testing.pytest_probe", "merge"]
     return [
-        sys.executable,
-        "-S",
-        "-m",
-        "scripts.testing.pytest_probe",
-        "merge",
-        "--input-dir",
-        str(input_dir),
-        "--output",
-        str(output),
-        "--expected-shards",
-        str(count),
-        "--sha",
-        "a" * 40,
-        "--python-version",
-        "3.13",
-        "--repo-root",
-        str(root),
+        *command,
+        f"--input-dir={input_dir}",
+        f"--output={output}",
+        f"--expected-shards={count}",
+        f"--sha={'a' * 40}",
+        "--python-version=3.13",
+        f"--repo-root={root}",
     ]
 
 
@@ -746,13 +756,7 @@ def test_probe_recognizes_warm_unix_daemon_clients(tmp_path: Path) -> None:
             "tests/test_tcp.py",
         ],
         cwd=tmp_path,
-        env={
-            **os.environ,
-            "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
-            "PYTEST_ADDOPTS": "",
-            "PYTHONPATH": str(ROOT),
-            "MINDROOM_TIA_OUT": str(out),
-        },
+        env=_probe_env(out),
         check=True,
         timeout=20,
     )
@@ -872,9 +876,9 @@ def test_probe_releases_monitoring_and_records_twice_for_multiprocessing_spawn(t
                 assert monitor.get_tool(probe.tool) == "mindroom-tia"
                 tool_ids.append(probe.tool)
 
-        for extra in (["--help"], ["--help"], ["tests"]):
+        for extra in ("--help", "--help", "tests"):
             assert not reports.exists()
-            assert pytest.main([*args, *extra], plugins=[Observe()]) == 0
+            assert pytest.main([*args, extra], plugins=[Observe()]) == 0
             assert all(monitor.get_tool(i) != "mindroom-tia" for i in range(6))
             assert monitor.get_tool(monitor.COVERAGE_ID) == "coverage stand-in"
             assert pytest_probe._ACTIVE_PROBE is None
@@ -893,13 +897,7 @@ def test_probe_releases_monitoring_and_records_twice_for_multiprocessing_spawn(t
         cwd=tmp_path,
         check=True,
         timeout=30,
-        env={
-            **os.environ,
-            "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
-            "PYTEST_ADDOPTS": "",
-            "PYTHONPATH": str(ROOT),
-            "MINDROOM_TIA_OUT": str(out),
-        },
+        env=_probe_env(out),
     )
     report = json.loads((out / "master.json").read_text())
     assert {name: row["spawns_subprocess"] for name, row in report.items()} == {
@@ -990,18 +988,11 @@ def test_probe_records_phases_and_revisits_in_real_workers_then_merges(tmp_path:
     """Run A/B/A on each worker; a code location disabled in B must fire again on the revisit to A."""
     _write_probe_suite(tmp_path)
     shard = tmp_path / "reports/tia-shard-1"
-    child_env = {
-        **os.environ,
-        "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
-        "PYTEST_ADDOPTS": "",
-        "PYTHONPATH": str(ROOT),
-        "MINDROOM_TIA_OUT": str(shard),
-    }
     pytest_args = [sys.executable, "-m", "pytest", "-p", "xdist.plugin", "-p", "scripts.testing.pytest_probe", "-q"]
     subprocess.run(
         [*pytest_args, "-n", "2", "--dist", "worksteal"],
         cwd=tmp_path,
-        env=child_env,
+        env=_probe_env(shard),
         check=True,
         timeout=30,
     )
@@ -1016,14 +1007,19 @@ def test_probe_records_phases_and_revisits_in_real_workers_then_merges(tmp_path:
     assert {worker[a]["spawns_subprocess"] for worker in workers} == {True, False}
     output = tmp_path / "out/tia-map.json.gz"
     merge = _merge_command(tmp_path, shard.parent, output, 2)
-    result = subprocess.run(merge, capture_output=True, text=True, check=False, timeout=15)
+    result = subprocess.run(merge, cwd=ROOT, capture_output=True, text=True, check=False, timeout=15)
     assert result.returncode != 0
     assert "Missing or empty TIA shard 2" in result.stderr
     second_shard = shard.parent / "tia-shard-2"
-    child_env["MINDROOM_TIA_OUT"] = str(second_shard)
-    subprocess.run([*pytest_args, "-n", "0", skipped], cwd=tmp_path, env=child_env, check=True, timeout=20)
+    subprocess.run(
+        [*pytest_args, "-n", "0", skipped],
+        cwd=tmp_path,
+        env=_probe_env(second_shard),
+        check=True,
+        timeout=20,
+    )
     assert {report.name for report in second_shard.iterdir()} == {"master.json"}
-    subprocess.run(merge, check=True, timeout=15)
+    subprocess.run(merge, cwd=ROOT, check=True, timeout=15)
     with gzip.open(output, "rt", encoding="utf-8") as stream:
         data = json.load(stream)
     assert data == {"schema_version": 2, "sha": "a" * 40, "python_version": "3.13", "files": data["files"]}
