@@ -21,7 +21,6 @@ if TYPE_CHECKING:
     from mindroom.delegation.state import DelegationTerminalStatus
 
 __all__ = [
-    "ACKNOWLEDGED_BY",
     "DELEGATION_VETOED_KEY",
     "carried_job_cost",
     "child_snapshot",
@@ -31,7 +30,6 @@ __all__ = [
     "reconcile_delegation",
 ]
 
-ACKNOWLEDGED_BY = JOB_ACKNOWLEDGED_BY_KEY
 DELEGATION_VETOED_KEY = "delegation_vetoed"
 
 
@@ -51,7 +49,7 @@ def delegation_child(job: BackgroundJob) -> DelegationChild:
 def _job_acknowledgers(jobs: Iterable[BackgroundJob]) -> dict[str, str | None]:
     """Return the run that acknowledged each subagent or workflow job, by its receipt ID.
 
-    Its adapter keeps the parent run whose saved result first acknowledged it (``ACKNOWLEDGED_BY``); None stands for a
+    Its adapter keeps the parent run whose saved result first acknowledged it (``JOB_ACKNOWLEDGED_BY_KEY``); None stands for a
     job none acknowledged yet, or one a release that kept no such record acknowledged. Nothing else of a child is read,
     so one no reader decodes stops no replay; a job whose adapter or child is no mapping, or names no id, is no receipt's.
     """
@@ -63,7 +61,7 @@ def _job_acknowledgers(jobs: Iterable[BackgroundJob]) -> dict[str, str | None]:
             else job_delegation_id_from_payload(job.kind, job.adapter)
         )
         if receipt is not None:
-            by = job.adapter.get(ACKNOWLEDGED_BY) if job.consumed else None
+            by = job.adapter.get(JOB_ACKNOWLEDGED_BY_KEY) if job.consumed else None
             acknowledgers[receipt] = by if isinstance(by, str) else None
     return acknowledgers
 

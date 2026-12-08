@@ -18,8 +18,9 @@ from structlog.testing import capture_logs
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig
+from mindroom.constants import JOB_ACKNOWLEDGED_BY_KEY, WORKFLOW_RECEIPT_PREFIX
 from mindroom.custom_tools.job import JobTools
-from mindroom.delegation.background import ACKNOWLEDGED_BY, _job_acknowledgers, carried_job_cost
+from mindroom.delegation.background import _job_acknowledgers, carried_job_cost
 from mindroom.delegation.cost import receipts_metadata
 from mindroom.event_journal import tool_jobs as event_journal_tool_jobs
 from mindroom.event_journal.schema import SQLITE_DIALECT, schema_statements
@@ -658,14 +659,14 @@ async def test_a_subagent_job_keeps_the_run_that_first_acknowledged_its_outcome(
         )
         waited = await runtime.wait(job_id, owner=job_owner(), depth=0)
         assert not any(_job_acknowledgers([waited.job]).values())
-        acknowledged = {ACKNOWLEDGED_BY: "first-run"} if kind == "delegation" else None
+        acknowledged = {JOB_ACKNOWLEDGED_BY_KEY: "first-run"} if kind == "delegation" else None
         await runtime.acknowledge_wait(job_id, waited.claim, adapter=acknowledged)
     await runtime.shutdown()
     restored = await tool_job_runtime(tmp_path)
     try:
         await restored.recover()
         reread = await restored.wait("subagent", owner=job_owner(), depth=0)
-        await restored.acknowledge_wait("subagent", reread.claim, adapter={ACKNOWLEDGED_BY: "a-later-reader"})
+        await restored.acknowledge_wait("subagent", reread.claim, adapter={JOB_ACKNOWLEDGED_BY_KEY: "a-later-reader"})
         jobs = {job.job_id: job for job in restored.retained_jobs()}
         assert jobs["subagent"].consumed
         assert _job_acknowledgers(jobs.values()) == {child["child"]["delegation_id"]: "first-run"}
@@ -701,7 +702,7 @@ async def test_an_instance_that_runs_no_jobs_reads_the_saved_ones_that_parse_and
         await runtime._store.accept("unparsable", "{}")
         assert [(job.job_id, job.consumed) for job in await runtime_module.saved_jobs(journal)] == [("kept", False)]
         # The runtime still owns the jobs, so its acknowledgement lands, and the next read finds it.
-        await runtime.acknowledge_wait("kept", waited.claim, adapter={ACKNOWLEDGED_BY: "first-run"})
+        await runtime.acknowledge_wait("kept", waited.claim, adapter={JOB_ACKNOWLEDGED_BY_KEY: "first-run"})
         assert list(_job_acknowledgers(await runtime_module.saved_jobs(journal)).values()) == ["first-run"]
     finally:
         await journal.close()
@@ -1768,7 +1769,7 @@ async def test_failed_receipt_save_preserves_the_previous_saved_job(
     """A receipt save that fails changes nothing saved or current, and the claim can still acknowledge."""
     runtime = await tool_job_runtime(tmp_path)
     adapter = {"child": asdict(job_child())} if kind == "delegation" else {}
-    acknowledged = {ACKNOWLEDGED_BY: "a-run"} if kind == "delegation" else None
+    acknowledged = {JOB_ACKNOWLEDGED_BY_KEY: "a-run"} if kind == "delegation" else None
 
     async def operation() -> BackgroundOutcome:
         return BackgroundOutcome("completed", "saved")
@@ -3000,6 +3001,33 @@ async def _finish_and_ack(
 
 
 @pytest.mark.asyncio
+async def test_receipt_lookup_loads_workflow_jobs_without_exposing_them_as_delegations(tmp_path: Path) -> None:
+    """Agent-node accounting gets only delegation jobs, while restart attribution resolves both kinds."""
+    owner = job_owner()
+    receipt_ids = ("child", f"{WORKFLOW_RECEIPT_PREFIX}workflow-job")
+    async with _open_runtime(tmp_path) as runtime:
+        await _finish_and_ack(
+            runtime,
+            "delegation-job",
+            owner=owner,
+            kind="delegation",
+            adapter={"child": asdict(job_child(job_id="child"))},
+        )
+        await _finish_and_ack(runtime, "workflow-job", owner=owner, kind="workflow")
+        assert [job.kind for job in await runtime.delegation_jobs(receipt_ids)] == ["delegation"]
+        assert [job.kind for job in await runtime.receipt_jobs(receipt_ids)] == ["delegation", "workflow"]
+
+    async with _open_runtime(tmp_path) as restored:
+        assert [job.kind for job in await restored.receipt_jobs(receipt_ids)] == ["delegation", "workflow"]
+        saved_delegations = await runtime_module.saved_jobs(restored.journal, delegation_ids=receipt_ids)
+        assert [job.kind for job in saved_delegations] == ["delegation"]
+        assert [job.kind for job in await runtime_module.saved_jobs(restored.journal, receipt_ids=receipt_ids)] == [
+            "delegation",
+            "workflow",
+        ]
+
+
+@pytest.mark.asyncio
 async def test_recover_skips_cold_jobs_with_lookup_and_reattach_parity(tmp_path: Path) -> None:
     """recover() keeps cold consumed non-workflow jobs out of memory while preserving lookup, prefix, and reattach parity."""
     owner = job_owner()
@@ -3075,7 +3103,7 @@ async def test_cold_jobs_list_team_visibility_and_carried_receipts_parity(
             kind="delegation",
             tool_name="worker",
             adapter=deleg_adapter,
-            ack_adapter={ACKNOWLEDGED_BY: "run-1"},
+            ack_adapter={JOB_ACKNOWLEDGED_BY_KEY: "run-1"},
         )
         await _finish_and_ack(
             runtime,
@@ -3128,7 +3156,7 @@ async def test_cold_jobs_list_team_visibility_and_carried_receipts_parity(
                 tool_name="worker",
                 depth=0,
                 kind="delegation",
-                adapter={**deleg_adapter, ACKNOWLEDGED_BY: "run-1"},
+                adapter={**deleg_adapter, JOB_ACKNOWLEDGED_BY_KEY: "run-1"},
                 owner=owner,
                 operation=_completed,
                 reattach=True,

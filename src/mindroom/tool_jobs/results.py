@@ -37,7 +37,6 @@ class ToolResultPayload:
     state_delta: dict[str, Any] = field(default_factory=dict)
     error: str | None = None
     counts_as_tool_failure: bool = True
-    cost: dict[str, Any] | None = None
 
 
 def _size_error() -> ValueError:
@@ -179,10 +178,7 @@ def encode_tool_result(value: Any) -> dict[str, Any]:  # noqa: ANN401 - Public S
 
 def encode_result_payload(payload: ToolResultPayload) -> EncodedResultPayload:
     """Encode a whole job result in one envelope, so one limit covers every field."""
-    fields = vars(payload).copy()
-    if payload.cost is None:
-        del fields["cost"]
-    return encode_tool_result(fields)
+    return encode_tool_result(vars(payload))
 
 
 def _decode_result_payload(envelope: EncodedResultPayload) -> ToolResultPayload:

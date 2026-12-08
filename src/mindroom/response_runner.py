@@ -1509,9 +1509,7 @@ class ResponseRunner:
                 journal = self.deps.runtime.orchestrator.event_journal_store
                 # An instance that runs no jobs, or has yet to recover them, still tells whose each saved one is.
                 load_jobs = (
-                    runtime.delegation_jobs
-                    if runtime is not None
-                    else lambda ids: saved_jobs(journal(), delegation_ids=ids)
+                    runtime.receipt_jobs if runtime is not None else lambda ids: saved_jobs(journal(), receipt_ids=ids)
                 )
                 # The turn's runs name the recovered runs they continue, which its answer links and whose cost it reports.
                 received = (await carried_job_cost(turn.ran, load_jobs)).to_metadata()

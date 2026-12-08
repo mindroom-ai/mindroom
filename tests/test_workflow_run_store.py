@@ -1053,8 +1053,25 @@ def _schema_version(path: Path) -> int:
         return connection.execute("SELECT version FROM workflow_schema").fetchone()[0]
 
 
-def test_invocation_cost_does_not_guess_a_preupgrade_resume_baseline(open_store: OpenStore, tmp_path: Path) -> None:
-    """Only new invocations get new baselines; an unpriced new attempt still has a distinct receipt."""
+def test_independent_resume_of_a_nested_run_does_not_charge_its_ancestor(open_store: OpenStore, tmp_path: Path) -> None:
+    """Ownership follows the active nested chain, not the ancestry retained by an independent resume."""
+    store = open_store(tmp_path / "w.sqlite3")
+    store.reserve_run(_run(owner="outer", origin_job_id="outer"))
+    store.reserve_run(_run(_RUN_B, owner="nested:child", origin_job_id="nested:child", parent_run_id=_RUN_A))
+    store.add_usage(_RUN_A, "@0", 1, 1, 1, {"cost_usd": 0.5})
+    store.add_usage(_RUN_B, "@0", 1, 1, 1, {"cost_usd": 0.25, "cost_unknown": True})
+    set_run(store, _RUN_B, state=WorkflowRunState.FAILED)
+    set_run(store, _RUN_B, state=WorkflowRunState.STARTING, owner="independent")
+    assert not store.add_usage(_RUN_B, "@0", 1, 1, 1, {"cost_usd": 0.25})
+    store.add_usage(_RUN_B, "@0", 2, 1, 2, {"cost_usd": 0.125})
+    set_run(store, _RUN_A, state=WorkflowRunState.COMPLETED)
+    assert store.invocation_cost(_RUN_A, "outer") == InvocationCost(0.75, True)
+    assert store.invocation_cost(_RUN_B, "independent") == InvocationCost(0.125, False)
+    assert store.invocation_cost(_RUN_B, "nested:child") is None
+
+
+def test_preupgrade_live_resume_keeps_new_spend_as_a_lower_bound(open_store: OpenStore, tmp_path: Path) -> None:
+    """An upgraded live resume retains new spend without claiming any undifferentiated legacy spend."""
     path = tmp_path / "w.sqlite3"
     store = open_store(path)
     store.reserve_run(_run(owner="first", origin_job_id="first"))
@@ -1062,12 +1079,16 @@ def test_invocation_cost_does_not_guess_a_preupgrade_resume_baseline(open_store:
     set_run(store, _RUN_A, state=WorkflowRunState.FAILED)
     prior_resume = set_run(store, _RUN_A, state=WorkflowRunState.STARTING, owner="preupgrade-resume")
     with store.write_transaction() as connection:
+        connection.execute("DROP TABLE workflow_usage_owners")
         connection.execute("DROP TABLE workflow_invocations")
     store.close()
 
     upgraded = open_store(path)
     assert upgraded.invocation_cost(_RUN_A, "first") == InvocationCost(0.25, False)
-    assert upgraded.invocation_cost(_RUN_A, "preupgrade-resume") is None
+    assert upgraded.invocation_cost(_RUN_A, "preupgrade-resume") == InvocationCost(None, True)
+    assert upgraded.invocation_cost(_RUN_A, "unrelated") is None
+    upgraded.add_usage(_RUN_A, "@0", 2, 1, 2, {"cost_usd": 0.125})
+    assert upgraded.invocation_cost(_RUN_A, "preupgrade-resume") == InvocationCost(0.125, True)
     ended = upgraded.update_run(_RUN_A, prior_resume.epoch, state=WorkflowRunState.FAILED)
     latest = upgraded.update_run(
         _RUN_A,
@@ -1077,28 +1098,31 @@ def test_invocation_cost_does_not_guess_a_preupgrade_resume_baseline(open_store:
         owner="new",
     )
     assert upgraded.invocation_cost(_RUN_A, "new") is None
-    upgraded.add_usage(_RUN_A, "@0", 2, 1, 2, {"cost_usd": None})
-    assert upgraded.invocation_cost(_RUN_A, "new") == InvocationCost(None, True)
-    upgraded.add_usage(_RUN_A, "@0", 3, 1, 2, {"cost_usd": 0.0})
+    upgraded.add_usage(_RUN_A, "@0", 3, 1, 3, {"cost_usd": 0.0})
+    assert upgraded.invocation_cost(_RUN_A, "new") == InvocationCost(0.0, False)
+    upgraded.add_usage(_RUN_A, "@0", 3, 2, 3, {"cost_usd": None})
     upgraded.update_run(_RUN_A, latest.epoch, state=WorkflowRunState.COMPLETED)
     assert upgraded.invocation_cost(_RUN_A, "new") == InvocationCost(0.0, True)
-    assert upgraded.invocation_cost(_RUN_A, "preupgrade-resume") is None
+    assert upgraded.invocation_cost(_RUN_A, "preupgrade-resume") == InvocationCost(0.125, True)
 
 
-def test_invocation_cost_of_a_preupgrade_start_stays_frozen_after_resume(open_store: OpenStore, tmp_path: Path) -> None:
-    """A legacy original owner is frozen at handoff, including the incomplete-price marker."""
+def test_preupgrade_start_combines_legacy_and_new_owned_usage(open_store: OpenStore, tmp_path: Path) -> None:
+    """An original legacy invocation can recover all of its own spend, but none of a later invocation's."""
     path = tmp_path / "w.sqlite3"
     store = open_store(path)
-    store.reserve_run(_run(owner="first", origin_job_id="first", state=WorkflowRunState.FAILED))
+    store.reserve_run(_run(owner="first", origin_job_id="first"))
     store.add_usage(_RUN_A, "@0", 1, 1, 1, {"cost_usd": 0.25, "cost_unknown": True})
     with store.write_transaction() as connection:
+        connection.execute("DROP TABLE workflow_usage_owners")
         connection.execute("DROP TABLE workflow_invocations")
     store.close()
 
     upgraded = open_store(path)
+    upgraded.add_usage(_RUN_A, "@0", 1, 2, 1, {"cost_usd": 0.5})
+    set_run(upgraded, _RUN_A, state=WorkflowRunState.FAILED)
     set_run(upgraded, _RUN_A, owner="resume", state=WorkflowRunState.STARTING)
     upgraded.add_usage(_RUN_A, "@0", 2, 1, 2, {"cost_usd": 0.125})
-    assert upgraded.invocation_cost(_RUN_A, "first") == InvocationCost(0.25, True)
+    assert upgraded.invocation_cost(_RUN_A, "first") == InvocationCost(0.75, True)
     assert upgraded.invocation_cost(_RUN_A, "resume") == InvocationCost(0.125, False)
 
 

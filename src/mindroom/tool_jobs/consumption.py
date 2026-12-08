@@ -9,8 +9,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 from mindroom.background_tasks import run_coroutine_until_complete
-from mindroom.constants import JOB_ACKNOWLEDGED_BY_KEY as ACKNOWLEDGED_BY
-from mindroom.constants import WORKFLOW_RECEIPT_PREFIX
+from mindroom.constants import JOB_ACKNOWLEDGED_BY_KEY, WORKFLOW_COST_KEY, WORKFLOW_RECEIPT_PREFIX
 from mindroom.delegation.background import DELEGATION_VETOED_KEY, delegation_child
 from mindroom.delegation.cost import receive_subagent_cost
 from mindroom.delegation.parent_updates import grant_parent_attachments, parent_channel_result
@@ -193,7 +192,7 @@ async def _acknowledge_batch(runtime: ToolJobRuntime, batch: Sequence[_Consumpti
             consumption.claim,
             returned_inline=consumption.returned_inline,
             # A tool's job keeps the adapter it was admitted with, which a call that reattaches to it matches.
-            adapter={ACKNOWLEDGED_BY: consumption.run_id}
+            adapter={JOB_ACKNOWLEDGED_BY_KEY: consumption.run_id}
             if consumption.job.kind in ("delegation", "workflow")
             else None,
         )
@@ -451,10 +450,14 @@ class StagedConsumptions:
                 )
                 else None
             )
-            if job.kind == "workflow" and not job.consumed and isinstance(payload.cost, dict):
-                raw_usd = payload.cost.get("usd")
+            if (
+                job.kind == "workflow"
+                and not job.consumed
+                and isinstance(workflow_cost := job.adapter.get(WORKFLOW_COST_KEY), dict)
+            ):
+                raw_usd = workflow_cost.get("usd")
                 usd = float(raw_usd) if type(raw_usd) is int or type(raw_usd) is float else None
-                unknown = bool(payload.cost.get("unknown"))
+                unknown = bool(workflow_cost.get("unknown"))
                 if usd is not None or unknown:
                     subagent_cost = (f"{WORKFLOW_RECEIPT_PREFIX}{job.job_id}", usd, unknown)
         except BaseException:
