@@ -27,9 +27,9 @@ from mindroom.session_ids import create_session_id
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.schema import TableNames
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
-from tests.conftest import bind_runtime_paths, test_runtime_paths
 from tests.delegation_helpers import ScriptedAgents, approval_calls_for, approval_executor, resume
 from tests.fakes.scripted_model import ScriptStep, answer, usage
+from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
 from tests.session_storage.goldens import STORAGE
 from tests.teams.squad import scripted
 

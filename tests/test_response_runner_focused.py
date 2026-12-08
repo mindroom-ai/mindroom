@@ -103,6 +103,7 @@ from mindroom.history.run_checkpoint import save_run_checkpoint
 from mindroom.history.storage import new_scope_session, remove_history_of_redacted_events
 from mindroom.history.summary_message import compaction_summary_message
 from mindroom.history.types import HistoryScope
+from mindroom.llm.errors import ProviderUnavailable
 from mindroom.llm.media import Image
 from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message
@@ -117,6 +118,8 @@ from mindroom.media_inputs import MediaInputs
 from mindroom.message_target import MessageTarget, ResponseLifecycleKey
 from mindroom.mid_turn import MidTurnGate, MidTurnOutcome, QueuedMessage
 from mindroom.post_response_effects import PostResponseEffectsDeps, ResponseOutcome, apply_post_response_effects
+from mindroom.providers import registry as provider_registry
+from mindroom.providers.pipeline import retry
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.reply_presentation import (
     _RESTART_INTERRUPTED_RESPONSE_NOTE,
@@ -198,25 +201,9 @@ from tests.approval_continuation_helpers import (
     resumed_approval,
 )
 from tests.bot_helpers import unique_room_send_responses
-from tests.conftest import (
-    SETTLE_TIMEOUT_SECONDS,
-    FakeApprovalTransport,
-    install_model_providers,
-    live_turn_claim,
-    live_turn_tools_for_test,
-    make_matrix_client_mock,
-    make_visible_message,
-    message_origin,
-    patch_response_runner_module,
-    replace_response_runner_deps,
-    request_envelope,
-    seed_session,
-    turn_claim_is_live,
-    unwrap_extracted_collaborator,
-)
 from tests.delegation_helpers import turn_tool_context
 from tests.fakes.scripted_model import Await, ScriptedModel, answer
-from tests.matrix_state_helpers import save_matrix_state
+from tests.matrix_state_helpers import make_room_get_state_mock, save_matrix_state
 from tests.reply_span_helpers import paused_for_approval, response_span
 from tests.reply_turn_helpers import runner_for
 from tests.response_runner_helpers import (
@@ -231,7 +218,20 @@ from tests.response_runner_helpers import (
     streamed_answer,
 )
 from tests.room_settings_helpers import set_room_model_override
+from tests.runtime_fixture_helpers import make_matrix_client_mock
 from tests.scripted_agent_helpers import stored_runs
+from tests.support.approvals import FakeApprovalTransport
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.sessions import seed_session
+from tests.support.turn_deps import replace_response_runner_deps, unwrap_extracted_collaborator
+from tests.support.turn_inputs import (
+    live_turn_claim,
+    live_turn_tools_for_test,
+    message_origin,
+    request_envelope,
+    turn_claim_is_live,
+)
+from tests.support.turn_mocks import install_model_providers, make_visible_message, patch_response_runner_module
 from tests.test_agent_tool_calls import _catalog
 from tests.test_response_attempt import _Span
 from tests.test_response_turn import (
@@ -5832,6 +5832,41 @@ async def test_agent_turn_finds_its_rooms_redactions_in_the_journal(tmp_path: Pa
 
 
 @pytest.mark.asyncio
+async def test_ad_hoc_team_mode_keeps_provisional_mode_when_member_revokes_routing_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A live member revocation keeps the provisional mode without retrying the routing prompt."""
+    bot = _bot(tmp_path)
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    config = runner.deps.runtime.config
+    config.models["default"].tags = ["local"]
+    config.agents["general"].allow_ai_tags = ["local"]
+    config.agents["reviewer"] = AgentConfig(display_name="Reviewer", allow_ai_tags=["local"])
+    target = _target()
+    request = _plain_request(target)
+    team = response_runner._TeamResponseRequest(member_names=("general", "reviewer"), team_mode="coordinate")
+    preparation = replace(_preparation(target, request.response_envelope), action_kind="team", select_team_mode=True)
+
+    async def revoke_during_outage() -> None:
+        live = config.model_copy(deep=True)
+        live.agents["reviewer"].allow_ai_tags = []
+        bot.orchestrator.config = live
+        msg = "Transient routing outage"
+        raise ProviderUnavailable(msg, provider="openai")
+
+    adapter = ScriptedModel([[Await(revoke_during_outage)], answer('{"mode":"collaborate","reasoning":"Shared task"}')])
+    monkeypatch.setattr(retry, "_retry_delay_seconds", lambda _attempt: 0.0)
+    monkeypatch.setattr(provider_registry, "_build_adapter", Mock(return_value=adapter))
+
+    selected = await runner._select_model_path(replace(request, payload_preparation=preparation), team)
+
+    assert selected is not None
+    assert selected.team_mode == "coordinate"
+    assert len(adapter.requests) == 1
+
+
+@pytest.mark.asyncio
 async def test_agent_model_snapshot_precedes_locked_turn_preparation(tmp_path: Path) -> None:
     """A room-default change during locked preparation must wait for the next turn."""
     bot = _bot(tmp_path)
@@ -9268,7 +9303,7 @@ async def _seed_cross_room_fork_with_attachments(
 
     from mindroom.attachments.storage import register_local_attachment  # noqa: PLC0415
     from mindroom.constants import ATTACHMENT_IDS_KEY, FORK_CONTENT_KEY  # noqa: PLC0415
-    from tests.conftest import make_visible_message  # noqa: PLC0415
+    from tests.support.turn_mocks import make_visible_message  # noqa: PLC0415
     from tests.threading_helpers import seed_thread_history  # noqa: PLC0415
 
     source_room_id, target_room_id = "!source:localhost", "!room:localhost"
@@ -9285,31 +9320,7 @@ async def _seed_cross_room_fork_with_attachments(
         target_room.add_member("@outsider:localhost", "Outsider", None)
 
     bot.client.rooms = {source_room_id: source_room, target_room_id: target_room}
-    bot.client.room_get_state = AsyncMock(
-        side_effect=lambda room_id: (
-            nio.RoomGetStateResponse(
-                room_id=room_id,
-                events=[
-                    {"type": "m.room.member", "state_key": user_id, "content": {"membership": "join"}}
-                    for user_id in bot.client.rooms[room_id].users
-                ],
-            )
-            if room_id in bot.client.rooms
-            else nio.RoomGetStateError("forbidden")
-        ),
-    )
-    bot.client.room_get_state_event = AsyncMock(
-        side_effect=lambda room_id, event_type, state_key="": (
-            nio.RoomGetStateEventResponse(
-                {"history_visibility": bot.client.rooms[room_id].history_visibility},
-                event_type,
-                state_key,
-                room_id,
-            )
-            if event_type == "m.room.history_visibility" and room_id in bot.client.rooms
-            else nio.RoomGetStateEventError("not found", status_code="M_NOT_FOUND")
-        ),
-    )
+    bot.client.room_get_state = make_room_get_state_mock(bot.client)
     await seed_thread_history(
         bot,
         room_id=source_room_id,

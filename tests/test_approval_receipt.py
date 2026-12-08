@@ -38,7 +38,6 @@ from tests.approval_continuation_helpers import (
     repeats_each_request,
     request_call_ids,
 )
-from tests.conftest import make_turn_context
 from tests.delegation_helpers import (
     RECALLED_MEMORY,
     ScriptedAgents,
@@ -57,6 +56,7 @@ from tests.providers.anthropic_family_support import FAMILIES, route_provider, s
 from tests.providers.golden_support import Wire, hide_provider_environment
 from tests.providers.openai_family_support import golden_provider
 from tests.scripted_agent_helpers import streamed_text
+from tests.support.turn_mocks import make_turn_context
 from tests.tool_job_helpers import job_owner, start_job, tool_job_runtime
 
 if TYPE_CHECKING:

@@ -95,11 +95,27 @@ _REQUEST_TOO_LARGE = (
             False,
         ),
         (400, "API key not valid. Please pass a valid API key.", None, AuthenticationFailed, False),
+        (400, "401 Unauthorized: invalid API key", "400", AuthenticationFailed, False),
+        (400, "Unauthorized", "failed_to_download_image", InvalidRequest, False),
+        (400, "Timeout downloading 'https://media.test/auth/map.webp'", "400", InvalidRequest, False),
         (503, "authentication service overloaded", None, ProviderUnavailable, True),
         (520, "origin error", None, ProviderUnavailable, True),
         (524, "A timeout occurred", None, ProviderUnavailable, True),
         (501, "not implemented", None, ProviderUnavailable, True),
         (418, "teapot", None, ProviderError, False),
+        (None, "Upstream idle timeout exceeded", None, ProviderUnavailable, True),
+        (None, "Upstream request timeout exceeded", None, ProviderUnavailable, True),
+        (None, "The stream failed", "Upstream_Error", ProviderUnavailable, True),
+        (None, "The stream failed", "UPSTREAM_TIMEOUT", ProviderUnavailable, True),
+        (400, "Upstream idle timeout exceeded", "upstream_error", InvalidRequest, False),
+        (400, "thinking.budget_tokens must be less than max_tokens", None, InvalidRequest, False),
+        (400, "The token budget has been exceeded", "token_budget_exceeded", InvalidRequest, False),
+        (400, "Thinking budget exceeded", "custom_thinking_budget_exceeded", InvalidRequest, False),
+        (400, "The request exceeds the budget of 8192 output tokens", None, InvalidRequest, False),
+        (400, "The request exceeds the budget of 8,192 tokens", None, InvalidRequest, False),
+        (400, "Reasoning budget has been exceeded", None, InvalidRequest, False),
+        (400, "Output budget exceeded", None, InvalidRequest, False),
+        (429, "Resource has been exhausted (e.g. check quota).", "RESOURCE_EXHAUSTED", RateLimited, True),
     ],
 )
 def test_statuses_and_wording_classify_the_same_for_every_family(
@@ -197,6 +213,59 @@ def test_an_account_out_of_credit_or_past_its_limits_fails_at_once(
         code,
     )
     assert (str(error), error.status_code) == (message, status)
+
+
+@pytest.mark.parametrize(
+    ("message", "code", "error_type"),
+    [
+        ("The request exceeds the trial's agent budget", "forall_budget_exceeded", None),
+        ("The request exceeds the trial's agent budget", None, None),
+        ("The request exceeds the organization's daily budget of 8192 tokens", None, None),
+        ("The request exceeds its monthly spending budget", None, None),
+        ("Monthly output budget exceeded", None, None),
+        ("Budget has been exceeded", "budget_exceeded", None),
+        ("Budget has been exceeded", None, None),
+        ("Not allowed", "Spend_Limit_Exceeded", None),
+        ("Not allowed", None, "PROJECT_QUOTA_EXCEEDED"),
+        ("Insufficient credits", None, None),
+        ("Insufficient balance", None, None),
+    ],
+)
+def test_a_proxy_budget_denial_is_quota_exhaustion(
+    message: str,
+    code: str | None,
+    error_type: str | None,
+) -> None:
+    """A budget denial using HTTP 400 is final, just like a billing stop at other statuses."""
+    error = classify_provider_error(message, provider="Test", status_code=400, code=code, error_type=error_type)
+
+    assert (type(error), error.retryable, error.code, error.provider_code) == (
+        ProviderError,
+        False,
+        QUOTA_EXHAUSTED,
+        code,
+    )
+
+
+@pytest.mark.parametrize(
+    ("code", "error_type"),
+    [
+        ("TOKEN_BUDGET_EXCEEDED", None),
+        (None, "proxy_thinking_budget_exceeded"),
+        ("output_budget_exceeded", "proxy_reasoning_budget_exceeded"),
+    ],
+)
+def test_a_generation_budget_name_outranks_generic_budget_wording(code: str | None, error_type: str | None) -> None:
+    """A per-request generation budget does not mean the account is out of credit."""
+    error = classify_provider_error(
+        "Budget has been exceeded",
+        provider="Test",
+        status_code=400,
+        code=code,
+        error_type=error_type,
+    )
+
+    assert (type(error), error.retryable, error.code, error.provider_code) == (InvalidRequest, False, None, code)
 
 
 @pytest.mark.parametrize(
@@ -299,6 +368,9 @@ def test_a_z_ai_429_fails_at_once_only_when_its_code_says_the_account_cannot_pay
         ("invalid x-api-key", None, "authentication_error", AuthenticationFailed),
         ("Bad block", None, "invalid_request_error", ProviderError),
         ("An error occurred.", "invalid_prompt", None, ProviderError),
+        ("Failed to download image: 401 Unauthorized", None, None, InvalidRequest),
+        ("Failed to download image: 401 Unauthorized", "upstream_error", None, InvalidRequest),
+        ("Invalid API key", "upstream_error", None, AuthenticationFailed),
         # Only whole words of the auth family name the credentials.
         ("Not authorized to invoke this model", None, "invalid_request_error", AuthenticationFailed),
         ("'author' is not of type 'string'", None, "invalid_request_error", ProviderError),

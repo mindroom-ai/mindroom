@@ -30,7 +30,8 @@ from mindroom.shell.supervisor import background_script_supervision_supported
 from mindroom.workflow_runs.engine import WorkflowEngine
 from mindroom.workflow_runs.graph import graph_rows
 from mindroom.workflow_runs.models import WorkflowNodeState, WorkflowRunState
-from tests.conftest import SETTLE_TIMEOUT_SECONDS, bound_worker_launch_config
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.turn_inputs import bound_worker_launch_config
 from tests.tool_job_helpers import wait_for_status
 from tests.workflow_helpers import WorkflowStack, set_run, workflow_stack
 

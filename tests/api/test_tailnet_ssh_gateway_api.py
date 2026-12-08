@@ -52,8 +52,8 @@ from mindroom.tailnet_ssh.store import Link, read_links, update_links
 from mindroom.worker_computer.sessions import ComputerSessionStore
 from mindroom.workers.backend import WorkerBackend
 from mindroom.workers.models import WorkerMaintenanceResult, WorkerSpec, WorkerSshEndpoint
-from tests.conftest import SETTLE_TIMEOUT_SECONDS
 from tests.listener_helpers import record_listener_sockets
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.test_computer_sessions import authorized_target
 
 if TYPE_CHECKING:

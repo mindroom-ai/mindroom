@@ -6,8 +6,8 @@ from typing import TYPE_CHECKING
 
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.plugin_api import ManagedEntity, entity_directory, is_human_user, is_platform_administrator
-from tests.conftest import test_runtime_paths
 from tests.identity_helpers import persist_entity_accounts
+from tests.runtime_fixture_helpers import test_runtime_paths
 
 if TYPE_CHECKING:
     from pathlib import Path

@@ -753,6 +753,10 @@ exclude_lines = [
 exclude_also = [ '^\s*\.\.\.$' ]
 
 [tool.privata.allow-reexports]
+"mindroom.api.client_sessions" = [
+  "AUTHENTICATED_USER_SCOPE_KEY",
+  "AuthenticatedMatrixUser",
+]
 "mindroom.headless" = [
   "ApprovalHandler",
   "HeadlessApprovalDecision",

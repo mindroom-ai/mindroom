@@ -62,7 +62,7 @@ from mindroom.tool_system.worker_routing import (
     worker_dir_name,
     worker_root_path,
 )
-from tests.conftest import seed_session
+from tests.support.sessions import seed_session
 
 if TYPE_CHECKING:
     from collections.abc import Iterator

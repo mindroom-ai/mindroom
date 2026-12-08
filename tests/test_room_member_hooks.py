@@ -26,15 +26,11 @@ from mindroom.matrix.personal_rooms import PersonalRoomService
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.requester_identity import mindroom_user_id
 from tests.bot_helpers import make_test_agent_bot
-from tests.conftest import (
-    TEST_PASSWORD,
-    bind_runtime_paths,
-    install_runtime_journal_support,
-    make_matrix_client_mock,
-    test_runtime_paths,
-)
 from tests.identity_helpers import persist_entity_accounts
 from tests.journal_helpers import admit_dispatch_event
+from tests.runtime_fixture_helpers import bind_runtime_paths, make_matrix_client_mock, test_runtime_paths
+from tests.support.common import TEST_PASSWORD
+from tests.support.turn_deps import install_runtime_journal_support
 
 if TYPE_CHECKING:
     from pathlib import Path

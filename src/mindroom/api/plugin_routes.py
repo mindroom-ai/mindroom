@@ -11,7 +11,7 @@ from fastapi import Request  # noqa: TC002 - FastAPI resolves the list route's p
 from fastapi.responses import JSONResponse
 
 from mindroom.api import config_lifecycle
-from mindroom.api.client_sessions import presented_session
+from mindroom.api.client_sessions import authenticated_client_user_id
 from mindroom.tool_system.plugin_imports import PLUGIN_API_VERSION
 from mindroom.tool_system.plugins import PLUGIN_NAME_SCOPE_KEY, config_plugins
 
@@ -21,7 +21,7 @@ if TYPE_CHECKING:
 
     from mindroom.tool_system.plugins import ConfigPlugins
 
-__all__ = ["FramedWebsocketDenials", "mount_plugin_routes", "published_plugins"]
+__all__ = ["FramedWebsocketDenials", "mount_plugin_routes", "published_plugins", "register_plugin_list_route"]
 
 _MOUNT_PATH = "/api/plugins"
 # Uvicorn's websockets-sansio transport frames a websocket's denial response with its own of these and appends the
@@ -106,7 +106,7 @@ async def _list_plugins(request: Request) -> dict[str, object]:
     Each plugin also names the plugin API version its manifest needs; nothing else about it is listed, no path, setting,
     or load error.
     """
-    presented_session(request)
+    authenticated_client_user_id(request)
     plugins = published_plugins(request.app)
     major, minor = PLUGIN_API_VERSION
     return {
@@ -118,7 +118,12 @@ async def _list_plugins(request: Request) -> dict[str, object]:
     }
 
 
+def register_plugin_list_route(app: FastAPI) -> None:
+    """Install only the authenticated plugin listing, without dynamic routes."""
+    app.add_api_route(_MOUNT_PATH, _list_plugins, methods=["GET"])
+
+
 def mount_plugin_routes(app: FastAPI) -> None:
     """Serve the plugin list and the published plugins' routes on ``app``; add them before any catch-all route."""
-    app.add_api_route(_MOUNT_PATH, _list_plugins, methods=["GET"])
+    register_plugin_list_route(app)
     app.mount(_MOUNT_PATH, _PluginRoutesApp(app))

@@ -59,9 +59,9 @@ from mindroom.workflow_runs.models import (
 from mindroom.workflow_runs.replay import node_digest
 from mindroom.workflow_runs.store import SupersededAttemptError, WorkflowRunStoreError
 from mindroom.workflow_runs.structured import SCHEMA_TURNS
-from tests.conftest import SETTLE_TIMEOUT_SECONDS
 from tests.fakes.scripted_model import answer, calls, tool_call
 from tests.scripted_agent_helpers import raising
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.test_tool_hooks import _plugin
 from tests.workflow_helpers import NodeFailed, WorkflowStack, set_run, tool_args, workflow_stack
 

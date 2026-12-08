@@ -26,7 +26,7 @@ from mindroom.runtime_env_policy import (
     SANDBOX_STARTUP_MANIFEST_PATH_ENV,
 )
 from mindroom.storage_format import finalize_storage_format
-from tests.conftest import load_config_yaml
+from tests.support.config_reload import load_config_yaml
 
 _RUNNER_MODE = SANDBOX_RUNTIME_ENV_BY_KEY["runner_mode"]
 _WORKER_KEY = "v1:test-tenant:shared:alpha"

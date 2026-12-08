@@ -76,9 +76,10 @@ from mindroom.services.config import InstallResult, ServiceManager, ServiceStatu
 from mindroom.startup_errors import MatrixSessionPoisonedError, PermanentStartupError
 from mindroom.thread_export.models import ThreadExportRoom, ThreadExportStats, failure_for_room, failure_for_target
 from mindroom.tool_system.worker_routing import agent_workspace_root_path
-from tests.conftest import load_config_yaml, normalize_console_output
 from tests.matrix_state_helpers import save_matrix_state
 from tests.providers.golden_support import httpx2_transport, streamed_reply
+from tests.support.common import normalize_console_output
+from tests.support.config_reload import load_config_yaml
 
 if TYPE_CHECKING:
     from collections.abc import Callable

@@ -98,7 +98,6 @@ from mindroom.desktop.reply_fitting import _WIDEST_METRICS, fits_inline, success
 from mindroom.desktop.shell import DesktopShell, DesktopShellError
 from mindroom.matrix.device_identity import PinnedMatrixDevice
 from mindroom.matrix.olm_to_device import OlmToDeviceError
-from tests.conftest import SETTLE_TIMEOUT_SECONDS
 from tests.desktop_helpers import (
     _LARGE_OUTPUT,
     _LONGEST_SESSION_ID,
@@ -122,6 +121,7 @@ from tests.desktop_helpers import (
     _stall_output_uploads,
 )
 from tests.desktop_helpers import selected_root as selected_root  # noqa: PLC0414
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.test_desktop_accessibility import _fake_mac_backend
 from tests.test_desktop_local_browser import (
     _FakeBrowser,

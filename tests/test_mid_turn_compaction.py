@@ -120,13 +120,6 @@ from mindroom.usage.storage import COMPACTED_REQUESTS_METADATA_KEY, run_usage_sn
 from tests.agent_loop.helpers import collect, gated, spec
 from tests.agent_loop.helpers import context as loop_context
 from tests.approval_continuation_helpers import RECEIPT_CALLS, RECEIPT_TEXT
-from tests.conftest import (
-    install_model_providers,
-    make_turn_context,
-    make_visible_message,
-    prepare_history_for_run_for_test,
-    seed_session,
-)
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, estimate_only_model, tool_call, usage
 from tests.fakes.summary_model import summary_model
 from tests.history_helpers import (
@@ -150,6 +143,9 @@ from tests.history_helpers import (
     seeded_storage,
     summary_rows_of,
 )
+from tests.support.sessions import seed_session
+from tests.support.turn_mocks import install_model_providers, make_turn_context, make_visible_message
+from tests.support.turn_preparation import prepare_history_for_run_for_test
 from tests.team_turn_helpers import SESSION_ID, squad_turn
 
 if TYPE_CHECKING:

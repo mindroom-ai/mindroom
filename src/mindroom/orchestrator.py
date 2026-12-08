@@ -20,7 +20,7 @@ from mindroom.agent_reply_membership import AgentReplyMembershipIndex, RefreshOu
 from mindroom.agent_reply_membership_sync import AgentReplyMembershipSync
 from mindroom.agents import ensure_default_agent_workspaces
 from mindroom.api.api_socket_holder import borrow_listening_sockets
-from mindroom.api.app_state import EmbeddedRuntime
+from mindroom.api.app_state import EmbeddedRuntime, ensure_app_state
 from mindroom.api.startup_probes import serve_startup_probes
 from mindroom.approval.hook_events import ApprovalHookEvents
 from mindroom.approval.manager import approval_card_store, initialize_approval_store
@@ -66,6 +66,7 @@ from mindroom.knowledge.watch import KnowledgeSourceWatcher
 from mindroom.knowledge_graph.runtime import KnowledgeGraphRuntime
 from mindroom.listening.service import ListeningService
 from mindroom.matrix.health import reset_matrix_sync_health
+from mindroom.matrix.http_receiver import MatrixHttpTarget
 from mindroom.matrix.provisioning_heartbeat import run_provisioning_heartbeat
 from mindroom.matrix.room_cleanup import cleanup_all_orphaned_bots
 from mindroom.matrix.users import load_agent_user
@@ -158,7 +159,7 @@ from .orchestration.tool_job_runtime import ToolJobRuntimeCoordinator
 from .orchestration.turn_recovery import TurnJournalRecovery
 from .orchestration.workflow_runtime import WorkflowRuntimeLifecycle, build_workflow_runtime
 from .reactive_triggers.service import ReactiveTriggerService
-from .room_steward import membership_observers, room_poster, room_steward
+from .room_steward import http_room_steward, membership_observers, room_poster, room_steward
 from .steward_duties import reconcile_held_room_states, runs_room_hooks
 from .thread_export.workspace_sync import WorkspaceThreadExportDeps, WorkspaceThreadExportRunner
 
@@ -189,7 +190,9 @@ __all__ = ["main"]
 logger = get_logger(__name__)
 
 
-_EMBEDDED_API_SHUTDOWN_GRACE_SECONDS = 5.0
+_MATRIX_HTTP_DRAIN_SECONDS = 5.0
+# Leave time for lifespan shutdown after the concurrent HTTP drains.
+_EMBEDDED_API_SHUTDOWN_GRACE_SECONDS = _MATRIX_HTTP_DRAIN_SECONDS + 5.0
 _EVENT_JOURNAL_CHECK_SECONDS = 30.0
 _FIRST_SYNC_POLL_SECONDS = 0.05
 
@@ -245,10 +248,13 @@ class _SignalAwareUvicornServer(uvicorn.Server):
         shutdown_requested: asyncio.Event,
         *,
         on_started: Callable[[str, int], Awaitable[None]] | None = None,
+        on_stopping: Callable[[asyncio.Event], Coroutine[object, object, None]] | None = None,
     ) -> None:
         super().__init__(config)
         self._shutdown_requested = shutdown_requested
+        self._force_exit_requested = asyncio.Event()
         self._on_started = on_started
+        self._on_stopping = on_stopping
         self.received_signal_name: str | None = None
 
     async def startup(self, sockets: list[socket.socket] | None = None) -> None:
@@ -265,12 +271,21 @@ class _SignalAwareUvicornServer(uvicorn.Server):
             await self._on_started(bound_host, bound_port)
         logger.info("embedded_api_server_started", host=bound_host, port=bound_port)
 
+    async def _wait_tasks_to_complete(self) -> None:
+        # Uvicorn has already fenced the listeners and accepted connections.
+        # Wait for both carriers here, before it shuts down the shared app lifespan.
+        async with asyncio.TaskGroup() as drains:
+            if self._on_stopping is not None:
+                drains.create_task(self._on_stopping(self._force_exit_requested))
+            await super()._wait_tasks_to_complete()
+
     def handle_exit(self, sig: int, frame: FrameType | None) -> None:
         """Surface a signal as the runtime's shutdown request; a SIGINT during shutdown forces exit, as in Uvicorn."""
         del frame
         signal_number = int(sig)
         if self._shutdown_requested.is_set() and signal_number == int(signal.SIGINT):
             self.force_exit = True
+            self._force_exit_requested.set()
         # A signal handler can interrupt a log write, which is not reentrant, so it
         # only records the signal; the serve loop's exit log reports it.
         self.received_signal_name = _signal_name(signal_number)
@@ -301,6 +316,7 @@ class _MultiAgentOrchestrator:
     # The config startup loaded, then each one a reload publishes; every bot reads it here.
     config: Config
     api_enabled: bool = True
+    matrix_http_target: MatrixHttpTarget | None = field(default=None, init=False, repr=False)
     on_session_poisoned: Callable[[str], None] | None = None
     fleet: EntityFleet = field(init=False)
     scheduled_tasks: ScheduledTaskRuntime = field(init=False)
@@ -1150,6 +1166,10 @@ class _MultiAgentOrchestrator:
         """Return the bot that does one room's shared invisible work now."""
         return room_steward(self.agent_bots, room_id)
 
+    def http_room_steward(self, room_id: str) -> AgentBot | None:
+        """Return the room's Matrix HTTP discovery peer, independently of the room's other duties."""
+        return http_room_steward(self.agent_bots, room_id, self.runtime_paths)
+
     def room_poster(self, room_id: str, sender: tuple[str | None, str] | None = None) -> AgentBot | None:
         """Return the bot that posts in one room where no agent answers, for a retry only its first sender."""
         return room_poster(self.agent_bots, room_id, sender)
@@ -1911,10 +1931,14 @@ async def _run_api_server(  # noqa: PLR0915
         ws="websockets-sansio",
     )
 
+    target = MatrixHttpTarget(api_main.client_api_app, ensure_app_state(api_main.app).boot_epoch)
+    holder_watcher: asyncio.Task[None] | None = None
+
     async def on_started(bound_host: str, bound_port: int) -> None:
         nonlocal holder_watcher
         gateway_url = await optional_script_gateway_url(runtime_paths, host=bound_host, port=bound_port)
         script_runtime.bind_api(gateway_url)
+        orchestrator.matrix_http_target = target
         if borrowed is not None:
             # Start after binding; Uvicorn skips its shutdown if should_exit is set during startup.
             holder_watcher = asyncio.create_task(
@@ -1922,10 +1946,13 @@ async def _run_api_server(  # noqa: PLR0915
                 name="api_socket_holder_watch",
             )
 
-    server = _SignalAwareUvicornServer(config, shutdown_requested, on_started=on_started)
+    async def drain_matrix_http(stop_grace: asyncio.Event | None = None) -> None:
+        orchestrator.matrix_http_target = None
+        await target.drain(timeout_seconds=_MATRIX_HTTP_DRAIN_SECONDS, stop_grace=stop_grace)
+
+    server = _SignalAwareUvicornServer(config, shutdown_requested, on_started=on_started, on_stopping=drain_matrix_http)
     logger.info("embedded_api_server_starting", **api_server.log_context())
     borrowed = None
-    holder_watcher = None
     stack = ExitStack()
     try:
         if api_socket_holder is not None:
@@ -1967,10 +1994,14 @@ async def _run_api_server(  # noqa: PLR0915
                     log_level=log_level,
                 ),
             ):
-                if borrowed is not None:
-                    await server.serve(sockets=borrowed.sockets)
-                else:
-                    await server.serve()
+                try:
+                    if borrowed is not None:
+                        await server.serve(sockets=borrowed.sockets)
+                    else:
+                        await server.serve()
+                finally:
+                    # An aborted serve may not reach Uvicorn's shutdown hook. A finished drain is a no-op here.
+                    await drain_matrix_http()
         except SystemExit as exc:
             _raise_embedded_api_server_exit(api_server, reason="server.serve() raised SystemExit", cause=exc)
     finally:
@@ -2405,6 +2436,9 @@ async def _run_runtime(  # noqa: C901, PLR0915
         runtime_lifetime.enter_context(
             bind_worker_launch_config_source(lambda: config_reload.fully_applied_config or startup_config),
         )
+        # The API may serve sandboxed calls while startup is still waiting for Matrix.
+        orchestrator._tool_job_runtime.publish_authorizer()
+        runtime_lifetime.callback(orchestrator._tool_job_runtime.release_instance)
         set_runtime_starting()
         auxiliary_tasks.extend(
             _start_auxiliary_tasks(orchestrator, runtime_paths, shutdown_requested, journal_lost),

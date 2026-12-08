@@ -111,6 +111,19 @@ def _refresh_wait_seconds(state: MCPServerState, retry_delay_seconds: float) -> 
     return max(0.0, state.stale_refresh_not_before - monotonic())
 
 
+def _session_is_alive(state: MCPServerState) -> bool:
+    owner_task = state.session_owner_task
+    return state.connected and state.session is not None and (owner_task is None or not owner_task.done())
+
+
+def _request_session_needs_refresh(state: MCPServerState, *, refresh_stale: bool) -> bool:
+    if state.catalog is None:
+        return True
+    if not _session_is_alive(state):
+        return state.config.auto_reconnect
+    return state.last_error is not None or (refresh_stale and state.stale)
+
+
 def _fresh_recorded_error(error: MCPError) -> MCPError:
     """Return a same-type copy of one recorded failure for raising again.
 
@@ -310,7 +323,12 @@ class MCPServerManager:
 
                 retry_pending = state.refresh_task is not None and not state.refresh_task.done()
                 if (
-                    (state.catalog is None or state.stale or state.last_error is not None or not state.connected)
+                    (
+                        state.catalog is None
+                        or state.stale
+                        or state.last_error is not None
+                        or not _session_is_alive(state)
+                    )
                     and not retry_pending
                     and await self._refresh_server_catalog(state, notify=False)
                 ):
@@ -486,26 +504,13 @@ class MCPServerManager:
                 )
                 self._require_expected_config(server_id, expected_config)
                 try:
-                    if (
-                        request_state.catalog is None
-                        or request_state.session is None
-                        or request_state.stale
-                        or request_state.last_error is not None
-                        or not request_state.connected
-                    ):
-                        await self._refresh_server_catalog(
-                            request_state,
-                            notify=False,
-                            auth_headers=authorization_lease.headers,
-                            authorization_lease=authorization_lease,
-                        )
+                    await self._prepare_request_session(request_state, authorization_lease=authorization_lease)
                     self._require_expected_config(server_id, expected_config)
                     return await self._call_tool_once_or_reconnect(
                         request_state,
                         remote_tool_name,
                         arguments,
                         timeout_seconds=timeout_seconds or request_state.config.call_timeout_seconds,
-                        auth_headers=authorization_lease.headers,
                         authorization_lease=authorization_lease,
                         include_tools=include_tools,
                         exclude_tools=exclude_tools,
@@ -516,8 +521,7 @@ class MCPServerManager:
             msg = f"MCP server '{server_id}' authorization changed repeatedly during tool dispatch"
             raise MCPConnectionError(server_id, msg)
 
-        if state.catalog is None or state.session is None or not state.connected:
-            await self._refresh_server_catalog(state, notify=False)
+        await self._prepare_request_session(state, refresh_stale=False)
         self._require_expected_config(server_id, expected_config)
         return await self._call_tool_once_or_reconnect(
             state,
@@ -541,10 +545,10 @@ class MCPServerManager:
         self._require_expected_config(server_id, expected_config)
         base_state = self._require_state(server_id)
         if base_state.config.auth is None:
-            if base_state.catalog is None or base_state.stale or not base_state.connected:
-                await self._refresh_server_catalog(base_state, notify=False)
+            await self._prepare_request_session(base_state)
+            catalog = await self._request_catalog_with_lock(base_state)
             self._require_expected_config(server_id, expected_config)
-            return self.get_catalog(server_id)
+            return catalog
         for _attempt in range(_MAX_REQUEST_STATE_RETRIES):
             self._require_expected_config(server_id, expected_config)
             state, authorization_lease = await self._request_state_and_headers(
@@ -553,13 +557,7 @@ class MCPServerManager:
                 worker_target=worker_target,
             )
             try:
-                if state.catalog is None or state.stale or state.last_error is not None or not state.connected:
-                    await self._refresh_server_catalog(
-                        state,
-                        notify=False,
-                        auth_headers=authorization_lease.headers,
-                        authorization_lease=authorization_lease,
-                    )
+                await self._prepare_request_session(state, authorization_lease=authorization_lease)
                 catalog = await self._request_catalog_with_lock(state, authorization_lease)
                 self._require_expected_config(server_id, expected_config)
             except _MCPAuthorizationChangedError:
@@ -965,7 +963,6 @@ class MCPServerManager:
         arguments: dict[str, object],
         *,
         timeout_seconds: float,
-        auth_headers: Mapping[str, str] | None = None,
         authorization_lease: _MCPAuthorizationLease | None = None,
         include_tools: Collection[str] | None = None,
         exclude_tools: Collection[str] | None = None,
@@ -1017,7 +1014,6 @@ class MCPServerManager:
                 state,
                 notify=True,
                 expected_refresh_revision=refresh_revision,
-                auth_headers=auth_headers,
                 authorization_lease=authorization_lease,
             )
         except _MCPAuthorizationChangedError as exc:
@@ -1070,7 +1066,7 @@ class MCPServerManager:
                     await before_dispatch()
                 await self._validate_authoritative_oauth_lease(state, authorization_lease)
                 self._require_session_oauth_lease(state, authorization_lease)
-                if state.session is None or state.catalog is None or not state.connected:
+                if state.catalog is None or not _session_is_alive(state):
                     msg = f"MCP server '{state.server_id}' is not connected"
                     raise MCPConnectionError(state.server_id, msg)  # noqa: TRY301
                 self._require_catalog_tool(
@@ -1139,12 +1135,28 @@ class MCPServerManager:
                 else None,
             )
 
+    async def _prepare_request_session(
+        self,
+        state: MCPServerState,
+        *,
+        authorization_lease: _MCPAuthorizationLease | None = None,
+        refresh_stale: bool = True,
+    ) -> None:
+        """Discover or recover a session before request-time catalog use or dispatch."""
+        if _request_session_needs_refresh(state, refresh_stale=refresh_stale):
+            await self._refresh_server_catalog(
+                state,
+                notify=False,
+                authorization_lease=authorization_lease,
+                request_refresh_stale=refresh_stale,
+            )
+
     async def _request_catalog_with_lock(
         self,
         state: MCPServerState,
-        authorization_lease: _MCPAuthorizationLease,
+        authorization_lease: _MCPAuthorizationLease | None = None,
     ) -> MCPServerCatalog:
-        """Return catalog only while its connected authorization lease is current."""
+        """Return the live catalog while any connected authorization lease is current."""
         async with state.call_lock.read():
             self._require_desired_oauth_lease(state, authorization_lease)
             self._require_active_state(state)
@@ -1152,7 +1164,7 @@ class MCPServerManager:
                 raise _fresh_recorded_error(state.last_error) from state.last_error
             await self._validate_authoritative_oauth_lease(state, authorization_lease)
             self._require_session_oauth_lease(state, authorization_lease)
-            if state.catalog is not None and state.connected:
+            if state.catalog is not None and _session_is_alive(state):
                 return state.catalog
             msg = f"MCP server '{state.server_id}' is not connected"
             raise MCPConnectionError(state.server_id, msg)
@@ -1167,13 +1179,14 @@ class MCPServerManager:
         progress_callback: ProgressFnT,
     ) -> ToolValue:
         session = state.session
-        if session is None:
+        owner_task = state.session_owner_task
+        if session is None or (owner_task is not None and owner_task.done()):
             msg = f"MCP server '{state.server_id}' is not connected"
             raise MCPConnectionError(state.server_id, msg)
         try:
             # The SDK keeps the context each request is sent from until the session's next message, and a
-            # turn's contextvars hold its Agent and tools; awaiting the task still forwards cancellation.
-            result = await asyncio.create_task(
+            # turn's contextvars hold its Agent and tools.
+            call_task = asyncio.create_task(
                 session.call_tool(
                     remote_tool_name,
                     arguments=arguments,
@@ -1182,6 +1195,23 @@ class MCPServerManager:
                 ),
                 context=Context(),
             )
+            if owner_task is not None:
+                cancel_call = True
+                try:
+                    done, _ = await asyncio.wait((call_task, owner_task), return_when=asyncio.FIRST_COMPLETED)
+                    # Prefer the call's result if both tasks finished in the same loop turn.
+                    cancel_call = call_task not in done
+                finally:
+                    if cancel_call:
+                        call_task.cancel()
+                        await asyncio.gather(call_task, return_exceptions=True)
+                if cancel_call:
+                    owner_error = owner_task.exception() if not owner_task.cancelled() else None
+                    msg = f"MCP server '{state.server_id}' session owner exited during tool call"
+                    if owner_error is not None:
+                        msg = f"{msg}: {self._runtime_exception_message(owner_error)}"
+                    raise MCPConnectionError(state.server_id, msg) from owner_error  # noqa: TRY301 - normalize SDK errors at one boundary
+            result = await call_task
         except SdkMCPError as exc:
             # Invalid params is always the server's own answer; the SDK raises other codes for transport failures too.
             if exc.code != mcp_types.INVALID_PARAMS:
@@ -1236,9 +1266,10 @@ class MCPServerManager:
         *,
         notify: bool,
         expected_refresh_revision: int | None = None,
-        auth_headers: Mapping[str, str] | None = None,
         authorization_lease: _MCPAuthorizationLease | None = None,
+        request_refresh_stale: bool | None = None,
     ) -> bool:
+        """Refresh the catalog, rechecking the need under the state lock for request-driven refreshes."""
         self._require_desired_oauth_lease(state, authorization_lease)
         self._require_active_state(state)
         changed = False
@@ -1249,26 +1280,36 @@ class MCPServerManager:
             self._require_active_state(state)
             if expected_refresh_revision is not None and state.refresh_revision != expected_refresh_revision:
                 return False
+            if request_refresh_stale is not None and not _request_session_needs_refresh(
+                state,
+                refresh_stale=request_refresh_stale,
+            ):
+                return False
+            # Tool-list notifications already have a deferred refresh that will report the change.
+            notify = notify or (
+                request_refresh_stale is not None
+                and authorization_lease is None
+                and not _session_is_alive(state)
+                and not state.stale
+                and state.notified_catalog_hash is not None
+            )
             state.refresh_revision += 1
             state.stale = False
             async with state.call_lock.write():
                 previous_hash = state.catalog.catalog_hash if state.catalog is not None else None
                 try:
                     await self._disconnect_state(state)
-                except Exception:
-                    message = f"MCP server '{state.server_id}' reconnect teardown failed"
-                    await self._record_discovery_failure(
-                        state,
-                        MCPConnectionError(state.server_id, message),
+                except Exception as exc:
+                    # Disconnect already detached the old session; OAuth retirement still fences abandoned owners.
+                    logger.warning(
+                        "MCP reconnect teardown failed; opening a new session",
+                        server_id=state.server_id,
+                        transport=state.config.transport,
+                        error_type=type(exc).__name__,
                     )
-                    return False
                 self._require_desired_oauth_lease(state, authorization_lease)
                 try:
-                    catalog = await self._connect_and_publish_catalog(
-                        state,
-                        auth_headers=auth_headers,
-                        authorization_lease=authorization_lease,
-                    )
+                    catalog = await self._connect_and_publish_catalog(state, authorization_lease=authorization_lease)
                 except _MCPAuthorizationChangedError:
                     await self._disconnect_state(state)
                     raise
@@ -1323,11 +1364,11 @@ class MCPServerManager:
         self,
         state: MCPServerState,
         *,
-        auth_headers: Mapping[str, str] | None,
         authorization_lease: _MCPAuthorizationLease | None,
     ) -> MCPServerCatalog:
         """Discover, revalidate, and atomically publish one candidate catalog."""
         await self._validate_authoritative_oauth_lease(state, authorization_lease)
+        auth_headers = authorization_lease.headers if authorization_lease is not None else None
         catalog = await self._connect_and_discover(state, auth_headers=auth_headers)
         try:
             await self._validate_authoritative_oauth_lease(state, authorization_lease)
@@ -1725,7 +1766,17 @@ class MCPServerManager:
         state.connected = False
         state.oauth_session_lease_version = None
         state.oauth_transport_authorization_rejected = None
-        if owner_task is None or (owner_task.done() and owner_task.cancelled()):
+        if owner_task is None:
+            return
+        if owner_task.done():
+            # A finished owner has already unwound its transport; its old error is not a teardown failure.
+            if not owner_task.cancelled() and (owner_error := owner_task.exception()) is not None:
+                logger.warning(
+                    "MCP session owner failed before disconnect",
+                    server_id=state.server_id,
+                    transport=state.config.transport,
+                    error_type=type(owner_error).__name__,
+                )
             return
 
         loop = asyncio.get_running_loop()
@@ -1735,7 +1786,8 @@ class MCPServerManager:
             await self._cancel_session_owner_task(state, owner_task, deadline=deadline, phase="disconnect")
             msg = f"MCP server '{state.server_id}' session owner is missing close request"
             raise RuntimeError(msg)
-        close_request.set_result(deadline)
+        if not close_request.done():
+            close_request.set_result(deadline)
         cancel_drain = min(_MAX_CLOSE_CANCEL_DRAIN_SECONDS, budget / 5)
         try:
             done, _ = await asyncio.wait((owner_task,), timeout=max(0.0, deadline - cancel_drain - loop.time()))

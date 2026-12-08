@@ -49,9 +49,11 @@ from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest
 from mindroom.logging_config import bound_log_context
 from mindroom.prompt_message_tags import parse_msg_tags
-from tests.conftest import FakeMediaResponse, loop_runs_while_blocked, make_matrix_client_mock, make_visible_message
 from tests.providers.anthropic_family_support import claude_turn, route_provider, sse_reply
 from tests.providers.golden_support import Wire
+from tests.runtime_fixture_helpers import FakeMediaResponse, make_matrix_client_mock
+from tests.support.common import loop_runs_while_blocked
+from tests.support.turn_mocks import make_visible_message
 
 if TYPE_CHECKING:
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage

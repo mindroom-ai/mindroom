@@ -45,19 +45,15 @@ from tests.agent_tool_helpers import toolkit_offers
 from tests.authorization_helpers import (
     make_test_tool_runtime_context,
 )
-from tests.conftest import (
-    assert_refused_for_concurrent_edit,
-    load_config_yaml,
-    make_conversation_reader_mock,
-    make_relation_lookup,
-    publish_test_plugins,
-    test_runtime_paths,
-    write_concurrent_edit_while_validating,
-    write_config_yaml,
-    write_demo_tool_plugin,
-)
 from tests.identity_helpers import entity_ids
 from tests.matrix_state_helpers import save_matrix_state
+from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_relation_lookup, test_runtime_paths
+from tests.support.config_reload import (
+    assert_refused_for_concurrent_edit,
+    load_config_yaml,
+    write_concurrent_edit_while_validating,
+)
+from tests.support.plugins import publish_test_plugins, write_config_yaml, write_demo_tool_plugin
 from tests.test_generated_agents import BASE as GENERATED_BASE
 from tests.test_generated_agents import _created as created_entry
 from tests.test_generated_agents import _load as load_generated

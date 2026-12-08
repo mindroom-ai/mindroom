@@ -44,9 +44,9 @@ from mindroom.tool_jobs.notices import (
 from mindroom.tool_jobs.runtime import BackgroundOutcome, register_background_runtime
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.toolkits import adapt_callable
-from tests.conftest import make_turn_context
 from tests.delegation_helpers import _delegate_runtime_context, _runtime_paths
 from tests.fakes.scripted_model import ScriptedModel, ScriptStep, answer, calls, tool_call
+from tests.support.turn_mocks import make_turn_context
 from tests.tool_job_helpers import (
     always_owned,
     job_actor,

@@ -42,15 +42,15 @@ from mindroom.matrix.visible_body import (
     visible_content_from_content,
 )
 from mindroom.tool_system.events import ToolTraceEntry, build_tool_trace_content
-from tests.conftest import (
+from tests.identity_helpers import persist_entity_accounts
+from tests.matrix_state_helpers import save_matrix_state
+from tests.runtime_fixture_helpers import (
     FakeMediaResponse,
     bind_runtime_paths,
     make_matrix_client_mock,
     runtime_paths_for,
     test_runtime_paths,
 )
-from tests.identity_helpers import persist_entity_accounts
-from tests.matrix_state_helpers import save_matrix_state
 
 
 def _trusted_entity_sender_ids(config: Config, runtime_paths: RuntimePaths) -> frozenset[str]:

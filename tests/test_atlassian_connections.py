@@ -44,8 +44,8 @@ from tests.atlassian_test_support import (
     site,
     worker_target,
 )
-from tests.conftest import publish_test_plugins
 from tests.oauth_test_utils import oauth_authorization_url, publish_oauth_credentials
+from tests.support.plugins import publish_test_plugins
 
 if TYPE_CHECKING:
     from pathlib import Path

@@ -20,8 +20,9 @@ from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession
-from tests.conftest import seed_session, test_runtime_paths
 from tests.contacts.test_store import _record as _contact_record
+from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.sessions import seed_session
 from tests.test_generated_agents import CO_OWNER, _load, _personal, _with_template
 
 if TYPE_CHECKING:

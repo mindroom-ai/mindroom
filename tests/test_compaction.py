@@ -30,7 +30,8 @@ from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import MessageMetrics, RunMetrics, TokenCounts
 from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
-from tests.conftest import bind_runtime_paths, seed_session, test_runtime_paths
+from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
+from tests.support.sessions import seed_session
 
 if TYPE_CHECKING:
     from pathlib import Path

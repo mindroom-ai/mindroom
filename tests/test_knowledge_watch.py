@@ -16,8 +16,9 @@ from watchfiles import Change, awatch
 
 import mindroom.knowledge.watch as knowledge_watch
 from mindroom.knowledge.watch import KnowledgeSourceWatcher
-from tests.conftest import SETTLE_TIMEOUT_SECONDS, runtime_paths_for
 from tests.knowledge_test_support import _config, _wait_until
+from tests.runtime_fixture_helpers import runtime_paths_for
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator

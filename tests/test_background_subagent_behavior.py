@@ -58,11 +58,11 @@ from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import POLICY_CONFIRMATION_APPROVAL_TYPE
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.access_schema_support import with_responder_access
-from tests.conftest import FakeApprovalTransport, approval_manager_for_test
 from tests.delegation_helpers import ScriptedAgents, _delegate_runtime_context, _runtime_paths, registered_report_tool
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.reply_span_helpers import reply_span, seed_finished_reply
 from tests.scripted_agent_helpers import PROBE_TOOL, registered_probe_tools
+from tests.support.approvals import FakeApprovalTransport, approval_manager_for_test
 from tests.tool_job_helpers import (
     DELEGATING_REQUESTER,
     JOB_BOT_PRINCIPAL,

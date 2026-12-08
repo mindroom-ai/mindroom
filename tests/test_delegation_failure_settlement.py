@@ -19,10 +19,10 @@ from mindroom.event_journal.approval_store import ApprovalStore
 from mindroom.event_journal.store import EventJournalStore, PrincipalStore
 from mindroom.reply_lifecycle import ApprovalFailureKind
 from tests.approval_continuation_helpers import admit_approval_source, approval_continuation
-from tests.conftest import unwrap_extracted_collaborator
 from tests.reply_span_helpers import paused_for_approval
 from tests.reply_turn_helpers import runner_for
 from tests.response_runner_helpers import _bot
+from tests.support.turn_deps import unwrap_extracted_collaborator
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator

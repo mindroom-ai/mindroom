@@ -32,13 +32,10 @@ from mindroom.reply_lifecycle import ApprovalFailureKind
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.tool_approval_grants import ApprovalOperation
 from tests.approval_card_helpers import terminal_edit
-from tests.conftest import (
-    approval_manager_for_test,
-    handle_card_response_for_test,
-    postgres_journal_schema_url,
-    test_runtime_paths,
-)
 from tests.journal_membership_helpers import admit_room_membership
+from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.approvals import approval_manager_for_test, handle_card_response_for_test
+from tests.support.postgres import postgres_journal_schema_url
 
 if TYPE_CHECKING:
     from collections.abc import Callable

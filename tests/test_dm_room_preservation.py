@@ -16,14 +16,11 @@ from mindroom.matrix.room_cleanup import _cleanup_orphaned_bots_in_room, cleanup
 from mindroom.matrix.state import MatrixState
 from mindroom.matrix.users import AgentMatrixUser
 from tests.bot_helpers import make_test_agent_bot
-from tests.conftest import (
-    TEST_PASSWORD,
-    bind_runtime_paths,
-    install_runtime_journal_support,
-    orchestrator_runtime_paths,
-    runtime_paths_for,
-)
 from tests.matrix_state_helpers import save_matrix_state
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for
+from tests.support.common import TEST_PASSWORD
+from tests.support.config_reload import orchestrator_runtime_paths
+from tests.support.turn_deps import install_runtime_journal_support
 
 
 def _config_with_runtime_paths(tmp_path: Path, **config_data: object) -> Config:

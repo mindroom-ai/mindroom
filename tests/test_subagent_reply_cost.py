@@ -47,7 +47,6 @@ from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.access_schema_support import with_responder_access
 from tests.ai_user_id_helpers import team_orchestrator
-from tests.conftest import make_turn_context
 from tests.delegation_helpers import (
     ScriptedAgents,
     _deferred_call,
@@ -66,6 +65,7 @@ from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call, 
 from tests.identity_helpers import entity_ids
 from tests.providers.gemini_ollama_support import gemini_without_final_usage, priced_gemini_model
 from tests.providers.golden_support import pipeline_provider
+from tests.support.turn_mocks import make_turn_context
 from tests.team_turn_helpers import collect_team_reply
 from tests.test_reply_endings_characterization import _ECHO_TOOL, echo_tool  # noqa: F401 - pytest fixture
 from tests.tool_job_helpers import (

@@ -32,8 +32,8 @@ from tests.api.test_oauth_api import (
     _runtime_paths,
     _stored_oauth_credentials,
 )
-from tests.conftest import publish_test_plugins
 from tests.runtime_fakes import bind_test_embedded_runtime
+from tests.support.plugins import publish_test_plugins
 
 if TYPE_CHECKING:
     from pathlib import Path

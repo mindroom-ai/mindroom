@@ -55,8 +55,9 @@ from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.context_scope import current_tool_call
 from mindroom.tool_system.progress import report_tool_progress
 from mindroom.tool_system.tool_function import ToolGate
-from tests.conftest import install_model_providers, postgres_schema_target
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
+from tests.support.postgres import postgres_schema_target
+from tests.support.turn_mocks import install_model_providers
 from tests.test_headless import _config, _sent
 from tests.test_tool_approval_aliases import _PLUGIN_TOOLS
 

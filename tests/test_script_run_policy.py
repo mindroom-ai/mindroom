@@ -25,16 +25,14 @@ from mindroom.tool_system import toolkit_builder, toolkits
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.automation_approval import build_automation_approval_config
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import (
-    GENERATION_PROBE_TOOL,
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
     make_conversation_reader_mock,
     make_relation_lookup,
-    publish_test_plugins,
     runtime_paths_for,
     test_runtime_paths,
-    write_generation_probe_plugin,
 )
+from tests.support.plugins import GENERATION_PROBE_TOOL, publish_test_plugins, write_generation_probe_plugin
 from tests.test_dynamic_toolkits import _egress_broker_env
 from tests.test_dynamic_toolkits import _runtime_paths as _toolkit_runtime_paths
 

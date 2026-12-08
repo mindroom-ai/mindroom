@@ -31,7 +31,8 @@ from mindroom.workflow_runs import nodes as nodes_module
 from mindroom.workflow_runs import store as store_module
 from mindroom.workflow_runs.models import WorkflowNode, WorkflowNodeState, WorkflowRunState
 from mindroom.workflow_runs.store import WorkflowRunStoreError
-from tests.conftest import SETTLE_TIMEOUT_SECONDS, postgres_schema_target
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.postgres import postgres_schema_target
 from tests.workflow_helpers import WorkflowStack, set_run, tool_args, workflow_stack
 
 if TYPE_CHECKING:

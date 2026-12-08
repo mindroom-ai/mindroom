@@ -90,25 +90,27 @@ from tests.access_schema_support import (
 )
 from tests.bot_helpers import _hook_plugin as _plugin
 from tests.bot_helpers import make_test_agent_bot
-from tests.conftest import (
-    TEST_PASSWORD,
+from tests.identity_helpers import entity_ids
+from tests.matrix_state_helpers import save_matrix_state
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
-    delivered_matrix_event,
-    install_runtime_journal_support,
     make_conversation_reader_mock,
     make_matrix_client_mock,
-    message_origin,
-    prepare_payload_via_seam,
-    replace_turn_deps,
-    replace_turn_policy_deps,
     runtime_paths_for,
     serve_media_from_download,
     test_runtime_paths,
+)
+from tests.support.common import TEST_PASSWORD
+from tests.support.delivery import delivered_matrix_event
+from tests.support.turn_deps import (
+    install_runtime_journal_support,
+    prepare_payload_via_seam,
+    replace_turn_deps,
+    replace_turn_policy_deps,
     unwrap_extracted_collaborator,
     wrap_extracted_collaborators,
 )
-from tests.identity_helpers import entity_ids
-from tests.matrix_state_helpers import save_matrix_state
+from tests.support.turn_inputs import message_origin
 from tests.turn_dispatch_helpers import dispatch_test_turn, make_test_turn
 
 if TYPE_CHECKING:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import ssl as ssl_module
 from contextlib import asynccontextmanager, contextmanager
@@ -29,6 +30,7 @@ from mindroom.failure_text import failure_text
 from mindroom.logging_config import get_logger
 from mindroom.matrix.encrypted_event_metadata import encryption_visible_metadata
 from mindroom.matrix.history_visibility import is_valid_history_state
+from mindroom.matrix.http_protocol import HTTP_HELLO_REQUEST_TYPE, HTTP_REQUEST_TYPE
 from mindroom.startup_errors import PermanentStartupError
 from mindroom.tls_trust import verifying_ssl_context
 
@@ -126,10 +128,11 @@ class _RoomStateResponse(nio.RoomGetStateResponse):
 
     nio validates every event with jsonschema on the event loop, hundreds of milliseconds per read of a room with
     thousands of state events. A body that is not a list answers with nio's error response, and an entry without the
-    required fields is dropped. History readers separately reject snapshots marked as unsafe.
+    required fields is dropped. Authorization readers separately reject snapshots with dropped policy entries.
     """
 
     has_invalid_history_state: bool = False
+    has_invalid_encryption_state: bool = False
 
     @classmethod
     def from_dict(cls, parsed_dict: Any, room_id: str) -> _RoomStateResponse | nio.RoomGetStateError:  # noqa: ANN401
@@ -138,14 +141,18 @@ class _RoomStateResponse(nio.RoomGetStateResponse):
             return cls.create_error(parsed_dict, room_id)
         events = []
         invalid_history = False
+        invalid_encryption = False
         for event in parsed_dict:
             valid_shape = _is_state_event(event)
             if valid_shape:
                 events.append(event)
+            elif isinstance(event, dict) and event.get("type") == "m.room.encryption":
+                invalid_encryption = True
             if not invalid_history:
                 invalid_history = not is_valid_history_state(event, has_wire_fields=valid_shape)
         response = cls(events, room_id)
         response.has_invalid_history_state = invalid_history
+        response.has_invalid_encryption_state = invalid_encryption
         return response
 
 
@@ -185,6 +192,37 @@ class MindRoomAsyncClient(nio.AsyncClient):
     same_origin_redirects_only = False
     _process_shutdown_transport_fenced = False
     _transport_failure_logged = False
+    cross_signed_device_id: str | None = None
+    on_matrix_http_event: Callable[[nio.AuthenticatedToDeviceEvent], asyncio.Task[None] | None] | None = None
+
+    def _iter_to_device(self, response: nio.Response) -> Iterator[_SyncItem]:
+        # In pinned nio, durable sync consumes this iterator inside its synchronous
+        # crypto transaction. Never yield a clear RPC to the record freezer (even
+        # for malformed or unauthenticated RPCs); raw sync retains only the Olm
+        # ciphertext for encrypted events. Dispatch best-effort after the commit.
+        durable = self._durable_session
+        # Nio calls this hook only with its sync response variants.
+        for item in super()._iter_to_device(response):  # ty: ignore[invalid-argument-type]
+            event = item.event
+            if (
+                durable is None
+                or not isinstance(event, nio.UnknownToDeviceEvent)
+                or event.type not in {HTTP_HELLO_REQUEST_TYPE, HTTP_REQUEST_TYPE}
+            ):
+                yield item
+            elif self.on_matrix_http_event is not None and isinstance(event, nio.AuthenticatedToDeviceEvent):
+                asyncio.get_running_loop().call_soon(self._deliver_matrix_http_event, event)
+
+    def _deliver_matrix_http_event(self, event: nio.AuthenticatedToDeviceEvent) -> None:
+        durable = self._durable_session
+        # A failed commit poisons the session before the loop can run this callback.
+        if (
+            durable is not None
+            and not durable.poisoned
+            and not durable.closing
+            and self.on_matrix_http_event is not None
+        ):
+            self.on_matrix_http_event(event)
 
     @property
     def config(self) -> nio.AsyncClientConfig:

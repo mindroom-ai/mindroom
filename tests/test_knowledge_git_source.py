@@ -54,12 +54,13 @@ from mindroom.knowledge.registry import (
 from mindroom.knowledge.vector_store import KnowledgeCollection, list_collection_names
 from mindroom.redaction import redact_url_credentials
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
-from tests.conftest import SETTLE_TIMEOUT_SECONDS, runtime_paths_for, test_runtime_paths
 from tests.knowledge_test_support import (
     _config,
     patch_vector_store,  # noqa: F401  # requested via pytestmark below
     stored_rows,
 )
+from tests.runtime_fixture_helpers import runtime_paths_for, test_runtime_paths
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 
 if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths

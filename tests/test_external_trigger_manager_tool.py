@@ -21,14 +21,9 @@ from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtim
 from tests.authorization_helpers import (
     make_test_tool_runtime_context,
 )
-from tests.conftest import (
-    event_serving_client,
-    make_conversation_reader_mock,
-    make_relation_lookup,
-    make_thread_reply_lookup,
-    thread_reply_client,
-)
 from tests.matrix_state_helpers import persist_owner_account, save_matrix_state
+from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_relation_lookup
+from tests.support.delivery import event_serving_client, make_thread_reply_lookup, thread_reply_client
 from tests.test_generated_agents import OWNER, _created, _load, _personal, _with_template
 
 if TYPE_CHECKING:

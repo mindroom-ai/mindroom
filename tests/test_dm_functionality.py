@@ -17,17 +17,12 @@ from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.thread_utils import RoomMentionAnalysis
 from tests.bot_helpers import make_test_agent_bot
-from tests.conftest import (
-    TEST_PASSWORD,
-    agent_response_should_respond,
-    bind_runtime_paths,
-    drain_coalescing,
-    install_generate_response_mock,
-    install_runtime_journal_support,
-    runtime_paths_for,
-    test_runtime_paths,
-)
 from tests.identity_helpers import entity_ids
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
+from tests.support.common import TEST_PASSWORD
+from tests.support.turn_deps import install_runtime_journal_support
+from tests.support.turn_inputs import agent_response_should_respond, drain_coalescing
+from tests.support.turn_mocks import install_generate_response_mock
 
 if TYPE_CHECKING:
     from pathlib import Path

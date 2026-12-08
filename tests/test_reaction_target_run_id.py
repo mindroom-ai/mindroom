@@ -29,7 +29,7 @@ from mindroom.matrix.relation_lookup import RelationLookup
 from mindroom.reaction_dispatch import ReactionDispatcher, ReactionDispatcherDeps
 from mindroom.turns.facts import IngressFacts
 from tests.bot_helpers import _hook_plugin
-from tests.conftest import bind_runtime_paths, test_runtime_paths
+from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
 
 if TYPE_CHECKING:
     from pathlib import Path

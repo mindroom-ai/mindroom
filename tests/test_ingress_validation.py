@@ -57,10 +57,11 @@ from mindroom.turn_restrictions import (
 )
 from mindroom.turns.facts import command_for, is_voice_echo
 from tests.access_schema_support import with_current_room_member_access
-from tests.conftest import bind_runtime_paths, parsed_route, runtime_paths_for, test_runtime_paths
 from tests.identity_helpers import entity_ids
 from tests.matrix_state_helpers import save_matrix_state
 from tests.runtime_fakes import ready_runtime
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
+from tests.support.delivery import parsed_route
 
 if TYPE_CHECKING:
     from pathlib import Path

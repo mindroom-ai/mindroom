@@ -44,15 +44,15 @@ from mindroom.model_defaults import OPENAI_DECISIONS_MODEL
 from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import (
-    install_model_providers,
+from tests.fakes.scripted_model import ScriptedModel, answer, usage
+from tests.providers.golden_support import pipeline_provider
+from tests.runtime_fixture_helpers import (
     make_conversation_reader_mock,
     make_matrix_client_mock,
     make_relation_lookup,
     test_runtime_paths,
 )
-from tests.fakes.scripted_model import ScriptedModel, answer, usage
-from tests.providers.golden_support import pipeline_provider
+from tests.support.turn_mocks import install_model_providers
 
 if TYPE_CHECKING:
     from contextlib import AbstractContextManager

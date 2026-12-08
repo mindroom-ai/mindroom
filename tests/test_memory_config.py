@@ -66,7 +66,7 @@ from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.path_globs import matches_root_glob
 from mindroom.providers.ollama.adapter import build_provider as build_ollama_provider
 from mindroom.tool_system.dependencies import optional_dependency_environment
-from tests.conftest import orchestrator_runtime_paths
+from tests.support.config_reload import orchestrator_runtime_paths
 
 if TYPE_CHECKING:
     from collections.abc import Callable

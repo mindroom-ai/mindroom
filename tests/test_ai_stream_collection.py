@@ -23,7 +23,8 @@ from mindroom.response_turn import (
     collect_streamed_response_content,
 )
 from mindroom.tool_system.events import CollectedStreamPresentation, StructuredStreamChunk, ToolTraceEntry
-from tests.conftest import make_turn_context, test_runtime_paths
+from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.turn_mocks import make_turn_context
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator

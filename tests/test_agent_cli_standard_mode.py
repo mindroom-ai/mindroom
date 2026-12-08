@@ -52,7 +52,6 @@ from mindroom.tool_system.toolkits import adapt_callable
 from mindroom.tool_system.worker_routing import agent_workspace_root_path
 from tests.access_schema_support import with_responder_access
 from tests.agent_tool_helpers import toolkit_offers
-from tests.conftest import publish_hook_plugin, test_runtime_paths
 from tests.delegation_helpers import ScriptedAgents
 from tests.fakes.scripted_model import ScriptedModel, answer
 from tests.identity_helpers import persist_entity_accounts
@@ -63,6 +62,8 @@ from tests.minimal_agent_fixtures import (
     settled_receipt,
     shell_cli_owner,
 )
+from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.plugins import publish_hook_plugin
 from tests.test_agent_cli_authority import _runtime_context, _turn_context
 from tests.test_agent_cli_shell_access import running_api  # noqa: F401 - pytest fixture
 from tests.tool_job_helpers import tool_job_runtime

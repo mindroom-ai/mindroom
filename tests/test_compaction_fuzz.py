@@ -44,8 +44,8 @@ from mindroom.session_storage.legacy_scope_metadata import (
     LEGACY_MATRIX_HISTORY_METADATA_KEY,
 )
 from mindroom.session_storage.types import ConversationSession, session_state_snapshot
-from tests.conftest import seed_session, seed_session_state
 from tests.history_helpers import folded_run_ids, stored_run_ids
+from tests.support.sessions import seed_session, seed_session_state
 
 if TYPE_CHECKING:
     from mindroom.session_storage.store import ConversationStore

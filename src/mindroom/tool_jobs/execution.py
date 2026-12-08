@@ -60,6 +60,7 @@ from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.dedicated_threads import JOB_CALL_EXECUTOR
 from mindroom.tool_system.dynamic_toolkits import search_definition_projection
 from mindroom.tool_system.invocation import run_tool_call
+from mindroom.tool_system.runtime_context import current_execution_identity
 from mindroom.tool_system.tool_function import ToolGate, ToolOutcome, ToolValue
 from mindroom.tool_system.tool_hooks import owned_sync_tool_completion
 from mindroom.tool_system.toolkits import requires_connect
@@ -111,6 +112,8 @@ class _JobCallError(Exception):
 def assembled_job_tools(
     sources: Iterable[tuple[Toolkit, ToolFunction]],
     snapshot: Mapping[str, Any],
+    *,
+    sandboxed: bool = False,
 ) -> dict[str, JobTool]:
     """Describe each function a MindRoom-assembled toolkit offers the actor, by name.
 
@@ -119,7 +122,12 @@ def assembled_job_tools(
     those toolkits are not among them. ``snapshot`` is the actor's execution scope and file access, empty for a team.
     """
     return {
-        function.name: JobTool(function=function, toolkit=toolkit, authority=toolkit_authority(snapshot, toolkit))
+        function.name: JobTool(
+            function=function,
+            toolkit=toolkit,
+            authority=toolkit_authority(snapshot, toolkit),
+            sandboxed=sandboxed,
+        )
         for toolkit, function in sources
     }
 
@@ -298,6 +306,23 @@ def _default_wait(function: ToolFunction, *, job_kind: str | None = None) -> flo
         # Schema projection (job_kind=None) omits an unconditional 0s default since it depends on action.
         return 0.0 if job_kind == "workflow" else None
     return shell_job_wait_seconds(function.registered_toolkit, function.name)
+
+
+def bind_inline_call_authority(tools: Mapping[str, JobTool]) -> ToolMiddleware:
+    """Bind a sandboxed call for the pre-body grant check without applying job admission or arguments."""
+
+    async def bind(call: ToolCall, call_next: ToolNext) -> object:
+        if (tool := tools.get(call.function.name)) is None:
+            return await call_next(call.arguments)
+        owner = current_execution_identity()
+        if owner is None:
+            msg = "The sandbox tool grant cannot be revalidated without an execution identity"
+            raise PermissionError(msg)
+        exact = JobCall(tool=tool, arguments=call.arguments, context=call.context, team=False)
+        with authorized_tool_call(owner, exact):
+            return await call_next(call.arguments)
+
+    return bind
 
 
 def with_job_admission(actor: JobActor | None, inner: Sequence[ToolMiddleware]) -> tuple[ToolMiddleware, ...]:
@@ -706,6 +731,7 @@ __all__ = [
     "agent_tool_middleware",
     "approval_can_run_as_job",
     "assembled_job_tools",
+    "bind_inline_call_authority",
     "job_definitions_hook",
     "offered_definitions",
     "wait_mode",

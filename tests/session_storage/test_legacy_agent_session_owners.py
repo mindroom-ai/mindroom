@@ -23,9 +23,9 @@ from mindroom.session_storage.schema import LOG_VERSION, TableNames, quote_ident
 from mindroom.session_storage.store import ConversationStore
 from mindroom.session_storage.types import ConversationSession
 from mindroom.usage.storage import SYSTEM_USAGE_ENTITY, SYSTEM_USAGE_OWNER, SYSTEM_USAGE_STORAGE_NAME
-from tests.conftest import seed_session
 from tests.history_helpers import compact_runs, stored_run_ids, summary_rows_of
 from tests.session_storage.agno_layout import write_agno_database
+from tests.support.sessions import seed_session
 
 if TYPE_CHECKING:
     from collections.abc import Collection

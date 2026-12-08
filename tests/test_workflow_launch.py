@@ -39,7 +39,7 @@ from mindroom.turn_restrictions import (
     default_capability_denial_message,
 )
 from mindroom.workers.backends.static_runner import StaticSandboxRunnerBackend
-from tests.conftest import bound_worker_launch_config
+from tests.support.turn_inputs import bound_worker_launch_config
 from tests.test_script_run_manager import _config, _context, _fake_local_supervisor, _manager, _runtime_paths, _started
 from tests.test_script_run_policy import _context_for_config
 from tests.test_script_tool_broker import _call_through_gateway, _RuntimeResolver

@@ -43,10 +43,11 @@ from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.workers.models import WorkerSandboxConfig
-from tests.conftest import install_model_providers, make_turn_context, record_store_threads, seed_session
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.history_helpers import TEST_AGENT_SCOPE, _make_config, _session, seed_folded_tool_output
 from tests.session_storage.test_store import _summary
+from tests.support.sessions import record_store_threads, seed_session
+from tests.support.turn_mocks import install_model_providers, make_turn_context
 from tests.team_turn_helpers import SESSION_ID, TEAM_SCOPE, squad_turn
 from tests.test_agent_cli_authority import _runtime_context as _cli_runtime
 from tests.test_dynamic_toolkits import _base_config_data, _build_prompt, _code_agent, _validated_config

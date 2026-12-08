@@ -42,13 +42,6 @@ from mindroom.turn_model import TeamTurnModelSelection
 from tests.api.conftest import publish_api_config
 from tests.approval_continuation_helpers import approval_continuation
 from tests.budget_helpers import budget_monitor_with_spend, set_month_spend
-from tests.conftest import (
-    SETTLE_TIMEOUT_SECONDS,
-    completed_ai_response_mock,
-    install_model_providers,
-    patch_response_runner_module,
-    unwrap_extracted_collaborator,
-)
 from tests.delegation_helpers import default_delegation_executor
 from tests.fakes.scripted_model import ScriptedModel, answer, usage
 from tests.identity_helpers import persist_entity_accounts
@@ -56,6 +49,9 @@ from tests.providers.bare_adapter import drain
 from tests.response_runner_helpers import _bot, _noop_typing, _plain_request, _target
 from tests.runtime_fakes import bind_test_embedded_runtime, openai_compat_app
 from tests.scripted_agent_helpers import raising
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.turn_deps import unwrap_extracted_collaborator
+from tests.support.turn_mocks import completed_ai_response_mock, install_model_providers, patch_response_runner_module
 from tests.teams.squad import built_team, team_spec
 from tests.test_delegate_tools import _delegate_runtime_context, _make_config, _runtime_paths
 
@@ -576,7 +572,7 @@ async def test_capped_user_cannot_fail_over_from_unpriced_primary_to_priced_fall
     context = replace(
         base_ctx,
         requester_id=_ALICE,
-        orchestrator=SimpleNamespace(budgets=monitor),
+        orchestrator=SimpleNamespace(budgets=monitor, config=config),
         active_model_name="opus",
     )
     # Build the reusable voice agent while Alice is still under budget (spend = 0 < 10).

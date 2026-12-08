@@ -27,7 +27,7 @@ from mindroom.tool_jobs.consumption import ConsumptionOwner, acknowledge_saved_r
 from mindroom.tool_jobs.resources import current_execution_resources
 from mindroom.tool_jobs.runtime import BackgroundOutcome, JobClaim, JobRecoveryBlockedError
 from tests.bot_helpers import _runtime_bound_config
-from tests.conftest import runtime_paths_for
+from tests.runtime_fixture_helpers import runtime_paths_for
 from tests.tool_job_helpers import (
     JOB_TEST_TIMEOUT,
     cancel_settled,

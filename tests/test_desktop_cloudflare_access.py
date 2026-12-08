@@ -23,7 +23,7 @@ from mindroom.desktop.cloudflare_access import (
 )
 from mindroom.desktop.session import DesktopMatrixSession, _open_owned_session
 from mindroom.matrix.client_session import MindRoomAsyncClient, matrix_client_config
-from tests.conftest import test_runtime_paths as make_runtime_paths
+from tests.runtime_fixture_helpers import test_runtime_paths as make_runtime_paths
 
 if TYPE_CHECKING:
     from pathlib import Path

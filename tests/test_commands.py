@@ -37,13 +37,9 @@ from mindroom.room_settings import observe_room_settings_event
 from tests.authorization_helpers import (
     make_test_command_handler_context,
 )
-from tests.conftest import (
-    bind_runtime_paths,
-    make_visible_message,
-    runtime_paths_for,
-    test_runtime_paths,
-)
 from tests.identity_helpers import persist_entity_accounts
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
+from tests.support.turn_mocks import make_visible_message
 from tests.test_plugins import _write_broken_tool_plugin
 from tests.test_turn_policy import (
     _EVENT_ID,

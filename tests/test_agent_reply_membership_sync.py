@@ -25,7 +25,7 @@ from mindroom.event_journal.models import (
     IngestionRecordAdmission,
     IngestionRecordDisposition,
 )
-from tests.conftest import test_runtime_paths
+from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.test_reply_grant_call_effects import _Calls
 
 if TYPE_CHECKING:

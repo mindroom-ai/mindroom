@@ -87,8 +87,8 @@ from tests.agent_loop.helpers import (
     toolkit,
 )
 from tests.authorization_helpers import isolated_membership_index
-from tests.conftest import test_runtime_paths
 from tests.fakes.scripted_model import SYNTHETIC, Await, ScriptedModel, answer, calls, raw_tool_call, tool_call, usage
+from tests.runtime_fixture_helpers import test_runtime_paths
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Sequence

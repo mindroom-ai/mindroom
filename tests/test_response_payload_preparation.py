@@ -41,10 +41,8 @@ from mindroom.response_sources import Owned, ResponseSources
 from mindroom.turn_policy import PreparedDispatch
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY, TurnRestrictions
 from tests.bot_helpers import _hook_plugin
-from tests.conftest import (
-    unwrap_extracted_collaborator,
-)
 from tests.response_runner_helpers import _envelope, _target, attempt_in_place
+from tests.support.turn_deps import unwrap_extracted_collaborator
 from tests.test_queued_message_notify import _bot
 
 if TYPE_CHECKING:

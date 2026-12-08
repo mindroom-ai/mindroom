@@ -87,6 +87,7 @@ from mindroom.matrix_rtc.voice_agent import (
     matrix_calls_dependencies_available,
 )
 from mindroom.message_target import MessageTarget
+from mindroom.requester_identity import is_historical_managed_entity_id, is_human_requester_id
 from mindroom.response_admission import (
     ResponseAdmissionGate,
     ResponseAdmissionRefusedError,
@@ -1452,7 +1453,13 @@ class CallManager:
         room_call.pending_keys = retained
 
     def is_authorized_call_member(self, user_id: str, room_id: str) -> bool:
-        """Return whether a participant may hear and invoke this voice agent."""
+        """Return whether a human participant may hear and invoke this voice agent."""
+        if not is_human_requester_id(user_id, self._config, self._runtime_paths) or is_historical_managed_entity_id(
+            user_id,
+            self._config,
+            self._runtime_paths,
+        ):
+            return False
         return is_sender_allowed_for_agent_reply_in_room(
             user_id,
             self._agent_name,

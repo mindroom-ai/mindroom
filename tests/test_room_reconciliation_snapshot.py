@@ -11,7 +11,7 @@ from mindroom.matrix import client_room_admin, room_reconciliation
 from mindroom.matrix import rooms as matrix_rooms
 from mindroom.topic_generator import ensure_room_has_topic
 from tests.access_schema_support import membership_config
-from tests.conftest import runtime_paths_for
+from tests.runtime_fixture_helpers import runtime_paths_for
 
 
 @pytest.mark.asyncio

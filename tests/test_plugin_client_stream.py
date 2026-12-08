@@ -28,7 +28,8 @@ from mindroom.api.client_sessions import ClientSessionStore, client_session_stor
 from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
 from mindroom.plugin_http import ClientUser
-from tests.conftest import bind_runtime_paths, publish_test_plugins
+from tests.runtime_fixture_helpers import bind_runtime_paths
+from tests.support.plugins import publish_test_plugins
 from tests.test_plugin_routes import _app, _write_plugin
 
 if TYPE_CHECKING:

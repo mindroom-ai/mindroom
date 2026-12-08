@@ -29,13 +29,9 @@ from mindroom.tool_system.plugins import candidate_tool_registry
 from mindroom.tool_system.registry import ToolMetadataValidationError, builtin_tool_registry
 from mindroom.tool_system.settings import export_tools_metadata
 from mindroom.tool_system.tool_function import POLICY_CONFIRMATION_APPROVAL_TYPE
-from tests.conftest import (
-    bind_runtime_paths,
-    loop_runs_while_blocked,
-    publish_test_plugins,
-    register_test_tool,
-    test_runtime_paths,
-)
+from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
+from tests.support.common import loop_runs_while_blocked
+from tests.support.plugins import publish_test_plugins, register_test_tool
 from tests.tool_approval_helpers import timed_out_judge
 
 if TYPE_CHECKING:

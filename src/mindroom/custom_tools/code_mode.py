@@ -482,6 +482,17 @@ class _ScriptCalls:
                     hint = "Hint: Use batch([(toolkit, function, kwargs), ...], max_concurrent=8) for concurrent tool calls."
                 elif module == "pprint":
                     hint = "Hint: Use print(json.dumps(value, indent=2)) instead of pprint."
+            elif re.search(r"(?m)^PermissionError:", message):
+                can_read_files = any(
+                    binding.key.function == "read_file" for binding in await self._available_bindings("filesystem")
+                )
+                read_hint = "tool('filesystem.read_file', ...) within its allowed scope, or " if can_read_files else ""
+                hint = (
+                    "Hint: Code Mode has no direct host filesystem access. "
+                    f"For saved files, use {read_hint}file or shell tools outside Code Mode, if available. "
+                    "For large results, call a read-only tool available in Code Mode via tool(...) to filter its full "
+                    "result in memory without saving to disk."
+                )
         if not hint:
             return exc.bounded_message(_MAX_ERROR_BYTES)
         return f"{exc.bounded_message(_MAX_ERROR_BYTES - len(hint.encode('utf-8')) - 1)}\n{hint}"

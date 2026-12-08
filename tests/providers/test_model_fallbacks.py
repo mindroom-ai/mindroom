@@ -163,6 +163,15 @@ def _with_fallbacks(primary: _Model, *fallbacks: _Model) -> WrappedProvider:
     )
 
 
+def _find_fallback_stage(provider: ModelProvider) -> partial[AsyncIterator[StreamEvent]] | None:
+    """Find the chain's stage without depending on unrelated wrappers."""
+    while isinstance(provider, WrappedProvider):
+        if isinstance(provider.stage, partial) and provider.stage.func is fallback_stream:
+            return provider.stage
+        provider = provider.inner
+    return None
+
+
 def _request(**fields: object) -> ModelRequest:
     return ModelRequest(messages=(Message(role="user", content="hello"),), **fields)
 
@@ -863,13 +872,10 @@ def test_only_a_model_with_fallbacks_gets_the_fallback_stage(runtime_paths: Runt
 
     assert isinstance(chained, WrappedProvider)
     assert cast("partial[object]", chained.stage).func is connectivity_retry_stream
-    assert isinstance(chained.inner, WrappedProvider)
-    assert cast("partial[object]", chained.inner.stage).func is fallback_stream
+    assert _find_fallback_stage(chained) is not None
     assert isinstance(plain, WrappedProvider)
     assert cast("partial[object]", plain.stage).func is connectivity_retry_stream
-    assert not (
-        isinstance(plain.inner, WrappedProvider) and getattr(plain.inner.stage, "func", None) is fallback_stream
-    )
+    assert _find_fallback_stage(plain) is None
     [codex] = _fallback_chain(config, runtime_paths, "merlin")
     assert codex.build() is codex.build()
 
@@ -1299,16 +1305,11 @@ async def test_cooldown_ownership_committed_reset_and_max_deadline(
         return real_dashboard_key(name, cfg, paths)
 
     monkeypatch.setattr(provider_registry, "model_with_dashboard_key", _track_dashboard_key)
-    keys = [
-        cast(
-            "partial[object]",
-            cast(
-                "WrappedProvider",
-                cast("WrappedProvider", build_model_provider(cfg, runtime_paths, "default")).inner,
-            ).stage,
-        ).keywords["cooldown_key"]
-        for cfg in configs
-    ]
+    keys = []
+    for cfg in configs:
+        stage = _find_fallback_stage(build_model_provider(cfg, runtime_paths, "default"))
+        assert stage is not None
+        keys.append(stage.keywords["cooldown_key"])
     assert len(set(keys)) == 4
     assert "bad-cred" not in store_reads
 

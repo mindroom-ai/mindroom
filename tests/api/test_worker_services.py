@@ -56,13 +56,9 @@ from mindroom.workers.models import WorkerHandle, WorkerSpec
 from mindroom.workers.placements import DedicatedWorkerPlacement, dedicated_worker_placement
 from mindroom.workers.protocol import WORKER_PROTOCOL_VERSION
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import (
-    bind_runtime_paths,
-    make_conversation_reader_mock,
-    make_relation_lookup,
-    publish_test_plugins,
-)
 from tests.process_helpers import linux_pid_is_running
+from tests.runtime_fixture_helpers import bind_runtime_paths, make_conversation_reader_mock, make_relation_lookup
+from tests.support.plugins import publish_test_plugins
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterator

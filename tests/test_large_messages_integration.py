@@ -39,8 +39,8 @@ from mindroom.streaming import (
     send_streaming_response,
 )
 from mindroom.tool_system.events import StreamInputChunk, StructuredStreamChunk, ToolTraceEntry, tool_markers_in_text
-from tests.conftest import push_stream_chunk
 from tests.streaming_helpers import reply_hooks
+from tests.support.delivery import push_stream_chunk
 
 
 class MockClient:

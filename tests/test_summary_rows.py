@@ -28,7 +28,7 @@ from mindroom.session_storage.redaction import RedactionBasis, read_redaction_ba
 from mindroom.session_storage.store import ConversationStore, watch_session_row
 from mindroom.session_storage.summary_rows import Fold, StoredPrefixProof, _CoveredRun
 from mindroom.session_storage.types import ConversationSession
-from tests.conftest import delete_runs, seed_session_row
+from tests.support.sessions import delete_runs, seed_session_row
 
 if TYPE_CHECKING:
     from collections.abc import Sequence

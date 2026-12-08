@@ -24,7 +24,8 @@ from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.memory.auto_flush import _MemoryAutoFlushWorker
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession
-from tests.conftest import postgres_schema_target, test_runtime_paths
+from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.postgres import postgres_schema_target
 
 if TYPE_CHECKING:
     from pathlib import Path

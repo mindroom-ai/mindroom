@@ -56,15 +56,15 @@ from mindroom.workflow_runs.models import WorkflowRun
 from mindroom.workflow_runs.store import WorkflowRunStore
 from tests.agent_tool_helpers import toolkit_offers
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import (
+from tests.identity_helpers import entity_ids
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
     make_conversation_reader_mock,
-    make_latest_thread_event_id_mock,
     make_matrix_client_mock,
     make_relation_lookup,
     test_runtime_paths,
 )
-from tests.identity_helpers import entity_ids
+from tests.support.delivery import make_latest_thread_event_id_mock
 from tests.tool_job_helpers import saved_jobs, start_job, tool_job_runtime
 
 if TYPE_CHECKING:

@@ -66,13 +66,9 @@ from mindroom.workers.models import (
 )
 from mindroom.workers.runtime import _build_worker_launch_config
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import (
-    SETTLE_TIMEOUT_SECONDS,
-    bound_worker_launch_config,
-    loop_runs_while_blocked,
-    make_conversation_reader_mock,
-    make_relation_lookup,
-)
+from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_relation_lookup
+from tests.support.common import SETTLE_TIMEOUT_SECONDS, loop_runs_while_blocked
+from tests.support.turn_inputs import bound_worker_launch_config
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator

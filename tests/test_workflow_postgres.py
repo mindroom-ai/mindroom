@@ -19,7 +19,7 @@ from mindroom.workflow_runs import peers
 from mindroom.workflow_runs.models import WorkflowNodeState
 from mindroom.workflow_runs.postgres_backend import PostgresConnection
 from mindroom.workflow_runs.store import WorkflowRunStore, WorkflowRunStoreError, open_workflow_run_store
-from tests.conftest import postgres_schema_target
+from tests.support.postgres import postgres_schema_target
 from tests.test_workflow_run_store import _node, _run
 
 if TYPE_CHECKING:

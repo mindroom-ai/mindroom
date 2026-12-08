@@ -23,7 +23,7 @@ from graphiti_core.nodes import EntityNode, EpisodeType, EpisodicNode
 from graphiti_core.search.search_config_recipes import NODE_HYBRID_SEARCH_RRF
 from redis.asyncio import Redis
 
-from mindroom.ai_policy import AIPolicyError, _narrow_ai_policy_scope
+from mindroom.ai_policy import AIPolicyError, _narrow_ai_policy_scope, agent_ai_policy_scope
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
@@ -980,6 +980,33 @@ async def test_the_embedder_is_built_off_the_event_loop(store: GraphitiStore) ->
 
     assert built_on
     assert built_on[0] is not threading.main_thread()
+
+
+@pytest.mark.asyncio
+async def test_episode_embeddings_recheck_the_agents_live_allowlist(store: GraphitiStore) -> None:
+    """The episode's entry scope cannot keep sending text after its agent loses the embedder's tag."""
+    config = store._config_provider()
+    config.agents["mind"].allow_ai_tags = ["local"]
+    config.memory.embedder.tags = ["local"]
+    live = config
+    store._config_provider = lambda: live
+    graphiti = await store._run(store._graphiti_client())
+    revoked = config.model_copy(deep=True)
+    revoked.agents["mind"].allow_ai_tags = []
+
+    async def extract(**_kwargs: object) -> None:
+        nonlocal live
+        assert await graphiti.embedder.create(["first"])
+        live = revoked
+        await graphiti.embedder.create(["second"])
+
+    episode = EpisodeInput("conversation", "episode", "first and second", "conversation", JAN, ())
+    with (
+        patch.object(graphiti, "add_episode", extract),
+        agent_ai_policy_scope(config, "mind"),
+        pytest.raises(AIPolicyError, match=r"memory\.embedder is blocked"),
+    ):
+        await store.add_episode(ALPHA, episode, UsageTarget("mind", "!r:$t", None))
 
 
 @pytest.mark.asyncio

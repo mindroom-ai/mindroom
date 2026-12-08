@@ -46,10 +46,12 @@ from mindroom.response_runner import _participation_for_request
 from mindroom.response_sources import ResponseSources
 from mindroom.tool_system.events import ToolTraceEntry
 from tests.agent_loop.helpers import collect, context, spec
-from tests.conftest import install_model_providers, request_envelope, test_runtime_paths
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import entity_ids, persist_entity_accounts
 from tests.judgment_helpers import install_judgment_post
+from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.turn_inputs import request_envelope
+from tests.support.turn_mocks import install_model_providers
 
 if TYPE_CHECKING:
     from collections.abc import Sequence

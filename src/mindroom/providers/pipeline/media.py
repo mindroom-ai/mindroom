@@ -30,6 +30,7 @@ from mindroom.llm.errors import (
     QUOTA_EXHAUSTED,
     SAFEGUARD_REFUSAL,
     TLS_CERTIFICATE_ERROR,
+    AuthenticationFailed,
     ContextWindowExceeded,
     InvalidRequest,
     ProviderError,
@@ -377,7 +378,7 @@ async def media_fallback_stream(
             request.overrides.transient_retries != "pipeline"
             or state.sent_broad
             or not remaining
-            or isinstance(error, ToolFreeRequestUnsupported)
+            or isinstance(error, AuthenticationFailed | ToolFreeRequestUnsupported)
             or error.retryable
             or error.already_retried
             or error.code in _NOT_MEDIA_RELATED_CODES

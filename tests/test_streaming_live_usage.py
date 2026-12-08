@@ -54,14 +54,9 @@ from mindroom.streaming import _StreamingResponse
 from mindroom.teams.leader import seed_team_resume_ai_run
 from mindroom.tool_system.authoring import Toolkit
 from tests.approval_continuation_helpers import approval_continuation, dispatch_approval
-from tests.conftest import (
-    install_model_providers,
-    make_matrix_client_mock,
-    runtime_paths_for,
-    unwrap_extracted_collaborator,
-)
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.response_runner_helpers import _plain_request, _target
+from tests.runtime_fixture_helpers import make_matrix_client_mock, runtime_paths_for
 from tests.scripted_agent_helpers import registered_toolkit
 from tests.streaming_helpers import FakeReplyRecords
 from tests.streaming_metadata_helpers import (
@@ -86,6 +81,8 @@ from tests.streaming_metadata_helpers import (
     visible_content,
     wait_for_writes,
 )
+from tests.support.turn_deps import unwrap_extracted_collaborator
+from tests.support.turn_mocks import install_model_providers
 
 if TYPE_CHECKING:
     from collections.abc import Iterator

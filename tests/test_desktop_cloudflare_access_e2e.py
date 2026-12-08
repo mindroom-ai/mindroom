@@ -41,7 +41,7 @@ from mindroom.desktop.protocol import DesktopCommand, DesktopResponse, desktop_p
 from mindroom.desktop.session import load_desktop_session
 from mindroom.matrix.client_session import MindRoomAsyncClient, matrix_client_config
 from mindroom.matrix.device_identity import PinnedMatrixDevice
-from tests.conftest import test_runtime_paths as make_runtime_paths
+from tests.runtime_fixture_helpers import test_runtime_paths as make_runtime_paths
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine, Iterator

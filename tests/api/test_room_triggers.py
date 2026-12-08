@@ -48,9 +48,9 @@ from mindroom.reactive_triggers.store import ReactiveTriggerStore
 from mindroom.thread_tags import THREAD_TAGS_EVENT_TYPE
 from tests.access_schema_support import joined_members_response
 from tests.api.test_plugin_room_readers import _bound, _client, _never_answers
-from tests.conftest import test_runtime_paths
 from tests.event_source_fakes import FakeEventSource, owner_only_room_check
 from tests.matrix_state_helpers import save_matrix_state
+from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.test_external_trigger_store import _PUBLIC_KEY
 from tests.test_plugin_routes import _api_state, _signed_in
 

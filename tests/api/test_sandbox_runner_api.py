@@ -113,8 +113,9 @@ from mindroom.workers.protocol import (
 )
 from tests.api.conftest import fake_local_worker_venv_create
 from tests.api.sandbox_runner_support import execute_call
-from tests.conftest import preserved_builtin_tools, requires_linux
 from tests.process_helpers import assert_linux_pid_not_running
+from tests.support.common import requires_linux
+from tests.support.plugins import preserved_builtin_tools
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator

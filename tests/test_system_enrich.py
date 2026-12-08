@@ -48,24 +48,21 @@ from mindroom.turn_origin import TurnIntent
 from tests.access_schema_support import with_current_room_member_access
 from tests.approval_continuation_helpers import approval_continuation, resumed_approval
 from tests.bot_helpers import _hook_plugin, make_test_agent_bot, unique_room_send_responses
-from tests.conftest import (
-    TEST_PASSWORD,
-    bind_runtime_paths,
-    install_model_providers,
-    make_turn_context,
-    make_visible_message,
-    message_origin,
-    patch_response_runner_module,
-    request_envelope,
-    runtime_paths_for,
-    test_runtime_paths,
-    unstored_team_scope_context,
-    unwrap_extracted_collaborator,
-)
 from tests.delegation_helpers import turn_tool_context
 from tests.fakes.scripted_model import ScriptedModel, answer
 from tests.reply_span_helpers import paused_for_approval
 from tests.response_runner_helpers import _bot, _noop_typing, _plain_request, _target, stream_completion
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
+from tests.support.common import TEST_PASSWORD
+from tests.support.sessions import unstored_team_scope_context
+from tests.support.turn_deps import unwrap_extracted_collaborator
+from tests.support.turn_inputs import message_origin, request_envelope
+from tests.support.turn_mocks import (
+    install_model_providers,
+    make_turn_context,
+    make_visible_message,
+    patch_response_runner_module,
+)
 from tests.test_reply_records_turns import (
     _acknowledge_selection,
     _answer,

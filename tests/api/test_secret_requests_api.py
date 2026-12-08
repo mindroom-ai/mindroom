@@ -49,13 +49,13 @@ from mindroom.secret_requests import (
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
 from tests.api.test_plugin_room_agents import ALICE, BOB, ROOM, _Room, _room
-from tests.conftest import (
+from tests.egress_broker.conftest import worker_target
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
     make_conversation_reader_mock,
     make_matrix_client_mock,
     make_relation_lookup,
 )
-from tests.egress_broker.conftest import worker_target
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator

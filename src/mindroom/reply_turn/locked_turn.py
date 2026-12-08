@@ -369,6 +369,7 @@ class LockedTurns:
             refreshed_history = await read_fresh_thread_history(
                 self.deps.resolver,
                 request.response_envelope.target,
+                history_thread_id=request.selection_thread_id,
                 requester_id=request.response_envelope.requester_id,
             )
         except Exception as exc:

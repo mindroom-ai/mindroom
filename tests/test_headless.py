@@ -35,7 +35,6 @@ from mindroom.matrix.state import matrix_state_for_runtime
 from mindroom.providers import model_http_client
 from mindroom.providers.errors import missing_api_key_error
 from mindroom.shell.output_capture import ShellOutputDestination
-from tests.conftest import install_model_providers, requires_linux
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import persist_entity_accounts
 from tests.minimal_agent_fixtures import ScriptedProvider, offered_tools
@@ -43,6 +42,8 @@ from tests.providers.anthropic_family_support import claude_message
 from tests.providers.family_support import FAMILIES, gemini_chunk
 from tests.providers.golden_support import Wire, pipeline_provider, sse_response, streamed_reply
 from tests.public_fetch_helpers import public_dns, serve_routes
+from tests.support.common import requires_linux
+from tests.support.turn_mocks import install_model_providers
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable

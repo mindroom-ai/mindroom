@@ -32,7 +32,6 @@ from mindroom.turn_restrictions import (
     TurnRestrictions,
 )
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import make_conversation_reader_mock, make_matrix_client_mock, make_relation_lookup
 from tests.contacts.test_accept import NOT_PENDING, _accept, _account, _portal, _room_lifecycle
 from tests.contacts.test_matrix_message_policy import (  # noqa: F401 - _reset_rate_limit is an autouse pytest fixture
     _call,
@@ -52,6 +51,7 @@ from tests.contacts.test_tools import (
     _stored,
 )
 from tests.contacts.test_turns import _corrupt_store
+from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_matrix_client_mock, make_relation_lookup
 from tests.test_generated_agents import CO_OWNER, OWNER, _load, _personal
 
 if TYPE_CHECKING:

@@ -49,7 +49,7 @@ from mindroom.tool_jobs.runtime import (
     _parse_saved_jobs,
     is_workflow_node_job,
 )
-from tests.conftest import test_runtime_paths
+from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.tool_job_helpers import (
     backdate_job,
     intercept_job_saves,

@@ -29,8 +29,9 @@ from mindroom.orchestration.entity_fleet import EntityStartResults
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.runtime_shutdown import ENTITY_REMOVED_SHUTDOWN, SYNC_RESTART_SHUTDOWN, RuntimeShutdownIntent
 from mindroom.slack.integration import bound_slack_runtime
-from tests.conftest import SETTLE_TIMEOUT_SECONDS, install_bots, published_config_load, swap_fleet_bot
 from tests.identity_helpers import persist_entity_accounts
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.config_reload import install_bots, published_config_load, swap_fleet_bot
 
 if TYPE_CHECKING:
     from pathlib import Path

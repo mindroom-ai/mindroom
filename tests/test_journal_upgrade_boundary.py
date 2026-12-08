@@ -25,7 +25,7 @@ from mindroom.event_journal.models import (
 from mindroom.event_journal.schema import schema_statements
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
-from tests.conftest import postgres_journal_schema_url
+from tests.support.postgres import postgres_journal_schema_url
 from tests.test_event_journal_store import admit, message
 
 if TYPE_CHECKING:

@@ -100,7 +100,7 @@ from mindroom.runtime_state import (
 )
 from mindroom.startup_errors import EventJournalLostError, MatrixSessionPoisonedError, PermanentStartupError
 from mindroom.tailnet_ssh.links import GatewayStatus
-from mindroom.tool_jobs.instances import get_background_runtime
+from mindroom.tool_jobs.instances import get_background_runtime, get_execution_authorizer
 from mindroom.tool_system import plugins as plugins_module
 from mindroom.tool_system.plugins import PluginGeneration, config_plugins
 from mindroom.workers.backend import WorkerBackendError
@@ -112,21 +112,13 @@ from tests.bot_helpers import (
     _run_orchestrator_start_until_ready,
     _runtime_bound_config,
 )
-from tests.conftest import (
-    SETTLE_TIMEOUT_SECONDS,
-    TEST_PASSWORD,
-    bind_runtime_paths,
-    cached_plugin_module,
-    initialize_approval_store_for_test,
-    install_bots,
-    make_matrix_client_mock,
-    orchestrator_runtime_paths,
-    published_config_load,
-    runtime_paths_for,
-    swap_fleet_bot,
-)
 from tests.listener_helpers import record_listener_sockets, record_probe_sockets
 from tests.matrix_state_helpers import save_matrix_state
+from tests.runtime_fixture_helpers import bind_runtime_paths, make_matrix_client_mock, runtime_paths_for
+from tests.support.approvals import initialize_approval_store_for_test
+from tests.support.common import SETTLE_TIMEOUT_SECONDS, TEST_PASSWORD
+from tests.support.config_reload import install_bots, orchestrator_runtime_paths, published_config_load, swap_fleet_bot
+from tests.support.plugins import cached_plugin_module
 
 
 def _mock_cfg(**attributes: object) -> MagicMock:
@@ -227,6 +219,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.event_journal.store import EventJournalStore
+    from mindroom.matrix.http_receiver import MatrixHttpTarget
     from mindroom.orchestration.script_runtime import ScriptRuntimeLifecycle
     from mindroom.tool_jobs.runtime import ToolJobRuntime
 
@@ -294,6 +287,31 @@ async def _await_until(condition: Callable[[], bool]) -> None:
     async with asyncio.timeout(5.0):
         while not condition():  # noqa: ASYNC110 - no event exists to wait on; production owns the task
             await asyncio.sleep(0)
+
+
+_HEALTH_REQUEST = b"GET /api/health HTTP/1.1\r\nHost: localhost\r\n\r\n"
+
+
+@asynccontextmanager
+async def _idle_http_connection(
+    host: str,
+    port: int,
+) -> AsyncIterator[tuple[asyncio.StreamReader, asyncio.StreamWriter]]:
+    reader, writer = await asyncio.open_connection(host, port)
+    try:
+        writer.write(_HEALTH_REQUEST)
+        await writer.drain()
+        async with asyncio.timeout(2):
+            headers = await reader.readuntil(b"\r\n\r\n")
+            assert headers.startswith(b"HTTP/1.1 200")
+            length = re.search(rb"content-length: (\d+)", headers.lower())
+            assert length is not None
+            await reader.readexactly(int(length[1]))
+        yield reader, writer
+    finally:
+        writer.close()
+        with suppress(ConnectionError):
+            await writer.wait_closed()
 
 
 def _logged_errors(logs: Sequence[Mapping[str, Any]]) -> list[tuple[str, str | None, bool]]:
@@ -548,6 +566,8 @@ async def test_mindroom_run_publishes_its_first_config_load_before_the_api_serve
 
     async def serving_api(*args: object, **_kwargs: object) -> None:
         # The first thing a real server does is serve, so the snapshot it sees now is what requests see.
+        assert get_execution_authorizer(runtime_paths) is not None
+        assert get_background_runtime(runtime_paths) is None
         served_with.append(api_config_lifecycle.require_api_state(api_main.app).snapshot.runtime_config)
         await homeserver_waiting.wait()
         assert api_config_lifecycle.require_api_state(api_main.app).snapshot.runtime_config is served_with[0]
@@ -579,10 +599,16 @@ async def test_mindroom_run_publishes_its_first_config_load_before_the_api_serve
     # The config watcher covers every file the first load read while startup still waits.
     assert startup_config.source_files
     assert watched_at_start == [startup_config.source_files]
+    assert get_execution_authorizer(runtime_paths) is None
 
 
 @pytest.mark.asyncio
-async def test_a_failed_start_lets_the_dashboard_api_finish_its_own_shutdown(tmp_path: Path) -> None:
+@pytest.mark.parametrize("cleanup_fails", [False, True], ids=["orderly-stop", "job-stop-fails"])
+async def test_a_failed_start_lets_the_dashboard_api_finish_its_own_shutdown(
+    tmp_path: Path,
+    *,
+    cleanup_fails: bool,
+) -> None:
     """A startup error stops the served dashboard API as a signal does, so the app's shutdown runs before exit.
 
     Cancelling the server instead skips the app's shutdown, and the process then ends with a traceback after the error.
@@ -594,6 +620,7 @@ async def test_a_failed_start_lets_the_dashboard_api_finish_its_own_shutdown(tmp
 
     async def account_collision(**_kwargs: object) -> None:
         await _await_until(lambda: get_api_server_address() is not None)
+        assert get_execution_authorizer(runtime_paths) is not None
         msg = "Matrix account collision"
         raise PermanentStartupError(msg)
 
@@ -605,6 +632,11 @@ async def test_a_failed_start_lets_the_dashboard_api_finish_its_own_shutdown(tmp
         patch("mindroom.orchestration.storage_preparation.retire_state_root_worker_mounts"),
         patch("mindroom.orchestrator.wait_for_matrix_homeserver", side_effect=account_collision),
         patch("mindroom.orchestrator._run_auxiliary_task_forever", new=blocked_auxiliary_task),
+        (
+            patch("mindroom.orchestrator.ToolJobRuntimeCoordinator.stop", side_effect=RuntimeError("Job stop failed"))
+            if cleanup_fails
+            else nullcontext()
+        ),
         # The app's lifespan calls this last, once uvicorn has delivered its shutdown.
         patch("mindroom.api.main.close_usage_export_runner") as app_shutdown_finished,
         pytest.raises(PermanentStartupError, match="Matrix account collision"),
@@ -615,6 +647,7 @@ async def test_a_failed_start_lets_the_dashboard_api_finish_its_own_shutdown(tmp
         )
 
     app_shutdown_finished.assert_called_once_with(api_main.app)
+    assert get_execution_authorizer(runtime_paths) is None
 
 
 @pytest.mark.asyncio
@@ -1070,6 +1103,126 @@ class TestAgentBot(AgentBotTestBase):
             reset_runtime_state()
 
     @pytest.mark.asyncio
+    async def test_matrix_http_drain_leaves_time_for_fastapi_lifespan_shutdown(self, tmp_path: Path) -> None:
+        """Fence even an accepted HTTP keep-alive while Matrix drains, then run lifespan with state still bound."""
+        runtime = _serving_runtime(self._runtime_paths(tmp_path))
+        shutdown = asyncio.Event()
+        events: list[str] = []
+
+        async def run_orchestrator() -> None:
+            await asyncio.Event().wait()
+
+        async def stuck_matrix_work() -> None:
+            try:
+                await asyncio.Event().wait()
+            finally:
+                events.append("matrix_handler_joined")
+
+        @asynccontextmanager
+        async def lifespan(_app: object) -> AsyncIterator[None]:
+            yield
+            assert get_app_state(api_main.app).embedded is not None
+            events.append("lifespan_shutdown")
+
+        with patch.object(api_main.app.router, "lifespan_context", lifespan):
+            api_task = asyncio.create_task(_run_api_server("127.0.0.1", 0, "ERROR", runtime, shutdown))
+            orchestrator_task = asyncio.create_task(run_orchestrator())
+            shutdown_wait_task = asyncio.create_task(shutdown.wait())
+            monitor = asyncio.create_task(
+                _wait_for_runtime_completion(
+                    orchestrator_task=orchestrator_task,
+                    shutdown_wait_task=shutdown_wait_task,
+                    api_task=api_task,
+                    shutdown_requested=shutdown,
+                    api_server=_EmbeddedApiServerContext(host="127.0.0.1", port=0),
+                ),
+            )
+            tasks = (api_task, orchestrator_task, shutdown_wait_task, monitor)
+            try:
+                await _await_until(lambda: runtime.matrix_http_target is not None)
+                target = runtime.matrix_http_target
+                address = get_api_server_address()
+                assert target is not None
+                assert address is not None
+                async with _idle_http_connection(address.host, address.port) as (reader, writer):
+                    target.send_notice(
+                        ("@alice:example.org", "DEVICE", "pending"),
+                        stuck_matrix_work,
+                        start_task=asyncio.create_task,
+                    )
+                    shutdown.set()
+                    await _await_until(lambda: runtime.matrix_http_target is None)
+                    with pytest.raises(ConnectionRefusedError):
+                        await asyncio.open_connection(address.host, address.port)
+                    # Send the next request over the already accepted keep-alive.
+                    with suppress(ConnectionError):
+                        writer.write(_HEALTH_REQUEST)
+                        await writer.drain()
+                        assert await asyncio.wait_for(reader.read(1), timeout=1) == b""
+                    assert events == []
+                await monitor
+                await api_task
+            finally:
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+        assert events == ["matrix_handler_joined", "lifespan_shutdown"]
+        assert get_app_state(api_main.app).embedded is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("during_drain", [False, True], ids=["before-grace", "during-grace"])
+    async def test_second_sigint_interrupts_matrix_grace(self, tmp_path: Path, during_drain: bool) -> None:
+        """Force exit skips the grace wait, but joins cancelled handlers before unbinding shared state."""
+        runtime = _serving_runtime(self._runtime_paths(tmp_path))
+        app_state = get_app_state(api_main.app)
+        started, joined = asyncio.Event(), asyncio.Event()
+        servers: list[_SignalAwareUvicornServer] = []
+
+        @contextmanager
+        def capture_signals(server: _SignalAwareUvicornServer) -> Iterator[None]:
+            # Call the real signal handler without delivering OS signals to the test process.
+            servers.append(server)
+            yield
+
+        async def stuck_matrix_work() -> None:
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                await asyncio.sleep(0)
+                assert app_state.embedded is not None
+                joined.set()
+
+        with patch.object(_SignalAwareUvicornServer, "capture_signals", capture_signals):
+            api_task = asyncio.create_task(_run_api_server("127.0.0.1", 0, "ERROR", runtime, asyncio.Event()))
+            try:
+                await _await_until(lambda: runtime.matrix_http_target is not None)
+                target = runtime.matrix_http_target
+                assert target is not None
+                target.send_notice(
+                    ("@alice:example.org", "DEVICE", "pending"),
+                    stuck_matrix_work,
+                    start_task=asyncio.create_task,
+                )
+                await asyncio.wait_for(started.wait(), timeout=2)
+                server = servers[0]
+                server.handle_exit(signal.SIGINT, None)
+                if during_drain:
+                    await _await_until(lambda: runtime.matrix_http_target is None)
+                    assert not joined.is_set()
+                server.handle_exit(signal.SIGINT, None)
+                await asyncio.wait_for(api_task, timeout=2)
+            finally:
+                api_task.cancel()
+                await asyncio.gather(api_task, return_exceptions=True)
+
+        assert joined.is_set()
+        assert runtime.matrix_http_target is None
+        assert app_state.embedded is None
+
+    @pytest.mark.asyncio
     async def test_run_api_server_fails_fast_when_serve_returns_unexpectedly(self, tmp_path: Path) -> None:
         """server.serve() returning outside shutdown should be a fatal API lifecycle failure."""
 
@@ -1084,8 +1237,9 @@ class TestAgentBot(AgentBotTestBase):
                 _shutdown_requested: asyncio.Event | None,
                 *,
                 on_started: Callable[[str, int], Awaitable[None]] | None = None,
+                on_stopping: object | None = None,
             ) -> None:
-                del on_started
+                del on_started, on_stopping
 
             async def serve(self) -> None:
                 set_api_server_address("127.0.0.1", 8765)
@@ -1125,6 +1279,8 @@ class TestAgentBot(AgentBotTestBase):
         runtime = _serving_runtime(self._runtime_paths(tmp_path))
         app_state = get_app_state(api_main.app)
 
+        targets: list[MatrixHttpTarget] = []
+
         class ReturningServer:
             should_exit = True
             force_exit = False
@@ -1136,10 +1292,20 @@ class TestAgentBot(AgentBotTestBase):
                 _shutdown_requested: asyncio.Event | None,
                 *,
                 on_started: Callable[[str, int], Awaitable[None]] | None = None,
+                on_stopping: object | None = None,
             ) -> None:
-                del on_started
+                del on_stopping
+                self.on_started = on_started
 
             async def serve(self) -> None:
+                assert runtime.matrix_http_target is None
+                assert self.on_started is not None
+                await self.on_started("127.0.0.1", 8765)
+                target = runtime.matrix_http_target
+                assert target is not None
+                assert target.asgi_app is api_main.client_api_app
+                assert target.boot_epoch == app_state.boot_epoch
+                targets.append(target)
                 lent = app_state.runtime
                 assert lent.knowledge_refresh_scheduler is runtime.knowledge_refresh_scheduler
                 assert lent.agent_reply_memberships is runtime.agent_reply_memberships
@@ -1164,6 +1330,9 @@ class TestAgentBot(AgentBotTestBase):
         ):
             await _run_api_server("127.0.0.1", 8765, "INFO", runtime, shutdown_requested)
 
+        assert runtime.matrix_http_target is None
+        assert len(targets) == 1
+        assert targets[0].closing
         assert app_state.embedded is None
         assert app_state.agent_cli_registry is None
         assert api_main.app.state.script_tool_broker is None
@@ -1198,8 +1367,9 @@ class TestAgentBot(AgentBotTestBase):
                 _shutdown_requested: asyncio.Event | None,
                 *,
                 on_started: Callable[[str, int], Awaitable[None]] | None = None,
+                on_stopping: object | None = None,
             ) -> None:
-                del on_started
+                del on_started, on_stopping
 
             async def serve(self) -> None:
                 [provider] = providers
@@ -1250,8 +1420,9 @@ class TestAgentBot(AgentBotTestBase):
                 _shutdown_requested: asyncio.Event | None,
                 *,
                 on_started: Callable[[str, int], Awaitable[None]] | None = None,
+                on_stopping: object | None = None,
             ) -> None:
-                del on_started
+                del on_started, on_stopping
 
             async def serve(self) -> None:
                 # The listener's socket listens before the API serves, so the request waits for it rather than fail.
@@ -1320,8 +1491,9 @@ class TestAgentBot(AgentBotTestBase):
                 _shutdown_requested: asyncio.Event | None,
                 *,
                 on_started: Callable[[str, int], Awaitable[None]] | None = None,
+                on_stopping: object | None = None,
             ) -> None:
-                del on_started
+                del on_started, on_stopping
 
             async def serve(self) -> None:
                 assert get_app_state(api_main.app).tailnet_ssh_status == GatewayStatus()
@@ -1358,7 +1530,9 @@ class TestAgentBot(AgentBotTestBase):
                 _shutdown_requested: asyncio.Event | None,
                 *,
                 on_started: Callable[[str, int], Awaitable[None]] | None = None,
+                on_stopping: object | None = None,
             ) -> None:
+                del on_stopping
                 self.on_started = on_started
 
             async def serve(self) -> None:
@@ -1419,7 +1593,9 @@ class TestAgentBot(AgentBotTestBase):
                 _shutdown_requested: asyncio.Event | None,
                 *,
                 on_started: Callable[[str, int], Awaitable[None]] | None = None,
+                on_stopping: object | None = None,
             ) -> None:
+                del on_stopping
                 self.on_started = on_started
 
             async def serve(self) -> None:
@@ -1479,7 +1655,9 @@ class TestAgentBot(AgentBotTestBase):
                 _shutdown_requested: asyncio.Event | None,
                 *,
                 on_started: Callable[[str, int], Awaitable[None]] | None = None,
+                on_stopping: object | None = None,
             ) -> None:
+                del on_stopping
                 self.on_started = on_started
 
             async def serve(self) -> None:
@@ -1540,7 +1718,9 @@ class TestAgentBot(AgentBotTestBase):
                 _shutdown_requested: asyncio.Event | None,
                 *,
                 on_started: Callable[[str, int], Awaitable[None]] | None = None,
+                on_stopping: object | None = None,
             ) -> None:
+                del on_stopping
                 self.on_started = on_started
 
             async def serve(self) -> None:
@@ -1599,8 +1779,9 @@ class TestAgentBot(AgentBotTestBase):
                 _shutdown_requested: asyncio.Event | None,
                 *,
                 on_started: object | None = None,
+                on_stopping: object | None = None,
             ) -> None:
-                del on_started
+                del on_started, on_stopping
 
             async def serve(self) -> None:
                 set_api_server_address("127.0.0.1", 8765)
@@ -1638,8 +1819,9 @@ class TestAgentBot(AgentBotTestBase):
                 _shutdown_requested: asyncio.Event | None,
                 *,
                 on_started: object | None = None,
+                on_stopping: object | None = None,
             ) -> None:
-                del on_started
+                del on_started, on_stopping
 
             async def serve(self) -> None:
                 raise SystemExit(1)

@@ -57,7 +57,7 @@ from mindroom.usage.stats_storage import (
     iter_usage_storage_rows,
 )
 from mindroom.usage.storage import SYSTEM_USAGE_OWNER, SYSTEM_USAGE_STORAGE_NAME
-from tests.conftest import postgres_schema_target
+from tests.support.postgres import postgres_schema_target
 
 if TYPE_CHECKING:
     from collections.abc import Iterator

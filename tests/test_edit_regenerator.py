@@ -41,9 +41,11 @@ from mindroom.turn_record import (
     canonicalize_turn_record,
 )
 from mindroom.turn_store import TurnStore
-from tests.conftest import make_ingress_facts, make_visible_message, request_envelope, unwrap_extracted_collaborator
 from tests.identity_helpers import entity_ids
 from tests.response_runner_helpers import _bot
+from tests.support.turn_deps import unwrap_extracted_collaborator
+from tests.support.turn_inputs import make_ingress_facts, request_envelope
+from tests.support.turn_mocks import make_visible_message
 
 if TYPE_CHECKING:
     from collections.abc import Coroutine

@@ -24,15 +24,10 @@ from mindroom.matrix.identity import MatrixID
 from mindroom.requester_identity import mindroom_user_id
 from mindroom.routing_judgment import ResponderSelection
 from mindroom.tool_system.registry import builtin_tool_registry
-from tests.conftest import (
-    bind_runtime_paths,
-    install_model_providers,
-    make_visible_message,
-    runtime_paths_for,
-    test_runtime_paths,
-)
 from tests.fakes.scripted_model import Await, ScriptedModel, answer
 from tests.identity_helpers import persist_entity_accounts
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
+from tests.support.turn_mocks import install_model_providers, make_visible_message
 
 if TYPE_CHECKING:
     from collections.abc import Sequence

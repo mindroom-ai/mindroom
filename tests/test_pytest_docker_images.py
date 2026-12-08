@@ -13,7 +13,7 @@ from unittest.mock import call
 import pytest
 
 from mindroom.file_locks import advisory_file_lock, file_lock_is_held
-from tests import conftest
+from tests.support import postgres
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -48,8 +48,8 @@ def docker(mocker: MockerFixture, tmp_path: Path) -> tuple[Mock, Mock]:
             case _:
                 pytest.fail(f"Unexpected Docker command: {argv}")
 
-    mocker.patch.object(conftest.subprocess, "run", side_effect=run)
-    mocker.patch.object(conftest, "_OWNER_PIPE_ROOT", tmp_path / "shared")
+    mocker.patch.object(postgres.subprocess, "run", side_effect=run)
+    mocker.patch.object(postgres, "_OWNER_PIPE_ROOT", tmp_path / "shared")
     return inspect, pull
 
 
@@ -58,9 +58,9 @@ def test_cached_image_needs_no_lock_or_pull(docker: tuple[Mock, Mock], mocker: M
     """A warm fallback also bypasses the lock and registry."""
     inspect, pull = docker
     inspect.side_effect = lambda image: _OK if image == cached else _MISS
-    lock = mocker.patch.object(conftest, "advisory_file_lock")
+    lock = mocker.patch.object(postgres, "advisory_file_lock")
 
-    assert conftest.ensure_docker_library_image("docker", _IMAGE) == cached
+    assert postgres.ensure_docker_library_image("docker", _IMAGE) == cached
     lock.assert_not_called()
     pull.assert_not_called()
 
@@ -84,12 +84,12 @@ def test_contending_workers_recheck_cache_and_share_one_pull(docker: tuple[Mock,
         inspect.return_value = _OK
         return _OK
 
-    mocker.patch.object(conftest, "advisory_file_lock", side_effect=observe_lock)
+    mocker.patch.object(postgres, "advisory_file_lock", side_effect=observe_lock)
     pull.side_effect = pull_image
     with ThreadPoolExecutor(2) as pool:
-        first = pool.submit(conftest.ensure_docker_library_image, "docker", _IMAGE)
+        first = pool.submit(postgres.ensure_docker_library_image, "docker", _IMAGE)
         assert pulling.wait(timeout=5)
-        second = pool.submit(conftest.ensure_docker_library_image, "docker", _IMAGE)
+        second = pool.submit(postgres.ensure_docker_library_image, "docker", _IMAGE)
         assert first.result(timeout=5) == second.result(timeout=5) == _PRIMARY
     pull.assert_called_once_with(_PRIMARY)
 
@@ -98,9 +98,9 @@ def test_rate_limit_falls_back_without_sleep(docker: tuple[Mock, Mock], mocker: 
     """Try the second registry in the same round, even when the primary is throttled."""
     _, pull = docker
     pull.side_effect = [_failure("429 Too Many Requests"), _OK]
-    sleep = mocker.patch.object(conftest.time, "sleep")
+    sleep = mocker.patch.object(postgres.time, "sleep")
 
-    assert conftest.ensure_docker_library_image("docker", _IMAGE) == _FALLBACK
+    assert postgres.ensure_docker_library_image("docker", _IMAGE) == _FALLBACK
     assert pull.call_args_list == [call(_PRIMARY), call(_FALLBACK)]
     sleep.assert_not_called()
 
@@ -113,7 +113,7 @@ def test_lock_ignores_worker_tmpdir(docker: tuple[Mock, Mock], monkeypatch: pyte
     monkeypatch.setenv("TMPDIR", str(worker))
     monkeypatch.setattr(tempfile, "tempdir", str(worker))
 
-    assert conftest.ensure_docker_library_image("docker", _IMAGE) == _PRIMARY
+    assert postgres.ensure_docker_library_image("docker", _IMAGE) == _PRIMARY
     assert len(list((tmp_path / "shared").rglob("*.lock"))) == 1
 
 
@@ -122,9 +122,9 @@ def test_transient_rounds_back_off(docker: tuple[Mock, Mock], mocker: MockerFixt
     """Retry if either or both mirrors fail transiently, even if the last error is permanent."""
     _, pull = docker
     pull.side_effect = [_failure("TLS Handshake Timeout"), _failure(fallback_error)] * 2 + [_OK]
-    sleep = mocker.patch.object(conftest.time, "sleep")
+    sleep = mocker.patch.object(postgres.time, "sleep")
 
-    assert conftest.ensure_docker_library_image("docker", _IMAGE) == _PRIMARY
+    assert postgres.ensure_docker_library_image("docker", _IMAGE) == _PRIMARY
     assert pull.call_args_list == [call(_PRIMARY), call(_FALLBACK)] * 2 + [call(_PRIMARY)]
     assert sleep.call_args_list == [call(1.0), call(2.0)]
 
@@ -133,10 +133,10 @@ def test_permanent_failures_report_both_mirrors_without_retry(docker: tuple[Mock
     """Fail fast with the error from each registry when neither is retryable."""
     _, pull = docker
     pull.side_effect = [_failure("manifest unknown"), _failure("denied: access forbidden")]
-    sleep = mocker.patch.object(conftest.time, "sleep")
+    sleep = mocker.patch.object(postgres.time, "sleep")
 
     with pytest.raises(RuntimeError) as exc:
-        conftest.ensure_docker_library_image("docker", _IMAGE)
+        postgres.ensure_docker_library_image("docker", _IMAGE)
 
     for ref, error in [(_PRIMARY, "manifest unknown"), (_FALLBACK, "denied: access forbidden")]:
         assert any(ref in line and error in line for line in str(exc.value).splitlines())

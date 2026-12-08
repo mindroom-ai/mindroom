@@ -26,7 +26,9 @@ from mindroom.matrix.history_visibility import RoomHistoryState, read_event_time
 from mindroom.matrix.room_thread_pages import MAX_FILTERED_THREADS_PAGES
 from mindroom.thread_tags import THREAD_TAGS_EVENT_TYPE
 from mindroom.tool_system.runtime_context import tool_runtime_context
-from tests.conftest import make_relation_lookup, make_visible_message, serve_conversation_reader
+from tests.runtime_fixture_helpers import make_relation_lookup
+from tests.support.delivery import serve_conversation_reader
+from tests.support.turn_mocks import make_visible_message
 from tests.test_matrix_api_tool import _make_context, _raw_event
 from tests.test_matrix_room_tool import _make_bundled_replacement, _summary_notice
 from tests.test_room_history_thread_reads import _encrypted
@@ -199,7 +201,7 @@ async def test_public_history_does_not_walk_members_until_a_pre_change_event(vis
     ctx.client.room_get_event.side_effect = lambda *_: nio.RoomGetEventResponse.from_dict(_member(_USER, 30))
     ctx.client.room_messages.return_value = nio.RoomMessagesResponse(
         ctx.room_id,
-        [nio.Event.parse_event(_raw_event(origin_server_ts=ts, event_id=f"$t-{ts}")) for ts in (22, 15)],
+        [nio.Event.parse_event(_raw_event(origin_server_ts=ts, event_id=f"$t-{ts}")) for ts in (22, 20, 15)],
         "",
         None,
     )
@@ -207,7 +209,7 @@ async def test_public_history_does_not_walk_members_until_a_pre_change_event(vis
     with tool_runtime_context(ctx):
         first = json.loads(await tool.matrix_message("read", thread_id="room"))
         ctx.client.room_get_event.assert_not_awaited()
-        assert [event["event_id"] for event in first["messages"]] == ["$t-15", "$t-22"]
+        assert [event["event_id"] for event in first["messages"]] == ["$t-15", "$t-20", "$t-22"]
         if visibility is not None:
             state[0]["origin_server_ts"] = 20
             second = json.loads(await tool.matrix_message("read", thread_id="room"))

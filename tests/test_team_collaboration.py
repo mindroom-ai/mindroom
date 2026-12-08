@@ -16,14 +16,10 @@ from mindroom.config.models import ModelConfig
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.teams.formation import TeamIntent, TeamMemberStatus, TeamOutcome, TeamResolution, decide_team_formation
 from mindroom.thread_utils import get_agents_in_thread
-from tests.conftest import (
-    TEST_PASSWORD,
-    bind_runtime_paths,
-    make_visible_message,
-    runtime_paths_for,
-    test_runtime_paths,
-)
 from tests.identity_helpers import actual_entity_usernames, entity_ids, entity_name_for_id, persist_entity_accounts
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
+from tests.support.common import TEST_PASSWORD
+from tests.support.turn_mocks import make_visible_message
 
 if TYPE_CHECKING:
     from collections.abc import Sequence

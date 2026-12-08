@@ -36,18 +36,17 @@ from mindroom.tool_system.tool_function import POLICY_CONFIRMATION_APPROVAL_TYPE
 from mindroom.turn_record import TurnRecord
 from mindroom.user_stop_reconciliation import UserStopReconciler, UserStopReconcilerDeps
 from tests.approval_continuation_helpers import claim_continuation, dispatch_approval
-from tests.conftest import (
+from tests.reply_span_helpers import reply_span, response_span, seed_finished_reply
+from tests.reply_turn_helpers import runner_for
+from tests.response_runner_helpers import _bot, _noop_typing, _plain_request, _target, streamed_answer
+from tests.support.approvals import handle_card_response_for_test, initialize_approval_store_for_test
+from tests.support.turn_deps import (
     finish_edit_regenerations,
-    handle_card_response_for_test,
-    initialize_approval_store_for_test,
-    patch_response_runner_module,
     replace_response_runner_deps,
     unwrap_extracted_collaborator,
     update_turn_owner_deps,
 )
-from tests.reply_span_helpers import reply_span, response_span, seed_finished_reply
-from tests.reply_turn_helpers import runner_for
-from tests.response_runner_helpers import _bot, _noop_typing, _plain_request, _target, streamed_answer
+from tests.support.turn_mocks import patch_response_runner_module
 from tests.test_response_runner_focused import _admit_approval_source
 from tests.test_turn_store import _store
 

@@ -19,8 +19,8 @@ from mcp.types import CallToolResult, ListToolsResult, TextContent
 
 from mindroom.browser import playwright_mcp_session
 from mindroom.browser.playwright_mcp_session import PlaywrightMCPSession
-from tests.conftest import SETTLE_TIMEOUT_SECONDS
 from tests.process_helpers import linux_pid_is_running
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 
 _TURN_OWNER: contextvars.ContextVar[object] = contextvars.ContextVar("turn_owner")
 

@@ -36,6 +36,7 @@ from mindroom.agent_reply_membership_sync import AgentReplyMembershipSync
 from mindroom.ai_policy import AIPolicyError
 from mindroom.api import client_sessions, config_lifecycle
 from mindroom.api.app_state import ensure_app_state
+from mindroom.authorization import is_sender_allowed_for_agent_reply_in_room
 from mindroom.bot import AgentBot
 from mindroom.bot_runtime_view import BotRuntimeState
 from mindroom.config.access import ResponderAccessConfig
@@ -141,11 +142,13 @@ from mindroom.tool_system.worker_routing import ToolExecutionIdentity, build_too
 from mindroom.turn_restrictions import TurnRestrictions
 from mindroom.usage.stats import collect_admin_usage
 from tests.access_schema_support import joined_members_response, refresh_memberships
-from tests.conftest import TEST_PASSWORD, delivered_matrix_event, test_runtime_paths
 from tests.fakes.token_counter import fake_token_counter
 from tests.identity_helpers import entity_ids
 from tests.matrix_state_helpers import save_matrix_state
 from tests.providers.bare_adapter import bare_adapter
+from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.common import TEST_PASSWORD
+from tests.support.delivery import delivered_matrix_event
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Coroutine
@@ -1848,6 +1851,24 @@ async def test_manager_rejects_members_denied_by_agent_access(tmp_path: Path) ->
     await _deliver(manager, manager.on_room_event(_room(), _member_unknown_event()))
 
     assert bridge.connected_grant is None
+
+
+@pytest.mark.usefixtures("enforce_turn_authorization")
+def test_manager_rejects_retired_bot_call_member(tmp_path: Path) -> None:
+    """A persisted bot cannot join a call after its agent is removed, even with a reply grant."""
+    user_id = "@retired:example.org"
+    runtime_paths = test_runtime_paths(tmp_path)
+    state = MatrixState.load(runtime_paths=runtime_paths)
+    state.add_account("agent_retired", "retired", None, domain="example.org")
+    save_matrix_state(state, runtime_paths)
+    config = _config()
+    _set_helper_access(config, users=[user_id])
+    client = _client()
+    room = client.rooms[ROOM_ID] = _room()
+    room.add_member(user_id, "Retired", None)
+    manager = _manager(client, FakeBridge(), tmp_path, config)
+
+    assert not manager.is_authorized_call_member(user_id, ROOM_ID)
 
 
 @pytest.mark.asyncio
@@ -8458,7 +8479,10 @@ async def test_direct_and_rtc_conflicts_span_agent_managers(
 
 @pytest.mark.usefixtures("enforce_turn_authorization")
 @pytest.mark.asyncio
-@pytest.mark.parametrize("refusal", ["gate", "shutdown", "paused", "authorization", "departed", "contact", "backend"])
+@pytest.mark.parametrize(
+    "refusal",
+    ["gate", "shutdown", "paused", "authorization", "bot_account", "departed", "contact", "backend"],
+)
 async def test_direct_admission_does_not_start_a_rejected_provider(
     direct_call: tuple[CallManager, nio.MatrixRoom, AsyncMock],
     refusal: str,
@@ -8466,6 +8490,7 @@ async def test_direct_admission_does_not_start_a_rejected_provider(
 ) -> None:
     """Recheck runtime and agent policy before materializing or opening the voice provider."""
     manager, room, matrix = direct_call
+    caller = "@alice:example.org"
     bridge = AsyncMock(spec=WebSocketVoiceBridge)
     if refusal == "gate":
         manager._response_admission_gate.close()
@@ -8475,18 +8500,28 @@ async def test_direct_admission_does_not_start_a_rejected_provider(
         manager._is_accepting_work = lambda: False
     elif refusal == "authorization":
         _set_helper_access(manager._config, users=["@other:example.org"])
+    elif refusal == "bot_account":
+        manager._config.bot_accounts = [caller]
+        assert is_sender_allowed_for_agent_reply_in_room(
+            caller,
+            "helper",
+            manager._config,
+            room.room_id,
+            manager._runtime_paths,
+            manager._agent_reply_memberships,
+        )
     elif refusal == "departed":
         # The caller was admitted at the handshake but left before sending start; the bot's sync still has them.
         matrix.joined_members.return_value = joined_members_response(room.room_id, BOT_USER)
     elif refusal == "contact":
-        _record_contact_room(manager._runtime_paths, room.room_id, "@alice:example.org")
+        _record_contact_room(manager._runtime_paths, room.room_id, caller)
     else:
         monkeypatch.setattr("mindroom.matrix_rtc.call_manager.resolve_voice_backend", lambda *_, **__: None)
-    denied = {"authorization", "departed", "contact"}
+    denied = {"authorization", "bot_account", "departed", "contact"}
     with pytest.raises(CallUnauthorizedError if refusal in denied else CallUnavailableError):
         async with manager.open_ws_call(
             room_id=room.room_id,
-            requester_id="@alice:example.org",
+            requester_id=caller,
             thread_id=None,
             bridge=bridge,
             end=WsCallEnd(),
@@ -8571,6 +8606,7 @@ async def test_direct_call_uses_joined_roster_instead_of_lazy_sliding_sync_membe
     entity_ids(manager._config, manager._runtime_paths)
     history = AsyncMock(return_value=ConversationPage(messages=(), refresh_pending=(), next_cursor=None))
     reader = SimpleNamespace(read_strict=history, latest_thread_event_id=AsyncMock(return_value=None))
+    matrix.room_get_state.return_value = _state_response({"type": "m.room.create", "state_key": "", "content": {}})
     context = SimpleNamespace(
         client=matrix,
         room_id=room.room_id,

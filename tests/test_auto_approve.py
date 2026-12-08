@@ -37,7 +37,8 @@ from mindroom.steward_duties import put_room_state_as_steward
 from mindroom.tool_system.tool_function import POLICY_CONFIRMATION_APPROVAL_TYPE
 from tests.approval_card_helpers import card_view
 from tests.authorization_helpers import make_test_command_handler_context
-from tests.conftest import approval_manager_for_test, test_runtime_paths
+from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.approvals import approval_manager_for_test
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable

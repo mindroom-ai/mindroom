@@ -29,8 +29,9 @@ from mindroom.memory.functions import update_agent_memory as public_update_agent
 from mindroom.memory.prompting import format_memories_as_context
 from mindroom.prompts import MEMORY_CONTEXT_PROMPT_TEMPLATE
 from mindroom.tool_system.worker_routing import agent_state_root_path, agent_workspace_root_path
-from tests.conftest import bind_runtime_paths, make_visible_message, runtime_paths_for
 from tests.memory_test_support import MockTeamConfig
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for
+from tests.support.turn_mocks import make_visible_message
 
 if TYPE_CHECKING:
     from pathlib import Path

@@ -12,8 +12,8 @@ from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
-from mindroom.tool_jobs.instances import get_background_runtime
-from mindroom.tool_system.context_scope import get_tool_runtime_context
+from mindroom.tool_jobs.instances import get_execution_authorizer
+from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping
@@ -41,11 +41,13 @@ class JobTool:
     whether it stops the model step; the function the loop calls and a job runs is the call's own, which can differ,
     as the CLI shell window's does. ``toolkit`` is the concrete toolkit built for the actor, and ``authority`` the
     actor's execution scope and file access with the toolkit's construction, as they were when the actor was built.
+    A sandboxed child's toolkit must also remain worker-routed.
     """
 
     function: ToolFunction
     toolkit: Toolkit
     authority: Mapping[str, Any]
+    sandboxed: bool = False
 
     @property
     def toolkit_name(self) -> str:
@@ -118,9 +120,11 @@ def check_current_execution_authority(*, arguments: Mapping[str, Any] | None = N
     current = _CALL.get()
     if current is None:
         return
-    context = get_tool_runtime_context()
-    runtime = get_background_runtime(context.runtime_paths) if context is not None else None
-    if runtime is not None:
+    context = get_tool_runtime_context() or get_detached_requester_context()
+    if context is not None and (authorize := get_execution_authorizer(context.runtime_paths)) is not None:
         # Only the entering call is checked with its accepted arguments; an enclosing grant keeps its own call's.
         accepted = arguments if arguments is not None and current.entering else current.call.arguments
-        runtime.authorize_execution(current.owner, current.call.tool, accepted)
+        authorize(current.owner, current.call.tool, accepted)
+    elif current.call.tool.sandboxed:
+        msg = "The sandbox tool grant cannot be revalidated without a live authorizer"
+        raise PermissionError(msg)

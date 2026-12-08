@@ -99,21 +99,17 @@ if TYPE_CHECKING:
     from mindroom.config.load_attempt import ConfigLoad
     from mindroom.event_journal.store import EventJournalStore
 from mindroom.config.runtime import validate_config_with_runtime
-from tests.conftest import (
-    SETTLE_TIMEOUT_SECONDS,
-    TEST_PASSWORD,
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
-    install_bots,
-    install_personal_room_shutdown_mock,
-    install_runtime_journal_support,
     make_matrix_client_mock,
-    orchestrator_runtime_paths,
-    published_config_load,
     runtime_paths_for,
-    swap_fleet_bot,
     test_runtime_paths,
-    write_config_yaml,
 )
+from tests.support.common import SETTLE_TIMEOUT_SECONDS, TEST_PASSWORD
+from tests.support.config_reload import install_bots, orchestrator_runtime_paths, published_config_load, swap_fleet_bot
+from tests.support.plugins import write_config_yaml
+from tests.support.turn_deps import install_runtime_journal_support
+from tests.support.turn_mocks import install_personal_room_shutdown_mock
 
 
 async def _complete_frame(bot: AgentBot, index: int = 0) -> None:
